@@ -2,13 +2,19 @@
 //! rows of plan 3.4's table. Each run is a folder the harness archived:
 //! the game's log, whose lines read `seconds.millis level component
 //! message  name=value...`, and the RAM and commit samples. The window
-//! counts from the line saying the presses start, which is when the game
-//! opens its input. Within it the per-second meter lines give the frame
-//! rate, whose median and 10th percentile the row takes, and the frame
-//! times, whose medians, 95th and 99th percentiles are the medians of the
-//! seconds', the longest the longest and the frames over 50 and 100 ms
-//! the sums; the samples give the peaks of the game's RAM and of the
-//! system's commit. The last row is the median of the runs.
+//! counts from the line saying the presses start, the clock the presses
+//! keep. The meter writes, about once a second, the frame times since its
+//! last line (frames, median, 95th and 99th percentiles, longest, how many
+//! over 50 and 100 ms), the card's idle time and the drains per frame and
+//! the submitting thread's preparing per frame, and every few seconds the
+//! frame rate with the time on the card and copying back. The row takes
+//! the median and 10th percentile of the seconds' frame rates (their
+//! frames over the time since the line before), the medians of their
+//! median, 95th and 99th percentile frame times, the longest frame, the
+//! frames over 50 and 100 ms summed, the medians of the per-frame figures,
+//! and the peaks of the game's working set and of the system's commit; the
+//! last row is the median of the runs. The old runtime's heartbeat, which
+//! gives the frame rate and times as fields, is read too.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -17,39 +23,6 @@ use anyhow::{Context, Result, bail};
 
 /// The message of the line written when the presses start.
 const OPENED: &str = "pressing at set times";
-
-/// The messages of the per-second meter lines.
-const METER: &[&str] = &["frames presented", "frame times", "frame rate"];
-
-/// The names a meter line gives each figure under, the first found taken.
-const NAMES: Names = Names {
-    fps: &["fps"],
-    median: &["frame_ms_p50", "median_ms", "p50_ms", "median"],
-    p95: &["frame_ms_p95", "p95_ms", "p95"],
-    p99: &["frame_ms_p99", "p99_ms", "p99"],
-    longest: &["frame_ms_max", "longest_ms", "max_ms", "longest"],
-    over_50: &["over_50_ms", "over_50", "over50"],
-    over_100: &["over_100_ms", "over_100", "over100"],
-};
-
-/// The names of each figure of a meter line.
-#[derive(Debug)]
-struct Names {
-    /// Frames a second.
-    fps: &'static [&'static str],
-    /// The median frame time in milliseconds.
-    median: &'static [&'static str],
-    /// The 95th percentile.
-    p95: &'static [&'static str],
-    /// The 99th percentile.
-    p99: &'static [&'static str],
-    /// The longest frame.
-    longest: &'static [&'static str],
-    /// Frames over 50 ms.
-    over_50: &'static [&'static str],
-    /// Frames over 100 ms.
-    over_100: &'static [&'static str],
-}
 
 /// One line of a game log.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,41 +56,164 @@ pub(crate) fn line(text: &str) -> Option<Line<'_>> {
     })
 }
 
-/// The leading number of `text`, as `33.3ms` or `30` give it.
-fn number(text: &str) -> Option<f64> {
+/// The number `text` starts with, as `33.3ms` or `30,` give it.
+fn leading(text: &str) -> Option<f64> {
     let end = text
         .find(|character: char| !(character.is_ascii_digit() || matches!(character, '.' | '-')))
         .unwrap_or(text.len());
-    text.get(..end)?.parse().ok()
+    text.get(..end)?.trim_end_matches('.').parse().ok()
 }
 
-/// The first of `names` that `line` gives, as a number.
-fn figure(line: &Line<'_>, names: &[&str]) -> Option<f64> {
-    names.iter().find_map(|name| {
-        line.fields
-            .iter()
-            .find(|(field, _)| field == name)
-            .and_then(|(_, value)| number(value))
-    })
+/// The number right after `label` in `text`.
+fn after(text: &str, label: &str) -> Option<f64> {
+    let at = text.find(label)? + label.len();
+    leading(text.get(at..)?.trim_start())
 }
 
-/// What one second of the meter said.
+/// The number right before `label` in `text`.
+fn before(text: &str, label: &str) -> Option<f64> {
+    let head = text.get(..text.find(label)?)?;
+    let word = head
+        .rsplit(|character: char| character.is_whitespace() || character == '(')
+        .next()?;
+    leading(word)
+}
+
+/// The field `name` of `line`, as a number.
+fn field(line: &Line<'_>, name: &str) -> Option<f64> {
+    line.fields
+        .iter()
+        .find(|(field, _)| *field == name)
+        .and_then(|(_, value)| leading(value))
+}
+
+/// What a line of the meter says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Meter {
+    /// The frame times since the meter's last line.
+    Times(Second),
+    /// The card's idle time per frame, in milliseconds.
+    Idle(f64),
+    /// The drains per frame: submissions settled with their flights.
+    Drains(f64),
+    /// The submitting thread's preparing per frame, in milliseconds: in
+    /// all, asking the write watch, and refreshing in the lists' steps.
+    Preparing([f64; 3]),
+    /// The frame rate line: milliseconds a frame on the card and copying
+    /// back.
+    Rate([f64; 2]),
+}
+
+/// One second of the meter.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Second {
-    /// Frames a second.
+    /// Frames since the line before.
+    pub(crate) frames: f64,
+    /// Frames a second, where the line says so itself.
     pub(crate) fps: Option<f64>,
     /// The median frame time in milliseconds.
-    pub(crate) median: Option<f64>,
-    /// The 95th percentile.
+    pub(crate) median: f64,
+    /// The 95th percentile, where the line gives one.
     pub(crate) p95: Option<f64>,
     /// The 99th percentile.
-    pub(crate) p99: Option<f64>,
+    pub(crate) p99: f64,
     /// The longest frame.
-    pub(crate) longest: Option<f64>,
-    /// Frames over 50 ms.
+    pub(crate) longest: f64,
+    /// Frames over 50 ms, where the line counts them.
     pub(crate) over_50: Option<f64>,
     /// Frames over 100 ms.
     pub(crate) over_100: Option<f64>,
+}
+
+/// What `line` says of the meter, if it is one of its lines.
+pub(crate) fn meter(line: &Line<'_>) -> Option<Meter> {
+    let text = line.message;
+    if let Some(rest) = text.strip_prefix("frame times:") {
+        return Some(Meter::Times(Second {
+            frames: before(rest, " frames")?,
+            fps: None,
+            median: after(rest, "median ")?,
+            p95: after(rest, "p95 "),
+            p99: after(rest, "p99 ")?,
+            longest: after(rest, "longest ")?,
+            over_50: before(rest, " over 50 ms"),
+            over_100: before(rest, " over 100 ms"),
+        }));
+    }
+    if text == "frames presented" {
+        return Some(Meter::Times(Second {
+            frames: field(line, "frames")?,
+            fps: field(line, "fps"),
+            median: field(line, "frame_ms_p50")?,
+            p95: None,
+            p99: field(line, "frame_ms_p99")?,
+            longest: field(line, "frame_ms_max")?,
+            over_50: None,
+            over_100: None,
+        }));
+    }
+    if let Some(rest) = text.strip_prefix("the card's clock per frame:") {
+        return Some(Meter::Idle(after(rest, "nothing of ours queued ")?));
+    }
+    if let Some(rest) = text.strip_prefix("submissions sent ahead per frame:") {
+        return Some(Meter::Drains(before(rest, " settles")?));
+    }
+    if let Some(rest) = text.strip_prefix("preparing per frame, the submitting thread:") {
+        return Some(Meter::Preparing([
+            leading(rest.trim_start())?,
+            before(rest, " asking the write watch").unwrap_or(0.0),
+            after(rest, "(refreshes ").unwrap_or(0.0),
+        ]));
+    }
+    if text.contains(" ms/frame (") {
+        return Some(Meter::Rate([
+            before(text, " on the GPU")?,
+            before(text, " copying back").unwrap_or(0.0),
+        ]));
+    }
+    None
+}
+
+/// The meter of `log` between `from` and `to` seconds after the presses
+/// start: the seconds of frame times, each with its frame rate, and the
+/// other lines.
+///
+/// # Errors
+///
+/// Returns an error when the log never says the presses start.
+pub(crate) fn window(log: &str, (from, to): (f64, f64)) -> Result<(Vec<Second>, Vec<Meter>)> {
+    let lines: Vec<Line<'_>> = log.lines().filter_map(line).collect();
+    let opened = lines
+        .iter()
+        .find(|line| line.message == OPENED)
+        .map(|line| line.seconds)
+        .context("the log never says the presses start")?;
+    let mut seconds = Vec::new();
+    let mut others = Vec::new();
+    let mut last_times = None;
+    for line in &lines {
+        let Some(said) = meter(line) else {
+            continue;
+        };
+        let inside = (from..to).contains(&(line.seconds - opened));
+        match said {
+            Meter::Times(mut second) => {
+                if second.fps.is_none() {
+                    second.fps = last_times
+                        .map(|last: f64| line.seconds - last)
+                        .filter(|interval| *interval > 0.0)
+                        .map(|interval| second.frames / interval);
+                }
+                last_times = Some(line.seconds);
+                if inside {
+                    seconds.push(second);
+                }
+            }
+            other if inside => others.push(other),
+            _ => {}
+        }
+    }
+    Ok((seconds, others))
 }
 
 /// A run's row of the table.
@@ -141,81 +237,42 @@ pub(crate) struct Row {
     pub(crate) over_50: f64,
     /// Frames over 100 ms.
     pub(crate) over_100: f64,
+    /// Preparing per frame in milliseconds: in all, asking the write
+    /// watch, refreshing.
+    pub(crate) preparing: [f64; 3],
+    /// Milliseconds a frame on the card, and copying back.
+    pub(crate) card: [f64; 2],
+    /// The card's idle milliseconds per frame.
+    pub(crate) idle: f64,
+    /// Drains per frame.
+    pub(crate) drains: f64,
     /// The game's largest working set, in MiB.
     pub(crate) ram: f64,
     /// The system's largest commit, in MiB.
     pub(crate) commit: f64,
 }
 
-/// The seconds of the meter in `log`, between `from` and `to` seconds
-/// after the presses start.
-///
-/// # Errors
-///
-/// Returns an error when the log never says the presses start.
-pub(crate) fn seconds(log: &str, (from, to): (f64, f64)) -> Result<Vec<Second>> {
-    let lines: Vec<Line<'_>> = log.lines().filter_map(line).collect();
-    let opened = lines
-        .iter()
-        .find(|line| line.message == OPENED)
-        .map(|line| line.seconds)
-        .context("the log never says the presses start")?;
-    let mut out: Vec<(i64, Second)> = Vec::new();
-    for line in lines
-        .iter()
-        .filter(|line| METER.contains(&line.message))
-        .filter(|line| (from..to).contains(&(line.seconds - opened)))
-    {
-        let key = whole_second(line.seconds);
-        let at = out
-            .iter()
-            .position(|(second, _)| *second == key)
-            .unwrap_or_else(|| {
-                out.push((key, Second::default()));
-                out.len() - 1
-            });
-        let second = &mut out[at].1;
-        let take = |slot: &mut Option<f64>, names: &[&str]| {
-            if let Some(value) = figure(line, names) {
-                *slot = Some(value);
-            }
-        };
-        take(&mut second.fps, NAMES.fps);
-        take(&mut second.median, NAMES.median);
-        take(&mut second.p95, NAMES.p95);
-        take(&mut second.p99, NAMES.p99);
-        take(&mut second.longest, NAMES.longest);
-        take(&mut second.over_50, NAMES.over_50);
-        take(&mut second.over_100, NAMES.over_100);
-    }
-    Ok(out.into_iter().map(|(_, second)| second).collect())
-}
-
-/// The whole second `seconds` falls in.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a log's seconds stay far below 2^63"
-)]
-fn whole_second(seconds: f64) -> i64 {
-    seconds.floor() as i64
-}
-
-/// The value at `share` percent of `values`, sorted; 0 for none.
-fn percentile(values: &mut [f64], share: usize) -> f64 {
+/// The value at `share` percent of `values`, by the rank below; 0 for
+/// none.
+fn percentile(mut values: Vec<f64>, share: usize) -> f64 {
     values.sort_by(f64::total_cmp);
-    if values.is_empty() {
-        return 0.0;
+    match values.len() {
+        0 => 0.0,
+        count => values
+            .get((count - 1) * share / 100)
+            .copied()
+            .unwrap_or(0.0),
     }
-    let at = (values.len() - 1) * share / 100;
-    values.get(at.min(values.len() - 1)).copied().unwrap_or(0.0)
 }
 
-/// The row of `seconds` and of the samples in `memory`, a CSV of the
-/// harness's sampler.
-pub(crate) fn row(seconds: &[Second], memory: &str) -> Row {
-    let gather = |pick: fn(&Second) -> Option<f64>| -> Vec<f64> {
+/// The row of a window's `seconds` and `others`, and of the samples in
+/// `memory`, a CSV of the harness's sampler.
+pub(crate) fn row(seconds: &[Second], others: &[Meter], memory: &str) -> Row {
+    let of = |pick: fn(&Second) -> Option<f64>| -> Vec<f64> {
         seconds.iter().filter_map(pick).collect()
     };
+    let median_of =
+        |pick: fn(&Meter) -> Option<f64>| percentile(others.iter().filter_map(pick).collect(), 50);
     let (mut ram, mut commit) = (0.0_f64, 0.0_f64);
     for sample in memory.lines().skip(1) {
         let columns: Vec<f64> = sample
@@ -229,16 +286,48 @@ pub(crate) fn row(seconds: &[Second], memory: &str) -> Row {
     }
     Row {
         seconds: seconds.len(),
-        fps: percentile(&mut gather(|second| second.fps), 50),
-        fps_p10: percentile(&mut gather(|second| second.fps), 10),
-        median: percentile(&mut gather(|second| second.median), 50),
-        p95: percentile(&mut gather(|second| second.p95), 50),
-        p99: percentile(&mut gather(|second| second.p99), 50),
-        longest: gather(|second| second.longest)
+        fps: percentile(of(|second| second.fps), 50),
+        fps_p10: percentile(of(|second| second.fps), 10),
+        median: percentile(of(|second| Some(second.median)), 50),
+        p95: percentile(of(|second| second.p95), 50),
+        p99: percentile(of(|second| Some(second.p99)), 50),
+        longest: of(|second| Some(second.longest))
             .into_iter()
             .fold(0.0, f64::max),
-        over_50: gather(|second| second.over_50).iter().sum(),
-        over_100: gather(|second| second.over_100).iter().sum(),
+        over_50: of(|second| second.over_50).iter().sum(),
+        over_100: of(|second| second.over_100).iter().sum(),
+        preparing: [0, 1, 2].map(|part| {
+            percentile(
+                others
+                    .iter()
+                    .filter_map(|said| match said {
+                        Meter::Preparing(parts) => parts.get(part).copied(),
+                        _ => None,
+                    })
+                    .collect(),
+                50,
+            )
+        }),
+        card: [0, 1].map(|part| {
+            percentile(
+                others
+                    .iter()
+                    .filter_map(|said| match said {
+                        Meter::Rate(parts) => parts.get(part).copied(),
+                        _ => None,
+                    })
+                    .collect(),
+                50,
+            )
+        }),
+        idle: median_of(|said| match said {
+            Meter::Idle(idle) => Some(*idle),
+            _ => None,
+        }),
+        drains: median_of(|said| match said {
+            Meter::Drains(drains) => Some(*drains),
+            _ => None,
+        }),
         ram,
         commit,
     }
@@ -246,8 +335,7 @@ pub(crate) fn row(seconds: &[Second], memory: &str) -> Row {
 
 /// The median of `rows`, figure by figure.
 pub(crate) fn median(rows: &[Row]) -> Row {
-    let column =
-        |pick: fn(&Row) -> f64| percentile(&mut rows.iter().map(pick).collect::<Vec<_>>(), 50);
+    let column = |pick: fn(&Row) -> f64| percentile(rows.iter().map(pick).collect(), 50);
     Row {
         seconds: rows.iter().map(|row| row.seconds).min().unwrap_or(0),
         fps: column(|row| row.fps),
@@ -258,6 +346,14 @@ pub(crate) fn median(rows: &[Row]) -> Row {
         longest: column(|row| row.longest),
         over_50: column(|row| row.over_50),
         over_100: column(|row| row.over_100),
+        preparing: [
+            column(|row| row.preparing[0]),
+            column(|row| row.preparing[1]),
+            column(|row| row.preparing[2]),
+        ],
+        card: [column(|row| row.card[0]), column(|row| row.card[1])],
+        idle: column(|row| row.idle),
+        drains: column(|row| row.drains),
         ram: column(|row| row.ram),
         commit: column(|row| row.commit),
     }
@@ -266,7 +362,7 @@ pub(crate) fn median(rows: &[Row]) -> Row {
 /// `row` as a line of the table, named `name`.
 fn shown(name: &str, row: &Row) -> String {
     format!(
-        "{name:<28} {:>4} s  fps {:>5.1} p10 {:>5.1}  frame ms median {:>6.1} p95 {:>6.1} p99 {:>6.1} longest {:>7.1}  over 50 ms {:>4} over 100 ms {:>4}  RAM {:>6.0} MiB commit {:>6.0} MiB",
+        "{name}\n  {} s: fps {:.1} (p10 {:.1}); frame ms median {:.1}, p95 {:.1}, p99 {:.1}, longest {:.1}; over 50 ms {}, over 100 ms {}; preparing {:.1} ms a frame (write watch {:.1}, refreshes {:.1}); card {:.1} ms, copying back {:.1} ms, idle {:.1} ms; drains {:.2} a frame; RAM {:.0} MiB, commit {:.0} MiB",
         row.seconds,
         row.fps,
         row.fps_p10,
@@ -276,6 +372,13 @@ fn shown(name: &str, row: &Row) -> String {
         row.longest,
         row.over_50,
         row.over_100,
+        row.preparing[0],
+        row.preparing[1],
+        row.preparing[2],
+        row.card[0],
+        row.card[1],
+        row.idle,
+        row.drains,
         row.ram,
         row.commit
     )
@@ -315,10 +418,10 @@ fn game_log(run: &Path) -> Result<PathBuf> {
 /// read.
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let usage = "ravana-bench frames --window <from>-<to> <run folder>...";
-    let (Some("--window"), Some(window)) = (args.first().map(String::as_str), args.get(1)) else {
+    let (Some("--window"), Some(span)) = (args.first().map(String::as_str), args.get(1)) else {
         bail!("usage: {usage}");
     };
-    let (from, to) = window
+    let (from, to) = span
         .split_once('-')
         .and_then(|(from, to)| {
             Some((
@@ -326,7 +429,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 to.trim().parse::<f64>().ok()?,
             ))
         })
-        .with_context(|| format!("the window is <from>-<to> seconds, not {window}"))?;
+        .with_context(|| format!("the window is <from>-<to> seconds, not {span}"))?;
     let runs = &args[2..];
     if runs.is_empty() {
         bail!("usage: {usage}");
@@ -337,7 +440,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         let folder = Path::new(run);
         let log = std::fs::read_to_string(game_log(folder)?)?;
         let memory = std::fs::read_to_string(folder.join("memory.csv")).unwrap_or_default();
-        let row = row(&seconds(&log, (from, to))?, &memory);
+        let (seconds, others) = window(&log, (from, to))?;
+        let row = row(&seconds, &others, &memory);
         let _ = writeln!(out, "{}", shown(run, &row));
         rows.push(row);
     }
@@ -350,72 +454,94 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 mod tests {
     use std::fmt::Write as _;
 
-    use super::{Second, line, median, row, seconds};
+    use super::{Meter, line, median, meter, row, window};
 
-    /// A log of a run whose presses start at 10.5 s and whose meter speaks
-    /// each second from 11 s to 20 s, at 30 frames a second but for one
-    /// slow second.
+    /// A log whose presses start at 2.25 s and whose meter speaks each
+    /// second from 3 s to 12 s, 25 frames a second but for one slow second
+    /// of 10, with the card idle 7.5 ms a frame and a frame-rate line at 5
+    /// and 10 s.
     fn log() -> String {
         let mut text = String::from(
-            "    0.120 INFO  core       Ravana starts\n   10.500 INFO  input      pressing at set times  presses=3\n",
+            "    0.120  INFO   core       starting\n    2.250  INFO   input      pressing at set times  presses=4\n",
         );
-        for second in 11..=20 {
-            let (fps, longest) = if second == 15 {
-                (20.0, 120.0)
+        for second in 3..=12 {
+            let (frames, longest, over) = if second == 7 {
+                (10, 250.0, 3)
             } else {
-                (30.0, 34.0)
+                (25, 41.0, 0)
             };
             let _ = writeln!(
                 text,
-                "   {second}.020 INFO  d3d12      frames presented  frames=30  fps={fps:.1}  frame_ms_p50=33.30  frame_ms_p99=34.00  frame_ms_max={longest:.2}"
+                "   {second:>2}.500  INFO   frame_times frame times: {frames} frames, median 40.0 ms, p95 41.0, p99 {longest:.1}, longest {longest:.1}; {over} over 50 ms, {over} over 100 ms"
             );
+            let _ = writeln!(
+                text,
+                "   {second:>2}.501  INFO   host       the card's clock per frame: nothing of ours queued 7.5 ms (the card about 80% busy by this count), 0.1 ms of that"
+            );
+            let _ = writeln!(
+                text,
+                "   {second:>2}.501  INFO   host       submissions sent ahead per frame: 4.0 in 0.5 settles (1.0 flights each time)"
+            );
+            let _ = writeln!(
+                text,
+                "   {second:>2}.502  INFO   host       preparing per frame, the submitting thread: 6.0 ms in its submissions: 1.5 asking the write watch (0.0 of them), 0.0 putting, 2.0 in the lists' steps (refreshes 1.25 in 4 flushes"
+            );
+            if second % 5 == 0 {
+                let _ = writeln!(
+                    text,
+                    "   {second:>2}.503  INFO   host       25.0 fps, 40.0 ms/frame (6.0 preparing: copies 0.5 ms 1.0 MB, textures 1.0 ms 2.0 MB; 30.0 on the GPU; 0.5 copying back 0.1 MB), 900 draws/frame"
+                );
+            }
         }
         text
     }
 
-    /// A line splits into its time, message and fields; another shape is
-    /// none.
+    /// A line splits into its time, message and fields, and each kind of
+    /// meter line reads; another shape is none.
     #[test]
-    fn reads_log_lines() {
-        let read =
-            line("   12.345 INFO  d3d12      frames presented  frames=30  fps=29.9").unwrap();
+    fn reads_the_meter() {
+        let read = line("   12.345  INFO   queue      frames presented  frames=30  fps=29.9  frame_ms_p50=33.40  frame_ms_p99=36.00  frame_ms_max=40.25").unwrap();
         assert!((read.seconds - 12.345).abs() < 1e-9);
         assert_eq!(read.message, "frames presented");
-        assert_eq!(read.fields, vec![("frames", "30"), ("fps", "29.9")]);
+        let Some(Meter::Times(second)) = meter(&read) else {
+            panic!("a heartbeat is a second of frame times");
+        };
+        assert_eq!(second.fps, Some(29.9));
+        assert!((second.longest - 40.25).abs() < 1e-9);
         assert_eq!(line("no time here"), None);
+        let times = line("    9.500  INFO   frame_times frame times: 12 frames, median 81.5 ms, p95 90.0, p99 120.5, longest 120.5; 4 over 50 ms, 1 over 100 ms").unwrap();
+        let Some(Meter::Times(second)) = meter(&times) else {
+            panic!("frame times read");
+        };
+        assert_eq!(
+            (second.frames, second.p95, second.over_50, second.over_100),
+            (12.0, Some(90.0), Some(4.0), Some(1.0))
+        );
     }
 
-    /// The window counts from the presses' start, and the row takes the
-    /// medians, the 10th percentile, the longest and the peaks of memory.
+    /// The window counts from the presses' start; each second's rate is
+    /// its frames over the time since the line before; the row takes the
+    /// medians, the 10th percentile, the longest, the sums and the peaks.
     #[test]
     fn makes_a_row_of_a_window() {
-        let window = seconds(&log(), (2.0, 8.0)).unwrap();
-        assert_eq!(window.len(), 6);
+        let (seconds, others) = window(&log(), (2.0, 8.0)).unwrap();
+        assert_eq!(seconds.len(), 6);
         let memory = "seconds,game_ws_mib,game_private_mib,launcher_ws_mib,launcher_private_mib,committed_mib,free_commit_mib\n0,100,50,10,5,20000,30000\n10,9000,8000,10,5,41000,10000\n";
-        let made = row(&window, memory);
-        assert!((made.fps - 30.0).abs() < 1e-9);
-        assert!((made.fps_p10 - 20.0).abs() < 1e-9);
-        assert!((made.median - 33.3).abs() < 1e-9);
-        assert!((made.longest - 120.0).abs() < 1e-9);
+        let made = row(&seconds, &others, memory);
+        assert!((made.fps - 25.0).abs() < 1e-9);
+        assert!((made.fps_p10 - 10.0).abs() < 1e-9);
+        assert!((made.median - 40.0).abs() < 1e-9 && (made.p95 - 41.0).abs() < 1e-9);
+        assert!((made.longest - 250.0).abs() < 1e-9);
+        assert!((made.over_50 - 3.0).abs() < 1e-9);
+        assert!((made.idle - 7.5).abs() < 1e-9 && (made.drains - 0.5).abs() < 1e-9);
+        assert_eq!(made.preparing, [6.0, 1.5, 1.25]);
+        assert_eq!(made.card, [30.0, 0.5]);
         assert!((made.ram - 9000.0).abs() < 1e-9 && (made.commit - 41000.0).abs() < 1e-9);
-        let rows = [
-            made.clone(),
-            row(
-                &[Second {
-                    fps: Some(28.0),
-                    ..Second::default()
-                }],
-                "",
-            ),
-            made,
-        ];
-        assert!((median(&rows).fps - 30.0).abs() < 1e-9);
-        assert!(
-            seconds(
-                "    1.000 INFO  d3d12      frames presented  fps=30",
-                (0.0, 9.0)
-            )
-            .is_err()
-        );
+        let slower = super::Row {
+            fps: 20.0,
+            ..made.clone()
+        };
+        assert!((median(&[made.clone(), slower, made]).fps - 25.0).abs() < 1e-9);
+        assert!(window("    1.000  INFO   frame_times frame times: 3 frames, median 1.0 ms, p95 1.0, p99 1.0, longest 1.0; 0 over 50 ms, 0 over 100 ms", (0.0, 9.0)).is_err());
     }
 }
