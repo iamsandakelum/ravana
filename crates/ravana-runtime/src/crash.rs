@@ -266,12 +266,37 @@ unsafe fn report(pointers: *mut EXCEPTION_POINTERS, ending_only: bool) -> Option
         let _ = writeln!(text, "  known stop: {known}");
     }
     let _ = writeln!(text, "  {}", registers(context));
+    let mut start = *context;
+    if let Some(caller) = lost_call(context) {
+        let _ = writeln!(
+            text,
+            "  called from {} (the return address at rsp)",
+            place(caller)
+        );
+        start.Rip = caller;
+        start.Rsp += 8;
+    }
     let mut frames = [0_u64; FRAMES];
-    let count = walk(*context, own_stack(), &mut frames);
+    let count = walk(start, own_stack(), &mut frames);
     for (index, &frame) in frames[..count].iter().enumerate() {
         let _ = writeln!(text, "  #{index:<2} {}", place(frame));
     }
     Some(text)
+}
+
+/// The return address on top of the stack when `context` stopped at 0 or
+/// at memory that is not there: a call through a bad pointer runs no
+/// instruction, so its caller's return address is still at `rsp`.
+pub(crate) fn lost_call(context: &CONTEXT) -> Option<u64> {
+    let rip = usize::try_from(context.Rip).ok()?;
+    let there = rip != 0
+        && ravana_sys::vm::query(rip).is_ok_and(|region| !matches!(region.state, FREE | RESERVED));
+    if there {
+        return None;
+    }
+    let rsp = usize::try_from(context.Rsp).ok()?;
+    let mut word = [0_u8; 8];
+    ravana_sys::safe::read(rsp, &mut word).then(|| u64::from_le_bytes(word))
 }
 
 /// Adds what the exception `code` at `address` with `parameters` says
