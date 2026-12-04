@@ -197,23 +197,33 @@ fn window_made(window: usize) {
     ravana_input::use_window(window);
 }
 
-/// The frame line's figures for a second of `frames` frames: the title's
-/// draws a frame, counted from its draw calls since the second before.
+/// The frame line's figures for a second of `frames` frames, each a frame
+/// since the second before: the title's draws, from its draw calls, and
+/// the calls dropped, with those dropped as their pipeline was still being
+/// made.
 #[expect(
     clippy::cast_precision_loss,
     reason = "draws and frames in a second are far below 2^52"
 )]
 fn figures(frames: u64) -> ravana_graphics::output::meter::Figures {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let (draws, _) = ravana_graphics::list::state::called();
-    let since = draws.saturating_sub(LAST.swap(draws, Ordering::Relaxed));
-    let per_frame = if frames == 0 {
-        0.0
-    } else {
-        since as f64 / frames as f64
+    static LAST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let per_frame = |total: u64, last: &AtomicU64| {
+        let since = total.saturating_sub(last.swap(total, Ordering::Relaxed));
+        if frames == 0 {
+            0.0
+        } else {
+            since as f64 / frames as f64
+        }
     };
+    let (draws, _) = ravana_graphics::list::state::called();
+    let (_, dropped) = ravana_graphics::draw::run::counts();
+    let being_made = ravana_graphics::pipeline::build_queue::dropped_being_made();
     ravana_graphics::output::meter::Figures {
-        draws: per_frame,
+        draws: per_frame(draws, &LAST[0]),
+        dropped: (
+            per_frame(dropped, &LAST[1]),
+            per_frame(being_made, &LAST[2]),
+        ),
         ..Default::default()
     }
 }

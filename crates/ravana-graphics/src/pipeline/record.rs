@@ -72,6 +72,8 @@ pub struct Record {
     done: Mutex<()>,
     /// Woken when the result is published.
     ready: Condvar,
+    /// When a draw or dispatch first asked for it.
+    asked: OnceLock<Instant>,
 }
 
 /// The key of `stages` with `state`: each stage's name and short hash in
@@ -111,7 +113,13 @@ impl Record {
             result: OnceLock::new(),
             done: Mutex::new(()),
             ready: Condvar::new(),
+            asked: OnceLock::new(),
         }
+    }
+
+    /// When a draw or dispatch first asked for it, now at the first ask.
+    pub fn first_asked(&self) -> Instant {
+        *self.asked.get_or_init(Instant::now)
     }
 
     /// Its key.

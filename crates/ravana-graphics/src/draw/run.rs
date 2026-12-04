@@ -44,7 +44,8 @@ use super::tables::{FreshKey, RECORD_BYTES, records_hash};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
 use crate::descriptor::pc::{
-    PcHeap, constant_view, make_slot_at, readable, rebuild_slot, stride_word, view_address,
+    PcHeap, constant_view, heaps_for, make_slot_at, readable, rebuild_slot, stride_word,
+    view_address,
 };
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
@@ -289,18 +290,7 @@ impl Copies for CardHeaps<'_> {
 
 impl Heaps for CardHeaps<'_> {
     fn pc_heaps(&mut self, title: [usize; 2]) -> Vec<ID3D12DescriptorHeap> {
-        let stand_ins = stand_ins::heaps(self.host);
-        title
-            .into_iter()
-            .zip(0..)
-            .filter_map(|(heap, kind): (usize, usize)| {
-                let pc = (heap != 0)
-                    .then(|| unsafe { heap_of(heap) })
-                    .flatten()
-                    .map(|pc| pc.heap().clone());
-                pc.or_else(|| stand_ins.as_ref().map(|heaps| heaps[kind].clone()))
-            })
-            .collect()
+        heaps_for(self.host, self.list, title).map_or_default(Vec::from)
     }
 
     fn bound(&self, title: usize) -> Option<BoundHeap> {
