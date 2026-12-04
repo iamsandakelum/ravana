@@ -13,6 +13,17 @@ use ravana_title::dump::{self, TITLE_ID};
 
 use crate::words::FIX;
 
+/// The folder of the built pipelines under the cache: the runtime's book of
+/// the pipelines the game made, its play history and its pipeline library.
+pub(crate) const PIPELINES: &str = "pipelines";
+
+/// The names the cache's folders had while a second runtime shared the
+/// cache, each with its name now.
+const RENAMED: [(&str, &str); 2] = [
+    ("host-programs", ravana_programs::cache::FOLDER),
+    ("host-pipelines", PIPELINES),
+];
+
 /// Where a settings file is looked for when none is named.
 const LOOKED_FOR: &str = "none: looked for beside ravana.exe, in the current folder and in \
                           Ravana's home";
@@ -57,6 +68,33 @@ pub(crate) fn sheet(config: &Config) -> Sheet {
     layout(&facts(config, std::env::var_os("RAVANA_SAVES")))
 }
 
+/// Moves the cache's folders under `cache` from their earlier names to
+/// their names now, with all they hold, so that nothing kept is made
+/// again; a folder set aside to be deleted keeps its suffix, so the
+/// translator still deletes it. A folder already under its name now is
+/// never overwritten, and one held open by a game still running stays
+/// where it is until the next start.
+pub(crate) fn settle(cache: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        for (earlier, now) in RENAMED {
+            let Some(rest) = name.strip_prefix(earlier) else {
+                continue;
+            };
+            let target = cache.join(format!("{now}{rest}"));
+            if !target.exists() {
+                let _ = std::fs::rename(entry.path(), target);
+            }
+        }
+    }
+}
+
 /// What `config` says of Ravana's folders, the game and the settings file:
 /// the game's saves under `saves` when it names a folder, else under the
 /// data folder, the pipelines the runtime keeps for warms in the cache, and
@@ -74,7 +112,7 @@ fn facts(config: &Config, saves: Option<OsString>) -> Facts {
             ("cache", config.cache_dir()),
             ("data", data),
             ("saves", saves),
-            ("pipelines", config.cache_dir().join("host-pipelines")),
+            ("pipelines", config.cache_dir().join(PIPELINES)),
             ("extras", crate::get::extras(config)),
             ("logs", config.logs_dir()),
         ],
@@ -186,7 +224,7 @@ pub(crate) mod tests {
     use ravana_core::sheet::Sheet;
     use ravana_core::{Config, Console, Output};
 
-    use super::{Facts, Game, facts, layout};
+    use super::{Facts, Game, PIPELINES, facts, layout, settle};
     use crate::words::FIX;
 
     /// The README's home.
@@ -202,7 +240,7 @@ pub(crate) mod tests {
 │ cache     C:\\Users\\you\\AppData\\Local\\Ravana\\cache                            │
 │ data      C:\\Users\\you\\AppData\\Local\\Ravana\\data                             │
 │ saves     C:\\Users\\you\\AppData\\Local\\Ravana\\data\\7952987A\\saves              │
-│ pipelines C:\\Users\\you\\AppData\\Local\\Ravana\\cache\\host-pipelines             │
+│ pipelines C:\\Users\\you\\AppData\\Local\\Ravana\\cache\\pipelines                  │
 │ extras    C:\\Users\\you\\AppData\\Local\\Ravana\\data\\redist                      │
 │ logs      C:\\Users\\you\\AppData\\Local\\Ravana\\logs                             │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -265,7 +303,7 @@ pub(crate) mod tests {
         assert_eq!(lines[0], "RAVANA 1.0.0 · paths");
         assert_eq!(lines[2], format!("home      {HOME}"));
         assert!(lines.contains(&format!(r"saves     {HOME}\data\7952987A\saves")));
-        assert!(lines.contains(&format!(r"pipelines {HOME}\cache\host-pipelines")));
+        assert!(lines.contains(&format!(r"pipelines {HOME}\cache\pipelines")));
         assert!(lines.contains(&format!(r"extras    {HOME}\data\redist")));
         assert_eq!(
             row(&missing, "game"),
@@ -324,5 +362,38 @@ pub(crate) mod tests {
             origin: String::from("the folder ravana.exe is in"),
         };
         vec![layout(&missing), layout(&found)]
+    }
+
+    /// The cache's folders move from their earlier names to their names now
+    /// with what they hold, one set aside keeps its suffix, and a folder
+    /// already under its name now is never overwritten.
+    #[test]
+    fn earlier_folders_move() {
+        let cache = tempfile::tempdir().unwrap();
+        let root = cache.path();
+        std::fs::create_dir_all(root.join("host-programs").join("0a")).unwrap();
+        std::fs::write(root.join("host-programs").join("translator.txt"), "kept").unwrap();
+        std::fs::create_dir_all(root.join("host-programs.aside-7")).unwrap();
+        std::fs::create_dir_all(root.join("host-pipelines")).unwrap();
+        std::fs::create_dir_all(root.join(PIPELINES)).unwrap();
+        std::fs::write(root.join(PIPELINES).join("book.bin"), "now").unwrap();
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        settle(root);
+        let shaders = root.join(ravana_programs::cache::FOLDER);
+        assert_eq!(
+            std::fs::read_to_string(shaders.join("translator.txt")).unwrap(),
+            "kept"
+        );
+        assert!(shaders.join("0a").is_dir());
+        assert!(root.join("shaders.aside-7").is_dir());
+        assert!(!root.join("host-programs").exists());
+        assert!(!root.join("host-programs.aside-7").exists());
+        assert!(root.join("host-pipelines").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(root.join(PIPELINES).join("book.bin")).unwrap(),
+            "now"
+        );
+        assert!(root.join("images").is_dir());
+        settle(&root.join("missing"));
     }
 }

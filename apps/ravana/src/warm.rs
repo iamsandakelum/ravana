@@ -47,6 +47,17 @@ const NEXT: &str = "the next warm builds only what is new";
 /// What a warm with nothing to build says of building again.
 const AGAIN: &str = "ravana warm --again builds them all again";
 
+/// What a warm says of an empty book: no pipeline is known until the
+/// game has made some in play.
+const EMPTY_BOOK: &str =
+    "none known yet: the game notes each one it makes as it plays, for the next warm";
+
+/// What a warm with an empty book says to do.
+const PLAY_FIRST: &str = "start the game once, then warm again";
+
+/// What the pipelines stage says when the book holds no pipeline yet.
+const EMPTY: &str = "the book is empty";
+
 /// The name of the warm's stage that translates the shaders.
 pub(crate) const SHADERS: &str = "shaders";
 
@@ -143,7 +154,7 @@ const ARCHIVE: &str = "shaders.rpf";
 
 /// The runtime's pipelines folder under the cache, which holds its book of
 /// created pipelines, its play history and its pipeline library.
-const BOOK_FOLDER: &str = "host-pipelines";
+const BOOK_FOLDER: &str = crate::paths::PIPELINES;
 
 /// The book's file of pipelines, each a record of its length and then its
 /// entry.
@@ -231,6 +242,22 @@ impl Outcome {
             .collect()
     }
 
+    /// The panel's ending after a warm ran: what it did and what the next
+    /// warm does; with an empty book, that the game notes the pipelines it
+    /// makes as it plays, so it is to be started once first.
+    fn ending(&self) -> Ending {
+        if self.started {
+            Ending::new(self.rows()).hint(NEXT)
+        } else {
+            Ending::new(vec![Row::status(
+                Mark::Info,
+                "ready",
+                vec![quiet(EMPTY_BOOK)],
+            )])
+            .hint(PLAY_FIRST)
+        }
+    }
+
     /// The row of a warm that ran: how many of its records are ready, and
     /// that the next warm goes on when some were not given out; or, with
     /// none taken in, that earlier play named none.
@@ -262,7 +289,8 @@ impl Outcome {
     }
 
     /// The gauge of a warm that found nothing to build: how many of the
-    /// book's records are ready.
+    /// book's records are ready, or, with an empty book, that the game has
+    /// not yet made a pipeline Ravana could note.
     fn nothing_row(&self) -> Row {
         let mark = if self.ready() >= self.total {
             Mark::Done
@@ -274,12 +302,12 @@ impl Outcome {
         } else {
             share(self.ready(), self.total)
         };
-        Row::gauge(
-            mark,
-            "pipelines",
-            fraction,
-            vec![plain(self.part()), quiet(" ready · none to build")],
-        )
+        let words = if self.total == 0 {
+            vec![quiet(EMPTY_BOOK)]
+        } else {
+            vec![plain(self.part()), quiet(" ready · none to build")]
+        };
+        Row::gauge(mark, "pipelines", fraction, words)
     }
 
     /// The ready records of all it took in: 2,526 of 2,526.
@@ -424,7 +452,14 @@ fn nothing_sheet(outcome: &Outcome, face: &Face) -> Sheet {
             |sheet, (label, value)| sheet.label(label, value),
         )
         .block(outcome.rows())
-        .footer(vec![plain("nothing to build")], AGAIN)
+        .footer(
+            vec![plain("nothing to build")],
+            if outcome.total == 0 {
+                PLAY_FIRST
+            } else {
+                AGAIN
+            },
+        )
 }
 
 /// `ravana warm`: builds the pipelines not yet built for the game on this
@@ -791,7 +826,8 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     config.create_dir(&folder)?;
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
     let total = book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0);
-    if (0..total).all(|record| done.contains(&record) || bad.contains(&record)) {
+    let built = (0..total).all(|record| done.contains(&record) || bad.contains(&record));
+    if built && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref()) {
         let outcome = Outcome {
             total: total as u64,
             before: (0..total).filter(|record| done.contains(record)).count() as u64,
@@ -835,7 +871,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     };
     match work.build(&progress, &lines) {
         Ok(outcome) => {
-            let lines = progress.end(Ending::new(outcome.rows()).hint(NEXT));
+            let lines = progress.end(outcome.ending());
             Ok(Warmed::Done(outcome, lines))
         }
         Err(error) => {
@@ -882,7 +918,8 @@ struct Work<'a> {
 impl Work<'_> {
     /// Translates the shaders, reads the book, and builds the records on
     /// `progress`, keeping its `lines` up to date while the workers build;
-    /// what it did.
+    /// what it did. An empty book builds nothing, and no builder starts, as
+    /// a builder has no book to read.
     ///
     /// # Errors
     ///
@@ -896,6 +933,10 @@ impl Work<'_> {
         let total = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
         reading.reach(bytes);
         reading.finish();
+        if total == 0 {
+            progress.stage(2).short(EMPTY);
+            return Ok(Outcome::default());
+        }
         let pending: Vec<usize> = (0..total)
             .filter(|record| !self.done.contains(record) && !self.bad.contains(record))
             .collect();

@@ -58,10 +58,7 @@ pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
         || format!("unknown build {}", &hash[..16]),
         |known| format!("{} {}", known.label, known.version),
     );
-    let images = config
-        .cache_dir()
-        .join("images")
-        .join(format!("{}-v{IMAGE_FORMAT}", &hash[..16]));
+    let images = image_folder(&config.cache_dir().join("images"), &hash);
     config.create_dir(&images)?;
     let image = prepare(
         &executable,
@@ -78,6 +75,37 @@ pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
         known: known.is_some(),
         libraries,
     })
+}
+
+/// The folder of the game's prepared image under `images`, named by the
+/// digest of the game's executable, `hash`, and the prepared layout's format
+/// together, so a new format prepares the image again. A folder of the
+/// earlier naming, the digest's start with the format as a suffix, takes the
+/// name when its format is this one, and is deleted otherwise, as no build
+/// uses it again.
+fn image_folder(images: &Path, hash: &str) -> PathBuf {
+    let name = blake3::hash(format!("{hash}/{IMAGE_FORMAT}").as_bytes()).to_hex();
+    let folder = images.join(&name[..16]);
+    let format = IMAGE_FORMAT.to_string();
+    let Ok(entries) = std::fs::read_dir(images) else {
+        return folder;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(earlier) = file_name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&hash[..16]))
+            .and_then(|rest| rest.strip_prefix("-v"))
+        else {
+            continue;
+        };
+        if earlier == format && !folder.exists() {
+            let _ = std::fs::rename(entry.path(), &folder);
+        } else {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    folder
 }
 
 /// How `ravana run` is asked to run the game.
@@ -494,7 +522,7 @@ pub(crate) mod tests {
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Tone, bottom, visible_width};
     use ravana_core::sheet::Sheet;
 
-    use super::{Start, settings_environment, sound, unset};
+    use super::{IMAGE_FORMAT, Start, image_folder, settings_environment, sound, unset};
     use crate::guard::WIDEST;
 
     /// The sheet `ravana run --plain` prints before the game's lines on the
@@ -594,5 +622,34 @@ pub(crate) mod tests {
                 String::from("no sound device: the game stops at its story load")
             )]
         );
+    }
+
+    /// The prepared image's folder is named without the format; a folder of
+    /// the earlier naming in this format takes the name with what it holds,
+    /// and one in an older format is deleted.
+    #[test]
+    fn image_folder_named_plainly() {
+        let images = tempfile::tempdir().unwrap();
+        let hash = "b99f876b74d4a77f0123456789abcdef";
+        let current = images
+            .path()
+            .join(format!("{}-v{IMAGE_FORMAT}", &hash[..16]));
+        let older = images
+            .path()
+            .join(format!("{}-v{}", &hash[..16], IMAGE_FORMAT - 1));
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("game.exe"), "prepared").unwrap();
+        std::fs::create_dir_all(&older).unwrap();
+        let folder = image_folder(images.path(), hash);
+        let name = folder.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(name.len(), 16);
+        assert!(!name.contains("-v"));
+        assert_eq!(
+            std::fs::read_to_string(folder.join("game.exe")).unwrap(),
+            "prepared"
+        );
+        assert!(!current.exists());
+        assert!(!older.exists());
+        assert_eq!(image_folder(images.path(), hash), folder);
     }
 }

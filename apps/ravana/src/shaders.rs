@@ -983,6 +983,21 @@ fn dotted(text: &str) -> Vec<Piece> {
 /// archive is kept, with their count.
 const ALL_KEPT: &str = "all-kept.txt";
 
+/// Whether every shader of the game is kept for `gpu` under `cache`, as
+/// [`keep_all`] marks it once done; true with no card, as nothing would be
+/// translated then. The translator is opened first, so that a new one sets
+/// the old translations and their mark aside.
+pub(crate) fn all_kept(cache: &Path, gpu: Option<&ravana_d3d::Gpu>) -> bool {
+    let Some(gpu) = gpu else {
+        return true;
+    };
+    let _translator = Translator::open(cache, Some(gpu));
+    cache
+        .join(ravana_programs::cache::FOLDER)
+        .join(ALL_KEPT)
+        .is_file()
+}
+
 /// Translates with the runtime's translator, for this PC's card, every
 /// container of the archive at `archive` not kept under `cache` yet, on
 /// every core, counting them on `stage`. Once every one is kept, a mark

@@ -46,7 +46,7 @@ const MAGIC: [u8; 4] = *b"RVPG";
 const VERSION: u32 = 1;
 
 /// The folder of the kept translations, under the cache.
-pub const FOLDER: &str = "host-programs";
+pub const FOLDER: &str = "shaders";
 
 /// The file naming the fingerprint the kept translations were made under,
 /// in their folder.
@@ -497,7 +497,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cache, MARK, decode, encode};
+    use super::{Cache, FOLDER, MARK, decode, encode};
     use crate::dxil::container::Kind;
     use crate::emit::binding::{HostWord, OrderedTable, UserWord, WordKind};
     use crate::emit::program::Finished;
@@ -603,7 +603,7 @@ mod tests {
         let renewed = Cache::open(&folder, "second").unwrap();
         assert_eq!(renewed.load(&data), None);
         assert_eq!(renewed.load(&other), None);
-        let mark = std::fs::read_to_string(folder.join("host-programs").join(MARK)).unwrap();
+        let mark = std::fs::read_to_string(folder.join(FOLDER).join(MARK)).unwrap();
         assert_eq!(mark, "second");
         let _ = std::fs::remove_dir_all(&folder);
     }
