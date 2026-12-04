@@ -497,7 +497,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cache, MARK, decode, encode};
+    use super::{Cache, FOLDER, MARK, decode, encode};
     use crate::dxil::container::Kind;
     use crate::emit::binding::{HostWord, OrderedTable, UserWord, WordKind};
     use crate::emit::program::Finished;
