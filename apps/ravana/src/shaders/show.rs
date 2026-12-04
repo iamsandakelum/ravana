@@ -997,8 +997,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, frame_width, square_glyph, stray_glyphs,
-        visible_width,
+        self, COLOURED, Glyphs, Mark, PLAIN, frame_width, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_core::sheet::Sheet;
     use ravana_shader::native::{
@@ -1010,7 +1009,7 @@ pub(crate) mod tests {
         HINT, Parts, WORDS, arrivals, built_row, created, listing, pack_words, parts, refused_row,
         root_row, signature_rows, translated_row,
     };
-    use crate::guard::WIDEST;
+    use crate::guard::widths;
     use crate::shaders::plain;
 
     /// The header of the mockup's pixel program, and where its attribute
@@ -1203,9 +1202,9 @@ pub(crate) mod tests {
     /// program's stage and waves, what it reads and writes and its sizes
     /// in the header, where its attribute and root parameters arrive, its
     /// listing with offsets, dwords and text, what the pack holds, the
-    /// translation and the build; every line the frame's width at every
-    /// width a frame takes, coloured or not, in glyphs of the sets, and no
-    /// name the code gives its kinds in sight.
+    /// translation and the build; every line the frame's width at each
+    /// width [`widths`] gives, coloured or not, in glyphs of the sets, and
+    /// no name the code gives its kinds in sight.
     #[test]
     fn show_words() {
         let sheet = example();
@@ -1225,7 +1224,7 @@ pub(crate) mod tests {
         for line in &square {
             assert!(line.chars().all(square_glyph), "{line}");
         }
-        for width in NARROWEST..=WIDEST {
+        for width in widths() {
             for palette in [&COLOURED, &PLAIN] {
                 for line in sheet.framed(width + 1, palette) {
                     assert_eq!(visible_width(&line), width, "{width}: {line}");

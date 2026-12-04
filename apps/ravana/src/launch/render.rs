@@ -622,7 +622,7 @@ mod tests {
     use ravana_sys::clock::Local;
 
     use super::{Parts, abouts, day_words, log_words, render};
-    use crate::guard::WIDEST;
+    use crate::guard::widths;
     use crate::launch::logs::{Count, Log, Logs};
     use crate::launch::tests::screen;
     use crate::launch::{Build, Page, Screen};
@@ -697,14 +697,14 @@ mod tests {
     }
 
     /// Every word of `texts` is on `screen` at every width from 40 columns
-    /// to [`WIDEST`], framed or compact.
+    /// to 128 and at each wider one [`widths`] gives, framed or compact.
     fn drawn_whole(screen: &Screen, texts: &[String]) {
         let words: Vec<&str> = texts
             .iter()
             .flat_map(|text| text.split(' '))
             .filter(|word| !word.is_empty())
             .collect();
-        for columns in 40..=WIDEST {
+        for columns in (40..NARROWEST).chain(widths()) {
             let drawn: String = render(screen, columns, 80, &PLAIN)
                 .iter()
                 .map(|line| visible(line))
@@ -794,11 +794,11 @@ mod tests {
         starts(48, "╰");
     }
 
-    /// Every line of `screen` is the frame's width at every width a frame
-    /// takes, coloured or not, and keeps to the glyphs every console font
+    /// Every line of `screen` is the frame's width at each width [`widths`]
+    /// gives, coloured or not, and keeps to the glyphs every console font
     /// has once drawn in the square set.
     fn aligned(screen: &Screen) {
-        for width in NARROWEST..=WIDEST {
+        for width in widths() {
             for palette in [&COLOURED, &PLAIN] {
                 for line in &render(screen, width + 1, 60, palette) {
                     assert_eq!(visible_width(line), width, "{width}: {line}");
@@ -847,9 +847,10 @@ mod tests {
     }
 
     /// Every word of every setting, its value and what it comes to, and of
-    /// what the row chosen does, is on the screen at every width, framed or
-    /// compact, as is every word of each log's row and of what opening the
-    /// one chosen does: text wraps and is never cut.
+    /// what the row chosen does, is on the screen at each width
+    /// [`drawn_whole`] draws, framed or compact, as is every word of each
+    /// log's row and of what opening the one chosen does: text wraps and is
+    /// never cut.
     #[test]
     fn never_cuts() {
         let mut screen = screen();
@@ -884,21 +885,24 @@ mod tests {
 
     /// A console too narrow for a frame gets the compact form, unframed and
     /// clear of its last column, on every page. A framed screen fills every
-    /// row of the console but its last, at every height, on the settings
-    /// and the log page: a console too low for the whole frame loses its
-    /// credits first, keeping its plain bottom edge, then the header, then
-    /// what the row does, and keeps the settings or the logs, and the keys,
-    /// then only the row chosen and the keys, cut below the least of them;
-    /// a taller console grows the page's list by empty rows, so that the
-    /// keys and the frame's end sit on its last rows.
+    /// row of the console but its last, at every height, on the settings,
+    /// the saves and the log page: a console too low for the whole frame
+    /// loses its credits first, keeping its plain bottom edge, then the
+    /// header, then what the row does, and keeps the settings, the saves
+    /// page's actions or the logs, and the keys, then only the row chosen
+    /// and the keys, cut below the least of them; a taller console grows
+    /// the page's list by empty rows, so that the keys and the frame's end
+    /// sit on its last rows.
     #[test]
     fn fits_the_console() {
         let logged = logged(screen());
+        let mut saves = screen();
+        saves.page = Page::Saves;
         let screen = screen();
         for columns in 30..=64 {
-            for line in render(&screen, columns, 60, &COLOURED)
+            for line in [&screen, &saves, &logged]
                 .into_iter()
-                .chain(render(&logged, columns, 60, &COLOURED))
+                .flat_map(|page| render(page, columns, 60, &COLOURED))
             {
                 assert!(visible_width(&line) < columns, "{columns}: {line}");
                 assert!(!line.contains('│') && !line.contains('╭'), "{line}");
@@ -914,6 +918,16 @@ mod tests {
                     "< fullscreen >",
                 ],
                 "Enter play",
+            ),
+            (
+                &saves,
+                [
+                    "backups   ",
+                    "Copies the game's saves",
+                    "open the saves folder",
+                    "» back up the saves now",
+                ],
+                "Enter do",
             ),
             (
                 &logged,
