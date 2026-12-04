@@ -69,14 +69,15 @@ pub const fn custom_heap(nodes: u32, kind: i32) -> HeapProperties {
 }
 
 /// `GetCustomHeapProperties(nodes, kind)`, device slot 26, which returns
-/// a structure: written to `out`, and `out` back.
+/// a structure: the room for it comes first and the device second, as the
+/// title's calls pass them; written to `out`, and `out` given back.
 ///
 /// # Safety
 ///
 /// `out` is null or room for the properties.
 pub unsafe extern "system" fn custom_heap_properties(
-    _device: *mut c_void,
     out: *mut HeapProperties,
+    _device: *mut c_void,
     nodes: u32,
     kind: i32,
 ) -> *mut HeapProperties {

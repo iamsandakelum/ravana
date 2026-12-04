@@ -20,7 +20,7 @@ use crate::queue::{
 type Release = unsafe extern "system" fn(*mut c_void) -> u32;
 
 /// `GetDesc`, which returns a structure.
-type GetDesc = unsafe extern "system" fn(*mut c_void, *mut Description) -> *mut Description;
+type GetDesc = unsafe extern "system" fn(*mut Description, *mut c_void) -> *mut Description;
 
 /// `GetTimestampFrequency`.
 type Frequency = unsafe extern "system" fn(*mut c_void, *mut u64) -> i32;
@@ -106,7 +106,7 @@ fn queues_in_both_layouts() {
         assert_eq!(registry::kind(queue.addr()), Some(3));
         let get_desc: GetDesc = queue_method(queue, slot::GET_DESC);
         let mut given = Description::default();
-        assert_eq!(unsafe { get_desc(queue, &raw mut given) }, &raw mut given);
+        assert_eq!(unsafe { get_desc(&raw mut given, queue) }, &raw mut given);
         assert_eq!(given, description);
         let frequency: Frequency = queue_method(queue, slot::TIMESTAMP_FREQUENCY);
         let mut ticks = 0_u64;
@@ -160,7 +160,7 @@ fn queues_from_the_console_description() {
     assert_eq!(list_type(out), 2);
     let get_desc: GetDesc = queue_method(out, slot::GET_DESC);
     let mut given = Description::default();
-    unsafe { get_desc(out, &raw mut given) };
+    unsafe { get_desc(&raw mut given, out) };
     let expected = Description {
         list_type: 2,
         priority: 0,

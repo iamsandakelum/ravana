@@ -170,10 +170,10 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
 }
 
 /// The lists' table in the older layout.
-static OLDER: Table = Table(list(false));
+pub(crate) static OLDER: Table = Table(list(false));
 
 /// The lists' table in the newer layout.
-static NEWER: Table = Table(list(true));
+pub(crate) static NEWER: Table = Table(list(true));
 
 /// The list table of the newer layout when `newer`, else the older.
 pub fn list_table(newer: bool) -> &'static Table {

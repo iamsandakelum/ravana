@@ -120,7 +120,7 @@ const fn counted(unwritten: [*const (); SLOTS], query: *const ()) -> [*const ();
 }
 
 /// The DXGI device's table: its query, `GetParent` and `GetAdapter`.
-static DEVICE_TABLE: Table = Table({
+pub(crate) static DEVICE_TABLE: Table = Table({
     let mut slots = counted(
         unwritten_slots!(Kind::DxgiDevice),
         device_query as *const (),
@@ -132,7 +132,7 @@ static DEVICE_TABLE: Table = Table({
 
 /// The adapter's table: its query, `GetParent`, `EnumOutputs` and
 /// `GetDesc`.
-static ADAPTER_TABLE: Table = Table({
+pub(crate) static ADAPTER_TABLE: Table = Table({
     let mut slots = counted(unwritten_slots!(Kind::Adapter), adapter_query as *const ());
     slots[6] = factory_parent as *const ();
     slots[7] = enum_outputs as *const ();
@@ -141,7 +141,7 @@ static ADAPTER_TABLE: Table = Table({
 });
 
 /// The factory's table: its query and both adapter enumerations.
-static FACTORY_TABLE: Table = Table({
+pub(crate) static FACTORY_TABLE: Table = Table({
     let mut slots = counted(unwritten_slots!(Kind::Factory), factory_query as *const ());
     slots[7] = enum_adapters as *const ();
     slots[12] = enum_adapters as *const ();
@@ -150,7 +150,7 @@ static FACTORY_TABLE: Table = Table({
 
 /// The output's table: its query, `GetParent` and, after the twelve PC
 /// output methods and two of the console's, the console's mode list.
-static OUTPUT_TABLE: Table = Table({
+pub(crate) static OUTPUT_TABLE: Table = Table({
     let mut slots = counted(unwritten_slots!(Kind::Output), output_query as *const ());
     slots[6] = adapter_parent as *const ();
     slots[21] = modes as *const ();

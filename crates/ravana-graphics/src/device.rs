@@ -68,7 +68,7 @@ pub struct Fields {
 }
 
 /// The device's table.
-static TABLE: Table = Table({
+pub(crate) static TABLE: Table = Table({
     let mut slots = object::table(
         unwritten_slots!(Kind::Device),
         query as *const (),

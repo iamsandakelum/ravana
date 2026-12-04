@@ -238,3 +238,38 @@ fn children_find_their_device() {
     }
     assert_eq!(unsafe { object::release::<Child>(made) }, 0);
 }
+
+/// Every method table the title can reach holds a method or the warning
+/// stub in each of its 160 slots, never null: a call the title makes at
+/// any slot lands in Ravana's code.
+#[test]
+fn no_slot_is_empty() {
+    let tables: [(&str, &Table); 17] = [
+        ("device", &device::TABLE),
+        ("DXGI device", &crate::dxgi::DEVICE_TABLE),
+        ("adapter", &crate::dxgi::ADAPTER_TABLE),
+        ("factory", &crate::dxgi::FACTORY_TABLE),
+        ("output", &crate::dxgi::OUTPUT_TABLE),
+        ("fence", &crate::fence::TABLE),
+        ("allocator", &crate::list::methods::ALLOCATOR),
+        ("query heap", &crate::list::methods::QUERY_HEAP),
+        ("list, older layout", &crate::list::methods::OLDER),
+        ("list, newer layout", &crate::list::methods::NEWER),
+        ("queue, older layout", &crate::queue::OLD),
+        ("queue, newer layout", &crate::queue::NEWER),
+        ("heap", &crate::resource::objects::HEAP_TABLE),
+        ("resource", &crate::resource::objects::RESOURCE_TABLE),
+        ("descriptor heap", &crate::descriptor::heap::TABLE),
+        ("root signature", &crate::descriptor::signature::ROOT_TABLE),
+        (
+            "command signature",
+            &crate::descriptor::signature::COMMAND_TABLE,
+        ),
+    ];
+    for (name, table) in tables {
+        assert_eq!(table.0.len(), object::SLOTS, "{name}");
+        for (slot, entry) in table.0.iter().enumerate() {
+            assert!(!entry.is_null(), "{name}: slot {slot:#x} is empty");
+        }
+    }
+}

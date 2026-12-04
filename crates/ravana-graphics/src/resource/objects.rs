@@ -286,7 +286,7 @@ impl Drop for Resource {
 }
 
 /// The heaps' table: the object methods, `GetDevice` and `GetDesc`.
-static HEAP_TABLE: Table = Table({
+pub(crate) static HEAP_TABLE: Table = Table({
     let mut slots = object::table(
         unwritten_slots!(Kind::Heap),
         object::query::<Heap> as *const (),
@@ -299,7 +299,7 @@ static HEAP_TABLE: Table = Table({
 
 /// The resources' table: the object methods, `GetDevice`, `Map`,
 /// `Unmap`, `GetDesc`, `GetGPUVirtualAddress` and `GetHeapProperties`.
-static RESOURCE_TABLE: Table = Table({
+pub(crate) static RESOURCE_TABLE: Table = Table({
     let mut slots = object::table(
         unwritten_slots!(Kind::Resource),
         object::query::<Resource> as *const (),
@@ -314,15 +314,15 @@ static RESOURCE_TABLE: Table = Table({
     slots
 });
 
-/// A heap's `GetDesc`, which returns a structure: written to `out`, and
-/// `out` back.
+/// A heap's `GetDesc`, which returns a structure: the room for it comes
+/// first and the heap second; written to `out`, and `out` given back.
 ///
 /// # Safety
 ///
-/// `this` is a live heap; `out` is null or room for a description.
+/// `out` is null or room for a description; `this` is a live heap.
 unsafe extern "system" fn heap_description(
-    this: *mut c_void,
     out: *mut HeapDescription,
+    this: *mut c_void,
 ) -> *mut HeapDescription {
     if !out.is_null() {
         let heap = unsafe { Object::<Heap>::state(this) };
@@ -612,15 +612,16 @@ unsafe extern "system" fn map(
 /// `Unmap`: nothing.
 extern "system" fn unmap(_this: *mut c_void) {}
 
-/// A resource's `GetDesc`, which returns a structure: written to `out`,
-/// and `out` back.
+/// A resource's `GetDesc`, which returns a structure: the room for it
+/// comes first and the resource second; written to `out`, and `out` given
+/// back.
 ///
 /// # Safety
 ///
-/// `this` is a live resource; `out` is null or room for a description.
+/// `out` is null or room for a description; `this` is a live resource.
 unsafe extern "system" fn resource_description(
-    this: *mut c_void,
     out: *mut ResourceDescription,
+    this: *mut c_void,
 ) -> *mut ResourceDescription {
     if !out.is_null() {
         let resource = unsafe { Object::<Resource>::state(this) };

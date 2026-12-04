@@ -166,10 +166,10 @@ const fn table(newer: bool) -> [*const (); SLOTS] {
 }
 
 /// The table of queues in the old layout.
-static OLD: Table = Table(table(false));
+pub(crate) static OLD: Table = Table(table(false));
 
 /// The table of queues in the newer layout.
-static NEWER: Table = Table(table(true));
+pub(crate) static NEWER: Table = Table(table(true));
 
 /// Whether the queue at `this` has the newer layout.
 ///
@@ -273,15 +273,16 @@ unsafe extern "system" fn timestamp_frequency(_this: *mut c_void, out: *mut u64)
     S_OK
 }
 
-/// `GetDesc`, which returns a structure: the description in the PC's form
-/// written to `out`, and `out` back, as such a method gives it.
+/// `GetDesc`, which returns a structure: the console passes the room for
+/// it first and the queue second; the description in the PC's form is
+/// written to `out`, and `out` given back.
 ///
 /// # Safety
 ///
-/// `this` is a live queue; `out` is null or room for a description.
+/// `out` is null or room for a description; `this` is a live queue.
 unsafe extern "system" fn description(
-    this: *mut c_void,
     out: *mut Description,
+    this: *mut c_void,
 ) -> *mut Description {
     if !out.is_null() {
         let queue = unsafe { Object::<Queue>::state(this) };

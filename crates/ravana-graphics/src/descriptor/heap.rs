@@ -162,13 +162,14 @@ impl Drop for DescriptorHeap {
     }
 }
 
-/// `GetDesc`: the description written through `out` when it is not null,
-/// and `out`, as the PC returns structures.
+/// `GetDesc`, which returns a structure: the room for it comes first and
+/// the heap second; the description written through `out` when it is not
+/// null, and `out` given back.
 ///
 /// # Safety
 ///
-/// `this` is a live heap; `out` is null or room for four words.
-unsafe extern "system" fn description(this: *mut c_void, out: *mut [u32; 4]) -> *mut [u32; 4] {
+/// `out` is null or room for four words; `this` is a live heap.
+unsafe extern "system" fn description(out: *mut [u32; 4], this: *mut c_void) -> *mut [u32; 4] {
     let heap = unsafe { Object::<DescriptorHeap>::state(this) };
     if !out.is_null() {
         unsafe { out.write_unaligned(heap.description) };
@@ -186,7 +187,7 @@ unsafe extern "system" fn start(this: *mut c_void) -> usize {
 }
 
 /// The heaps' table.
-static TABLE: Table = Table({
+pub(crate) static TABLE: Table = Table({
     let mut slots = object::table(
         unwritten_slots!(Kind::DescriptorHeap),
         object::query::<DescriptorHeap> as *const (),

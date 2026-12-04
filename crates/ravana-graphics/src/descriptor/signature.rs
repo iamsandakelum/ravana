@@ -194,7 +194,7 @@ impl Answers for RootSignature {
 }
 
 /// The root signatures' table.
-static ROOT_TABLE: Table = Table({
+pub(crate) static ROOT_TABLE: Table = Table({
     let mut slots = object::table(
         unwritten_slots!(Kind::RootSignature),
         object::query::<RootSignature> as *const (),
@@ -262,7 +262,7 @@ impl Answers for CommandSignature {
 }
 
 /// The command signatures' table.
-static COMMAND_TABLE: Table = Table({
+pub(crate) static COMMAND_TABLE: Table = Table({
     let mut slots = object::table(
         unwritten_slots!(Kind::CommandSignature),
         object::query::<CommandSignature> as *const (),
