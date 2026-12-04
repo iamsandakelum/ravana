@@ -68,6 +68,9 @@ static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnU
 /// Calls recorded on the card.
 static RAN: AtomicU64 = AtomicU64::new(0);
 
+/// Indirect executions recorded on the card.
+static INDIRECT: AtomicU64 = AtomicU64::new(0);
+
 /// Calls dropped.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -104,6 +107,11 @@ const TABLED_WHOLE: u32 = 64;
 /// Calls recorded on the card and calls dropped so far.
 pub fn counts() -> (u64, u64) {
     (RAN.load(Ordering::Relaxed), DROPPED.load(Ordering::Relaxed))
+}
+
+/// Indirect executions recorded on the card so far.
+pub fn indirect_executions() -> u64 {
+    INDIRECT.load(Ordering::Relaxed)
 }
 
 /// What a bind records, on a PC list.
@@ -957,6 +965,7 @@ unsafe fn run_indirect(
     }
     pc.indirect.keep(Arc::clone(&made));
     RAN.fetch_add(1, Ordering::Relaxed);
+    INDIRECT.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `ExecuteIndirect(signature, most, arguments, offset, count, count
