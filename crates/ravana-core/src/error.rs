@@ -31,6 +31,16 @@ pub enum CoreError {
     /// A configuration file named explicitly does not exist.
     #[error("the configuration file {0} does not exist")]
     MissingConfig(PathBuf),
+    /// A change to the settings file was refused, the file left as it was:
+    /// the changed text would not read as Ravana's settings with the
+    /// change in it.
+    #[error("{path} was left as it was: {reason}")]
+    Settings {
+        /// The settings file.
+        path: PathBuf,
+        /// Why the change was refused.
+        reason: String,
+    },
     /// An environment variable holds a value Ravana does not accept.
     #[error("{variable}: {reason}")]
     Environment {

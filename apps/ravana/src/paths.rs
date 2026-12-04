@@ -15,7 +15,7 @@ use crate::words::FIX;
 
 /// Where a settings file is looked for when none is named.
 const LOOKED_FOR: &str = "none: looked for beside ravana.exe, in the current folder and in \
-                          %LOCALAPPDATA%\\Ravana";
+                          Ravana's home";
 
 /// What `ravana paths` shows, read from the configuration and the disk.
 #[derive(Debug, Clone)]
@@ -204,10 +204,10 @@ mod tests {
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ game        D:\\Games\\MyDump · the folder ravana.exe is in                  │
 │ » settings    none: looked for beside ravana.exe, in the current folder and  │
-│               in %LOCALAPPDATA%\\Ravana                                       │
+│               in Ravana's home                                               │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Ravana writes only under its home             --home or RAVANA_HOME moves it │
-╰──────────────────────────────────────────────────────────────────────────────╯";
+╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
 
     /// A configuration with its home at [`HOME`], the game folder `named`
     /// and the settings file `source`.
@@ -223,6 +223,9 @@ mod tests {
             console: Console::default(),
             output: Output::default(),
             graphics: ravana_core::graphics::Graphics::default(),
+            display: ravana_core::display::DisplayMode::default(),
+            frame_rate: ravana_core::display::FrameRate::default(),
+            warm: true,
         }
     }
 
