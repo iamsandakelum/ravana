@@ -128,7 +128,8 @@ struct Outcome {
     set_aside: u64,
     /// How long it took.
     taken: Duration,
-    /// The physical memory builds took at their most, in MiB, sorted.
+    /// The physical memory builds took at their most, in whole MiB rounded
+    /// down, sorted; a share is told as under the MiB above its value.
     memory: Vec<u32>,
 }
 
@@ -158,7 +159,8 @@ impl Outcome {
         );
         if let Some(&most) = self.memory.last() {
             let at = |share: usize| {
-                progress::bytes(u64::from(self.memory[(self.memory.len() - 1) * share / 100]) << 20)
+                let mib = self.memory[(self.memory.len() - 1) * share / 100];
+                progress::bytes((u64::from(mib) + 1) << 20)
             };
             let _ = write!(
                 summary,
@@ -1459,10 +1461,21 @@ mod tests {
         };
         assert!(
             measured.summary().ends_with(
-                "half took under 50.0 MiB, 99 in 100 under 99.0 MiB, the most 100.0 MiB."
+                "half took under 51.0 MiB, 99 in 100 under 100.0 MiB, the most 100.0 MiB."
             ),
             "{}",
             measured.summary()
+        );
+        let small = Outcome {
+            memory: vec![0, 0, 0, 3],
+            ..measured
+        };
+        assert!(
+            small
+                .summary()
+                .ends_with("half took under 1.0 MiB, 99 in 100 under 1.0 MiB, the most 3.0 MiB."),
+            "{}",
+            small.summary()
         );
         let idle = Outcome {
             total: 10,
