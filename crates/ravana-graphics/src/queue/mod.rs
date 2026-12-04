@@ -283,13 +283,16 @@ unsafe extern "system" fn timestamp_frequency(_this: *mut c_void, out: *mut u64)
 /// # Safety
 ///
 /// `out` is null or room for a description; `this` is a live queue.
-unsafe extern "system" fn description(
-    out: *mut Description,
-    this: *mut c_void,
-) -> *mut Description {
+unsafe extern "system" fn description(first: *mut c_void, second: *mut c_void) -> *mut c_void {
+    let (out, this) = object::room_and_object(
+        first,
+        second,
+        &[&OLD, &NEWER],
+        "ID3D12CommandQueue::GetDesc",
+    );
     if !out.is_null() {
         let queue = unsafe { Object::<Queue>::state(this) };
-        unsafe { out.write_unaligned(queue.description) };
+        unsafe { out.cast::<Description>().write_unaligned(queue.description) };
     }
     out
 }
