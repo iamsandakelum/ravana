@@ -355,6 +355,14 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
             spread(&old)
         );
     }
+    let mut all: Vec<u64> = lowered
+        .sizes
+        .values()
+        .flatten()
+        .map(|&(size, _)| size)
+        .collect();
+    all.sort_unstable();
+    let _ = writeln!(out, "  every stage lowered {}: {}", all.len(), spread(&all));
     if let Some(folder) = reference {
         let cached = cached_sizes(folder);
         let held: usize = cached.values().map(Vec::len).sum();
