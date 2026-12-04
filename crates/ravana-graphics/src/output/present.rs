@@ -7,7 +7,8 @@
 //! the refresh where the display refreshes a whole number of times a
 //! frame, going out at once within the display's variable refresh range
 //! otherwise, the display looked at now and then. A minimised window is
-//! shown nothing until it is restored. Ravana's logo is drawn over the start screen's picture while
+//! shown nothing until it is restored, and on a first start frames are
+//! held while the pipelines it asks for are made. Ravana's logo is drawn over the start screen's picture while
 //! it shows, and the frames asked for are kept. The frame meter counts
 //! each present and the launcher's live panel is told of it.
 
@@ -41,6 +42,7 @@ use super::composer::Composer;
 use super::display;
 use super::draw::{self, Shown, Target};
 use super::fit::Place;
+use super::hold::{self, Hold};
 use super::logo::Splash;
 use super::meter::{self, Meter};
 use super::pacing::{Pacing, pacing};
@@ -149,6 +151,8 @@ struct Presenter {
     route: Route,
     /// Whether the window is minimised.
     unseen: bool,
+    /// The first-start hold.
+    hold: Hold,
 }
 
 /// The client size of `window`, an address; none while it has no area.
@@ -276,6 +280,7 @@ impl Presenter {
             drawn: crate::list::state::called().0,
             route: Route::default(),
             unseen: false,
+            hold: Hold::default(),
         };
         presenter.make_views(host)?;
         tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is made");
@@ -412,7 +417,9 @@ impl Presenter {
         }
         capture::keep(number, copies);
         self.choose_pacing(host);
-        self.present();
+        if !self.hold.keeps(hold::waiting(), Instant::now()) {
+            self.present();
+        }
         self.count();
         self.note_draws(number);
         true

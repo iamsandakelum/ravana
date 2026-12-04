@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use super::caption::{self, caption};
 use super::fit::{Place, fit, whole};
 use super::formats::{self, Plane, swap_family, swap_format, view_format};
+use super::hold::{Hold, LONGEST};
 use super::meter::Meter;
 use super::pacing::{Pacing, pacing};
 use super::plan::{CANNOT_PRESENT, Composer, Given, Overlay, Path, plan};
@@ -297,4 +298,25 @@ fn plans_each_present() {
         }),
         Err(CANNOT_PRESENT)
     );
+}
+
+/// Spec 04 3.11.6: frames are held from the first present with at least
+/// 64 host pipelines waiting, while that many wait and for at most 120 s,
+/// and once frames show again the hold does not come back; with no count,
+/// as on later starts, or fewer waiting, nothing is held.
+#[test]
+fn holds_frames_on_a_first_start() {
+    let start = Instant::now();
+    let mut hold = Hold::default();
+    assert!(!hold.keeps(None, start));
+    assert!(!hold.keeps(Some(63), start));
+    assert!(hold.keeps(Some(1200), start));
+    assert!(hold.keeps(Some(64), start + Duration::from_secs(60)));
+    assert!(!hold.keeps(Some(10), start + Duration::from_secs(61)));
+    assert!(!hold.keeps(Some(1200), start + Duration::from_secs(62)));
+    let mut long = Hold::default();
+    assert!(long.keeps(Some(500), start));
+    assert!(long.keeps(Some(500), start + Duration::from_secs(119)));
+    assert!(!long.keeps(Some(500), start + LONGEST));
+    assert!(!long.keeps(Some(500), start + LONGEST + Duration::from_secs(1)));
 }

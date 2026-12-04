@@ -2,7 +2,8 @@
 //! D10): where a picture goes on the screen, the formats it is shown in,
 //! the displays, how frames are paced to them and the route they take,
 //! what each present does,
-//! the presenter and its swap chain, the composer drawing planes, Ravana's
+//! the presenter and its swap chain, the first-start hold, the composer
+//! drawing planes, Ravana's
 //! logo on the start screen, the frames kept for checks, the frame meter
 //! and the window's caption that follows it.
 
@@ -13,6 +14,7 @@ pub mod display;
 pub mod draw;
 pub mod fit;
 pub mod formats;
+pub mod hold;
 mod logo;
 pub mod meter;
 pub mod pacing;
