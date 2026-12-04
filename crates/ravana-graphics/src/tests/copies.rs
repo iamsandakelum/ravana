@@ -22,7 +22,7 @@ use crate::object::S_OK;
 use crate::resource::copies::{
     Ask, DENY_SHADER, DEPTH_STENCIL, Footprint, PcTexture, RENDER_TARGET, UNORDERED, Upload,
     ask_upload, clear_of, copy_of, detile_into, host_flags, host_format, initial_state, staged,
-    subresource,
+    subresource, twin_format,
 };
 use crate::resource::formats::{self, ResourceDescription};
 use crate::resource::objects::create_at;
@@ -49,6 +49,33 @@ fn host_formats() {
     assert_eq!(host_format(28, 0, takes), 27);
     assert_eq!(host_format(71, 0, takes), 70);
     assert_eq!(host_format(10, RENDER_TARGET, takes), 10);
+}
+
+/// The twins depth textures take, with descriptions of our own: the
+/// family's typeless format for 32- and 16-bit depth asking unordered
+/// access too; none with stencil, the console's 16-bit depth among those
+/// as it is held in the 24-bit one, without both flags, or multisampled.
+#[test]
+fn depth_twin_formats() {
+    let depth = |format: u32, flags: u32, samples: u32| ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 64,
+        depth_or_array: 1,
+        mips: 1,
+        format,
+        samples,
+        flags,
+        ..ResourceDescription::default()
+    };
+    let both = DEPTH_STENCIL | UNORDERED;
+    assert_eq!(twin_format(&depth(40, both, 1)), Some(39));
+    assert_eq!(twin_format(&depth(55, both, 1)), Some(53));
+    assert_eq!(twin_format(&depth(45, both, 1)), None);
+    assert_eq!(twin_format(&depth(20, both, 1)), None);
+    assert_eq!(twin_format(&depth(118, both, 1)), None);
+    assert_eq!(twin_format(&depth(40, DEPTH_STENCIL, 1)), None);
+    assert_eq!(twin_format(&depth(40, both, 4)), None);
 }
 
 /// The flags and states a copy starts with: the console's own flags go,

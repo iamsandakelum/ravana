@@ -947,3 +947,77 @@ fn target_views_fit_their_copies() {
         assert_eq!(unsafe { release(object) }, 0);
     }
 }
+
+/// The footprint of the first level of a 64 by 32 texture of four-byte
+/// texels in `format`, rows 256 bytes apart.
+const fn wide_rows(format: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: 0,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT(format.cast_signed()),
+            Width: 64,
+            Height: 32,
+            Depth: 1,
+            RowPitch: 256,
+        },
+    }
+}
+
+/// On the card, spec 07 3.6 at its plainest: a 32-bit depth texture
+/// shaders also write gets a colour twin beside its copy, in the family's
+/// typeless format; what a list writes into the twin leaves the depth
+/// side behind, the list's next use of the depth side copies the twin
+/// into it first, and the depth copy read back holds what was written.
+#[test]
+fn depth_twins_keep_in_step() {
+    use crate::resource::copies::DEPTH_BEHIND;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let texture = resource(0x7740_0000_0000, 40, DEPTH_STENCIL | 0x4, 3);
+    let (copy, twin) = unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.unwrap();
+    let twin = twin.unwrap();
+    assert_eq!((copy.format(), twin.format()), (39, 39));
+    assert!(std::sync::Arc::ptr_eq(&twin.depth_of().unwrap(), &copy));
+    let words: Vec<u8> = (0..64 * 32_u32)
+        .flat_map(|index| (f32::from(u16::try_from(index).unwrap()) / 4096.0).to_le_bytes())
+        .collect();
+    let staging = make(host, Kind::Upload, 256 * 32).unwrap();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            words.as_ptr(),
+            std::ptr::with_exposed_provenance_mut(staging.cpu),
+            words.len(),
+        );
+    }
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&twin, 0x400);
+    copy_rows(
+        &list,
+        (twin.texture(), &staging.resource),
+        wide_rows(41),
+        true,
+    );
+    assert_ne!(copy.behind() & DEPTH_BEHIND, 0);
+    list.want(&copy, 0x800);
+    assert_eq!(copy.behind() & DEPTH_BEHIND, 0);
+    let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
+    copy_rows(
+        &list,
+        (copy.texture(), &back.resource),
+        wide_rows(39),
+        false,
+    );
+    list.hold(staging);
+    run_alone(host, list);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(read, words.len()) };
+    assert_eq!(landed, &words[..]);
+    drop((copy, twin));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
+    assert_eq!(unsafe { release(texture) }, 0);
+}
