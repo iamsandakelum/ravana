@@ -134,7 +134,8 @@ pub fn terms(used: u64, budget: u64, percent: Option<i64>) -> (u64, Option<u64>)
 /// card's figures give the idle time and the cap, and copies are let go
 /// as [`sweep_with`] says; with room under the line, idle copies in the
 /// PC's memory go too, to be made on the card at their next use, spec 07
-/// 3.14 step 7; a line told when any went.
+/// 3.14 step 7; and windows on title memory idle as long as the PC's free
+/// memory allows go, spec 01 3.18. A line told when any went.
 pub fn sweep(host: &Host) {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -172,7 +173,17 @@ pub fn sweep(host: &Host) {
             tracing::info!(target: "d3d12", count, mib = bytes >> 20, "copies in the PC's memory let go to be made on the card again");
         }
     }
+    let available = ravana_sys::memory::status().map_or(0, |status| status.available_physical);
+    let idle = crate::memory::table::idle_ms(available);
+    let (count, bytes) = crate::memory::table::sweep_windows(now, frame, idle);
+    if count > 0 {
+        let windows = WINDOWS_GONE.fetch_add(count, Ordering::Relaxed) + count;
+        tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
+    }
 }
+
+/// Windows on title memory let go so far.
+static WINDOWS_GONE: AtomicU64 = AtomicU64::new(0);
 
 /// Lets go of the copies of game-filled textures idle `idle` milliseconds
 /// and four frames at time `now` and frame `frame`, oldest first until

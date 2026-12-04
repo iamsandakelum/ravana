@@ -291,6 +291,7 @@ fn root_signature(
     layout: &Layout,
     device: &ID3D12Device,
 ) -> Result<(ID3D12RootSignature, Vec<u8>), (String, &'static str)> {
+    super::samplers::know(device, layout.samplers.iter().map(|sampler| &sampler.host));
     let bytes = layout
         .serialize()
         .map_err(|error| (error, "a root signature the serializer refuses"))?;

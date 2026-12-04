@@ -32,6 +32,7 @@ use ravana_core::Config;
 use ravana_core::panel::{Mark, Piece, Surface};
 use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Unit, Watch};
 use ravana_core::sheet::{Row, Sheet};
+use ravana_core::switches::{Flag, Rule};
 use ravana_d3d::probe::DriverVersion;
 use ravana_loader::Runtime;
 use ravana_sys::console::Stream;
@@ -159,6 +160,14 @@ const BOOK_SHADERS: &str = "known-shaders.bin";
 /// The new runtime's early list: the keys of the pipelines its draws asked
 /// for in earlier runs, a line each.
 const BOOK_EARLY: &str = "early-pipelines.txt";
+
+/// The new runtime's list of static samplers, in the order every one of its
+/// processes makes them.
+const BOOK_SAMPLERS: &str = "static-samplers.txt";
+
+/// The new runtime makes its static samplers in one order: on unless
+/// `RAVANA_SAMPLER_ORDER=0`.
+static SAMPLER_ORDER: Flag = Flag::new("RAVANA_SAMPLER_ORDER", Rule::OnUnlessZero);
 
 /// Where a warm's records come from.
 #[derive(Debug, Clone)]
@@ -801,7 +810,8 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         let folder = config.cache_dir().join(BOOK_FOLDER);
         let gpu = ravana_d3d::Gpu::new().ok();
         let translator = crate::translation::fingerprint_on(gpu.as_ref());
-        let fingerprint = fingerprint(game, &translator, "book", &card);
+        let source = book_source(&folder, SAMPLER_ORDER.on());
+        let fingerprint = fingerprint(game, &translator, &source, &card);
         (
             Source::Book {
                 folder: folder.clone(),
@@ -1237,6 +1247,19 @@ fn book_records(path: &Path) -> Option<usize> {
         at = end;
     }
     Some(records)
+}
+
+/// Where a warm of the book in `folder` says its records come from, for
+/// its fingerprint: the book and, while the new runtime makes its static
+/// samplers in one order, `ordered`, their list as it stands, as a
+/// pipeline the driver keeps holds its samplers' places in that order.
+fn book_source(folder: &Path, ordered: bool) -> String {
+    let mut source = String::from("book");
+    if ordered {
+        source.push_str("\nstatic samplers in one order\n");
+        source.push_str(&std::fs::read_to_string(folder.join(BOOK_SAMPLERS)).unwrap_or_default());
+    }
+    source
 }
 
 /// The bytes the book in `folder` holds, its pipelines and its shaders.
@@ -1950,9 +1973,9 @@ pub(crate) mod tests {
     use ravana_core::sheet::{Row, Sheet};
 
     use super::{
-        BOOK_EARLY, BOOK_PIPELINES, BOOK_SHADERS, CHUNK, Face, Order, Outcome, SLOW_FILE, Slot,
-        Source, Tally, book_bytes, book_records, counts, crashed, fits, nothing_sheet, runs,
-        slow_of, tally_rows,
+        BOOK_EARLY, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK, Face, Order, Outcome,
+        SLOW_FILE, Slot, Source, Tally, book_bytes, book_records, book_source, counts, crashed,
+        fits, nothing_sheet, runs, slow_of, tally_rows,
     };
 
     /// Records fall into runs in their order, none longer than a process
@@ -2057,6 +2080,21 @@ pub(crate) mod tests {
         assert_eq!(book_bytes(folder.path()), 45);
     }
 
+    /// A warm of the book holds for the static samplers' list as it stands
+    /// while the samplers are made in one order: a sampler more is another
+    /// fingerprint; with the order off only the book counts.
+    #[test]
+    fn the_sampler_list_keys_the_book() {
+        let folder = tempfile::tempdir().unwrap();
+        let empty = book_source(folder.path(), true);
+        let list = "15 3 3 1 0 10 4 2 0 0\n";
+        std::fs::write(folder.path().join(BOOK_SAMPLERS), list).unwrap();
+        let one = book_source(folder.path(), true);
+        assert_ne!(empty, one);
+        assert!(one.ends_with(list));
+        assert_eq!(book_source(folder.path(), false), "book");
+    }
+
     /// The new runtime's early list orders a warm of its book as draws
     /// waited for, blank lines left out; its slow list, written by its runs
     /// without memory and by warms with it, keeps the longest and the most
@@ -2064,21 +2102,10 @@ pub(crate) mod tests {
     #[test]
     fn the_book_is_ordered_by_its_history() {
         let folder = tempfile::tempdir().unwrap();
-        std::fs::write(
-            folder.path().join(BOOK_EARLY),
-            "k1
-
- k3 
-",
-        )
-        .unwrap();
+        std::fs::write(folder.path().join(BOOK_EARLY), "k1\n\n k3 \n").unwrap();
         std::fs::write(
             folder.path().join(SLOW_FILE),
-            "k3 1200
-k3 1100 640
-k4 2500
-k5 x
-",
+            "k3 1200\nk3 1100 640\nk4 2500\nk5 x\n",
         )
         .unwrap();
         let order = Order::read_book(folder.path());

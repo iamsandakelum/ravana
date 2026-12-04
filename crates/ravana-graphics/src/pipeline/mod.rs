@@ -25,6 +25,7 @@ pub mod host_build;
 pub mod library;
 pub mod record;
 pub mod root;
+pub mod samplers;
 pub mod state;
 pub mod translation;
 pub mod warm;
