@@ -238,6 +238,7 @@ impl Host {
             tracing::info!(target: "d3d12", card = wide(&description.Description), own_mib = description.DedicatedVideoMemory >> 20, "the title's work runs on this card");
         }
         fit(&device)?;
+        crate::pipeline::samplers::prime(&device);
         background(&device);
         let waves = waves(&device);
         let depth_bounds = depth_bounds(&device);
