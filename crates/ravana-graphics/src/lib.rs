@@ -19,6 +19,7 @@ pub mod failure;
 pub mod features;
 pub mod fence;
 pub mod host;
+pub mod list;
 pub mod object;
 pub mod pacing;
 pub mod queue;

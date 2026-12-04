@@ -1,0 +1,201 @@
+//! Spec 06 cases 8.1 to 8.4 and 8.6 to 8.8: lists, allocators and query
+//! heaps as objects, and upload memory, with values of their own.
+
+use std::ffi::c_void;
+
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Heap, ID3D12QueryHeap,
+};
+use windows::core::{GUID, Interface};
+
+use super::{ask, method};
+use crate::list::methods::{in_layout, newer_only, slot};
+use crate::list::object::{
+    QueryHeapDescription, create_allocator, create_query_heap, make_list, uploads,
+};
+use crate::list::upload::{self, ARENA, BLOCK, free_run};
+use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_FALSE, S_OK};
+
+/// The console's List6 id, the one the title asks for.
+const LIST_6: GUID = GUID::from_u128(0xc382_7890_4024_474c_98cf_645b_51dc_4874);
+
+/// A method taking only the object and giving a count.
+type Count = unsafe extern "system" fn(*mut c_void) -> u32;
+
+/// `Reset(allocator, pipeline)`.
+type Reset = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+
+/// `AllocateFromCommandAllocatorX(size, alignment)`.
+type Allocate = unsafe extern "system" fn(*mut c_void, u64, u64) -> *mut c_void;
+
+/// Releases the object at `this` once: the references left.
+fn release(this: *mut c_void) -> u32 {
+    let call: Count = unsafe { method(this, 0x10) };
+    unsafe { call(this) }
+}
+
+/// Adds a reference to the object at `this`: the references after.
+fn add_ref(this: *mut c_void) -> u32 {
+    let call: Count = unsafe { method(this, 0x08) };
+    unsafe { call(this) }
+}
+
+/// A new allocator of `list_type`.
+fn allocator(list_type: u32) -> *mut c_void {
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12CommandAllocator::IID;
+    let made =
+        unsafe { create_allocator(std::ptr::null_mut(), list_type, &raw const id, &raw mut out) };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// A new list of `list_type`, in the newer layout when `newer`.
+fn list(list_type: u32, newer: bool) -> *mut c_void {
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12GraphicsCommandList::IID;
+    let made = unsafe { make_list(list_type, newer, &raw const id, &raw mut out) };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// The word of 8 bytes at byte `offset` of the object at `this`.
+fn word(this: *mut c_void, offset: usize) -> u64 {
+    let at = unsafe { this.cast::<u64>().add(offset / 8) };
+    unsafe { at.read() }
+}
+
+/// Cases 8.1 to 8.3: a new list reads zero where the title's inlined code
+/// looks for room, so every call comes to the table; the console's List6
+/// id answers with the list; `GetType` gives the type, `Close` succeeds, a
+/// reset without an allocator is invalid and with one succeeds.
+#[test]
+fn lists_as_objects() {
+    let pool = allocator(3);
+    for newer in [false, true] {
+        let made = list(3, newer);
+        for offset in [0x18, 0x20, 0x28, 0x30, 0x38] {
+            assert_eq!(word(made, offset), 0);
+        }
+        assert_eq!(ask(made, 0, &LIST_6), (S_OK, made));
+        assert_eq!(release(made), 1);
+        let get_type: Count = unsafe { method(made, slot::GET_TYPE * 8) };
+        assert_eq!(unsafe { get_type(made) }, 3);
+        let close: unsafe extern "system" fn(*mut c_void) -> i32 =
+            unsafe { method(made, slot::CLOSE * 8) };
+        assert_eq!(unsafe { close(made) }, S_OK);
+        let reset: Reset = unsafe { method(made, slot::RESET * 8) };
+        let null = std::ptr::null_mut();
+        assert_eq!(unsafe { reset(made, null, null) }, E_INVALIDARG);
+        assert_eq!(unsafe { reset(made, pool, null) }, S_OK);
+        let reset_x: Reset = unsafe { method(made, in_layout(slot::RESET_X, newer) * 8) };
+        assert_eq!(unsafe { reset_x(made, pool, null) }, S_OK);
+        assert_eq!(release(made), 0);
+    }
+    assert_eq!(release(pool), 0);
+}
+
+/// Case 8.4: upload memory from a list of the newer layout is aligned as
+/// asked and writable; an alignment that is no power of two gives none; a
+/// reset gives the memory back.
+#[test]
+fn upload_memory_from_lists() {
+    let pool = allocator(0);
+    let made = list(0, true);
+    let allocate: Allocate = unsafe { method(made, newer_only::ALLOCATE * 8) };
+    let block = unsafe { allocate(made, 72, 0x200) };
+    assert!(!block.is_null());
+    assert!(block.addr().is_multiple_of(0x200));
+    unsafe { std::ptr::write_bytes(block.cast::<u8>(), 0x6D, 72) };
+    assert!(unsafe { allocate(made, 72, 0x60) }.is_null());
+    assert_eq!(unsafe { uploads(made) }, 1);
+    let reset: Reset = unsafe { method(made, slot::RESET * 8) };
+    assert_eq!(unsafe { reset(made, pool, std::ptr::null_mut()) }, S_OK);
+    assert_eq!(unsafe { uploads(made) }, 0);
+    assert_eq!(release(made), 0);
+    assert_eq!(release(pool), 0);
+}
+
+/// The query heap's description of the tests.
+static QUERIES: QueryHeapDescription = QueryHeapDescription {
+    kind: 1,
+    count: 24,
+    node_mask: 0,
+};
+
+/// Cases 8.6 and 8.7: no description is invalid with out left as it was;
+/// no out gives `S_FALSE`; no id is `E_NOINTERFACE` with out cleared; a
+/// heap answers its ids with itself, refuses others, wants an out; four
+/// answers make five references, given back one by one.
+#[test]
+fn query_heaps() {
+    let id = ID3D12QueryHeap::IID;
+    let null = std::ptr::null_mut();
+    let mut out = std::ptr::dangling_mut::<c_void>();
+    let none = unsafe { create_query_heap(null, std::ptr::null(), &raw const id, &raw mut out) };
+    assert_eq!((none, out), (E_INVALIDARG, std::ptr::dangling_mut()));
+    let nowhere =
+        unsafe { create_query_heap(null, &raw const QUERIES, &raw const id, null.cast()) };
+    assert_eq!(nowhere, S_FALSE);
+    let no_id =
+        unsafe { create_query_heap(null, &raw const QUERIES, std::ptr::null(), &raw mut out) };
+    assert_eq!((no_id, out), (E_NOINTERFACE, std::ptr::null_mut()));
+    assert_eq!(
+        unsafe { create_query_heap(null, &raw const QUERIES, &raw const id, &raw mut out) },
+        S_OK
+    );
+    let heap = out;
+    assert_eq!(
+        ask(heap, 0, &ID3D12Heap::IID),
+        (E_NOINTERFACE, std::ptr::null_mut())
+    );
+    let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+        unsafe { method(heap, 0) };
+    assert_eq!(
+        unsafe { query(heap, &raw const id, std::ptr::null_mut()) },
+        E_POINTER
+    );
+    for _ in 0..4 {
+        assert_eq!(ask(heap, 0, &id), (S_OK, heap));
+    }
+    assert_eq!(add_ref(heap), 6);
+    for left in (0..6).rev() {
+        assert_eq!(release(heap), left);
+    }
+}
+
+/// Case 8.8: runs of free blocks are found side by side; upload blocks
+/// lie between 4 GiB and 2^40, aligned to 64 KiB and apart; a block given
+/// back comes again zeroed; more than an arena gets one of its own.
+#[test]
+fn upload_blocks() {
+    let taken = 0b10_0101 | !0b11_1111_u64;
+    assert_eq!(free_run(taken, 1), Some(1));
+    assert_eq!(free_run(taken, 2), Some(3));
+    assert_eq!(free_run(taken, 3), None);
+    if std::env::var_os("RAVANA_UPLOAD_LOW").is_some() {
+        return;
+    }
+    let first = upload::take(BLOCK).unwrap();
+    let second = upload::take(3 * BLOCK).unwrap();
+    for blocks in [first, second] {
+        assert!((1 << 32..1 << 40).contains(&blocks.start));
+        assert!(blocks.start.is_multiple_of(BLOCK));
+    }
+    assert!(
+        first.start + first.bytes <= second.start || second.start + second.bytes <= first.start
+    );
+    let written = std::ptr::with_exposed_provenance_mut::<u8>(first.start);
+    unsafe { std::ptr::write_bytes(written, 0x5A, BLOCK) };
+    upload::give_back(first);
+    let again = upload::take(BLOCK).unwrap();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(again.start), BLOCK)
+    };
+    assert!(bytes.iter().all(|&byte| byte == 0));
+    let large = upload::take(ARENA + BLOCK).unwrap();
+    assert_eq!(large.bytes, ARENA + BLOCK);
+    for blocks in [again, second, large] {
+        upload::give_back(blocks);
+    }
+}

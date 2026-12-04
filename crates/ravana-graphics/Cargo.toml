@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 ravana-core.workspace = true
+ravana-formats.workspace = true
 ravana-loader.workspace = true
 ravana-programs.workspace = true
 ravana-sys.workspace = true

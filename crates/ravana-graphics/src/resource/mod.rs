@@ -1,9 +1,15 @@
-//! The console's resources and the memory they live in. So far only what
-//! the device answers about memory before any is made: the properties of
-//! a custom heap standing for each kind of heap, the console's memory
-//! being one, unified and coherent.
+//! The console's resources and the memory they live in: formats and the
+//! sizes resources take, the title's heaps and resources over title
+//! memory, the sizes the device tells, and the properties of a custom heap
+//! standing for each kind of heap, the console's memory being one, unified
+//! and coherent. The card's side of that memory, the PC's copies of
+//! textures and what keeps them fresh come later.
 
 use std::ffi::c_void;
+
+pub mod formats;
+pub mod objects;
+pub mod sizes;
 
 /// `D3D12_HEAP_TYPE_DEFAULT`.
 const DEFAULT: i32 = 1;

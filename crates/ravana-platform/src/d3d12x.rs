@@ -97,8 +97,10 @@ unsafe extern "system" fn configure_virtual_memory(configuration: *mut VirtualMe
 
 /// `D3D12XboxCreateDevice(adapter, parameters, iid, device out)`: the
 /// graphics crate takes the host-GPU failure handler, [`host_gpu_failure`],
-/// and the page mappers its queues' page-mapping copies go through, and
-/// makes the PC's device (a card that cannot run the translated programs
+/// the page mappers its queues' page-mapping copies go through, and the
+/// title allocators of its resources (the title's own, its hooks honoured,
+/// for committed resources; Ravana's own for heaps), and makes the PC's
+/// device (a card that cannot run the translated programs
 /// ends the run there), then answers with the console's device.
 ///
 /// # Safety
@@ -116,6 +118,18 @@ unsafe extern "system" fn create_device(
         one: crate::xmem::map::copy,
         many: crate::xmem::map::copy_many,
     });
+    ravana_graphics::resource::objects::set_allocators(
+        ravana_graphics::resource::objects::Allocators {
+            game: ravana_graphics::resource::objects::Allocator {
+                allocate: crate::xmem::alloc::alloc,
+                free: crate::xmem::alloc::free,
+            },
+            own: ravana_graphics::resource::objects::Allocator {
+                allocate: crate::xmem::alloc::alloc_default,
+                free: crate::xmem::alloc::free_default,
+            },
+        },
+    );
     let _ = ravana_graphics::host::host();
     unsafe { ravana_graphics::device::create(adapter, parameters, iid.cast(), out) }
 }
