@@ -24,6 +24,10 @@ const ACTION: usize = 16;
 /// What the footer says of how the keys are changed.
 const HINT: &str = "[controls] in ravana.toml changes them in play";
 
+/// What the situation whose keys Ravana uses when it cannot tell the
+/// game's says of itself, quietly under its row.
+const UNSURE: &str = "the keys while Ravana cannot tell the situation";
+
 /// The mistakes that refuse a settings file's `[controls]`: the file, and
 /// each mistake with where it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,8 +240,9 @@ fn settings(table: &Table, file: Option<&Path>, defaults: bool) -> Vec<Piece> {
 
 /// The row of the situation `layer`: √ with its defaults, or » with how
 /// many actions `[controls]` changed, its actions counted and its table in
-/// `ravana.toml`; then a line for each action, a changed one marked, and
-/// the mouse where it looks around.
+/// `ravana.toml`; under it what the situation is when Ravana cannot tell
+/// the game's, then a line for each action, a changed one marked, and the
+/// mouse where it looks around.
 fn situation(table: &Table, layer: Layer) -> Row {
     let actions = table.actions(layer);
     let changed = (0..actions.len())
@@ -269,6 +274,9 @@ fn situation(table: &Table, layer: Layer) -> Row {
             quiet(format!("[controls.{}]", layer.name())),
         ],
     );
+    if layer == Layer::Unknown {
+        row = row.under(vec![quiet(UNSURE)], "");
+    }
     for (index, action) in actions.iter().enumerate() {
         let detail = if table.changed(layer, index) {
             "changed"
@@ -422,7 +430,21 @@ mod tests {
         let lines = drawn.lines();
         let situations: Vec<&String> = lines.iter().filter(|line| line.starts_with('√')).collect();
         assert_eq!(situations.len(), 14, "{situations:#?}");
-        assert!(lines.iter().any(|line| line.starts_with("√ unsure ")));
+        let unsure = lines
+            .iter()
+            .position(|line| line.starts_with("√ unsure "))
+            .unwrap();
+        assert_eq!(
+            lines[unsure + 1],
+            "              the keys while Ravana cannot tell the situation"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("cannot tell"))
+                .count(),
+            1
+        );
         assert!(
             !lines
                 .iter()
