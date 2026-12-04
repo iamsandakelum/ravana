@@ -6,9 +6,14 @@
 //! processor reaches are mapped once, for good. New memory is made not
 //! resident, then resident and mapped before anything names it, where
 //! the residency rule asks. A buffer that cannot be made is warned of
-//! with its size, and there is none.
+//! with its size, and there is none. Upload buffers for copies come from
+//! a pool by size, spec 03 3.6: each of 64 KiB to 16 MiB in powers of two
+//! goes back to the pool once its list is reset, while the pool holds
+//! less than 256 MiB; larger ones are made at their size and never kept.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
@@ -166,4 +171,76 @@ pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
         cpu,
         size,
     })
+}
+
+/// The smallest pooled upload buffer: 64 KiB.
+const SMALLEST: u64 = 64 << 10;
+
+/// The largest pooled upload buffer: 16 MiB.
+const LARGEST: u64 = 16 << 20;
+
+/// The most bytes the pool keeps: 256 MiB.
+const POOL_MOST: u64 = 256 << 20;
+
+/// Upload buffers given back, one row per size from 64 KiB up.
+static POOL: Mutex<[Vec<Buffer>; 9]> = Mutex::new([const { Vec::new() }; 9]);
+
+/// The bytes the pool keeps.
+static POOLED: AtomicU64 = AtomicU64::new(0);
+
+/// The size of the pooled upload buffer for `size` bytes: at least 64 KiB,
+/// the next power of two up to 16 MiB; none above, where a buffer is made
+/// at its own size and never kept.
+pub fn bucket(size: u64) -> Option<u64> {
+    let bucket = size.max(SMALLEST).checked_next_power_of_two()?;
+    (bucket <= LARGEST).then_some(bucket)
+}
+
+/// The pool's row of buffers of `bucket` bytes.
+fn row(bucket: u64) -> usize {
+    usize::try_from(
+        bucket
+            .trailing_zeros()
+            .saturating_sub(SMALLEST.trailing_zeros()),
+    )
+    .unwrap_or(0)
+}
+
+/// An upload buffer of at least `size` bytes for a copy, spec 03 3.6: a
+/// pooled one of its bucket when one was given back, else made at the
+/// bucket's size; above 16 MiB made at its own size.
+pub fn upload(host: &Host, size: u64) -> Option<Buffer> {
+    let Some(bucket) = bucket(size) else {
+        return make(host, Kind::Upload, size);
+    };
+    let kept = POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(row(bucket))
+        .and_then(Vec::pop);
+    if let Some(buffer) = kept {
+        POOLED.fetch_sub(buffer.size, Ordering::Relaxed);
+        return Some(buffer);
+    }
+    make(host, Kind::Upload, bucket)
+}
+
+/// Gives the upload buffer `buffer`, its list done with it, back to the
+/// pool when it is of a bucket's size and the pool stays within 256 MiB;
+/// else it goes.
+pub fn give_back(buffer: Buffer) {
+    if bucket(buffer.size) != Some(buffer.size)
+        || POOLED.load(Ordering::Relaxed) + buffer.size > POOL_MOST
+    {
+        return;
+    }
+    POOLED.fetch_add(buffer.size, Ordering::Relaxed);
+    let row = row(buffer.size);
+    if let Some(kept) = POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(row)
+    {
+        kept.push(buffer);
+    }
 }
