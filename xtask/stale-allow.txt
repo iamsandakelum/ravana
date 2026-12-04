@@ -91,7 +91,6 @@ dead crates/ravana-loader BOOT_MAGIC
 dead crates/ravana-loader RUNTIME_ENTRY
 dead crates/ravana-prompts BLACK
 dead crates/ravana-prompts BODY
-dead crates/ravana-prompts FIRST
 dead crates/ravana-prompts NUMBERS
 dead crates/ravana-prompts SINGLE
 dead crates/ravana-prompts TWIPS
