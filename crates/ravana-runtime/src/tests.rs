@@ -1,8 +1,10 @@
 //! The runtime's cases of spec 14 that need more than one module: stand-in
 //! title libraries mapped, bound and told of threads; write sites and the
 //! frame-rate change run against the instructions they replace; crash
-//! reports, the process's end and stack reports.
+//! reports, the process's end and stack reports; and spec 02 3.10's
+//! allocator for Ravana's own code.
 
+mod allocator;
 mod crash;
 mod fixture;
 mod sites;

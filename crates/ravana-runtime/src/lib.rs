@@ -10,6 +10,7 @@
 //! point. Threads are told to the title's images as they start, by main's
 //! rule, and as they end; the title's own exit detaches them.
 
+mod allocator;
 mod bind;
 mod changes;
 mod cpu;
@@ -26,6 +27,12 @@ mod watchdog;
 
 #[cfg(test)]
 mod tests;
+
+/// Where Ravana's own Rust allocations go, spec 02 3.10: mimalloc unless
+/// `RAVANA_ALLOCATOR=system`, kept apart from the process heap the title
+/// uses.
+#[global_allocator]
+static ALLOCATOR: allocator::Chosen = allocator::Chosen;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
