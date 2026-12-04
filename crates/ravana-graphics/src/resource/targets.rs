@@ -156,10 +156,12 @@ pub const fn viewable(format: u32, depth: bool) -> Option<u32> {
 
 /// The PC format of a target view of a copy in `copy` for the title's
 /// `asked` format: as [`view_format`] gives it, a typed copy keeping its
-/// own where `asked` is of another family, as a stand-in's copy does,
-/// then [`viewable`]; none where a typeless copy is asked for another
-/// family.
+/// own where `asked` is of another family, as a stand-in's copy does, a
+/// depth view asking nothing taking its copy's family, then
+/// [`viewable`]; none where a typeless copy is asked for another family
+/// or a colour view of one for nothing.
 pub fn target_format(copy: u32, asked: u32, depth: bool) -> Option<u32> {
+    let asked = if asked == 0 && depth { copy } else { asked };
     let format = match view_format(copy, asked) {
         Some(format) => format,
         None if !typeless(copy) => copy,

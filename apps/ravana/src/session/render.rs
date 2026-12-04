@@ -1,9 +1,12 @@
 //! The run's panel drawn from its model: a header, the status rows, the
 //! feed and a footer in a frame as wide as the console allows and no
-//! taller than it, or a few plain lines on a console too small for it.
+//! taller than it, or a few plain lines on a console too small for it or
+//! while every line of the game's log shows above it; and the lines above
+//! it, drawn by the kit to the console's width.
 
 use std::time::Duration;
 
+use ravana_core::logging;
 use ravana_core::panel::{
     self, BRAND, LOWEST, NAME, Palette, Piece, ROW_FIXED, Tone, continued, status_row,
 };
@@ -11,14 +14,14 @@ use ravana_core::panel::{
 use super::ending::Ending;
 use super::frames::{Pace, real};
 use super::model::{
-    Gauge, Mark, Model, Phase, Row, Sound, Strain, Window, card_strain, commit_strain,
+    Above, Gauge, Mark, Model, Phase, Row, Sound, Strain, Warm, Window, card_strain, commit_strain,
     memory_strain,
 };
 
 /// Rows of the feed when there is room.
 const FEED: usize = 8;
 
-/// Rows of the feed when room is short or lines show above the panel.
+/// Rows of the feed when room is short.
 const FEED_SHORT: usize = 3;
 
 /// The rows of the panel besides its header, status and feed rows.
@@ -54,19 +57,23 @@ pub(crate) struct View<'a> {
     pub(crate) rows: usize,
     /// Its colours.
     pub(crate) palette: &'a Palette,
-    /// Whether lines show above it, so the feed takes fewer rows.
-    pub(crate) lines_above: bool,
 }
 
-/// The panel's lines: the framed panel, or the compact view on a console
-/// too narrow for a frame or lower than [`LOWEST`] rows.
+/// The panel's lines: the framed panel; the compact view on a console too
+/// narrow for a frame or lower than [`LOWEST`] rows; or, while the game
+/// runs with every line of its log above the panel, its title, frames and
+/// footer alone, so that the log has the console's height. Before the game
+/// starts, and once the run ended, the whole panel shows.
 pub(crate) fn render(view: &View<'_>) -> Vec<String> {
+    if view.model.log_lines().is_some_and(|lines| lines.every) {
+        return log_view(view);
+    }
     let Some(width) = panel::frame_width(view.columns).filter(|_| view.rows >= LOWEST) else {
         return compact(view);
     };
     let inner = width - 4;
     let room = view.rows - 1;
-    let mut feed_rows = if view.lines_above { FEED_SHORT } else { FEED };
+    let mut feed_rows = FEED;
     let mut header_rows = 3;
     let mut status_rows = STATUS;
     if FRAME_ROWS + header_rows + status_rows + feed_rows > room {
@@ -466,10 +473,16 @@ fn commit_row(view: &View<'_>, inner: usize, cells: usize) -> String {
     )
 }
 
-/// The pipelines row: those built against those asked for.
+/// The pipelines row: those built against those asked for; before the
+/// game starts, those the warm before play builds.
 fn pipelines_row(model: &Model, inner: usize, cells: usize, palette: &Palette) -> String {
     let (built, queued) = model.pipelines;
     let grouped = panel::grouped;
+    if model.started.is_none()
+        && let Some(row) = warming_row(model.warm, inner, cells, palette)
+    {
+        return row;
+    }
     if built + queued == 0 {
         let bar = panel::bar(0.0, cells, Tone::Quiet, palette);
         return status_row(
@@ -498,6 +511,82 @@ fn pipelines_row(model: &Model, inner: usize, cells: usize, palette: &Palette) -
         piece(Tone::Plain, waiting),
     ];
     status_row(mark, "pipelines", Some(&bar), &text, inner, palette)
+}
+
+/// The pipelines row of the warm before play: next, after the shaders and
+/// the pack; being built, with those waiting and the rate; or built. None
+/// while nothing is known of the warm, or it is over with none to show.
+fn warming_row(warm: Warm, inner: usize, cells: usize, palette: &Palette) -> Option<String> {
+    let grouped = panel::grouped;
+    let (mark, fraction, text) = match warm {
+        Warm::Unknown | Warm::Over => return None,
+        Warm::Next => (
+            Mark::Waiting,
+            0.0,
+            vec![piece(Tone::Quiet, "built ahead of play next")],
+        ),
+        Warm::Building { done, total, rate } => {
+            let mut text = vec![
+                piece(Tone::Plain, format!("{} built", grouped(done))),
+                piece(Tone::Quiet, " · "),
+                piece(
+                    Tone::Plain,
+                    format!("{} waiting", grouped(total.saturating_sub(done))),
+                ),
+            ];
+            if let Some(rate) = rate {
+                text.push(piece(Tone::Quiet, " · "));
+                text.push(piece(Tone::Plain, format!("{}/s", grouped(whole(rate)))));
+            }
+            (Mark::Busy, share(done, total), text)
+        }
+        Warm::Ready { ready, total } => {
+            let text = if ready >= total {
+                vec![
+                    piece(Tone::Plain, format!("{} built", grouped(ready))),
+                    piece(Tone::Quiet, " · "),
+                    piece(Tone::Plain, "none waiting"),
+                ]
+            } else {
+                vec![
+                    piece(
+                        Tone::Plain,
+                        format!("{} of {}", grouped(ready), grouped(total)),
+                    ),
+                    piece(Tone::Quiet, " built"),
+                ]
+            };
+            (Mark::Done, share(ready, total), text)
+        }
+    };
+    let bar = panel::bar(fraction, cells, mark.tone(), palette);
+    Some(status_row(
+        mark,
+        "pipelines",
+        Some(&bar),
+        &text,
+        inner,
+        palette,
+    ))
+}
+
+/// `part` over `whole`, nothing when the whole is.
+fn share(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        real(part) / real(whole)
+    }
+}
+
+/// `rate` to the nearest whole, at least nothing.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a rate a second, positive and shown rounded"
+)]
+fn whole(rate: f64) -> u64 {
+    rate.max(0.0).round() as u64
 }
 
 /// The streaming row: what the game reads from disk and sends to the
@@ -601,11 +690,19 @@ fn feed(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     lines
 }
 
-/// The footer: the time elapsed or played, warnings, errors and events
-/// only in the log; on the right, how to close the game, where every line
-/// is, or, for a run stopped on a console of Ravana's own, that a key
-/// closes the window.
+/// The footer, `inner` columns wide: its left and its hint on the right.
 fn footer(view: &View<'_>, inner: usize) -> String {
+    let (left, hint) = footer_parts(view);
+    panel::spread(&left, &[piece(Tone::Quiet, hint)], inner, view.palette)
+}
+
+/// The footer's left and its hint. The left holds the time elapsed or
+/// played, the warnings, the errors and the events only in the log, then,
+/// while the game runs and L switches the view above the panel, the view
+/// and what L shows. The hint says how to close the game, how to stop the
+/// warm before play, where every line is, or, for a run stopped on a
+/// console of Ravana's own, that a key closes the window.
+fn footer_parts(view: &View<'_>) -> (Vec<Piece>, &'static str) {
     let model = view.model;
     let mut left = match (&model.ending, model.started) {
         (Some((_, ended)), Some(started)) => vec![piece(
@@ -634,21 +731,104 @@ fn footer(view: &View<'_>, inner: usize) -> String {
             counted(model.errors, "error", "errors"),
         ));
     }
-    let unshown = model.dropped + model.raw_dropped;
+    let unshown = model.dropped + model.above_dropped;
     if unshown > 0 {
         left.push(piece(
             Tone::Quiet,
             counted(unshown, "line only in the log", "lines only in the log"),
         ));
     }
+    if let Some(lines) = model.log_lines().filter(|lines| lines.key) {
+        let words = if lines.every {
+            " · every line · L shows warnings only"
+        } else {
+            " · warnings and errors · L shows every line"
+        };
+        left.push(piece(Tone::Quiet, words));
+    }
     let running = model.started.is_some() && model.phase < Phase::Closing;
     let hint = match &model.ending {
         Some((Ending::Stopped(_), _)) if model.window == Window::Own => crate::stopped::KEY,
         Some(_) if !model.stopped_early() => "every line is in the log",
         None if running => "Ctrl+C here closes the game and saves",
+        None if model.warming_now() => "Ctrl+C here stops; the next start goes on",
         _ => "",
     };
-    panel::spread(&left, &[piece(Tone::Quiet, hint)], inner, view.palette)
+    (left, hint)
+}
+
+/// The panel while every line of the game's log shows above it: its title,
+/// its frames and its footer on three plain lines, no line reaching the
+/// console's last column, so that the log has the console's height.
+fn log_view(view: &View<'_>) -> Vec<String> {
+    let width = view.columns.saturating_sub(1).max(1);
+    let (left, hint) = footer_parts(view);
+    let mut lines = vec![
+        compact_title(view, width),
+        compact_frames(view.model, width, view.palette),
+        panel::spread(&left, &[piece(Tone::Quiet, hint)], width, view.palette),
+    ];
+    lines.truncate(view.rows.saturating_sub(1).max(1));
+    lines
+}
+
+/// The compact title, `width` columns wide: Ravana and its version, the
+/// phase and the time.
+fn compact_title(view: &View<'_>, width: usize) -> String {
+    panel::fit(
+        &[
+            piece(Tone::Title, BRAND),
+            piece(
+                Tone::Plain,
+                format!(
+                    " · {} · {}",
+                    view.model.phase.name(),
+                    panel::clock(view.now, false)
+                ),
+            ),
+        ],
+        width,
+        view.palette,
+    )
+}
+
+/// The compact frames line, `width` columns wide: the frame rate and the
+/// 1% low, now or over the run, and the card's memory.
+fn compact_frames(model: &Model, width: usize, palette: &Palette) -> String {
+    let frames = &model.frames;
+    let rates = match (frames.rate(), frames.low()) {
+        (Some(rate), Some(low)) if model.ending.is_none() => {
+            format!("frames {rate:.1} fps · 1% low {low:.1}")
+        }
+        _ => match (frames.average(), frames.run_low()) {
+            (Some(average), Some(low)) => {
+                format!("frames {average:.1} fps · 1% low {low:.1}")
+            }
+            _ => String::from("frames none yet"),
+        },
+    };
+    let card = model.card.map_or_else(String::new, |card| {
+        format!(
+            " · card {} of {} GiB",
+            panel::gib(card.used),
+            panel::gib(card.limit)
+        )
+    });
+    panel::fit(
+        &[piece(Tone::Plain, format!("{rates}{card}"))],
+        width,
+        palette,
+    )
+}
+
+/// The lines `entry` takes above the panel on a console `columns` wide, as
+/// the kit draws a log's lines.
+pub(crate) fn above(entry: &Above, columns: usize, palette: &Palette) -> Vec<String> {
+    match entry {
+        Above::Logged(line) => logging::rows(line, columns, palette),
+        Above::Raw(text) => logging::raw_rows(text, columns, palette),
+        Above::Again(count) => logging::again(*count, columns, palette),
+    }
 }
 
 /// The compact view: a few plain lines for a console too small for the
@@ -657,46 +837,9 @@ fn compact(view: &View<'_>) -> Vec<String> {
     let model = view.model;
     let width = view.columns.saturating_sub(1).max(1);
     let palette = view.palette;
-    let frames = &model.frames;
-    let mut lines = vec![panel::fit(
-        &[
-            piece(Tone::Title, BRAND),
-            piece(
-                Tone::Plain,
-                format!(
-                    " · {} · {}",
-                    model.phase.name(),
-                    panel::clock(view.now, false)
-                ),
-            ),
-        ],
-        width,
-        palette,
-    )];
+    let mut lines = vec![compact_title(view, width)];
     if !model.stopped_early() {
-        let rates = match (frames.rate(), frames.low()) {
-            (Some(rate), Some(low)) if model.ending.is_none() => {
-                format!("frames {rate:.1} fps · 1% low {low:.1}")
-            }
-            _ => match (frames.average(), frames.run_low()) {
-                (Some(average), Some(low)) => {
-                    format!("frames {average:.1} fps · 1% low {low:.1}")
-                }
-                _ => String::from("frames none yet"),
-            },
-        };
-        let card = model.card.map_or_else(String::new, |card| {
-            format!(
-                " · card {} of {} GiB",
-                panel::gib(card.used),
-                panel::gib(card.limit)
-            )
-        });
-        lines.push(panel::fit(
-            &[piece(Tone::Plain, format!("{rates}{card}"))],
-            width,
-            palette,
-        ));
+        lines.push(compact_frames(model, width, palette));
     }
     let news = match model.ending_text() {
         Some((mark, _, text)) => Some((mark, text)),

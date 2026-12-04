@@ -5,7 +5,7 @@
 use std::io::{IsTerminal as _, Write as _};
 
 use ravana_core::panel::{Glyphs, Mark, Surface};
-use ravana_core::sheet::Sheet;
+use ravana_core::sheet::{Row, Sheet};
 use ravana_sys::console::{self, Stream};
 
 /// The code page of UTF-8, in which lines keep the rounded set.
@@ -67,6 +67,27 @@ pub(crate) fn note(mark: Mark, text: &str, plain: bool) {
         .palette()
         .paint(mark.tone(), &mark.glyph().to_string());
     eprintln!("{}", surface.glyphs().draw(&format!("{glyph} {text}")));
+}
+
+/// Prints `row` on standard error as lines show it: unframed, in the
+/// glyphs of the surface standard error gives, and its mark in its tone on
+/// a console in colour unless `plain`; for a run's ending without its
+/// panel.
+pub(crate) fn row(row: &Row, plain: bool) {
+    let surface = surface(Stream::Error, plain);
+    for (index, line) in row.lines().iter().enumerate() {
+        let line = match row.mark().filter(|_| index == 0) {
+            Some(mark) => format!(
+                "{}{}",
+                surface
+                    .palette()
+                    .paint(mark.tone(), &mark.glyph().to_string()),
+                line.chars().skip(1).collect::<String>()
+            ),
+            None => line.clone(),
+        };
+        eprintln!("{}", surface.glyphs().draw(&line));
+    }
 }
 
 /// The surface of a live panel on standard error, lines when `plain`

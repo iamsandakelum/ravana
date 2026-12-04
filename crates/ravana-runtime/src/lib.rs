@@ -90,7 +90,7 @@ pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_
 
 /// Starts logging to the file the launcher named, if any, and to the
 /// launcher's live panel through the pipe it handed down, else to the
-/// console.
+/// console, in colour when the launcher asks.
 fn init_logging() {
     let start = Instant::now();
     let file = std::env::var_os("RAVANA_LOG_FILE").map(PathBuf::from);
@@ -107,6 +107,7 @@ fn init_logging() {
         default_filter: "info",
         file: file.as_deref(),
         lines,
+        colour: ravana_core::logging::colour_asked(),
         start,
     });
 }
@@ -293,6 +294,7 @@ fn bootstrap() -> Result<u32, String> {
     ravana_input::on_press(left_start_screen);
     ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
     ravana_graphics::output::meter::set_figures(figures);
+    ravana_graphics::output::caption::set_setter(window::set_caption);
     let places = Places {
         game: game.clone(),
         images: images_folder()?,
