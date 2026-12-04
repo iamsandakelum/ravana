@@ -992,7 +992,7 @@ fn digest_text(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
     use std::time::Duration;
 
@@ -1144,6 +1144,18 @@ mod tests {
             .footer(vec![plain("1 of 1 shown")], HINT)
     }
 
+    /// The sheet of the mockup's pixel program: what it reads and writes,
+    /// translated and built on the card.
+    fn example() -> Sheet {
+        let mut made = parts("PS_Example_0123abcd_Wrapped", &[0; 16], &[pixel()], None).unwrap();
+        made.signatures = signature_rows(&Signatures {
+            input: signature(&[("TEXCOORD", 0, 0, 0x3), ("TEXCOORD", 1, 1, 0xf)]),
+            output: signature(&[("SV_Target", 0, 0, 0xf)]),
+            primitive: Signature::default(),
+        });
+        finished(made)
+    }
+
     /// A vertex program with root parameters of every kind the pixel
     /// program lacks and inputs of every usage.
     fn vertex() -> Program {
@@ -1195,13 +1207,7 @@ mod tests {
     /// name the code gives its kinds in sight.
     #[test]
     fn show_words() {
-        let mut made = parts("PS_Example_0123abcd_Wrapped", &[0; 16], &[pixel()], None).unwrap();
-        made.signatures = signature_rows(&Signatures {
-            input: signature(&[("TEXCOORD", 0, 0, 0x3), ("TEXCOORD", 1, 1, 0xf)]),
-            output: signature(&[("SV_Target", 0, 0, 0xf)]),
-            primitive: Signature::default(),
-        });
-        let sheet = finished(made);
+        let sheet = example();
         let square: Vec<String> = sheet
             .framed(81, &PLAIN)
             .iter()
@@ -1439,5 +1445,11 @@ mod tests {
             shown(&listing(&code(&[0xBF81_0000]), false).unwrap()),
             ["000000  bf810000  s_endpgm"]
         );
+    }
+
+    /// The code of the mockup's pixel program, for the guard over every
+    /// view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        vec![example()]
     }
 }

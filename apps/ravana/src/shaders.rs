@@ -1095,7 +1095,7 @@ fn keep_container(bytes: &[u8], cache: &Path, ahead: &mut Ahead) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
@@ -1103,6 +1103,7 @@ mod tests {
         self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Palette, WIDEST, square_glyph,
         stray_glyphs, visible_width,
     };
+    use ravana_core::sheet::Sheet;
     use ravana_shader::isa::Encoding;
     use ravana_shader::native::Stage;
 
@@ -1354,5 +1355,15 @@ mod tests {
         assert_eq!(time_up(Duration::from_millis(1_810)), "1.9 s");
         assert_eq!(time_up(Duration::from_millis(1_800)), "1.8 s");
         assert_eq!(time_up(Duration::from_millis(33_010)), "34 s");
+    }
+
+    /// The census of the reference archive, then the sheets of the
+    /// pipeline check and of the shader code, for the guard over every
+    /// view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        let mut sheets = vec![super::census_sheet(&reference())];
+        sheets.extend(super::check::tests::samples());
+        sheets.extend(super::show::tests::samples());
+        sheets
     }
 }
