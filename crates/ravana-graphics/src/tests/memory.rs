@@ -704,3 +704,69 @@ fn unordered_exact_copies_write_back() {
     super::levels::release(views);
     drop(memory);
 }
+
+/// Spec 01 3.5's pool sizes with values of our own: with the pool, the
+/// power of two holding a copy from 64 KiB on, at most 64 MiB; without,
+/// the copy's bytes rounded up to 256.
+#[test]
+fn exact_pool_sizes() {
+    use crate::memory::exact::size_for;
+    assert_eq!(size_for(1, true), 64 << 10);
+    assert_eq!(size_for(64 << 10, true), 64 << 10);
+    assert_eq!(size_for((64 << 10) + 1, true), 128 << 10);
+    assert_eq!(size_for(64 << 20, true), 64 << 20);
+    assert_eq!(size_for(100, false), 256);
+    assert_eq!(size_for(257, false), 512);
+}
+
+/// On the card, spec 01 3.5's pool with buffers of our own: buffers of a
+/// power of two rest while the pool stays within its bytes, others go
+/// back; a resting buffer is ready only once two frames have passed and
+/// the card has finished the submission it waits for, oldest first; a
+/// ready one of the size asked comes out with the bytes its last copy left
+/// zeroed, and the rest drain.
+#[test]
+fn exact_pool_rests_then_serves() {
+    use crate::memory::exact::{Pool, zeroed};
+    use crate::memory::factory::{Kind, make};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let small = 64_u64 << 10;
+    let made = |size: u64| make(host, Kind::Shared, size).unwrap();
+    let mut pool = Pool::default();
+    assert!(pool.rest(made(small), 256, (10, 5), 4 * small).is_none());
+    assert!(
+        pool.rest(made(2 * small), 512, (10, 5), 4 * small)
+            .is_none()
+    );
+    assert!(pool.rest(made(small), 0, (11, 6), 4 * small).is_none());
+    assert!(pool.rest(made(small), 0, (11, 6), 4 * small).is_some());
+    assert!(
+        pool.rest(made(small + 256), 0, (11, 6), 8 * small)
+            .is_some()
+    );
+    assert_eq!(pool.counts(), (3, 0, 4 * small));
+    pool.graduate(11, 9);
+    assert_eq!(pool.counts().1, 0);
+    pool.graduate(12, 4);
+    assert_eq!(pool.counts().1, 0);
+    pool.graduate(12, 5);
+    assert_eq!(pool.counts(), (1, 2, 4 * small));
+    let (buffer, dirty) = pool.take(2 * small).unwrap();
+    assert_eq!(dirty, 512);
+    let bytes = std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu);
+    unsafe { bytes.write_bytes(0xAB, 1024) };
+    let buffer = zeroed(buffer, dirty);
+    let seen = unsafe { std::slice::from_raw_parts(bytes, 1024) };
+    assert!(seen[..512].iter().all(|&byte| byte == 0));
+    assert!(seen[512..].iter().all(|&byte| byte == 0xAB));
+    assert!(pool.take(32 << 10).is_none());
+    pool.graduate(13, 6);
+    assert_eq!(pool.drain().len(), 2);
+    assert_eq!(pool.counts(), (0, 0, 0));
+    drop(buffer);
+}

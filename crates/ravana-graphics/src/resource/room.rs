@@ -330,7 +330,7 @@ const TELL_EVERY_MS: u64 = 5_000;
 /// rest, which holds the title's views, its private bytes and its peak;
 /// the accounts and whether the PC is short; and the copies: textures on
 /// the card and in the PC's memory, those waiting for room, buffer copies,
-/// windows, card sides and exact copies.
+/// windows, card sides, exact copies and the exact copies' pool.
 fn tell(now: u64, short: bool) {
     let last = TOLD.load(Ordering::Relaxed);
     if now < last + TELL_EVERY_MS
@@ -345,9 +345,10 @@ fn tell(now: u64, short: bool) {
     let textures = copies::totals();
     let buffers = crate::memory::table::totals();
     let exact = crate::memory::exact::totals();
+    let pooled = crate::memory::exact::pooled();
     let (sides, window_sides, _, _) = crate::memory::card::totals();
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_set_mib = mib(process.private_working_set), shared_set_mib = mib(process.working_set.saturating_sub(process.private_working_set)), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), waiting_textures = textures.waiting, buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), "where memory goes");
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_set_mib = mib(process.private_working_set), shared_set_mib = mib(process.working_set.saturating_sub(process.private_working_set)), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), waiting_textures = textures.waiting, buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
 }
 
 /// Sweeps the copies as a submission starts, at most once a second: the
@@ -355,7 +356,8 @@ fn tell(now: u64, short: bool) {
 /// the cap, copies are let go as [`sweep_with`] says; with room under the
 /// line, idle copies in the PC's memory go too, to be made on the card at
 /// their next use, spec 07 3.14 step 7; and windows on title memory idle
-/// as long as the PC's free memory allows go, spec 01 3.18. A line told
+/// as long as the PC's free memory allows go, spec 01 3.18, and the exact
+/// copies' pool is trimmed, step 1. A line told
 /// when any went, and where memory goes every five seconds.
 pub fn sweep(host: &Host) {
     let now = now_ms();
@@ -397,6 +399,7 @@ pub fn sweep(host: &Host) {
         let windows = WINDOWS_GONE.fetch_add(count, Ordering::Relaxed) + count;
         tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
     }
+    crate::memory::exact::trim(host, short);
     tell(now, short);
 }
 
