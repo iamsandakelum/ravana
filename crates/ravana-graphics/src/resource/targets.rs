@@ -43,6 +43,9 @@ const DEPTH_2D: u32 = 3;
 /// Whether a target view refused for its format was said.
 static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether a target view refused for its copy's flags or shape was said.
+static UNFIT_SAID: AtomicBool = AtomicBool::new(false);
+
 /// A target view made for a list.
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -183,13 +186,199 @@ pub const fn depth_state(format: u32, flags: u32) -> u32 {
     }
 }
 
+/// The shape a target view must fit: the copy's dimension as the host
+/// numbers resources, its samples, slices and levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    /// 2 for 1D, 3 for 2D, 4 for 3D.
+    pub dimension: u32,
+    /// Samples a texel.
+    pub samples: u32,
+    /// Array slices, or a 3D texture's depth.
+    pub slices: u32,
+    /// Mip levels.
+    pub levels: u32,
+}
+
+impl Shape {
+    /// The shape of `texture`.
+    pub fn of(texture: &ID3D12Resource) -> Self {
+        let description = unsafe { texture.GetDesc() };
+        Self {
+            dimension: description.Dimension.0.cast_unsigned(),
+            samples: description.SampleDesc.Count,
+            slices: u32::from(description.DepthOrArraySize),
+            levels: u32::from(description.MipLevels),
+        }
+    }
+}
+
+/// The kinds of target view, as both rings' views number them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A 1D texture.
+    Line,
+    /// A 1D array.
+    Lines,
+    /// A 2D texture.
+    Plane,
+    /// A 2D array.
+    Planes,
+    /// A multisampled 2D texture.
+    Sampled,
+    /// A multisampled 2D array.
+    SampledArray,
+    /// A 3D texture, for colour views alone.
+    Volume,
+}
+
+impl Kind {
+    /// The kind a colour view's dimension `number` names, or a depth
+    /// view's for `depth`.
+    const fn of(number: u32, depth: bool) -> Option<Self> {
+        Some(match (number, depth) {
+            (2, false) | (1, true) => Self::Line,
+            (3, false) | (2, true) => Self::Lines,
+            (4, false) | (3, true) => Self::Plane,
+            (5, false) | (4, true) => Self::Planes,
+            (6, false) | (5, true) => Self::Sampled,
+            (7, false) | (6, true) => Self::SampledArray,
+            (8, false) => Self::Volume,
+            _ => return None,
+        })
+    }
+
+    /// The kind's dimension number in a colour view, or a depth view
+    /// for `depth`.
+    const fn number(self, depth: bool) -> u32 {
+        let colour = match self {
+            Self::Line => 2,
+            Self::Lines => 3,
+            Self::Plane => 4,
+            Self::Planes => 5,
+            Self::Sampled => 6,
+            Self::SampledArray => 7,
+            Self::Volume => 8,
+        };
+        if depth { colour - 1 } else { colour }
+    }
+
+    /// The host's dimension of the resources the kind views.
+    const fn resource(self) -> u32 {
+        match self {
+            Self::Line | Self::Lines => 2,
+            Self::Volume => 4,
+            Self::Plane | Self::Planes | Self::Sampled | Self::SampledArray => 3,
+        }
+    }
+
+    /// Whether the kind views multisampled textures.
+    const fn sampled(self) -> bool {
+        matches!(self, Self::Sampled | Self::SampledArray)
+    }
+}
+
+/// Cuts the slices `first` and `count` name to the `slices` there are:
+/// none when the first is past them; a count of 0 or past the end cut to
+/// the rest, and all of them, `u32::MAX`, kept.
+fn cut(first: u32, count: u32, slices: u32) -> Option<u32> {
+    if first >= slices {
+        return None;
+    }
+    let rest = slices - first;
+    Some(if count == u32::MAX || (1..=rest).contains(&count) {
+        count
+    } else {
+        rest
+    })
+}
+
+/// The target view `words` made to fit a copy of `shape`, spec 05 3.9 at
+/// its plainest, as the host refuses a view that does not and removes the
+/// device for it: none where its kind is not of the copy's dimension and
+/// samples, or its level or first slice is past the copy's; a single view
+/// of an array taken as the array's first slice, slices cut to those
+/// there are, a colour view's plane the first, and a depth view's
+/// read-only stencil dropped for a format without stencil.
+pub fn fit(words: [u32; 6], shape: Shape, depth: bool) -> Option<[u32; 6]> {
+    let mut words = words;
+    let mut kind = Kind::of(words[1], depth)?;
+    if kind.resource() != shape.dimension || kind.sampled() != (shape.samples > 1) {
+        return None;
+    }
+    let at = if depth { 3 } else { 2 };
+    if shape.slices > 1 && kind == Kind::Plane {
+        kind = Kind::Planes;
+        words[at + 1] = 0;
+        words[at + 2] = 1;
+        if !depth {
+            words[at + 3] = 0;
+        }
+    } else if shape.slices > 1 && kind == Kind::Sampled {
+        kind = Kind::SampledArray;
+        words[at] = 0;
+        words[at + 1] = 1;
+    }
+    if !kind.sampled() && words[at] >= shape.levels.max(1) {
+        return None;
+    }
+    match kind {
+        Kind::Lines | Kind::Planes => {
+            words[at + 2] = cut(words[at + 1], words[at + 2], shape.slices)?;
+        }
+        Kind::SampledArray => words[at + 1] = cut(words[at], words[at + 1], shape.slices)?,
+        Kind::Volume => {
+            let deep = shape.slices.checked_shr(words[at]).unwrap_or(0).max(1);
+            words[at + 2] = cut(words[at + 1], words[at + 2], deep)?;
+        }
+        Kind::Line | Kind::Plane | Kind::Sampled => {}
+    }
+    match kind {
+        Kind::Plane if !depth => words[at + 1] = 0,
+        Kind::Planes if !depth => words[at + 3] = 0,
+        _ => {}
+    }
+    if depth {
+        words[2] &= if matches!(words[0], 20 | 45) { 3 } else { 1 };
+    }
+    words[1] = kind.number(depth);
+    Some(words)
+}
+
+/// A target view of the whole of a copy of `shape` in `format`: its first
+/// level and every slice, of the kind its shape takes; none for a depth
+/// view of a 3D copy.
+pub fn whole(format: u32, shape: Shape, depth: bool) -> Option<[u32; 6]> {
+    let kind = match (shape.dimension, shape.samples > 1, shape.slices > 1) {
+        (2, false, false) => Kind::Line,
+        (2, false, true) => Kind::Lines,
+        (3, false, false) => Kind::Plane,
+        (3, false, true) => Kind::Planes,
+        (3, true, false) => Kind::Sampled,
+        (3, true, true) => Kind::SampledArray,
+        (4, false, _) if !depth => Kind::Volume,
+        _ => return None,
+    };
+    let mut words = [format, kind.number(depth), 0, 0, 0, 0];
+    let at = if depth { 3 } else { 2 };
+    match kind {
+        Kind::Lines | Kind::Planes => words[at + 2] = shape.slices,
+        Kind::SampledArray => words[at + 1] = shape.slices,
+        Kind::Volume => words[at + 2] = u32::MAX,
+        Kind::Line | Kind::Plane | Kind::Sampled => {}
+    }
+    Some(words)
+}
+
 /// A render-target or depth view, by the record's tag, of the title
 /// texture the target `record` names, on its copy (made now), with the
-/// title's description and its format the PC's, or a 2D view of the
-/// title texture's format when the title gave none; for a resource with
-/// no copy, a null view of the description when it names a format and a
-/// dimension. None for anything else, a format no view of the copy takes
-/// (said once), or rings the card refused.
+/// title's description fitted to the copy and its format the PC's, or a
+/// view of the whole copy in the title texture's format when the title
+/// gave none; for a resource with no copy, a null view of the description
+/// when it names a format and a dimension. None for anything else, a
+/// format no view of the copy takes, a copy made without targets of the
+/// kind, or a description that cannot fit it (each said once), or rings
+/// the card refused.
 ///
 /// # Safety
 ///
@@ -224,6 +413,28 @@ pub unsafe fn target_view(host: &Host, record: &TargetRecord) -> Option<Target> 
         return None;
     };
     words[0] = format;
+    if let Some(copy) = &copy {
+        let kind = if depth {
+            copies::DEPTH_STENCIL
+        } else {
+            copies::RENDER_TARGET
+        };
+        let shape = Shape::of(copy.texture());
+        let fitted = if copy.flags() & kind == 0 {
+            None
+        } else if described {
+            fit(words, shape, depth)
+        } else {
+            whole(format, shape, depth)
+        };
+        let Some(fitted) = fitted else {
+            if !UNFIT_SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "d3d12", dimension = words[1], flags = copy.flags(), ?shape, depth, "a target view that does not fit its copy is left out");
+            }
+            return None;
+        };
+        words = fitted;
+    }
     let rings = rings(host)?;
     let texture: Option<&ID3D12Resource> = copy.as_ref().map(|copy| copy.texture());
     let device = host.device();
