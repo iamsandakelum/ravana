@@ -47,6 +47,8 @@ mod float;
 #[cfg(test)]
 mod float_tests;
 mod flow;
+#[cfg(test)]
+mod flow_tests;
 mod format;
 #[cfg(test)]
 mod format_tests;
