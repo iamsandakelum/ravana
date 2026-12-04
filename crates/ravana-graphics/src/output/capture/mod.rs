@@ -86,7 +86,7 @@ pub fn wanted(number: u64) -> bool {
 
 /// Notes that the title presented frame `number` after `draws` draws:
 /// with `RAVANA_CAPTURE_WORLD=n`, the frame after every n-th frame of at
-/// least [`WORLD_DRAWS`] is kept, up to [`MOST_WORLD`] of them, whatever
+/// least `WORLD_DRAWS` draws is kept, up to `MOST_WORLD` of them, whatever
 /// number the world starts at.
 pub fn presented(number: u64, draws: u64) {
     let every = count(&WORLD);

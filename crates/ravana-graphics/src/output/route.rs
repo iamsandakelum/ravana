@@ -67,7 +67,7 @@ pub struct Route {
 
 impl Route {
     /// The display frames of `showing` go to, looked at again at the first
-    /// present and every [`LOOK_EVERY`] after; `None` until one is found.
+    /// present and every `LOOK_EVERY` after; `None` until one is found.
     pub fn screen(&mut self, showing: Showing<'_>) -> Option<&Display> {
         self.since += 1;
         if self.screen.is_none() || self.since >= LOOK_EVERY {
