@@ -284,13 +284,33 @@ impl Attempt<'_> {
             None => made,
             Some(guard) => {
                 let old = self.kept(op, register);
-                self.select(guard, made, old)
+                self.under_guard(guard, made, old)
             }
         };
         for &(written, value) in &op.writes {
             if written == register {
                 self.set(value, Form::Number(made));
             }
+        }
+    }
+
+    /// `made` in the lanes `guard` holds in, `old` in the others. Where
+    /// `made` is a float result's bits the choice is made between floats,
+    /// the old dword read as one, so that its float form is the choice and
+    /// a float reader takes it without converting it back.
+    fn under_guard(
+        &mut self,
+        guard: dxil::Value,
+        made: dxil::Value,
+        old: dxil::Value,
+    ) -> dxil::Value {
+        match self.out.module.bitcast_of(made) {
+            Some(float) if self.out.module.type_of(float) == self.out.types.float => {
+                let old = self.float_of(old);
+                let choice = self.select(guard, float, old);
+                self.bits_of(choice)
+            }
+            _ => self.select(guard, made, old),
         }
     }
 
