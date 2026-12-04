@@ -2,8 +2,8 @@
 //! copies, the host words and the PC list: user data first, then root
 //! constant buffer views as root views, root shader-resource and
 //! unordered-access views as tables of one view or, direct, as root
-//! views; Ravana's own slots left to the memory-by-address work; a table
-//! with no free slot drops the call.
+//! views; a stage reading Ravana's own slots, or a table with no free
+//! slot, drops the call.
 
 use std::sync::Arc;
 
@@ -44,6 +44,8 @@ impl Heaps for Slots {
         None
     }
 
+    fn ready(&mut self, _handle: u64, _dword: u32, _stores: bool) {}
+
     fn one_view(&mut self, address: Option<u64>, writes: bool) -> Option<u64> {
         self.free = self.free.checked_sub(1)?;
         self.given.push((address, writes));
@@ -55,8 +57,14 @@ impl Heaps for Slots {
 /// `0x7000_0000`.
 struct One;
 
+impl Copies for Slots {
+    fn find(&mut self, address: u64, length: u64) -> Option<(u64, u64)> {
+        One.find(address, length)
+    }
+}
+
 impl Copies for One {
-    fn find(&self, address: u64, _length: u64) -> Option<(u64, u64)> {
+    fn find(&mut self, address: u64, _length: u64) -> Option<(u64, u64)> {
         (0x1000..0x9000)
             .contains(&address)
             .then(|| (0x7000_0000 + address - 0x1000, 0x9000 - address))
@@ -174,13 +182,14 @@ fn roots() -> Vec<Root> {
 }
 
 /// User data, then the constant buffer as a root view, the buffers to read
-/// and write as one-view tables in order, the faults slot left alone.
+/// and write as one-view tables in order; a stage reading title memory by
+/// address drops the call until that is bound.
 #[test]
 fn binds_a_stage() {
     let stage = stage(
         vec![view(2, 1, false)],
         vec![view(3, 2, true)],
-        vec![view(253, 3, false), view(4, 4, true)],
+        vec![view(4, 4, true)],
     );
     let roots = roots();
     let inputs = Inputs {
@@ -198,7 +207,7 @@ fn binds_a_stage() {
         &stage,
         &inputs,
         [None, None],
-        (&mut heaps, &One, &Zero),
+        (&mut heaps, &Zero),
         &mut kept
     ));
     assert_eq!(
@@ -236,6 +245,15 @@ fn binds_a_stage() {
         ]
     );
     assert_eq!(heaps.given, [(Some(0x3010), false), (Some(0xA000), true)]);
+    let reads_memory = self::stage(Vec::new(), vec![view(254, 2, false)], Vec::new());
+    let mut kept = Kept::default();
+    assert!(!bind_stage(
+        &reads_memory,
+        &inputs,
+        [None, None],
+        (&mut heaps, &Zero),
+        &mut kept
+    ));
 }
 
 /// Direct, root views bind as root views where a copy holds them and are
@@ -264,7 +282,7 @@ fn binds_direct_views_and_drops_without_slots() {
         &stage,
         &direct,
         [None, None],
-        (&mut heaps, &One, &Zero),
+        (&mut heaps, &Zero),
         &mut kept
     ));
     assert_eq!(
@@ -287,7 +305,7 @@ fn binds_direct_views_and_drops_without_slots() {
         &stage,
         &tabled,
         [None, None],
-        (&mut heaps, &One, &Zero),
+        (&mut heaps, &Zero),
         &mut kept
     ));
 }
@@ -302,11 +320,11 @@ fn prepares_draws() {
     state.vertex_buffers[2] = [0x4000, 0, 0x100, 32];
     state.index_buffer = [0x6000, 0, 0x40, 42];
     let mut kept = Kept::default();
-    assert!(prepare_draw(0b101, &state, true, &One, &mut kept));
+    assert!(prepare_draw(0b101, &state, true, &mut One, &mut kept));
     assert_eq!(kept.1, [0x7000_1000, 0, 0x7000_3000]);
     assert_eq!(kept.2, Some(0x7000_5000));
     state.index_buffer = [0xA000, 0, 0x40, 42];
     let mut kept = Kept::default();
-    assert!(!prepare_draw(0b101, &state, true, &One, &mut kept));
-    assert!(prepare_draw(0b101, &state, false, &One, &mut kept));
+    assert!(!prepare_draw(0b101, &state, true, &mut One, &mut kept));
+    assert!(prepare_draw(0b101, &state, false, &mut One, &mut kept));
 }
