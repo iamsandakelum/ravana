@@ -574,6 +574,43 @@ fn room_lines() {
     assert!(room_at(13_722 << 20, 0, None));
 }
 
+/// Spec 07 3.13's room accounting with figures of our own: with no line
+/// known every copy is taken; read at 6 GiB in use under a 7 GiB line,
+/// a copy of 512 MiB is taken and one of 600 MiB is not, the room left
+/// shrinking with what was taken; copies of 500 and 12 MiB fill it to the
+/// line, leaving no room; a copy made whatever the room is still counted;
+/// and a new reading of 5 GiB in use gives room back, a copy of 1 GiB
+/// taken again. The PC is short of memory at 3 GiB physical or 4 GiB
+/// commit and no longer only at 5 and 6 GiB, holding its state between;
+/// copies in the PC's memory are kept under three quarters of its budget.
+#[test]
+fn room_accounts() {
+    use crate::resource::room::{Account, pc_line, short_after};
+    let gib = 1_u64 << 30;
+    let mib = 1_u64 << 20;
+    let account = Account::new();
+    assert!(account.take(64 * gib) && account.has_room());
+    account.read(6 * gib, 7 * gib);
+    assert_eq!(account.in_use(), 6 * gib);
+    assert!(account.take(512 * mib));
+    assert!(!account.take(600 * mib));
+    assert_eq!(account.in_use(), 6 * gib + 512 * mib);
+    assert!(account.take(500 * mib) && account.has_room());
+    assert!(account.take(12 * mib));
+    assert!(!account.has_room() && !account.take(1));
+    account.count(256 * mib);
+    assert_eq!(account.in_use(), 7 * gib + 256 * mib);
+    account.read(5 * gib, 7 * gib);
+    assert!(account.has_room() && account.take(gib));
+    assert!(short_after(false, 3 * gib, 20 * gib));
+    assert!(short_after(false, 10 * gib, 4 * gib));
+    assert!(!short_after(false, 4 * gib, 5 * gib));
+    assert!(short_after(true, 4 * gib, 5 * gib));
+    assert!(!short_after(true, 5 * gib, 6 * gib));
+    assert_eq!(pc_line(16 * gib), 12 * gib);
+    assert_eq!(pc_line(0), 0);
+}
+
 /// Spec 07 3.14's sweep terms on an 8 GiB card: ten minutes and no cap
 /// well under the line, five seconds down to five steps under it near the
 /// line, a second and a half above it, five seconds and no cap without a
