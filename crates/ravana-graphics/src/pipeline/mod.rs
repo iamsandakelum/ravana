@@ -18,6 +18,7 @@ use windows::core::{GUID, Interface};
 
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, Table, unwritten_slots};
 
+pub mod admission;
 pub mod book;
 pub mod build_queue;
 pub mod history;

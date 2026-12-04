@@ -2,7 +2,10 @@
 //! lists: passes over the screen a draw asked for, other records a draw
 //! asked for, records started early, and early ones known to be slow. A
 //! promotion from early to asked for leaves the early entry behind, to be
-//! dropped when popped. Workers start at the first use: a general worker
+//! dropped when popped. A worker starts making a record only while the
+//! PC's free commit has room for it beside the makings running, as
+//! [`super::admission`] keeps it, and never refuses one for want of room.
+//! Workers start at the first use: a general worker
 //! takes a screen pass first, then a record asked for, then an early one,
 //! then a slow one while fewer than a quarter of the workers make slow
 //! ones; two more workers take screen passes only, so passes the title
@@ -444,8 +447,13 @@ fn work(screens_only: bool, slow_limit: usize) {
     loop {
         let record = QUEUE.next(screens_only, slow_limit);
         let result = record.result().cloned().unwrap_or_else(|| {
+            let ticket = super::admission::admit();
+            if let Some(made) = record.result() {
+                return made.clone();
+            }
             let started = Instant::now();
             let made = host_build::make(&record);
+            super::admission::end(ticket);
             let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             super::history::note_made(&record.key_hex(), ms);
             made
