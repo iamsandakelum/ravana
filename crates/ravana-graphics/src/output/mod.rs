@@ -1,8 +1,9 @@
 //! The picture on the display (spec 03 3.16, spec 04 3.11, PLAN step
 //! D10): where a picture goes on the screen, the formats it is shown in,
 //! the displays and how frames are paced to them, what each present does,
-//! the presenter and its swap chain, the composer drawing planes, the frame
-//! meter and the window's caption that follows it.
+//! the presenter and its swap chain, the composer drawing planes, Ravana's
+//! logo on the start screen, the frame meter and the window's caption that
+//! follows it.
 
 pub mod caption;
 pub mod composer;
@@ -10,10 +11,17 @@ pub mod display;
 pub mod draw;
 pub mod fit;
 pub mod formats;
+mod logo;
 pub mod meter;
 pub mod pacing;
 pub mod plan;
 pub mod present;
+
+/// Tells the logo on the start screen that the title took a press of A,
+/// which leaves that screen.
+pub fn start_screen_left() {
+    logo::pressed();
+}
 
 #[cfg(test)]
 mod tests;

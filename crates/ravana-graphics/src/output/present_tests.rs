@@ -3,6 +3,7 @@
 //! picture of no format the flip model shows left unshown.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
@@ -102,14 +103,15 @@ fn picture(host: &Host, size: (u32, u32), format: u32) -> Picture {
         },
         format,
         view: Some(format),
+        frame: None,
     }
 }
 
 /// Spec 04 3.11.2 and 3.11.3 on the card: the first present makes the
-/// swap chain at the window's client size in the picture's family; a
-/// larger window resizes it, and so does a picture of another family; a
-/// picture of a format no back buffer shows is not shown and changes
-/// nothing.
+/// swap chain at the window's client size in the picture's family, and the
+/// logo's look finds a black picture is not the start screen; a larger
+/// window resizes it, and so does a picture of another family; a picture
+/// of a format no back buffer shows is not shown and changes nothing.
 #[test]
 fn presents_into_the_window() {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -121,6 +123,11 @@ fn presents_into_the_window() {
     let bytes = picture(host, (64, 48), 28);
     assert!(present::show(&bytes));
     assert_eq!(present::chain(), Some((64, 48, 28)));
+    let looking = Instant::now();
+    while present::logo_found().is_none() && looking.elapsed() < Duration::from_secs(10) {
+        assert!(present::show(&bytes));
+    }
+    assert_eq!(present::logo_found(), Some(false));
     resize(shown, (80, 60));
     assert!(present::show(&bytes));
     assert_eq!(present::chain(), Some((80, 60, 28)));

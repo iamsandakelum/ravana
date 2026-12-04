@@ -6,7 +6,8 @@
 //! runs and waits for, and shows it paced by decision 6.1.4: waiting for
 //! the refresh where the display refreshes a whole number of times a
 //! frame, going out at once within the display's variable refresh range
-//! otherwise. The frame meter counts each present and the launcher's live
+//! otherwise. Ravana's logo is drawn over the start screen's picture while
+//! it shows. The frame meter counts each present and the launcher's live
 //! panel is told of it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,8 +18,9 @@ use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, ID3D12CommandAllocator, ID3D12DescriptorHeap,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_VIEWPORT, ID3D12CommandAllocator,
+    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT, DXGI_SAMPLE_DESC,
@@ -36,6 +38,8 @@ use windows::core::Interface;
 use super::composer::Composer;
 use super::display;
 use super::draw::{self, Shown, Target};
+use super::fit::Place;
+use super::logo::Splash;
 use super::meter::{self, Meter};
 use super::pacing::{Pacing, pacing};
 use super::plan::{self, Given, Overlay, Path, Plan, plan};
@@ -83,6 +87,8 @@ pub struct Picture {
     pub format: u32,
     /// Its view format, when it can be drawn.
     pub view: Option<u32>,
+    /// The title's frame it shows, when known.
+    pub frame: Option<u64>,
 }
 
 /// The swap chain and what drawing into it takes.
@@ -120,6 +126,8 @@ struct Presenter {
     last: Option<Instant>,
     /// The composer for the swap chain's format, once made.
     composer: Option<Composer>,
+    /// Ravana's logo on the start screen, until it is over.
+    splash: Option<Splash>,
 }
 
 /// The client size of `window`, an address; none while it has no area.
@@ -243,6 +251,7 @@ impl Presenter {
             rate: FIRST_RATE,
             last: None,
             composer: None,
+            splash: Splash::new(host.device(), usize::try_from(BUFFERS).unwrap_or(0)),
         };
         presenter.make_views(host)?;
         tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is made");
@@ -316,6 +325,7 @@ impl Presenter {
             return false;
         };
         self.presents += 1;
+        self.before_logo(index, picture.frame);
         let target = Target {
             resource: &back,
             view: self.view(index),
@@ -340,6 +350,7 @@ impl Presenter {
                 }
             }
         }
+        self.record_logo(index, &back, planned.place);
         draw::finish(&self.list, target);
         if unsafe { self.list.Close() }.is_err() {
             return false;
@@ -354,6 +365,51 @@ impl Presenter {
         self.present();
         self.count();
         true
+    }
+
+    /// Lets the logo on the start screen read what buffer `index`'s last
+    /// frame found and free what the card is done with, every earlier
+    /// present's list being done, before the buffer is recorded again for
+    /// the title's frame `frame`; the logo goes once it is over.
+    fn before_logo(&mut self, index: u32, frame: Option<u64>) {
+        let Some(splash) = self.splash.as_mut() else {
+            return;
+        };
+        let done = self.presents.saturating_sub(1);
+        if !splash.before(usize::try_from(index).unwrap_or(0), done, frame) {
+            self.splash = None;
+        }
+    }
+
+    /// Records the logo over the picture drawn into `back`, buffer `index`,
+    /// at `place`, while it lasts: the buffer drawable for it, then a copy
+    /// destination again.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "window sizes are far below 2^24"
+    )]
+    fn record_logo(&mut self, index: u32, back: &ID3D12Resource, place: Place) {
+        let Some(splash) = self.splash.as_mut() else {
+            return;
+        };
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: place.left as f32,
+            TopLeftY: place.top as f32,
+            Width: place.width as f32,
+            Height: place.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let (copied, drawn) = (
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
+        let buffer = (usize::try_from(index).unwrap_or(0), back, self.format);
+        let into = draw::transition(back, copied, drawn);
+        let back_again = draw::transition(back, drawn, copied);
+        unsafe { self.list.ResourceBarrier(&[into]) };
+        splash.record(&self.list, buffer, &viewport, self.presents);
+        unsafe { self.list.ResourceBarrier(&[back_again]) };
     }
 
     /// Chooses how frames go to the display containing the window, and
@@ -443,6 +499,19 @@ pub fn chain() -> Option<(u32, u32, u32)> {
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .map(|made| (made.size.0, made.size.1, made.format))
+}
+
+/// Whether the logo's look last found the start screen in the swap
+/// chain's buffers, once it read a verdict and while the logo lasts.
+#[cfg(test)]
+pub(super) fn logo_found() -> Option<bool> {
+    PRESENTER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()?
+        .splash
+        .as_ref()?
+        .found()
 }
 
 /// Shows `picture`, the title's frame; whether it was shown. The first

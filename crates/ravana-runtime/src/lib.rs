@@ -182,6 +182,20 @@ fn install_handlers(home: &Path) {
     });
 }
 
+/// Tells the presenter and the input system of the title's window.
+fn window_made(window: usize) {
+    ravana_graphics::output::present::use_window(window);
+    ravana_input::use_window(window);
+}
+
+/// Tells the logo on the start screen of each press of A the title takes,
+/// which leaves that screen.
+fn left_start_screen(buttons: u32) {
+    if buttons & ravana_input::pad::A != 0 {
+        ravana_graphics::output::start_screen_left();
+    }
+}
+
 /// The folder the prepared executable was started from, where the
 /// launcher prepares the title's libraries too.
 ///
@@ -245,8 +259,9 @@ fn bootstrap() -> Result<u32, String> {
     mount(&game, &home)?;
     install_handlers(&home);
     lifecycle::watch_console();
-    window::on_window(ravana_input::use_window);
+    window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
+    ravana_input::on_press(left_start_screen);
     let places = Places {
         game: game.clone(),
         images: images_folder()?,
