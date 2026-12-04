@@ -21,6 +21,7 @@ mod pacing;
 mod pages;
 mod pipeline;
 mod queue;
+mod removal;
 mod resource;
 mod rounds;
 mod steps;
