@@ -263,6 +263,9 @@ pub(super) struct Attempt<'a> {
     /// What a lane read after a whole-wave section takes of a lane that
     /// holds a reduction over the wave, by the read's site.
     pub(super) section_reads: FastMap<Site, Form>,
+    /// Whether each whole-wave section, by its start, is a minimum
+    /// waterfall's minimum, once asked.
+    pub(super) minima: FastMap<Site, bool>,
     /// The table entries a `glc` dword load reads a view for writing
     /// through, whose raw accesses for writing are globally coherent.
     pub(super) coherent: Vec<(Base, u32)>,
@@ -387,6 +390,7 @@ impl<'a> Attempt<'a> {
             regions: OnceCell::new(),
             group_alike: OnceCell::new(),
             section_reads: FastMap::default(),
+            minima: FastMap::default(),
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],

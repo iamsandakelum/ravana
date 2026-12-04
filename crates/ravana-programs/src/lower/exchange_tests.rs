@@ -259,6 +259,13 @@ fn ran_words(words: &[u32]) -> Vec<Vec<u32>> {
 /// them.
 fn ran_on(words: &[u32], gpus: Vec<Gpu>) -> Vec<Vec<u32>> {
     let mesh = validated_stage(&mesh_program(words), &mesh_signatures());
+    ran_container(&mesh.finished.container, gpus)
+}
+
+/// The dword each thread stores, 0 where it stores none, when the mesh
+/// program `container` runs in [`GROUPS`] groups, as each of `gpus` gives
+/// them.
+fn ran_container(container: &[u8], gpus: Vec<Gpu>) -> Vec<Vec<u32>> {
     let pixel = quiet_pixel();
     let parameters = [
         Root::Constants {
@@ -276,7 +283,7 @@ fn ran_on(words: &[u32], gpus: Vec<Gpu>) -> Vec<Vec<u32>> {
         .map(|mut gpu| {
             let program = GraphicsProgram::mesh(
                 &gpu,
-                &signed(&mesh.finished.container),
+                &signed(container),
                 &signed(&pixel.finished.container),
                 &parameters,
                 false,
@@ -300,6 +307,28 @@ fn ran_on(words: &[u32], gpus: Vec<Gpu>) -> Vec<Vec<u32>> {
 /// console wave.
 const fn first_of(thread: u32) -> u32 {
     thread & !63
+}
+
+/// Asserts that every thread of [`GROUPS`] groups of the mesh program
+/// `container` stores what `expected` gives it on each GPU whose waves
+/// have 32 lanes, naming the GPU and the first threads that do not.
+fn stores_as(container: &[u8], expected: impl Fn(u32) -> u32) {
+    for (gpu, dwords) in ran_container(container, gpus_of_wave(32))
+        .into_iter()
+        .enumerate()
+    {
+        let wrong: Vec<(u32, u32, u32)> = (0..)
+            .zip(&dwords)
+            .filter(|&(thread, &got)| got != expected(thread))
+            .map(|(thread, &got)| (thread, got, expected(thread)))
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "GPU {gpu}: {} threads wrong, (thread, got, expected) {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(12)]
+        );
+    }
 }
 
 /// The words of a branch the lanes below [`BELOW`] take, putting their
@@ -718,4 +747,175 @@ fn takes_first_lanes_in_a_branch_on_a_first_lane_from_the_host_wave() {
     let words = framed(&on_a_first_lane(&inside));
     let output = validated_stage(&mesh_program(&words), &mesh_signatures());
     assert_eq!(output.finished.inexact, [MESH_FIRST_LANE]);
+}
+
+/// The VGPR holding a waterfall lane's first key.
+const FIRST_KEY: u32 = 9;
+
+/// The VGPR holding the place of a waterfall lane's next key.
+const NEXT: u32 = 13;
+
+/// The VGPR a waterfall lane's work adds up in.
+const SUM: u32 = 14;
+
+/// The VGPR holding how many keys a waterfall lane walks.
+const KEYS: u32 = 15;
+
+/// The VGPR holding a waterfall lane's key this round.
+const KEY: u32 = 19;
+
+/// The SGPR pair holding the waterfall lanes still waiting.
+const WAITING: u32 = 28;
+
+/// The SGPR pair a waterfall round keeps `EXEC` in while it takes the
+/// lanes whose key is the minimum.
+const ROUND: u32 = 26;
+
+/// The SGPR pair holding `EXEC` before the waterfall.
+const BEFORE: u32 = 36;
+
+/// The SGPR a waterfall round's minimum is read into.
+const MINIMUM: u32 = 34;
+
+/// The SGPR a waterfall round's work makes its scalar in.
+const SCALAR: u32 = 35;
+
+/// What a waterfall does besides its work, to break what makes it run per
+/// host wave as on the console.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Breaking {
+    /// Nothing.
+    Nothing,
+    /// Every waiting lane adds 1 to its sum each round, so that the sum
+    /// counts the rounds.
+    EveryRound,
+    /// The last round's minimum is stored after the waterfall.
+    Minimum,
+}
+
+/// The words of a minimum waterfall: lane `l` of the console wave walks the
+/// keys from `l & 1` up by 4, `(l & 3) + 1` of them; each round takes the
+/// minimum of the waiting lanes' keys, leaves when it is all ones, and in
+/// the lanes whose key it is adds twice it plus one to their sum, from a
+/// scalar made of it, and moves them to their next key, those left without
+/// one no longer waiting; the waterfall ends when no lane waits, and every
+/// thread then stores its sum, or what `breaking` says.
+fn waterfall(breaking: Breaking) -> Vec<u32> {
+    let mut round = vec![
+        vop2("v_lshlrev_b32", KEY, int(2), NEXT),
+        vop2("v_add_nc_u32", KEY, vgpr(FIRST_KEY), KEY),
+    ];
+    if breaking == Breaking::EveryRound {
+        round.push(vop2("v_add_nc_u32", SUM, int(1), SUM));
+    }
+    round.extend(reduction("v_min_u32", KEY, u32::MAX, MINIMUM));
+    round.push(sopc("s_cmp_eq_u32", MINIMUM, MINUS_ONE));
+    let matched = [
+        sop2("s_lshl_b32", SCALAR, MINIMUM, int(1)),
+        sop2("s_add_u32", SCALAR, SCALAR, int(1)),
+        vop2("v_add_nc_u32", SUM, SCALAR, SUM),
+        vop2("v_add_nc_u32", NEXT, int(1), NEXT),
+    ];
+    let taking = [
+        sop1("s_mov_b64", ROUND, EXEC_LOW),
+        vopc("v_cmpx_eq_u32", MINIMUM, KEY),
+        sopp("s_cbranch_execz", i16::try_from(matched.len()).unwrap()),
+    ];
+    let next = [
+        sop1("s_mov_b64", EXEC_LOW, ROUND),
+        vopc("v_cmpx_le_u32", vgpr(KEYS), NEXT),
+        sop2("s_andn2_b64", WAITING, WAITING, EXEC_LOW),
+        sop1("s_mov_b64", EXEC_LOW, WAITING),
+    ];
+    let to_end = taking.len() + matched.len() + next.len() + 1;
+    let mut body = round;
+    body.push(sopp("s_cbranch_scc1", i16::try_from(to_end).unwrap()));
+    body.extend(taking);
+    body.extend(matched);
+    body.extend(next);
+    body.push(sopp(
+        "s_cbranch_execnz",
+        -i16::try_from(body.len() + 1).unwrap(),
+    ));
+    let stored = if breaking == Breaking::Minimum {
+        vop1("v_mov_b32", STORED, MINIMUM)
+    } else {
+        vop1("v_mov_b32", STORED, vgpr(SUM))
+    };
+    [
+        vec![
+            vop2("v_and_b32", FIRST_KEY, int(1), LANE),
+            vop2("v_and_b32", KEYS, int(3), LANE),
+            vop2("v_add_nc_u32", KEYS, int(1), KEYS),
+            vop1("v_mov_b32", NEXT, int(0)),
+            vop1("v_mov_b32", SUM, int(0)),
+            sop1("s_mov_b64", BEFORE, EXEC_LOW),
+            sop1("s_mov_b64", WAITING, EXEC_LOW),
+        ],
+        body,
+        vec![sop1("s_mov_b64", EXEC_LOW, BEFORE), stored],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat()
+}
+
+/// What each lane of a console wave of 64 sums in [`waterfall`], by lane,
+/// run as the console runs it: each round over the waiting lanes of the
+/// whole wave, the minimum of their keys taken and twice it plus one added
+/// to the sums of the lanes holding it, which move on.
+fn waterfall_sums() -> Vec<u32> {
+    let lanes = 64_usize;
+    let first = |lane: usize| u32::try_from(lane & 1).unwrap();
+    let keys = |lane: usize| u32::try_from((lane & 3) + 1).unwrap();
+    let mut next = vec![0_u32; lanes];
+    let mut sum = vec![0_u32; lanes];
+    let mut waiting = vec![true; lanes];
+    while waiting.contains(&true) {
+        let key: Vec<u32> = (0..lanes)
+            .map(|lane| first(lane) + 4 * next[lane])
+            .collect();
+        let minimum = (0..lanes)
+            .filter(|&lane| waiting[lane])
+            .map(|lane| key[lane])
+            .min()
+            .unwrap();
+        for lane in 0..lanes {
+            if waiting[lane] && key[lane] == minimum {
+                sum[lane] += 2 * minimum + 1;
+                next[lane] += 1;
+                waiting[lane] = next[lane] < keys(lane);
+            }
+        }
+    }
+    sum
+}
+
+/// Spec 11 3.14.8 for mesh programs: a minimum waterfall in a loop the
+/// group may not run alike takes each round's minimum over the host wave,
+/// with no meeting and named exact, and every thread on the card stores
+/// the sum a console wave of 64 running the same program gives its lane.
+#[test]
+fn takes_mesh_waterfall_minima_per_host_wave() {
+    let output = validated_stage(
+        &mesh_program(&framed(&waterfall(Breaking::Nothing))),
+        &mesh_signatures(),
+    );
+    assert_eq!(output.finished.inexact, [] as [&str; 0]);
+    let sums = waterfall_sums();
+    stores_as(&output.finished.container, |thread| {
+        sums[usize::try_from(thread % 64).unwrap()]
+    });
+}
+
+/// Spec 11 3.14.8 for mesh programs: a waterfall whose waiting lanes add
+/// to their sums every round, so that the sums count the rounds, or whose
+/// last minimum is stored after it, is no minimum waterfall, and its
+/// minimum is refused as one where not every lane runs.
+#[test]
+fn refuses_mesh_waterfalls_that_count_rounds_or_keep_the_minimum() {
+    for breaking in [Breaking::EveryRound, Breaking::Minimum] {
+        let words = framed(&waterfall(breaking));
+        let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
+        assert_eq!(refusal.reason, "a wave reduction where not every lane runs");
+    }
 }

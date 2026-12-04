@@ -1622,7 +1622,9 @@ impl Attempt<'_> {
     /// wave's, in the section starting at `at`: as it is unless a console
     /// wave of 64 runs as two host waves that exchange, which then exchange
     /// their halves' and combine them. A mesh program's console wave of 64
-    /// exchanges its halves' at a meeting of the two on their own.
+    /// exchanges its halves' at a meeting of the two on their own, or where
+    /// every thread of the group may not run alike takes its host wave's
+    /// own unsigned minimum where that is a minimum waterfall's.
     ///
     /// # Errors
     ///
@@ -1641,6 +1643,9 @@ impl Attempt<'_> {
                 return Ok(mine);
             }
             if !self.group_runs_alike(at.block) {
+                if reduction == Reduction::MinU && self.proven_minimum(at) {
+                    return Ok(mine);
+                }
                 return Err(WHERE_NOT_EVERY);
             }
             let [lower, upper] = self.mesh_halves(mine).ok_or(WHERE_NOT_EVERY)?;
