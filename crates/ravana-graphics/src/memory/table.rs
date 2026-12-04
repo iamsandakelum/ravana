@@ -78,7 +78,8 @@ fn holder(buffers: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
         .range(..=(address, usize::MAX))
         .rev()
         .take(LOOK_BACK)
-        .find(|(_, entry)| entry.end >= end)
+        .filter(|(_, entry)| entry.end >= end)
+        .min_by_key(|((start, _), entry)| entry.end - start)
         .map(|(&key, _)| key)
 }
 
