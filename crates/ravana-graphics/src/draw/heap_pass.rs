@@ -33,13 +33,13 @@ use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 
-use super::backlog::{Backlog, Print, Shadow, Verdict, serve};
+use super::backlog::{Backlog, Due, Print, Shadow, Verdict, serve};
 use super::footprints::{Footprints, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
 use super::{away, notices};
 use crate::descriptor::VIEWS;
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
-use crate::descriptor::pc::{null_slot, rebuild_slot};
+use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::view_at;
 use crate::host::Host;
@@ -529,6 +529,81 @@ pub struct Served {
     pub bytes: u64,
 }
 
+/// The due slots of the heap that keeps `state` in `frame`, at most 4,096,
+/// 65,536 while `baking`: the memory notices taken into its backlog first,
+/// spec 05 3.19, then with `room` the slots held back for room made due,
+/// then its scan in the backlog's order.
+fn due_slots(state: &HeapState, frame: u64, baking: bool, room: bool) -> Vec<Due> {
+    let most = if baking { MOST_DUE_BAKING } else { MOST_DUE };
+    let noticed = notices::take(&state.footprints(), &state.stamps, frame, baking);
+    let scan = {
+        let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        notices::queue(&mut backlog, &noticed, frame);
+        if room && state.shadow.any_held() {
+            backlog.room(frame);
+        }
+        backlog.scan(frame)
+    };
+    serve(scan, most)
+}
+
+/// What becomes of the due `slot` of `pc`, the PC side of the title heap at
+/// `heap`, in `frame` while the memory of the placed texture its `view`
+/// shows is away, spec 05 3.21: looked at again 4 frames on, its print
+/// kept, until its wait has passed, then made null on `host` and done.
+/// None while the memory is there, which ends its wait, or for another
+/// view.
+fn away_verdict(
+    host: &Host,
+    pc: &PcHeap,
+    heap: usize,
+    slot: &Due,
+    view: Option<&TitleView>,
+    frame: u64,
+) -> Option<Verdict> {
+    let address = view.and_then(placed_at)?;
+    if ravana_sys::vm::readable(address, 1) {
+        away::back(heap, slot.slot);
+        return None;
+    }
+    if away::gone(heap, slot.slot, pc.built_key(slot.slot), Instant::now()) {
+        null_slot(host, pc, slot.slot);
+        return Some(Verdict::Finished);
+    }
+    Some(Verdict::Fingerprinted {
+        due: frame + AWAY_LOOK,
+        print: slot.print.unwrap_or_default(),
+    })
+}
+
+/// Whether the title texture at `resource` has its copy already.
+///
+/// # Safety
+///
+/// `resource` is a live object.
+unsafe fn has_copy(resource: usize) -> bool {
+    unsafe { copies::copy_of(resource, Ask::Peek) }.is_some()
+}
+
+/// The verdict on a slot made for a draw in `frame`, whose `print` says how
+/// often it was looked at: looked at again at 4, 12, 40, 120 and 400
+/// frames, then done.
+fn looked(print: Option<Print>, frame: u64) -> Verdict {
+    let looks = print.map_or(0, |print| print.looks);
+    usize::try_from(looks)
+        .ok()
+        .and_then(|looks| LOOKS.get(looks))
+        .map_or(Verdict::Finished, |&wait| Verdict::Fingerprinted {
+            due: frame + wait,
+            print: Print {
+                digest: 1,
+                looks: looks + 1,
+                uploaded: frame,
+                ..Print::default()
+            },
+        })
+}
+
 /// The texture pass over the title view heap at `heap` on `list`, spec 06
 /// 3.20 at its plainest: the due slots in the backlog's order, at most
 /// 4,096, 65,536 for a bake, each made for a draw, its texture's upload
@@ -569,22 +644,12 @@ pub unsafe fn texture_pass(
     };
     let frame = crate::frames_begun();
     let baking = budget.bake || BAKING.load(Ordering::Relaxed);
-    let most = if baking { MOST_DUE_BAKING } else { MOST_DUE };
-    let noticed = notices::take(&state.footprints(), &state.stamps, frame, baking);
     let hold = hold_back(since_last_pass());
     let mut room = room_for_copies();
     if !room && NO_ROOM.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::info!(target: "d3d12", "no room for more copies of the title's textures: the texture pass holds slots back until there is");
     }
-    let scan = {
-        let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
-        notices::queue(&mut backlog, &noticed, frame);
-        if room && state.shadow.any_held() {
-            backlog.room(frame);
-        }
-        backlog.scan(frame)
-    };
-    let due = serve(scan, most);
+    let due = due_slots(&state, frame, baking, room);
     let deadline = Instant::now() + Duration::from_millis(u64::from(budget.milliseconds));
     let mut served = Served {
         ran: true,
@@ -619,51 +684,28 @@ pub unsafe fn texture_pass(
             told.push((slot.slot, slot.write, Verdict::Finished));
             continue;
         };
-        if let Some(address) = view.as_ref().and_then(placed_at) {
-            if !ravana_sys::vm::readable(address, 1) {
-                let verdict =
-                    if away::gone(heap, slot.slot, pc.built_key(slot.slot), Instant::now()) {
-                        null_slot(host, &pc, slot.slot);
-                        Verdict::Finished
-                    } else {
-                        Verdict::Fingerprinted {
-                            due: frame + AWAY_LOOK,
-                            print: slot.print.unwrap_or_default(),
-                        }
-                    };
-                told.push((slot.slot, slot.write, verdict));
-                continue;
-            }
-            away::back(heap, slot.slot);
+        if let Some(verdict) = away_verdict(host, &pc, heap, slot, view.as_ref(), frame) {
+            told.push((slot.slot, slot.write, verdict));
+            continue;
         }
-        if !room {
-            let has_copy = unsafe { copies::copy_of(resource, Ask::Peek) }.is_some();
-            if refused(room, has_copy, REUPLOAD_WHEN_FULL.on()) {
-                refusals += 1;
-                if held_back {
-                    told.push((slot.slot, slot.write, Verdict::NoRoom { due: frame + hold }));
-                }
-                continue;
+        if !room
+            && refused(
+                false,
+                unsafe { has_copy(resource) },
+                REUPLOAD_WHEN_FULL.on(),
+            )
+        {
+            refusals += 1;
+            if held_back {
+                told.push((slot.slot, slot.write, Verdict::NoRoom { due: frame + hold }));
             }
+            continue;
         }
         rebuild_slot(host, &pc, title, slot.slot, true);
         if unsafe { copies::ask_upload(list, resource) } {
             served.bytes += texture_bytes(resource);
         }
-        let looks = slot.print.map_or(0, |print| print.looks);
-        let verdict = usize::try_from(looks)
-            .ok()
-            .and_then(|looks| LOOKS.get(looks))
-            .map_or(Verdict::Finished, |&wait| Verdict::Fingerprinted {
-                due: frame + wait,
-                print: Print {
-                    digest: 1,
-                    looks: looks + 1,
-                    uploaded: frame,
-                    ..Print::default()
-                },
-            });
-        told.push((slot.slot, slot.write, verdict));
+        told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }
     state
         .backlog
