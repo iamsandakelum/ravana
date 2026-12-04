@@ -46,6 +46,9 @@ pub const WHOLE: RECT = RECT {
     bottom: 16_384,
 };
 
+/// The blend factor lists start with.
+pub const DEFAULT_BLEND: [f32; 4] = [1.0; 4];
+
 /// `RAVANA_SCISSOR_TEST`: `full` widens every scissor to the whole
 /// target, to tell geometry that is clipped from geometry never drawn.
 static SCISSOR_TEST: Text = Text::new("RAVANA_SCISSOR_TEST");
@@ -154,13 +157,14 @@ fn apply_scissors(host: &HostList, scissors: &[RECT]) {
     }
 }
 
-/// Sets the blend factor on `host`.
+/// Sets the blend factor on `host`, the default one given in full: the
+/// driver does not take a null factor.
 fn apply_blend(host: &HostList, blend: Blend) {
     let factor = match blend {
-        Blend::Default => None,
-        Blend::Factor(factor) => Some(factor),
+        Blend::Default => DEFAULT_BLEND,
+        Blend::Factor(factor) => factor,
     };
-    unsafe { host.list().OMSetBlendFactor(factor.as_ref()) };
+    unsafe { host.list().OMSetBlendFactor(Some(&factor)) };
 }
 
 /// Sets the stencil reference on `host`.
