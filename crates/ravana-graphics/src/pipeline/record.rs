@@ -64,6 +64,8 @@ pub struct Record {
     screen: bool,
     /// Whether a stage makes the first scene's inputs.
     scene_input: bool,
+    /// Why it is left out by choice, spec 09 3.18; none for one to make.
+    left_out: Option<&'static str>,
     /// Where it stands in the build queue.
     queued: AtomicU8,
     /// Whether a worker took it from the list of slow pipelines.
@@ -104,12 +106,14 @@ impl Record {
             .any(|shader| SCENE_INPUTS.contains(&shader.short.as_str()));
         let mesh = stages.iter().any(|shader| shader.stage == "mesh");
         let screen_pass = state.as_ref().is_some_and(GraphicsState::screen_pass);
+        let left_out = super::left_out::reason(&stages);
         Self {
             key,
             stages,
             state,
             screen: (screen_pass && !mesh) || scene_input,
             scene_input,
+            left_out,
             queued: AtomicU8::new(NOT_QUEUED),
             from_slow: AtomicBool::new(false),
             result: OnceLock::new(),
@@ -162,6 +166,11 @@ impl Record {
     /// Whether a stage makes the first scene's inputs.
     pub const fn scene_input(&self) -> bool {
         self.scene_input
+    }
+
+    /// Why it is left out by choice, spec 09 3.18; none for one to make.
+    pub const fn left_out(&self) -> Option<&'static str> {
+        self.left_out
     }
 
     /// Where it stands in the build queue.

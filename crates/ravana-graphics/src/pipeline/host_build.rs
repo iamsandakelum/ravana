@@ -249,10 +249,13 @@ struct Assembly<'a> {
 ///
 /// # Errors
 ///
-/// Returns why it has none: stages the host does not make, no device,
-/// mesh shaders the card lacks, a stage that does not translate, or the
-/// device's refusal.
+/// Returns why it has none: left out by choice, stages the host does not
+/// make, no device, mesh shaders the card lacks, a stage that does not
+/// translate, or the device's refusal.
 pub fn make(record: &Record) -> Made {
+    if let Some(why) = record.left_out() {
+        return Err(Arc::from(format!("never built, by choice: {why}")));
+    }
     let (shape, first, pixel) = match shape(record.stages()) {
         Ok(shape) => shape,
         Err(reason) => return refused(record, reason),
