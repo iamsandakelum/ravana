@@ -339,6 +339,7 @@ fn narrow_rows_are_staged() {
         copy,
         address: base as u64,
         description,
+        now: false,
     };
     let staged = staged(host, &upload).unwrap();
     assert_eq!(staged.placed[0].Footprint.RowPitch, 256);
@@ -718,6 +719,53 @@ fn carried_uploads_run_next() {
     assert!(carried().is_empty());
     assert!(copy.filled() && copy.uploaded_in() != 0 && shown_yet(&copy));
     drop((copy, upload));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
+    assert_eq!(unsafe { release(texture) }, 0);
+    drop(memory);
+}
+
+/// On the card: asks of one copy's upload in a list merge into one, staged
+/// in its own submission whatever the window has spent once any ask says
+/// so; and an upload given up for good, here for a texture without a
+/// console layout, notes its copy as uploaded, so views show it as it is
+/// once a submission has finished rather than a stand-in for ever.
+#[test]
+fn urgent_and_given_up_uploads() {
+    use crate::resource::copies::{ask_upload_now, shown_yet};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = placed_square(0);
+    let resource = texture.expose_provenance();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(!list.uploads()[0].now);
+    assert!(unsafe { ask_upload_now(&mut list, resource) });
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert_eq!(list.uploads().len(), 1);
+    assert!(list.uploads()[0].now);
+    let mut upload = list.uploads()[0].clone();
+    drop(list);
+    assert_eq!(upload.copy.uploaded_in(), 0);
+    upload.description.layout = 0x200;
+    assert!(staged(host, &upload).is_none());
+    assert_eq!(upload.copy.uploaded_in(), 1);
+    let mut empty = HostList::fresh(host).unwrap();
+    assert!(empty.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: empty,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    assert!(shown_yet(&upload.copy));
+    drop(upload);
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
     assert_eq!(unsafe { release(texture) }, 0);
     drop(memory);

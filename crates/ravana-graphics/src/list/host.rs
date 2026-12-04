@@ -431,15 +431,17 @@ impl HostList {
     }
 
     /// Asks for `upload` to be decided at submission and, when due,
-    /// recorded in the list's lead-in; one for each copy.
+    /// recorded in the list's lead-in; one for each copy, staged in its own
+    /// submission whatever the window has spent when any ask of it says so.
     pub fn ask_upload(&mut self, upload: Upload) {
         let serial = upload.copy.serial();
-        if !self
+        match self
             .uploads
-            .iter()
-            .any(|known| known.copy.serial() == serial)
+            .iter_mut()
+            .find(|known| known.copy.serial() == serial)
         {
-            self.uploads.push(upload);
+            Some(known) => known.now |= upload.now,
+            None => self.uploads.push(upload),
         }
     }
 
