@@ -13,6 +13,7 @@ ravana-audio.workspace = true
 ravana-core.workspace = true
 ravana-formats.workspace = true
 ravana-graphics.workspace = true
+ravana-loader.workspace = true
 ravana-sys.workspace = true
 ravana-watch.workspace = true
 tracing.workspace = true

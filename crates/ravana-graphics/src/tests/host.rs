@@ -517,3 +517,55 @@ fn the_host_device_records_state_barriers_and_queries() {
     assert_eq!(release(fence), 0);
     assert_eq!(release(buffer), 0);
 }
+
+/// Spec 01 3.2 to 3.4 and 3.9 on the card: a buffer object's copy is made
+/// when first asked for, in write-back PC memory the card reads; a
+/// refresh of memory nothing watches takes it whole, and again after the
+/// title writes; memory outside buffer objects is copied in a 4 MiB
+/// window, refreshed where asked.
+#[test]
+fn the_host_device_makes_and_refreshes_copies() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 3 * (64 << 10) + 100;
+    let mut title: Vec<u8> = (0..length)
+        .map(|index| u8::try_from(index * 7 % 251).unwrap_or(0))
+        .collect();
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0001_usize;
+    crate::memory::table::register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start + 16, 32) else {
+        panic!("no copy of a buffer object");
+    };
+    assert_eq!(copy.range(), (start, length as u64));
+    assert!(!copy.is_window());
+    let held = |copy: &crate::memory::copy::Copy, offset: usize, bytes: usize| {
+        let at = std::ptr::with_exposed_provenance::<u8>(copy.buffer().cpu + offset);
+        unsafe { std::slice::from_raw_parts(at, bytes) }.to_vec()
+    };
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    assert_eq!(held(&copy, 0, length), title);
+    title[70_000] = 0xEE;
+    assert_eq!(copy.refresh(start + 69_000, 2_000), 2_000);
+    assert_eq!(held(&copy, 70_000, 1), [0xEE]);
+    let same = crate::memory::table::find(host, start, 1);
+    assert_eq!(same.map(|copy| copy.serial()), Some(copy.serial()));
+    crate::memory::table::unregister(start, object);
+    let outside: Vec<u8> = (0..=255_u8).map(|index| index ^ 0x5A).collect();
+    let address = outside.as_ptr().expose_provenance() as u64;
+    let Some(window) = crate::memory::table::find(host, address, 64) else {
+        panic!("no window");
+    };
+    let (window_start, window_length) = window.range();
+    assert!(window.is_window());
+    assert_eq!(
+        (window_start % (4 << 20), window_length % (4 << 20)),
+        (0, 0)
+    );
+    assert_eq!(window.refresh(address, 64), 64);
+    let offset = usize::try_from(address - window_start).unwrap_or(0);
+    assert_eq!(held(&window, offset, 64), outside[..64]);
+}

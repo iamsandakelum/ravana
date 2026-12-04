@@ -1,0 +1,275 @@
+//! Copies: a PC buffer holding an image of one range of title memory,
+//! bound to shaders in its place. A copy knows, per 64 KiB page, the
+//! stamp of the write-log question after which it last took that page
+//! from title memory, and two whole-range notes, the last range and the
+//! longest range it took whole, which also stand for pages a range holds
+//! only in part. Refreshing a range asks the write log what was written
+//! and takes only the stale pages; memory the log cannot answer for is
+//! not watched, for good, and taken whole every time.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use ravana_core::switches::{Flag, Rule};
+
+use super::factory::Buffer;
+
+/// Whether ranges a copy took whole stand for the pages they hold in
+/// part: `RAVANA_LIGHT_REFRESH`, on unless 0.
+static LIGHT_REFRESH: Flag = Flag::new("RAVANA_LIGHT_REFRESH", Rule::OnUnlessZero);
+
+/// The bytes of a page the write log keeps.
+pub const PAGE: u64 = 64 << 10;
+
+/// The serial numbers given out.
+static SERIALS: AtomicU64 = AtomicU64::new(1);
+
+/// A range a copy took whole: from, to and the stamp it was taken after.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WholeNote {
+    /// The first title address.
+    pub from: u64,
+    /// The title address past the end.
+    pub to: u64,
+    /// The stamp.
+    pub stamp: u64,
+}
+
+impl WholeNote {
+    /// Whether it holds `[from, to)`.
+    const fn holds(&self, from: u64, to: u64) -> bool {
+        self.stamp != 0 && self.from <= from && to <= self.to
+    }
+}
+
+/// What a copy knows of the pages it took.
+#[derive(Debug, Default)]
+pub struct Notes {
+    /// Per page from the one holding the copy's start: the stamp after
+    /// which it was last taken, 0 for never.
+    pub taken: Vec<u64>,
+    /// The last range taken whole.
+    pub last: WholeNote,
+    /// The longest range taken whole.
+    pub longest: WholeNote,
+}
+
+/// A run of stale bytes to take: title addresses, and whether the copy
+/// held them before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    /// The first title address.
+    pub from: u64,
+    /// The title address past the end.
+    pub to: u64,
+    /// Whether the copy held these pages before.
+    pub known: bool,
+}
+
+impl Notes {
+    /// The runs of `[from, to)` that are stale against the write log's
+    /// page stamps `written` (page, stamp) and its answer `now`, for a copy
+    /// starting at `start`: a page is stale when it was never taken or
+    /// written since; stale pages wholly inside the range are noted taken
+    /// at `now`, and with light refresh the whole-range notes become the
+    /// range. Runs join consecutive stale pages of the same knowledge,
+    /// cut to the range.
+    pub fn stale(
+        &mut self,
+        start: u64,
+        (from, to): (u64, u64),
+        written: &[(u64, u64)],
+        now: u64,
+        light: bool,
+    ) -> Vec<Run> {
+        let ranged = if light {
+            [self.last, self.longest]
+                .iter()
+                .filter(|note| note.holds(from, to))
+                .map(|note| note.stamp)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let base = start / PAGE;
+        let mut runs: Vec<Run> = Vec::new();
+        let mut written = written.iter().peekable();
+        for page in from / PAGE..=(to - 1) / PAGE {
+            while written.next_if(|&&(found, _)| found < page).is_some() {}
+            let stamp = written
+                .peek()
+                .filter(|&&&(found, _)| found == page)
+                .map_or(0, |&&(_, stamp)| stamp);
+            let index = usize::try_from(page - base).unwrap_or(usize::MAX);
+            let note = self.taken.get(index).copied().unwrap_or(0);
+            let taken = note.max(ranged);
+            if taken != 0 && stamp <= taken {
+                continue;
+            }
+            let (low, high) = (page * PAGE, (page + 1) * PAGE);
+            if from <= low
+                && high <= to
+                && let Some(slot) = self.taken.get_mut(index)
+            {
+                *slot = now;
+            }
+            let known = taken != 0;
+            let (low, high) = (low.max(from), high.min(to));
+            match runs.last_mut() {
+                Some(run) if run.to == low && run.known == known => run.to = high,
+                _ => runs.push(Run {
+                    from: low,
+                    to: high,
+                    known,
+                }),
+            }
+        }
+        if light {
+            let note = WholeNote {
+                from,
+                to,
+                stamp: now,
+            };
+            self.last = note;
+            if to - from >= self.longest.to - self.longest.from {
+                self.longest = note;
+            }
+        }
+        runs
+    }
+}
+
+/// A copy of one range of title memory.
+#[derive(Debug)]
+pub struct Copy {
+    /// Its serial number, never reused.
+    serial: u64,
+    /// The first title address it copies.
+    start: u64,
+    /// How many bytes.
+    length: u64,
+    /// The buffer shaders bind, which the processor fills.
+    buffer: Buffer,
+    /// What it knows of the pages it took.
+    notes: Mutex<Notes>,
+    /// Whether its memory is not watched: then every refresh takes all.
+    unwatched: AtomicBool,
+    /// Whether it is a window: memory outside buffer objects.
+    window: bool,
+}
+
+/// Reads title memory at `source` into `out`, never faulting: whole when
+/// it can be, else 64 KiB at a time, else 4 KiB at a time, with zeros for
+/// what cannot be read.
+pub fn read_title(source: usize, out: &mut [u8]) {
+    if ravana_sys::safe::read(source, out) {
+        return;
+    }
+    for (index, piece) in out.chunks_mut(64 << 10).enumerate() {
+        let at = source.wrapping_add(index << 16);
+        if ravana_sys::safe::read(at, piece) {
+            continue;
+        }
+        for (part, bytes) in piece.chunks_mut(4 << 10).enumerate() {
+            if !ravana_sys::safe::read(at.wrapping_add(part << 12), bytes) {
+                bytes.fill(0);
+            }
+        }
+    }
+}
+
+impl Copy {
+    /// A copy of `length` bytes from `start` in `buffer`, a window when
+    /// `window`.
+    pub fn new(start: u64, length: u64, buffer: Buffer, window: bool) -> Self {
+        let pages = (start + length.max(1) - 1) / PAGE - start / PAGE + 1;
+        let notes = Notes {
+            taken: vec![0; usize::try_from(pages).unwrap_or(0)],
+            ..Notes::default()
+        };
+        Self {
+            serial: SERIALS.fetch_add(1, Ordering::Relaxed),
+            start,
+            length,
+            buffer,
+            notes: Mutex::new(notes),
+            unwatched: AtomicBool::new(false),
+            window,
+        }
+    }
+
+    /// Its serial number.
+    pub const fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// The first title address it copies and how many bytes.
+    pub const fn range(&self) -> (u64, u64) {
+        (self.start, self.length)
+    }
+
+    /// The buffer shaders bind.
+    pub const fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// Whether it is a window.
+    pub const fn is_window(&self) -> bool {
+        self.window
+    }
+
+    /// Takes title memory `[from, to)` into the copy.
+    fn take(&self, from: u64, to: u64) {
+        let (Ok(offset), Ok(bytes)) = (
+            usize::try_from(from - self.start),
+            usize::try_from(to - from),
+        ) else {
+            return;
+        };
+        if self.buffer.cpu == 0 {
+            return;
+        }
+        let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+        let out = unsafe { std::slice::from_raw_parts_mut(at, bytes) };
+        read_title(usize::try_from(from).unwrap_or(0), out);
+    }
+
+    /// Brings `[address, address + length)` of the copy up to date with
+    /// title memory: the bytes taken. The write log is asked what was
+    /// written and only stale pages are taken; memory it cannot answer for
+    /// is marked not watched, for good, and taken whole.
+    pub fn refresh(&self, address: u64, length: u64) -> u64 {
+        let from = address.max(self.start);
+        let to = address.saturating_add(length).min(self.start + self.length);
+        if from >= to {
+            return 0;
+        }
+        if !self.unwatched.load(Ordering::Relaxed) {
+            let mut written = Vec::new();
+            let asked = ravana_watch::ask::query(
+                usize::try_from(from).unwrap_or(0),
+                usize::try_from(to).unwrap_or(0),
+                true,
+                &mut written,
+            );
+            if let Some(now) = asked {
+                let runs = self
+                    .notes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
+                return runs
+                    .iter()
+                    .map(|run| {
+                        self.take(run.from, run.to);
+                        run.to - run.from
+                    })
+                    .sum();
+            }
+            self.unwatched.store(true, Ordering::Relaxed);
+        }
+        self.take(from, to);
+        to - from
+    }
+}

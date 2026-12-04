@@ -262,11 +262,16 @@ impl Resource {
 }
 
 impl Drop for Resource {
-    /// Lets the views naming it go, then gives its memory back: a
-    /// committed block to the title's allocator with the same attributes,
-    /// a placed resource's reference to its heap.
+    /// Lets the views naming it go and a buffer's entry in the copies'
+    /// table, then gives its memory back: a committed block to the title's
+    /// allocator with the same attributes, a placed resource's reference to
+    /// its heap.
     fn drop(&mut self) {
-        crate::descriptor::table::released(Object::<Self>::address_of(self));
+        let object = Object::<Self>::address_of(self);
+        crate::descriptor::table::released(object);
+        if let Some((address, _)) = self.buffer_memory() {
+            crate::memory::table::unregister(address, object);
+        }
         match self.backing {
             Backing::Committed {
                 address,
@@ -388,6 +393,10 @@ pub unsafe extern "system" fn create_heap(
 unsafe fn make(resource: Resource, iid: *const GUID, out: *mut *mut c_void) -> i32 {
     card_side_missing(resource.description.dimension);
     let made = Object::boxed(&RESOURCE_TABLE, resource);
+    let state = unsafe { Object::<Resource>::state(made) };
+    if let Some((address, width)) = state.buffer_memory() {
+        crate::memory::table::register(address, width, made.expose_provenance());
+    }
     unsafe { object::give::<Resource>(made, iid, out) }
 }
 

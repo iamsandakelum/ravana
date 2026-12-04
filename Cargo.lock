@@ -484,11 +484,13 @@ dependencies = [
 name = "ravana-graphics"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "ravana-core",
  "ravana-formats",
  "ravana-loader",
  "ravana-programs",
  "ravana-sys",
+ "ravana-watch",
  "thiserror",
  "tracing",
  "windows",
@@ -547,6 +549,7 @@ dependencies = [
  "ravana-core",
  "ravana-formats",
  "ravana-graphics",
+ "ravana-loader",
  "ravana-sys",
  "ravana-watch",
  "tempfile",

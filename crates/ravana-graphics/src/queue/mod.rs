@@ -444,6 +444,7 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
         fallback::add(this.addr());
     }
     fallback::release(false);
+    crate::memory::tell(host);
 }
 
 /// `ExecuteCommandListsX(count, lists, frame token, flags)`: as

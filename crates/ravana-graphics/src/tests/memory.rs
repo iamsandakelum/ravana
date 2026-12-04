@@ -1,0 +1,318 @@
+//! Spec 01 cases 8.1.1 to 8.1.6, the pieces copies are cut into, stale
+//! planning, the tables of copies and the first-show meter, with values
+//! of their own.
+
+use std::time::{Duration, Instant};
+
+use crate::memory::copy::{Notes, PAGE as PAGE_BYTES, Run};
+use crate::memory::meter::{Meter, Reading};
+use crate::memory::pieces::{
+    PIECE, count, hashed, holding, join_ranges, join_runs, piece_runs, skew, span,
+};
+use crate::memory::table::{WINDOW, containing, peek, register, unregister, window_of};
+
+/// No runs.
+const NONE: [(u64, u64); 0] = [];
+
+/// A small generator of numbers for the cases that ask for many.
+struct Numbers(u64);
+
+impl Numbers {
+    /// The next number below `below`.
+    fn below(&mut self, below: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % below.max(1)
+    }
+}
+
+/// The runs of `start`'s copy of `length` bytes holding `ranges`, one bit
+/// per piece set and read back as runs.
+fn runs_by_bits(start: u64, length: u64, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut bits = vec![false; usize::try_from(count(start, length)).unwrap_or(0)];
+    for &(from, to) in ranges {
+        let to = to.min(length);
+        if from >= to {
+            continue;
+        }
+        let (first, last) = holding(start, from, to);
+        for piece in first..=last {
+            if let Some(bit) = bits.get_mut(usize::try_from(piece).unwrap_or(usize::MAX)) {
+                *bit = true;
+            }
+        }
+    }
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (piece, &set) in bits.iter().enumerate() {
+        let piece = piece as u64;
+        if !set {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((first, count)) if *first + *count == piece => *count += 1,
+            _ => runs.push((piece, 1)),
+        }
+    }
+    runs
+}
+
+/// Case 8.1.1: joining each range's pieces gives the runs one bit per
+/// piece gives, for set copies and many drawn ones; nothing gives
+/// nothing.
+#[test]
+fn piece_runs_two_ways() {
+    let set = [
+        (
+            0x3000_2468_u64,
+            150 * PIECE + 901,
+            vec![(0, 1), (PIECE - 1, PIECE + 2), (9 * PIECE, 140 * PIECE)],
+        ),
+        (0x5000_0000, 48 * PIECE, vec![(0, 48 * PIECE), (3, 4)]),
+    ];
+    for (start, length, ranges) in set {
+        assert_eq!(
+            piece_runs(start, length, &ranges),
+            runs_by_bits(start, length, &ranges)
+        );
+    }
+    let mut numbers = Numbers(0x5EED);
+    for start in [0x2000_0000_u64, 0x2000_2468, 0x2000_ffe0, 0] {
+        for _ in 0..40 {
+            let length = numbers.below(170 * PIECE + 61);
+            let ranges: Vec<(u64, u64)> = (0..numbers.below(20))
+                .map(|_| {
+                    let from = numbers.below(length + PIECE);
+                    (from, from + numbers.below(9 * PIECE))
+                })
+                .collect();
+            assert_eq!(
+                piece_runs(start, length, &ranges),
+                runs_by_bits(start, length, &ranges),
+                "{start:#x} {length}"
+            );
+        }
+    }
+    assert_eq!(piece_runs(0x1000, 4 * PIECE, &[]), NONE);
+    assert_eq!(piece_runs(0x1000, 0, &[(0, 64)]), NONE);
+    assert_eq!(piece_runs(0x1000, PIECE, &[(9, 9), (40, 12)]), NONE);
+}
+
+/// Case 8.1.2 and 8.1.5: runs and ranges join where they overlap or
+/// touch, each piece once.
+#[test]
+fn runs_and_ranges_join() {
+    let runs = [
+        (70, 1),
+        (6, 2),
+        (7, 1),
+        (8, 3),
+        (70, 1),
+        (12, 1),
+        (71, 2),
+        (200, 1),
+    ];
+    assert_eq!(join_runs(&runs), [(6, 5), (12, 1), (70, 3), (200, 1)]);
+    assert_eq!(join_runs(&[]), NONE);
+    let ranges = [(18, 25), (2, 7), (7, 9), (24, 40), (50, 51)];
+    assert_eq!(join_ranges(&ranges), [(2, 9), (18, 40), (50, 51)]);
+}
+
+/// Case 8.1.3: the pieces of a span follow one another without gaps,
+/// none over 64 KiB, and the compare's arithmetic cuts the same offsets.
+#[test]
+fn card_and_processor_cut_alike() {
+    let length = 5 * PIECE + 8192;
+    for start in [
+        0,
+        8192,
+        PIECE - 32,
+        PIECE,
+        3 * PIECE + 0x2e00,
+        0xc_a6f0_ce00,
+    ] {
+        let spans = [
+            (0, length),
+            (0, 1),
+            (32, PIECE),
+            (PIECE - 8, PIECE + 8),
+            (2 * PIECE, length),
+            (23_456, 4 * PIECE + 9),
+        ];
+        for (from, to) in spans {
+            let (first, last) = holding(start, from, to);
+            let mut next = from;
+            for piece in first..=last {
+                let (low, high) = span(start, length, piece);
+                let shader_low = (piece * PIECE).saturating_sub(skew(start));
+                let shader_high = ((piece + 1) * PIECE - skew(start)).min(length);
+                assert_eq!((low, high), (shader_low, shader_high));
+                let (cut_low, cut_high) = (low.max(from), high.min(to));
+                assert_eq!(cut_low, next, "{start:#x} {from} {to} {piece}");
+                assert!(cut_high - cut_low <= PIECE);
+                next = cut_high;
+            }
+            assert_eq!(next, to);
+        }
+    }
+}
+
+/// Case 8.1.4: the bytes hashed of each piece are its offsets widened to
+/// 16 bytes, the end at most the hash size.
+#[test]
+fn hashed_bytes_agree() {
+    for start in [0, 0x20_0000, 0xc_4ead_b6c0, 0x11_2233_4408] {
+        for size in [PIECE, 5 * PIECE, 2 << 20] {
+            let length = size - 24;
+            let hash_size = length.div_ceil(16) * 16;
+            for piece in 0..count(start, length) {
+                let (from, to) = span(start, length, piece);
+                let (low, high) = hashed(start, length, piece, hash_size);
+                assert_eq!(low, from / 16 * 16);
+                assert_eq!(high, (to.div_ceil(16) * 16).min(hash_size));
+            }
+        }
+    }
+}
+
+/// Case 8.1.6: the pieces cover a copy from its start to its end, each
+/// cut at a 64 KiB line of title addresses, and a piece's own first and
+/// last bytes are held by it alone.
+#[test]
+fn pieces_cover_a_copy() {
+    let starts = [0, 3, 8192, PIECE - 3, PIECE, PIECE + 91, 5 * PIECE + 23_456];
+    let lengths = [1, 300, PIECE - 3, PIECE, PIECE + 3, 3 * PIECE + 777];
+    for start in starts {
+        for length in lengths {
+            let mut next = 0;
+            for piece in 0..count(start, length) {
+                let (from, to) = span(start, length, piece);
+                assert_eq!(from, next);
+                assert!(to > from);
+                if piece > 0 {
+                    assert_eq!((start + from) % PIECE, 0);
+                }
+                assert_eq!(holding(start, from, from + 1), (piece, piece));
+                assert_eq!(holding(start, to - 1, to), (piece, piece));
+                next = to;
+            }
+            assert_eq!(next, length);
+        }
+    }
+}
+
+/// The meter: a request waits until first shown, once; a forgotten one
+/// waits no more; a reading tells what waits, the middle and the 99th
+/// hundredth of the waits that ended, and the oldest wait, and clears the
+/// ended ones.
+#[test]
+fn the_first_show_meter() {
+    let mut meter = Meter::default();
+    let start = Instant::now();
+    let at = |millis: u64| start + Duration::from_millis(millis);
+    for key in 0..100 {
+        meter.requested(key, at(key));
+    }
+    meter.requested(7, at(5_000));
+    for key in 0..98 {
+        meter.shown(key, at(key + 10 + key * 2));
+    }
+    meter.shown(3, at(9_999));
+    meter.requested(500, at(200));
+    meter.forget(500);
+    let reading = meter.read(at(2_100));
+    let expected = Reading {
+        waiting: 2,
+        ended: 98,
+        middle: Duration::from_millis(10 + 2 * 48),
+        high: Duration::from_millis(10 + 2 * 97),
+        oldest: Duration::from_millis(2_100 - 98),
+    };
+    assert_eq!(reading, expected);
+    assert!(
+        reading
+            .line()
+            .starts_with("first show: 2 waiting, 98 shown, p50 106 ms")
+    );
+    assert_eq!(meter.read(at(2_200)).ended, 0);
+}
+
+/// Spec 01 3.9's stale planning with values of its own: never-taken
+/// pages are stale and unknown, pages written since they were taken are
+/// stale and known, knowledge splits runs, pages wholly inside a range
+/// are noted taken, and with light refresh a range taken whole stands for
+/// the pages it holds in part.
+#[test]
+fn stale_runs() {
+    let start = 0x20_0000_u64;
+    let page = start / PAGE_BYTES;
+    let mut notes = Notes {
+        taken: vec![0; 3],
+        ..Notes::default()
+    };
+    let run = |from: u64, to: u64, known: bool| Run { from, to, known };
+    let first = notes.stale(
+        start,
+        (start + 0x100, start + 2 * PAGE_BYTES + 0x10),
+        &[],
+        4,
+        false,
+    );
+    assert_eq!(
+        first,
+        [run(start + 0x100, start + 2 * PAGE_BYTES + 0x10, false)]
+    );
+    assert_eq!(notes.taken, [0, 4, 0]);
+    let whole = (start, start + 3 * PAGE_BYTES);
+    let second = notes.stale(start, whole, &[(page + 1, 6)], 9, false);
+    assert_eq!(
+        second,
+        [
+            run(start, start + PAGE_BYTES, false),
+            run(start + PAGE_BYTES, start + 2 * PAGE_BYTES, true),
+            run(start + 2 * PAGE_BYTES, start + 3 * PAGE_BYTES, false),
+        ]
+    );
+    assert_eq!(notes.taken, [9, 9, 9]);
+    assert_eq!(notes.stale(start, whole, &[(page, 5)], 11, false), []);
+    let inside = (start + 0x40, start + 0x80);
+    let third = notes.stale(start, inside, &[(page, 10)], 12, true);
+    assert_eq!(third, [run(start + 0x40, start + 0x80, true)]);
+    assert_eq!(notes.taken, [9, 9, 9]);
+    assert_eq!(notes.stale(start, inside, &[(page, 10)], 13, true), []);
+}
+
+/// Spec 01 3.1 and 3.4 with values of their own: the innermost buffer
+/// object holding a range is found looking back, a range past every
+/// object is in none, forgetting an object leaves the one around it, and
+/// windows are cut on 4 MiB lines.
+#[test]
+fn buffer_objects_and_windows() {
+    let outer = (0x7A00_0000_u64, 0x3000_u64, 0x7A11_usize);
+    let inner = (0x7A00_1000_u64, 0x800_u64, 0x7A22_usize);
+    register(outer.0, outer.1, outer.2);
+    register(inner.0, inner.1, inner.2);
+    assert_eq!(
+        containing(0x7A00_1100, 0x100),
+        Some((inner.0, inner.0 + inner.1, inner.2))
+    );
+    assert_eq!(
+        containing(0x7A00_1700, 0x200),
+        Some((outer.0, outer.0 + outer.1, outer.2))
+    );
+    assert_eq!(containing(0x7A00_4000, 4), None);
+    assert!(peek(0x7A00_1100, 0x100).is_none());
+    unregister(inner.0, inner.2);
+    assert_eq!(
+        containing(0x7A00_1100, 0x100),
+        Some((outer.0, outer.0 + outer.1, outer.2))
+    );
+    unregister(outer.0, outer.2);
+    assert_eq!(containing(0x7A00_1100, 0x100), None);
+    assert_eq!(window_of(0x1234_5678, 0x1234_5680), (0x1200_0000, WINDOW));
+    assert_eq!(
+        window_of(0x123F_FFF0, 0x1240_0010),
+        (0x1200_0000, 2 * WINDOW)
+    );
+}
