@@ -112,27 +112,43 @@ fn thunk(room: &mut [u8], record: usize, handler: usize) {
     room[20..22].copy_from_slice(&[0xFF, 0xE0]);
 }
 
+/// The first return address on the stack outside Ravana's own module, as
+/// `module+offset`: where the title called from, as the thunks jump.
+fn title_caller() -> String {
+    let base = |address: usize| ravana_sys::process::module_at(address).map(|(_, base)| base);
+    let own = base(title_caller as *const () as usize);
+    ravana_sys::process::return_addresses(0, 8)
+        .into_iter()
+        .find(|&address| base(address) != own)
+        .map_or_else(
+            || String::from("an unknown place"),
+            |address| crate::crash::place(address as u64),
+        )
+}
+
 /// Where every thunk jumps, with its record: counts the call, then traps
-/// or gives 0 as the record's policy says.
+/// or gives 0 as the record's policy says, naming where the title called
+/// from.
 extern "system" fn handle(record: &'static Missing) -> u64 {
     CALLS.fetch_add(1, Ordering::Relaxed);
     record.calls.fetch_add(1, Ordering::Relaxed);
     match record.policy {
         Policy::ReturnZero => {
             if !record.told.swap(true, Ordering::Relaxed) {
-                tracing::warn!(target: "imports", import = record.name.as_str(), "the title called a function no module provides; it gets 0");
+                tracing::warn!(target: "imports", import = record.name.as_str(), caller = title_caller(), "the title called a function no module provides; it gets 0");
             }
             0
         }
-        Policy::Trap => trap(&record.name),
+        Policy::Trap => trap(&record.name, &title_caller()),
     }
 }
 
-/// Ends the process for a call of the missing import `name`: an error and
-/// a crash-log line, a break into an attached debugger, then an abort.
-fn trap(name: &str) -> ! {
+/// Ends the process for a call of the missing import `name` from
+/// `caller`: an error and a crash-log line, a break into an attached
+/// debugger, then an abort.
+fn trap(name: &str, caller: &str) -> ! {
     ravana_platform::loader::crash_note(&format!(
-        "Ravana: the title called {name}, which no module provides"
+        "Ravana: the title called {name}, which no module provides, from {caller}"
     ));
     if unsafe { IsDebuggerPresent() }.as_bool() {
         unsafe { DebugBreak() };

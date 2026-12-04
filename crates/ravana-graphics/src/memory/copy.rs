@@ -8,10 +8,11 @@
 //! not watched, for good, and taken whole every time.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, Weak};
 
 use ravana_core::switches::{Flag, Rule};
 
+use super::card::CardSide;
 use super::factory::Buffer;
 
 /// Whether ranges a copy took whole stand for the pages they hold in
@@ -149,14 +150,23 @@ pub struct Copy {
     start: u64,
     /// How many bytes.
     length: u64,
-    /// The buffer shaders bind, which the processor fills.
+    /// The PC buffer the processor fills; shaders bind it when there is
+    /// no card side.
     buffer: Buffer,
+    /// The card side, when the card had room for one.
+    card: Option<CardSide>,
     /// What it knows of the pages it took.
     notes: Mutex<Notes>,
     /// Whether its memory is not watched: then every refresh takes all.
     unwatched: AtomicBool,
     /// Whether it is a window: memory outside buffer objects.
     window: bool,
+    /// Whether it is on the touched list since its card side last sent.
+    touched: AtomicBool,
+    /// Whether its card side was ever sent to.
+    sent: AtomicBool,
+    /// Itself, for the touched list.
+    myself: Weak<Copy>,
 }
 
 /// Reads title memory at `source` into `out`, never faulting: whole when
@@ -180,9 +190,16 @@ pub fn read_title(source: usize, out: &mut [u8]) {
 }
 
 impl Copy {
-    /// A copy of `length` bytes from `start` in `buffer`, a window when
-    /// `window`.
-    pub fn new(start: u64, length: u64, buffer: Buffer, window: bool) -> Self {
+    /// A copy of `length` bytes from `start` in `buffer`, with `card` as its
+    /// card side when the card had room, a window when `window`; `myself`
+    /// is the reference it will be shared by.
+    pub fn new(
+        start: u64,
+        length: u64,
+        (buffer, card): (Buffer, Option<CardSide>),
+        window: bool,
+        myself: Weak<Self>,
+    ) -> Self {
         let pages = (start + length.max(1) - 1) / PAGE - start / PAGE + 1;
         let notes = Notes {
             taken: vec![0; usize::try_from(pages).unwrap_or(0)],
@@ -193,10 +210,37 @@ impl Copy {
             start,
             length,
             buffer,
+            card,
             notes: Mutex::new(notes),
             unwatched: AtomicBool::new(false),
             window,
+            touched: AtomicBool::new(false),
+            sent: AtomicBool::new(false),
+            myself,
         }
+    }
+
+    /// The buffer shaders bind: the card side's when there is one, else the
+    /// PC buffer.
+    pub fn shader_buffer(&self) -> &Buffer {
+        self.card.as_ref().map_or(&self.buffer, |card| &card.card)
+    }
+
+    /// The card side, when it has one.
+    pub const fn card(&self) -> Option<&CardSide> {
+        self.card.as_ref()
+    }
+
+    /// Takes the PC side's runs changed since its card side last sent,
+    /// leaving the touched list; none without a card side.
+    pub fn take_changes(&self) -> Vec<(u64, u64)> {
+        self.touched.store(false, Ordering::Release);
+        self.card.as_ref().map_or_else(Vec::new, CardSide::take)
+    }
+
+    /// Notes a send to its card side: true the first time.
+    pub fn first_send(&self) -> bool {
+        !self.sent.swap(true, Ordering::Relaxed)
     }
 
     /// Its serial number.
@@ -233,6 +277,12 @@ impl Copy {
         let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
         let out = unsafe { std::slice::from_raw_parts_mut(at, bytes) };
         read_title(usize::try_from(from).unwrap_or(0), out);
+        if let Some(card) = &self.card {
+            card.changed(from - self.start, to - self.start);
+            if !self.touched.swap(true, Ordering::AcqRel) {
+                super::card::touch(self.myself.clone());
+            }
+        }
     }
 
     /// Brings `[address, address + length)` of the copy up to date with
