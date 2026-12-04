@@ -15,6 +15,7 @@
 //! next send.
 
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::card::Ranges;
 use super::compare::{self, Pass};
@@ -23,6 +24,7 @@ use super::factory::{self, Buffer, Kind};
 use super::pieces;
 use crate::host::Host;
 use crate::list::host::HostList;
+use crate::output::costs::{self, Cost};
 
 /// The bytes of the results area: one word per piece compared.
 const RESULTS: u64 = 1 << 20;
@@ -119,7 +121,9 @@ pub fn before(host: &Host) -> Plan {
             whole.push(Arc::clone(copy));
         }
     }
+    let sending = Instant::now();
     let sent = super::card::send(host);
+    costs::add(Cost::Copies, sending.elapsed(), 0);
     let mut rehash: Vec<Ranges> = Vec::new();
     for (copy, runs) in sent {
         if copy.hash_buffer_made().is_some() && !whole.iter().any(|known| Arc::ptr_eq(known, &copy))
@@ -207,6 +211,7 @@ pub fn after(host: &Host, plan: &Plan) {
             let (low, high) = (low.max(*from), high.min(to));
             let range =
                 usize::try_from(low - from).unwrap_or(0)..usize::try_from(high - from).unwrap_or(0);
+            costs::add(Cost::CopyBack, Duration::ZERO, high.saturating_sub(low));
             copy.merge_snapshot(low, &before[range]);
         }
         copy.done(&[(*from, to)]);
@@ -276,6 +281,7 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)]) {
         })
         .collect();
     let bytes: u64 = spans.iter().map(|(from, to)| to - from).sum();
+    costs::add(Cost::CopyBack, Duration::ZERO, bytes);
     let Some((_, _, fetch)) = area(host, bytes) else {
         return;
     };
