@@ -675,7 +675,7 @@ setting in `ravana.toml` that does the same thing.
 |---|---|---|---|
 | `RAVANA_CARD_BUFFERS` | `0` | on | Copies of the game's memory that shaders read most get a buffer in video memory beside the one in system memory. `0` has shaders read the system memory copies: slower, but lighter on video memory |
 | `RAVANA_CARD_BUFFERS_MB` | MiB; `0` for none | by the card's budget: up to 12 GiB, 18% of it, 512 to 2048; under 20 GiB, 2048; above, a quarter, up to 8192; 512 when the budget is unknown | The most all such card buffers take together. Lower it when textures run short of video memory |
-| `RAVANA_CARD_BUFFERS_MIN_MB` | MiB, 1 or more | by the card's budget: 16 up to 12 GiB, 4 under 20 GiB, 1 above; 16 when unknown | The smallest copy given a card buffer. Lower it on a card with memory to spare |
+| `RAVANA_CARD_BUFFERS_MIN_MB` | MiB, 1 or more | 64 KiB, every copy, when the card's budget is known; 16 when unknown | The smallest copy given a card buffer. Raise it on a card short of memory |
 | `RAVANA_CARD_BUFFERS_MIN_KB` | KiB | unset | The same in KiB, for sizes under a mebibyte; above 0 it replaces `RAVANA_CARD_BUFFERS_MIN_MB` |
 | `RAVANA_CARD_ALL` | `1` | off | Gives every copy a card buffer however small, within the other limits |
 | `RAVANA_CARD_ROOM_FOR_BUFFERS` | `0` | on | Card buffers are granted until the card is 97% full. `0` stops them at 80%, leaving more room for everything else |
@@ -737,6 +737,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_SAME_RECORDS` | `0` | on | Descriptor copies write only the slots that differ. `0` copies every slot whole |
 | `RAVANA_VIEW_INLINE` | `0` | on | Constant views and views of placed memory are written whole into their slots instead of the shared view table. `0` puts every view in the table |
 | `RAVANA_PLACED_NORMAL` | `0` | on | Views of placed memory are cleared of stray bytes, so views of one buffer ring at many offsets count as one. `0` keeps them as given, and the view table grows without end |
+| `RAVANA_HEAP_SYNC_ASIDE` | `0` | on | The views the game copies into its placed descriptor heaps are made on a thread of their own while a submission is prepared. `0` makes them on the submitting thread |
+| `RAVANA_HEAP_SYNC_EARLY` | milliseconds; `0` turns it off | 4 | While submissions come, that thread also makes what the game copied in after this long idle, so a submission's own turn finds less |
 
 **Textures**
 
@@ -747,6 +749,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_BAKE_EXACT` | `0` | on | After a frame's first draw, the texture pass ahead of a bake runs only when there is texture news. `0` runs it ahead of every bake draw, which is slower |
 | `RAVANA_UNORDERED_NOW_KB` | KiB; `0` turns it off | 1024 | A texture only shaders write, up to this size, gets its card copy as soon as a view of it is written rather than at a draw |
 | `RAVANA_TEXTURE_AWAY_MS` | milliseconds | 3000 | How long a texture whose memory the game has unmapped keeps showing before its slot goes blank, so textures the game moves do not flash black |
+| `RAVANA_SHOW_AFTER` | `0` | on | A texture the card has not been given yet shows mid grey until the submission that uploads it has run, so nothing flashes black while uploads wait their turn. `0` shows it at once, before it is filled |
 | `RAVANA_STALE_TEXTURES` | `overlap`, `0` | starts within 4 KiB | When a newly written texture view makes an older view of nearby memory stale: by default when their starts lie within 4 KiB of each other, with `overlap` when they overlap at all, with `0` never |
 | `RAVANA_QUEUE_HOST_TEXTURES` | `0` | on | The texture pass also queues textures the card writes: render targets, depth and textures shaders write. `0` queues only those the game fills |
 | `RAVANA_QUEUE_MARKS` | `0` | on | The texture backlog keeps each slot's write number where it can be read without a lock. `0` makes every look take the lock, for diagnosis or measuring |

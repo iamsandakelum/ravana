@@ -49,6 +49,9 @@ pub struct Figures {
     pub dropped: (f64, f64),
     /// Indirect draws.
     pub indirect: f64,
+    /// Milliseconds frames were held: by the staging of uploads, by
+    /// queues for signals, and by draws and dispatches for pipelines.
+    pub held: (f64, f64, f64),
 }
 
 /// What gives [`Figures`] for a second of `frames` frames.
@@ -329,6 +332,9 @@ pub fn speak(second: &Second, window: usize) {
         dropped = format_args!("{:.0}", figures.dropped.0),
         dropped_being_made = format_args!("{:.0}", figures.dropped.1),
         indirect = format_args!("{:.0}", figures.indirect),
+        held_uploads_ms = format_args!("{:.1}", figures.held.0),
+        held_signals_ms = format_args!("{:.1}", figures.held.1),
+        held_pipelines_ms = format_args!("{:.1}", figures.held.2),
         "frame costs"
     );
     let speakers = SPEAKERS

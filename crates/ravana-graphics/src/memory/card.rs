@@ -22,6 +22,11 @@ const MIB: u64 = 1 << 20;
 /// A gibibyte.
 const GIB: u64 = 1 << 30;
 
+/// The least size of a copy given a card side on a card whose budget is
+/// known, PLAN decision 6.1.28's: every buffer copy, as copies are whole
+/// pages of 64 KiB.
+const LEAST_KNOWN: u64 = 64 << 10;
+
 /// The largest card side: the compare counts in 32 bits.
 pub const LARGEST_SIDE: u64 = GIB;
 
@@ -98,7 +103,10 @@ pub struct Limits {
 }
 
 /// The limits for a card whose local budget is `budget` bytes, `None` when
-/// it is not known, before the switches: by spec 01 3.16's table.
+/// it is not known, before the switches: by spec 01 3.16's table, but
+/// with a card side from 64 KiB on every card whose budget is known, as
+/// PLAN decision 6.1.28 makes the launcher's value the default, within the
+/// table's most.
 pub const fn limits_for(budget: Option<u64>) -> Limits {
     let Some(budget) = budget else {
         return Limits {
@@ -116,13 +124,13 @@ pub const fn limits_for(budget: Option<u64>) -> Limits {
         } else {
             share
         };
-        (16 * MIB, most)
+        (LEAST_KNOWN, most)
     } else if budget < 20 * GIB {
-        (4 * MIB, 2048 * MIB)
+        (LEAST_KNOWN, 2048 * MIB)
     } else {
         let quarter = budget / 4;
         (
-            MIB,
+            LEAST_KNOWN,
             if quarter > 8192 * MIB {
                 8192 * MIB
             } else {

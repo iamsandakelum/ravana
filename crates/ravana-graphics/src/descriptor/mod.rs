@@ -2,8 +2,11 @@
 //! their slots, the table of views those records name, render-target and
 //! depth records, descriptor copies, root and command signatures, and
 //! samplers. The card's side of a shader-visible heap is made the first
-//! time something asks for it, and the slots written follow it.
+//! time something asks for it, and the slots written follow it, those
+//! the title copies as bytes into its placed heaps through rounds run on a
+//! thread of their own.
 
+pub mod aside;
 pub mod copy;
 pub mod fit;
 pub mod heap;
@@ -12,6 +15,7 @@ pub mod record;
 pub mod round;
 pub mod sampler;
 pub mod signature;
+pub mod standin;
 pub mod table;
 pub mod view;
 pub mod waits;

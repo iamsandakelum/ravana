@@ -2,6 +2,7 @@
 //! DXGI cases, each with values of its own.
 
 mod address;
+mod aside;
 mod bake;
 mod copies;
 mod copy_slots;
@@ -26,6 +27,7 @@ mod removal;
 mod resource;
 mod rounds;
 mod samplers;
+mod standin;
 mod starts;
 mod steps;
 mod targets;

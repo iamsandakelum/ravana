@@ -3,8 +3,11 @@
 //! within it the copies of title memory brought up and sent to card sides
 //! and the textures staged for upload with their bytes, the time the card
 //! takes to run the lists, and the time and bytes of bringing back what
-//! shaders wrote, with the indirect executions recorded. Each is counted
-//! where it happens and taken by the line once a second.
+//! shaders wrote, with the indirect executions recorded; and what held a
+//! frame: the staging of uploads a submission waited for, the work queues
+//! held for signals, and the draws and dispatches held for their
+//! pipelines. Each is counted where it happens and taken by the line once
+//! a second.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -24,10 +27,15 @@ pub enum Cost {
     Card,
     /// What shaders wrote brought back to title memory.
     CopyBack,
+    /// Work a queue held for a signal, from held to let go.
+    SignalHold,
+    /// Draws and dispatches held for their pipelines, summed over the
+    /// threads that waited, so a frame's may pass the frame's length.
+    PipelineHold,
 }
 
 /// The kinds counted.
-const KINDS: usize = 5;
+const KINDS: usize = 7;
 
 /// Microseconds counted of each kind since the last take.
 static MICROS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -97,8 +105,9 @@ impl Taken {
     }
 
     /// Fills the cost figures of `figures` for `frames` frames: preparing,
-    /// copies, textures, the card, copying back and the indirect
-    /// executions, each a frame.
+    /// copies, textures, the card, copying back, the indirect executions
+    /// and what held a frame, uploads by their staging, signals and
+    /// pipelines, each a frame.
     #[expect(
         clippy::cast_precision_loss,
         reason = "a second's indirect executions are far below 2^52"
@@ -109,6 +118,11 @@ impl Taken {
         figures.textures = self.per_frame(Cost::Textures, frames);
         figures.card = self.per_frame(Cost::Card, frames).0;
         figures.copying_back = self.per_frame(Cost::CopyBack, frames);
+        figures.held = (
+            self.per_frame(Cost::Textures, frames).0,
+            self.per_frame(Cost::SignalHold, frames).0,
+            self.per_frame(Cost::PipelineHold, frames).0,
+        );
         figures.indirect = if frames == 0 {
             0.0
         } else {
