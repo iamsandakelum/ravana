@@ -11,12 +11,14 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use super::host::{HostList, Noted};
 use super::object::List;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::host::Host;
+use crate::output::costs::{self, Cost};
 use crate::resource::copies::{self, Staged, transition};
 
 /// The turn of submissions: one runs at a time, from its lists' steps to
@@ -80,10 +82,15 @@ impl Run {
 
     /// Runs the lists as [`Run::run`] says, the turn of submissions held.
     fn run_in_turn(self, host: &Host) {
+        let started = Instant::now();
         crate::resource::room::sweep(host);
+        let refreshing = Instant::now();
+        let mut brought = 0;
         for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            side.host.prepare();
+            let (refreshed, copied) = side.host.prepare();
+            brought += refreshed + copied;
         }
+        costs::add(Cost::Copies, refreshing.elapsed(), brought);
         crate::descriptor::round::round(host);
         crate::descriptor::waits::release();
         let plan = crate::memory::back::before(host);
@@ -99,13 +106,18 @@ impl Run {
             }
             lists.push(side.host.command_list());
         }
+        costs::add(Cost::Preparing, started.elapsed(), 0);
+        let running = Instant::now();
         if let Err(error) = host.run_now(&lists) {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");
         }
+        costs::add(Cost::Card, running.elapsed(), 0);
         for lead in leads {
             lead.recycle();
         }
+        let bringing_back = Instant::now();
         crate::memory::back::after(host, &plan);
+        costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {
                 side.host.finish();
@@ -129,11 +141,14 @@ impl Run {
 /// be made. Each named copy's tracked state is then the state `side`
 /// leaves it in.
 fn lead_in(host: &Host, side: &HostList) -> Option<HostList> {
+    let staging = Instant::now();
     let staged: Vec<(&copies::Upload, Staged)> = side
         .uploads()
         .iter()
         .filter_map(|upload| copies::staged(host, upload).map(|staged| (upload, staged)))
         .collect();
+    let bytes = staged.iter().map(|(_, staged)| staged.buffer.size).sum();
+    costs::add(Cost::Textures, staging.elapsed(), bytes);
     let noted = side.noted();
     let lead = if staged.is_empty() && noted.iter().all(|noted| noted.copy.state() == noted.start) {
         None
