@@ -138,7 +138,7 @@ pub(crate) enum Command {
         #[arg(long)]
         list: bool,
     },
-    /// Reads every shader program the game ships and decodes its machine code. Read-only.
+    /// Reads every shader program the game ships, decodes its machine code and translates it. Read-only.
     Shaders {
         /// Prints the machine code of the shaders whose name contains this text, or
         /// whose digest, as logs name programs, starts with it; programs kept by a run
@@ -147,7 +147,7 @@ pub(crate) enum Command {
         show: Option<String>,
         /// Also builds a pipeline of every translated program on this PC's graphics card;
         /// with `--show`, of each program shown, saying how long the driver took.
-        #[arg(long)]
+        #[arg(long, alias = "build")]
         check: bool,
     },
     /// Downloads optional files from their makers (dlss, fsr, d3d12), or imports one you have (bcpack FILE).

@@ -1,0 +1,610 @@
+//! Translations kept on disk, so each container is translated once for a
+//! translator build, its switches and its host: one file a container, in
+//! 256 folders by the first byte of the container's digest,
+//! `host-programs/<byte>/<digest>.bin` under the cache, beside the earlier
+//! translator's own folders. `host-programs/translator.txt` names the
+//! fingerprint the kept translations were made under; a cache made under
+//! another is set aside and deleted on a thread of its own before use.
+//! Refusals are kept too, so a refused container is not translated again
+//! until the fingerprint changes.
+//!
+//! ```text
+//! "RVPG", u32 version, u8 status (0 translated, 1 refused)
+//! refused     u32 length, the reason
+//! translated  u8 kind; the PC container (u32 length, bytes); u32 user
+//!             dwords; u32 sampler slots; u64 comparing slots; root CBV,
+//!             SRV and UAV slots (u32 count, then each); u32 wave size (0
+//!             for none); inexact forms (u32 count, each its number among
+//!             the lowering's); ordered tables (u32 count, space, kind and
+//!             element each); user words (u32 count, index, slot, kind 0
+//!             constants, 1 table or a host word's code, dword each);
+//!             sampler words (u32 count, four words each); root-indexed
+//!             views (u32 count, table, constant, dword, offset and shift
+//!             each)
+//! ```
+//!
+//! The static samplers are made again from the sampler words and the
+//! comparing slots, as the translation makes them.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use crate::container::Container;
+use crate::dxil::container::Kind;
+use crate::emit::binding::{HostWord, OrderedTable, UserWord, WordKind};
+use crate::emit::program::Finished;
+use crate::emit::samplers::StaticSampler;
+use crate::emit::translate::{HostProgram, Options, translate};
+use crate::fingerprint::Hash128;
+use crate::lower::INEXACT;
+use crate::trace::View;
+
+/// The first bytes of a kept translation's file.
+const MAGIC: [u8; 4] = *b"RVPG";
+
+/// The layout version of the files.
+const VERSION: u32 = 1;
+
+/// The folder of the kept translations, under the cache.
+pub const FOLDER: &str = "host-programs";
+
+/// The file naming the fingerprint the kept translations were made under,
+/// in their folder.
+pub const MARK: &str = "translator.txt";
+
+/// The suffix of folders set aside to be deleted.
+const ASIDE: &str = ".aside-";
+
+/// The status byte of a translation.
+const TRANSLATED: u8 = 0;
+
+/// The status byte of a refusal.
+const REFUSED: u8 = 1;
+
+/// The kind code of a constants word, then a table word; a host word's is
+/// its own code.
+const WORD_KINDS: [u32; 2] = [0, 1];
+
+/// The translations kept under one cache folder for one fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cache {
+    /// The folder of the kept translations.
+    root: PathBuf,
+}
+
+impl Cache {
+    /// The kept translations under `cache` made under `fingerprint`: where
+    /// the folder's mark names another fingerprint, or none, the folder and
+    /// what earlier starts set aside are deleted on a thread of their own,
+    /// and the mark names this one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the file system's error when the folder or its mark cannot
+    /// be made.
+    pub fn open(cache: &Path, fingerprint: &str) -> std::io::Result<Self> {
+        let root = cache.join(FOLDER);
+        let aside: Vec<PathBuf> = std::fs::read_dir(cache)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(FOLDER) && name.contains(ASIDE))
+            })
+            .collect();
+        delete_later(aside);
+        let mark = root.join(MARK);
+        let named = std::fs::read_to_string(&mark).ok();
+        if named.as_deref().map(str::trim) != Some(fingerprint) {
+            if root.exists() {
+                let renamed = cache.join(format!("{FOLDER}{ASIDE}{}", std::process::id()));
+                if std::fs::rename(&root, &renamed).is_ok() {
+                    delete_later(vec![renamed]);
+                } else {
+                    std::fs::remove_dir_all(&root)?;
+                }
+            }
+            std::fs::create_dir_all(&root)?;
+            std::fs::write(&mark, fingerprint)?;
+        }
+        Ok(Self { root })
+    }
+
+    /// The file the translation of the container `data` is kept in.
+    pub fn file(&self, data: &[u8]) -> PathBuf {
+        let digest = digest_of(data);
+        self.root
+            .join(format!("{:02x}", digest[0]))
+            .join(format!("{}.bin", hex(&digest)))
+    }
+
+    /// The kept translation of the container `data`, or its refusal; none
+    /// when none is kept or the file does not read.
+    pub fn load(&self, data: &[u8]) -> Option<Result<HostProgram, String>> {
+        decode(&std::fs::read(self.file(data)).ok()?)
+    }
+
+    /// Keeps `result` as the translation of the container `data`, written
+    /// whole or not at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns the file system's error.
+    pub fn store(&self, data: &[u8], result: &Result<HostProgram, String>) -> std::io::Result<()> {
+        let path = self.file(data);
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let temporary = path.with_extension(format!(
+            "{}-{:?}.part",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let written = std::fs::write(&temporary, encode(result))
+            .and_then(|()| std::fs::rename(&temporary, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        written
+    }
+
+    /// The translation of the container `data` with `options`, or why it is
+    /// refused: the kept one, or one made now and kept; and whether it was
+    /// kept before. A translation that cannot be kept is still given.
+    pub fn translate(&self, data: &[u8], options: &Options) -> (Result<HostProgram, String>, bool) {
+        if let Some(kept) = self.load(data) {
+            return (kept, true);
+        }
+        let made = translate(data, options).map_err(|error| error.to_string());
+        let _ = self.store(data, &made);
+        (made, false)
+    }
+}
+
+/// Deletes the folders `aside` on a thread of its own, when there are any.
+fn delete_later(aside: Vec<PathBuf>) {
+    if aside.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana programs clearing"))
+        .spawn(move || {
+            for folder in aside {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+        });
+}
+
+/// The digest a container is kept by: its header's, or for data that is no
+/// container, or whose header holds no digest, a hash of its bytes.
+pub fn digest_of(data: &[u8]) -> [u8; 16] {
+    match Container::parse(data) {
+        Ok(container) if container.digest != [0; 16] => container.digest,
+        _ => {
+            let mut hash = Hash128::new();
+            hash.bytes(data);
+            hash.digest()
+        }
+    }
+}
+
+/// `bytes` in lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// The code of program kind `kind`.
+const fn kind_code(kind: Kind) -> u8 {
+    match kind {
+        Kind::Pixel => 0,
+        Kind::Vertex => 1,
+        Kind::Geometry => 2,
+        Kind::Compute => 3,
+        Kind::Mesh => 4,
+    }
+}
+
+/// The program kind of code `code`.
+const fn kind_of(code: u8) -> Option<Kind> {
+    Some(match code {
+        0 => Kind::Pixel,
+        1 => Kind::Vertex,
+        2 => Kind::Geometry,
+        3 => Kind::Compute,
+        4 => Kind::Mesh,
+        _ => return None,
+    })
+}
+
+/// The kind code of a user word of kind `kind`.
+const fn word_code(kind: WordKind) -> u32 {
+    match kind {
+        WordKind::Constants => WORD_KINDS[0],
+        WordKind::Table => WORD_KINDS[1],
+        WordKind::Host(word) => word.code(),
+    }
+}
+
+/// The user word kind of code `code`.
+fn word_kind(code: u32) -> Option<WordKind> {
+    match code {
+        0 => Some(WordKind::Constants),
+        1 => Some(WordKind::Table),
+        other => HostWord::of(other).map(WordKind::Host),
+    }
+}
+
+/// A kept file's bytes being written.
+#[derive(Debug, Default)]
+struct Writer(Vec<u8>);
+
+impl Writer {
+    /// Adds `word`.
+    fn word(&mut self, word: u32) {
+        self.0.extend(word.to_le_bytes());
+    }
+
+    /// Adds `length` as a word.
+    fn length(&mut self, length: usize) {
+        self.word(u32::try_from(length).unwrap_or(u32::MAX));
+    }
+
+    /// Adds `bytes` after their length.
+    fn list(&mut self, bytes: &[u8]) {
+        self.length(bytes.len());
+        self.0.extend(bytes);
+    }
+
+    /// Adds `words` after their count.
+    fn words(&mut self, words: &[u32]) {
+        self.length(words.len());
+        for &word in words {
+            self.word(word);
+        }
+    }
+}
+
+/// `result` as a kept file's bytes.
+pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
+    let mut out = Writer(MAGIC.to_vec());
+    out.word(VERSION);
+    match result {
+        Err(reason) => {
+            out.0.push(REFUSED);
+            out.list(reason.as_bytes());
+        }
+        Ok(program) => {
+            out.0.push(TRANSLATED);
+            out.0.push(kind_code(program.kind));
+            let finished = &program.finished;
+            out.list(&finished.container);
+            out.word(finished.user_dwords);
+            out.word(finished.samplers);
+            out.0.extend(finished.comparisons.to_le_bytes());
+            for slots in [
+                &finished.root_cbvs,
+                &finished.root_srvs,
+                &finished.root_uavs,
+            ] {
+                out.words(slots);
+            }
+            out.word(finished.wave_size.unwrap_or(0));
+            out.length(finished.inexact.len());
+            for &form in &finished.inexact {
+                let place = INEXACT.iter().position(|&known| known == form);
+                out.word(
+                    place
+                        .and_then(|place| u32::try_from(place).ok())
+                        .unwrap_or(u32::MAX),
+                );
+            }
+            out.length(finished.ordered.len());
+            for table in &finished.ordered {
+                for value in [table.space, table.kind, table.element] {
+                    out.word(value);
+                }
+            }
+            out.length(program.user_words.len());
+            for word in &program.user_words {
+                for value in [word.index, word.slot, word_code(word.kind), word.dword] {
+                    out.word(value);
+                }
+            }
+            out.length(program.sampler_words.len());
+            for words in &program.sampler_words {
+                for &word in words {
+                    out.word(word);
+                }
+            }
+            out.length(program.views.len());
+            for view in &program.views {
+                for value in [
+                    u32::from(view.table),
+                    u32::from(view.constant),
+                    view.dword,
+                    view.offset,
+                    view.shift,
+                ] {
+                    out.word(value);
+                }
+            }
+        }
+    }
+    out.0
+}
+
+/// A cursor over a kept file's bytes.
+#[derive(Debug)]
+struct Reader<'a> {
+    /// The bytes.
+    bytes: &'a [u8],
+    /// Where the next read starts.
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// The next `len` bytes.
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let taken = self.bytes.get(self.at..self.at.checked_add(len)?)?;
+        self.at += len;
+        Some(taken)
+    }
+
+    /// The next byte.
+    fn byte(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+
+    /// The next `u32`.
+    fn word(&mut self) -> Option<u32> {
+        self.take(4)?.try_into().ok().map(u32::from_le_bytes)
+    }
+
+    /// The next `u64`.
+    fn wide(&mut self) -> Option<u64> {
+        self.take(8)?.try_into().ok().map(u64::from_le_bytes)
+    }
+
+    /// The next count, no more than the bytes left could hold at `each`
+    /// bytes an item.
+    fn count(&mut self, each: usize) -> Option<usize> {
+        let count = usize::try_from(self.word()?).ok()?;
+        (count.checked_mul(each)? <= self.bytes.len().saturating_sub(self.at)).then_some(count)
+    }
+
+    /// The next list of bytes.
+    fn list(&mut self) -> Option<&'a [u8]> {
+        let length = self.count(1)?;
+        self.take(length)
+    }
+
+    /// The next list of words.
+    fn words(&mut self) -> Option<Vec<u32>> {
+        let count = self.count(4)?;
+        (0..count).map(|_| self.word()).collect()
+    }
+}
+
+/// The translation or refusal a kept file's `bytes` hold; none when they
+/// are not one, run short or hold more.
+pub fn decode(bytes: &[u8]) -> Option<Result<HostProgram, String>> {
+    let mut reader = Reader { bytes, at: 0 };
+    if reader.take(4)? != MAGIC || reader.word()? != VERSION {
+        return None;
+    }
+    let result = match reader.byte()? {
+        REFUSED => Err(String::from_utf8(reader.list()?.to_vec()).ok()?),
+        TRANSLATED => Ok(translated(&mut reader)?),
+        _ => return None,
+    };
+    (reader.at == bytes.len()).then_some(result)
+}
+
+/// The translation `reader` holds next.
+fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
+    let kind = kind_of(reader.byte()?)?;
+    let container = reader.list()?.to_vec();
+    let dwords = reader.word()?;
+    let samplers = reader.word()?;
+    let comparisons = reader.wide()?;
+    let root_cbvs = reader.words()?;
+    let root_srvs = reader.words()?;
+    let root_uavs = reader.words()?;
+    let wave_size = Some(reader.word()?).filter(|&size| size != 0);
+    let inexact = (0..reader.count(4)?)
+        .map(|_| INEXACT.get(usize::try_from(reader.word()?).ok()?).copied())
+        .collect::<Option<Vec<_>>>()?;
+    let ordered = (0..reader.count(12)?)
+        .map(|_| {
+            Some(OrderedTable {
+                space: reader.word()?,
+                kind: reader.word()?,
+                element: reader.word()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let user_words = (0..reader.count(16)?)
+        .map(|_| {
+            Some(UserWord {
+                index: reader.word()?,
+                slot: reader.word()?,
+                kind: word_kind(reader.word()?)?,
+                dword: reader.word()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let sampler_words = (0..reader.count(16)?)
+        .map(|_| {
+            Some([
+                reader.word()?,
+                reader.word()?,
+                reader.word()?,
+                reader.word()?,
+            ])
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let views = (0..reader.count(20)?)
+        .map(|_| {
+            let table = u8::try_from(reader.word()?).ok()?;
+            let constant = u8::try_from(reader.word()?).ok()?;
+            let dword = reader.word()?;
+            let offset = reader.word()?;
+            let shift = reader.word()?;
+            (shift < 32).then_some(View {
+                table,
+                constant,
+                dword,
+                offset,
+                shift,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let static_samplers = (0_u32..)
+        .zip(&sampler_words)
+        .map(|(slot, &words)| {
+            let compares = comparisons
+                .checked_shr(slot)
+                .is_some_and(|bits| bits & 1 == 1);
+            StaticSampler::decode(words, compares)
+        })
+        .collect();
+    Some(HostProgram {
+        kind,
+        finished: Finished {
+            container,
+            user_dwords: dwords,
+            samplers,
+            comparisons,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            wave_size,
+            inexact,
+            ordered,
+        },
+        user_words,
+        sampler_words,
+        static_samplers,
+        views,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cache, MARK, decode, encode};
+    use crate::dxil::container::Kind;
+    use crate::emit::binding::{HostWord, OrderedTable, UserWord, WordKind};
+    use crate::emit::program::Finished;
+    use crate::emit::samplers::StaticSampler;
+    use crate::emit::translate::HostProgram;
+    use crate::lower::INEXACT;
+    use crate::trace::View;
+
+    /// A host program with every field holding something.
+    fn program() -> HostProgram {
+        let sampler_words = vec![[0x92, 0x00C0_0000, 0x1450_0000, 0], [1, 2, 3, 4]];
+        let comparisons = 0b10;
+        HostProgram {
+            kind: Kind::Pixel,
+            finished: Finished {
+                container: vec![1, 2, 3, 4, 5],
+                user_dwords: 7,
+                samplers: 2,
+                comparisons,
+                root_cbvs: vec![1, 255],
+                root_srvs: vec![3],
+                root_uavs: vec![4, 253],
+                wave_size: Some(32),
+                inexact: INEXACT.to_vec(),
+                ordered: vec![OrderedTable {
+                    space: 2,
+                    kind: 2,
+                    element: 0x409,
+                }],
+            },
+            user_words: vec![
+                UserWord {
+                    index: 0,
+                    slot: 0,
+                    kind: WordKind::Constants,
+                    dword: 0,
+                },
+                UserWord {
+                    index: 1,
+                    slot: 2,
+                    kind: WordKind::Table,
+                    dword: 0,
+                },
+                UserWord {
+                    index: 2,
+                    slot: 0,
+                    kind: WordKind::Host(HostWord::DispatchThreads),
+                    dword: 64,
+                },
+            ],
+            static_samplers: sampler_words
+                .iter()
+                .zip(0_u32..)
+                .map(|(&words, slot)| StaticSampler::decode(words, (comparisons >> slot) & 1 == 1))
+                .collect(),
+            sampler_words,
+            views: vec![View {
+                table: 1,
+                constant: 0,
+                dword: 2,
+                offset: 32,
+                shift: 5,
+            }],
+        }
+    }
+
+    /// A translation and a refusal read back as they were kept; a file cut
+    /// short, with a byte more, or of another magic does not read.
+    #[test]
+    fn keeps_translations_and_refusals() {
+        let made = Ok(program());
+        let bytes = encode(&made);
+        assert_eq!(decode(&bytes), Some(made));
+        let refused: Result<HostProgram, String> =
+            Err(String::from("refused at byte 0x10: a reason"));
+        assert_eq!(decode(&encode(&refused)), Some(refused));
+        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(decode(&longer), None);
+        let mut other = bytes;
+        other[0] ^= 1;
+        assert_eq!(decode(&other), None);
+    }
+
+    /// B9, the cache keyed by its fingerprint: what is kept under one
+    /// fingerprint is found under it again, refusals too, and opening the
+    /// cache under another fingerprint renews it, so nothing is found.
+    #[test]
+    fn renews_under_another_fingerprint() {
+        let folder =
+            std::env::temp_dir().join(format!("ravana-programs-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let data = b"not a container, so kept by its bytes' hash".to_vec();
+        let other = b"another".to_vec();
+        let cache = Cache::open(&folder, "first").unwrap();
+        cache.store(&data, &Ok(program())).unwrap();
+        let refused: Result<HostProgram, String> = Err(String::from("a reason"));
+        cache.store(&other, &refused).unwrap();
+        let again = Cache::open(&folder, "first").unwrap();
+        assert_eq!(again.load(&data), Some(Ok(program())));
+        assert_eq!(again.load(&other), Some(refused));
+        let renewed = Cache::open(&folder, "second").unwrap();
+        assert_eq!(renewed.load(&data), None);
+        assert_eq!(renewed.load(&other), None);
+        let mark = std::fs::read_to_string(folder.join("host-programs").join(MARK)).unwrap();
+        assert_eq!(mark, "second");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}

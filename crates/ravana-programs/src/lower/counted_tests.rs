@@ -102,19 +102,26 @@ fn storing_place(barrier: bool) -> Vec<u32> {
     words
 }
 
-/// Whether the host dispatches `native` by a count of threads, by its
-/// program form.
-fn counted(native: &native::Program) -> Option<u32> {
+/// Whether a host whose widest wave has `widest` lanes dispatches `native`
+/// by a count of threads, by its program form.
+fn counted_on(native: &native::Program, widest: u32) -> Option<u32> {
     let form = build(&native.code, native.wave64, native.vgprs).unwrap();
-    counted_width(native, &form)
+    counted_width(native, &form, widest)
+}
+
+/// Whether a host of 32-lane waves dispatches `native` by a count of
+/// threads.
+fn counted(native: &native::Program) -> Option<u32> {
+    counted_on(native, 32)
 }
 
 /// Spec 11 3.1 step 1 and 3.27: a structure builder's program of a group
 /// wider than one thread along X alone, in waves of 32, without a barrier,
 /// is dispatched by a count of threads and asks for the count as the host
-/// word whose dword is the group width; a group of one thread, a group
-/// with Y or Z, a program in waves of 64, one with a barrier, and one
-/// without a spilled table are not.
+/// word whose dword is the group width, as is one in waves of 64 on a host
+/// of 64-lane waves; a group of one thread, a group with Y or Z, a program
+/// in waves of 64 on a host of narrower or unknown waves, one with a
+/// barrier, and one without a spilled table are not.
 #[test]
 fn which_dispatches_are_counted() {
     let words = storing_place(false);
@@ -134,6 +141,8 @@ fn which_dispatches_are_counted() {
     }
     let wide = builder_program(&words, [2 * WIDTH, 1, 1], true);
     assert_eq!(counted(&wide), None);
+    assert_eq!(counted_on(&wide, 0), None);
+    assert_eq!(counted_on(&wide, 64), Some(2 * WIDTH));
     let waiting = builder_program(&storing_place(true), [WIDTH, 1, 1], false);
     assert_eq!(counted(&waiting), None);
     let mut unspilled = plain;

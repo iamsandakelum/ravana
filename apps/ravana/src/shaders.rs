@@ -1,6 +1,8 @@
-//! `ravana shaders`: reads every shader program the game ships and decodes
-//! its machine code, the first step of translating it for the PC. The
-//! game's archive is only read.
+//! `ravana shaders`: reads every shader program the game ships, decodes
+//! its machine code and translates each container with the fresh
+//! translator, keeping the translations in the cache; with `--check`
+//! (`--build`), builds a pipeline of every translated program on this PC's
+//! card. The game's archive is only read.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
@@ -17,15 +19,17 @@ use anyhow::{Context, Result, bail};
 use ravana_core::Config;
 use ravana_core::logging::banner;
 use ravana_core::progress::{self, Progress, Surface, Unit, bytes, duration, grouped};
+use ravana_programs::dxil::container::Kind;
+use ravana_programs::emit::translate::HostProgram;
 use ravana_shader::archive::{self, Record};
 use ravana_shader::container::{Container, Tag};
-use ravana_shader::dxil::container::Kind;
 use ravana_shader::isa::{self, Encoding};
 use ravana_shader::kept;
 use ravana_shader::native::{self, Program, Stage, StageIo};
 use ravana_shader::pack::{self, Pack};
-use ravana_shader::signature::{Signature, SignatureElement, Signatures};
-use ravana_shader::translate;
+use ravana_shader::signature::{Signature, Signatures};
+
+use crate::translation::{self, Translator};
 
 /// The archive holding the game's shaders.
 const ARCHIVE: &str = "shaders.rpf";
@@ -75,20 +79,16 @@ struct Tally {
     failures: Vec<(String, String)>,
     /// How many could not be read.
     failed: u64,
-    /// Programs translated.
+    /// Containers translated.
     translated: u64,
     /// The bytes of their PC containers.
     translated_bytes: u64,
-    /// Why programs were not translated, how often, and one of them.
+    /// Why containers were not translated, how often, and one of them.
     refusals: BTreeMap<String, (u64, String)>,
-    /// Compute programs in waves of 64 translated with each half of a wave
-    /// on a PC wave of its own.
-    split: u64,
-    /// Why the others run both halves on one PC wave, how often, and one
-    /// of them.
-    tied: BTreeMap<String, (u64, String)>,
-    /// The translated programs kept for checking: name, kind, container.
-    kept: Vec<(String, Kind, Vec<u8>)>,
+    /// Translations an earlier census or run kept, found in the cache.
+    cached: u64,
+    /// The translated programs kept for checking, by name.
+    kept: Vec<(String, HostProgram)>,
 }
 
 impl Tally {
@@ -124,10 +124,7 @@ impl Tally {
         for (reason, (count, example)) in other.refusals {
             self.refusals.entry(reason).or_insert((0, example)).0 += count;
         }
-        self.split += other.split;
-        for (reason, (count, example)) in other.tied {
-            self.tied.entry(reason).or_insert((0, example)).0 += count;
-        }
+        self.cached += other.cached;
         self.kept.extend(other.kept);
     }
 }
@@ -202,7 +199,7 @@ fn work(
     next: &AtomicUsize,
     seen: &Mutex<HashSet<[u8; 32]>>,
     progress: &Progress,
-    keep: bool,
+    (translator, keep): (&Translator, bool),
 ) -> Tally {
     let unpacking = progress.stage(2);
     let decoding = progress.stage(3);
@@ -237,9 +234,8 @@ fn work(
             &container,
             &name,
             &mut tally,
-            &decoding,
-            &translating,
-            keep.then_some(&mut kept),
+            (&decoding, &translating),
+            (translator, keep.then_some(&mut kept)),
         );
         progress.warn(warnings);
     }
@@ -290,14 +286,15 @@ fn signatures_of(container: &Container<'_>) -> Result<Signatures, ravana_shader:
     })
 }
 
-/// Decodes the native programs of one container; the warnings it gives.
+/// Decodes the native programs of one container and translates it with
+/// `translator`, keeping the translation in `kept` when given; the
+/// warnings it gives.
 fn examine(
     data: &[u8],
     name: &str,
     tally: &mut Tally,
-    decoding: &progress::Stage,
-    translating: &progress::Stage,
-    mut kept: Option<&mut Vec<(String, Kind, Vec<u8>)>>,
+    (decoding, translating): (&progress::Stage, &progress::Stage),
+    (translator, kept): (&Translator, Option<&mut Vec<(String, HostProgram)>>),
 ) -> u64 {
     let container = match Container::parse(data) {
         Ok(container) => container,
@@ -309,13 +306,6 @@ fn examine(
     let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
         .into_iter()
         .find_map(|tag| container.part(tag));
-    let signatures = match signatures_of(&container) {
-        Ok(signatures) => signatures,
-        Err(error) => {
-            tally.fail(name, &error);
-            return 1;
-        }
-    };
     let programs = match part.map(native::programs).transpose() {
         Ok(programs) => programs.unwrap_or_default(),
         Err(error) => {
@@ -328,42 +318,32 @@ fn examine(
         return 0;
     }
     decoding.grow(programs.len() as u64);
-    translating.grow(programs.len() as u64);
+    translating.grow(1);
     let mut warnings = 0;
     for program in &programs {
         warnings += decode(program, name, tally);
         decoding.advance(1);
-        translating.show(name);
-        match translate::translate(program, &signatures) {
-            Ok(translation) => {
-                tally.translated += 1;
-                tally.translated_bytes += translation.container.len() as u64;
-                if translation.split {
-                    tally.split += 1;
-                } else if program.wave64
-                    && program.stage == Stage::Cs
-                    && let Some(reason) = translate::halves_tied(program, &signatures)
-                {
-                    tally
-                        .tied
-                        .entry(reason)
-                        .or_insert_with(|| (0, name.to_owned()))
-                        .0 += 1;
-                }
-                if let Some(kept) = kept.as_deref_mut() {
-                    kept.push((name.to_owned(), translation.kind, translation.container));
-                }
-            }
-            Err(refusal) => {
-                tally
-                    .refusals
-                    .entry(refusal.to_string())
-                    .or_insert_with(|| (0, name.to_owned()))
-                    .0 += 1;
+    }
+    translating.show(name);
+    let (translated, kept_before) = translator.translate(data);
+    tally.cached += u64::from(kept_before);
+    match translated {
+        Ok(program) => {
+            tally.translated += 1;
+            tally.translated_bytes += program.finished.container.len() as u64;
+            if let Some(kept) = kept {
+                kept.push((name.to_owned(), program));
             }
         }
-        translating.advance(1);
+        Err(reason) => {
+            tally
+                .refusals
+                .entry(reason)
+                .or_insert_with(|| (0, name.to_owned()))
+                .0 += 1;
+        }
     }
+    translating.advance(1);
     warnings
 }
 
@@ -422,6 +402,8 @@ pub(crate) fn census(config: &Config, check: bool) -> Result<String> {
     );
     let data = read(&path, &progress.stage(0))?;
     let records = find(&data, &progress.stage(1));
+    let gpu = ravana_d3d::Gpu::new().ok();
+    let translator = Translator::open(&config.cache_dir(), gpu.as_ref());
     let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
     let (unpacking, decoding, translating) =
         (progress.stage(2), progress.stage(3), progress.stage(4));
@@ -435,7 +417,9 @@ pub(crate) fn census(config: &Config, check: bool) -> Result<String> {
             .filter_map(|_| {
                 std::thread::Builder::new()
                     .stack_size(WORKER_STACK)
-                    .spawn_scoped(scope, || work(&records, &next, &seen, &progress, check))
+                    .spawn_scoped(scope, || {
+                        work(&records, &next, &seen, &progress, (&translator, check))
+                    })
                     .ok()
             })
             .collect();
@@ -453,7 +437,8 @@ pub(crate) fn census(config: &Config, check: bool) -> Result<String> {
     let taken = progress.finish();
     let mut out = report(&tally, records.len(), size, taken, threads);
     if check {
-        out.push_str(&check_pipelines(&tally.kept)?);
+        let gpu = gpu.context("creating a Direct3D 12 device")?;
+        out.push_str(&check_pipelines(&gpu, &tally.kept));
     }
     Ok(out)
 }
@@ -577,212 +562,162 @@ fn keep_container(bytes: &[u8], cache: &Path, ahead: &mut Ahead) {
     }
 }
 
-/// A pixel program writing zero to render target 0, translated from
-/// console code, to draw with the vertex and mesh programs checked.
-///
-/// # Errors
-///
-/// Returns an error when it does not translate.
-fn plain_pixel() -> Result<Vec<u8>> {
-    let code: Vec<u8> = [0xF800_180F_u32, 0, 0xBF81_0000]
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
-    let program = Program {
-        stage: Stage::Ps,
-        wave64: false,
-        vgprs: 4,
-        sgprs: 4,
-        lds_bytes: 0,
-        layout: Vec::new(),
-        bindings: Vec::new(),
-        io: StageIo::Pixel {
-            inputs: Vec::new(),
-            input_address: 0,
-            shader_control: 0,
-            patches: Vec::new(),
-        },
-        code,
-    };
-    let target = SignatureElement {
-        stream: 0,
-        name: String::from("SV_Target"),
-        index: 0,
-        system_value: 64,
-        component: 3,
-        register: Some(0),
-        mask: 0xF,
-        used: 0,
-        precision: 0,
-    };
-    let signatures = Signatures {
-        output: Signature {
-            elements: vec![target],
-        },
-        ..Signatures::default()
-    };
-    Ok(translate::translate(&program, &signatures)?.container)
-}
-
-/// The values the input assembler gives the vertex program `container`:
-/// its input signature's elements other than system values.
-///
-/// # Errors
-///
-/// Returns an error when its input signature does not read.
-fn vertex_inputs(container: &[u8]) -> Result<Vec<ravana_d3d::VertexInput>> {
-    let parsed = Container::parse(container)?;
-    let signature = parsed
-        .part(Tag::ISG1)
-        .map(Signature::parse)
-        .transpose()?
-        .unwrap_or_default();
-    Ok(signature
-        .elements
-        .into_iter()
-        .filter(|element| element.system_value == 0)
-        .map(|element| ravana_d3d::VertexInput {
-            kind: match element.component {
-                1 => ravana_d3d::InputKind::Unsigned,
-                2 => ravana_d3d::InputKind::Signed,
-                _ => ravana_d3d::InputKind::Float,
-            },
-            columns: u8::try_from(8 - element.mask.leading_zeros()).unwrap_or(4),
-            name: element.name,
-            index: element.index,
-        })
-        .collect())
-}
-
-/// Builds the pipeline of the translated program `container` of `kind`,
-/// graphics programs drawing with `pixel`; whether it is one built.
-///
-/// # Errors
-///
-/// Returns why the runtime or driver refused it.
-fn build_pipeline(
-    gpu: &ravana_d3d::Gpu,
-    kind: Kind,
-    container: &[u8],
-    pixel: &[u8],
-) -> Result<bool> {
-    let parameters = [ravana_d3d::RootParameter::Cbv(0)];
-    match kind {
-        Kind::Compute => {
-            ravana_d3d::ComputeProgram::from_dxil(gpu, container, &parameters, true)?;
-        }
-        Kind::Vertex => {
-            let inputs = vertex_inputs(container)?;
-            ravana_d3d::GraphicsProgram::vertex(gpu, container, pixel, &inputs, &parameters, true)?;
-        }
-        Kind::Mesh => {
-            ravana_d3d::GraphicsProgram::mesh(gpu, container, pixel, &parameters, true)?;
-        }
-        Kind::Pixel | Kind::Geometry => return Ok(false),
-    }
-    Ok(true)
-}
-
 /// The most threads the pipeline check uses: compiles of the largest
 /// programs take hundreds of megabytes each in the driver.
 const CHECK_WORKERS: usize = 16;
 
+/// What the pipeline check found, gathered from its threads.
+#[derive(Debug, Default)]
+struct Checked {
+    /// How long the runtime and the driver took to create each pipeline
+    /// built, by the kind of the program it was built of.
+    times: Vec<(Kind, Duration)>,
+    /// The programs whose pipelines were refused, by name, and why.
+    refused: Vec<(String, String)>,
+    /// The programs the validator refused, by name, and why.
+    invalid: Vec<(String, String)>,
+    /// How many programs the validator passed.
+    validated: u64,
+}
+
 /// Validates and builds a pipeline of every program in `kept` on this PC's
-/// graphics card, on several threads sharing one device, vertex and mesh
-/// programs with a plain pixel program; a report of those refused.
-///
-/// # Errors
-///
-/// Returns an error when there is no Direct3D 12 device.
-fn check_pipelines(kept: &[(String, Kind, Vec<u8>)]) -> Result<String> {
-    let pixel = plain_pixel().context("translating the plain pixel program")?;
+/// graphics card `gpu`, on several threads sharing it, each program alone
+/// with the root signature its binding asks for, a pixel program fed by a
+/// vertex program writing 0 and a vertex or mesh program finished by a
+/// pixel program writing 0; a report of the pipelines built and refused,
+/// how long their creation took, in all and by the kind of program, and
+/// the refusals counted by reason.
+fn check_pipelines(gpu: &ravana_d3d::Gpu, kept: &[(String, HostProgram)]) -> String {
     let next = AtomicUsize::new(0);
-    let refused: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    let invalid: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    let validated = AtomicUsize::new(0);
-    let built = AtomicUsize::new(0);
+    let checked = Mutex::new(Checked::default());
     let workers = std::thread::available_parallelism()
         .map_or(4, NonZero::get)
         .div_ceil(2)
         .clamp(1, CHECK_WORKERS);
-    let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
-    let check = || -> Result<()> {
-        while let Some((name, kind, container)) = kept.get(next.fetch_add(1, Ordering::Relaxed)) {
-            match ravana_d3d::validate_dxil(container) {
-                Some(Ok(())) => {
-                    validated.fetch_add(1, Ordering::Relaxed);
-                }
-                Some(Err(messages)) => invalid
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
+    let check = || {
+        while let Some((name, program)) = kept.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let validated = ravana_d3d::validate_dxil(&program.finished.container);
+            let built = translation::build(gpu, program);
+            let mut checked = checked.lock().unwrap_or_else(PoisonError::into_inner);
+            match validated {
+                Some(Ok(())) => checked.validated += 1,
+                Some(Err(messages)) => checked
+                    .invalid
                     .push((name.clone(), messages.replace('\n', " "))),
                 None => {}
             }
-            match build_pipeline(&gpu, *kind, container, &pixel) {
-                Ok(true) => {
-                    built.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    built.fetch_add(1, Ordering::Relaxed);
-                    refused
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((name.clone(), format!("{error:#}")));
-                }
+            match built {
+                Ok(Some(created_in)) => checked.times.push((program.kind, created_in)),
+                Ok(None) => {}
+                Err(error) => checked
+                    .refused
+                    .push((name.clone(), translation::reason(&error))),
             }
         }
-        Ok(())
     };
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(check)).collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("a pipeline check thread panicked")))
-            })
-            .collect::<Result<Vec<()>>>()
-    })?;
-    let mut refused = refused.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let mut invalid = invalid.into_inner().unwrap_or_else(PoisonError::into_inner);
-    refused.sort();
-    invalid.sort();
-    let validated = validated.into_inner() as u64;
-    let built = built.into_inner();
-    let accepted = built - refused.len();
+        for _ in 0..workers {
+            scope.spawn(check);
+        }
+    });
+    let checked = checked.into_inner().unwrap_or_else(PoisonError::into_inner);
     let mut rows = vec![
         (
             "pipelines",
             format!(
-                "{} built · {} refused",
-                grouped(accepted as u64),
-                grouped(refused.len() as u64)
+                "{} built · {} refused · on {workers} threads",
+                grouped(checked.times.len() as u64),
+                grouped(checked.refused.len() as u64)
             ),
         ),
         (
             "validator",
             format!(
                 "{} passed · {} failed",
-                grouped(validated),
-                grouped(invalid.len() as u64)
+                grouped(checked.validated),
+                grouped(checked.invalid.len() as u64)
             ),
         ),
     ];
-    rows.extend(
-        invalid
+    let all = checked.times.iter().map(|&(_, took)| took).collect();
+    rows.extend(spread_of(all).map(|spread| ("created in", spread)));
+    for (kind, label) in [
+        (Kind::Vertex, "vertex"),
+        (Kind::Pixel, "pixel"),
+        (Kind::Mesh, "mesh"),
+        (Kind::Compute, "compute"),
+    ] {
+        let times = checked
+            .times
             .iter()
+            .filter(|&&(of, _)| of == kind)
+            .map(|&(_, took)| took)
+            .collect();
+        rows.extend(spread_of(times).map(|spread| (label, spread)));
+    }
+    rows.extend(
+        by_reason(&checked.invalid)
+            .into_iter()
             .take(LISTED)
-            .map(|(name, error)| ("invalid", format!("{name}: {error}"))),
+            .map(|row| ("invalid", row)),
     );
     rows.extend(
-        refused
-            .iter()
+        by_reason(&checked.refused)
+            .into_iter()
             .take(LISTED)
-            .map(|(name, error)| ("refused", format!("{name}: {error}"))),
+            .map(|row| ("refused", row)),
     );
-    Ok(banner("Pipeline check", &rows))
+    banner("Pipeline check", &rows)
+}
+
+/// How many `times` there are, their median, 90th percentile and largest;
+/// none when there are none.
+fn spread_of(mut times: Vec<Duration>) -> Option<String> {
+    times.sort_unstable();
+    let largest = times.last().copied()?;
+    let at = |share: usize| {
+        times
+            .get(times.len() * share / 100)
+            .copied()
+            .unwrap_or(largest)
+    };
+    Some(format!(
+        "{} · median {} · p90 {} · max {}",
+        grouped(times.len() as u64),
+        millis(at(50)),
+        millis(at(90)),
+        millis(largest)
+    ))
+}
+
+/// `value` in milliseconds to a tenth, or in seconds to a hundredth from
+/// a second up.
+fn millis(value: Duration) -> String {
+    let seconds = value.as_secs_f64();
+    if seconds >= 1.0 {
+        format!("{seconds:.2} s")
+    } else {
+        format!("{:.1} ms", seconds * 1000.0)
+    }
+}
+
+/// The reasons of `failures`, each with how many programs gave it and the
+/// first of them by name, the commonest first.
+fn by_reason(failures: &[(String, String)]) -> Vec<String> {
+    let mut reasons: BTreeMap<&str, (u64, &str)> = BTreeMap::new();
+    for (name, reason) in failures {
+        let entry = reasons.entry(reason.as_str()).or_insert((0, name.as_str()));
+        entry.0 += 1;
+        entry.1 = entry.1.min(name.as_str());
+    }
+    let mut rows: Vec<(u64, &str, &str)> = reasons
+        .into_iter()
+        .map(|(reason, (count, first))| (count, reason, first))
+        .collect();
+    rows.sort_by_key(|&(count, reason, _)| (Reverse(count), reason));
+    rows.into_iter()
+        .map(|(count, reason, first)| format!("{} × {reason} · {first}", grouped(count)))
+        .collect()
 }
 
 /// The census as text.
@@ -803,39 +738,20 @@ fn report(tally: &Tally, records: usize, size: u64, taken: Duration, threads: us
         }
     }
     rows.push(("mix", mix(tally)));
-    let programs: u64 = tally.programs.values().sum();
+    let refused: u64 = tally.refusals.values().map(|(count, _)| count).sum();
     rows.push((
         "translated",
         format!(
-            "{} of {} programs · {} of PC programs",
+            "{} of {} containers · {} of PC programs · {} kept before",
             grouped(tally.translated),
-            grouped(programs),
-            bytes(tally.translated_bytes)
+            grouped(tally.translated + refused),
+            bytes(tally.translated_bytes),
+            grouped(tally.cached)
         ),
     ));
-    let compute = tally.programs.get(&(Stage::Cs, true)).copied().unwrap_or(0);
-    if compute > 0 {
-        rows.push((
-            "halves apart",
-            format!(
-                "{} of {} compute programs in waves of 64",
-                grouped(tally.split),
-                grouped(compute)
-            ),
-        ));
-    }
     let mut out = banner("Shader census", &rows);
     if !tally.refusals.is_empty() {
         out.push_str(&refusals(tally));
-    }
-    if !tally.tied.is_empty() {
-        out.push_str(&listing(
-            &tally.tied,
-            &format!(
-                "Waves of 64 kept on one PC wave ({} reasons)",
-                grouped(tally.tied.len() as u64)
-            ),
-        ));
     }
     if !tally.unknown.is_empty() {
         out.push_str(&unknown_opcodes(tally));
@@ -1038,17 +954,18 @@ pub(crate) fn show(config: &Config, wanted: &str, check: bool) -> Result<String>
     let pack = pack_bytes
         .as_deref()
         .and_then(|bytes| Pack::parse(bytes).ok());
+    let gpu = ravana_d3d::Gpu::new().ok();
     let card = if check {
-        let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
-        let pixel = plain_pixel().context("translating the plain pixel program")?;
-        Some((gpu, pixel))
+        Some(gpu.as_ref().context("creating a Direct3D 12 device")?)
     } else {
         None
     };
+    let translator = Translator::open(&config.cache_dir(), gpu.as_ref());
     let shown = Shown {
         config,
         pack: pack.as_ref(),
-        card: card.as_ref(),
+        card,
+        translator: &translator,
     };
     let mut out = String::new();
     for record in &matching {
@@ -1064,13 +981,7 @@ pub(crate) fn show(config: &Config, wanted: &str, check: bool) -> Result<String>
             let programs = native::programs(&kept.bytes)
                 .with_context(|| format!("reading the programs of {name}"))?;
             for program in &programs {
-                shown.program(
-                    &mut out,
-                    name,
-                    &kept.digest,
-                    program,
-                    &Signatures::default(),
-                )?;
+                shown.program(&mut out, name, &kept.digest, program)?;
             }
         } else {
             shown.container(&mut out, name, &kept.bytes)?;
@@ -1144,14 +1055,15 @@ struct Shown<'a> {
     config: &'a Config,
     /// The game's pipeline pack, when found.
     pack: Option<&'a Pack<'a>>,
-    /// The graphics card each translation is built on, with the plain pixel
-    /// program vertex and mesh programs are built with, when asked.
-    card: Option<&'a (ravana_d3d::Gpu, Vec<u8>)>,
+    /// The graphics card each translation is built on, when asked.
+    card: Option<&'a ravana_d3d::Gpu>,
+    /// The fresh translator each container is translated with.
+    translator: &'a Translator,
 }
 
 impl Shown<'_> {
     /// Writes to `out` the signatures of the container `bytes`, of the
-    /// shader `name`, and each of its programs.
+    /// shader `name`, each of its programs, and its translation.
     ///
     /// # Errors
     ///
@@ -1180,27 +1092,31 @@ impl Shown<'_> {
             .with_context(|| format!("reading the programs of {name}"))?
             .unwrap_or_default();
         for program in &programs {
-            self.program(out, name, &digest, program, &signatures)?;
+            self.program(out, name, &digest, program)?;
         }
+        out.push_str(&translated(
+            self.config,
+            self.translator,
+            name,
+            bytes,
+            self.card,
+        )?);
         Ok(())
     }
 
     /// Writes to `out` the program `program` of the shader `name`, whose
     /// container has digest `digest`: its stage and sizes, what it reads,
-    /// its machine code, what the pipeline pack compiled from it, and its
-    /// translation.
+    /// its machine code, and what the pipeline pack compiled from it.
     ///
     /// # Errors
     ///
-    /// Returns an error when the code does not decode or the PC program
-    /// cannot be written.
+    /// Returns an error when the code does not decode.
     fn program(
         &self,
         out: &mut String,
         name: &str,
         digest: &[u8; 16],
         program: &Program,
-        signatures: &Signatures,
     ) -> Result<()> {
         let _ = writeln!(
             out,
@@ -1216,13 +1132,6 @@ impl Shown<'_> {
             .with_context(|| format!("decoding {name}"))?;
         let _ = writeln!(out, "{listing}");
         out.push_str(&pack_compiles(self.pack, digest, program)?);
-        out.push_str(&translated(
-            self.config,
-            name,
-            program,
-            signatures,
-            self.card,
-        )?);
         Ok(())
     }
 }
@@ -1339,24 +1248,25 @@ fn digest_text(bytes: &[u8]) -> String {
         })
 }
 
-/// What translating `program`, of the shader `name`, gives: where its PC
-/// program went, and whether its waves of 64 run their halves apart; or
-/// why it is not translated.
+/// What translating the container `container`, of the shader `name`, with
+/// `translator` gives: where its PC program went, whether the cache kept
+/// it before, and with `card` how the card took its pipeline; or why it is
+/// not translated.
 ///
 /// # Errors
 ///
 /// Returns an error when the PC program cannot be written.
 fn translated(
     config: &Config,
+    translator: &Translator,
     name: &str,
-    program: &Program,
-    signatures: &Signatures,
-    card: Option<&(ravana_d3d::Gpu, Vec<u8>)>,
+    container: &[u8],
+    card: Option<&ravana_d3d::Gpu>,
 ) -> Result<String> {
-    let (translated, tally) = translate::translate_tallied(program, signatures);
-    let translation = match translated {
-        Ok(translation) => translation,
-        Err(refusal) => return Ok(format!("  not translated: {refusal}\n\n")),
+    let (result, kept_before) = translator.translate(container);
+    let program = match result {
+        Ok(program) => program,
+        Err(reason) => return Ok(format!("  not translated: {reason}\n\n")),
     };
     let folder = config.cache_dir().join("translated");
     config.create_dir(&folder)?;
@@ -1370,40 +1280,36 @@ fn translated(
             }
         })
         .collect();
-    let path = folder.join(format!("{file}_{}.dxil", program.stage.name()));
-    std::fs::write(&path, &translation.container)
+    let path = folder.join(format!("{file}_{}.dxil", program.kind.model_name()));
+    std::fs::write(&path, &program.finished.container)
         .with_context(|| format!("writing {}", path.display()))?;
     let mut out = format!(
-        "  translated: {} · {} of PC program\n",
+        "  translated: {} · {} of PC program · {}\n",
         path.display(),
-        bytes(translation.container.len() as u64)
+        bytes(program.finished.container.len() as u64),
+        if kept_before {
+            "kept before"
+        } else {
+            "made now"
+        }
     );
-    let emitted: usize = tally.iter().map(|&(_, _, pc)| pc).sum();
-    let _ = writeln!(
-        out,
-        "  PC instructions emitted by console opcode, {emitted} in all, before folding:"
-    );
-    for &(opcode, count, pc) in tally.iter().take(16) {
-        let _ = writeln!(
-            out,
-            "    {pc:>7}  {opcode} x{count} ({} each)",
-            pc / count.max(1)
-        );
-    }
-    if let Some((gpu, pixel)) = card {
+    if let Some(gpu) = card {
         let started = std::time::Instant::now();
-        let built = build_pipeline(gpu, translation.kind, &translation.container, pixel);
+        let built = translation::build(gpu, &program);
         let took = started.elapsed().as_secs_f64();
         let _ = match built {
-            Ok(true) => writeln!(out, "  built on the card in {took:.1} s"),
-            Ok(false) => writeln!(out, "  not built alone: a pixel or geometry program"),
-            Err(error) => writeln!(out, "  the card refused it after {took:.1} s: {error:#}"),
+            Ok(Some(created_in)) => writeln!(
+                out,
+                "  built on the card in {took:.1} s, {} of it creating the pipeline",
+                millis(created_in)
+            ),
+            Ok(None) => writeln!(out, "  not built: a geometry program"),
+            Err(error) => writeln!(
+                out,
+                "  the card refused it after {took:.1} s: {}",
+                translation::reason(&error)
+            ),
         };
-    }
-    if program.wave64 && program.stage == Stage::Cs {
-        let halves = translate::halves_tied(program, signatures)
-            .map_or_else(|| String::from("apart"), |why| format!("together: {why}"));
-        let _ = writeln!(out, "  halves of a wave: {halves}");
     }
     out.push('\n');
     Ok(out)

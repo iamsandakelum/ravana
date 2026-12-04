@@ -67,6 +67,28 @@ pub const ROOT_CBV_BYTES: u32 = 1 << 16;
 /// The most root constants the host root signature gives a stage.
 pub const ROOT_CONSTANTS: u32 = 64;
 
+/// The register space of the first table of ordered views, past the user
+/// data's and the root views'.
+pub const ORDERED_FIRST_SPACE: u32 = 2;
+
+/// The most kinds of ordered views a program takes, a register space each.
+pub const ORDERED_KINDS: u32 = 16;
+
+/// A table of every view of the view heap that a program reads and writes
+/// in the order of the primitives covering each pixel, as views of one
+/// kind: the host binds the heap from `u0` of its register space, so the
+/// program indexes it by the heap's own slots. The card hangs on such
+/// views taken from the heap by index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OrderedTable {
+    /// Its register space.
+    pub space: u32,
+    /// The resource kind code of its views.
+    pub kind: u32,
+    /// The element its texels are read and written as.
+    pub element: u32,
+}
+
 /// A word the host works out for a program at bind time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HostWord {
@@ -87,11 +109,16 @@ pub enum HostWord {
     /// The threads along X of a dispatch counted in threads, 0 for all;
     /// the word's dword holds the group width.
     DispatchThreads,
+    /// The low 32 bits of the title address where a root slot's table
+    /// starts, its heap's start plus its byte offset.
+    TableAddressLow,
+    /// The high 32 bits of that address.
+    TableAddressHigh,
 }
 
 impl HostWord {
     /// Every host word, by code.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::CopiesBase,
         Self::ViewAddressLow,
         Self::ViewAddressHigh,
@@ -99,6 +126,8 @@ impl HostWord {
         Self::RootAddressLow,
         Self::RootAddressHigh,
         Self::DispatchThreads,
+        Self::TableAddressLow,
+        Self::TableAddressHigh,
     ];
 
     /// Its code.
@@ -177,11 +206,11 @@ mod tests {
     #[test]
     fn numbers_host_words() {
         let codes: Vec<u32> = HostWord::ALL.iter().map(|word| word.code()).collect();
-        assert_eq!(codes, (0x100..=0x106).collect::<Vec<_>>());
+        assert_eq!(codes, (0x100..=0x108).collect::<Vec<_>>());
         for word in HostWord::ALL {
             assert_eq!(HostWord::of(word.code()), Some(word));
         }
-        assert_eq!(HostWord::of(0x107), None);
+        assert_eq!(HostWord::of(0x109), None);
         assert_eq!(HostWord::of(0xFF), None);
     }
 

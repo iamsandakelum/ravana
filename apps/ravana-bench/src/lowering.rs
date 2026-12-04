@@ -11,12 +11,17 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use ravana_d3d::sign_dxil;
+use ravana_programs::container::Container as ProgramContainer;
+use ravana_programs::emit::console_signature::ConsoleSignatures;
 use ravana_programs::emit::ladder::Rung;
+use ravana_programs::emit::named::{WaterSwitches, patch_water};
 use ravana_programs::emit::switches::LadderSwitches;
 use ravana_programs::emit::translate::{Options, TranslateError, translate_ranked};
 use ravana_programs::lower::options::float_forms::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
-use ravana_programs::lower::options::{HostFacts, LowerSwitches};
+use ravana_programs::lower::options::{HostFacts, LowerModes, LowerSwitches};
+use ravana_programs::lower::{LowerInput, lower_program};
 use ravana_programs::native;
+use ravana_programs::prepare::prepare;
 use ravana_shader::container::{Container, Tag};
 use ravana_shader::signature::{Signature, Signatures};
 
@@ -70,6 +75,9 @@ pub(crate) struct Lowered {
     /// Programs the validator refused only for mesh outputs past its
     /// 32 KiB, which the drivers take.
     capped: u64,
+    /// Named programs given the light-writer patch, the tile-append and
+    /// the local-to-plain rewrites, and of them those that lower patched.
+    water: [u64; 4],
 }
 
 impl Lowered {
@@ -95,6 +103,9 @@ impl Lowered {
         self.invalid += other.invalid;
         self.unchecked += other.unchecked;
         self.capped += other.capped;
+        for (sum, count) in self.water.iter_mut().zip(other.water) {
+            *sum += count;
+        }
         self.messages.extend(other.messages);
         self.messages.truncate(KEPT);
     }
@@ -119,6 +130,7 @@ impl Lowered {
             switches: LowerSwitches::default(),
             ladder: LadderSwitches::default(),
         };
+        count_water(self, data, program, &options);
         let outcome = std::panic::catch_unwind(|| translate_ranked(data, &options));
         let (translated, rung) = match outcome {
             Ok((Ok(translated), rung)) => (translated, rung),
@@ -161,6 +173,43 @@ impl Lowered {
             .entry(program.stage.name())
             .or_default()
             .push((container.len() as u64, old_size(data, index)));
+    }
+}
+
+/// The water patches `program`, of the container `data`, takes on the card
+/// `options` describe, counted into `lowered` with whether the patched
+/// program lowers.
+fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, options: &Options) {
+    let Ok(container) = ProgramContainer::parse(data) else {
+        return;
+    };
+    let patched = patch_water(
+        container.digest,
+        program,
+        options.host.widest_wave,
+        WaterSwitches::default(),
+    );
+    let Ok(Some((made, which))) = patched else {
+        return;
+    };
+    let lowers = prepare(&made).is_ok_and(|prepared| {
+        lower_program(&LowerInput {
+            native: &made,
+            prepared: &prepared,
+            signatures: &ConsoleSignatures::default(),
+            host: options.host,
+            switches: options.switches,
+            modes: LowerModes::default(),
+        })
+        .is_ok()
+    });
+    for (count, taken) in lowered.water.iter_mut().zip([
+        which.light_writers,
+        which.tile_append,
+        which.local_plain,
+        lowers,
+    ]) {
+        *count += u64::from(taken);
     }
 }
 
@@ -260,6 +309,11 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
         "lowering {made} programs for the card's float forms, {refused} refused, {unprepared} not prepared, {} panics; validator {} pass, {} fail, {} unchecked, {} past the mesh output cap the drivers take",
         lowered.panics, lowered.valid, lowered.invalid, lowered.unchecked, lowered.capped
     );
+    let [light_writers, tile_append, local_plain, lowering] = lowered.water;
+    let _ = writeln!(
+        out,
+        "  water patches for the card: light writers on {light_writers} programs, tile append on {tile_append}, local to plain on {local_plain}; {lowering} of the patched programs lower"
+    );
     let mut reasons: Vec<(&&str, &u64)> = lowered.refused.iter().collect();
     reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     for (reason, count) in reasons.iter().take(LISTED) {
@@ -301,6 +355,14 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
             spread(&old)
         );
     }
+    let mut all: Vec<u64> = lowered
+        .sizes
+        .values()
+        .flatten()
+        .map(|&(size, _)| size)
+        .collect();
+    all.sort_unstable();
+    let _ = writeln!(out, "  every stage lowered {}: {}", all.len(), spread(&all));
     if let Some(folder) = reference {
         let cached = cached_sizes(folder);
         let held: usize = cached.values().map(Vec::len).sum();

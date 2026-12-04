@@ -4,6 +4,7 @@
 
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO,
@@ -33,7 +34,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::{Interface, PCSTR};
 
-use crate::compute::{RootParameter, serialize_root_signature};
+use crate::compute::{RootParameter, StaticSampler, serialize_root_signature};
 use crate::error::check;
 use crate::{D3dError, D3dResult, Gpu};
 
@@ -72,6 +73,8 @@ pub struct GraphicsProgram {
     root_signature: ID3D12RootSignature,
     /// The pipeline.
     pipeline: ID3D12PipelineState,
+    /// How long the runtime and the driver took to create the pipeline.
+    created_in: Duration,
 }
 
 /// One part of a pipeline state stream, aligned as the runtime reads it.
@@ -202,18 +205,19 @@ fn depth() -> D3D12_DEPTH_STENCIL_DESC {
     }
 }
 
-/// The root signature of `parameters`, with `flags` besides.
+/// The root signature of `parameters` and the static `samplers`, with
+/// `flags` besides.
 ///
 /// # Errors
 ///
 /// Returns an error when the runtime refuses it.
 fn root_signature(
     gpu: &Gpu,
-    parameters: &[RootParameter],
+    (parameters, samplers): (&[RootParameter], &[StaticSampler]),
     heap_indexed: bool,
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> D3dResult<ID3D12RootSignature> {
-    let blob = serialize_root_signature(parameters, &[], heap_indexed, flags)?;
+    let blob = serialize_root_signature(parameters, samplers, heap_indexed, flags)?;
     check("CreateRootSignature", unsafe {
         gpu.device().CreateRootSignature(0, &blob)
     })
@@ -236,7 +240,36 @@ impl GraphicsProgram {
         parameters: &[RootParameter],
         heap_indexed: bool,
     ) -> D3dResult<Self> {
-        Self::stages(gpu, [vertex, &[], pixel], inputs, parameters, heap_indexed)
+        Self::stages(
+            gpu,
+            [vertex, &[], pixel],
+            inputs,
+            (parameters, &[]),
+            heap_indexed,
+        )
+    }
+
+    /// As [`GraphicsProgram::vertex`], the root signature holding
+    /// `samplers` as static samplers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or driver refuses the pipeline.
+    pub fn vertex_sampled(
+        gpu: &Gpu,
+        [vertex, pixel]: [&[u8]; 2],
+        inputs: &[VertexInput],
+        parameters: &[RootParameter],
+        samplers: &[StaticSampler],
+        heap_indexed: bool,
+    ) -> D3dResult<Self> {
+        Self::stages(
+            gpu,
+            [vertex, &[], pixel],
+            inputs,
+            (parameters, samplers),
+            heap_indexed,
+        )
     }
 
     /// Creates the pipeline of vertex program `vertex`, geometry program
@@ -257,7 +290,7 @@ impl GraphicsProgram {
             gpu,
             [vertex, geometry, pixel],
             inputs,
-            parameters,
+            (parameters, &[]),
             heap_indexed,
         )
     }
@@ -272,12 +305,12 @@ impl GraphicsProgram {
         gpu: &Gpu,
         [vertex, geometry, pixel]: [&[u8]; 3],
         inputs: &[VertexInput],
-        parameters: &[RootParameter],
+        bound: (&[RootParameter], &[StaticSampler]),
         heap_indexed: bool,
     ) -> D3dResult<Self> {
         let root_signature = root_signature(
             gpu,
-            parameters,
+            bound,
             heap_indexed,
             D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
         )?;
@@ -323,11 +356,14 @@ impl GraphicsProgram {
             },
             ..Default::default()
         };
+        let started = Instant::now();
         let pipeline = unsafe { gpu.device().CreateGraphicsPipelineState(&raw const desc) };
+        let created_in = started.elapsed();
         drop(ManuallyDrop::into_inner(desc.pRootSignature));
         Ok(Self {
             root_signature,
             pipeline: check("CreateGraphicsPipelineState", pipeline)?,
+            created_in,
         })
     }
 
@@ -346,12 +382,23 @@ impl GraphicsProgram {
         parameters: &[RootParameter],
         heap_indexed: bool,
     ) -> D3dResult<Self> {
-        let root_signature = root_signature(
-            gpu,
-            parameters,
-            heap_indexed,
-            D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        )?;
+        Self::mesh_sampled(gpu, [mesh, pixel], (parameters, &[]), heap_indexed)
+    }
+
+    /// As [`GraphicsProgram::mesh`], the root signature holding `samplers`
+    /// as static samplers besides `parameters`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or driver refuses the pipeline.
+    pub fn mesh_sampled(
+        gpu: &Gpu,
+        [mesh, pixel]: [&[u8]; 2],
+        bound: (&[RootParameter], &[StaticSampler]),
+        heap_indexed: bool,
+    ) -> D3dResult<Self> {
+        let root_signature =
+            root_signature(gpu, bound, heap_indexed, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
         let device: ID3D12Device2 = check("ID3D12Device2", gpu.device().cast())?;
         let stream = MeshStream {
             root_signature: Subobject {
@@ -401,12 +448,21 @@ impl GraphicsProgram {
             SizeInBytes: size_of::<MeshStream>(),
             pPipelineStateSubobjectStream: (&raw const stream).cast_mut().cast(),
         };
+        let started = Instant::now();
         let pipeline = unsafe { device.CreatePipelineState(&raw const desc) };
+        let created_in = started.elapsed();
         drop(ManuallyDrop::into_inner(stream.root_signature.value));
         Ok(Self {
             root_signature,
             pipeline: check("CreatePipelineState", pipeline)?,
+            created_in,
         })
+    }
+
+    /// How long the runtime and the driver took to create the pipeline,
+    /// its programs compiled for the card among it.
+    pub fn created_in(&self) -> Duration {
+        self.created_in
     }
 
     /// The root signature.

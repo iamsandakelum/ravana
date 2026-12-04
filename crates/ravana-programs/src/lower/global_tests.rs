@@ -9,7 +9,9 @@
 //! reads as the title address the host gives it, and reaches title memory.
 //! A program with a spilled user-data table reaches its root views in
 //! title memory, at the title address the host gives each, and an offset
-//! past the structure builder's bounds reaches address 0. A float maximum
+//! past the structure builder's bounds reaches address 0. A descriptor a
+//! table entry picked at run time holds, read only as numbers, reads the
+//! title's own dwords at the table's title address. A float maximum
 //! or minimum puts in what the console's pick gives, NaNs and signed zeros
 //! as the console orders them, alone or with every lane on one dword.
 
@@ -21,7 +23,9 @@ use super::card::{
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::emit::binding::{HostWord, WordKind};
-use crate::encode::{LITERAL, code, int, mubuf, smem, sop1, sop2, sopp, vgpr, vop1, vop2};
+use crate::encode::{
+    LITERAL, code, int, mubuf, smem, smem_offset, sop1, sop2, sopp, vgpr, vop1, vop2,
+};
 use crate::native::{self, Binding, Dispatch, ResourceKind, RootKind, Stage, StageIo};
 
 /// The heap slot of the copies' base: the view a page without a copy
@@ -586,5 +590,74 @@ fn float_extremes_meet_on_one_dword() {
         let copy = &held[1];
         assert_eq!(copy[(MAXIMA / 4) as usize], greatest.to_bits());
         assert_eq!(copy[(MINIMA / 4) as usize], least.to_bits());
+    }
+}
+
+/// The title address the tests' table starts at: 64 bytes into page 1.
+const TABLE_START: u32 = 0x0001_0040;
+
+/// A scalar load of four dwords from the table, at 32 bytes times root
+/// constant 0, its first two only stored, as programs that pick a buffer
+/// view or an acceleration structure at run time read its address: each
+/// lane stores the title's own dwords at the table's title address the
+/// host gives plus that byte, through page 1's copy, for two entries.
+#[test]
+fn descriptor_dwords_read_from_the_titles_heap() {
+    let [null, first, second] = copies();
+    let views =
+        [(BASE, &null), (BASE + 1, &first), (BASE + 2, &second)].map(|(slot, dwords)| HeapView {
+            slot,
+            writable: true,
+            held: Held::Buffer(BufferView::Raw, dwords),
+        });
+    let directory = directory();
+    let body = [
+        vec![
+            sop1("s_mov_b32", 12, 6),
+            sop1("s_mov_b32", 13, int(0)),
+            sop2("s_lshl_b32", 20, 0, int(5)),
+        ],
+        smem_offset("s_load_dwordx4", 16, 12, 0, 20).to_vec(),
+        vec![
+            vop1("v_mov_b32", STORED, 16),
+            vop1("v_mov_b32", STORED + 1, 17),
+            vop1("v_mov_b32", STORED + 2, int(0)),
+            vop1("v_mov_b32", STORED + 3, int(0)),
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &[], false);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [lane, 0, 0, 0]).collect();
+    let reached = Reached {
+        directory: &directory,
+        faults: FAULTS,
+    };
+    for entry in [1, 3] {
+        let skip = 32 * entry;
+        let mut user_data = vec![0; 16];
+        user_data[0] = entry;
+        user_data[host_index(&output, HostWord::CopiesBase)] = BASE;
+        user_data[host_index(&output, HostWord::TableAddressLow)] = TABLE_START;
+        user_data[host_index(&output, HostWord::TableAddressHigh)] = 0;
+        let dword = usize::try_from((0x100 + (TABLE_START & 0xFFFF) + skip) / 4).unwrap();
+        let expected = [first[dword], first[dword + 1], 0, 0];
+        for mut gpu in gpus() {
+            let (ran, _) = lanes_ran_reaching(
+                &mut gpu,
+                &output,
+                &user_data,
+                (&lanes, 1),
+                (&views, reached),
+            );
+            for (got, lane) in ran.iter().zip(0_usize..) {
+                assert_eq!(
+                    got.as_slice(),
+                    expected.as_slice(),
+                    "lane {lane}, byte {skip}"
+                );
+            }
+        }
     }
 }

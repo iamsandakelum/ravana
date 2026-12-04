@@ -4,6 +4,7 @@
 
 use super::attempt::{Attempt, Form, UNDEFINED};
 use super::flow::MASK_AS_DATA;
+use super::ordered::EXITING_WAVE;
 use crate::dxil::{self, Binary};
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
@@ -106,6 +107,7 @@ impl Attempt<'_> {
                 let bit = self.scc(op)?;
                 Ok(self.widen(bit))
             }
+            Field::Inline(EXITING_WAVE) if !self.ordered.is_empty() => Ok(self.int(0)),
             Field::Inline(code) => inline(code)
                 .map(|constant| self.int(constant))
                 .ok_or(SPECIAL),

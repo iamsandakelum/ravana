@@ -7,11 +7,13 @@
 //! fresh runtime, which is being written.
 
 pub mod archive;
+pub mod cache;
 pub mod container;
 pub mod dxil;
 pub mod emit;
 #[cfg(test)]
 mod encode;
+pub mod fingerprint;
 pub mod front;
 mod hash;
 pub mod isa;
@@ -21,6 +23,7 @@ pub mod native;
 #[cfg(test)]
 mod node_test;
 pub mod pack;
+pub mod picked;
 pub mod prepare;
 pub mod signature;
 pub mod stage_io;

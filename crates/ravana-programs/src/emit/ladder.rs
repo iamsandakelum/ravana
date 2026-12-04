@@ -29,10 +29,6 @@ use crate::prepare::{Prepared, prepare_form};
 /// the ladder does not allow groups, is refused.
 const GROUPS: &str = "wave-wide branches in a thread group of several console waves";
 
-/// Why widening a program whose console waves' halves would have to meet
-/// on their own is refused.
-const PAIRS: &str = "wave-wide branches whose halves would meet without the group";
-
 /// What local waves without the allocation idiom proven may give a lane
 /// otherwise than the console.
 pub const LOCAL_APPROXIMATE: &str =
@@ -50,7 +46,7 @@ const WIDE: u32 = 64;
 const NARROW: u32 = 32;
 
 /// The digests of the scene kernels in groups of 64 threads the ladder
-/// widens when its switch is unset.
+/// widens when its switch says `scenes`.
 const SCENE_KERNELS: [[u8; 16]; 10] = [
     digest(b"581dab2cd8bcf22e5c964b98e90348d1"),
     digest(b"2431bbe7dc154ad759d20bc954829c1c"),
@@ -65,7 +61,7 @@ const SCENE_KERNELS: [[u8; 16]; 10] = [
 ];
 
 /// The digest of the scene kernel in groups of 128 threads the ladder
-/// widens when its switch is unset.
+/// widens when its switch says `scenes`.
 const SCENE_KERNEL_128: [u8; 16] = digest(b"50cf28328b58053da89a8da01aa123c6");
 
 /// The 16 bytes the 32 hexadecimal digits `hex` spell.
@@ -338,11 +334,11 @@ impl Ladder<'_> {
             return Some(found);
         }
         let wide_on = match ladder.wide {
-            WaveWide::Unset => self.scene_kernel(),
+            WaveWide::Scenes => self.scene_kernel(),
             WaveWide::Every => true,
             WaveWide::Never | WaveWide::MaskOnly => false,
         };
-        let driver_loop = ladder.wide == WaveWide::Unset
+        let driver_loop = ladder.wide == WaveWide::Scenes
             && self.accc_only
             && first
                 .outcome
@@ -415,7 +411,8 @@ impl Ladder<'_> {
         (result, rung)
     }
 
-    /// Whether the program is a scene kernel the ladder widens by default.
+    /// Whether the program is a scene kernel, which the ladder widens when
+    /// its switch says `scenes`.
     fn scene_kernel(&self) -> bool {
         match self.group() {
             64 => SCENE_KERNELS.contains(&self.digest),
@@ -444,9 +441,6 @@ impl Ladder<'_> {
             return refused(GROUPS);
         }
         let pairs = halves && group > WIDE;
-        if pairs {
-            return refused(PAIRS);
-        }
         let modes = LowerModes {
             pairs,
             ..LowerModes::default()

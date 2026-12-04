@@ -421,23 +421,54 @@ impl Attempt<'_> {
         let base = memory.rsrc.ok_or(name)?;
         let low = self.dword(op, base, 0)?;
         let high = self.dword(op, base, 1)?;
-        let mut wide = self.join(low, high);
-        if let Some(soffset) = memory.soffset {
-            let added = self.dword(op, soffset, 0)?;
-            let long = self.out.module.int(64);
-            let added = self.out.module.cast(self.current, Cast::ZExt, added, long);
-            wide = self.binary(Binary::Add, wide, added);
-        }
-        let [low, high] = self.split(wide);
+        let address = match memory.soffset {
+            Some(soffset) => {
+                let added = self.dword(op, soffset, 0)?;
+                self.address_plus([low, high], added)
+            }
+            None => [low, high],
+        };
+        Ok(self.dwords_at(address, i64::from(memory.offset), count))
+    }
+
+    /// The `count` dwords of title memory at the 64-bit address `[low,
+    /// high]` plus the dword `byte`, unsigned, through the memory
+    /// directory, four at a time, for every lane.
+    pub(super) fn title_dwords(
+        &mut self,
+        address: [dxil::Value; 2],
+        byte: dxil::Value,
+        count: u8,
+    ) -> Vec<dxil::Value> {
+        let address = self.address_plus(address, byte);
+        self.dwords_at(address, 0, count)
+    }
+
+    /// The 64-bit address `[low, high]` plus the dword `added`, unsigned.
+    fn address_plus(
+        &mut self,
+        [low, high]: [dxil::Value; 2],
+        added: dxil::Value,
+    ) -> [dxil::Value; 2] {
+        let wide = self.join(low, high);
+        let long = self.out.module.int(64);
+        let added = self.out.module.cast(self.current, Cast::ZExt, added, long);
+        let moved = self.binary(Binary::Add, wide, added);
+        self.split(moved)
+    }
+
+    /// The `count` dwords of title memory from `offset` bytes past the
+    /// 64-bit address `address`, through the memory directory, four at a
+    /// time.
+    fn dwords_at(&mut self, address: [dxil::Value; 2], offset: i64, count: u8) -> Vec<dxil::Value> {
         let mut words = Vec::with_capacity(usize::from(count));
         for first in (0..count).step_by(usize::from(GROUP)) {
-            let offset = i64::from(memory.offset) + 4 * i64::from(first);
-            let address = self.offset_address([low, high], offset);
-            let (handle, byte) = self.memory_place(address, None, false);
+            let at = self.offset_address(address, offset + 4 * i64::from(first));
+            let (handle, byte) = self.memory_place(at, None, false);
             let undefined = self.out.module.undef(self.out.types.int);
             words.extend(self.load_raw(handle, [byte, undefined], (count - first).min(GROUP)));
         }
-        Ok(words)
+        words
     }
 
     /// The 64-bit address `[low, high]` plus `offset`, a borrow or carry

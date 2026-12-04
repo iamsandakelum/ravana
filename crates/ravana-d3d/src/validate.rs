@@ -30,16 +30,39 @@ const SDK_BINARIES: &str = r"C:\Program Files (x86)\Windows Kits\10\bin";
 /// Keeps one call in the validator at a time.
 static VALIDATING: Mutex<()> = Mutex::new(());
 
+/// The switch naming the PC shader compiler, `dxc.exe`, for tests and
+/// tools.
+const COMPILER_SWITCH: &str = "RAVANA_PC_DXC";
+
+/// The PC shader compiler's file name.
+const COMPILER: &str = "dxc.exe";
+
 /// The newest Windows SDK's validator library.
 fn sdk_library() -> Option<PathBuf> {
+    sdk_tool(LIBRARY)
+}
+
+/// The newest Windows SDK's tool `name`.
+fn sdk_tool(name: &str) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(SDK_BINARIES)
         .ok()?
         .filter_map(Result::ok)
-        .map(|entry| entry.path().join("x64").join(LIBRARY))
+        .map(|entry| entry.path().join("x64").join(name))
         .filter(|path| path.exists())
         .collect();
     found.sort();
     found.pop()
+}
+
+/// The PC shader compiler tests and tools compile HLSL with: the one
+/// `RAVANA_PC_DXC` names, else the newest Windows SDK's, beside its
+/// validator; none when neither is there.
+pub fn pc_compiler() -> Option<PathBuf> {
+    std::env::var_os(COMPILER_SWITCH)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+        .or_else(|| sdk_tool(COMPILER))
 }
 
 /// Loads the library at `path`.
