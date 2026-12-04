@@ -8,9 +8,9 @@
 //! program: the cache's sizes by stage, beside this translator's and the old
 //! one's for the archive's containers the logs name. The report gives, by
 //! stage, the count, median, 90th percentile and largest size of each; the
-//! CSV has a row a named container: its BLAKE3, its own digest as the old
-//! runtime's logs name programs, its record's name, the stage and the two
-//! sizes, none where one was not made.
+//! CSV has a row a named container: its BLAKE3, the digest of its `HASH`
+//! part as the old runtime's logs name programs, its record's name, the
+//! stage and the two sizes, none where one was not made.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -104,12 +104,27 @@ pub(crate) fn named(text: &str) -> BTreeSet<String> {
     found
 }
 
+/// The digest the `HASH` part of `container` holds, as hex in its byte
+/// order, the way the old runtime's logs name programs; empty where it has
+/// none.
+pub(crate) fn hash_hex(container: &[u8]) -> String {
+    Container::parse(container)
+        .ok()
+        .and_then(|parsed| parsed.hash())
+        .map_or_else(String::new, |digest| {
+            digest.iter().fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+        })
+}
+
 /// One container the spec build's logs name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Joined {
     /// The BLAKE3 of the container, as hex.
     pub(crate) blake3: String,
-    /// The container's own digest, as hex.
+    /// The digest its `HASH` part holds, as hex.
     pub(crate) digest: String,
     /// The archive record's name.
     pub(crate) name: String,
@@ -171,15 +186,7 @@ fn work(
         let Some((stage, ours, old)) = sizes(&container) else {
             continue;
         };
-        let digest = Container::parse(&container).map_or_else(
-            |_| String::new(),
-            |parsed| {
-                parsed.digest.iter().fold(String::new(), |mut hex, byte| {
-                    let _ = write!(hex, "{byte:02x}");
-                    hex
-                })
-            },
-        );
+        let digest = hash_hex(&container);
         let name = record.name.map_or_else(
             || format!("record at {:#x}", record.offset),
             ToOwned::to_owned,
@@ -327,7 +334,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{Joined, csv, named, report};
+    use super::{Joined, csv, hash_hex, named, report};
 
     /// A named container of `stage` with this translator's and the old
     /// one's sizes.
@@ -364,5 +371,38 @@ mod tests {
         let table = csv(&rows);
         assert_eq!(table.lines().count(), 3);
         assert!(table.contains("ab,cd,A_Program; wrapped,cs,,8192"));
+    }
+
+    /// A container's digest is the one its `HASH` part holds after the
+    /// part's flags, in byte order, not the one in its header; a container
+    /// without the part, or no container at all, has none.
+    #[test]
+    fn digests_come_from_the_hash_part() {
+        let container = |parts: &[(&[u8; 4], Vec<u8>)]| {
+            let table = 0x20 + 4 * parts.len();
+            let total = table + parts.iter().map(|(_, data)| 8 + data.len()).sum::<usize>();
+            let mut out = b"DXBC".to_vec();
+            out.extend([0xEE; 16]);
+            out.extend([1, 0, 0, 0]);
+            out.extend(u32::try_from(total).unwrap_or(0).to_le_bytes());
+            out.extend(u32::try_from(parts.len()).unwrap_or(0).to_le_bytes());
+            let mut offset = table;
+            for (_, data) in parts {
+                out.extend(u32::try_from(offset).unwrap_or(0).to_le_bytes());
+                offset += 8 + data.len();
+            }
+            for (tag, data) in parts {
+                out.extend(*tag);
+                out.extend(u32::try_from(data.len()).unwrap_or(0).to_le_bytes());
+                out.extend(data);
+            }
+            out
+        };
+        let mut hash = vec![0; 4];
+        hash.extend(1..=16);
+        let with = container(&[(b"SFI0", vec![0; 8]), (b"HASH", hash)]);
+        assert_eq!(hash_hex(&with), "0102030405060708090a0b0c0d0e0f10");
+        assert_eq!(hash_hex(&container(&[(b"SFI0", vec![0; 8])])), "");
+        assert_eq!(hash_hex(b"not a container"), "");
     }
 }
