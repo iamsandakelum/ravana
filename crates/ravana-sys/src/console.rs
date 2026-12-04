@@ -14,6 +14,25 @@ use windows::core::BOOL;
 /// wide: Japanese, Simplified Chinese, Korean and Traditional Chinese.
 const WIDE_CODE_PAGES: [u32; 4] = [932, 936, 949, 950];
 
+/// One of the standard streams a view is written to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    /// Standard output, where results go.
+    Output,
+    /// Standard error, where live panels and failures go.
+    Error,
+}
+
+impl Stream {
+    /// The stream's standard handle.
+    const fn handle(self) -> STD_HANDLE {
+        match self {
+            Self::Output => STD_OUTPUT_HANDLE,
+            Self::Error => STD_ERROR_HANDLE,
+        }
+    }
+}
+
 /// Leaves Ctrl+C to the processes this one has started: this one goes on
 /// waiting for them. Processes started after this call inherit it, so call
 /// it only once they run.
@@ -44,6 +63,12 @@ pub fn enable_colour() -> bool {
     enable_on(STD_ERROR_HANDLE)
 }
 
+/// Lets the console interpret colour codes on `stream`; whether it takes
+/// them, which a stream that is not a console never does.
+pub fn takes_colour(stream: Stream) -> bool {
+    enable_on(stream.handle())
+}
+
 /// Turns on virtual terminal processing for one standard handle, if it is a
 /// console; whether it is on.
 fn enable_on(which: STD_HANDLE) -> bool {
@@ -58,10 +83,10 @@ fn enable_on(which: STD_HANDLE) -> bool {
         || unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) }.is_ok()
 }
 
-/// The window standard error's console shows, as left, top, right and
-/// bottom cells; `None` when standard error is not a console.
-fn window() -> Option<(i32, i32, i32, i32)> {
-    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.ok()?;
+/// The window `stream`'s console shows, as left, top, right and bottom
+/// cells; `None` when `stream` is not a console.
+fn window(stream: Stream) -> Option<(i32, i32, i32, i32)> {
+    let handle = unsafe { GetStdHandle(stream.handle()) }.ok()?;
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
     unsafe { GetConsoleScreenBufferInfo(handle, &raw mut info) }.ok()?;
     let window = info.srWindow;
@@ -73,24 +98,24 @@ fn window() -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
-/// The width in columns of the console window standard error shows in, or
-/// `None` when standard error is not a console.
-pub fn width() -> Option<u16> {
-    let (left, _, right, _) = window()?;
+/// The width in columns of the console window `stream` shows in, or
+/// `None` when `stream` is not a console.
+pub fn width(stream: Stream) -> Option<u16> {
+    let (left, _, right, _) = window(stream)?;
     u16::try_from(right - left + 1).ok()
 }
 
-/// The height in rows of the console window standard error shows in, or
-/// `None` when standard error is not a console.
-pub fn height() -> Option<u16> {
-    let (_, top, _, bottom) = window()?;
+/// The height in rows of the console window `stream` shows in, or `None`
+/// when `stream` is not a console.
+pub fn height(stream: Stream) -> Option<u16> {
+    let (_, top, _, bottom) = window(stream)?;
     u16::try_from(bottom - top + 1).ok()
 }
 
-/// The name of the font the console host draws standard error's console
-/// in; `None` when Windows does not say.
-pub fn font() -> Option<String> {
-    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.ok()?;
+/// The name of the font the console host draws `stream`'s console in;
+/// `None` when Windows does not say.
+pub fn font(stream: Stream) -> Option<String> {
+    let handle = unsafe { GetStdHandle(stream.handle()) }.ok()?;
     let mut info = CONSOLE_FONT_INFOEX {
         cbSize: u32::try_from(size_of::<CONSOLE_FONT_INFOEX>()).unwrap_or(0),
         ..CONSOLE_FONT_INFOEX::default()
@@ -107,7 +132,13 @@ pub fn font() -> Option<String> {
 /// Whether the console host draws text in a code page whose box drawing
 /// takes two columns.
 pub fn wide_code_page() -> bool {
-    WIDE_CODE_PAGES.contains(&unsafe { GetConsoleOutputCP() })
+    WIDE_CODE_PAGES.contains(&output_code_page())
+}
+
+/// The code page the console reads output in: 65001 for UTF-8, the OEM
+/// code page such as 437 or 850 by default, 0 without a console.
+pub fn output_code_page() -> u32 {
+    unsafe { GetConsoleOutputCP() }
 }
 
 /// Shows the cursor and resets colours when Ctrl+C or closing the console

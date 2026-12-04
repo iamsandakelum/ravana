@@ -22,8 +22,8 @@ pub enum NotTheGame {
     /// The manifest cannot be read or lacks a value every manifest has.
     #[error(transparent)]
     Manifest(ManifestError),
-    /// The manifest is another title's, with this id.
-    #[error("its {FILE_NAME} is another title's ({0})")]
+    /// The manifest is another game's, with this title id.
+    #[error("its {FILE_NAME} is another game's ({0})")]
     OtherTitle(String),
     /// The executable the manifest names is not a file in the folder.
     #[error("{0}, which its {FILE_NAME} names, is not in it")]

@@ -12,9 +12,7 @@ use ravana_core::config::GameFrom;
 use ravana_core::{Config, ConfigOverrides};
 use ravana_title::dump;
 
-/// How to show Ravana the game, in one line.
-const FIX: &str =
-    "put ravana.exe in the game's folder, or name the folder with --game-dir or in ravana.toml";
+use crate::words::FIX;
 
 /// The places the game is looked for in when no folder is named on the
 /// command line or in the environment.
@@ -122,19 +120,19 @@ pub(crate) fn game_dir(config: &Config) -> Result<&Path> {
     Ok(folder)
 }
 
-/// Why no game was found in `places`, and how to show Ravana the game.
+/// Why no game was found in `places`, and how to show Ravana the game, in
+/// one phrase: each folder looked in, where it is and why it does not hold
+/// the game, then [`FIX`].
 fn missing(places: &Places) -> String {
-    let mut text = String::from("no game found.");
+    let mut text = String::from("no game found: ");
     for (folder, from) in places.folders() {
         if let Err(why) = dump::check(folder) {
-            let _ = write!(text, "\n  {}, {from}: {why}", folder.display());
+            let why = why.to_string();
+            let why = why.strip_prefix("it ").unwrap_or(&why);
+            let _ = write!(text, "{}, {from}, {why} · ", folder.display());
         }
     }
-    text.push_str(
-        "\nPut ravana.exe in the game's folder, the one with MicrosoftGame.Config, and start it \
-         there,\nor name that folder with --game-dir \"<folder>\", or with game_dir under [paths] \
-         in ravana.toml.",
-    );
+    text.push_str(FIX);
     text
 }
 
@@ -155,22 +153,6 @@ pub(crate) fn shown(config: &Config) -> String {
     )
 }
 
-/// The game folder of `config`, where it came from and whether it holds
-/// the game, or how to show Ravana the game when none was found.
-pub(crate) fn described(config: &Config) -> String {
-    let Some(folder) = config.game_dir.as_deref() else {
-        return format!("none found: {FIX}");
-    };
-    match dump::check(folder) {
-        Ok(_) => format!("{} ({})", folder.display(), origin(config)),
-        Err(why) => format!(
-            "{} ({}; it does not hold the game: {why})",
-            folder.display(),
-            origin(config)
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -180,7 +162,7 @@ mod tests {
     use ravana_title::dump::TITLE_ID;
     use ravana_title::manifest::FILE_NAME;
 
-    use super::{Places, absolute, described, game_dir, missing, settle, shown};
+    use super::{FIX, Places, absolute, game_dir, missing, origin, settle, shown};
 
     /// Makes `folder` hold a minimal game: a manifest and an empty
     /// executable.
@@ -272,7 +254,7 @@ mod tests {
             let error = game_dir(&named).unwrap_err().to_string();
             assert!(error.contains(&format!("{from}, does not hold the game")));
             assert!(error.ends_with(&format!("it has no {FILE_NAME}")));
-            assert!(described(&named).contains("it does not hold the game"));
+            assert_eq!(origin(&named), from.to_string());
         }
     }
 
@@ -294,27 +276,36 @@ mod tests {
         settle(&mut kept, &places(tools.path(), tools.path()));
         assert_eq!(kept.game_dir.as_deref(), Some(listed.path()));
         assert_eq!(kept.game_from, Some(file));
-        assert!(described(&kept).ends_with("(named in ravana.toml)"));
+        assert!(shown(&kept).ends_with("(named in ravana.toml)"));
     }
 
     /// With no game anywhere, the error names each place looked in and says
-    /// how to show Ravana the game.
+    /// how to show Ravana the game, in one phrase.
     #[test]
     fn nothing_found_says_how_to_fix_it() {
         let tools = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let text = missing(&places(tools.path(), home.path()));
-        assert!(text.starts_with("no game found."));
-        assert!(text.contains(&format!(
-            "{}, the folder ravana.exe is in: it has no {FILE_NAME}",
+        assert!(text.starts_with(&format!(
+            "no game found: {}, the folder ravana.exe is in, has no {FILE_NAME} · ",
             tools.path().display()
         )));
-        assert!(text.contains(&format!("{}, the current folder", home.path().display())));
-        assert!(text.contains("Put ravana.exe in the game's folder"));
-        assert!(text.contains("--game-dir") && text.contains("ravana.toml"));
+        assert!(text.contains(&format!(
+            " · {}, the current folder, has no {FILE_NAME} · ",
+            home.path().display()
+        )));
+        assert!(text.ends_with(&format!(" · {FIX}")));
+        assert!(!text.contains('\n'));
         let once = missing(&places(tools.path(), tools.path()));
         assert_eq!(once.matches("the current folder").count(), 0);
-        assert!(described(&config(None, home.path())).starts_with("none found: put ravana.exe"));
+        assert_eq!(
+            missing(&Places {
+                program: None,
+                current: None
+            }),
+            format!("no game found: {FIX}")
+        );
+        assert_eq!(shown(&config(None, home.path())), "none found");
     }
 
     /// The write guard refuses the folder found beside ravana.exe exactly as
