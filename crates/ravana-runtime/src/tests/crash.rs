@@ -54,12 +54,11 @@ fn trap_child() {
 fn a_trapped_missing_import_ends_the_process() {
     let folder = tempfile::tempdir().unwrap();
     let log = folder.path().join("crashes.log");
-    let code = super::child(
-        "tests::crash::trap_child",
-        "RAVANA_TEST_CRASH_LOG",
-        &log,
-        folder.path(),
-    );
+    let status = super::rerun("tests::crash::trap_child", folder.path())
+        .env("RAVANA_TEST_CRASH_LOG", &log)
+        .status()
+        .unwrap();
+    let code = status.code();
     assert_ne!(code, Some(0));
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(
@@ -95,7 +94,7 @@ fn ending_child() {
     while BUSY.load(Ordering::Relaxed) == 0 || KEPT.load(Ordering::Relaxed) == 0 {
         std::thread::yield_now();
     }
-    exit::end_other_threads(&[KEPT_ID.load(Ordering::SeqCst)]);
+    exit::stop_every_other_thread(&[KEPT_ID.load(Ordering::SeqCst)]);
     let (busy, kept) = (BUSY.load(Ordering::Relaxed), KEPT.load(Ordering::Relaxed));
     std::thread::sleep(Duration::from_millis(300));
     let stopped = BUSY.load(Ordering::Relaxed) == busy;
@@ -110,12 +109,11 @@ fn ending_child() {
 fn ending_other_threads_keeps_the_one_asked_for() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("ended");
-    let code = super::child(
-        "tests::crash::ending_child",
-        "RAVANA_TEST_ENDING_FILE",
-        &file,
-        folder.path(),
-    );
+    let status = super::rerun("tests::crash::ending_child", folder.path())
+        .env("RAVANA_TEST_ENDING_FILE", &file)
+        .status()
+        .unwrap();
+    let code = status.code();
     assert_eq!(code, Some(0));
     let text = std::fs::read_to_string(&file).unwrap();
     assert_eq!(text, "busy stopped true, kept going true");

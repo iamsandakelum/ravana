@@ -49,7 +49,7 @@ const PRIVILEGED_INSTRUCTION: u32 = 0xC000_0096;
 const CPP_THROW: u32 = 0xE06D_7363;
 
 /// The magic number of the C++ runtime's throws.
-const CPP_MAGIC: usize = 0x1993_0520;
+const CXX_EXCEPTION_MAGIC: usize = 0x1993_0520;
 
 /// The exceptions that end runs, and what they are.
 const ENDING: [(u32, &str); 6] = [
@@ -400,7 +400,7 @@ fn thrown(parameters: &[usize]) -> Option<String> {
     let [magic, object, info, base, ..] = *parameters else {
         return None;
     };
-    if magic != CPP_MAGIC || info == 0 {
+    if magic != CXX_EXCEPTION_MAGIC || info == 0 {
         return None;
     }
     let types = rva_at(base, info + 12)?;

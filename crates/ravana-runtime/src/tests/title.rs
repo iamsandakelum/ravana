@@ -381,11 +381,10 @@ fn pass_through_never_loads_from_the_current_folder() {
         folder.path().join(PASS_THROUGH_COPY),
     )
     .unwrap();
-    let code = super::child(
-        "tests::title::pass_through_child",
-        "RAVANA_TEST_CURRENT_FOLDER",
-        folder.path(),
-        folder.path(),
-    );
+    let status = super::rerun("tests::title::pass_through_child", folder.path())
+        .env("RAVANA_TEST_CURRENT_FOLDER", "1")
+        .status()
+        .unwrap();
+    let code = status.code();
     assert_eq!(code, Some(0));
 }

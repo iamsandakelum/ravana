@@ -8,41 +8,39 @@ mod fixture;
 mod sites;
 mod title;
 
-use std::ffi::c_void;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Hands every thread's start and end in the test program to the
-/// notices, as the runtime library's entry point does in the game's
-/// process.
-#[used]
-#[unsafe(link_section = ".CRT$XLR")]
-static THREAD_NOTICES: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = forward_notice;
+/// What Windows calls on each thread's start and end in the test program,
+/// with the image, the reason and a reserved word.
+type ThreadHook = unsafe extern "system" fn(usize, u32, usize);
 
-/// The test program's TLS callback.
+/// The test program's entry in the list of thread hooks the C runtime
+/// gathers from its `.CRT$XL` sections, so the notices hear of threads as
+/// the runtime library's entry point hears of them in the game's process.
+#[used]
+#[unsafe(link_section = ".CRT$XLN")]
+static THREAD_HOOKS: [ThreadHook; 1] = [hear_thread];
+
+/// Hands a thread's start or end to the notices.
 ///
 /// # Safety
 ///
-/// Called by Windows on each thread's start and end.
-unsafe extern "system" fn forward_notice(
-    _module: *mut c_void,
-    reason: u32,
-    _reserved: *mut c_void,
-) {
+/// Called by Windows with a reason.
+unsafe extern "system" fn hear_thread(_image: usize, reason: u32, _reserved: usize) {
     crate::notices::thread(reason);
 }
 
-/// Runs the test `name` alone in a child of this test program with
-/// `variable` set to `value` and `folder` as its working folder; its exit
-/// code.
-fn child(name: &str, variable: &str, value: &Path, folder: &Path) -> Option<i32> {
-    Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--test-threads=1", "--nocapture"])
-        .env(variable, value)
+/// A run of the test `name` alone, in a child of this test program working
+/// in `folder`, its output dropped; the caller adds what it needs.
+fn rerun(name: &str, folder: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .arg(name)
+        .arg("--exact")
+        .arg("--test-threads=1")
         .current_dir(folder)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .code()
+        .stderr(Stdio::null());
+    command
 }

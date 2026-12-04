@@ -54,7 +54,7 @@ pub(crate) fn register() {
 extern "C" fn at_exit() {
     let images = notices::take_all_for_exit();
     start_watchdog();
-    end_other_threads(&[]);
+    stop_every_other_thread(&[]);
     detach_for_exit(&images);
 }
 
@@ -105,7 +105,7 @@ fn end_now(code: u32) -> ! {
 /// `kept`, round after round until a snapshot shows no thread not seen
 /// before; threads that started in `ntdll.dll`, Windows' own pool workers,
 /// are left alone, as ending one ends the process.
-pub(crate) fn end_other_threads(kept: &[u32]) {
+pub(crate) fn stop_every_other_thread(kept: &[u32]) {
     let mut seen = vec![
         unsafe { GetCurrentThreadId() },
         WATCHDOG.load(Ordering::SeqCst),

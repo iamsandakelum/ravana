@@ -137,7 +137,7 @@ fn site_lists_are_read() {
 /// refused; rates follow the interval, or `RAVANA_TITLE_FPS` when it is
 /// set.
 #[test]
-fn intervals_and_rates() {
+fn frame_intervals_and_rates_patched() {
     assert_eq!(interval("12.5"), Some(12.5));
     assert_eq!(interval("\t0\n"), Some(0.0));
     for refused in ["-0.5", "slow", "1000.5", "NaN", "inf", ""] {
