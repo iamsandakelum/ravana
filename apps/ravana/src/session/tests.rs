@@ -151,62 +151,52 @@ fn play(model: &mut Model, started: f64, play: &Play) {
 
 /// What the game logs of note from its start to its start screen, as
 /// relayed.
-fn start_events() -> [Event; 8] {
+fn start_events() -> [Event; 6] {
     [
         event(
             39,
             Level::INFO,
-            "ravana_rt",
-            "imports bound; running TLS callbacks",
+            "imports",
+            "the executable's imports are bound",
             &[
                 ("ravana", "112"),
-                ("libraries", "72"),
-                ("host", "403"),
-                ("stubbed", "0"),
+                ("pc", "403"),
+                ("game", "72"),
+                ("missing", "0"),
             ],
         ),
         event(
             2_630,
             Level::INFO,
             "d3d12",
-            "the PC's graphics device is ready",
-            &[("ms", "2630")],
+            "the card's device is ready",
+            &[("software", "false")],
         ),
         event(
             2_707,
             Level::INFO,
-            "d3d12",
+            "host",
             "presented through: direct scanout",
             &[
-                ("display", "NE160QDM-NZC"),
+                ("display", "ASUS ROG Strix G16 display"),
                 ("width", "2560"),
                 ("height", "1600"),
                 ("refresh_hz", "240"),
             ],
         ),
         event(
-            2_712,
-            Level::INFO,
-            "window",
-            "the game's window is titled",
-            &[
-                ("mode", "2560x1600 @ 240 Hz"),
-                ("display", "ASUS ROG Strix G16 display"),
-            ],
-        ),
-        event(
             2_986,
             Level::INFO,
-            "d3d12",
-            "the game set its frame interval",
+            "pace",
+            "the title set its frame interval",
             &[("interval_ms", "33.333"), ("period", "3")],
         ),
         event(
             5_100,
             Level::INFO,
-            "d3d12",
-            "the game presented its first frame",
-            &[("planes", "1")],
+            "host",
+            "the swap chain is made",
+            &[("width", "2560"), ("height", "1440")],
         ),
         event(
             6_800,
@@ -214,13 +204,6 @@ fn start_events() -> [Event; 8] {
             "runtime",
             "the game signed in its user, offline",
             &[("options", "1")],
-        ),
-        event(
-            6_900,
-            Level::INFO,
-            "saves",
-            "game saves opened",
-            &[("root", "S:")],
         ),
     ]
 }
@@ -281,7 +264,7 @@ fn loading() -> Model {
         Record::Event(event(
             14_000,
             Level::INFO,
-            "storage",
+            "dstorage",
             "BCPack tables loaded",
             &[],
         )),
@@ -308,13 +291,8 @@ fn closed() -> Model {
     let mut model = loading();
     let started = 0.4;
     for (ms, target, message) in [
-        (
-            39_000,
-            "system",
-            "the game is suspended so it can save before it ends",
-        ),
-        (39_500, "saves", "the game saved"),
-        (40_100, "system", "the game ended"),
+        (39_000, "system", "window closed: suspending the title"),
+        (40_100, "system", "title suspended; ending the title"),
     ] {
         model.apply(
             Record::Event(event(ms, Level::INFO, target, message, &[])),
@@ -535,7 +513,7 @@ fn feed_rows_fit() {
             _ => (*key).to_owned(),
         };
         let level = match meaning {
-            Meaning::DeviceLost | Meaning::NoFrames | Meaning::BootstrapFailed => Level::ERROR,
+            Meaning::BootstrapFailed => Level::ERROR,
             _ => Level::INFO,
         };
         let ms = u64::try_from(index).unwrap() * 100;
@@ -545,7 +523,7 @@ fn feed_rows_fit() {
                 level,
                 target,
                 &message,
-                &[("stubbed", "12"), ("ms", "2630")],
+                &[("missing", "12"), ("ms", "2630")],
             ),
             at(1.0),
         );
@@ -673,25 +651,19 @@ fn phases_move_forward() {
     let mut model = readme_sample();
     assert_eq!(model.phase, Phase::StartScreen);
     model.event(
-        &event(
-            30_000,
-            Level::INFO,
-            "d3d12",
-            "the game presented its first frame",
-            &[],
-        ),
+        &event(30_000, Level::INFO, "host", "the swap chain is made", &[]),
         at(31.0),
     );
     assert_eq!(model.phase, Phase::StartScreen);
     model.event(
-        &event(31_000, Level::INFO, "storage", "BCPack tables loaded", &[]),
+        &event(31_000, Level::INFO, "dstorage", "BCPack tables loaded", &[]),
         at(32.0),
     );
     assert_eq!(model.phase, Phase::Story);
     model.end(Ending::Closed, at(40.0));
     assert_eq!(model.phase, Phase::Closed);
     model.event(
-        &event(41_000, Level::INFO, "storage", "BCPack tables loaded", &[]),
+        &event(41_000, Level::INFO, "dstorage", "BCPack tables loaded", &[]),
         at(42.0),
     );
     assert_eq!(model.phase, Phase::Closed);
@@ -736,13 +708,22 @@ fn counts_on_one_row() {
     assert_eq!(model.reports.len(), 1);
     for second in 0..3 {
         model.event(
-            &event(1_000 * second, Level::INFO, "saves", "the game saved", &[]),
+            &event(
+                1_000 * second,
+                Level::INFO,
+                "host",
+                "the window is minimised: nothing is shown until it is restored",
+                &[],
+            ),
             at(2.0),
         );
     }
-    let saved = model.feed.rows().next_back().unwrap();
-    assert_eq!(saved.text, "the game saved");
-    assert_eq!(saved.detail, "3 times");
+    let hidden = model.feed.rows().next_back().unwrap();
+    assert_eq!(
+        hidden.text,
+        "the game's window can't be seen: no frames are shown"
+    );
+    assert_eq!(hidden.detail, "3 times");
 }
 
 /// A card over its budget is told once, and again only after it was back
@@ -821,9 +802,9 @@ fn tells_a_quiet_game() {
 fn hidden_window_is_no_stall() {
     let mut model = readme_sample();
     let started = 0.4;
-    let hidden = "the window can't be seen: frames keep the game's pace without the display";
+    let hidden = "the window is minimised: nothing is shown until it is restored";
     model.apply(
-        Record::Event(event(23_500, Level::INFO, "d3d12", hidden, &[])),
+        Record::Event(event(23_500, Level::INFO, "host", hidden, &[])),
         at(started + 23.5),
     );
     let frames = model.frames.total();
@@ -852,8 +833,8 @@ fn hidden_window_is_no_stall() {
         Record::Event(event(
             53_500,
             Level::INFO,
-            "d3d12",
-            "the window is visible again",
+            "host",
+            "the window is restored; frames are shown again",
             &[],
         )),
         now,
@@ -887,7 +868,7 @@ fn sums_up() {
     let (mark, name, text) = closed.ending_text().unwrap();
     assert_eq!((mark, name), (Mark::Done, "closed"));
     assert!(
-        text.starts_with("the game saved and closed normally after "),
+        text.starts_with("the game closed normally after "),
         "{text}"
     );
     let crashed = crashed();
@@ -895,8 +876,8 @@ fn sums_up() {
     assert_eq!((mark, name), (Mark::Failed, "crashed"));
     assert_eq!(
         text,
-        "the game read memory that was not there, in its own code after the graphics device \
-         was lost · the log has the details"
+        "the game read memory that was not there, in its own code after graphics errors · the \
+         log has the details"
     );
     assert_eq!(crashed.phase, Phase::Crashed);
     assert_eq!(catalogue::area("cpu"), "processor");

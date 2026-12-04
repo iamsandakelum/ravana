@@ -1,4 +1,4 @@
-//! The `RAVANA_*` switches of the fresh runtime, each read from the
+//! The `RAVANA_*` switches of the runtime, each read from the
 //! environment once, the first time it is asked, by the rule its own
 //! documentation gives. A switch is declared where it is used, as a
 //! `static` of one of the kinds here, so its name and rule stand together.

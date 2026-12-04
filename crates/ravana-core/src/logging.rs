@@ -354,7 +354,7 @@ pub fn line<'a>(
     out
 }
 
-/// The last path segment of a target, such as `bind` for `ravana_rt::bind`.
+/// The last path segment of a target, such as `bind` for `ravana_runtime::bind`.
 fn component(target: &str) -> &str {
     target.rsplit("::").next().unwrap_or(target)
 }
@@ -747,7 +747,7 @@ mod tests {
         Logged::new(
             Duration::from_millis(41_207),
             Level::WARN,
-            "ravana_rt::d3d12",
+            "ravana_graphics::d3d12",
             "the graphics device was lost while the game drew its world, and frames \
              stopped coming for a while",
             [
@@ -768,22 +768,22 @@ mod tests {
     /// colour in the panels' tones, without badges.
     #[test]
     fn lines_read() {
-        let fields = [("ravana", "107"), ("stubbed", "0")];
+        let fields = [("ravana", "107"), ("missing", "0")];
         assert_eq!(
             line(
                 Duration::from_millis(39),
                 Level::INFO,
-                "ravana_rt",
-                "imports bound",
+                "imports",
+                "the executable's imports are bound",
                 fields.into_iter(),
                 false
             ),
-            "    0.039  INFO   ravana_rt  imports bound  ravana=107  stubbed=0"
+            "    0.039  INFO   imports    the executable's imports are bound  ravana=107  missing=0"
         );
         let coloured = line(
             Duration::from_millis(12_345),
             Level::WARN,
-            "ravana_rt::bind",
+            "ravana_runtime::bind",
             "late",
             [("why", "x")].into_iter(),
             true,
@@ -802,7 +802,7 @@ mod tests {
     /// Components are the last path segment.
     #[test]
     fn components() {
-        assert_eq!(component("ravana_rt::bind"), "bind");
+        assert_eq!(component("ravana_runtime::bind"), "bind");
         assert_eq!(component("ravana"), "ravana");
     }
 

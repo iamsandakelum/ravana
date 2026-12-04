@@ -14,7 +14,7 @@ const ROOT_FOLDERS: [&str; 4] = ["src/bin", "examples", "tests", "benches"];
 /// The findings: `orphans <path>` for each file no root reaches.
 pub(super) fn check(root: &Path, members: &[Member]) -> Vec<String> {
     let mut found = Vec::new();
-    for member in members.iter().filter(|member| !member.frozen) {
+    for member in members {
         let folder = root.join(&member.folder);
         let roots = roots(&folder);
         let mut reached: BTreeSet<PathBuf> = BTreeSet::new();

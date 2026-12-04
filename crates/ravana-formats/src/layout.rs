@@ -773,7 +773,8 @@ impl Layout {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a row outside the texture.
-    pub fn row_runs(
+    #[cfg(test)]
+    pub(crate) fn row_runs(
         &self,
         mip: u32,
         y: u32,

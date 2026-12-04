@@ -890,8 +890,12 @@ impl Work<'_> {
     /// written, or the image cannot build pipelines.
     fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
         crate::shaders::keep_all(&self.archive, &self.config.cache_dir(), &progress.stage(0))?;
-        progress.stage(1).kept(book_bytes(&self.folder));
+        let reading = progress.stage(1);
+        let bytes = book_bytes(&self.folder);
+        reading.begin(bytes);
         let total = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
+        reading.reach(bytes);
+        reading.finish();
         let pending: Vec<usize> = (0..total)
             .filter(|record| !self.done.contains(record) && !self.bad.contains(record))
             .collect();

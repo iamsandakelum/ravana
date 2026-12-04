@@ -5,8 +5,6 @@
 //! stamps, which every copy of the game's memory compares with its own.
 //! Beside it: the mapping-change lock, the book of views, kernel-write
 //! windows, and the notices the platform sends of every change.
-//!
-//! Part of the fresh runtime, which is being written.
 
 pub mod ask;
 pub mod beside;

@@ -21,9 +21,6 @@ use crate::{SysError, SysResult};
 /// `VirtualFree`'s flag that joins neighbouring placeholders.
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
-/// `VirtualQuery`'s state of reserved memory.
-const MEM_RESERVE_STATE: u32 = 0x2000;
-
 /// `VirtualQuery`'s state of free addresses.
 const MEM_FREE_STATE: u32 = 0x1_0000;
 
@@ -369,28 +366,6 @@ pub unsafe fn coalesce_placeholders(address: usize, size: usize) -> SysResult<()
         .map_err(|source| SysError::new("VirtualFree", source))
 }
 
-/// Makes `address` the start of an allocation when it lies inside a
-/// reservation, by splitting the placeholder that holds it. Returns whether
-/// `address` starts an allocation afterwards.
-///
-/// # Errors
-///
-/// Returns an error when Windows cannot describe the address.
-///
-/// # Safety
-///
-/// A reservation holding `address` must be a placeholder.
-pub unsafe fn ensure_boundary(address: usize) -> SysResult<bool> {
-    let region = query(address)?;
-    if region.allocation_base == address || region.allocation_base == 0 {
-        return Ok(true);
-    }
-    if region.state != MEM_RESERVE_STATE {
-        return Ok(false);
-    }
-    Ok(unsafe { split_placeholder(address, region.size) }.is_ok())
-}
-
 /// Maps `size` bytes of `section` starting at `offset` into the placeholder
 /// that exactly covers `[address, address + size)`, read-write.
 ///
@@ -547,29 +522,6 @@ pub fn committed(largest: usize) -> Committed {
     found
 }
 
-/// The largest run of free addresses in `[lowest, highest]` and how many
-/// free runs there are, for reports of refused requests.
-pub fn largest_free(lowest: usize, highest: usize) -> (usize, usize) {
-    let mut at = lowest;
-    let mut largest = 0;
-    let mut runs = 0;
-    while at < highest {
-        let Ok(region) = query(at) else {
-            break;
-        };
-        let end = region.base.saturating_add(region.size).min(highest);
-        if end <= at {
-            break;
-        }
-        if region.state == MEM_FREE_STATE {
-            runs += 1;
-            largest = largest.max(end - at);
-        }
-        at = end;
-    }
-    (largest, runs)
-}
-
 /// What holds the addresses in `[lowest, highest]` that are not free, the
 /// most first: each file or module mapped there by its file name, the rest
 /// as private reserved or private committed memory, with the bytes each
@@ -653,9 +605,9 @@ pub fn protection(flags: u32) -> PAGE_PROTECTION_FLAGS {
 #[cfg(test)]
 mod tests {
     use super::{
-        Placement, WRITE_WATCH, allocate, coalesce_placeholders, ensure_boundary, free, holders,
-        is_placeholder, largest_free, map_view, protect, query, readable, reserve_placeholder,
-        split_placeholder, unmap_view, writable, written_pages,
+        Placement, WRITE_WATCH, allocate, coalesce_placeholders, free, holders, is_placeholder,
+        map_view, protect, query, readable, reserve_placeholder, split_placeholder, unmap_view,
+        writable, written_pages,
     };
     use crate::section::Section;
 
@@ -729,21 +681,6 @@ mod tests {
         unsafe { free(address, 0, 0x8000) }.unwrap();
     }
 
-    /// Boundaries split a placeholder, and coalescing joins it again.
-    #[test]
-    fn splits_and_joins_placeholders() {
-        const PAGE: usize = 1 << 16;
-        let base = reserve_placeholder(4 * PAGE, Placement::ANYWHERE).unwrap();
-        assert!(unsafe { ensure_boundary(base + PAGE) }.unwrap());
-        assert!(unsafe { ensure_boundary(base + 3 * PAGE) }.unwrap());
-        assert!(unsafe { ensure_boundary(base + 3 * PAGE) }.unwrap());
-        assert_eq!(query(base + PAGE).unwrap().allocation_base, base + PAGE);
-        assert_eq!(query(base + PAGE).unwrap().size, 2 * PAGE);
-        unsafe { coalesce_placeholders(base, 4 * PAGE) }.unwrap();
-        assert_eq!(query(base + 3 * PAGE).unwrap().allocation_base, base);
-        unsafe { free(base, 0, 0x8000) }.unwrap();
-    }
-
     /// Cutting a page out of a placeholder works at its start, middle and
     /// end, and fails harmlessly on a placeholder of exactly that page.
     #[test]
@@ -765,8 +702,7 @@ mod tests {
         unsafe { free(base, 0, 0x8000) }.unwrap();
     }
 
-    /// Top-down placements take the top of their range, placeholders too,
-    /// and the free-run report sees the gap they leave.
+    /// Top-down placements take the top of their range, placeholders too.
     #[test]
     fn places_from_the_top() {
         const PAGE: usize = 1 << 16;
@@ -780,24 +716,8 @@ mod tests {
         let held = reserve_placeholder(4 * PAGE, placement).unwrap();
         assert!(plain > 1 << 36 && held > 1 << 36);
         assert!(plain + PAGE <= 1 << 37 && held + 4 * PAGE <= 1 << 37);
-        let (largest, runs) = largest_free(1 << 32, (1 << 37) - 1);
-        assert!(largest > 0 && runs > 0);
         unsafe { free(plain, 0, 0x8000) }.unwrap();
         unsafe { free(held, 0, 0x8000) }.unwrap();
-    }
-
-    /// A whole section mapped above a lowest address lands there.
-    #[test]
-    fn maps_sections_above_an_address() {
-        const PAGE: usize = 1 << 16;
-        let section = Section::new(2 * PAGE).unwrap();
-        let above = Placement {
-            lowest: 1 << 37,
-            ..Placement::ANYWHERE
-        };
-        let view = section.map_within(above).unwrap();
-        assert!(view.as_ptr() as usize >= 1 << 37);
-        assert!(view.write(PAGE, &7_u32.to_le_bytes()));
     }
 
     /// One section page mapped at two addresses shows the same bytes.
