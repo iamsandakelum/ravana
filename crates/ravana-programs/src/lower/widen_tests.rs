@@ -4,9 +4,13 @@
 //! translated without the skip, or with the branch taken by the whole
 //! console wave where the skip is a branch on SCC; LDS exchanged between
 //! the halves in a loop inside such a branch, which keeps waves of 64 as
-//! lowered, translated with the branch taken by the whole console wave; and
-//! a loop each lane leaves on its own, before a first-lane read, translated
-//! with its branch taken by each host wave.
+//! lowered, translated with the branch taken by the whole console wave,
+//! also where the console waves of a group take it each their own way,
+//! their halves meeting on their own; two console waves of a group going
+//! round a loop exchanging LDS their own number of times, lowered with its
+//! back edge taken by each whole console wave and their halves meeting on
+//! their own; and a loop each lane leaves on its own, before a first-lane
+//! read, translated with its branch taken by each host wave.
 
 use std::collections::BTreeSet;
 
@@ -26,7 +30,7 @@ use crate::encode::{LITERAL, ds, int, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, 
 use crate::lanes::regions::{Regions, Variant};
 use crate::lower::Refusal;
 use crate::native;
-use crate::prepare::prepare;
+use crate::prepare::{prepare, prepare_form};
 
 /// The SGPR code of VCC's low dword.
 const VCC_LOW: u32 = 106;
@@ -76,11 +80,13 @@ fn shared(name: &str, destination: u32, address: u32, data: u32) -> [u32; 2] {
 }
 
 /// The words of a program in which every lane writes its value at its LDS
-/// dword; the lanes below `s0`, in a branch skipped on the SCC of its
+/// dword; the lanes below `s0`, by their thread's id where `by_thread`,
+/// else by their console lane, in a branch skipped on the SCC of its
 /// `s_and_saveexec_b64`, four times write their value and add the value
 /// at the dword 32 lanes away to it; and then every lane writes its value
 /// and stores the one 32 lanes away beside its own.
-fn exchanging_below() -> Vec<u32> {
+fn exchanging_below(by_thread: bool) -> Vec<u32> {
+    let tested = if by_thread { 0 } else { LANE };
     let rounds = [
         shared("ds_write_b32", 0, OWN, VALUE).to_vec(),
         shared("ds_read_b32", GOT, OTHER, 0).to_vec(),
@@ -109,7 +115,7 @@ fn exchanging_below() -> Vec<u32> {
         shared("ds_write_b32", 0, OWN, VALUE).to_vec(),
         vec![
             sopp("s_waitcnt", 0),
-            vopc("v_cmp_gt_u32", 0, LANE),
+            vopc("v_cmp_gt_u32", 0, tested),
             sop1("s_and_saveexec_b64", BRANCH_SAVED, VCC_LOW),
             sopp("s_cbranch_scc0", i16::try_from(inside.len()).unwrap()),
         ],
@@ -156,7 +162,7 @@ fn exchanged(below: u32) -> Vec<[u32; 2]> {
 /// for 0, 10, 32, 40 and 64 lanes in the branch.
 #[test]
 fn widens_lds_exchanged_in_a_branch() {
-    let native = program(&words(&exchanging_below()), WAVE, 4 * WAVE);
+    let native = program(&words(&exchanging_below(false)), WAVE, 4 * WAVE);
     let prepared = prepare(&native).unwrap();
     let lowered = lower(&LowerInput {
         native: &native,
@@ -421,6 +427,195 @@ fn takes_loops_by_each_host_wave() {
             let rounds = (thread % WAVE) % 8 + 1;
             let first = first_of(thread);
             assert_eq!(got, [rounds, 3 * first + 1, 0, 0], "thread {thread}");
+        }
+    }
+}
+
+/// What each thread of a group of `threads` stores as [`exchanging_below`]
+/// runs with the threads below `below` in the branch, the branch testing
+/// the thread's id where `by_thread`, else its console lane, as the
+/// console's lockstep gives it for each console wave: its partner's value
+/// and its own.
+fn exchanged_in(threads: u32, below: u32, by_thread: bool) -> Vec<[u32; 2]> {
+    let mut stored = Vec::new();
+    for first in (0..threads).step_by(WAVE as usize) {
+        let inside = |lane: u32| {
+            let tested = if by_thread { first + lane } else { lane };
+            tested < below
+        };
+        let mut values: Vec<u32> = (0..WAVE).map(|lane| 3 * (first + lane) + 1).collect();
+        let mut shared = values.clone();
+        for _ in 0..ROUNDS_LEFT {
+            for lane in (0..WAVE).filter(|&lane| inside(lane)) {
+                shared[lane as usize] = values[lane as usize];
+            }
+            let read: Vec<u32> = (0..WAVE).map(|lane| shared[(lane ^ 32) as usize]).collect();
+            for lane in (0..WAVE).filter(|&lane| inside(lane)) {
+                let at = lane as usize;
+                values[at] = values[at].wrapping_add(read[at]);
+            }
+        }
+        stored.extend((0..WAVE).map(|lane| [values[(lane ^ 32) as usize], values[lane as usize]]));
+    }
+    stored
+}
+
+/// Spec 11 3.14.5 and spec 12 3.7 step 2: in a group of two console
+/// waves, LDS exchanged between the halves in a loop inside a branch on
+/// the thread's id, which each console wave takes its own way, needs waves
+/// of 64 as lowered; the ladder widens the branch with each console wave's
+/// halves meeting on their own, as a meeting of the whole group inside it
+/// would wait for threads that took the other way; the program then needs
+/// waves of 32, and each thread stores what the console's lockstep gives,
+/// for 0, 40, 64, 100 and 128 threads in the branch.
+#[test]
+fn widens_branches_each_console_wave_takes_its_own_way() {
+    let native = program(&words(&exchanging_below(true)), THREADS, 4 * THREADS);
+    let prepared = prepare(&native).unwrap();
+    let lowered = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: LowerModes::default(),
+    });
+    assert_eq!(lowered.outcome.unwrap().finished.wave_size, Some(64));
+    let ladder = LadderSwitches {
+        local: WaveLocal::Off,
+        wide: WaveWide::Every,
+        deep_skips: false,
+        ..LadderSwitches::default()
+    };
+    let (made, rung) = laddered(&native, ladder);
+    assert_eq!(rung, Rung::Widened);
+    let made = made.unwrap();
+    assert_eq!(made.finished.wave_size, Some(32));
+    for below in [0, 40, 64, 100, 128] {
+        let expected = exchanged_in(THREADS, below, true);
+        for found in stored_by(&made, THREADS, below) {
+            for (thread, got) in (0..THREADS).zip(found) {
+                let [partner, own] = expected[thread as usize];
+                assert_eq!(got, [partner, own, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
+}
+
+/// The words of a program each console wave of a group of two runs round
+/// a loop 4 times, or 8 for the second, each lane leaving on its own: each
+/// round every lane writes its value, `s0` added to it at the start, at its
+/// LDS dword and adds the value at the dword 32 lanes away, in the other
+/// half; then every lane stores its value and its rounds.
+fn rounds_by_wave() -> Vec<u32> {
+    let rounds = [
+        shared("ds_write_b32", 0, OWN, VALUE).to_vec(),
+        shared("ds_read_b32", GOT, OTHER, 0).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0),
+            vop2("v_add_nc_u32", VALUE, vgpr(GOT), VALUE),
+            vop2("v_add_nc_u32", COUNT, int(1), COUNT),
+            vopc("v_cmp_lt_u32", vgpr(COUNT), ROUNDS),
+            sop2("s_and_b64", EXEC_LOW, EXEC_LOW, VCC_LOW),
+        ],
+    ]
+    .concat();
+    let back = -i16::try_from(rounds.len() + 1).unwrap();
+    [
+        vec![
+            vop2("v_lshlrev_b32", OWN, int(2), 0),
+            vop2("v_xor_b32", OTHER, LITERAL, 0),
+            32,
+            vop2("v_lshlrev_b32", OTHER, int(2), OTHER),
+            vop2("v_add_nc_u32", VALUE, 0, VALUE),
+            vop2("v_lshrrev_b32", ROUNDS, int(6), 0),
+            vop1("v_mov_b32", GOT, int(4)),
+            vop2("v_lshlrev_b32", ROUNDS, vgpr(ROUNDS), GOT),
+            vop1("v_mov_b32", COUNT, int(0)),
+            sop1("s_mov_b64", LOOP_SAVED, EXEC_LOW),
+        ],
+        rounds,
+        vec![
+            sopp("s_cbranch_execnz", back),
+            sop1("s_mov_b64", EXEC_LOW, LOOP_SAVED),
+            vop1("v_mov_b32", RESULTS, vgpr(VALUE)),
+            vop1("v_mov_b32", RESULTS + 1, vgpr(COUNT)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+    ]
+    .concat()
+}
+
+/// Spec 12 8.10.11: two console waves of a group of 128 going round a loop
+/// 4 and 8 times, exchanging LDS between their halves each round: with
+/// each console wave's halves meeting on their own the loop's back edge is
+/// the branch around the blocks needed; with it taken by each whole console
+/// wave the program needs waves of 32 and no block, validates, and each
+/// lane stores what the console gives, for `s0` 0, 1000 and 0xFFFFFF00.
+#[test]
+fn loops_each_console_wave_goes_round_its_own_times() {
+    let native = program(&words(&rounds_by_wave()), THREADS, 4 * THREADS);
+    let prepared = prepare(&native).unwrap();
+    let pairs = LowerModes {
+        pairs: true,
+        ..LowerModes::default()
+    };
+    let lowered = |prepared: &crate::prepare::Prepared| {
+        lower(&LowerInput {
+            native: &native,
+            prepared,
+            signatures: &ConsoleSignatures::default(),
+            host: host(),
+            switches: LowerSwitches::default(),
+            modes: pairs,
+        })
+    };
+    let first = lowered(&prepared);
+    let latch = prepared
+        .program
+        .blocks
+        .iter()
+        .position(|block| {
+            block
+                .ops
+                .iter()
+                .any(|op| op.machine.name() == "s_cbranch_execnz")
+        })
+        .unwrap();
+    let variant = Variant {
+        group: false,
+        pairs: true,
+    };
+    let regions = Regions::of(&prepared.program, &prepared.lanes, variant).unwrap();
+    assert_eq!(regions.around(&first.needs, &prepared.lanes), [latch]);
+    let wide = BTreeSet::from([latch]);
+    let widened = prepare_form(&native, prepared.program.clone(), &wide, &BTreeSet::new()).unwrap();
+    let made = lowered(&widened);
+    assert!(made.needs.is_empty());
+    let output = made.outcome.unwrap();
+    assert_eq!(output.finished.wave_size, Some(32));
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+    for start in [0_u32, 1000, 0xFFFF_FF00] {
+        let mut user_data = [0; 8];
+        user_data[0] = start;
+        for mut gpu in gpus_of_wave(32) {
+            let dwords = ran(
+                &mut gpu,
+                &output,
+                &user_data,
+                &vec![0; 4 * THREADS as usize],
+            );
+            for (thread, got) in (0..THREADS).zip(dwords.chunks(4)) {
+                let lower = thread & !32;
+                let [a, b] = [lower, lower | 32].map(|at| (3 * at + 1).wrapping_add(start));
+                let rounds = 4 << (thread / WAVE);
+                let doubled = a.wrapping_add(b).wrapping_mul(1 << (rounds - 1));
+                assert_eq!(got, [doubled, rounds, 0, 0], "thread {thread}, s0 {start}");
+            }
         }
     }
 }

@@ -523,8 +523,9 @@ impl<'a> Attempt<'a> {
         if self.planned_meeting(block, false) {
             self.meet();
         }
+        self.exit(block)?;
         self.tails[block] = Some(self.current);
-        self.exit(block)
+        Ok(())
     }
 
     /// Makes `block`'s joins: an EXEC join is missing, one declared
@@ -563,12 +564,14 @@ impl<'a> Attempt<'a> {
     }
 
     /// Lowers the instruction `op`, the halves meeting first where the
-    /// order of an LDS access needs it. When it fails, an effect or a node
-    /// test refuses the program at its offset; otherwise every value it
-    /// writes is missing for the reason, which is also why a lane's bit of
-    /// it is.
+    /// order of an LDS access needs it, and where each console wave's
+    /// halves meet on their own the numbers of the masks it reads made
+    /// first. When it fails, an effect or a node test refuses the program
+    /// at its offset; otherwise every value it writes is missing for the
+    /// reason, which is also why a lane's bit of it is.
     fn instruction(&mut self, op: &'a Op) -> Result<(), Failure> {
         self.split_meeting(op);
+        self.numbers_first(op);
         let Err(reason) = self.dispatch(op) else {
             return Ok(());
         };
