@@ -446,7 +446,7 @@ fn make_logo(device: &ID3D12Device, width: u32) -> Result<(Logo, u64), String> {
 /// # Errors
 ///
 /// Returns the device's error.
-fn readback(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+pub(super) fn readback(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_READBACK,
         ..Default::default()

@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+use super::capture::Copy;
 use super::composer::Composer;
 use super::draw::{self, Shown, Target};
 use super::plan::{self, Given, Overlay, Path, plan};
@@ -480,5 +481,34 @@ fn composes_and_scales_pictures() {
                 );
             }
         }
+    }
+}
+
+/// PLAN 3.3 on WARP and the card: a picture copied back by a list reads
+/// as its pixels, row by row, numbered as the frame it shows.
+#[test]
+fn keeps_pictures_copied_back() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut adapters = vec![warp()];
+    if let Some(card) = crate::adapter::chosen() {
+        adapters.push(card.adapter);
+    }
+    for adapter in adapters {
+        let host = Host::on(Some(&adapter)).unwrap();
+        let picture = base(&host, (3, 2));
+        let (_allocator, list) = open_list(&host);
+        let shown = (&picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        let copy = Copy::record(host.device(), &list, shown, 28, false).unwrap();
+        run(&host, &list);
+        let frame = copy.read(7).unwrap();
+        assert_eq!(
+            (frame.number, frame.screen, frame.width, frame.height),
+            (7, false, 3, 2)
+        );
+        assert_eq!((frame.format, frame.row_bytes), (28, 12));
+        let wanted: Vec<u8> = (0..2)
+            .flat_map(|row| (0..3).flat_map(move |column| base_pixel(column, row)))
+            .collect();
+        assert_eq!(frame.pixels, wanted);
     }
 }

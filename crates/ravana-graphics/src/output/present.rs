@@ -7,8 +7,8 @@
 //! the refresh where the display refreshes a whole number of times a
 //! frame, going out at once within the display's variable refresh range
 //! otherwise. Ravana's logo is drawn over the start screen's picture while
-//! it shows. The frame meter counts each present and the launcher's live
-//! panel is told of it.
+//! it shows, and the frames asked for are kept. The frame meter counts
+//! each present and the launcher's live panel is told of it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -35,6 +35,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
 
+use super::capture::{self, Copy};
 use super::composer::Composer;
 use super::display;
 use super::draw::{self, Shown, Target};
@@ -140,6 +141,8 @@ struct Presenter {
     composer: Option<Composer>,
     /// Ravana's logo on the start screen, until it is over.
     splash: Option<Splash>,
+    /// The title's draws counted at the last present.
+    drawn: u64,
 }
 
 /// The client size of `window`, an address; none while it has no area.
@@ -264,6 +267,7 @@ impl Presenter {
             last: None,
             composer: None,
             splash: Splash::new(host.device(), usize::try_from(BUFFERS).unwrap_or(0)),
+            drawn: crate::list::state::called().0,
         };
         presenter.make_views(host)?;
         tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is made");
@@ -381,6 +385,12 @@ impl Presenter {
             }
         }
         self.record_logo(index, &back, planned.place);
+        let number = picture.frame.unwrap_or(self.presents);
+        let copies = if capture::wanted(number) {
+            self.record_copies(host, picture, planned.path, &back)
+        } else {
+            Vec::new()
+        };
         draw::finish(&self.list, target);
         if unsafe { self.list.Close() }.is_err() {
             return false;
@@ -391,10 +401,44 @@ impl Presenter {
         if host.run_now(&[Some(list)]).is_err() {
             return false;
         }
+        capture::keep(number, copies);
         self.choose_pacing();
         self.present();
         self.count();
+        self.note_draws(number);
         true
+    }
+
+    /// Records into the present list copies of what the frame shows, to
+    /// keep: the base as it is and the back buffer `back` as the screen
+    /// shows it, or the back buffer alone when two planes were drawn
+    /// together along `path`; the back buffer is a copy destination then.
+    fn record_copies(
+        &self,
+        host: &Host,
+        picture: &Picture,
+        path: Path,
+        back: &ID3D12Resource,
+    ) -> Vec<Copy> {
+        let alone = path != Path::Composed;
+        let base = if alone {
+            let format = picture.view.unwrap_or(picture.format);
+            let shown = (&picture.shown.resource, picture.shown.state);
+            Copy::record(host.device(), &self.list, shown, format, false)
+        } else {
+            None
+        };
+        let screen = (back, D3D12_RESOURCE_STATE_COPY_DEST);
+        let seen = Copy::record(host.device(), &self.list, screen, self.format, alone);
+        base.into_iter().chain(seen).collect()
+    }
+
+    /// Tells the frames kept of the draws the title made for its frame
+    /// `number`.
+    fn note_draws(&mut self, number: u64) {
+        let (draws, _) = crate::list::state::called();
+        capture::presented(number, draws.saturating_sub(self.drawn));
+        self.drawn = draws;
     }
 
     /// Lets the logo on the start screen read what buffer `index`'s last
