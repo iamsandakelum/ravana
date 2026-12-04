@@ -211,6 +211,39 @@ pub const fn pc_format(format: u32) -> u32 {
     }
 }
 
+/// Whether `format` is typeless: a family's head, or one of the formats
+/// that read one plane of a typeless depth format.
+pub const fn typeless(format: u32) -> bool {
+    matches!(
+        format,
+        1 | 5
+            | 9
+            | 15
+            | 19
+            | 21
+            | 22
+            | 23
+            | 27
+            | 33
+            | 39
+            | 44
+            | 46
+            | 47
+            | 48
+            | 53
+            | 60
+            | 70
+            | 73
+            | 76
+            | 79
+            | 82
+            | 90
+            | 92
+            | 94
+            | 97
+    )
+}
+
 /// The first format of `format`'s typeless family; a format of no family
 /// is its own.
 pub const fn family(format: u32) -> u32 {

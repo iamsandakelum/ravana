@@ -10,10 +10,11 @@
 //! shown nothing until it is restored, and on a first start frames are
 //! held while the pipelines it asks for are made. Ravana's logo is drawn over the start screen's picture while
 //! it shows, and the frames asked for are kept. The frame meter counts
-//! each present and the launcher's live panel is told of it.
+//! each present the title makes, shown or not, and the launcher's live
+//! panel is told of it.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
@@ -21,8 +22,8 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_VIEWPORT, ID3D12CommandAllocator,
-    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_VIEWPORT,
+    ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT, DXGI_SAMPLE_DESC,
@@ -42,22 +43,21 @@ use super::composer::Composer;
 use super::display;
 use super::draw::{self, Shown, Target};
 use super::fit::Place;
+use super::formats::{self, Plane};
 use super::hold::{self, Hold};
 use super::logo::Splash;
-use super::meter::{self, Meter};
+use super::meter;
 use super::pacing::{Pacing, pacing};
 use super::plan::{self, Given, Overlay, Path, Plan, plan};
 use super::route::{Route, Showing};
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::queue::Present;
+use crate::resource::copies::{self, Ask, PcTexture};
 use crate::resource::objects::description_at;
 
 /// Buffers in the swap chain.
 const BUFFERS: u32 = 2;
-
-/// The frame rate taken before the meter has measured one.
-const FIRST_RATE: f64 = 30.0;
 
 /// Whether presents may ask to go out between refreshes.
 static TEARING: Flag = Flag::new("RAVANA_TEARING", Rule::OnUnlessZero);
@@ -68,12 +68,14 @@ static WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// The presenter, once made.
 static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
 
-/// Whether a present shown nothing for want of PC copies was said.
+/// Whether a present shown nothing for want of a PC copy was said.
 static NO_COPY_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Takes `window`, the title's window as an address, for the presenter.
+/// Takes `window`, the title's window as an address, for the presenter,
+/// and gives it the caption's name.
 pub fn use_window(window: usize) {
     WINDOW.store(window, Ordering::Release);
+    super::caption::name(window);
 }
 
 /// Whether frames may go out between refreshes.
@@ -140,12 +142,6 @@ struct Presenter {
     pacing: Option<Pacing>,
     /// Presents so far.
     presents: u64,
-    /// The frame meter.
-    meter: Meter,
-    /// The frame rate the meter last measured.
-    rate: f64,
-    /// The last present.
-    last: Option<Instant>,
     /// The composer for the swap chain's format, once made.
     composer: Option<Composer>,
     /// Ravana's logo on the start screen, until it is over.
@@ -277,9 +273,6 @@ impl Presenter {
             tearing,
             pacing: None,
             presents: 0,
-            meter: Meter::new(Instant::now()),
-            rate: FIRST_RATE,
-            last: None,
             composer: None,
             splash: Splash::new(host.device(), usize::try_from(BUFFERS).unwrap_or(0)),
             drawn: crate::list::state::called().0,
@@ -425,7 +418,6 @@ impl Presenter {
         if !self.hold.keeps(hold::waiting(), Instant::now()) {
             self.present();
         }
-        self.count();
         self.note_draws(number);
         true
     }
@@ -522,27 +514,25 @@ impl Presenter {
             return;
         };
         let refresh = screen.refresh;
+        let rate = meter::rate();
         let chosen = pacing(
-            self.rate,
+            rate,
             refresh,
             screen.range,
             self.tearing == Tearing::Allowed,
         );
         if self.pacing != Some(chosen) {
             self.pacing = Some(chosen);
-            tracing::info!(target: "host", ?chosen, refresh, rate = format_args!("{:.0}", self.rate), "frames are paced to the display");
+            tracing::info!(target: "host", ?chosen, refresh, rate = format_args!("{rate:.0}"), "frames are paced to the display");
         }
     }
 
-    /// Notes whether the window can be seen, saying each change; the time
-    /// it could not is not counted between frames.
+    /// Notes whether the window can be seen, saying each change.
     fn see(&mut self, visible: bool) {
         if self.unseen != visible {
             return;
         }
         self.unseen = !visible;
-        self.last = None;
-        self.meter = Meter::new(Instant::now());
         if visible {
             tracing::info!(target: "host", "the window is restored; frames are shown again");
         } else {
@@ -563,20 +553,6 @@ impl Presenter {
             self.pacing = Some(Pacing::Uneven);
         }
         let _ = unsafe { self.chain.Present(1, DXGI_PRESENT(0)) };
-    }
-
-    /// Counts the present in the meter and the live panel's vitals.
-    fn count(&mut self) {
-        let now = Instant::now();
-        let gap = self.last.map(|last| {
-            u32::try_from(now.saturating_duration_since(last).as_micros()).unwrap_or(u32::MAX)
-        });
-        self.last = Some(now);
-        ravana_core::vitals::presented(gap);
-        if let Some(second) = self.meter.present(now) {
-            self.rate = second.fps();
-            meter::speak(&second, self.window);
-        }
     }
 }
 
@@ -693,26 +669,70 @@ pub fn show(picture: &Picture) -> bool {
     made.show(host, &fresh, picture)
 }
 
+/// The PC copy of the title's texture at `address`, as a present shows
+/// it: the copy, kept alive while the present uses it, its texture in the
+/// state its tracking gives after the lists submitted so far, its host
+/// format and the format it is read in when drawn; none while the texture
+/// has no copy.
+fn plane(address: usize) -> Option<(Arc<PcTexture>, Shown, u32, Option<u32>)> {
+    let (copy, _) = unsafe { copies::copy_of(address, Ask::Peek) }?;
+    let resource = copy.texture().clone();
+    let description = unsafe { resource.GetDesc() };
+    let format = copy.format();
+    let view = formats::view_format(&Plane {
+        dimension: u32::try_from(description.Dimension.0).ok()?,
+        slices: description.DepthOrArraySize,
+        samples: description.SampleDesc.Count,
+        flags: u32::try_from(description.Flags.0).ok()?,
+        format,
+    });
+    let shown = Shown {
+        resource,
+        state: D3D12_RESOURCE_STATES(copy.state().cast_signed()),
+        size: (u32::try_from(description.Width).ok()?, description.Height),
+    };
+    Some((copy, shown, format, view))
+}
+
 /// Shows the title's present `present`, as platform's `PresentX` hook gives
-/// it (spec 04 3.11.1): its base's PC copy, with its interface plane's
-/// when it has one, in the states they are in. The title's resources have
-/// no PC copies until D7 gives them, so nothing is shown yet: the first
-/// present says what the title gave, the frame, its base's width, height
-/// and format and whether an interface plane came with it.
+/// it (spec 04 3.11.1), counting it in the frame meter first, shown or not:
+/// its base's PC copy, with its interface plane's when it has one, each
+/// read in the state its tracking gives and left in it, the present's list
+/// waited for before the copies are let go. A base without a PC copy shows
+/// nothing, said the first time with what the title gave: the frame, the
+/// base's width, height and format and whether an interface plane came
+/// with it.
 pub fn show_present(present: &Present) -> bool {
-    if !NO_COPY_SAID.swap(true, Ordering::Relaxed) {
-        let base = present
-            .base
-            .and_then(|address| unsafe { description_at(address) });
-        tracing::warn!(
-            target: "host",
-            frame = present.frame,
-            width = base.map(|base| base.width),
-            height = base.map(|base| base.height),
-            format = base.map(|base| base.format),
-            interface = present.overlay.is_some(),
-            "the title's pictures have no PC copies yet; nothing is shown"
-        );
-    }
-    false
+    meter::count(Instant::now(), WINDOW.load(Ordering::Acquire));
+    let Some((_base, shown, format, view)) = present.base.and_then(plane) else {
+        if !NO_COPY_SAID.swap(true, Ordering::Relaxed) {
+            let base = present
+                .base
+                .and_then(|address| unsafe { description_at(address) });
+            tracing::warn!(
+                target: "host",
+                frame = present.frame,
+                width = base.map(|base| base.width),
+                height = base.map(|base| base.height),
+                format = base.map(|base| base.format),
+                interface = present.overlay.is_some(),
+                "the title's picture has no PC copy; nothing is shown"
+            );
+        }
+        return false;
+    };
+    let interface = present.overlay.and_then(plane);
+    let overlay = interface
+        .as_ref()
+        .map(|(_, shown, _, view)| InterfacePlane {
+            shown: shown.clone(),
+            view: *view,
+        });
+    show(&Picture {
+        shown,
+        format,
+        view,
+        overlay,
+        frame: Some(present.frame),
+    })
 }

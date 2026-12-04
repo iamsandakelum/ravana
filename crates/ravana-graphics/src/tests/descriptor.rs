@@ -13,7 +13,8 @@ use windows::core::{GUID, Interface};
 
 use super::{ask, method};
 use crate::descriptor::copy::{many, poured};
-use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range};
+use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
+use crate::descriptor::pc::{Ring, view_format, view_sizing};
 use crate::descriptor::record::{
     self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
 };
@@ -25,8 +26,8 @@ use crate::descriptor::signature::{
 use crate::descriptor::table::{decode, encode, released};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::{
-    TargetRecord, constant, depth, placed_resource, render_target, shader_resource, target_record,
-    view_at,
+    TargetRecord, console_sampler, constant, depth, placed_resource, render_target, sampler,
+    shader_resource, target_record, view_at,
 };
 use crate::descriptor::{increment, increment_size};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Object, S_FALSE, S_OK};
@@ -763,4 +764,125 @@ fn ranges_poured() {
             (0x2020, 0x4000, 1)
         ]
     );
+}
+
+/// Spec 05 3.11.2's sizes with numbers of our own: a capped card keeps
+/// 393,216 scratch slots and mirrors what is left below its null slot,
+/// cutting a larger title heap; an uncapped card with twins keeps up to
+/// 2^20 past the title's slots in a heap of 2^22; an asked scratch is held
+/// between 262,144 and half the views; without a card all is mirrored.
+#[test]
+fn view_heaps_are_sized() {
+    let capped = view_sizing(900_000, Some(999_999), false, None);
+    assert_eq!(
+        (capped.slots, capped.scratch, capped.mirrored, capped.cut),
+        (1_000_000, 393_216, 606_783, true)
+    );
+    let small = view_sizing(40_000, Some(999_999), false, None);
+    assert_eq!(
+        (small.scratch, small.mirrored, small.cut),
+        (393_216, 40_000, false)
+    );
+    let twins = view_sizing(700_000, Some(2_097_151), true, None);
+    assert_eq!(
+        (twins.slots, twins.scratch, twins.mirrored, twins.cut),
+        (4_194_304, 1_048_576, 700_000, false)
+    );
+    assert_eq!(
+        view_sizing(1_000, Some(999_999), false, Some(12_345)).scratch,
+        262_144
+    );
+    assert_eq!(
+        view_sizing(1_000, Some(999_999), false, Some(600_001)).scratch,
+        499_998
+    );
+    let none = view_sizing(640, None, false, None);
+    assert_eq!((none.slots, none.mirrored), (640 + 1_048_576, 640));
+}
+
+/// Spec 05 3.25.1 and 3.25.2 on a ring of 64: runs come from the cursor
+/// on, never wrap round the end, a run no free stretch holds is refused
+/// and longer ones after it without a search, until slots come back.
+#[test]
+fn scratch_runs() {
+    let mut ring = Ring::new(64);
+    assert_eq!(ring.take(40), Some(0));
+    assert_eq!(ring.take(20), Some(40));
+    assert_eq!(ring.take(5), None);
+    assert_eq!(ring.take(9), None);
+    ring.give_back(10, 8);
+    assert_eq!(ring.take(9), None);
+    assert_eq!(ring.take(8), Some(10));
+    ring.give_back(0, 10);
+    ring.give_back(60, 4);
+    assert_eq!(ring.take(14), None);
+    assert_eq!(ring.take(4), Some(60));
+    assert_eq!(ring.take(10), Some(0));
+    assert_eq!(ring.take(0), None);
+    assert_eq!(ring.take(65), None);
+}
+
+/// Spec 05 3.14.6 at its plainest: a view names the copy's own format, or
+/// one of a typeless copy's family; a typed copy keeps its own; another
+/// family is refused; the console's 16-bit depth formats are the PC's.
+#[test]
+fn view_formats() {
+    assert_eq!(view_format(28, 0), Some(28));
+    assert_eq!(view_format(28, 28), Some(28));
+    assert_eq!(view_format(27, 29), Some(29));
+    assert_eq!(view_format(28, 29), Some(28));
+    assert_eq!(view_format(28, 41), None);
+    assert_eq!(view_format(44, 119), Some(46));
+}
+
+/// On the card: a shader-visible sampler heap gets its card side at its
+/// first asking, a sampler written before then made on it and one written
+/// after made at once, a slot never written left null; a table's card
+/// handle is its slot in the card side and none past the heap; a view
+/// heap keeps scratch after its title slots, taken in runs and given back
+/// when the list holding them is reset.
+#[test]
+fn card_sides_of_heaps() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if crate::host::host().is_none() {
+        return;
+    }
+    let (made, samplers) = heap(1, 16, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let state = unsafe { Object::<DescriptorHeap>::state(samplers) };
+    let before = console((1, 0, 2), 0, 3, (0.0, 6.0), 0);
+    let start = state.start();
+    unsafe { console_sampler(std::ptr::null_mut(), &raw const before, start + 3 * 16) };
+    let Some(card) = state.card_side() else {
+        panic!("no card side of a sampler heap");
+    };
+    assert_eq!(card.sizing().mirrored, 16);
+    assert!(card.shows(3));
+    let after = pc_sampler(&console((0, 0, 1), 0, 1, (0.0, 2.0), 0));
+    unsafe { sampler(std::ptr::null_mut(), &raw const after, start + 5 * 16) };
+    assert!(card.shows(5));
+    assert!(!card.shows(0));
+    assert_eq!(gpu_table((start + 5 * 16) as u64), Some(card.gpu(5)));
+    assert_eq!(gpu_table((start + 16 * 16) as u64), None);
+    let (made, views) = heap(0, 1_000, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(view_card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        panic!("no card side of a view heap");
+    };
+    assert_eq!(view_card.sizing().mirrored, 1_000);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    let first = list.take_slots(&view_card, 3).unwrap();
+    assert!(first >= 1_000);
+    let next = list.take_slots(&view_card, 2).unwrap();
+    assert_eq!(next, first + 3);
+    assert!(list.close().is_ok());
+    assert!(list.reset().is_ok());
+    assert_eq!(view_card.take(5), Some(first + 5));
+    view_card.give_back(first + 5, 5);
+    assert_eq!((release(samplers), release(views)), (0, 0));
 }
