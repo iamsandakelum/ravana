@@ -1,7 +1,9 @@
 //! The displays the desktop is on, as Windows' display configuration
 //! describes them: the mode each shows, its refresh rate as the exact
-//! fraction it runs at, how it is connected, and the name and maker its EDID
-//! gives. Nothing is changed.
+//! fraction it runs at, how it is connected, down to the output technology
+//! Windows gives, the name and maker its EDID gives, and what its EDID says
+//! of variable refresh, read from Windows' copy of it in the registry; and
+//! whether the PC lets frames go out between refreshes. Nothing is changed.
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -15,8 +17,14 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_FEATURE_PRESENT_ALLOW_TEARING, IDXGIFactory1, IDXGIFactory5,
+};
+use windows::core::Interface;
 
 use crate::wide::from_wide;
+
+pub mod edid;
 
 /// Reads of the configuration tried while displays come and go between
 /// sizing the buffers and filling them.
@@ -66,6 +74,11 @@ pub struct Target {
     pub name: String,
     /// Its maker and model, when its EDID gives them.
     pub product: Option<Product>,
+    /// The output technology Windows gives for its connection
+    /// (`DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY`), as Windows gives it.
+    pub technology: u32,
+    /// What its EDID says, when Windows keeps a copy.
+    pub edid: Option<edid::Edid>,
 }
 
 impl Target {
@@ -74,6 +87,47 @@ impl Target {
         let (numerator, denominator) = self.refresh;
         (numerator != 0 && denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
     }
+
+    /// How it is wired, as variable refresh cares.
+    pub const fn connector(&self) -> edid::Connector {
+        edid::Connector::of(self.technology)
+    }
+
+    /// Every refresh range its EDID gives, strongest evidence first; none
+    /// without an EDID.
+    pub fn evidence(&self) -> Vec<edid::Found> {
+        self.edid
+            .as_ref()
+            .map_or_else(Vec::new, edid::Edid::evidence)
+    }
+
+    /// What variable refresh it has over its connector when a card of PCI
+    /// vendor `vendor` draws it, as [`edid::Verdict::of`] judges.
+    pub fn verdict(&self, vendor: u32) -> edid::Verdict {
+        edid::Verdict::of(&self.evidence(), self.connector(), vendor)
+    }
+}
+
+/// Whether the PC lets swap chains show frames between refreshes, which
+/// variable refresh needs: DXGI's tearing support, false when DXGI does not
+/// answer.
+pub fn tearing() -> bool {
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return false;
+    };
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut allowed = windows::core::BOOL::default();
+    let size = u32::try_from(size_of::<windows::core::BOOL>()).unwrap_or(0);
+    let answered = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size,
+        )
+    };
+    answered.is_ok() && allowed.as_bool()
 }
 
 /// The active display Windows calls `device`, such as `\\.\DISPLAY1`. Of
@@ -212,19 +266,44 @@ fn describe(path: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -
         .find(|&(numerator, denominator)| numerator != 0 && denominator != 0)
         .unwrap_or((0, 0));
     let named = target_name(path);
+    let technology = named.map_or(path.targetInfo.outputTechnology, |named| {
+        named.outputTechnology
+    });
     Target {
         size,
         refresh,
-        link: link(named.map_or(path.targetInfo.outputTechnology, |named| {
-            named.outputTechnology
-        })),
+        link: link(technology),
         name: named.map_or_default(|named| {
             from_wide(&named.monitorFriendlyDeviceName)
                 .trim()
                 .to_owned()
         }),
         product: named.as_ref().and_then(product),
+        technology: technology.0.cast_unsigned(),
+        edid: named.as_ref().and_then(edid_of),
     }
+}
+
+/// What the EDID of the display `name` tells of says, from Windows' copy
+/// of it in the registry under the monitor's device path.
+fn edid_of(name: &DISPLAYCONFIG_TARGET_DEVICE_NAME) -> Option<edid::Edid> {
+    let key = edid_key(&from_wide(&name.monitorDevicePath))?;
+    let bytes = crate::registry::read_binary(&key, "EDID")?;
+    edid::parse(&bytes)
+}
+
+/// The registry key holding the EDID of the monitor whose device path is
+/// `path`, such as `\\?\DISPLAY#ACR091B#5&34be242&1&UID4352#{...}`: the
+/// model and instance under `SYSTEM\CurrentControlSet\Enum\DISPLAY`.
+fn edid_key(path: &str) -> Option<String> {
+    let mut parts = path.split('#').skip(1);
+    let (model, instance) = (parts.next()?, parts.next()?);
+    if model.is_empty() || instance.is_empty() || model.contains('\\') || instance.contains('\\') {
+        return None;
+    }
+    Some(format!(
+        "SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{model}\\{instance}\\Device Parameters"
+    ))
 }
 
 /// How a display is connected, from the output technology Windows gives.
@@ -291,7 +370,8 @@ mod tests {
     };
 
     use super::{
-        Link, Product, Target, active, from_path, letters, link, pick, source_name, target,
+        Link, Product, Target, active, edid, edid_key, from_path, letters, link, pick, source_name,
+        target,
     };
 
     /// PNP ids come out of the codes in the byte order Windows gives.
@@ -341,6 +421,8 @@ mod tests {
                 maker: String::from("BOE"),
                 code: 0x0CFB,
             }),
+            technology: 0x8000_0000,
+            edid: None,
         };
         assert!((panel.hertz().unwrap() - 240.0).abs() < 1e-9);
         panel.refresh = (60_000, 1001);
@@ -359,6 +441,8 @@ mod tests {
             link,
             name: String::from(name),
             product: None,
+            technology: 10,
+            edid: None,
         };
         let panel = display(Link::Internal, "NE160QDM-NZC");
         let monitor = display(Link::External, "XZ342CU P");
@@ -379,7 +463,8 @@ mod tests {
     }
 
     /// Every active display of this PC is found by its own name and shows
-    /// a mode.
+    /// a mode; one whose EDID Windows keeps names itself in it or gives a
+    /// range, and its verdict on an NVIDIA card is one of its ranges.
     #[test]
     fn finds_this_pcs_displays() {
         let Some((paths, _)) = active() else {
@@ -388,6 +473,82 @@ mod tests {
         for name in paths.iter().filter_map(source_name) {
             let found = target(&name, "").unwrap();
             assert!(found.size.0 > 0 && found.size.1 > 0, "{name}: {found:?}");
+            if let Some(read) = &found.edid {
+                assert!(
+                    !read.name.is_empty() || read.limits.is_some(),
+                    "{name}: {read:?}"
+                );
+            }
+            if let Some(variable) = found.verdict(edid::NVIDIA).variable {
+                assert!(found.evidence().contains(&variable), "{name}: {variable:?}");
+            }
         }
+    }
+
+    /// The EDID's key comes out of a monitor's device path, and none out
+    /// of a path without a model and an instance.
+    #[test]
+    fn edid_keys() {
+        let path =
+            r"\\?\DISPLAY#ACR091B#5&34be242&1&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(
+            edid_key(path).as_deref(),
+            Some(
+                r"SYSTEM\CurrentControlSet\Enum\DISPLAY\ACR091B\5&34be242&1&UID4352\Device Parameters"
+            )
+        );
+        assert_eq!(edid_key(r"\\?\DISPLAY#ACR091B"), None);
+        assert_eq!(edid_key("nothing"), None);
+    }
+
+    /// A target's connector comes from its output technology, and its
+    /// verdict from its EDID's evidence on that connector: the built-in
+    /// panel's continuous range counts on an NVIDIA card, while a FreeSync
+    /// monitor over HDMI there has none and is told to use DisplayPort,
+    /// which over DisplayPort it has.
+    #[test]
+    fn judges_targets() {
+        let found = |evidence, range| edid::Found { evidence, range };
+        let display = |technology, read: edid::Edid| Target {
+            size: (2560, 1600),
+            refresh: (240, 1),
+            link: link(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL),
+            name: String::new(),
+            product: None,
+            technology,
+            edid: Some(read),
+        };
+        let panel = display(
+            0x8000_0000,
+            edid::Edid {
+                limits: Some((48, 240)),
+                continuous: true,
+                ..edid::Edid::default()
+            },
+        );
+        assert_eq!(panel.connector(), edid::Connector::Panel);
+        assert_eq!(
+            panel.verdict(edid::NVIDIA).variable,
+            Some(found(edid::Evidence::Continuous, (48, 240)))
+        );
+        let freesync = edid::Edid {
+            limits: Some((48, 100)),
+            blocks: vec![found(edid::Evidence::FreeSync, (48, 100))],
+            ..edid::Edid::default()
+        };
+        let over_hdmi = display(5, freesync.clone()).verdict(edid::NVIDIA);
+        assert_eq!(over_hdmi.variable, None);
+        assert!(
+            over_hdmi
+                .words()
+                .is_some_and(|words| words.contains("connect it by DisplayPort"))
+        );
+        assert_eq!(
+            display(10, freesync).verdict(edid::NVIDIA).variable,
+            Some(found(edid::Evidence::FreeSync, (48, 100)))
+        );
+        let mut bare = panel;
+        bare.edid = None;
+        assert_eq!(bare.verdict(edid::NVIDIA).variable, None);
     }
 }

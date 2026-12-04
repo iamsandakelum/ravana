@@ -1071,6 +1071,8 @@ pub(crate) mod tests {
                     link: Link::Internal,
                     name: String::from("NE160QDM-NZC"),
                     product: None,
+                    technology: 0x8000_0000,
+                    edid: None,
                 },
             )],
             scheduling: None,

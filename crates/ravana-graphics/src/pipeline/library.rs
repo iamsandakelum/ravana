@@ -52,7 +52,7 @@ const MOST: u64 = 512 << 20;
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
 /// The folder of the library's files, under the cache.
-pub const FOLDER: &str = "host-pipelines";
+pub const FOLDER: &str = "pipelines";
 
 /// The file naming the translator fingerprint the library was kept for.
 pub const MARK: &str = "translator.txt";

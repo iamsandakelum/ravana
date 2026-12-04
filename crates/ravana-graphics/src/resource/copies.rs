@@ -1252,8 +1252,9 @@ const ALL_SUBRESOURCES: u32 = u32::MAX;
 static NO_LAYOUT_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A title texture's upload a PC list asked for, decided at submission:
-/// the copy, where the texture lies in title memory and the title's
-/// description of it.
+/// the copy, where the texture lies in title memory, the title's
+/// description of it, and whether it goes in its submission whatever the
+/// staging window has spent.
 #[derive(Debug, Clone)]
 pub struct Upload {
     /// The copy.
@@ -1262,6 +1263,9 @@ pub struct Upload {
     pub address: u64,
     /// The title's description of the texture.
     pub description: ResourceDescription,
+    /// Whether it is staged in its submission whatever the window has
+    /// spent, as work done once, a bake, needs its sources there.
+    pub now: bool,
 }
 
 /// An upload found due at submission: the staging buffer holding every
@@ -1283,15 +1287,40 @@ pub struct Staged {
 /// Asks `list` for an upload of the title texture at `resource` into its
 /// copy, made now if it has none, before the list runs, spec 07 3.8's
 /// request at its plainest: whether it is due is decided at submission,
-/// and when it is, it is recorded in the list's lead-in. Refused for a
-/// buffer, a texture the card renders or writes, a copy the card wrote,
-/// or no copy; whether it was asked.
+/// and when it is, it is recorded in the list's lead-in while the staging
+/// window allows, else in a later submission's. Refused for a buffer, a
+/// texture the card renders or writes, a copy the card wrote, or no copy;
+/// whether it was asked.
 ///
 /// # Safety
 ///
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
 pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
+    unsafe { ask(list, resource, false) }
+}
+
+/// Asks `list` for an upload as [`ask_upload`] does, staged in the list's
+/// own submission whatever the staging window has spent, for work done
+/// once that must read the texture, such as a bake; whether it was asked.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn ask_upload_now(list: &mut HostList, resource: usize) -> bool {
+    unsafe { ask(list, resource, true) }
+}
+
+/// Asks `list` for an upload of the title texture at `resource`, staged
+/// in its own submission whatever the window has spent when `now`, as
+/// [`ask_upload`] and [`ask_upload_now`] say.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+unsafe fn ask(list: &mut HostList, resource: usize, now: bool) -> bool {
     let Some((copy, _)) = (unsafe { copy_of(resource, Ask::Make) }) else {
         return false;
     };
@@ -1307,6 +1336,7 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
         copy,
         address: state.address(),
         description,
+        now,
     });
     true
 }
@@ -1318,8 +1348,10 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
 /// upload, or, where the log cannot answer, when the bytes' digest differs
 /// from the last upload's. A copy holding the levels from its base on
 /// reads and watches only the bytes those levels lie in, spec 07 3.5, as
-/// the rest is other textures' memory. None as well for a texture without
-/// a console layout (said once) or when the host gives no staging memory.
+/// the rest is other textures' memory. None as well where the upload is
+/// given up for good, for a texture without a console layout (said once)
+/// or a detile that fails, the copy noted as uploaded so that views show it
+/// as it is; and when the host gives no staging memory.
 pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
     let description = &upload.description;
@@ -1327,6 +1359,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         if !NO_LAYOUT_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", layout = format_args!("{:#x}", description.layout), "the contents of textures without a console layout are not uploaded");
         }
+        copy.note_uploaded(1);
         return None;
     };
     let base = copy.base();
@@ -1364,6 +1397,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     };
     if let Err(error) = detile_into(&texture, slices, &title, &footprints, bytes, base) {
         tracing::warn!(target: "d3d12", ?error, width = description.width, height = description.height, format = description.format, "a texture could not be detiled for its upload");
+        copy.note_uploaded(1);
         return None;
     }
     Some(Staged {

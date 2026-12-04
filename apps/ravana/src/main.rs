@@ -161,7 +161,8 @@ fn refused(
 /// Runs the command `cli` names and returns the process exit code: with no
 /// command on a console of Ravana's own, `alone`, the launch screen, which
 /// starts the game when asked; a run stopped by an error is left on screen
-/// until a key is pressed when Ravana has its console to itself.
+/// until a key is pressed when Ravana has its console to itself. The
+/// cache's folders take their names first, as [`paths::settle`] gives them.
 ///
 /// # Errors
 ///
@@ -169,6 +170,7 @@ fn refused(
 /// command fails.
 fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
     let config = locate::load(&cli.paths.overrides())?;
+    paths::settle(&config.cache_dir());
     match &cli.command {
         Command::Doctor => {
             let sheet = doctor::run(&config);
