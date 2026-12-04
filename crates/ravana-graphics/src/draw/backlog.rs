@@ -1,0 +1,720 @@
+//! The pick backlog, spec 05 2.12 and 3.17: the title slots whose texture
+//! view a shader might pick by index, waiting for the texture pass to
+//! bring their textures up to date. Entries lie dense, each with the frame
+//! it is due, the frame and number of its write, the looks in a row that
+//! found nothing and whether it was fingerprinted or partly uploaded; an
+//! index finds a slot's entry, and side maps hold what was learnt of a
+//! fingerprinted or partly uploaded slot and the write a slot was held
+//! back at for want of room. Every write and every change of memory takes
+//! the next write number, and a shadow shared with the PC heap, read
+//! without the lock, holds each slot's (0: not queued). A verdict the pass
+//! tells back for a write that is no longer the slot's changes nothing.
+//! One scan takes the due slots with a census, unordered, and they are
+//! served after the lock is let go: slots looked at before first, newest
+//! write first, then fresh ones alternating newest and oldest, so the
+//! textures of the shot on screen do not wait behind the low slots of a
+//! long backlog. Writes and removals may be batched, 64 to a lock.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ravana_core::switches::{Flag, Rule};
+
+/// Whether the shadow holds slots' write numbers: `RAVANA_QUEUE_MARKS`,
+/// on unless 0; off, every question takes the lock.
+static QUEUE_MARKS: Flag = Flag::new("RAVANA_QUEUE_MARKS", Rule::OnUnlessZero);
+
+/// The flag of an entry fingerprinted.
+const FINGERPRINTED: u8 = 1;
+
+/// The flag of an entry partly uploaded.
+const PARTLY: u8 = 2;
+
+/// The most operations a batch holds before it is applied.
+const BATCH: usize = 64;
+
+/// The most a slot that was not there waits for its next look is 2 to
+/// this power frames.
+const MOST_BACKOFF: u8 = 16;
+
+/// A slot waiting in the backlog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entry {
+    /// The frame it is due.
+    due: u64,
+    /// The frame it was written.
+    written: u64,
+    /// Its write number.
+    write: u64,
+    /// The title slot.
+    slot: u32,
+    /// The looks in a row that found nothing.
+    looks: u8,
+    /// [`FINGERPRINTED`] and [`PARTLY`].
+    flags: u8,
+}
+
+/// What a look learnt of the memory of a slot's texture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Print {
+    /// The memory looked at.
+    pub memory: u64,
+    /// Its bytes.
+    pub bytes: u64,
+    /// Its fingerprint; 0 keeps none.
+    pub digest: u64,
+    /// The looks that found it unchanged.
+    pub looks: u32,
+    /// The frame it was uploaded.
+    pub uploaded: u64,
+}
+
+/// What the texture pass tells of a slot it was handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Uploaded whole: out of the backlog.
+    Finished,
+    /// Uploaded with `mapped` bytes of its memory there: due again at
+    /// `due` for the rest.
+    Partly {
+        /// The frame it is due again.
+        due: u64,
+        /// The bytes that were mapped.
+        mapped: u64,
+    },
+    /// Uploaded and fingerprinted: due again at `due` to be looked at.
+    Fingerprinted {
+        /// The frame it is due again.
+        due: u64,
+        /// What was learnt.
+        print: Print,
+    },
+    /// Its memory was not there at `frame`: due again after twice as many
+    /// frames as the last time, at most `most`.
+    NotYet {
+        /// The frame it was looked at.
+        frame: u64,
+        /// The most frames it waits.
+        most: u64,
+    },
+    /// No room on the card: not due before `due`, and due again at once
+    /// when there is room.
+    NoRoom {
+        /// The frame it is due at the earliest.
+        due: u64,
+    },
+}
+
+/// What one scan counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Census {
+    /// The slots queued.
+    pub entries: usize,
+    /// Those due.
+    pub due: usize,
+    /// Those looked at whose memory was not there, neither partly
+    /// uploaded nor fingerprinted.
+    pub waiting: usize,
+    /// Those partly uploaded.
+    pub partly: usize,
+    /// The most frames a due slot that is not fingerprinted waited since
+    /// its write.
+    pub oldest: u64,
+    /// Those fingerprinted.
+    pub fingerprinted: usize,
+}
+
+/// A due slot handed to the texture pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Due {
+    /// The title slot.
+    pub slot: u32,
+    /// The write it is due for, which its verdict names.
+    pub write: u64,
+    /// What was known of its fingerprint.
+    pub print: Option<Print>,
+}
+
+/// The due slots of one scan, unordered, with its census.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scan {
+    /// What it counted.
+    pub census: Census,
+    /// Slots looked at before or partly uploaded.
+    pub looked: Vec<Due>,
+    /// Slots never looked at.
+    pub fresh: Vec<Due>,
+}
+
+/// The frames slots of one kind waited until they were served.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Waited {
+    /// How many were served.
+    pub count: u64,
+    /// The frames they waited, summed.
+    pub sum: u64,
+    /// The most one waited.
+    pub most: u64,
+}
+
+impl Waited {
+    /// Counts one that waited `frames`.
+    const fn add(&mut self, frames: u64) {
+        self.count += 1;
+        self.sum += frames;
+        if frames > self.most {
+            self.most = frames;
+        }
+    }
+}
+
+/// What the PC heap reads of the backlog without its lock: each slot's
+/// write number, 0 when not queued, the write counter and whether any
+/// slot is held for room. Values are stored under the backlog's lock;
+/// a reader sees one from just before or just after any change.
+#[derive(Debug)]
+pub struct Shadow {
+    /// Each slot's write number.
+    writes: Box<[AtomicU64]>,
+    /// The write counter.
+    counter: AtomicU64,
+    /// Whether any slot is held for room.
+    any_held: AtomicBool,
+}
+
+impl Shadow {
+    /// The shadow of a heap of `slots` slots, none with
+    /// `RAVANA_QUEUE_MARKS=0`.
+    pub fn new(slots: u32) -> Self {
+        let size = if QUEUE_MARKS.on() { slots } else { 0 };
+        Self {
+            writes: (0..size).map(|_| AtomicU64::new(0)).collect(),
+            counter: AtomicU64::new(0),
+            any_held: AtomicBool::new(false),
+        }
+    }
+
+    /// The write number of `slot`, 0 when it is not queued; none past the
+    /// shadow, when only the backlog knows.
+    pub fn write(&self, slot: u32) -> Option<u64> {
+        self.writes
+            .get(usize::try_from(slot).ok()?)
+            .map(|write| write.load(Ordering::Acquire))
+    }
+
+    /// The write counter.
+    pub fn counter(&self) -> u64 {
+        self.counter.load(Ordering::Acquire)
+    }
+
+    /// Whether any slot is held for room.
+    pub fn any_held(&self) -> bool {
+        self.any_held.load(Ordering::Acquire)
+    }
+
+    /// Stores `write` as `slot`'s.
+    fn set(&self, slot: u32, write: u64) {
+        if let Some(place) = usize::try_from(slot)
+            .ok()
+            .and_then(|slot| self.writes.get(slot))
+        {
+            place.store(write, Ordering::Release);
+        }
+    }
+}
+
+/// The pick backlog of one view heap.
+#[derive(Debug)]
+pub struct Backlog {
+    /// The slots queued, dense.
+    entries: Vec<Entry>,
+    /// Where each slot's entry is.
+    index: HashMap<u32, usize>,
+    /// What was learnt of fingerprinted slots.
+    prints: HashMap<u32, Print>,
+    /// The bytes mapped at the last upload of partly uploaded slots, at
+    /// least 1.
+    partly: HashMap<u32, u64>,
+    /// The write each slot held for room was held at.
+    held: HashMap<u32, u64>,
+    /// The last write number given.
+    counter: u64,
+    /// What the PC heap reads without the lock.
+    shadow: Arc<Shadow>,
+    /// The due slots of the last scan, looked at and fresh, to size the
+    /// next.
+    hints: [usize; 2],
+    /// The frames slots waited until served, at their first look and
+    /// after looks.
+    waited: [Waited; 2],
+}
+
+impl Backlog {
+    /// An empty backlog storing into `shadow`.
+    pub fn new(shadow: Arc<Shadow>) -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+            prints: HashMap::new(),
+            partly: HashMap::new(),
+            held: HashMap::new(),
+            counter: 0,
+            shadow,
+            hints: [0; 2],
+            waited: [Waited::default(); 2],
+        }
+    }
+
+    /// What the PC heap reads without the lock.
+    pub fn shadow(&self) -> &Arc<Shadow> {
+        &self.shadow
+    }
+
+    /// The slots queued.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no slot is queued.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether `slot` is queued.
+    pub fn queued(&self, slot: u32) -> bool {
+        self.index.contains_key(&slot)
+    }
+
+    /// The write number `slot` is queued at.
+    pub fn write_of(&self, slot: u32) -> Option<u64> {
+        self.entry(slot).map(|entry| entry.write)
+    }
+
+    /// The last write number given: what changed since a moment is told
+    /// by its growing.
+    pub fn news(&self) -> u64 {
+        self.counter
+    }
+
+    /// What was learnt of `slot`'s fingerprint.
+    pub fn print(&self, slot: u32) -> Option<Print> {
+        self.prints.get(&slot).copied()
+    }
+
+    /// The bytes mapped at `slot`'s last partial upload.
+    pub fn mapped(&self, slot: u32) -> Option<u64> {
+        self.partly.get(&slot).copied()
+    }
+
+    /// The frames slots waited until served: at their first look, and
+    /// after looks.
+    pub fn waited(&self) -> [Waited; 2] {
+        self.waited
+    }
+
+    /// The entry of `slot`.
+    fn entry(&self, slot: u32) -> Option<&Entry> {
+        self.index.get(&slot).map(|&at| &self.entries[at])
+    }
+
+    /// The entry of `slot` while it is still at write `write`.
+    fn at_write(&mut self, slot: u32, write: u64) -> Option<&mut Entry> {
+        let &at = self.index.get(&slot)?;
+        let entry = &mut self.entries[at];
+        (entry.write == write).then_some(entry)
+    }
+
+    /// The next write number, told to the shadow.
+    fn next_write(&mut self) -> u64 {
+        self.counter += 1;
+        self.shadow.counter.store(self.counter, Ordering::Release);
+        self.counter
+    }
+
+    /// Forgets what was learnt of `slot`.
+    fn forget(&mut self, slot: u32) {
+        self.prints.remove(&slot);
+        self.partly.remove(&slot);
+        self.held.remove(&slot);
+    }
+
+    /// Puts `entry` in its slot's place, or last when the slot is not
+    /// queued, knowing nothing of it yet.
+    fn place(&mut self, entry: Entry) {
+        self.forget(entry.slot);
+        if let Some(&at) = self.index.get(&entry.slot) {
+            self.entries[at] = entry;
+        } else {
+            self.index.insert(entry.slot, self.entries.len());
+            self.entries.push(entry);
+        }
+        self.shadow.set(entry.slot, entry.write);
+    }
+
+    /// The title wrote a texture view into `slot` in `frame`, due at
+    /// `due` (0: at once), or a draw or a pass made it (`seen`): queued at
+    /// a new write number, knowing nothing of it, in its place when it is
+    /// queued; a slot `seen` while queued keeps what it is.
+    pub fn write(&mut self, slot: u32, frame: u64, due: u64, seen: bool) {
+        if seen && self.queued(slot) {
+            return;
+        }
+        let write = self.next_write();
+        self.place(Entry {
+            due,
+            written: frame,
+            write,
+            slot,
+            looks: 0,
+            flags: 0,
+        });
+    }
+
+    /// The memory under `slot`'s texture changed in `frame`: queued at a
+    /// new write number, knowing nothing of it, due at `due` or earlier
+    /// when it was due earlier, in its place when it is queued.
+    pub fn memory_changed(&mut self, slot: u32, frame: u64, due: u64) {
+        let earlier = self.entry(slot).map_or(due, |entry| entry.due.min(due));
+        let write = self.next_write();
+        self.place(Entry {
+            due: earlier,
+            written: frame,
+            write,
+            slot,
+            looks: 0,
+            flags: 0,
+        });
+    }
+
+    /// Takes `slot` out, its place given to the last entry: whether it was
+    /// queued.
+    pub fn remove(&mut self, slot: u32) -> bool {
+        let Some(at) = self.index.remove(&slot) else {
+            return false;
+        };
+        self.entries.swap_remove(at);
+        if let Some(moved) = self.entries.get(at) {
+            self.index.insert(moved.slot, at);
+        }
+        self.forget(slot);
+        self.shadow.set(slot, 0);
+        true
+    }
+
+    /// Takes `slot` out while it is still at write `write`: whether it
+    /// was.
+    pub fn remove_if(&mut self, slot: u32, write: u64) -> bool {
+        self.entry(slot).is_some_and(|entry| entry.write == write) && self.remove(slot)
+    }
+
+    /// Takes in what the pass tells of `slot`, handed out at write
+    /// `write`; nothing when the slot was written again since.
+    pub fn tell(&mut self, slot: u32, write: u64, verdict: Verdict) {
+        match verdict {
+            Verdict::Finished => {
+                self.remove_if(slot, write);
+            }
+            Verdict::Partly { due, mapped } => {
+                let Some(entry) = self.at_write(slot, write) else {
+                    return;
+                };
+                entry.due = due;
+                entry.looks = 0;
+                entry.flags |= PARTLY;
+                self.partly.insert(slot, mapped.max(1));
+            }
+            Verdict::Fingerprinted { due, print } => {
+                let Some(entry) = self.at_write(slot, write) else {
+                    return;
+                };
+                entry.due = due;
+                entry.looks = 1;
+                entry.flags &= !PARTLY;
+                if print.digest == 0 {
+                    entry.flags &= !FINGERPRINTED;
+                } else {
+                    entry.flags |= FINGERPRINTED;
+                }
+                self.partly.remove(&slot);
+                if print.digest == 0 {
+                    self.prints.remove(&slot);
+                } else {
+                    self.prints.insert(slot, print);
+                }
+            }
+            Verdict::NotYet { frame, most } => {
+                let Some(entry) = self.at_write(slot, write) else {
+                    return;
+                };
+                let backoff = 1_u64 << entry.looks.min(MOST_BACKOFF);
+                entry.due = frame + backoff.min(most.max(1));
+                entry.looks = entry.looks.saturating_add(1);
+            }
+            Verdict::NoRoom { due } => {
+                let Some(entry) = self.at_write(slot, write) else {
+                    return;
+                };
+                entry.due = entry.due.max(due);
+                self.held.insert(slot, write);
+                self.shadow.any_held.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Takes in what the pass tells of several slots, as one by one.
+    pub fn tell_all(&mut self, told: &[(u32, u64, Verdict)]) {
+        for &(slot, write, verdict) in told {
+            self.tell(slot, write, verdict);
+        }
+    }
+
+    /// There is room on the card again in `frame`: every slot held for
+    /// room still at the write it was held at is due now. How many.
+    pub fn room(&mut self, frame: u64) -> usize {
+        let held = std::mem::take(&mut self.held);
+        self.shadow.any_held.store(false, Ordering::Release);
+        let mut freed = 0;
+        for (slot, write) in held {
+            if let Some(entry) = self.at_write(slot, write) {
+                entry.due = entry.due.min(frame);
+                freed += 1;
+            }
+        }
+        freed
+    }
+
+    /// Counts the frames `slot`, handed out at write `write`, waited until
+    /// served in `frame`: from when it was due or written at its first
+    /// look, from its write after looks; slots partly uploaded or
+    /// fingerprinted are not counted.
+    pub fn served(&mut self, slot: u32, write: u64, frame: u64) {
+        let Some(&entry) = self.entry(slot) else {
+            return;
+        };
+        if entry.write != write || entry.flags != 0 {
+            return;
+        }
+        if entry.looks == 0 {
+            self.waited[0].add(frame.saturating_sub(entry.due.max(entry.written)));
+        } else {
+            self.waited[1].add(frame.saturating_sub(entry.written));
+        }
+    }
+
+    /// The census of the backlog in `frame`.
+    pub fn census(&self, frame: u64) -> Census {
+        let mut census = Census {
+            entries: self.entries.len(),
+            ..Census::default()
+        };
+        for entry in &self.entries {
+            count(&mut census, entry, frame);
+        }
+        census
+    }
+
+    /// The slots due in `frame`, looked at before and fresh, unordered,
+    /// with the census, in one pass over the entries.
+    pub fn scan(&mut self, frame: u64) -> Scan {
+        let room = |hint: usize| hint + (hint / 8).max(16);
+        let mut scan = Scan {
+            census: Census {
+                entries: self.entries.len(),
+                ..Census::default()
+            },
+            looked: Vec::with_capacity(room(self.hints[0])),
+            fresh: Vec::with_capacity(room(self.hints[1])),
+        };
+        for entry in &self.entries {
+            count(&mut scan.census, entry, frame);
+            if entry.due > frame {
+                continue;
+            }
+            if entry.looks > 0 || entry.flags & PARTLY != 0 {
+                scan.looked.push(Due {
+                    slot: entry.slot,
+                    write: entry.write,
+                    print: self.prints.get(&entry.slot).copied(),
+                });
+            } else {
+                scan.fresh.push(Due {
+                    slot: entry.slot,
+                    write: entry.write,
+                    print: None,
+                });
+            }
+        }
+        self.hints = [scan.looked.len(), scan.fresh.len()];
+        scan
+    }
+}
+
+/// Counts `entry` into `census` in `frame`.
+fn count(census: &mut Census, entry: &Entry, frame: u64) {
+    let fingerprinted = entry.flags & FINGERPRINTED != 0;
+    let partly = entry.flags & PARTLY != 0;
+    census.fingerprinted += usize::from(fingerprinted);
+    census.partly += usize::from(partly);
+    census.waiting += usize::from(entry.looks > 0 && !partly && !fingerprinted);
+    if entry.due <= frame {
+        census.due += 1;
+        if !fingerprinted {
+            census.oldest = census.oldest.max(frame.saturating_sub(entry.written));
+        }
+    }
+}
+
+/// The order the slots of `scan` are served in, at most `most`: those
+/// looked at before first, newest write first, the newest kept when there
+/// are more; then fresh ones alternating newest and oldest write, half
+/// the room each, the newest taking the odd one.
+pub fn serve(scan: Scan, most: usize) -> Vec<Due> {
+    let Scan {
+        mut looked,
+        mut fresh,
+        ..
+    } = scan;
+    looked.sort_unstable_by_key(|due| std::cmp::Reverse(due.write));
+    looked.truncate(most);
+    let room = (most - looked.len()).min(fresh.len());
+    fresh.sort_unstable_by_key(|due| due.write);
+    let newest = fresh.len() - room.div_ceil(2);
+    let mut served = looked;
+    served.reserve(room);
+    let mut low = fresh[..room / 2].iter();
+    let mut high = fresh[newest..].iter().rev();
+    while served.len() < most {
+        let Some(&next) = high.next() else {
+            break;
+        };
+        served.push(next);
+        if let Some(&next) = low.next() {
+            served.push(next);
+        }
+    }
+    served
+}
+
+/// A change a batch holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// [`Backlog::write`].
+    Write {
+        /// The slot.
+        slot: u32,
+        /// The frame.
+        frame: u64,
+        /// The frame due.
+        due: u64,
+        /// Whether a draw or pass made it.
+        seen: bool,
+    },
+    /// [`Backlog::remove_if`].
+    RemoveIf {
+        /// The slot.
+        slot: u32,
+        /// The write it must still be at.
+        write: u64,
+    },
+}
+
+impl Change {
+    /// The slot it changes.
+    const fn slot(&self) -> u32 {
+        match *self {
+            Self::Write { slot, .. } | Self::RemoveIf { slot, .. } => slot,
+        }
+    }
+}
+
+/// Writes and removals held back to be applied 64 to a lock: one change
+/// a slot, a second for the same slot applying those held first; applied
+/// when dropped.
+#[derive(Debug)]
+pub struct Batch<'a> {
+    /// The backlog they go to.
+    backlog: &'a Mutex<Backlog>,
+    /// The changes held, in order.
+    changes: Vec<Change>,
+    /// A bit for each slot mod 64 a change is held for.
+    bloom: u64,
+}
+
+impl<'a> Batch<'a> {
+    /// An empty batch for `backlog`.
+    pub fn new(backlog: &'a Mutex<Backlog>) -> Self {
+        Self {
+            backlog,
+            changes: Vec::with_capacity(BATCH),
+            bloom: 0,
+        }
+    }
+
+    /// Whether a change is held for `slot`.
+    pub fn holds(&self, slot: u32) -> bool {
+        self.bloom & (1 << (slot & 63)) != 0
+            && self.changes.iter().any(|change| change.slot() == slot)
+    }
+
+    /// Holds `change`, applying those held first when one is held for its
+    /// slot, and all when the batch is full.
+    fn hold(&mut self, change: Change) {
+        if self.holds(change.slot()) {
+            self.flush();
+        }
+        self.bloom |= 1 << (change.slot() & 63);
+        self.changes.push(change);
+        if self.changes.len() >= BATCH {
+            self.flush();
+        }
+    }
+
+    /// [`Backlog::write`], held.
+    pub fn write(&mut self, slot: u32, frame: u64, due: u64, seen: bool) {
+        self.hold(Change::Write {
+            slot,
+            frame,
+            due,
+            seen,
+        });
+    }
+
+    /// [`Backlog::remove_if`], held.
+    pub fn remove_if(&mut self, slot: u32, write: u64) {
+        self.hold(Change::RemoveIf { slot, write });
+    }
+
+    /// Applies the changes held, in order, under one lock.
+    pub fn flush(&mut self) {
+        if self.changes.is_empty() {
+            return;
+        }
+        let mut backlog = self.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        for change in self.changes.drain(..) {
+            match change {
+                Change::Write {
+                    slot,
+                    frame,
+                    due,
+                    seen,
+                } => backlog.write(slot, frame, due, seen),
+                Change::RemoveIf { slot, write } => {
+                    backlog.remove_if(slot, write);
+                }
+            }
+        }
+        drop(backlog);
+        self.bloom = 0;
+    }
+}
+
+impl Drop for Batch<'_> {
+    /// Applies what is held.
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests;

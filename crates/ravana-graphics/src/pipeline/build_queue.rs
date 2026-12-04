@@ -11,12 +11,15 @@
 //! worker that empties the queue saves the pipeline library. Starting the
 //! workers gives the output the count of records waiting, for the hold on
 //! a first start: every start is one until the list of pipelines to build
-//! early is kept.
+//! early is kept. A draw that waited 30 seconds for its pipeline makes it
+//! itself, so a worker that stopped or hangs, or a record the queue lost,
+//! does not hold the title's recording for ever; a worker that takes a
+//! record made meanwhile does not make it again.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Number, Rule, Text};
 
@@ -56,6 +59,15 @@ const TOLD_PEAK: u64 = 10;
 
 /// Host pipelines made by the workers.
 static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// How long a draw waits for its host pipeline before making it itself.
+const ASK_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Host pipelines draws made themselves after waiting in vain.
+static RECOVERED: AtomicU64 = AtomicU64::new(0);
+
+/// How many of those are said.
+const RECOVERED_TOLD: u64 = 8;
 
 /// The four lists.
 #[derive(Debug, Default)]
@@ -291,12 +303,16 @@ fn workers() -> usize {
     })
 }
 
-/// A worker's life: takes the next record, makes it and publishes what
-/// came of it, over and over.
+/// A worker's life: takes the next record, makes it unless a draw made
+/// it meanwhile, and publishes what came of it, over and over.
 fn work(screens_only: bool, slow_limit: usize) {
     loop {
         let record = QUEUE.next(screens_only, slow_limit);
-        made(&record, host_build::make(&record));
+        let result = record
+            .result()
+            .cloned()
+            .unwrap_or_else(|| host_build::make(&record));
+        made(&record, result);
     }
 }
 
@@ -362,14 +378,28 @@ pub fn request(record: &Arc<Record>) {
 
 /// The host pipeline of `record` for a draw or dispatch, spec 09 3.6:
 /// started as asked for when it has none yet, then waited for until made,
-/// as every pipeline is until frames have wait budgets; none when it is
-/// refused.
+/// as every pipeline is until frames have wait budgets, and made on this
+/// thread after 30 seconds without it; none when it is refused.
 pub fn ask(record: &Arc<Record>) -> Option<Arc<HostPipeline>> {
+    ask_within(record, ASK_PATIENCE)
+}
+
+/// [`ask`], the pipeline made on this thread once `patience` passed
+/// without it, the first result published standing; said for the first
+/// few.
+fn ask_within(record: &Arc<Record>, patience: Duration) -> Option<Arc<HostPipeline>> {
     request(record);
-    record
-        .wait(None)
-        .and_then(|made| made.as_ref().ok())
-        .map(Arc::clone)
+    let made = if let Some(made) = record.wait(Some(patience)) {
+        made
+    } else {
+        let count = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= RECOVERED_TOLD {
+            tracing::warn!(target: "pipelines", pipeline = %record.key_hex(), seconds = patience.as_secs(), count, "a pipeline the workers did not make in time is made by the draw asking for it");
+        }
+        record.publish(host_build::make(record));
+        record.result()?
+    };
+    made.as_ref().ok().map(Arc::clone)
 }
 
 #[cfg(test)]
@@ -482,6 +512,17 @@ mod tests {
         assert!(same(queue.pop(true, 4).as_ref(), &pass));
         assert!(queue.pop(true, 4).is_none());
         assert!(same(queue.pop(false, 4).as_ref(), &world));
+    }
+
+    /// A record no worker will take is made by the draw asking for it once
+    /// its patience runs out, and what came of it stands.
+    #[test]
+    fn asks_recover() {
+        let record = Arc::new(Record::new(Vec::new(), None));
+        record.set_priority(MAKING);
+        assert!(super::ask_within(&record, Duration::from_millis(20)).is_none());
+        assert!(record.result().is_some_and(Result::is_err));
+        assert_eq!(record.priority(), MAKING);
     }
 
     /// Spec 09 cases 5 and 7: a first request queues the record and a
