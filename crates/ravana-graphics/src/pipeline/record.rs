@@ -64,7 +64,7 @@ pub struct Record {
     screen: bool,
     /// Whether a stage makes the first scene's inputs.
     scene_input: bool,
-    /// Why it is left out on purpose, spec 09 3.18; none for one to make.
+    /// Why it is left out by choice, spec 09 3.18; none for one to make.
     left_out: Option<&'static str>,
     /// Where it stands in the build queue.
     queued: AtomicU8,
@@ -168,7 +168,7 @@ impl Record {
         self.scene_input
     }
 
-    /// Why it is left out on purpose, spec 09 3.18; none for one to make.
+    /// Why it is left out by choice, spec 09 3.18; none for one to make.
     pub const fn left_out(&self) -> Option<&'static str> {
         self.left_out
     }

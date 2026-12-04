@@ -1,4 +1,4 @@
-//! Spec 09 3.18's pipelines left out on purpose: the FNV-1a 64 of a name,
+//! Spec 09 3.18's pipelines left out by choice: the FNV-1a 64 of a name,
 //! names found after `CS_`, the short hashes a list gives, and the first
 //! reason that applies to a pipeline's stages.
 

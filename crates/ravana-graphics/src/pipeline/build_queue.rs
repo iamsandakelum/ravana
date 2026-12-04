@@ -195,7 +195,7 @@ static BEING_MADE: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), Atomi
 /// Whether a call dropped for its pipeline being made was said.
 static BEING_MADE_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Calls dropped because their pipeline is left out on purpose.
+/// Calls dropped because their pipeline is left out by choice.
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Host pipelines draws made themselves after waiting in vain.
@@ -671,7 +671,7 @@ fn recover(record: &Record, patience: Duration) -> Option<&super::record::Made> 
     record.result()
 }
 
-/// Calls dropped so far because their pipeline is left out on purpose.
+/// Calls dropped so far because their pipeline is left out by choice.
 pub fn dropped_left_out() -> u64 {
     LEFT_OUT.load(Ordering::Relaxed)
 }
@@ -978,7 +978,7 @@ mod tests {
         assert!(record.priority() != NOT_QUEUED || record.result().is_some());
     }
 
-    /// Spec 09 case 8: a record left out on purpose is never queued or
+    /// Spec 09 case 8: a record left out by choice is never queued or
     /// made; asked for twice it has no host pipeline either time and both
     /// are counted; made directly it says why.
     #[test]
@@ -999,7 +999,7 @@ mod tests {
         assert!(record.result().is_none());
         assert!(super::dropped_left_out() >= before + 2);
         let made = host_build::make(&record);
-        assert!(made.is_err_and(|why| why.starts_with("left out on purpose: ")));
+        assert!(made.is_err_and(|why| why.starts_with("never built, by choice: ")));
     }
 
     /// The calls dropped a frame are counted by kind since the counts were

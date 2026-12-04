@@ -1,4 +1,4 @@
-//! Pipelines left out on purpose, spec 09 3.18: a record whose stage is one
+//! Pipelines left out by choice, spec 09 3.18: a record whose stage is one
 //! of them is never queued or made, and a draw or dispatch asking for it is
 //! dropped and counted. The first reason that applies: a stage named by its
 //! short hash in `RAVANA_LEAVE_OUT`, a comma list of 16 hex digits each,
@@ -140,7 +140,7 @@ impl Rules {
     }
 }
 
-/// Why a pipeline of `stages` is left out on purpose as the switches say,
+/// Why a pipeline of `stages` is left out by choice as the switches say,
 /// the first reason that applies; none for one to make.
 pub fn reason(stages: &[Arc<Shader>]) -> Option<&'static str> {
     Rules::chosen().reason(stages)
