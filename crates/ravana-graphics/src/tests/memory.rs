@@ -510,3 +510,71 @@ fn views_off_their_elements_read_exact_copies() {
     unregister(base, object);
     drop(memory);
 }
+
+/// On the card, spec 01 3.22: a submission asks the write log once about
+/// what all its lists bring up to date, a query that stands while their
+/// refreshes run and ends with them; the bytes the title wrote into
+/// write-watched memory before each of two submissions reach the copy at
+/// both places two lists read.
+#[test]
+fn submissions_ask_the_log_once() {
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 1 << 32,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let object = 0x5150_0030_usize;
+    register(base, u64::try_from(size).unwrap(), object);
+    let far = 128 << 10;
+    for byte in [7_u8, 9] {
+        assert!(ravana_sys::safe::write(memory + 64, &[byte; 64]));
+        assert!(ravana_sys::safe::write(memory + far, &[byte; 64]));
+        let mut near_list = HostList::fresh(host).unwrap();
+        let mut far_list = HostList::fresh(host).unwrap();
+        assert!(near_list.find(host, base + 64, 64).is_some());
+        assert!(
+            far_list
+                .find(host, base + u64::try_from(far).unwrap(), 64)
+                .is_some()
+        );
+        assert!(near_list.close().is_ok() && far_list.close().is_ok());
+        let run = Run {
+            sides: vec![
+                Side {
+                    host: near_list,
+                    uploads: Vec::new(),
+                },
+                Side {
+                    host: far_list,
+                    uploads: Vec::new(),
+                },
+            ],
+            order: vec![0, 1],
+        };
+        run.run(host);
+        assert!(!ravana_watch::standing());
+        let copy = peek(base, 1).unwrap();
+        let cpu = copy.buffer().cpu;
+        let at = |offset: usize| unsafe { *std::ptr::with_exposed_provenance::<u8>(cpu + offset) };
+        assert_eq!(
+            (at(64), at(127), at(far), at(far + 63)),
+            (byte, byte, byte, byte)
+        );
+    }
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
