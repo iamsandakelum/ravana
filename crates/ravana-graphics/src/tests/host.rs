@@ -1,0 +1,243 @@
+//! The PC's device under the console's: the card chosen, the view limit,
+//! the float forms, the memory cap, the action log and the timeout policy
+//! (spec 03 cases 8.25 and 8.27, spec 12 3.27, spec 05 3.11.1), and on
+//! WARP and the card, the device made with its facts, memory made resident
+//! and its mapping waited for, and a fence's way back to its device (spec
+//! 08 case 8.8).
+
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device5, ID3D12Fence, ID3D12Pageable, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+};
+use windows::core::Interface;
+
+use crate::adapter::{self, choose};
+use crate::failure::{self, policy_warning, shown};
+use crate::host::{Host, float_forms};
+use crate::views::{CAPPED, TWINNED, ViewLimit, WHOLE, limit};
+use crate::{residency, video};
+
+/// One test at a time at the card: work from several threads at once, each
+/// on a queue of its own, now and then never finishes.
+static CARD: Mutex<()> = Mutex::new(());
+
+/// The card is chosen by a name it holds, in any case, else by the most
+/// memory of its own, the first of equals; a name nothing holds falls
+/// back to memory, and no cards choose nothing.
+#[test]
+fn the_card_is_chosen() {
+    let cards = [
+        ("Built-in Graphics 770", 128 << 20),
+        ("Discrete Card 12 GB", 12 << 30),
+        ("Second Discrete Card", 12 << 30),
+    ];
+    assert_eq!(choose(&cards, None), Some(1));
+    assert_eq!(choose(&cards, Some("  built-IN ")), Some(0));
+    assert_eq!(choose(&cards, Some("second")), Some(2));
+    assert_eq!(choose(&cards, Some("absent")), Some(1));
+    assert_eq!(choose(&cards, Some("   ")), Some(1));
+    assert_eq!(choose(&[], Some("card")), None);
+}
+
+/// Spec 05 3.11.1: twins and 2^21 views where they are wanted and a heap
+/// of 2^22 is made; 2^21 views where that many are made; else the capped
+/// 1,000,000; the null slot is the last view and the twins start at 2^21.
+#[test]
+fn the_view_limit() {
+    let roomy = limit(true, |count| count <= TWINNED);
+    assert_eq!(
+        roomy,
+        ViewLimit {
+            views: WHOLE,
+            twins: true
+        }
+    );
+    assert_eq!(
+        (roomy.null_slot(), roomy.twin_base()),
+        (2_097_151, 2_097_152)
+    );
+    let unwanted = limit(false, |count| count <= TWINNED);
+    assert_eq!((unwanted.null_slot(), unwanted.twin_base()), (2_097_151, 0));
+    let middling = limit(true, |count| count <= 3_000_000);
+    assert_eq!(
+        middling,
+        ViewLimit {
+            views: WHOLE,
+            twins: false
+        }
+    );
+    let capped = limit(true, |count| count <= CAPPED);
+    assert_eq!(
+        (capped.views, capped.null_slot(), capped.twins),
+        (1_000_000, 999_999, false)
+    );
+}
+
+/// The float forms follow the card's vendor: an RDNA card's waves of 32
+/// to 64 lanes take the RDNA forms, NVIDIA's take its own, and others,
+/// AMD's other cards among them, none.
+#[test]
+fn float_forms_follow_the_vendor() {
+    let nvidia = ravana_programs::emit::switches::host_float(None);
+    let rdna = ravana_programs::emit::switches::rdna_float(None);
+    if std::env::var_os("RAVANA_HOST_FLOAT").is_none() {
+        assert_eq!(float_forms(0x10DE, (32, 32)), nvidia);
+    }
+    if std::env::var_os("RAVANA_RDNA_FLOAT").is_none() {
+        assert_eq!(float_forms(0x1002, (32, 64)), rdna);
+    }
+    assert_eq!(float_forms(0x1002, (64, 64)), 0);
+    assert_eq!(float_forms(0x8086, (8, 32)), 0);
+}
+
+/// The memory cap holds the budget to it, and is itself at least 2048
+/// MiB.
+#[test]
+fn the_memory_cap() {
+    let budget = 7_000_u64 << 20;
+    assert_eq!(video::capped(budget, None), budget);
+    assert_eq!(video::capped(budget, Some(5_120)), 5_120 << 20);
+    assert_eq!(video::capped(budget, Some(9_000)), budget);
+    assert_eq!(video::capped(budget, Some(300)), 2_048 << 20);
+    assert_eq!(video::capped(budget, Some(-4)), 2_048 << 20);
+}
+
+/// Spec 03 case 8.25, the action log's part: it keeps the newest 96
+/// entries, oldest first, each with how long before and which thread.
+#[test]
+fn the_action_log_keeps_the_newest() {
+    if std::env::var_os("RAVANA_TRAIL").is_some_and(|text| text == "0") {
+        return;
+    }
+    for index in 1..=130 {
+        failure::note(format!("step {index}"));
+    }
+    let lines = failure::actions(Instant::now());
+    assert_eq!(lines.len(), 96);
+    assert!(lines[0].ends_with(": step 35"), "{}", lines[0]);
+    assert!(lines[95].ends_with(": step 130"), "{}", lines[95]);
+    assert!(lines.iter().all(|line| !line.ends_with(": step 34")));
+    assert!(lines[95].contains(" ms before, thread "));
+}
+
+/// Spec 03 case 8.27: level 0 warns of a frozen machine, level 1 of an
+/// error screen; unset, 2 and 3 do not warn, whatever the delays; unset
+/// values read as "default", set ones as their number.
+#[test]
+fn the_timeout_policy() {
+    assert!(policy_warning(Some(0)).is_some_and(|text| text.contains("freezes")));
+    assert!(policy_warning(Some(1)).is_some_and(|text| text.contains("error screen")));
+    for level in [None, Some(2), Some(3)] {
+        assert_eq!(policy_warning(level), None);
+    }
+    assert_eq!(
+        (shown(None), shown(Some(45))),
+        (String::from("default"), String::from("45"))
+    );
+}
+
+/// Windows' software adapter.
+fn warp() -> IDXGIAdapter1 {
+    let factory: IDXGIFactory4 =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+    unsafe { factory.EnumWarpAdapter() }.unwrap()
+}
+
+/// A buffer of 64 KiB in the card's own memory, made not resident while
+/// the rule holds.
+fn new_buffer(host: &Host) -> ID3D12Resource {
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let description = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 1 << 16,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    unsafe {
+        host.device().CreateCommittedResource(
+            &raw const properties,
+            residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+            &raw const description,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &raw mut made,
+        )
+    }
+    .unwrap();
+    made.unwrap()
+}
+
+/// What every host device must show: facts that agree with its view
+/// limit, no removal, new memory made resident and its mapping waited for
+/// twice, a fence that finds its device as `ID3D12Device5`, and its
+/// memory, with a budget on a card.
+fn check_host(host: &Host) {
+    let views = host.views();
+    assert!(matches!(
+        (views.views, views.twins),
+        (WHOLE, _) | (CAPPED, false)
+    ));
+    let facts = host.facts();
+    assert_eq!(
+        (facts.null_slot, facts.raw_twins),
+        (views.null_slot(), views.twin_base())
+    );
+    assert!(facts.widest_wave >= 4, "{facts:?}");
+    assert_eq!(host.removed(), None);
+    let buffer = new_buffer(host);
+    let pageable: ID3D12Pageable = buffer.cast().unwrap();
+    residency::make_resident(host.device(), &pageable).unwrap();
+    host.mapped().wait(host.device()).unwrap();
+    host.mapped().wait(host.device()).unwrap();
+    let fence: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let mut device: Option<ID3D12Device5> = None;
+    unsafe { fence.GetDevice(&raw mut device) }.unwrap();
+    assert!(device.is_some());
+    let adapter = host.adapter().unwrap();
+    let memory = video::video_memory(adapter).unwrap();
+    assert!(host.software() || memory.budget > 0, "{memory:?}");
+}
+
+/// Spec 08 case 8.8 and spec 03 3.1 on WARP: the device is made, as
+/// software, with what every host device shows.
+#[test]
+fn the_host_device_on_warp() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let host = Host::on(Some(&warp())).unwrap();
+    assert!(host.software());
+    check_host(&host);
+}
+
+/// Spec 08 case 8.8 and spec 03 3.1 on the chosen card, when there is
+/// one: the device is made on it, not as software, with what every host
+/// device shows.
+#[test]
+fn the_host_device_on_the_card() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(card) = adapter::chosen() else {
+        return;
+    };
+    let host = Host::on(Some(&card.adapter)).unwrap();
+    assert!(!host.software(), "{}", card.name);
+    check_host(&host);
+}

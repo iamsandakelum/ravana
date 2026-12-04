@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice1, IDXGIDevice2};
 use windows::core::{GUID, Interface};
 
 use crate::object::{
-    self, Answers, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, Kind, Object, S_FALSE, S_OK, Table,
+    self, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, Kind, Object, S_FALSE, S_OK, Table,
     unwritten_slots,
 };
 
@@ -65,11 +65,6 @@ pub struct Fields {
     /// The first byte not zero: what the title would inline comes to the
     /// table.
     out_of_line: [u32; 16],
-}
-
-impl Answers for Fields {
-    const KIND: Kind = Kind::Device;
-    const IDS: &'static [GUID] = &IDS;
 }
 
 /// The device's table.
@@ -172,8 +167,8 @@ pub unsafe extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
-    if id == ID3D12Device11::IID {
-        NEWER.store(true, Ordering::Release);
+    if id == ID3D12Device11::IID && !NEWER.swap(true, Ordering::AcqRel) {
+        tracing::info!(target: "d3d12", "the title asked for the newest device: its queues and lists take the newer layouts");
     }
     unsafe { object::hand_out(address(), out) }
 }
@@ -183,10 +178,11 @@ extern "system" fn node_count(_this: *mut c_void) -> u32 {
     1
 }
 
-/// `GetDeviceRemovedReason`: the host device's removal; none while no
-/// host device is made.
+/// `GetDeviceRemovedReason`: the host device's removal code when it was
+/// removed, else `S_OK`. The unwritten method's `E_NOTIMPL` would read to
+/// the title as a lost device.
 extern "system" fn removed_reason(_this: *mut c_void) -> i32 {
-    S_OK
+    crate::host::removed_reason().unwrap_or(S_OK)
 }
 
 /// A console setting only debugging uses: accepted.

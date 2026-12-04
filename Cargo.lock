@@ -483,7 +483,9 @@ name = "ravana-graphics"
 version = "1.0.0"
 dependencies = [
  "ravana-core",
+ "ravana-programs",
  "ravana-sys",
+ "thiserror",
  "tracing",
  "windows",
 ]
@@ -539,6 +541,7 @@ dependencies = [
  "ravana-audio",
  "ravana-core",
  "ravana-formats",
+ "ravana-graphics",
  "ravana-sys",
  "ravana-watch",
  "tempfile",
@@ -592,6 +595,7 @@ version = "1.0.0"
 dependencies = [
  "blake3",
  "ravana-core",
+ "ravana-graphics",
  "ravana-input",
  "ravana-loader",
  "ravana-platform",

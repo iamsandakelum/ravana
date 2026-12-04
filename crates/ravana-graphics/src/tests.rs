@@ -4,6 +4,7 @@
 mod device;
 mod dxgi;
 mod features;
+mod host;
 mod object;
 
 use std::ffi::c_void;
