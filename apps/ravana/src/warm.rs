@@ -55,6 +55,9 @@ const EMPTY_BOOK: &str =
 /// What a warm with an empty book says to do.
 const PLAY_FIRST: &str = "start the game once, then warm again";
 
+/// What the pipelines stage says when the book holds no pipeline yet.
+const EMPTY: &str = "the book is empty";
+
 /// The name of the warm's stage that translates the shaders.
 pub(crate) const SHADERS: &str = "shaders";
 
@@ -151,7 +154,7 @@ const ARCHIVE: &str = "shaders.rpf";
 
 /// The runtime's pipelines folder under the cache, which holds its book of
 /// created pipelines, its play history and its pipeline library.
-const BOOK_FOLDER: &str = "host-pipelines";
+const BOOK_FOLDER: &str = crate::paths::PIPELINES;
 
 /// The book's file of pipelines, each a record of its length and then its
 /// entry.
@@ -237,6 +240,22 @@ impl Outcome {
             .chain(self.aside_row())
             .chain(self.memory_row())
             .collect()
+    }
+
+    /// The panel's ending after a warm ran: what it did and what the next
+    /// warm does; with an empty book, that the game notes the pipelines it
+    /// makes as it plays, so it is to be started once first.
+    fn ending(&self) -> Ending {
+        if self.started {
+            Ending::new(self.rows()).hint(NEXT)
+        } else {
+            Ending::new(vec![Row::status(
+                Mark::Info,
+                "ready",
+                vec![quiet(EMPTY_BOOK)],
+            )])
+            .hint(PLAY_FIRST)
+        }
     }
 
     /// The row of a warm that ran: how many of its records are ready, and
@@ -852,7 +871,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     };
     match work.build(&progress, &lines) {
         Ok(outcome) => {
-            let lines = progress.end(Ending::new(outcome.rows()).hint(NEXT));
+            let lines = progress.end(outcome.ending());
             Ok(Warmed::Done(outcome, lines))
         }
         Err(error) => {
@@ -899,7 +918,8 @@ struct Work<'a> {
 impl Work<'_> {
     /// Translates the shaders, reads the book, and builds the records on
     /// `progress`, keeping its `lines` up to date while the workers build;
-    /// what it did.
+    /// what it did. An empty book builds nothing, and no builder starts, as
+    /// a builder has no book to read.
     ///
     /// # Errors
     ///
@@ -913,6 +933,10 @@ impl Work<'_> {
         let total = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
         reading.reach(bytes);
         reading.finish();
+        if total == 0 {
+            progress.stage(2).short(EMPTY);
+            return Ok(Outcome::default());
+        }
         let pending: Vec<usize> = (0..total)
             .filter(|record| !self.done.contains(record) && !self.bad.contains(record))
             .collect();
