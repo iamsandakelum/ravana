@@ -175,20 +175,30 @@ unsafe fn binding(this: *mut c_void, bind: impl FnOnce(&mut DrawState)) {
 }
 
 /// Counts a draw when `draw`, else a dispatch, as a title call on the
-/// list at `this`; neither runs on the card yet, said once.
+/// list at `this`, and asks for the host pipeline of the pipeline it
+/// binds without waiting for it; neither runs on the card yet, said once.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 unsafe fn not_run(this: *mut c_void, draw: bool) {
     let list = unsafe { Object::<List>::state(this) };
-    if let Some(host) = list.lock().host.as_mut() {
-        host.title_call();
+    {
+        let mut fields = list.lock();
+        if let Some(host) = fields.host.as_mut() {
+            host.title_call();
+        }
+        let bound = fields.state.pipeline;
+        if bound != 0 {
+            let pipeline =
+                unsafe { Object::<Pipeline>::state(std::ptr::with_exposed_provenance(bound)) };
+            crate::pipeline::build_queue::request(pipeline.record());
+        }
     }
     let counter = if draw { &DRAWS } else { &DISPATCHES };
     counter.fetch_add(1, Ordering::Relaxed);
     if !NOT_RUN_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "the title's draws and dispatches are not run on the card yet: its pipelines are not built");
+        tracing::warn!(target: "d3d12", "the title's draws and dispatches are not run on the card yet: their pipelines are made, but nothing binds them");
     }
 }
 
