@@ -416,7 +416,7 @@ impl Presenter {
 /// Whether `presenter` has a composer drawing into `format`, made on
 /// `host` here when it has none; a composer that cannot be made is said
 /// once and the picture is shown at its own size.
-fn composer_for(presenter: &mut Presenter, host: &Host, format: u32) -> bool {
+fn has_composer(presenter: &mut Presenter, host: &Host, format: u32) -> bool {
     if presenter
         .composer
         .as_ref()
@@ -490,7 +490,7 @@ pub fn show(picture: &Picture) -> bool {
     let scaling = planned.path == Path::AtOwnSize
         && (planned.place.width, planned.place.height) != picture.shown.size
         && picture.view.is_some();
-    let planned = if scaling && composer_for(made, host, planned.format) {
+    let planned = if scaling && has_composer(made, host, planned.format) {
         given.composer = plan::Composer::Ready;
         plan(&given).unwrap_or(planned)
     } else {
