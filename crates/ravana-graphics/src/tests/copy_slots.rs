@@ -60,7 +60,7 @@ const SIZE: (u32, u32) = (64, 16);
 const PITCH: usize = 256;
 
 /// Releases the object at `this` once: the references left.
-fn release(this: *mut c_void) -> u32 {
+pub(super) fn release(this: *mut c_void) -> u32 {
     let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(this, 0x10) };
     unsafe { call(this) }
 }
@@ -185,7 +185,7 @@ fn buffer_copies_run_at_submission() {
 }
 
 /// Rows of a texture of [`SIZE`], `seed` making its bytes its own.
-fn pattern(seed: u8) -> Vec<u8> {
+pub(super) fn pattern(seed: u8) -> Vec<u8> {
     let bytes = PITCH * SIZE.1 as usize;
     (0..bytes)
         .map(|at| u8::try_from(at % 251).unwrap_or(0).wrapping_add(seed))
@@ -194,7 +194,7 @@ fn pattern(seed: u8) -> Vec<u8> {
 
 /// A title texture of [`SIZE`] in the console's 4 KiB standard swizzle
 /// holding `rows`, placed in memory of its own, which it returns.
-fn title_texture(rows: &[u8]) -> (Vec<u8>, *mut c_void) {
+pub(super) fn title_texture(rows: &[u8]) -> (Vec<u8>, *mut c_void) {
     let description = ResourceDescription {
         dimension: 3,
         width: u64::from(SIZE.0),
@@ -238,7 +238,7 @@ fn title_texture(rows: &[u8]) -> (Vec<u8>, *mut c_void) {
 
 /// The rows of the first level of `copy`, read back on `host` by a PC list
 /// of its own.
-fn read_back(host: &Host, copy: &Arc<PcTexture>) -> Vec<u8> {
+pub(super) fn read_back(host: &Host, copy: &Arc<PcTexture>) -> Vec<u8> {
     let bytes = PITCH * SIZE.1 as usize;
     let back = make(host, Kind::ReadBack, bytes as u64).unwrap();
     let mut list = HostList::fresh(host).unwrap();

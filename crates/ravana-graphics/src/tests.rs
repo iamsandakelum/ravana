@@ -1,6 +1,7 @@
 //! The graphics crate's tests: the spec's object, device, feature and
 //! DXGI cases, each with values of its own.
 
+mod bake;
 mod copies;
 mod copy_slots;
 mod descriptor;
