@@ -1,14 +1,18 @@
 //! Spec 06 3.19 at its plainest: bake draws known by their shaders or
 //! shape, the slots their words name, the records their constants pick,
-//! and their sources brought up from title memory, with values of their
-//! own.
+//! their sources brought up from title memory and the texture passes run
+//! ahead of draws, with values of their own.
 
 use super::copy_slots::{pattern, read_back, release, title_texture};
 use super::rounds::heap;
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::SHADER_READ;
-use crate::descriptor::write::shader_resource;
-use crate::draw::bake::{MOST_SOURCES, Shape, bring_up, is_bake, record_bytes, sources};
+use crate::descriptor::write::{shader_resource, view_at};
+use crate::draw::bake::{
+    MOST_SOURCES, Shape, bake_pass, bake_pass_runs, bring_up, early_pass, is_bake, record_bytes,
+    sources,
+};
+use crate::draw::heap_pass::{forget_heap, slot_made};
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
 use crate::object::{Object, S_OK};
@@ -119,6 +123,69 @@ fn sources_come_up_from_title_memory() {
     assert_eq!(copy.state(), SHADER_READ);
     assert_eq!(read_back(host, &copy), rows);
     drop(copy);
+    assert_eq!((release(views), release(texture)), (0, 0));
+    drop(memory);
+}
+
+/// A bake's pass runs only with time left: at the frame's first draw, when
+/// not exact, or when the texture news changed since a pass last served
+/// every due slot.
+#[test]
+fn bake_passes_run_on_news() {
+    assert!(!bake_pass_runs(0, true, true, (1, 1)));
+    assert!(bake_pass_runs(5, true, true, (1, 1)));
+    assert!(!bake_pass_runs(5, false, true, (1, 1)));
+    assert!(bake_pass_runs(5, false, true, (2, 1)));
+    assert!(bake_pass_runs(5, false, false, (1, 1)));
+}
+
+/// On the card: a texture slot the title wrote into a view heap is queued
+/// and shows nothing; the early pass makes it for a draw and asks its
+/// texture's upload, which the list's lead-in brings up from title
+/// memory; a bake's pass at the frame's first draw then runs and brings
+/// the bake's source up.
+#[test]
+fn passes_bring_queued_textures_up() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let rows = pattern(23);
+    let (memory, texture) = title_texture(&rows);
+    let (made, views) = heap(0, 32, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let title = unsafe { Object::<DescriptorHeap>::state(views) };
+    let Some(card) = title.card_side() else {
+        panic!("no card side of a view heap");
+    };
+    let handle = title.handle(6).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), handle) };
+    let view = unsafe { view_at(handle) };
+    slot_made(title, 6, view.as_ref(), false);
+    assert!(!card.shows(6));
+    let mut list = HostList::fresh(host).unwrap();
+    let heap_address = views.expose_provenance();
+    let early = unsafe { early_pass(host, &mut list, heap_address, 12) };
+    assert!(early.ran && early.complete && early.bytes > 0);
+    assert!(card.shows(6));
+    let bake = unsafe { bake_pass(host, &mut list, heap_address, (1_500, true), &[6]) };
+    assert!(bake.ran && bake.complete);
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    run.run(host);
+    let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
+    assert_eq!(read_back(host, &copy), rows);
+    drop(copy);
+    forget_heap(title);
     assert_eq!((release(views), release(texture)), (0, 0));
     drop(memory);
 }
