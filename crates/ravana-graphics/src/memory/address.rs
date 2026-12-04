@@ -1,0 +1,456 @@
+//! Title memory by address, spec 02 3.7 at its plainest: translated
+//! programs that read title memory through raw 40-bit addresses look each
+//! 64 KiB page up in a directory the card reads, an entry naming a copy
+//! of title memory by its number and where the page lies in it, and read
+//! the copy through a raw view in a run of 4,096 slots of the bound view
+//! heap, the number after the run's first slot. A page found nowhere is
+//! read as zeros, and its number goes into the fault buffer, from which
+//! once a frame the page is given a place for the frames after. A page's
+//! place is the copy of the buffer object holding it, or else the window
+//! of title memory around it; its entry is read-only, so stores by
+//! address are dropped for now.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+
+use super::copy::Copy;
+use super::factory::{self, Buffer, Kind};
+use crate::descriptor::pc::PcHeap;
+use crate::host::Host;
+use crate::list::host::HostList;
+
+/// The bytes of a page.
+pub const PAGE: u64 = 64 << 10;
+
+/// Directory entries: the pages below 128 GiB.
+pub const ENTRIES: u64 = 1 << 21;
+
+/// Copies numbered at most.
+pub const COPIES: usize = 4095;
+
+/// Dwords of the fault buffer.
+pub const FAULTS: usize = 4096;
+
+/// Bytes of the fault buffer.
+const FAULT_BYTES: u64 = 4096 * 4;
+
+/// Slots of the run of raw copy views in a view heap.
+pub const RUN: u32 = 4096;
+
+/// The bit of an entry's first dword that drops stores by address.
+pub const READ_ONLY: u32 = 1 << 31;
+
+/// The first page given a place: pages below 4 GiB never are.
+const LOWEST_PAGE: u64 = 0x1_0000;
+
+/// What a program prepared from a root view reads: 64 KiB.
+const READ_REACH: u64 = 64 << 10;
+
+/// What a structure builder prepared from a root view reads: 256 KiB.
+const BUILD_REACH: u64 = 256 << 10;
+
+/// Pages given places from faults in one frame at most.
+const FAULTS_PER_FRAME: usize = 128;
+
+/// How a draw or dispatch uses title memory by address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// It reads.
+    Reads,
+    /// It stores by address as well.
+    Writes,
+    /// It is the ray-tracing structure builder.
+    Builds,
+}
+
+/// What the binder hands over for a stage that reads title memory by
+/// address.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadyInputs<'a> {
+    /// The title addresses of every root view the stage reads; 0 for none.
+    pub roots: &'a [u64],
+    /// The root unordered views it may store to.
+    pub written: &'a [u64],
+    /// Each root constant slot's dwords.
+    pub constants: &'a [&'a [u32]],
+    /// The title addresses of the buffer views its user words name.
+    pub views: &'a [u64],
+    /// How it uses title memory.
+    pub used: Use,
+    /// A dispatch's thread-group size; zeros for draws.
+    pub group: [u32; 3],
+}
+
+/// What the binder binds for such a stage: the directory as root view
+/// `t254` of space 1, the fault buffer as root view `u253`, and the slot
+/// of the run's null view in the user words that ask for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ready {
+    /// The directory's card address.
+    pub directory: u64,
+    /// The fault buffer's card address.
+    pub faults: u64,
+    /// The run's first slot in the view heap.
+    pub slot_base: u32,
+}
+
+/// The state, made at first use.
+#[derive(Debug)]
+struct State {
+    /// The directory: two dwords a page, the processor writing it.
+    directory: Buffer,
+    /// The fault buffer the card writes and the processor reads.
+    faults: Buffer,
+    /// The numbered copies; copy `n` has directory value `n + 1`.
+    numbered: Vec<Arc<Copy>>,
+    /// Numbers by copy serial.
+    numbers: HashMap<u64, u32>,
+    /// Per view heap: the heap, its run's first slot and the copies whose
+    /// views are written there.
+    runs: Vec<(Arc<PcHeap>, u32, usize)>,
+    /// The frame faults were last taken in.
+    frame: u64,
+}
+
+/// Where the state stands.
+#[derive(Debug)]
+enum Standing {
+    /// Not asked for yet.
+    Unmade,
+    /// Made.
+    Made(State),
+    /// Refused when first asked for, and never tried again.
+    Refused,
+}
+
+/// The state.
+static STATE: LazyLock<Mutex<Standing>> = LazyLock::new(|| Mutex::new(Standing::Unmade));
+
+/// Whether a state that could not be made was said.
+static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a run a view heap had no room for was said.
+static NO_RUN_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The directory value of page `page` as `state` holds it: copy number
+/// plus 1 and the read-only bit, 0 for none.
+fn entry(state: &State, page: u64) -> u32 {
+    if page >= ENTRIES {
+        return 0;
+    }
+    let at = state.directory.cpu + usize::try_from(page * 8).unwrap_or(0);
+    unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() }
+}
+
+/// Writes page `page`'s entry: the offset first, then the value, so a
+/// program that sees the value sees the offset.
+fn write_entry(state: &State, page: u64, value: u32, offset: u32) {
+    if page >= ENTRIES {
+        return;
+    }
+    let at = state.directory.cpu + usize::try_from(page * 8).unwrap_or(0);
+    unsafe { std::ptr::with_exposed_provenance_mut::<u32>(at + 4).write_volatile(offset) };
+    unsafe { std::ptr::with_exposed_provenance_mut::<u32>(at).write_volatile(value) };
+}
+
+/// Makes the state on `host`: the directory in upload memory and the
+/// fault buffer in memory the card writes and the processor reads, both
+/// zeroed; none, said once, when the host gives no memory.
+fn make(host: &Host) -> Option<State> {
+    let made = factory::make(host, Kind::Upload, ENTRIES * 8).and_then(|directory| {
+        let faults = factory::make(host, Kind::Shared, FAULT_BYTES)?;
+        Some((directory, faults))
+    });
+    let Some((directory, faults)) = made else {
+        if !REFUSED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "no memory for the directory of title memory by address: programs reading by address are dropped");
+        }
+        return None;
+    };
+    for buffer in [&directory, &faults] {
+        if buffer.cpu != 0 {
+            let bytes = usize::try_from(buffer.size).unwrap_or(0);
+            unsafe {
+                std::ptr::write_bytes(
+                    std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu),
+                    0,
+                    bytes,
+                );
+            };
+        }
+    }
+    tracing::info!(target: "d3d12", entries = ENTRIES, "title memory by address is set up");
+    Some(State {
+        directory,
+        faults,
+        numbered: Vec::new(),
+        numbers: HashMap::new(),
+        runs: Vec::new(),
+        frame: u64::MAX,
+    })
+}
+
+/// The number of `copy`, given one now if it has none; none once 4,095
+/// copies are numbered.
+fn number(state: &mut State, copy: &Arc<Copy>) -> Option<u32> {
+    if let Some(&known) = state.numbers.get(&copy.serial()) {
+        return Some(known);
+    }
+    if state.numbered.len() >= COPIES {
+        return None;
+    }
+    let number = u32::try_from(state.numbered.len()).ok()?;
+    state.numbered.push(Arc::clone(copy));
+    state.numbers.insert(copy.serial(), number);
+    Some(number)
+}
+
+/// Gives page `page` a place, spec 02 3.7.3 at its plainest: the copy of
+/// the buffer object holding it, or else the window around it, numbered,
+/// with read-only entries written for every whole page of the copy that
+/// has none. The copy; none below 4 GiB, past the directory, for memory
+/// that is not committed, or once every number is taken.
+fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
+    if !(LOWEST_PAGE..ENTRIES).contains(&page) {
+        return None;
+    }
+    let known = entry(state, page) & !READ_ONLY;
+    if known != 0 {
+        return state
+            .numbered
+            .get(usize::try_from(known - 1).ok()?)
+            .cloned();
+    }
+    let address = page * PAGE;
+    if !ravana_sys::vm::readable(usize::try_from(address).ok()?, usize::try_from(PAGE).ok()?) {
+        return None;
+    }
+    let copy = super::table::find(host, address, PAGE)?;
+    let number = number(state, &copy)?;
+    let (start, length) = copy.range();
+    let first = start.div_ceil(PAGE);
+    let end = (start + length) / PAGE;
+    for whole in first.max(LOWEST_PAGE)..end.min(ENTRIES) {
+        if entry(state, whole) == 0 {
+            let offset = u32::try_from(whole * PAGE - start).unwrap_or(0);
+            write_entry(state, whole, (number + 1) | READ_ONLY, offset);
+        }
+    }
+    if entry(state, page) == 0
+        && let Some(offset) = address
+            .checked_sub(start)
+            .and_then(|offset| u32::try_from(offset).ok())
+    {
+        write_entry(state, page, (number + 1) | READ_ONLY, offset);
+    }
+    Some(copy)
+}
+
+/// Gives places to the pages of `[address, address + length)` from the
+/// first on until one cannot be placed, and asks `list` to bring what
+/// they hold of the range up to date at submission.
+fn prepare(state: &mut State, host: &Host, list: &mut HostList, address: u64, length: u64) {
+    let end = address.saturating_add(length.max(1));
+    let mut page = address / PAGE;
+    while page * PAGE < end {
+        let Some(copy) = map(state, host, page) else {
+            return;
+        };
+        let from = (page * PAGE).max(address);
+        let to = ((page + 1) * PAGE).min(end);
+        list.refresh(&copy, from, to - from);
+        page += 1;
+    }
+}
+
+/// Once a frame, spec 02 3.7.6: the pages programs found no place for,
+/// taken from the fault buffer and cleared there, each given a place and
+/// brought up to date at once, at most 128 a frame.
+fn take_faults(state: &mut State, host: &Host) {
+    let frame = crate::queue::presents();
+    if state.frame == frame || state.faults.cpu == 0 {
+        return;
+    }
+    state.frame = frame;
+    let mut pages = Vec::new();
+    for index in 1..FAULTS {
+        let at = state.faults.cpu + index * 4;
+        let slot = std::ptr::with_exposed_provenance_mut::<u32>(at);
+        let page = unsafe { slot.read_volatile() };
+        if page != 0 {
+            unsafe { slot.write_volatile(0) };
+            pages.push(u64::from(page));
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let taken = pages.len();
+    for &page in pages.iter().take(FAULTS_PER_FRAME) {
+        if let Some(copy) = map(state, host, page) {
+            copy.refresh(page * PAGE, PAGE);
+        }
+    }
+    if taken > 0 {
+        tracing::debug!(target: "d3d12", pages = taken, frame, "pages read by address had no place: given places for the frames after");
+    }
+}
+
+/// A raw view of 32-bit words over `length` bytes of `buffer`, or the
+/// null raw view for none.
+fn raw_view(length: u64) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: u32::try_from(length / 4).unwrap_or(u32::MAX).max(1),
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            },
+        },
+    }
+}
+
+/// The first slot of `heap`'s run, spec 02 3.7.5 step 9: on first use
+/// 4,096 scratch slots taken for good and made null raw views, then a raw
+/// view written for every copy numbered since, the copy numbered `n` at
+/// slot `n + 1`; none, said once, when the heap has no room for a run.
+fn run(state: &mut State, host: &Host, heap: &Arc<PcHeap>) -> Option<u32> {
+    let device = host.device();
+    let index = if let Some(index) = state
+        .runs
+        .iter()
+        .position(|(known, _, _)| Arc::ptr_eq(known, heap))
+    {
+        index
+    } else {
+        let Some(base) = heap.take(RUN) else {
+            if !NO_RUN_SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "d3d12", "a view heap has no room for the views of title memory by address: programs reading by address are dropped");
+            }
+            return None;
+        };
+        let null = raw_view(4);
+        for slot in base..base + RUN {
+            let described = Some(&raw const null);
+            unsafe { device.CreateUnorderedAccessView(None, None, described, heap.cpu(slot)) };
+        }
+        state.runs.push((Arc::clone(heap), base, 0));
+        state.runs.len() - 1
+    };
+    let (_, base, written) = state.runs[index].clone();
+    for (number, copy) in state.numbered.iter().enumerate().skip(written) {
+        let buffer = copy.shader_buffer();
+        let (_, length) = copy.range();
+        let view = raw_view(length);
+        let slot = base + 1 + u32::try_from(number).ok()?;
+        let described = Some(&raw const view);
+        unsafe {
+            device.CreateUnorderedAccessView(&buffer.resource, None, described, heap.cpu(slot));
+        }
+    }
+    state.runs[index].2 = state.numbered.len();
+    Some(base)
+}
+
+/// The 40-bit addresses in a slot's root constants: a pair of dwords, the
+/// low at least 64 KiB in and the high from 1 to 31; for the builder also
+/// a single dword in `[0x0100_0000, 0x2000_0000)`, an address in 256-byte
+/// units.
+pub fn constant_addresses(constants: &[u32], builds: bool) -> Vec<u64> {
+    let mut found: Vec<u64> = constants
+        .windows(2)
+        .filter(|pair| pair[0] >= 0x1_0000 && (1..=31).contains(&pair[1]))
+        .map(|pair| u64::from(pair[1]) << 32 | u64::from(pair[0]))
+        .collect();
+    if builds {
+        found.extend(
+            constants
+                .iter()
+                .filter(|&&word| (0x0100_0000..0x2000_0000).contains(&word))
+                .map(|&word| u64::from(word) << 8),
+        );
+    }
+    found
+}
+
+/// Readies a draw or dispatch of `list` whose program reads title memory
+/// by address, spec 02 3.7.5 at its plainest: the state made at first
+/// use, the faults taken once a frame, the pages that root constants,
+/// root views and the views of user words name given places and brought
+/// up to date at submission (64 KiB from each, 256 KiB from a builder's
+/// root views), and the run of copy views in `heap` written. What to
+/// bind; none when the state or the run cannot be had, and the call is
+/// then dropped.
+pub fn ready(
+    host: &Host,
+    list: &mut HostList,
+    heap: &Arc<PcHeap>,
+    inputs: &ReadyInputs<'_>,
+) -> Option<Ready> {
+    let mut held = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if matches!(*held, Standing::Unmade) {
+        *held = make(host).map_or(Standing::Refused, Standing::Made);
+    }
+    let Standing::Made(state) = &mut *held else {
+        return None;
+    };
+    take_faults(state, host);
+    let builds = inputs.used == Use::Builds;
+    let reach = if builds { BUILD_REACH } else { READ_REACH };
+    for constants in inputs.constants {
+        for address in constant_addresses(constants, builds) {
+            prepare(state, host, list, address, PAGE);
+        }
+    }
+    for &address in inputs.roots.iter().chain(inputs.written) {
+        if address >= LOWEST_PAGE * PAGE {
+            prepare(state, host, list, address, reach);
+        }
+    }
+    for &address in inputs.views {
+        if address >= LOWEST_PAGE * PAGE {
+            prepare(state, host, list, address, READ_REACH);
+        }
+    }
+    let slot_base = run(state, host, heap)?;
+    Some(Ready {
+        directory: state.directory.gpu,
+        faults: state.faults.gpu,
+        slot_base,
+    })
+}
+
+/// The copies numbered so far.
+pub fn numbered() -> usize {
+    match &*STATE.lock().unwrap_or_else(PoisonError::into_inner) {
+        Standing::Made(state) => state.numbered.len(),
+        Standing::Unmade | Standing::Refused => 0,
+    }
+}
+
+/// The directory entry of page `page`: its value, the copy's number plus
+/// 1 with the read-only bit, and the page's offset in the copy; none
+/// before the state is made or past the directory.
+pub fn entry_at(page: u64) -> Option<(u32, u32)> {
+    let held = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Standing::Made(state) = &*held else {
+        return None;
+    };
+    if page >= ENTRIES {
+        return None;
+    }
+    let at = state.directory.cpu + usize::try_from(page * 8).ok()?;
+    let value = unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() };
+    let offset = unsafe { std::ptr::with_exposed_provenance::<u32>(at + 4).read_volatile() };
+    Some((value, offset))
+}
