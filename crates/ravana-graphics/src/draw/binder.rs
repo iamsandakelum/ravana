@@ -47,6 +47,9 @@ static TOO_WIDE_SAID: AtomicBool = AtomicBool::new(false);
 /// said.
 static NOWHERE_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether a call dropped for want of descriptor heaps was said.
+static NO_HEAPS_SAID: AtomicBool = AtomicBool::new(false);
+
 /// Ravana's own root view slots.
 const OWN_SLOTS: [u32; 4] = [
     STRIDES_SLOT,
@@ -178,7 +181,9 @@ impl Fresh<'_> {
 
 /// What a bind asks of descriptor heaps.
 pub trait Heaps: Copies {
-    /// The PC heaps of the title heaps `title` bound, view heap first.
+    /// The PC heaps to set for the title heaps `title` bound, view heap
+    /// first: each title heap's PC side, or a stand-in where the title
+    /// bound none of its kind; none when they cannot be had.
     fn pc_heaps(&mut self, title: [usize; 2]) -> Vec<ID3D12DescriptorHeap>;
     /// The title heap `title` as user data count in it.
     fn bound(&self, title: usize) -> Option<BoundHeap>;
@@ -523,8 +528,10 @@ impl HostWords for StageWords<'_> {
 pub type Sources<'a> = (&'a mut dyn Heaps, &'a dyn HostWords);
 
 /// Binds `pipeline` for a draw or dispatch from `inputs`, asking
-/// `sources`, recording through `recorder`; false when the call must be
-/// dropped.
+/// `sources`, recording through `recorder`: both descriptor heaps first,
+/// as every root signature lets programs index them directly and they
+/// must be set before it; false when the call must be dropped, said once
+/// when the heaps cannot be had.
 pub fn bind(
     pipeline: &HostPipeline,
     inputs: &Inputs<'_>,
@@ -533,9 +540,13 @@ pub fn bind(
 ) -> bool {
     let (heaps, host) = sources;
     let pc = heaps.pc_heaps(inputs.title_heaps);
-    if !pc.is_empty() {
-        recorder.heaps(&pc);
+    if pc.len() < 2 {
+        if !NO_HEAPS_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "a call that cannot have both descriptor heaps set before its root signature is dropped");
+        }
+        return false;
     }
+    recorder.heaps(&pc);
     recorder.root_signature(inputs.compute, &pipeline.root);
     recorder.pipeline(&pipeline.pipeline);
     let bound = inputs
