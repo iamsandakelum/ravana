@@ -69,6 +69,8 @@ pub struct HostList {
     /// When left open for the title's next reset: (title calls + 1, epoch
     /// + 1); zeros when not.
     left_open: (u64, u64),
+    /// Whether it is open, recording.
+    open: bool,
 }
 
 impl HostList {
@@ -96,6 +98,7 @@ impl HostList {
             epoch: EPOCHS.fetch_add(1, Ordering::Relaxed),
             title_calls: 0,
             left_open: (0, 0),
+            open: true,
         })
     }
 
@@ -151,12 +154,14 @@ impl HostList {
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
         self.left_open = (0, 0);
+        self.open = false;
         check("Close", unsafe { self.list.Close() })
     }
 
     /// Resets the list once its last submission has finished: nothing is
     /// done in the driver when it was left open and nothing was recorded
-    /// since, and it is closed first when something was.
+    /// since; a list still open, left so or reset again by the title
+    /// without a close between, is closed first.
     ///
     /// # Errors
     ///
@@ -171,11 +176,13 @@ impl HostList {
             self.left_open = (0, 0);
             return Ok(());
         }
-        if marks != (0, 0) {
-            check("Close", unsafe { self.list.Close() })?;
+        if self.open {
+            self.close()?;
         }
         check("Reset", unsafe { self.allocator.Reset() })?;
-        check("Reset", unsafe { self.list.Reset(&self.allocator, None) })
+        check("Reset", unsafe { self.list.Reset(&self.allocator, None) })?;
+        self.open = true;
+        Ok(())
     }
 
     /// The list, to record into.

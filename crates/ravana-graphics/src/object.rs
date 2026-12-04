@@ -9,7 +9,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
 use windows::core::{GUID, IUnknown, Interface};
+
+/// Whether every creator's answer is logged: `RAVANA_LOG_CREATES=1`.
+static LOG_CREATES: Flag = Flag::new("RAVANA_LOG_CREATES", Rule::OnlyIfOne);
 
 /// `S_OK`.
 pub const S_OK: i32 = 0;
@@ -267,7 +271,7 @@ pub unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
 
 /// `Release` of a boxed object with state `T`: one reference fewer unless
 /// none is left; the last one removes the object's private data, then
-/// frees it. The count after.
+/// frees it, told with `RAVANA_LOG_CREATES=1`. The count after.
 ///
 /// # Safety
 ///
@@ -283,6 +287,7 @@ pub unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
         Ok(1) => {
             forget_private(this.addr());
             drop(unsafe { Box::from_raw(this.cast::<Object<T>>()) });
+            tell_freed(this.addr());
             0
         }
         Ok(count) => count - 1,
@@ -586,14 +591,59 @@ fn note_unwritten(kind: u8, slot: usize) {
     if word.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
         return;
     }
-    let caller =
-        title_caller().map_or_else(String::new, |address| match ravana_sys::process::module_at(
-            address,
-        ) {
-            Some((module, base)) => format!("{module}+{:#x}", address - base),
-            None => format!("{address:#x}"),
-        });
+    let caller = title_caller().map_or_else(String::new, place);
     tracing::warn!(target: "d3d12", object = kind.name(), slot = format_args!("{:#x}", slot * 8), caller, "the title called a graphics method Ravana has not written");
+}
+
+/// What the room `out` a creator was given holds before the call, when
+/// creators' answers are logged; `None` when they are not.
+pub fn room_before(out: *mut *mut c_void) -> Option<u64> {
+    LOG_CREATES.on().then(|| room(out)).flatten()
+}
+
+/// The pointer the room `out` holds, read without faulting; `None` for no
+/// room or one that cannot be read.
+fn room(out: *mut *mut c_void) -> Option<u64> {
+    let mut bytes = [0_u8; 8];
+    (!out.is_null() && ravana_sys::safe::read(out.addr(), &mut bytes))
+        .then(|| u64::from_le_bytes(bytes))
+}
+
+/// With `RAVANA_LOG_CREATES=1`, logs in one line what the creator named
+/// `creator` answered: its result, the room the title gave for the new
+/// object, what the room held before the call and holds after it, read
+/// without faulting, whether that changed, and where the title called
+/// from. A room left as it was shows what the title will read there.
+pub fn tell_made(creator: &str, result: i32, out: *mut *mut c_void, before: Option<u64>) {
+    if !LOG_CREATES.on() {
+        return;
+    }
+    let after = room(out);
+    let shown = |value: Option<u64>| {
+        value.map_or_else(|| String::from("unread"), |value| format!("{value:#x}"))
+    };
+    let caller = title_caller().map_or_else(String::new, place);
+    tracing::info!(target: "d3d12", creator, result = format_args!("{:#010x}", result.cast_unsigned()), out = format_args!("{:#x}", out.addr()), before = shown(before), after = shown(after), written = before != after, caller, "a creator answered");
+}
+
+/// With `RAVANA_LOG_CREATES=1`, logs in one line that the object at
+/// `address` was freed at its last release, and where the title called
+/// from, so a pointer the title keeps past it can be matched.
+fn tell_freed(address: usize) {
+    if !LOG_CREATES.on() {
+        return;
+    }
+    let caller = title_caller().map_or_else(String::new, place);
+    tracing::info!(target: "d3d12", object = format_args!("{address:#x}"), caller, "an object was freed at its last release");
+}
+
+/// `address` as the module holding it and the offset into it, such as
+/// `game.exe+0x1f00`; bare when no module holds it.
+fn place(address: usize) -> String {
+    match ravana_sys::process::module_at(address) {
+        Some((module, base)) => format!("{module}+{:#x}", address - base),
+        None => format!("{address:#x}"),
+    }
 }
 
 /// The first return address on the calling thread's stack outside the
