@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+use crate::descriptor::pc::PcHeap;
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::queue::values::{self, Written};
@@ -77,6 +78,9 @@ pub struct HostList {
     /// The title textures' copies it moves, each with the state it takes
     /// the copy in and the one it leaves it in.
     states: Vec<Noted>,
+    /// Scratch descriptor slots its commands read, as (heap, first slot,
+    /// count), given back once it has run.
+    slots: Vec<(Arc<PcHeap>, u32, u32)>,
 }
 
 /// A copy a PC list moves.
@@ -118,6 +122,7 @@ impl HostList {
             open: true,
             held: Vec::new(),
             states: Vec::new(),
+            slots: Vec::new(),
         })
     }
 
@@ -169,6 +174,24 @@ impl HostList {
     /// The copies this list moves.
     pub fn noted(&self) -> &[Noted] {
         &self.states
+    }
+
+    /// Takes `count` scratch slots of `heap` in a row for this list's
+    /// commands, spec 05 3.25.3: held until the list is next reset or let
+    /// go, when its commands have run; the first slot, none when the heap
+    /// has no such run free.
+    pub fn take_slots(&mut self, heap: &Arc<PcHeap>, count: u32) -> Option<u32> {
+        let first = heap.take(count)?;
+        self.worked = true;
+        self.slots.push((Arc::clone(heap), first, count));
+        Some(first)
+    }
+
+    /// Gives back every scratch slot the list took.
+    fn give_back_slots(&mut self) {
+        for (heap, first, count) in self.slots.drain(..) {
+            heap.give_back(first, count);
+        }
     }
 
     /// Keeps `buffer`, which a recorded command reads, until the list is
@@ -227,11 +250,13 @@ impl HostList {
         let untouched = marks != (0, 0)
             && marks == (self.title_calls + 1, self.epoch + 1)
             && self.held.is_empty()
-            && self.states.is_empty();
+            && self.states.is_empty()
+            && self.slots.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         self.deferred.clear();
         self.held.clear();
         self.states.clear();
+        self.give_back_slots();
         self.worked = false;
         if untouched {
             self.left_open = (0, 0);
@@ -279,5 +304,12 @@ impl HostList {
         if idle.len() < MOST_KEPT {
             idle.push(self);
         }
+    }
+}
+
+impl Drop for HostList {
+    /// Gives back the scratch slots it still holds.
+    fn drop(&mut self) {
+        self.give_back_slots();
     }
 }

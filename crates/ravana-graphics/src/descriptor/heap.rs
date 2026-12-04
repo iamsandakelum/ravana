@@ -2,19 +2,21 @@
 //! placement address when it gives one of the heap's exact size, else in
 //! zeroed memory of Ravana's own, 64-byte aligned. Shader-visible heaps of
 //! views or samplers are in a registry the writers of descriptors look
-//! them up in; their card side is made at first use, and slots written
-//! before it exists wait for it in the heap's pending list.
+//! them up in; their card side is made the first time something asks for
+//! it, slots written before then waiting for it in the heap's pending
+//! list and slots written after made on the card at once.
 
 use std::alloc::Layout;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12DescriptorHeap, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable,
 };
 use windows::core::{GUID, Interface};
 
+use super::pc::{self, PcHeap};
 use super::{SAMPLERS, VIEWS, increment};
 use crate::object::{
     self, Answers, E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, Table, unwritten_slots,
@@ -29,9 +31,6 @@ const SHADER_VISIBLE: u32 = 1;
 /// The shader-visible heaps of views or samplers: start, end and the heap
 /// object.
 static REGISTRY: RwLock<Vec<(usize, usize, usize)>> = RwLock::new(Vec::new());
-
-/// Whether slots waiting for a card side were said.
-static WAITING_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether a placed shader-visible heap was said.
 static UNWATCHED_SAID: AtomicBool = AtomicBool::new(false);
@@ -76,6 +75,9 @@ pub struct DescriptorHeap {
     visible: bool,
     /// Slots written before its card side exists.
     pending: Mutex<Pending>,
+    /// Its card side once asked for: the PC heap, or none when the host
+    /// refused it.
+    card: OnceLock<Option<Arc<PcHeap>>>,
 }
 
 impl Answers for DescriptorHeap {
@@ -136,17 +138,46 @@ impl DescriptorHeap {
             .clone()
     }
 
-    /// Notes slots `first` on, `count` of them at most to the heap's end,
-    /// as waiting for the card side, said once.
+    /// Makes the card side follow slots `first` on, `count` of them at
+    /// most to the heap's end: made on the card at once when the heap has
+    /// its card side, else noted as waiting for it.
     fn wait(&self, first: u32, count: u32) {
-        if !WAITING_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", "the card's side of descriptor heaps is not written yet: slots written wait for it");
-        }
         let end = first.saturating_add(count).min(self.count());
+        if let Some(Some(card)) = self.card.get()
+            && let Some(host) = crate::host::host()
+        {
+            for slot in first..end {
+                pc::rebuild_slot(host, card, self, slot, false);
+            }
+            return;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         for slot in first..end {
             pending.note(slot);
         }
+    }
+
+    /// Its card side, spec 05 3.11: made the first time it is asked for, a
+    /// shader-visible heap of views or samplers on a card, the slots
+    /// written before then made on it at once; none for other heaps,
+    /// without a card, or when the card refused it.
+    pub fn card_side(&self) -> Option<Arc<PcHeap>> {
+        if !self.visible {
+            return None;
+        }
+        self.card
+            .get_or_init(|| {
+                let host = crate::host::host()?;
+                let made = Arc::new(pc::make_heap(host, self.kind(), self.count())?);
+                let waiting = std::mem::take(
+                    &mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner),
+                );
+                for slot in waiting.slots {
+                    pc::rebuild_slot(host, &made, self, slot, false);
+                }
+                Some(made)
+            })
+            .clone()
     }
 }
 
@@ -277,6 +308,7 @@ pub unsafe extern "system" fn create(
         own,
         visible,
         pending: Mutex::new(Pending::default()),
+        card: OnceLock::new(),
     };
     let made = Object::boxed(&TABLE, heap);
     if visible {
@@ -288,8 +320,36 @@ pub unsafe extern "system" fn create(
     unsafe { object::give::<DescriptorHeap>(made, iid, out) }
 }
 
+/// The card side of the title heap object at `heap`, made at its first
+/// asking, as draws ask for the heaps they bind.
+///
+/// # Safety
+///
+/// `heap` is a live title descriptor heap.
+pub unsafe fn heap_of(heap: usize) -> Option<Arc<PcHeap>> {
+    let object = std::ptr::with_exposed_provenance::<c_void>(heap);
+    unsafe { Object::<DescriptorHeap>::state(object) }.card_side()
+}
+
+/// The PC card handle of the title table starting at `handle` (a title
+/// heap's card and processor handles are one address): its slot in the
+/// card side of the first registered heap holding it; none outside every
+/// heap, past the mirrored slots, or without a card side.
+pub fn gpu_table(handle: u64) -> Option<u64> {
+    let handle = usize::try_from(handle).ok()?;
+    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    let &(_, _, heap) = registry
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    let heap = unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance(heap)) };
+    let slot = heap.slot(handle)?;
+    let card = heap.card_side()?;
+    (slot < card.sizing().mirrored).then(|| card.gpu(slot))
+}
+
 /// Makes the card side follow a write at `handle`: in the first
-/// registered heap holding it, the slot waits for the card side.
+/// registered heap holding it, the slot is made on the card, or waits for
+/// the card side.
 pub fn follow(handle: usize) {
     let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
     let Some(&(_, _, heap)) = registry

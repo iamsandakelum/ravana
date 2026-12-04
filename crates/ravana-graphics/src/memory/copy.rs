@@ -419,6 +419,14 @@ impl Copy {
         self.card.as_ref().map_or(&self.buffer, |card| &card.card)
     }
 
+    /// The card address shaders read title `address` at: in the buffer
+    /// shaders bind, as far into it as the address lies past the copy's
+    /// start; none outside the copy.
+    pub fn gpu_at(&self, address: u64) -> Option<u64> {
+        let offset = address.checked_sub(self.start)?;
+        (offset < self.length).then(|| self.shader_buffer().gpu + offset)
+    }
+
     /// The card side, when it has one.
     pub const fn card(&self) -> Option<&CardSide> {
         self.card.as_ref()
