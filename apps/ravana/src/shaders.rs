@@ -138,9 +138,10 @@ fn archive_path(config: &Config) -> Result<PathBuf> {
     Ok(crate::locate::game_dir(config)?.join(ARCHIVE))
 }
 
-/// The live panel on standard error, when it is a console.
-fn surface() -> Option<Surface> {
-    crate::terminal::surface()
+/// The live panel on standard error, when it is a console and `plain`
+/// does not ask for lines.
+fn surface(plain: bool) -> Option<Surface> {
+    crate::terminal::progress(plain)
 }
 
 /// Reads `path` whole, showing its progress on `stage`.
@@ -383,13 +384,14 @@ fn share(part: u64, whole: u64) -> String {
     format!("{}.{}%", tenths / 10, tenths % 10)
 }
 
-/// Reads and decodes every shader the game ships; the report.
+/// Reads and decodes every shader the game ships, with a live panel unless
+/// `plain` asks for lines; the report.
 ///
 /// # Errors
 ///
 /// Returns an error when no game folder is configured or the archive
 /// cannot be read.
-pub(crate) fn census(config: &Config, check: bool) -> Result<String> {
+pub(crate) fn census(config: &Config, check: bool, plain: bool) -> Result<String> {
     let path = archive_path(config)?;
     let size = std::fs::metadata(&path)
         .with_context(|| format!("reading {}", path.display()))?
@@ -398,7 +400,7 @@ pub(crate) fn census(config: &Config, check: bool) -> Result<String> {
         "Shader census",
         format!("{ARCHIVE} · {}", bytes(size)),
         &STAGES,
-        surface(),
+        surface(plain),
     );
     let data = read(&path, &progress.stage(0))?;
     let records = find(&data, &progress.stage(1));

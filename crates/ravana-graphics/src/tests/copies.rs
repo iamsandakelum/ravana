@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
@@ -13,12 +14,14 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use super::method;
+use crate::host::Host;
 use crate::list::handoff::{Run, Side};
+use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 use crate::object::S_OK;
 use crate::resource::copies::{
-    Ask, DENY_SHADER, DEPTH_STENCIL, Footprint, RENDER_TARGET, UNORDERED, clear_of, copy_of,
-    detile_into, host_flags, host_format, initial_state, subresource, upload,
+    Ask, DENY_SHADER, DEPTH_STENCIL, Footprint, PcTexture, RENDER_TARGET, UNORDERED, ask_upload,
+    clear_of, copy_of, detile_into, host_flags, host_format, initial_state, subresource,
 };
 use crate::resource::formats::{self, ResourceDescription};
 use crate::resource::objects::create_at;
@@ -213,12 +216,73 @@ fn title_bytes_detile_into_staging() {
     }
 }
 
+/// Records on `list` a read-back of the first level, 64 by 16 texels, of
+/// `copy` into `back`, the copy wanted in copy-source.
+fn copy_out(list: &mut HostList, copy: &Arc<PcTexture>, back: &ID3D12Resource) {
+    list.want(copy, 0x800);
+    let target = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(back.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(28),
+                    Width: 64,
+                    Height: 16,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            },
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(copy.texture().clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    unsafe {
+        list.list()
+            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
+    }
+    drop(ManuallyDrop::into_inner(target.pResource));
+    drop(ManuallyDrop::into_inner(source.pResource));
+}
+
+/// Runs on `host` one PC list that asks for the upload of the texture at
+/// `resource` and reads its copy's first level back: the rows read, the
+/// copy's uploads so far and its tracked state after.
+fn upload_round(host: &Host, resource: usize) -> (Vec<u8>, u32, u32) {
+    let back = make(host, Kind::ReadBack, 256 * 16).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert_eq!(list.uploads().len(), 1);
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    copy_out(&mut list, &copy, &back.resource);
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    run.run(host);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(read, 256 * 16) }.to_vec();
+    (landed, copy.uploads(), copy.state())
+}
+
 /// On the card: a texture placed at an address in the console's 4 KiB
-/// standard swizzle is uploaded into its copy through a PC list, which
-/// takes the copy in copy-dest and leaves it in copy-source after reading
-/// it back; run with its lead-in list, the copy's first level read back
-/// holds the rows the title memory was tiled from, and the copy's tracked
-/// state is the one the list left.
+/// standard swizzle, asked to be uploaded by a PC list that then reads it
+/// back, is uploaded in the list's lead-in at submission: the first level
+/// read back holds the rows its title memory was tiled from, and the copy
+/// is left in copy-source. Asked again with its memory as it was, it is
+/// not uploaded; with new rows tiled in, it is; once the card wrote the
+/// copy, an upload is refused.
 #[test]
 fn uploads_bring_title_bytes_to_the_card() {
     let _turn = super::host::CARD
@@ -267,55 +331,20 @@ fn uploads_bring_title_bytes_to_the_card() {
     };
     assert_eq!(made, S_OK);
     let resource = out.expose_provenance();
-    let mut list = crate::list::host::HostList::fresh(host).unwrap();
-    assert!(unsafe { upload(host, &mut list, resource) });
+    assert_eq!(upload_round(host, resource), (rows.clone(), 1, 0x800));
+    assert_eq!(upload_round(host, resource), (rows, 1, 0x800));
+    let fresh = pattern(64, 16, 9);
+    layer
+        .layout
+        .tile(&mut title[skip + start..], 0, 0, &fresh, 256, 256 * 16)
+        .unwrap();
+    assert_eq!(upload_round(host, resource), (fresh, 2, 0x800));
     let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
-    let back = make(host, Kind::ReadBack, 256 * 16).unwrap();
-    assert_eq!(list.noted().len(), 1);
-    list.want(&copy, 0x800);
-    let target = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: ManuallyDrop::new(Some(back.resource.clone())),
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: DXGI_FORMAT(28),
-                    Width: 64,
-                    Height: 16,
-                    Depth: 1,
-                    RowPitch: 256,
-                },
-            },
-        },
-    };
-    let source = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: ManuallyDrop::new(Some(copy.texture().clone())),
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: 0,
-        },
-    };
-    unsafe {
-        list.list()
-            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
-    }
-    drop(ManuallyDrop::into_inner(target.pResource));
-    drop(ManuallyDrop::into_inner(source.pResource));
-    assert!(list.close().is_ok());
-    let run = Run {
-        sides: vec![Side {
-            host: list,
-            uploads: Vec::new(),
-        }],
-        order: vec![0],
-    };
-    run.run(host);
-    assert_eq!(copy.state(), 0x800);
-    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
-    let landed = unsafe { std::slice::from_raw_parts(read, 256 * 16) };
-    assert_eq!(landed, &rows[..]);
-    drop(copy);
+    copy.mark_written();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(!unsafe { ask_upload(&mut list, resource) });
+    assert!(list.uploads().is_empty());
+    drop((copy, list));
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
     assert_eq!(unsafe { release(out) }, 0);
     drop(title);

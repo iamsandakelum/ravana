@@ -1,10 +1,14 @@
 //! The PC's lists the title's lists record into: a direct allocator with
-//! a graphics list on it, made open, and what the list must do once it has
-//! run, its bottom-of-pipe writes. A title list takes a fresh one at every
+//! a graphics list on it, made open, what it asks of title memory at
+//! submission before it runs (refreshes of the copies of title memory its
+//! commands read, title copies done by the processor, and uploads of the
+//! title textures it reads), and what the list must do once it has run,
+//! its bottom-of-pipe writes. A title list takes a fresh one at every
 //! submission, left open and empty for the title's next reset, which then
 //! has nothing to undo; lists that have run are reset and kept for the
 //! next, at most 512, as making them cost tens of milliseconds a frame.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -18,8 +22,9 @@ use windows::core::Interface;
 use crate::descriptor::pc::PcHeap;
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
+use crate::memory;
 use crate::queue::values::{self, Written};
-use crate::resource::copies::{PcTexture, transition};
+use crate::resource::copies::{PcTexture, Upload, transition};
 
 /// The most lists the pool keeps.
 const MOST_KEPT: usize = 512;
@@ -50,6 +55,31 @@ pub struct Deferred {
     pub written: Written,
 }
 
+/// What a PC list asks of title memory at submission, before it runs, in
+/// the order its commands asked, spec 03 3.6 and 3.13.
+#[derive(Debug, Clone)]
+pub enum Step {
+    /// A copy of title memory brought up to date over `[from, to)`.
+    Refresh {
+        /// The copy.
+        copy: Arc<memory::copy::Copy>,
+        /// The first title address.
+        from: u64,
+        /// The title address past the last.
+        to: u64,
+    },
+    /// `length` bytes of title memory copied from `from` to `to` by the
+    /// processor, where the console's card would copy them.
+    Copy {
+        /// Where to.
+        to: u64,
+        /// Where from.
+        from: u64,
+        /// How many bytes.
+        length: u64,
+    },
+}
+
 /// A PC list.
 #[derive(Debug)]
 pub struct HostList {
@@ -74,7 +104,7 @@ pub struct HostList {
     /// Whether it is open, recording.
     open: bool,
     /// Buffers its commands read, kept until its next reset.
-    held: Vec<crate::memory::factory::Buffer>,
+    held: Vec<memory::factory::Buffer>,
     /// The title textures' copies it moves, each with the state it takes
     /// the copy in and the one it leaves it in.
     states: Vec<Noted>,
@@ -84,6 +114,14 @@ pub struct HostList {
     /// What its indirect executions' clamps keep: budget and scratch
     /// (spec 06 2.6).
     pub indirect: crate::draw::clamp::ListIndirect,
+    /// What it asks of title memory at submission, in order.
+    steps: Vec<Step>,
+    /// Where the refresh of each copy asked since the last title copy lies
+    /// among the steps, by the copy's serial.
+    refreshing: HashMap<u64, usize>,
+    /// The title textures it reads whose uploads are decided at
+    /// submission, one for each copy.
+    uploads: Vec<Upload>,
 }
 
 /// A copy a PC list moves.
@@ -127,6 +165,9 @@ impl HostList {
             states: Vec::new(),
             slots: Vec::new(),
             indirect: crate::draw::clamp::ListIndirect::default(),
+            steps: Vec::new(),
+            refreshing: HashMap::new(),
+            uploads: Vec::new(),
         })
     }
 
@@ -191,6 +232,98 @@ impl HostList {
         Some(first)
     }
 
+    /// Asks for `[address, address + length)` of the copy of title memory
+    /// `copy` to be brought up to date at submission, before the list
+    /// runs, spec 03 3.13: what one copy is asked for between two title
+    /// copies joins into one range, from the lowest address asked to the
+    /// highest end.
+    pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
+        let end = address.saturating_add(length);
+        if let Some(&index) = self.refreshing.get(&copy.serial())
+            && let Some(Step::Refresh { from, to, .. }) = self.steps.get_mut(index)
+        {
+            *from = (*from).min(address);
+            *to = (*to).max(end);
+            return;
+        }
+        self.refreshing.insert(copy.serial(), self.steps.len());
+        self.steps.push(Step::Refresh {
+            copy: Arc::clone(copy),
+            from: address,
+            to: end,
+        });
+    }
+
+    /// The card address of title `address` in the copy of title memory
+    /// holding it, made now if there is none, with the bytes from
+    /// `address` to the copy's end; `length` bytes from `address`, or all
+    /// to the copy's end for a length of 0, are asked to be brought up to
+    /// date at submission. None when no copy holds it or can be made.
+    pub fn find(&mut self, host: &Host, address: u64, length: u64) -> Option<(u64, u64)> {
+        let copy = memory::table::find(host, address, length)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        let rest = (start + bytes).checked_sub(address)?;
+        let asked = if length == 0 { rest } else { length.min(rest) };
+        self.refresh(&copy, address, asked);
+        Some((gpu, rest))
+    }
+
+    /// Asks for `length` bytes of title memory to be copied from `from` to
+    /// `to` at submission, before the list runs, spec 03 3.6: done by the
+    /// processor where the console's card would copy them, after the
+    /// refreshes asked before it and before those asked after, which take
+    /// what it wrote. Nothing for no bytes.
+    pub fn defer_copy(&mut self, to: u64, from: u64, length: u64) {
+        if length == 0 {
+            return;
+        }
+        self.refreshing.clear();
+        self.steps.push(Step::Copy { to, from, length });
+    }
+
+    /// Asks for `upload` to be decided at submission and, when due,
+    /// recorded in the list's lead-in; one for each copy.
+    pub fn ask_upload(&mut self, upload: Upload) {
+        let serial = upload.copy.serial();
+        if !self
+            .uploads
+            .iter()
+            .any(|known| known.copy.serial() == serial)
+        {
+            self.uploads.push(upload);
+        }
+    }
+
+    /// The uploads it asked for.
+    pub fn uploads(&self) -> &[Upload] {
+        &self.uploads
+    }
+
+    /// What it asks of title memory at submission, in order.
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// Does at submission, before the list runs, what it asked of title
+    /// memory, in order: each refresh brings its range of its copy up to
+    /// date and each title copy is done by the processor. The bytes
+    /// refreshed and the bytes copied.
+    pub fn prepare(&self) -> (u64, u64) {
+        let mut done = (0, 0);
+        for step in &self.steps {
+            match step {
+                Step::Refresh { copy, from, to } => done.0 += copy.refresh(*from, to - from),
+                Step::Copy { to, from, length } => {
+                    if memory::copy::copy_title(*to, *from, *length) {
+                        done.1 += length;
+                    }
+                }
+            }
+        }
+        done
+    }
+
     /// Gives back every scratch slot the list took.
     fn give_back_slots(&mut self) {
         for (heap, first, count) in self.slots.drain(..) {
@@ -200,7 +333,7 @@ impl HostList {
 
     /// Keeps `buffer`, which a recorded command reads, until the list is
     /// next reset, when its commands have run.
-    pub fn hold(&mut self, buffer: crate::memory::factory::Buffer) {
+    pub fn hold(&mut self, buffer: memory::factory::Buffer) {
         self.worked = true;
         self.held.push(buffer);
     }
@@ -256,11 +389,16 @@ impl HostList {
             && marks == (self.title_calls + 1, self.epoch + 1)
             && self.held.is_empty()
             && self.states.is_empty()
-            && self.slots.is_empty();
+            && self.slots.is_empty()
+            && self.steps.is_empty()
+            && self.uploads.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         self.deferred.clear();
         self.held.clear();
         self.states.clear();
+        self.steps.clear();
+        self.refreshing.clear();
+        self.uploads.clear();
         self.give_back_slots();
         self.worked = false;
         if untouched {

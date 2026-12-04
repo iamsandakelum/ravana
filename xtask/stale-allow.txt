@@ -87,7 +87,6 @@ dead crates/ravana-input notches
 dead crates/ravana-input release_all
 dead crates/ravana-input round_stick
 dead crates/ravana-input should_capture
-dead crates/ravana-input situation
 dead crates/ravana-input stick
 dead crates/ravana-input stick_named
 dead crates/ravana-input stroke
@@ -109,7 +108,6 @@ dead crates/ravana-prompts turning
 dead crates/ravana-prompts twips
 dead crates/ravana-sys STUB_BYTES
 dead crates/ravana-sys has_panel
-dead crates/ravana-sys hertz
 dead crates/ravana-sys leave_interrupts
 dead crates/ravana-sys map_read_only
 dead crates/ravana-sys pagefiles

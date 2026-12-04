@@ -3,9 +3,10 @@
 //! their own: rectangle lists expanded on the CPU, thread-counted and mesh
 //! dispatches, table plans of translated shaders, the pieces of tables
 //! made afresh, indirect layouts with their command signatures, and the
-//! clamp that bounds indirect arguments on the card, and the user data a
-//! stage is given.
+//! clamp that bounds indirect arguments on the card, the user data a
+//! stage is given, and the binder that sets them, not yet called by draws.
 
+pub mod binder;
 pub mod buffers;
 pub mod clamp;
 pub mod dispatch;

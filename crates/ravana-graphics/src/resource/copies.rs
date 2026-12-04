@@ -2,7 +2,11 @@
 //! first time something asks for one, as the title makes thousands of
 //! textures before a frame names some hundreds; a title texture is memory
 //! the title has anyway, its copy is the card's. A copy keeps its host
-//! state as the lists submitted so far leave it.
+//! state as the lists submitted so far leave it. Lists ask for uploads of
+//! the textures they read; at submission an upload is due the first time,
+//! when the write log says the texture's pages were written since, or,
+//! where the log cannot answer, when the bytes' digest changed, and never
+//! once the card wrote the copy.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -29,7 +33,7 @@ use super::formats::{ResourceDescription, family, layout, pc_format};
 use super::objects::{Resource, is_resource};
 use crate::host::Host;
 use crate::list::host::HostList;
-use crate::memory::factory::{self, Kind};
+use crate::memory::factory::{self, Buffer, Kind};
 use crate::object::Object;
 use crate::residency;
 
@@ -78,6 +82,17 @@ pub struct PcTexture {
     serial: u64,
     /// Its host DXGI format.
     format: u32,
+    /// The write log's stamp its last upload read title memory under, at
+    /// least 1; 0 before the first.
+    taken: AtomicU64,
+    /// The digest of the bytes its last upload read where the write log
+    /// could not answer.
+    digest: AtomicU64,
+    /// Whether the card wrote it: title memory is no longer uploaded over
+    /// it.
+    written: AtomicBool,
+    /// Uploads recorded into it.
+    uploads: AtomicU32,
 }
 
 impl PcTexture {
@@ -109,6 +124,23 @@ impl PcTexture {
     /// Its host DXGI format.
     pub fn format(&self) -> u32 {
         self.format
+    }
+
+    /// Marks it written by the card, the whole copy, spec 07 3.8: it can
+    /// no longer be rebuilt from title memory, and uploads asked after are
+    /// refused.
+    pub fn mark_written(&self) {
+        self.written.store(true, Ordering::Release);
+    }
+
+    /// Whether the card wrote it.
+    pub fn is_written(&self) -> bool {
+        self.written.load(Ordering::Acquire)
+    }
+
+    /// Uploads recorded into it so far.
+    pub fn uploads(&self) -> u32 {
+        self.uploads.load(Ordering::Relaxed)
     }
 }
 
@@ -169,6 +201,10 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             base: 0,
             serial: SERIALS.fetch_add(1, Ordering::Relaxed),
             format,
+            taken: AtomicU64::new(0),
+            digest: AtomicU64::new(0),
+            written: AtomicBool::new(false),
+            uploads: AtomicU32::new(0),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -448,67 +484,163 @@ const ALL_SUBRESOURCES: u32 = u32::MAX;
 /// Whether a texture without a console layout was said to stay empty.
 static NO_LAYOUT_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Records into `list` an upload of the title texture at `resource` into
-/// its PC copy, made now if it has none, spec 07 3.8 and 3.9 at their
-/// plainest: its title memory read whole without faulting, every
-/// subresource detiled into a staging buffer at the host's footprints and
-/// copied into the copy, which the list wants in copy-dest; the list holds
-/// the staging buffer until its next reset. Whether an upload was recorded: none for a buffer, a
-/// texture the card renders or writes, one without a console layout (said
-/// once), or when the host gives no copy or staging memory.
+/// A title texture's upload a PC list asked for, decided at submission:
+/// the copy, where the texture lies in title memory and the title's
+/// description of it.
+#[derive(Debug, Clone)]
+pub struct Upload {
+    /// The copy.
+    pub copy: Arc<PcTexture>,
+    /// Where the texture's memory starts.
+    pub address: u64,
+    /// The title's description of the texture.
+    pub description: ResourceDescription,
+}
+
+/// An upload found due at submission: the staging buffer holding every
+/// subresource detiled at the host's footprints, the footprints, and what
+/// the copy holds once it runs, the stamp its bytes were read under and
+/// their digest.
+#[derive(Debug)]
+pub struct Staged {
+    /// The staging buffer.
+    pub buffer: Buffer,
+    /// The host's footprints of the subresources in it.
+    pub placed: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    /// The stamp to note.
+    stamp: u64,
+    /// The digest to note; 0 where the write log answered.
+    digest: u64,
+}
+
+/// Asks `list` for an upload of the title texture at `resource` into its
+/// copy, made now if it has none, before the list runs, spec 07 3.8's
+/// request at its plainest: whether it is due is decided at submission,
+/// and when it is, it is recorded in the list's lead-in. Refused for a
+/// buffer, a texture the card renders or writes, a copy the card wrote,
+/// or no copy; whether it was asked.
 ///
 /// # Safety
 ///
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
-pub unsafe fn upload(host: &Host, list: &mut HostList, resource: usize) -> bool {
+pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
     let Some((copy, _)) = (unsafe { copy_of(resource, Ask::Make) }) else {
         return false;
     };
     let object = std::ptr::with_exposed_provenance::<c_void>(resource);
     let state = unsafe { Object::<Resource>::state(object) };
-    let description = state.description();
-    if host_flags(description.flags) & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0 {
+    let description = *state.description();
+    if copy.is_written()
+        || host_flags(description.flags) & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0
+    {
         return false;
     }
+    list.ask_upload(Upload {
+        copy,
+        address: state.address(),
+        description,
+    });
+    true
+}
+
+/// The upload `upload` when it is due, its title memory read whole
+/// without faulting and every subresource detiled into a staging buffer
+/// at the host's footprints: due the first time, then when the write log
+/// says pages of the texture were written since the last upload, or,
+/// where the log cannot answer, when the bytes' digest differs from the
+/// last upload's. None as well for a texture without a console layout
+/// (said once) or when the host gives no staging memory.
+pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
+    let copy = &upload.copy;
+    let description = &upload.description;
     let Some(texture) = layout(description) else {
         if !NO_LAYOUT_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", layout = format_args!("{:#x}", description.layout), "the contents of textures without a console layout are not uploaded");
         }
-        return false;
+        return None;
+    };
+    let size = usize::try_from(texture.size).ok()?;
+    let from = usize::try_from(upload.address).ok()?;
+    let (stamp, watched) = due(copy, from, from.checked_add(size)?)?;
+    let mut title = vec![0_u8; size];
+    crate::memory::copy::read_title(from, &mut title);
+    let digest = if watched {
+        0
+    } else {
+        let digest = digest_of(&title);
+        if copy.taken.load(Ordering::Acquire) != 0 && copy.digest.load(Ordering::Acquire) == digest
+        {
+            return None;
+        }
+        digest
     };
     let slices = if description.dimension == 4 {
         1
     } else {
         u32::from(description.depth_or_array.max(1))
     };
-    let planes = u32::try_from(texture.planes.len()).unwrap_or(0);
+    let planes = u32::try_from(texture.planes.len()).ok()?;
     let count = planes * texture.mips * slices;
-    let Some((footprints, placed, total)) = footprints_of(host, copy.texture(), count) else {
-        return false;
-    };
-    let Ok(size) = usize::try_from(texture.size) else {
-        return false;
-    };
-    let mut title = vec![0_u8; size];
-    crate::memory::copy::read_title(usize::try_from(state.address()).unwrap_or(0), &mut title);
-    let Some(staging) = factory::make(host, Kind::Upload, total) else {
-        return false;
-    };
-    let Ok(length) = usize::try_from(total) else {
-        return false;
-    };
+    let (footprints, placed, total) = footprints_of(host, copy.texture(), count)?;
+    let buffer = factory::make(host, Kind::Upload, total)?;
+    let length = usize::try_from(total).ok()?;
     let bytes = unsafe {
-        std::slice::from_raw_parts_mut(std::ptr::with_exposed_provenance_mut(staging.cpu), length)
+        std::slice::from_raw_parts_mut(std::ptr::with_exposed_provenance_mut(buffer.cpu), length)
     };
     if let Err(error) = detile_into(&texture, slices, &title, &footprints, bytes) {
         tracing::warn!(target: "d3d12", ?error, width = description.width, height = description.height, format = description.format, "a texture could not be detiled for its upload");
-        return false;
+        return None;
     }
-    list.want(&copy, COPY_DEST);
-    record_upload(list.list(), copy.texture(), &staging.resource, &placed);
-    list.hold(staging);
-    true
+    Some(Staged {
+        buffer,
+        placed,
+        stamp,
+        digest,
+    })
+}
+
+/// Records into `list` the upload `staged` into `copy`: the copy moved
+/// from its tracked state to copy-dest, which it is then, every
+/// subresource copied from the staging buffer, which the list holds, and
+/// what the copy holds noted.
+pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
+    let real = copy.swap_state(COPY_DEST);
+    if real != COPY_DEST {
+        transition(list.list(), copy.texture(), real, COPY_DEST);
+    }
+    record_upload(
+        list.list(),
+        copy.texture(),
+        &staged.buffer.resource,
+        &staged.placed,
+    );
+    copy.taken.store(staged.stamp, Ordering::Release);
+    copy.digest.store(staged.digest, Ordering::Release);
+    copy.uploads.fetch_add(1, Ordering::Relaxed);
+    list.hold(staged.buffer);
+}
+
+/// Whether `copy` wants title memory `[from, to)` uploaded, asked of the
+/// write log: the stamp to note, at least 1, and whether the log
+/// answered. Where it cannot, the upload is due and its bytes' digest
+/// decides.
+fn due(copy: &PcTexture, from: usize, to: usize) -> Option<(u64, bool)> {
+    let taken = copy.taken.load(Ordering::Acquire);
+    let mut written = Vec::new();
+    match ravana_watch::ask::query(from, to, true, &mut written) {
+        Some(now) => (taken == 0 || written.iter().any(|&(_, stamp)| stamp > taken))
+            .then_some((now.max(1), true)),
+        None => Some((taken.max(1), false)),
+    }
+}
+
+/// A digest of `bytes`: the first eight bytes of their BLAKE3 hash.
+fn digest_of(bytes: &[u8]) -> u64 {
+    let hash = blake3::hash(bytes);
+    let mut first = [0_u8; 8];
+    first.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_le_bytes(first)
 }
 
 /// The host's footprints of the first `count` subresources of `texture`

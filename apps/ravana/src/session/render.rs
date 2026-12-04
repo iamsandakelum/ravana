@@ -4,31 +4,16 @@
 
 use std::time::Duration;
 
-use ravana_core::panel::{self, Palette, Piece, Tone};
-
-use super::frames::{Pace, real};
-use super::model::{
-    Gauge, Mark, Model, Phase, Row, Sound, Strain, card_strain, commit_strain, memory_strain,
+use ravana_core::panel::{
+    self, BRAND, LOWEST, NAME, Palette, Piece, ROW_FIXED, Tone, continued, status_row,
 };
 
-/// The narrowest panel drawn; narrower consoles get the compact view.
-pub(crate) const NARROWEST: usize = 64;
-
-/// The widest panel drawn.
-const WIDEST: usize = 104;
-
-/// The rows the panel needs at the least, its frame and the row under it
-/// included; shorter consoles get the compact view.
-pub(crate) const LOWEST: usize = 18;
-
-/// The columns of a status row besides its graphic.
-const ROW_FIXED: usize = 54;
-
-/// The columns of a status row's mark and name.
-const NAME: usize = 14;
-
-/// The columns of a header row's label.
-const LABEL: usize = 10;
+use super::ending::Ending;
+use super::frames::{Pace, real};
+use super::model::{
+    Gauge, Mark, Model, Phase, Row, Sound, Strain, Window, card_strain, commit_strain,
+    memory_strain,
+};
 
 /// Rows of the feed when there is room.
 const FEED: usize = 8;
@@ -52,6 +37,10 @@ const HARD_STREAMING: f64 = 200e6;
 /// An hour, from which the feed's times show hours.
 const HOUR: Duration = Duration::from_secs(3600);
 
+/// The log row of a run stopped before the game started, which wrote no
+/// log.
+const NO_LOG: &str = "none: the game did not start";
+
 /// How the run's panel is drawn.
 #[derive(Debug)]
 pub(crate) struct View<'a> {
@@ -70,12 +59,11 @@ pub(crate) struct View<'a> {
 }
 
 /// The panel's lines: the framed panel, or the compact view on a console
-/// narrower than [`NARROWEST`] columns or lower than [`LOWEST`] rows.
+/// too narrow for a frame or lower than [`LOWEST`] rows.
 pub(crate) fn render(view: &View<'_>) -> Vec<String> {
-    if view.columns <= NARROWEST || view.rows < LOWEST {
+    let Some(width) = panel::frame_width(view.columns).filter(|_| view.rows >= LOWEST) else {
         return compact(view);
-    }
-    let width = (view.columns - 1).min(WIDEST);
+    };
     let inner = width - 4;
     let room = view.rows - 1;
     let mut feed_rows = if view.lines_above { FEED_SHORT } else { FEED };
@@ -124,30 +112,35 @@ fn title(view: &View<'_>, inner: usize) -> String {
         Phase::Crashed | Phase::Stopped => Tone::Failed,
         _ => Tone::Plain,
     };
-    let left = [
-        piece(Tone::Title, format!("RAVANA {}", model.header.version)),
-        piece(Tone::Quiet, " · "),
-        piece(phase_tone, model.phase.name()),
-    ];
-    let right = [piece(
-        Tone::Quiet,
-        [model.header.build.as_str(), model.header.console.as_str()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · "),
-    )];
-    panel::spread(&left, &right, inner, view.palette)
+    let context = [model.header.build.as_str(), model.header.console.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    panel::title_row(
+        &[piece(phase_tone, model.phase.name())],
+        &context,
+        inner,
+        view.palette,
+    )
 }
 
-/// The header's rows: the graphics card, the display and the log.
+/// The header's rows: the graphics card, the display and the log, or that
+/// there is none when the run stopped before the game started.
 fn header(view: &View<'_>, inner: usize) -> [String; 3] {
     let model = view.model;
     let value = |known: Option<&String>, unknown: &str| match known {
         Some(text) => piece(Tone::Plain, text.as_str()),
         None => piece(Tone::Quiet, unknown),
     };
-    let log = panel::clip_middle(&model.header.log, inner - LABEL);
+    let log = if model.stopped_early() {
+        piece(Tone::Quiet, NO_LOG)
+    } else {
+        piece(
+            Tone::Plain,
+            panel::clip_middle(&model.header.log, inner - panel::LABEL),
+        )
+    };
     let mut display = vec![value(
         model.header.display.as_ref(),
         "known once the game opens its window",
@@ -165,85 +158,44 @@ fn header(view: &View<'_>, inner: usize) -> [String; 3] {
             )],
         ),
         ("display", display),
-        ("log", vec![piece(Tone::Plain, log)]),
+        ("log", vec![log]),
     ]
-    .map(|(label, value)| {
-        let mut pieces = vec![piece(Tone::Quiet, format!("{label:<LABEL$}"))];
-        pieces.extend(value);
-        panel::fit(&pieces, inner, view.palette)
-    })
+    .map(|(label, value)| panel::label_row(label, &value, inner, view.palette))
 }
 
-/// A status row: its mark, its name, a graphic `cells` wide when it has
-/// one, and its text, `inner` columns in all.
-fn status_row(
-    mark: Mark,
-    name: &str,
-    graphic: Option<String>,
-    text: &[Piece],
-    inner: usize,
-    palette: &Palette,
-) -> String {
-    let mut out = palette.paint(mark.tone(), &mark.glyph().to_string());
-    out.push(' ');
-    out.push_str(&palette.paint(Tone::Bold, &format!("{name:<11}")));
-    out.push(' ');
-    let mut used = NAME;
-    if let Some(graphic) = graphic {
-        used += panel::visible_width(&graphic) + 1;
-        out.push_str(&graphic);
-        out.push(' ');
-    }
-    out.push_str(&panel::fit(text, inner.saturating_sub(used), palette));
-    out
-}
-
-/// A continuation of a status row's text, under it.
-fn continued(text: &str, inner: usize, palette: &Palette) -> String {
-    format!(
-        "{}{}",
-        " ".repeat(NAME),
-        panel::fit(&[piece(Tone::Plain, text)], inner - NAME, palette)
-    )
-}
-
-/// The status rows, `rows` of them: the frames, the memory gauges, the
-/// pipelines, streaming and where frames go, or how the run ended.
+/// The status rows, `rows` of them at most: the frames, the memory gauges,
+/// the pipelines, streaming and where frames go, or how the run ended; the
+/// ending alone when the run stopped before the game started.
 fn status(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     let model = view.model;
     let palette = view.palette;
     let cells = inner - ROW_FIXED;
-    let mut ranked: Vec<(u8, String)> = vec![
-        (9, frames_row(view, inner, cells)),
-        (8, memory_row(view, inner, cells)),
-        (7, card_row(view, inner, cells)),
-        (6, commit_row(view, inner, cells)),
-        (3, pipelines_row(model, inner, cells, palette)),
-        (1, streaming_row(model, inner, palette)),
-    ];
+    let mut ranked: Vec<(u8, String)> = if model.stopped_early() {
+        Vec::new()
+    } else {
+        vec![
+            (9, frames_row(view, inner, cells)),
+            (8, memory_row(view, inner, cells)),
+            (7, card_row(view, inner, cells)),
+            (6, commit_row(view, inner, cells)),
+            (3, pipelines_row(model, inner, cells, palette)),
+            (1, streaming_row(model, inner, palette)),
+        ]
+    };
     match model.ending_text() {
         Some((mark, name, text)) => {
-            let lines = wrap(&text, inner - NAME);
+            let lines = panel::wrap(&text, inner - NAME);
             for (index, line) in lines.iter().enumerate() {
+                let line = [piece(Tone::Plain, line.as_str())];
                 if index == 0 {
-                    ranked.push((
-                        10,
-                        status_row(
-                            mark,
-                            name,
-                            None,
-                            &[piece(Tone::Plain, line.as_str())],
-                            inner,
-                            palette,
-                        ),
-                    ));
+                    ranked.push((10, status_row(mark, name, None, &line, inner, palette)));
                 } else {
                     let rank = match index {
                         1 => 5,
                         2 => 4,
                         _ => 0,
                     };
-                    ranked.push((rank, continued(line, inner, palette)));
+                    ranked.push((rank, continued(&line, inner, palette)));
                 }
             }
         }
@@ -260,26 +212,6 @@ fn status(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
         }
     }
     ranked.into_iter().map(|(_, row)| row).collect()
-}
-
-/// `text` broken into lines `width` columns wide at spaces.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
-    for word in text.split(' ') {
-        let fits = line.chars().count() + 1 + word.chars().count() <= width;
-        if line.is_empty() || fits {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        } else {
-            lines.push(std::mem::take(&mut line));
-            line.push_str(word);
-        }
-    }
-    lines.push(line);
-    lines
 }
 
 /// A trace of `paces`, one cell each.
@@ -313,7 +245,7 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
             return status_row(
                 Mark::Waiting,
                 "frames",
-                Some(graphic),
+                Some(&graphic),
                 &[piece(Tone::Quiet, "no frame was shown")],
                 inner,
                 palette,
@@ -333,14 +265,14 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
             ),
             piece(Tone::Plain, format!("1% low {}", one(low))),
         ];
-        return status_row(mark, "frames", Some(graphic), &text, inner, palette);
+        return status_row(mark, "frames", Some(&graphic), &text, inner, palette);
     }
     let graphic = trace(&frames.trace(cells, view.now), palette);
     if let Some(quiet) = model.quiet(view.now) {
         return status_row(
             Mark::Warning,
             "frames",
-            Some(graphic),
+            Some(&graphic),
             &[piece(Tone::Warning, quiet)],
             inner,
             palette,
@@ -350,7 +282,7 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
         return status_row(
             Mark::Info,
             "frames",
-            Some(graphic),
+            Some(&graphic),
             &[piece(Tone::Quiet, "the window can't be seen: none shown")],
             inner,
             palette,
@@ -366,7 +298,7 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
         return status_row(
             Mark::Waiting,
             "frames",
-            Some(graphic),
+            Some(&graphic),
             &[piece(Tone::Quiet, waiting)],
             inner,
             palette,
@@ -386,7 +318,7 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
         piece(Tone::Quiet, " · "),
         piece(Tone::Plain, format!("frame {} ms", one(time))),
     ];
-    status_row(mark, "frames", Some(graphic), &text, inner, palette)
+    status_row(mark, "frames", Some(&graphic), &text, inner, palette)
 }
 
 /// A gauge's row: its bar filled to its use, or its peak once the run
@@ -401,7 +333,7 @@ fn gauge_row(
 ) -> String {
     let ended = view.model.ending.is_some();
     let bar = panel::bar(gauge.fraction(ended), cells, strain.tone(), view.palette);
-    status_row(strain.mark(), name, Some(bar), text, inner, view.palette)
+    status_row(strain.mark(), name, Some(&bar), text, inner, view.palette)
 }
 
 /// A row with nothing known yet: its waiting mark, an empty bar, and
@@ -411,7 +343,7 @@ fn unknown_row(view: &View<'_>, name: &str, why: &str, (inner, cells): (usize, u
     status_row(
         Mark::Waiting,
         name,
-        Some(bar),
+        Some(&bar),
         &[piece(Tone::Quiet, why)],
         inner,
         view.palette,
@@ -543,7 +475,7 @@ fn pipelines_row(model: &Model, inner: usize, cells: usize, palette: &Palette) -
         return status_row(
             Mark::Waiting,
             "pipelines",
-            Some(bar),
+            Some(&bar),
             &[piece(Tone::Quiet, "none asked for yet")],
             inner,
             palette,
@@ -565,7 +497,7 @@ fn pipelines_row(model: &Model, inner: usize, cells: usize, palette: &Palette) -
         piece(Tone::Quiet, " · "),
         piece(Tone::Plain, waiting),
     ];
-    status_row(mark, "pipelines", Some(bar), &text, inner, palette)
+    status_row(mark, "pipelines", Some(&bar), &text, inner, palette)
 }
 
 /// The streaming row: what the game reads from disk and sends to the
@@ -636,7 +568,8 @@ fn output_row(model: &Model, inner: usize, palette: &Palette) -> String {
     status_row(mark, "output", None, &text, inner, palette)
 }
 
-/// The feed's last `rows` rows, padded with empty ones.
+/// The feed's last `rows` rows, padded with empty ones unless the run
+/// stopped before the game started, when its frame is kept as it is.
 fn feed(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     let model = view.model;
     let shown: Vec<&Row> = model
@@ -651,62 +584,27 @@ fn feed(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     let long = view.now >= HOUR;
     let mut lines: Vec<String> = shown
         .iter()
-        .map(|row| feed_row(row, long, inner, view.palette))
+        .map(|row| {
+            panel::timed_row(
+                row.mark,
+                &panel::feed_clock(row.at, long),
+                &row.text,
+                &row.detail,
+                inner,
+                view.palette,
+            )
+        })
         .collect();
-    while lines.len() < rows {
+    while lines.len() < rows && !model.stopped_early() {
         lines.push(" ".repeat(inner));
     }
     lines
 }
 
-/// A time in the feed: minutes and seconds, or hours too in a run past
-/// its first hour, `long`.
-fn feed_clock(at: Duration, long: bool) -> String {
-    let seconds = at.as_secs();
-    if long {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    } else {
-        format!("{:02}:{:02}", seconds / 60, seconds % 60)
-    }
-}
-
-/// A row of the feed: its mark, its time, its text, and its detail on the
-/// right; times with hours when `long`.
-fn feed_row(row: &Row, long: bool, inner: usize, palette: &Palette) -> String {
-    let clock = feed_clock(row.at, long);
-    let clock_width = clock.chars().count();
-    let left = [
-        piece(row.mark.tone(), row.mark.glyph().to_string()),
-        piece(Tone::Plain, " "),
-        piece(Tone::Quiet, clock),
-        piece(Tone::Plain, "  "),
-    ];
-    let area = inner - 4 - clock_width;
-    let detail = row.detail.chars().count();
-    let room = if detail > 0 && detail + 2 <= area {
-        area - detail - 1
-    } else {
-        area
-    };
-    let text = panel::clip(&row.text, room);
-    let mut pieces = left.to_vec();
-    pieces.push(piece(Tone::Plain, text));
-    let right = if room < area {
-        vec![piece(Tone::Quiet, row.detail.as_str())]
-    } else {
-        Vec::new()
-    };
-    panel::spread(&pieces, &right, inner, palette)
-}
-
 /// The footer: the time elapsed or played, warnings, errors and events
-/// only in the log; on the right, how to close the game or where every
-/// line is.
+/// only in the log; on the right, how to close the game, where every line
+/// is, or, for a run stopped on a console of Ravana's own, that a key
+/// closes the window.
 fn footer(view: &View<'_>, inner: usize) -> String {
     let model = view.model;
     let mut left = match (&model.ending, model.started) {
@@ -722,13 +620,8 @@ fn footer(view: &View<'_>, inner: usize) -> String {
             format!("{} elapsed", panel::clock(view.now, false)),
         )],
     };
-    let counted = |count: u64, one: &str, many: &str| {
-        if count == 1 {
-            format!(" · 1 {one}")
-        } else {
-            format!(" · {} {many}", panel::grouped(count))
-        }
-    };
+    let counted =
+        |count: u64, one: &str, many: &str| format!(" · {}", panel::counted(count, one, many));
     if model.warnings > 0 {
         left.push(piece(
             Tone::Warning,
@@ -749,18 +642,17 @@ fn footer(view: &View<'_>, inner: usize) -> String {
         ));
     }
     let running = model.started.is_some() && model.phase < Phase::Closing;
-    let hint = if model.ending.is_some() {
-        "every line is in the log"
-    } else if running {
-        "Ctrl+C here closes the game and saves"
-    } else {
-        ""
+    let hint = match &model.ending {
+        Some((Ending::Stopped(_), _)) if model.window == Window::Own => crate::stopped::KEY,
+        Some(_) if !model.stopped_early() => "every line is in the log",
+        None if running => "Ctrl+C here closes the game and saves",
+        _ => "",
     };
     panel::spread(&left, &[piece(Tone::Quiet, hint)], inner, view.palette)
 }
 
 /// The compact view: a few plain lines for a console too small for the
-/// panel.
+/// panel; without the frames for a run stopped before the game started.
 fn compact(view: &View<'_>) -> Vec<String> {
     let model = view.model;
     let width = view.columns.saturating_sub(1).max(1);
@@ -768,7 +660,7 @@ fn compact(view: &View<'_>) -> Vec<String> {
     let frames = &model.frames;
     let mut lines = vec![panel::fit(
         &[
-            piece(Tone::Title, format!("RAVANA {}", model.header.version)),
+            piece(Tone::Title, BRAND),
             piece(
                 Tone::Plain,
                 format!(
@@ -781,27 +673,31 @@ fn compact(view: &View<'_>) -> Vec<String> {
         width,
         palette,
     )];
-    let rates = match (frames.rate(), frames.low()) {
-        (Some(rate), Some(low)) if model.ending.is_none() => {
-            format!("frames {rate:.1} fps · 1% low {low:.1}")
-        }
-        _ => match (frames.average(), frames.run_low()) {
-            (Some(average), Some(low)) => format!("frames {average:.1} fps · 1% low {low:.1}"),
-            _ => String::from("frames none yet"),
-        },
-    };
-    let card = model.card.map_or_else(String::new, |card| {
-        format!(
-            " · card {} of {} GiB",
-            panel::gib(card.used),
-            panel::gib(card.limit)
-        )
-    });
-    lines.push(panel::fit(
-        &[piece(Tone::Plain, format!("{rates}{card}"))],
-        width,
-        palette,
-    ));
+    if !model.stopped_early() {
+        let rates = match (frames.rate(), frames.low()) {
+            (Some(rate), Some(low)) if model.ending.is_none() => {
+                format!("frames {rate:.1} fps · 1% low {low:.1}")
+            }
+            _ => match (frames.average(), frames.run_low()) {
+                (Some(average), Some(low)) => {
+                    format!("frames {average:.1} fps · 1% low {low:.1}")
+                }
+                _ => String::from("frames none yet"),
+            },
+        };
+        let card = model.card.map_or_else(String::new, |card| {
+            format!(
+                " · card {} of {} GiB",
+                panel::gib(card.used),
+                panel::gib(card.limit)
+            )
+        });
+        lines.push(panel::fit(
+            &[piece(Tone::Plain, format!("{rates}{card}"))],
+            width,
+            palette,
+        ));
+    }
     let news = match model.ending_text() {
         Some((mark, _, text)) => Some((mark, text)),
         None => model.feed.rows().next_back().map(|row| {
@@ -821,14 +717,16 @@ fn compact(view: &View<'_>) -> Vec<String> {
             palette,
         ));
     }
+    let log = if model.stopped_early() {
+        piece(Tone::Quiet, NO_LOG)
+    } else {
+        piece(
+            Tone::Plain,
+            panel::clip_middle(&model.header.log, width.saturating_sub(4)),
+        )
+    };
     lines.push(panel::fit(
-        &[
-            piece(Tone::Quiet, "log "),
-            piece(
-                Tone::Plain,
-                panel::clip_middle(&model.header.log, width.saturating_sub(4)),
-            ),
-        ],
+        &[piece(Tone::Quiet, "log "), log],
         width,
         palette,
     ));
