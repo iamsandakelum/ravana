@@ -10,6 +10,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -18,6 +19,7 @@ use crate::fence;
 use crate::list::handoff::Run;
 use crate::list::wait::ValueWait;
 use crate::object::Object;
+use crate::output::costs::{self, Cost};
 
 /// Whether queues honour fence waits and memory waits at all.
 static QUEUE_WAIT: Flag = Flag::new("RAVANA_QUEUE_WAIT", Rule::OnUnlessZero);
@@ -66,11 +68,13 @@ impl Drop for FenceHold {
     }
 }
 
-/// One thing a queue holds, its fences referenced while held.
+/// One thing a queue holds, its fences referenced while held; a wait
+/// keeps when it began holding its queue.
 #[derive(Debug)]
 pub enum Held {
-    /// A wait for memory to hold a value that meets it.
-    Memory(ValueWait),
+    /// A wait for memory to hold a value that meets it, and when it began
+    /// holding.
+    Memory(ValueWait, Instant),
     /// PC lists to run in order.
     Run(Run),
     /// A wait for a fence to reach a value.
@@ -79,6 +83,8 @@ pub enum Held {
         fence: FenceHold,
         /// The value.
         value: u64,
+        /// When it began holding.
+        since: Instant,
     },
     /// A signal of a fence to a value.
     Signal {
@@ -94,9 +100,28 @@ impl Held {
     /// or `forced`, anything else at once.
     fn ready(&self, forced: bool) -> bool {
         match self {
-            Self::Wait { fence, value } => forced || unsafe { fence::value(fence.at()) } >= *value,
-            Self::Memory(wait) => forced || wait.met(),
+            Self::Wait { fence, value, .. } => {
+                forced || unsafe { fence::value(fence.at()) } >= *value
+            }
+            Self::Memory(wait, _) => forced || wait.met(),
             Self::Signal { .. } | Self::Run(_) => true,
+        }
+    }
+
+    /// When a wait began holding its queue; none for anything else.
+    fn held_since(&self) -> Option<Instant> {
+        match self {
+            Self::Wait { since, .. } | Self::Memory(_, since) => Some(*since),
+            Self::Signal { .. } | Self::Run(_) => None,
+        }
+    }
+
+    /// Notes that a wait holds its queue from `now`, as it comes first in
+    /// it.
+    fn holds_from(&mut self, now: Instant) {
+        match self {
+            Self::Wait { since, .. } | Self::Memory(_, since) => *since = now,
+            Self::Signal { .. } | Self::Run(_) => {}
         }
     }
 
@@ -110,7 +135,7 @@ impl Held {
                     run.run(host);
                 }
             }
-            Self::Wait { .. } | Self::Memory(_) => {}
+            Self::Wait { .. } | Self::Memory(..) => {}
         }
     }
 }
@@ -125,7 +150,13 @@ pub unsafe fn wait(fence: *mut c_void, value: u64) -> Held {
     Held::Wait {
         fence: unsafe { FenceHold::take(fence) },
         value,
+        since: Instant::now(),
     }
+}
+
+/// A wait for memory to hold a value that meets `wait`, holding from now.
+pub fn memory(wait: ValueWait) -> Held {
+    Held::Memory(wait, Instant::now())
 }
 
 /// A signal of the fence at `fence` to `value`, the fence referenced while
@@ -187,14 +218,11 @@ pub fn release(forced: bool) {
             let queue =
                 unsafe { Object::<Queue>::state(std::ptr::with_exposed_provenance(address)) };
             let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
-            while held.first().is_some_and(|item| item.ready(forced)) {
-                let item = held.remove(0);
-                if forced && !item.ready(false) {
-                    forced_past(&item);
-                }
-                item.finish();
-                moved = true;
+            let (any, waited) = let_go(&mut held, forced);
+            if !waited.is_zero() {
+                costs::add(Cost::SignalHold, waited, 0);
             }
+            moved |= any;
             if held.is_empty() {
                 waiting().retain(|&waiter| waiter != address);
             }
@@ -203,6 +231,30 @@ pub fn release(forced: bool) {
             return;
         }
     }
+}
+
+/// Lets go of what a queue holds, `held`, in order, as far as its first
+/// wait not met unless `forced`: whether anything went, and how long the
+/// first item that went had held the queue, when it was a wait. A wait
+/// left first holds from now, as what held it before went.
+fn let_go(held: &mut Vec<Held>, forced: bool) -> (bool, Duration) {
+    let mut waited = Duration::ZERO;
+    let mut went = false;
+    while held.first().is_some_and(|item| item.ready(forced)) {
+        let item = held.remove(0);
+        if forced && !item.ready(false) {
+            forced_past(&item);
+        }
+        if !went && let Some(since) = item.held_since() {
+            waited = since.elapsed();
+        }
+        item.finish();
+        went = true;
+    }
+    if went && let Some(first) = held.first_mut() {
+        first.holds_from(Instant::now());
+    }
+    (went, waited)
 }
 
 /// Says that the wait `item` was passed by force at a present, the first
@@ -214,13 +266,61 @@ fn forced_past(item: &Held) {
         return;
     }
     match item {
-        Held::Wait { fence, value } => {
+        Held::Wait { fence, value, .. } => {
             let reached = unsafe { fence::value(fence.at()) };
             tracing::warn!(target: "d3d12", forced, wanted = value, reached, "a queue's wait for a fence value nobody has signalled was passed by force at a present");
         }
-        Held::Memory(_) => {
+        Held::Memory(..) => {
             tracing::warn!(target: "d3d12", forced, "a queue's wait for a value in memory was passed by force at a present");
         }
         Held::Run(_) | Held::Signal { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{Held, let_go};
+    use crate::list::wait::ValueWait;
+
+    /// A wait for `value` to hold 5, holding since `since`.
+    fn waiting(value: &u64, since: Instant) -> Held {
+        let address = u64::try_from(std::ptr::from_ref(value).expose_provenance()).unwrap();
+        Held::Memory(
+            ValueWait {
+                address,
+                compare: 3,
+                reference: 5,
+                wide: true,
+            },
+            since,
+        )
+    }
+
+    /// Slice 5's held signals: a wait met after holding its queue 40 ms
+    /// counts those 40 ms; a wait behind it, met in the same pass, counts
+    /// nothing, as the first held the queue for it; the wait left first
+    /// holds from now; a pass that lets nothing go counts nothing.
+    #[test]
+    fn held_waits_count_their_time() {
+        ravana_sys::probe::install();
+        let (met, unmet) = (5_u64, 4_u64);
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_millis(40))
+            .unwrap();
+        let mut held = vec![
+            waiting(&met, long_ago),
+            waiting(&met, long_ago),
+            waiting(&unmet, long_ago),
+        ];
+        let (went, waited) = let_go(&mut held, false);
+        assert!(went);
+        assert!(waited >= Duration::from_millis(40), "{waited:?}");
+        assert_eq!(held.len(), 1);
+        let since = held[0].held_since().unwrap();
+        assert!(since.elapsed() < Duration::from_millis(40));
+        assert_eq!(let_go(&mut held, false), (false, Duration::ZERO));
+        assert_eq!(held.len(), 1);
     }
 }
