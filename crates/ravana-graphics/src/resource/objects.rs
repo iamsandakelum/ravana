@@ -364,13 +364,12 @@ pub unsafe fn description_at(address: usize) -> Option<ResourceDescription> {
 /// # Safety
 ///
 /// `out` is null or room for a description; `this` is a live heap.
-unsafe extern "system" fn heap_description(
-    out: *mut HeapDescription,
-    this: *mut c_void,
-) -> *mut HeapDescription {
+unsafe extern "system" fn heap_description(first: *mut c_void, second: *mut c_void) -> *mut c_void {
+    let (out, this) = object::room_and_object(first, second, &[&HEAP_TABLE], "ID3D12Heap::GetDesc");
     if !out.is_null() {
         let heap = unsafe { Object::<Heap>::state(this) };
-        unsafe { out.write_unaligned(heap.description) };
+        let room = out.cast::<HeapDescription>();
+        unsafe { room.write_unaligned(heap.description) };
     }
     out
 }
@@ -671,12 +670,15 @@ extern "system" fn unmap(_this: *mut c_void) {}
 ///
 /// `out` is null or room for a description; `this` is a live resource.
 unsafe extern "system" fn resource_description(
-    out: *mut ResourceDescription,
-    this: *mut c_void,
-) -> *mut ResourceDescription {
+    first: *mut c_void,
+    second: *mut c_void,
+) -> *mut c_void {
+    let (out, this) =
+        object::room_and_object(first, second, &[&RESOURCE_TABLE], "ID3D12Resource::GetDesc");
     if !out.is_null() {
         let resource = unsafe { Object::<Resource>::state(this) };
-        unsafe { out.write_unaligned(resource.description) };
+        let room = out.cast::<ResourceDescription>();
+        unsafe { room.write_unaligned(resource.description) };
     }
     out
 }
