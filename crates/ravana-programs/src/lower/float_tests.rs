@@ -17,7 +17,9 @@ use super::checks::{
     Want, among, check_all, check_folded, extreme, floats, half_toward_zero, host, is_nan, medians,
     narrow, program, turned,
 };
-use crate::encode::{Random, SDWA, int, sdwa, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three};
+use crate::encode::{
+    Random, SDWA, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vopc,
+};
 
 /// The first VGPR of those a case writes and does not store.
 const SCRATCH: u32 = 12;
@@ -1284,4 +1286,90 @@ fn refuses_float_forms_it_does_not_take() {
         let refusal = lowered(&program(&body), false).unwrap_err();
         assert_eq!(refusal.reason, reason, "{body:x?}");
     }
+}
+
+/// The SGPR EXEC is saved in around a narrowing.
+const SAVED_EXEC: u32 = 28;
+
+/// The SGPR code of `exec_lo`.
+const EXEC_LO: u32 = 126;
+
+/// Each `select` of dwords in the listing `text` that a later line turns
+/// into a float: a guarded float result chosen as a dword and read back as
+/// a float.
+fn dword_choices_read_as_floats(text: &str) -> Vec<String> {
+    let chosen: Vec<&str> = text
+        .lines()
+        .filter_map(|line| {
+            let (name, right) = line.trim_start().split_once(" = ")?;
+            (right.starts_with("select i1 ") && right.contains(", i32 ")).then_some(name)
+        })
+        .collect();
+    text.lines()
+        .filter(|line| {
+            chosen
+                .iter()
+                .any(|name| line.contains(&format!("bitcast i32 {name} to float")))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Spec 11 3.5.3, a guarded float result: under the guard `v_cmpx` makes,
+/// a chain of float operations, each reading the one before, writes only
+/// the lanes the compare holds in, the others keeping the fourth dword;
+/// each result is chosen between floats, so no chosen dword is read back as
+/// a float. Run, and read in the SDK compiler's listing where it is there.
+#[test]
+fn guarded_floats_are_chosen_as_floats() {
+    let body = vec![
+        sop1("s_mov_b32", SAVED_EXEC, EXEC_LO),
+        vopc("v_cmpx_lt_f32", A, LOADED + 1),
+        vop2("v_add_f32", STORED, A, LOADED + 1),
+        vop2("v_mul_f32", STORED, vgpr(STORED), LOADED),
+        vop2("v_sub_f32", STORED + 1, vgpr(STORED), LOADED + 1),
+        vop2("v_add_f32", STORED + 2, vgpr(STORED + 1), LOADED),
+        sop1("s_mov_b32", EXEC_LO, SAVED_EXEC),
+    ];
+    let values = [1.5_f32, -2.25, 3.0, 0.5, -0.0, 7.0, 100.0, -3.5];
+    let lanes = values
+        .iter()
+        .flat_map(|&a| values.iter().map(move |&b| floats([a, b, 9.0, -11.5])))
+        .collect();
+    let case = Case::dwords(
+        "guarded float chain",
+        body.clone(),
+        lanes,
+        |[a, b, _, d]| {
+            let [x, y] = [a, b].map(f32::from_bits);
+            if x < y {
+                let product = (x + y) * x;
+                let difference = product - y;
+                [
+                    Want::Bits(product.to_bits()),
+                    Want::Bits(difference.to_bits()),
+                    Want::Bits((difference + x).to_bits()),
+                    Want::Bits(d),
+                ]
+            } else {
+                [Want::Bits(d); 4]
+            }
+        },
+    );
+    check_all(&[case]);
+    let Some(compiler) = ravana_d3d::pc_compiler() else {
+        return;
+    };
+    let output = lowered(&program(&body), false).unwrap();
+    let file = std::env::temp_dir().join(format!("ravana-guarded-{}.dxil", std::process::id()));
+    std::fs::write(&file, &output.finished.container).unwrap();
+    let listed = std::process::Command::new(compiler)
+        .arg("-dumpbin")
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(text.contains("select i1 "), "{text}");
+    assert!(dword_choices_read_as_floats(&text).is_empty(), "{text}");
 }
