@@ -368,9 +368,9 @@ they came late (`┴`, `┸`) or stopped (`╂`), beside the frame rate, the 1% 
 it are the memory the game holds against the PC's, the graphics card's memory
 against the budget Windows grants it and the PC's commit against its limit,
 each marked `!` when it runs short; then pipelines, streaming, and where frames
-and sound go. The feed tells in plain words what happened and when. Every
-other line goes to the log named at the top, and `--verbose` shows them above
-the panel. When the game ends, the panel stays as the run's summary: average
+and sound go. The feed tells in plain words what happened and when.
+Warnings and errors show above the panel as they come; every line goes to the
+log named at the top, and `--verbose` shows all of them above the panel. When the game ends, the panel stays as the run's summary: average
 frame rate and 1% low, the peak of each memory row, and how it ended, in plain
 words even after a crash. Run from a script, or with `--plain`, Ravana prints
 the log's lines in the window instead, under a banner, as it always has.
@@ -389,7 +389,7 @@ move on.
 
 | Command | What it does |
 |---|---|
-| `ravana run [--no-warm] [--verbose] [--plain]` | Starts the game with Ravana underneath, as `ravana` with no command does, with its live panel in the window and the full log saved to a file. Pipelines not yet built on this PC are built first; `--no-warm` starts at once and leaves them to be built while the game plays. `--verbose` shows the log's lines above the panel, `--plain` shows them instead of it |
+| `ravana run [--no-warm] [--verbose] [--plain]` | Starts the game with Ravana underneath, as `ravana` with no command does, with its live panel in the window and the full log saved to a file. Pipelines not yet built on this PC are built first; `--no-warm` starts at once and leaves them to be built while the game plays. warnings and errors show above the panel, `--verbose` shows every line of the log there, `--plain` shows them instead of it |
 | `ravana warm [--all] [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Translates every shader the game ships and builds ahead of play the pipelines earlier play drew with or waited for, with a live panel, and picks up where an earlier one stopped. `--all` builds every pipeline the game has instead, which takes hours. `--jobs` sets how many build at once. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
