@@ -114,10 +114,27 @@ pub fn translator() -> Option<&'static Translator> {
 }
 
 /// Ravana's cache folder, made when missing, found once; none when the
-/// settings do not read or the folder is refused, said once.
+/// settings do not read or the folder is refused, said once. This crate's
+/// own tests keep a cache of their own under the temporary folder, so they
+/// never write the translations, pipeline library, play history or book
+/// of the user's home.
 pub fn cache_root() -> Option<PathBuf> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    ROOT.get_or_init(find_cache_root).clone()
+    ROOT.get_or_init(|| {
+        if cfg!(test) {
+            tests_root()
+        } else {
+            find_cache_root()
+        }
+    })
+    .clone()
+}
+
+/// The cache this crate's tests keep under the temporary folder, made when
+/// missing.
+fn tests_root() -> Option<PathBuf> {
+    let root = std::env::temp_dir().join("ravana-graphics-tests");
+    std::fs::create_dir_all(&root).ok().map(|()| root)
 }
 
 /// Ravana's cache folder, made when missing; none when the settings do
@@ -277,7 +294,7 @@ mod tests {
 
     use ravana_programs::lower::options::HostFacts;
 
-    use super::Translator;
+    use super::{Translator, cache_root};
 
     /// A folder of this test's own under the system's temporary folder.
     fn folder(name: &str) -> std::path::PathBuf {
@@ -289,6 +306,15 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&path);
         path
+    }
+
+    /// The crate's tests keep their cache under the temporary folder, never
+    /// in the user's home.
+    #[test]
+    fn tests_keep_a_cache_of_their_own() {
+        let root = cache_root().unwrap();
+        assert!(root.starts_with(std::env::temp_dir()));
+        assert!(root.is_dir());
     }
 
     /// Spec 09 case 26: a refused container's reason comes back the same
