@@ -138,7 +138,16 @@ impl Outcome {
         let ready = progress::grouped(self.before + self.built + self.refused);
         let total = progress::grouped(self.total);
         if !self.started {
-            return format!("Pipelines: {ready} of {total} ready for this game, driver and card.");
+            let mut summary =
+                format!("Pipelines: {ready} of {total} ready for this game, driver and card.");
+            if self.set_aside > 0 {
+                let _ = write!(
+                    summary,
+                    " {} were set aside earlier when their build process failed; `ravana warm --again` builds them again.",
+                    progress::grouped(self.set_aside)
+                );
+            }
+            return summary;
         }
         let mut summary = format!(
             "Pipelines: {} built, {} refused, {} set aside in {}; {ready} of {total} ready.",
@@ -422,6 +431,9 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
             return Ok(Outcome {
                 total: total as u64,
                 before: (0..total).filter(|record| done.contains(record)).count() as u64,
+                set_aside: (0..total)
+                    .filter(|record| !done.contains(record) && bad.contains(record))
+                    .count() as u64,
                 ..Outcome::default()
             });
         }
@@ -1460,6 +1472,16 @@ mod tests {
         assert_eq!(
             idle.summary(),
             "Pipelines: 10 of 10 ready for this game, driver and card."
+        );
+        let stuck = Outcome {
+            total: 10,
+            before: 4,
+            set_aside: 6,
+            ..Outcome::default()
+        };
+        assert_eq!(
+            stuck.summary(),
+            "Pipelines: 4 of 10 ready for this game, driver and card. 6 were set aside earlier when their build process failed; `ravana warm --again` builds them again."
         );
     }
 }
