@@ -6,6 +6,7 @@
 use super::copy_slots::{pattern, read_back, release, title_texture};
 use super::rounds::heap;
 use crate::descriptor::heap::DescriptorHeap;
+use crate::descriptor::pc::SHADER_READ;
 use crate::descriptor::write::shader_resource;
 use crate::draw::bake::{MOST_SOURCES, Shape, bring_up, is_bake, record_bytes, sources};
 use crate::list::handoff::{Run, Side};
@@ -78,9 +79,10 @@ fn records_by_constants() {
 }
 
 /// On the card: a bake's sources are made on the card through the view
-/// heap, a texture's slot showing it, and the texture asked to be brought
-/// up from title memory, which the list's lead-in does before the list
-/// runs; a slot holding no texture view asks for nothing.
+/// heap, a texture's slot showing it, and made readable by the list: the
+/// texture brought up from title memory by the list's lead-in before the
+/// list runs and left in the shader-read states; a slot holding no view
+/// shows nothing.
 #[test]
 fn sources_come_up_from_title_memory() {
     let _turn = super::host::CARD
@@ -101,8 +103,8 @@ fn sources_come_up_from_title_memory() {
     let slot = title.handle(9).unwrap();
     unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), slot) };
     let mut list = HostList::fresh(host).unwrap();
-    let asked = bring_up(host, &mut list, views.expose_provenance(), &[9, 12]);
-    assert_eq!(asked, 1);
+    let brought = bring_up(host, &mut list, views.expose_provenance(), &[9, 12]);
+    assert_eq!(brought, 2);
     assert!(card.shows(9) && !card.shows(12));
     assert!(list.close().is_ok());
     let run = Run {
@@ -114,6 +116,7 @@ fn sources_come_up_from_title_memory() {
     };
     run.run(host);
     let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
+    assert_eq!(copy.state(), SHADER_READ);
     assert_eq!(read_back(host, &copy), rows);
     drop(copy);
     assert_eq!((release(views), release(texture)), (0, 0));

@@ -31,7 +31,6 @@ use crate::list::host::HostList;
 use crate::list::state::{DrawState, Root};
 use crate::object::Object;
 use crate::pipeline::host_build::HostPipeline;
-use crate::resource::copies;
 use crate::resource::objects::{buffer_memory_at, description_at};
 use ravana_programs::native::ResourceKind;
 
@@ -101,11 +100,8 @@ static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Bake draws met.
 static BAKES: AtomicU64 = AtomicU64::new(0);
 
-/// Sources asked for, and those whose upload was asked.
+/// Sources brought up.
 static SOURCES: AtomicU64 = AtomicU64::new(0);
-
-/// Sources whose upload was asked.
-static UPLOADS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the early pass waiting for the heap texture pass was said.
 static EARLY_SAID: AtomicBool = AtomicBool::new(false);
@@ -142,8 +138,17 @@ pub fn is_bake<'a>(shaders: impl IntoIterator<Item = &'a str>, shape: &Shape) ->
             .is_some_and(|(width, height)| width == u64::from(height) && width >= BAKE_SIDE)
 }
 
-/// The shape of the targets `state` binds.
+/// The shape of the targets `state` binds, their sizes read only when the
+/// shape could make a bake, with no depth and at least four targets, so
+/// other draws pay for nothing but the look at their shaders.
 fn shape_of(state: &DrawState) -> Shape {
+    let depth = state.depth != 0;
+    if depth || state.targets.len() < BAKE_TARGETS {
+        return Shape {
+            depth,
+            targets: Vec::new(),
+        };
+    }
     let size = |handle: usize| {
         let record = unsafe { target_record(handle, TARGET_TAG) }?;
         let resource = usize::try_from(record.resource).ok()?;
@@ -151,7 +156,7 @@ fn shape_of(state: &DrawState) -> Shape {
         Some((description.width, description.height))
     };
     Shape {
-        depth: state.depth != 0,
+        depth,
         targets: state.targets.iter().map(|&handle| size(handle)).collect(),
     }
 }
@@ -296,42 +301,41 @@ fn candidate_words(ahead: &Ahead<'_>) -> Vec<u32> {
     words
 }
 
-/// Whether slot `slot` of the title view heap `heap` holds a view of a
-/// texture object.
+/// Whether slot `slot` of the title view heap `heap` holds a shader view
+/// of a texture: of a texture object, or of a texture placed in title
+/// memory.
 fn holds_texture(heap: &DescriptorHeap, slot: u32) -> bool {
-    texture_in(heap, slot).is_some()
-}
-
-/// The texture object slot `slot` of `heap` holds a view of, when it does.
-fn texture_in(heap: &DescriptorHeap, slot: u32) -> Option<usize> {
-    let handle = heap.handle(slot)?;
-    let TitleView::Resource { resource, .. } = (unsafe { view_at(handle) })? else {
-        return None;
+    let Some(handle) = heap.handle(slot) else {
+        return false;
     };
-    let description = unsafe { description_at(resource) }?;
-    (description.dimension != 1).then_some(resource)
+    match unsafe { view_at(handle) } {
+        Some(TitleView::Resource { resource, .. }) => unsafe { description_at(resource) }
+            .is_some_and(|description| description.dimension != 1),
+        Some(TitleView::Placed {
+            unordered: false,
+            resource,
+            ..
+        }) => resource[0] != 1,
+        _ => false,
+    }
 }
 
 /// Brings up the sources `slots` of the title view heap at `view_heap`
 /// for a bake recorded into `list` on `host`: each slot made on the card
-/// for a draw, which makes its texture's copy, and its texture asked to
-/// be uploaded from title memory in the list's lead-in. The uploads asked.
+/// for a draw, which makes its texture's copy, and made readable by the
+/// list, its texture asked to be uploaded from title memory in the list's
+/// lead-in and wanted in the shader-read states. The slots brought up.
 pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32]) -> usize {
     let object = std::ptr::with_exposed_provenance::<c_void>(view_heap);
     let heap = unsafe { Object::<DescriptorHeap>::state(object) };
     let Some(card) = heap.card_side() else {
         return 0;
     };
-    let mut asked = 0;
     for &slot in slots {
         pc::rebuild_slot(host, &card, heap, slot, true);
-        if let Some(texture) = texture_in(heap, slot)
-            && unsafe { copies::ask_upload(list, texture) }
-        {
-            asked += 1;
-        }
+        pc::readable(host, list, heap, slot, false);
     }
-    asked
+    slots.len()
 }
 
 /// The sources of the bake draw `ahead`: the slots of its view heap that
@@ -371,12 +375,11 @@ pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
         return true;
     }
     let slots = bake_sources(ahead);
-    let asked = bring_up(ahead.host, ahead.list, ahead.view_heap, &slots);
+    let brought = bring_up(ahead.host, ahead.list, ahead.view_heap, &slots) as u64;
     let bakes = BAKES.fetch_add(1, Ordering::Relaxed) + 1;
-    let sources = SOURCES.fetch_add(slots.len() as u64, Ordering::Relaxed) + slots.len() as u64;
-    let uploads = UPLOADS.fetch_add(asked as u64, Ordering::Relaxed) + asked as u64;
+    let sources = SOURCES.fetch_add(brought, Ordering::Relaxed) + brought;
     if bakes.is_power_of_two() {
-        tracing::info!(target: "d3d12", bakes, sources, uploads, "a bake draw's sources are brought up from title memory");
+        tracing::info!(target: "d3d12", bakes, sources, "a bake draw's sources are brought up from title memory");
     }
     true
 }
