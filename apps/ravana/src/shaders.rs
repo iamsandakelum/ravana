@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use ravana_core::Config;
 use ravana_core::logging::banner;
 use ravana_core::progress::{self, Progress, Surface, Unit, bytes, duration, grouped};
+use ravana_programs::dxil::container::Kind;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_shader::archive::{self, Record};
 use ravana_shader::container::{Container, Tag};
@@ -565,39 +566,52 @@ fn keep_container(bytes: &[u8], cache: &Path, ahead: &mut Ahead) {
 /// programs take hundreds of megabytes each in the driver.
 const CHECK_WORKERS: usize = 16;
 
+/// What the pipeline check found, gathered from its threads.
+#[derive(Debug, Default)]
+struct Checked {
+    /// How long the runtime and the driver took to create each pipeline
+    /// built, by the kind of the program it was built of.
+    times: Vec<(Kind, Duration)>,
+    /// The programs whose pipelines were refused, by name, and why.
+    refused: Vec<(String, String)>,
+    /// The programs the validator refused, by name, and why.
+    invalid: Vec<(String, String)>,
+    /// How many programs the validator passed.
+    validated: u64,
+}
+
 /// Validates and builds a pipeline of every program in `kept` on this PC's
 /// graphics card `gpu`, on several threads sharing it, each program alone
 /// with the root signature its binding asks for, a pixel program fed by a
 /// vertex program writing 0 and a vertex or mesh program finished by a
-/// pixel program writing 0; a report of those refused.
+/// pixel program writing 0; a report of the pipelines built and refused,
+/// how long their creation took, in all and by the kind of program, and
+/// the refusals counted by reason.
 fn check_pipelines(gpu: &ravana_d3d::Gpu, kept: &[(String, HostProgram)]) -> String {
     let next = AtomicUsize::new(0);
-    let refused: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    let invalid: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    let validated = AtomicUsize::new(0);
-    let built = AtomicUsize::new(0);
+    let checked = Mutex::new(Checked::default());
     let workers = std::thread::available_parallelism()
         .map_or(4, NonZero::get)
         .div_ceil(2)
         .clamp(1, CHECK_WORKERS);
     let check = || {
         while let Some((name, program)) = kept.get(next.fetch_add(1, Ordering::Relaxed)) {
-            match ravana_d3d::validate_dxil(&program.finished.container) {
-                Some(Ok(())) => {
-                    validated.fetch_add(1, Ordering::Relaxed);
-                }
-                Some(Err(messages)) => invalid
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
+            let validated = ravana_d3d::validate_dxil(&program.finished.container);
+            let built = translation::build(gpu, program);
+            let mut checked = checked.lock().unwrap_or_else(PoisonError::into_inner);
+            match validated {
+                Some(Ok(())) => checked.validated += 1,
+                Some(Err(messages)) => checked
+                    .invalid
                     .push((name.clone(), messages.replace('\n', " "))),
                 None => {}
             }
-            built.fetch_add(1, Ordering::Relaxed);
-            if let Err(error) = translation::build(gpu, program) {
-                refused
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((name.clone(), format!("{error:#}")));
+            match built {
+                Ok(Some(created_in)) => checked.times.push((program.kind, created_in)),
+                Ok(None) => {}
+                Err(error) => checked
+                    .refused
+                    .push((name.clone(), translation::reason(&error))),
             }
         }
     };
@@ -606,44 +620,104 @@ fn check_pipelines(gpu: &ravana_d3d::Gpu, kept: &[(String, HostProgram)]) -> Str
             scope.spawn(check);
         }
     });
-    let mut refused = refused.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let mut invalid = invalid.into_inner().unwrap_or_else(PoisonError::into_inner);
-    refused.sort();
-    invalid.sort();
-    let validated = validated.into_inner() as u64;
-    let built = built.into_inner();
-    let accepted = built - refused.len();
+    let checked = checked.into_inner().unwrap_or_else(PoisonError::into_inner);
     let mut rows = vec![
         (
             "pipelines",
             format!(
-                "{} built · {} refused",
-                grouped(accepted as u64),
-                grouped(refused.len() as u64)
+                "{} built · {} refused · on {workers} threads",
+                grouped(checked.times.len() as u64),
+                grouped(checked.refused.len() as u64)
             ),
         ),
         (
             "validator",
             format!(
                 "{} passed · {} failed",
-                grouped(validated),
-                grouped(invalid.len() as u64)
+                grouped(checked.validated),
+                grouped(checked.invalid.len() as u64)
             ),
         ),
     ];
-    rows.extend(
-        invalid
+    let all = checked.times.iter().map(|&(_, took)| took).collect();
+    rows.extend(spread_of(all).map(|spread| ("created in", spread)));
+    for (kind, label) in [
+        (Kind::Vertex, "vertex"),
+        (Kind::Pixel, "pixel"),
+        (Kind::Mesh, "mesh"),
+        (Kind::Compute, "compute"),
+    ] {
+        let times = checked
+            .times
             .iter()
+            .filter(|&&(of, _)| of == kind)
+            .map(|&(_, took)| took)
+            .collect();
+        rows.extend(spread_of(times).map(|spread| (label, spread)));
+    }
+    rows.extend(
+        by_reason(&checked.invalid)
+            .into_iter()
             .take(LISTED)
-            .map(|(name, error)| ("invalid", format!("{name}: {error}"))),
+            .map(|row| ("invalid", row)),
     );
     rows.extend(
-        refused
-            .iter()
+        by_reason(&checked.refused)
+            .into_iter()
             .take(LISTED)
-            .map(|(name, error)| ("refused", format!("{name}: {error}"))),
+            .map(|row| ("refused", row)),
     );
     banner("Pipeline check", &rows)
+}
+
+/// How many `times` there are, their median, 90th percentile and largest;
+/// none when there are none.
+fn spread_of(mut times: Vec<Duration>) -> Option<String> {
+    times.sort_unstable();
+    let largest = times.last().copied()?;
+    let at = |share: usize| {
+        times
+            .get(times.len() * share / 100)
+            .copied()
+            .unwrap_or(largest)
+    };
+    Some(format!(
+        "{} · median {} · p90 {} · max {}",
+        grouped(times.len() as u64),
+        millis(at(50)),
+        millis(at(90)),
+        millis(largest)
+    ))
+}
+
+/// `value` in milliseconds to a tenth, or in seconds to a hundredth from
+/// a second up.
+fn millis(value: Duration) -> String {
+    let seconds = value.as_secs_f64();
+    if seconds >= 1.0 {
+        format!("{seconds:.2} s")
+    } else {
+        format!("{:.1} ms", seconds * 1000.0)
+    }
+}
+
+/// The reasons of `failures`, each with how many programs gave it and the
+/// first of them by name, the commonest first.
+fn by_reason(failures: &[(String, String)]) -> Vec<String> {
+    let mut reasons: BTreeMap<&str, (u64, &str)> = BTreeMap::new();
+    for (name, reason) in failures {
+        let entry = reasons.entry(reason.as_str()).or_insert((0, name.as_str()));
+        entry.0 += 1;
+        entry.1 = entry.1.min(name.as_str());
+    }
+    let mut rows: Vec<(u64, &str, &str)> = reasons
+        .into_iter()
+        .map(|(reason, (count, first))| (count, reason, first))
+        .collect();
+    rows.sort_by_key(|&(count, reason, _)| (Reverse(count), reason));
+    rows.into_iter()
+        .map(|(count, reason, first)| format!("{} × {reason} · {first}", grouped(count)))
+        .collect()
 }
 
 /// The census as text.
@@ -1224,8 +1298,17 @@ fn translated(
         let built = translation::build(gpu, &program);
         let took = started.elapsed().as_secs_f64();
         let _ = match built {
-            Ok(()) => writeln!(out, "  built on the card in {took:.1} s"),
-            Err(error) => writeln!(out, "  the card refused it after {took:.1} s: {error:#}"),
+            Ok(Some(created_in)) => writeln!(
+                out,
+                "  built on the card in {took:.1} s, {} of it creating the pipeline",
+                millis(created_in)
+            ),
+            Ok(None) => writeln!(out, "  not built: a geometry program"),
+            Err(error) => writeln!(
+                out,
+                "  the card refused it after {took:.1} s: {}",
+                translation::reason(&error)
+            ),
         };
     }
     out.push('\n');
