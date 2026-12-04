@@ -29,12 +29,12 @@ fn write_of(backlog: &Backlog, slot: u32) -> u64 {
     backlog.write_of(slot).unwrap()
 }
 
-/// A print of `print` from `memory`.
-fn print(memory: u64, print: u64) -> Print {
+/// A print of `digest` from `memory`.
+fn print(memory: u64, digest: u64) -> Print {
     Print {
         memory,
         bytes: 0x1_0000,
-        print,
+        digest,
         looks: 2,
         uploaded: 7,
     }
@@ -86,7 +86,7 @@ fn check(backlog: &mut Backlog, frame: u64) {
             backlog
                 .prints
                 .get(&entry.slot)
-                .is_some_and(|print| print.print != 0)
+                .is_some_and(|print| print.digest != 0)
         );
         assert_eq!(
             entry.flags & PARTLY != 0,
@@ -329,7 +329,7 @@ fn tells_in_batches() {
     assert_eq!(known(&one), known(&all));
     assert!(one.queued(7));
     assert_eq!(one.mapped(1), Some(1));
-    assert_eq!(one.print(2).map(|print| print.print), Some(5));
+    assert_eq!(one.print(2).map(|print| print.digest), Some(5));
     check(&mut one, 9);
 }
 
@@ -462,15 +462,15 @@ fn next(seed: &mut u64) -> u64 {
 /// backlogs.
 #[test]
 fn serves_at_every_limit() {
-    let mut seed = 41;
+    let mut random = 41;
     for kind in 0..3 {
         let mut backlog = backlog();
         for slot in 0..40 {
-            backlog.write(slot, next(&mut seed) % 5, 0, false);
+            backlog.write(slot, next(&mut random) % 5, 0, false);
         }
         for slot in 0..40 {
             let looked = match kind {
-                0 => next(&mut seed) % 3 == 0,
+                0 => next(&mut random).is_multiple_of(3),
                 1 => false,
                 _ => true,
             };
@@ -513,17 +513,17 @@ fn batches_changes() {
     );
     let batched = Mutex::new(backlog());
     let mut plain = backlog();
-    let mut seed = 42;
+    let mut random = 42;
     {
         let mut batch = Batch::new(&batched);
         for frame in 0..100 {
-            let slot = u32::try_from(next(&mut seed) % 24).unwrap();
-            if next(&mut seed) % 3 == 0 {
+            let slot = u32::try_from(next(&mut random) % 24).unwrap();
+            if next(&mut random).is_multiple_of(3) {
                 let write = plain.write_of(slot).unwrap_or(1);
                 plain.remove_if(slot, write);
                 batch.remove_if(slot, write);
             } else {
-                let seen = next(&mut seed) % 4 == 0;
+                let seen = next(&mut random).is_multiple_of(4);
                 plain.write(slot, frame, frame % 7, seen);
                 batch.write(slot, frame, frame % 7, seen);
             }

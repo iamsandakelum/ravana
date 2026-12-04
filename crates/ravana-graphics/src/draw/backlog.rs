@@ -63,7 +63,7 @@ pub struct Print {
     /// Its bytes.
     pub bytes: u64,
     /// Its fingerprint; 0 keeps none.
-    pub print: u64,
+    pub digest: u64,
     /// The looks that found it unchanged.
     pub looks: u32,
     /// The frame it was uploaded.
@@ -431,13 +431,13 @@ impl Backlog {
                 entry.due = due;
                 entry.looks = 1;
                 entry.flags &= !PARTLY;
-                if print.print == 0 {
+                if print.digest == 0 {
                     entry.flags &= !FINGERPRINTED;
                 } else {
                     entry.flags |= FINGERPRINTED;
                 }
                 self.partly.remove(&slot);
-                if print.print == 0 {
+                if print.digest == 0 {
                     self.prints.remove(&slot);
                 } else {
                     self.prints.insert(slot, print);
@@ -575,7 +575,7 @@ pub fn serve(scan: Scan, most: usize) -> Vec<Due> {
         mut fresh,
         ..
     } = scan;
-    looked.sort_unstable_by(|a, b| b.write.cmp(&a.write));
+    looked.sort_unstable_by_key(|due| std::cmp::Reverse(due.write));
     looked.truncate(most);
     let room = (most - looked.len()).min(fresh.len());
     fresh.sort_unstable_by_key(|due| due.write);

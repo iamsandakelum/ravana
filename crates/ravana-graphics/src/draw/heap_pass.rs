@@ -296,13 +296,11 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) {
         .collect();
     let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
     for (slot, range) in found {
-        match range {
-            Some(range) if buffers.all.contains(&slot) => {
-                buffers.ranges.insert(slot, range);
-            }
-            _ => {
-                buffers.ranges.remove(&slot);
-            }
+        let kept = range.filter(|_| buffers.all.contains(&slot));
+        if let Some(range) = kept {
+            buffers.ranges.insert(slot, range);
+        } else {
+            buffers.ranges.remove(&slot);
         }
     }
     let mut spans: HashMap<u64, Range> = HashMap::new();
@@ -371,7 +369,7 @@ pub struct Served {
     /// Whether it ran.
     pub ran: bool,
     /// Whether it served every due slot.
-    pub all_served: bool,
+    pub complete: bool,
     /// The bytes of the textures it asked uploads of.
     pub bytes: u64,
 }
@@ -420,13 +418,13 @@ pub unsafe fn texture_pass(
     let deadline = Instant::now() + Duration::from_millis(u64::from(budget.milliseconds));
     let mut served = Served {
         ran: true,
-        all_served: true,
+        complete: true,
         bytes: 0,
     };
     let mut told = Vec::with_capacity(due.len());
     for slot in &due {
         if served.bytes >= budget.bytes || Instant::now() >= deadline {
-            served.all_served = false;
+            served.complete = false;
             break;
         }
         let view = title
@@ -451,7 +449,7 @@ pub unsafe fn texture_pass(
             .map_or(Verdict::Finished, |&wait| Verdict::Fingerprinted {
                 due: frame + wait,
                 print: Print {
-                    print: 1,
+                    digest: 1,
                     looks: looks + 1,
                     uploaded: frame,
                     ..Print::default()

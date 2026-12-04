@@ -209,8 +209,7 @@ impl Footprints {
     pub fn slots_at(&self, start: u64) -> Vec<u32> {
         self.spans
             .get(&start)
-            .map(|span| span.slots.iter().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|span| span.slots.iter().copied().collect())
     }
 
     /// The lowest first level a slot viewing the texture at `start`
