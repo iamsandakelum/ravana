@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod console;
+pub mod display;
 mod error;
 pub mod graphics;
 pub mod guard;
@@ -11,6 +12,7 @@ pub mod output;
 pub mod panel;
 pub mod progress;
 pub mod relay;
+pub mod settings;
 pub mod sheet;
 pub mod stats;
 pub mod switches;

@@ -515,6 +515,9 @@ mod tests {
             console: Console::default(),
             output: Output::default(),
             graphics: ravana_core::graphics::Graphics::default(),
+            display: ravana_core::display::DisplayMode::default(),
+            frame_rate: ravana_core::display::FrameRate::default(),
+            warm: true,
         }
     }
 
