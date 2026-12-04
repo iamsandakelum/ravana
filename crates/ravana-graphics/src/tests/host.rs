@@ -727,3 +727,94 @@ fn the_host_device_hashes_pieces_as_the_processor_does() {
         );
     }
 }
+
+/// Spec 01 3.11 and 3.12 for copies with card sides, on the card: a
+/// declared range is hashed before the lists; a "shader" write to the
+/// card side and a title write beside it in the same piece meet after the
+/// lists, the piece is flagged and fetched, and title memory takes the
+/// card's bytes where the card changed them and keeps its own elsewhere.
+#[test]
+fn the_host_device_writes_back_what_shaders_wrote() {
+    use crate::memory::factory::{Kind, make};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 16_usize << 20;
+    let mut title = vec![0x11_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0003_usize;
+    crate::memory::table::register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    let Some(card) = copy.card() else {
+        crate::memory::table::unregister(start, object);
+        return;
+    };
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    let offset = 3_u64 << 20;
+    crate::memory::back::declare(&copy, start + offset, 128 << 10);
+    let plan = crate::memory::back::before(host);
+    assert!(copy.hash_buffer_made().is_some());
+    let Some(upload) = make(host, Kind::Upload, 16) else {
+        panic!("no upload buffer");
+    };
+    let written = [0xC4_u8; 16];
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { at.copy_from_nonoverlapping(written.as_ptr(), 16) };
+    run_on_card(host, |list| unsafe {
+        list.CopyBufferRegion(&card.card.resource, offset + 1000, &upload.resource, 0, 16);
+    });
+    let near = usize::try_from(offset).unwrap_or(0) + 5000;
+    title[near] = 0x77;
+    crate::memory::back::after(host, &plan);
+    let place = usize::try_from(offset).unwrap_or(0) + 1000;
+    assert_eq!(title[place..place + 16], written);
+    assert_eq!(
+        (title[place - 1], title[place + 16], title[near]),
+        (0x11, 0x11, 0x77)
+    );
+    assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
+    crate::memory::table::unregister(start, object);
+}
+
+/// Spec 01 3.11 and 3.12 for a copy without a card side, on the card's
+/// device: a declared range is snapshotted before the lists; a "shader"
+/// write to the copy and a title write beside it meet after them, and
+/// title memory takes the shader's bytes and keeps its own.
+#[test]
+fn the_host_device_writes_back_copies_without_card_sides() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 256_usize << 10;
+    let mut title = vec![0x22_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0004_usize;
+    crate::memory::table::register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    if copy.card().is_some() {
+        crate::memory::table::unregister(start, object);
+        return;
+    }
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    crate::memory::back::declare(&copy, start + 70_000, 4_000);
+    let plan = crate::memory::back::before(host);
+    let shader = std::ptr::with_exposed_provenance_mut::<u8>(copy.buffer().cpu + 71_000);
+    unsafe { shader.write_bytes(0xD5, 8) };
+    title[72_000] = 0x99;
+    crate::memory::back::after(host, &plan);
+    assert_eq!(title[71_000..71_008], [0xD5; 8]);
+    assert_eq!(
+        (title[70_999], title[71_008], title[72_000]),
+        (0x22, 0x22, 0x99)
+    );
+    assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
+    crate::memory::table::unregister(start, object);
+}

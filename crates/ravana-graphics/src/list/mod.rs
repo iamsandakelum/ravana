@@ -11,5 +11,6 @@ pub mod methods;
 pub mod object;
 pub mod query;
 pub mod record;
+pub mod state;
 pub mod upload;
 pub mod wait;

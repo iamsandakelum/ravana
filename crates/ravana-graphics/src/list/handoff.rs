@@ -42,11 +42,14 @@ impl Run {
         self.order.is_empty()
     }
 
-    /// Runs the lists in order on `host`'s queue and waits for them; then
-    /// each does the writes it deferred, gives its upload memory back and
-    /// goes to the pool. A signal or event the card refuses is logged and
-    /// the submission goes on, as nothing waits for it then.
+    /// Runs the lists in order on `host`'s queue and waits for them, the
+    /// copies' changes sent before them and what shaders wrote brought
+    /// back after them; then each does the writes it deferred, gives its
+    /// upload memory back and goes to the pool. A signal or event the card
+    /// refuses is logged and the submission goes on, as nothing waits for
+    /// it then.
     pub fn run(self, host: &Host) {
+        let plan = crate::memory::back::before(host);
         let lists: Vec<_> = self
             .order
             .iter()
@@ -56,6 +59,7 @@ impl Run {
         if let Err(error) = host.run_now(&lists) {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");
         }
+        crate::memory::back::after(host, &plan);
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {
                 side.host.finish();

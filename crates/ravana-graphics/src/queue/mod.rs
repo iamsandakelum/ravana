@@ -381,8 +381,7 @@ static CUT_SUBMISSIONS_LOGGED: AtomicU32 = AtomicU32::new(0);
 const CUT_SUBMISSIONS_TOLD: u32 = 8;
 
 /// `ExecuteCommandLists(count, lists)`, with the line off and lists cut at
-/// their waits: what changed on copies' PC sides is sent to their card
-/// sides first; when the queue holds nothing, the lists before the first
+/// their waits: when the queue holds nothing, the lists before the first
 /// one cut at a wait run at once and are waited for; the rest go behind
 /// what the queue holds, part by part, each part behind its waits, and the
 /// queues release what they hold. Without a host device nothing runs, said
@@ -402,7 +401,6 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
         }
         return;
     };
-    crate::memory::card::send(host);
     let length = usize::try_from(count).unwrap_or(0);
     let pointers = unsafe { std::slice::from_raw_parts(lists, length) };
     let titles: Vec<&List> = pointers

@@ -66,6 +66,9 @@ static REFUSED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The limits, decided once.
 static LIMITS: OnceLock<Limits> = OnceLock::new();
 
+/// A copy and offset ranges of it.
+pub type Ranges = (Arc<Copy>, Vec<(u64, u64)>);
+
 /// Copies whose card sides have changes to send; one may be here twice.
 static TOUCHED: Mutex<Vec<Weak<Copy>>> = Mutex::new(Vec::new());
 
@@ -306,18 +309,18 @@ pub fn totals() -> (u64, u64, u64, u64) {
 /// sides, before a submission's lists: one copy of the buffer per run on a
 /// PC list of its own, run on the card and waited for; a copy sent for the
 /// first time is shown to the first-show meter. Card buffers stay common,
-/// so the copies need no barrier.
-pub fn send(host: &Host) {
+/// so the copies need no barrier. The copies sent, with their runs.
+pub fn send(host: &Host) -> Vec<Ranges> {
     let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(PoisonError::into_inner));
     if touched.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut copies: Vec<Arc<Copy>> = touched.iter().filter_map(Weak::upgrade).collect();
     copies.sort_by_key(|copy| Arc::as_ptr(copy).addr());
     copies.dedup_by_key(|copy| Arc::as_ptr(copy).addr());
     let Ok(mut list) = HostList::fresh(host) else {
         tracing::warn!(target: "d3d12", "no PC list to send copies to the card with");
-        return;
+        return Vec::new();
     };
     let mut sent = Vec::new();
     for copy in copies {
@@ -334,11 +337,11 @@ pub fn send(host: &Host) {
             let commands = list.list();
             unsafe { commands.CopyBufferRegion(target, from, source, from, length) };
         }
-        sent.push(copy);
+        sent.push((copy, runs));
     }
     if sent.is_empty() {
         list.recycle();
-        return;
+        return sent;
     }
     if let Err(error) = list.close() {
         crate::failure::fail(&format!(
@@ -349,9 +352,10 @@ pub fn send(host: &Host) {
         tracing::warn!(target: "d3d12", %error, "the copies sent to the card were not waited for");
     }
     list.recycle();
-    for copy in sent {
+    for (copy, _) in &sent {
         if copy.first_send() {
             super::meter::shown(copy.serial());
         }
     }
+    sent
 }

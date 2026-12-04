@@ -386,3 +386,42 @@ fn allocator_resets_heaps_and_clears() {
     unsafe { clear(recording, 0x1000, &raw const colour, 0, std::ptr::null()) };
     assert_eq!(release(recording), 0);
 }
+
+/// Spec 06 3.5's binding with values of its own: root parameters grow with
+/// nothing and count rebinds only on change; constants are made at their
+/// offset and count changes of values; vertex buffers clear where no view
+/// is given and ignore slots past 32; a missing index buffer is the zero
+/// view.
+#[test]
+fn draw_state_binding() {
+    use crate::list::state::{DrawState, Root};
+    let mut state = DrawState::default();
+    state.bind_root(false, 3, Root::Table(0x9000));
+    assert_eq!(
+        state.graphics,
+        [Root::None, Root::None, Root::None, Root::Table(0x9000)]
+    );
+    state.bind_root(false, 3, Root::Table(0x9000));
+    assert_eq!(state.rebinds, 1);
+    state.bind_constants(true, 1, 2, &[5, 6]);
+    assert_eq!(state.compute[1], Root::Constants(vec![0, 0, 5, 6]));
+    assert_eq!((state.rebinds, state.constant_changes), (2, 1));
+    state.bind_constants(true, 1, 2, &[5, 6]);
+    assert_eq!(state.constant_changes, 1);
+    state.bind_constants(true, 1, 0, &[9]);
+    assert_eq!(
+        (state.compute[1].clone(), state.constant_changes),
+        (Root::Constants(vec![9, 0, 5, 6]), 2)
+    );
+    let view = [0x1000, 0, 256, 16];
+    state.bind_vertex_buffers(30, &[Some(view), Some(view), Some(view)]);
+    assert_eq!(
+        (state.vertex_buffers[30], state.vertex_buffers[31]),
+        (view, view)
+    );
+    state.bind_vertex_buffers(30, &[None]);
+    assert_eq!(state.vertex_buffers[30], [0; 4]);
+    state.bind_index_buffer(Some([0x2000, 0, 64, 42]));
+    state.bind_index_buffer(None);
+    assert_eq!(state.index_buffer, [0; 4]);
+}
