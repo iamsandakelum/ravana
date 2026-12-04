@@ -1,13 +1,14 @@
 //! The run's panel drawn from models of each phase: every line its width,
 //! no taller than the console, only glyphs the console's font has, and the
 //! README's sample exactly as drawn; the warm before play inside it, the
-//! game's lines above it, folded and switched with L, and the ending a run
-//! without the panel prints in its words.
+//! panel alone in its view and the game's lines folded in the log view L
+//! switches to, and the ending a run without the panel prints in its
+//! words.
 
 use std::time::Duration;
 
 use ravana_core::panel::{
-    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, WIDEST, bottom, square_glyph,
+    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, Surface, WIDEST, bottom, square_glyph,
     stray_glyphs, visible_width,
 };
 use ravana_core::progress::{Glance, Unit};
@@ -16,8 +17,9 @@ use ravana_core::vitals::bucket;
 
 use super::catalogue::{self, KEYS, Meaning};
 use super::ending::Ending;
-use super::model::{Above, Header, Lines, Mark, Model, Phase, Sample, Step, Window};
-use super::render::{View, above, render};
+use super::model::{Above, Header, Lines, Mark, Model, Phase, Sample, Step, Taken, Window};
+use super::render::{View, above, above_lines, render};
+use super::{Drawn, Options, WIPE};
 use crate::run::Renewed;
 use crate::words::FIX;
 
@@ -224,10 +226,17 @@ fn start_events() -> [Event; 8] {
     ]
 }
 
-/// The lines above the panel of a run on a console whose keys Ravana
-/// reads: warnings and errors, L switching to every line.
+/// The views of a run on a console whose keys Ravana reads: the panel
+/// alone, L switching to the log view.
 const PANEL_VIEW: Lines = Lines {
-    every: false,
+    log: false,
+    key: true,
+};
+
+/// The views of a run started with `--verbose` on a console whose keys
+/// Ravana reads: the log view, L switching to the panel alone.
+const LOG_VIEW: Lines = Lines {
+    log: true,
     key: true,
 };
 
@@ -387,6 +396,41 @@ fn draw(
         rows,
         palette,
     })
+}
+
+/// `text` without its escape codes.
+fn visible(text: &str) -> String {
+    let mut out = String::new();
+    let mut escaped = false;
+    for glyph in text.chars() {
+        match (escaped, glyph) {
+            (false, '\x1b') => escaped = true,
+            (true, glyph) if glyph.is_ascii_alphabetic() => escaped = false,
+            (true, _) => {}
+            (false, glyph) => out.push(glyph),
+        }
+    }
+    out
+}
+
+/// The lines the text the painter writes shows on the console.
+fn shown(text: &str) -> Vec<String> {
+    visible(text).lines().map(str::to_owned).collect()
+}
+
+/// The text the painter writes for the frame `model` gives at `now` on a
+/// console 81 columns by 40 rows without colour, over the frames `drawn`.
+fn paint(model: &mut Model, drawn: &mut Drawn, now: Duration) -> Option<String> {
+    let taken = model.take_above(super::LINES_A_FRAME, now);
+    let lines = draw(model, now, 81, 40, &PLAIN);
+    drawn.frame(
+        &taken,
+        &lines,
+        (81, 40),
+        &Surface::Lines {
+            glyphs: Glyphs::Rounded,
+        },
+    )
 }
 
 /// Every line of the panel is exactly as wide as the panel, coloured or
@@ -875,35 +919,48 @@ fn sums_up() {
     assert_eq!(catalogue::area("cpu"), "processor");
 }
 
-/// Above the panel, warnings and errors show as they come, and every line
-/// does with `--verbose`.
+/// In the panel view no line is kept for above the panel, not even a
+/// warning or an error, and no frame prints one, while the footer counts
+/// them and the feed's rows rise; without the key it is the same.
 #[test]
-fn shows_warnings_and_errors_above_the_panel() {
-    let problems_only = Lines {
-        every: false,
-        key: false,
-    };
-    let mut problems = Model::new(header(), Some(problems_only));
-    let mut every = Model::new(
-        header(),
-        Some(Lines {
-            every: true,
-            ..problems_only
-        }),
-    );
-    for model in [&mut problems, &mut every] {
-        for (ms, level) in [(10, Level::INFO), (20, Level::WARN), (30, Level::ERROR)] {
-            model.event(&event(ms, level, "storage", "a line", &[]), at(1.0));
+fn keeps_nothing_above_the_panel() {
+    for lines in [
+        PANEL_VIEW,
+        Lines {
+            key: false,
+            ..PANEL_VIEW
+        },
+    ] {
+        let mut model = readme_sample();
+        model.lines = Some(lines);
+        let mut drawn = Drawn::default();
+        let first = paint(&mut model, &mut drawn, at(24.0)).unwrap();
+        assert_eq!(shown(&first), draw(&model, at(24.0), 81, 40, &PLAIN));
+        for (ms, level) in [
+            (24_000, Level::INFO),
+            (24_010, Level::WARN),
+            (24_020, Level::ERROR),
+        ] {
+            model.event(&event(ms, level, "storage", "a line", &[]), at(24.0));
         }
+        assert_eq!((model.warnings, model.errors), (1, 1));
+        let rows: Vec<&str> = model.feed.rows().map(|row| row.text.as_str()).collect();
+        assert!(
+            rows.contains(&"storage warnings") && rows.contains(&"storage errors"),
+            "{rows:#?}"
+        );
+        let text = paint(&mut model, &mut drawn, at(26.0)).unwrap();
+        let panel = draw(&model, at(26.0), 81, 40, &PLAIN);
+        assert_eq!(shown(&text), panel);
+        assert!(!text.contains("a line") && !text.contains(WIPE));
+        let footer = if lines.key {
+            "│ 0:26 elapsed · 1 warning · 1 error · L shows the log "
+        } else {
+            "│ 0:26 elapsed · 1 warning · 1 error "
+        };
+        assert!(panel[24].starts_with(footer), "{}", panel[24]);
+        assert_eq!(model.take_above(100, at(27.0)), Taken::default());
     }
-    let shown = problems.take_above(10, at(1.0));
-    assert_eq!(shown.len(), 2);
-    assert!(
-        shown
-            .iter()
-            .all(|entry| !matches!(entry, Above::Logged(line) if line.level == Level::INFO))
-    );
-    assert_eq!(every.take_above(10, at(1.0)).len(), 3);
 }
 
 /// The run's panel while the warm before play builds the pipelines not yet
@@ -1050,13 +1107,13 @@ fn warm_feeds_the_panel() {
     );
 }
 
-/// Above the panel a run of the same warning is drawn once, then a quiet
+/// In the log view a run of the same warning is drawn once, then a quiet
 /// row under it says how many more times it came, once a second passes
 /// without it or another line comes; a line with another field is not the
 /// same line, and the rows are set in under the message.
 #[test]
 fn repeats_fold() {
-    let mut model = Model::new(header(), Some(PANEL_VIEW));
+    let mut model = Model::new(header(), Some(LOG_VIEW));
     let warning = |ms: u64, size: &str| {
         event(
             ms,
@@ -1069,12 +1126,12 @@ fn repeats_fold() {
     for index in 0..12 {
         model.event(&warning(1_000 + index, "4096"), at(1.0));
     }
-    let first = model.take_above(100, at(1.5));
+    let first = model.take_above(100, at(1.5)).lines;
     assert_eq!(first.len(), 1, "{first:#?}");
     assert!(
         matches!(&first[0], Above::Logged(line) if line.message == "no block of texture memory")
     );
-    assert_eq!(model.take_above(100, at(2.1)), [Above::Again(11)]);
+    assert_eq!(model.take_above(100, at(2.1)).lines, [Above::Again(11)]);
     assert_eq!(
         above(&Above::Again(11), 81, &PLAIN),
         [format!("{}the same line 11 more times", " ".repeat(30))]
@@ -1086,7 +1143,7 @@ fn repeats_fold() {
         &event(3_030, Level::ERROR, "storage", "a read failed", &[]),
         at(3.0),
     );
-    let next = model.take_above(100, at(3.0));
+    let next = model.take_above(100, at(3.0)).lines;
     assert_eq!(next.len(), 4, "{next:#?}");
     assert!(matches!(&next[0], Above::Logged(line) if line.fields[0].1 == "4096"));
     assert!(matches!(&next[1], Above::Logged(line) if line.fields[0].1 == "8192"));
@@ -1094,87 +1151,298 @@ fn repeats_fold() {
     assert!(matches!(&next[3], Above::Logged(line) if line.level == Level::ERROR));
 }
 
-/// L switches the view above the panel. In the panel view, the default,
-/// only warnings and errors come above the whole panel and its footer says
-/// so and what L does, the hint kept where both fit; in the full view every
-/// line comes and the panel keeps only its title, frames and footer. Once
-/// the run ended the whole panel stays, and without the key nothing
-/// mentions it.
+/// L switches between the views only while the game runs and Ravana reads
+/// the console's keys: the panel view, the default, shows the whole panel
+/// alone, and the log view the game's lines over the panel cut to its
+/// title, frames and footer. Before the game starts and once the run ended
+/// L changes nothing and the whole panel shows without a word of it, and
+/// without the key nothing mentions L.
 #[test]
 fn the_key_switches_the_view() {
     let mut model = readme_sample();
     let wide = draw(&model, at(24.0), 105, 40, &PLAIN);
     assert_eq!(wide.len(), 26);
     assert!(
-        wide[24].starts_with("│ 0:24 elapsed · warnings and errors · L shows every line ")
+        wide[24].starts_with("│ 0:24 elapsed · L shows the log ")
             && wide[24].ends_with(" Ctrl+C here closes the game and saves │"),
         "{}",
         wide[24]
     );
-    let info = |ms: u64| event(ms, Level::INFO, "storage", "a line", &[]);
-    model.event(&info(24_000), at(24.0));
     model.event(
         &event(24_010, Level::WARN, "storage", "a slow read", &[]),
         at(24.0),
     );
-    assert_eq!(model.take_above(100, at(24.0)).len(), 1);
     model.switch();
+    assert_eq!(model.lines, Some(LOG_VIEW));
     let compact = draw(&model, at(24.0), 81, 40, &PLAIN);
     assert_eq!(compact.len(), 3, "{compact:#?}");
     assert_eq!(compact[0].trim_end(), "RAVANA 1.0.0 · start screen · 0:24");
     assert!(compact[1].starts_with("frames 30.0 fps"), "{compact:#?}");
     assert!(
-        compact[2].starts_with("0:24 elapsed · 1 warning · every line · L shows warnings only"),
+        compact[2].starts_with("0:24 elapsed · 1 warning · the log · L shows the panel"),
         "{compact:#?}"
     );
-    model.event(&info(25_000), at(25.0));
-    assert_eq!(model.take_above(100, at(25.0)).len(), 1);
     model.switch();
-    model.event(&info(26_000), at(26.0));
-    assert_eq!(model.take_above(100, at(26.0)), Vec::<Above>::new());
-    model.lines = Some(Lines {
-        every: true,
-        key: false,
-    });
+    assert_eq!(model.lines, Some(PANEL_VIEW));
+    let whole = draw(&model, at(24.0), 81, 40, &PLAIN);
+    assert_eq!(whole.len(), 26, "{whole:#?}");
     assert!(
-        draw(&model, at(24.0), 81, 40, &PLAIN)
-            .iter()
-            .all(|line| !line.contains("L shows"))
+        whole[24].starts_with("│ 0:24 elapsed · 1 warning · L shows the log "),
+        "{}",
+        whole[24]
     );
+    let unkeyed = Lines {
+        key: false,
+        ..LOG_VIEW
+    };
+    model.lines = Some(unkeyed);
+    model.switch();
+    assert_eq!(model.lines, Some(unkeyed));
+    let lines = draw(&model, at(24.0), 81, 40, &PLAIN);
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert!(lines.iter().all(|line| !line.contains("L shows")));
+    let mut waiting = Model::new(header(), Some(PANEL_VIEW));
+    waiting.switch();
+    assert_eq!(waiting.lines, Some(PANEL_VIEW));
+    assert_eq!(waiting.take_above(10, at(1.0)), Taken::default());
     let mut ended = closed();
-    ended.lines = Some(Lines {
-        every: true,
-        key: true,
-    });
+    ended.switch();
+    assert_eq!(ended.lines, Some(PANEL_VIEW));
+    ended.lines = Some(LOG_VIEW);
     let summary = draw(&ended, at(41.0), 81, 40, &PLAIN);
     assert_eq!(summary.len(), 26);
     assert!(summary.iter().all(|line| !line.contains("L shows")));
 }
 
-/// `--verbose` starts in the full view: once the game started every line
-/// comes above the panel, which takes its title, frames and footer alone,
-/// at any size. Before the game starts there is no log yet: the whole
-/// panel shows, and nothing mentions L.
+/// Each of the game's lines as the tests name it: its message, its text as
+/// it came, or how many more times the line before it came.
+fn named(entry: &Above) -> String {
+    match entry {
+        Above::Logged(line) => line.message.clone(),
+        Above::Raw(text) => text.clone(),
+        Above::Again(count) => format!("{count} more"),
+    }
+}
+
+/// Logs a line of every level after the README's sample, line 0 to line 3,
+/// debug first.
+fn four_levels(model: &mut Model) {
+    let levels = [Level::DEBUG, Level::INFO, Level::WARN, Level::ERROR];
+    for (index, level) in (0_u64..).zip(levels) {
+        model.event(
+            &event(
+                24_000 + index,
+                level,
+                "storage",
+                &format!("line {index}"),
+                &[],
+            ),
+            at(24.0),
+        );
+    }
+}
+
+/// L switches to the log view, which starts from the game's newest lines,
+/// every level of them kept while the panel showed alone, oldest first,
+/// then takes each new line as it comes. Its first frame clears the
+/// console's visible screen and draws from its top the newest lines alone
+/// that fit over the panel cut to its compact form, each whole, with no
+/// count of a line left out at their top.
 #[test]
-fn verbose_starts_full() {
-    let mut model = Model::new(
-        header(),
-        Some(Lines {
-            every: true,
-            key: true,
-        }),
+fn the_log_view_starts_from_the_recent_lines() {
+    let mut model = readme_sample();
+    four_levels(&mut model);
+    assert_eq!(model.take_above(100, at(24.0)), Taken::default());
+    model.switch();
+    let taken = model.take_above(100, at(24.5));
+    assert!(taken.fresh);
+    let mut recent: Vec<String> = start_events()
+        .iter()
+        .map(|event| event.message.clone())
+        .collect();
+    recent.extend((0..4).map(|index| format!("line {index}")));
+    assert_eq!(taken.lines.iter().map(named).collect::<Vec<_>>(), recent);
+    model.event(
+        &event(25_000, Level::INFO, "storage", "line 4", &[]),
+        at(25.0),
     );
+    let next = model.take_above(100, at(25.0));
+    assert!(!next.fresh);
+    assert_eq!(next.lines.iter().map(named).collect::<Vec<_>>(), ["line 4"]);
+    model.switch();
+    model.switch();
+    let newest = model.take_above(2, at(25.5));
+    assert!(newest.fresh);
+    assert_eq!(
+        newest.lines.iter().map(named).collect::<Vec<_>>(),
+        ["line 3", "line 4"]
+    );
+    let mut painted = readme_sample();
+    four_levels(&mut painted);
+    let mut drawn = Drawn::default();
+    assert!(paint(&mut painted, &mut drawn, at(24.0)).is_some());
+    painted.switch();
+    let text = paint(&mut painted, &mut drawn, at(24.5)).unwrap();
+    assert!(text.starts_with(WIPE), "{text:?}");
+    let lines = shown(&text);
+    let (log, panel) = lines.split_at(lines.len() - 3);
+    assert_eq!(panel, draw(&painted, at(24.5), 81, 40, &PLAIN));
+    assert_eq!(log, above_lines(&taken.lines, 81, None, &PLAIN));
+    let fit = above_lines(&taken.lines, 81, Some(4), &PLAIN);
+    assert_eq!(fit.len(), 4, "{fit:#?}");
+    for (row, index) in fit.iter().zip(0..) {
+        assert!(row.ends_with(&format!("line {index}")), "{row}");
+    }
+    let raw = |text: &str| Above::Raw(String::from(text));
+    let folded = [raw("first"), Above::Again(3), raw("second")];
+    assert_eq!(
+        above_lines(&folded, 81, Some(2), &PLAIN),
+        above(&raw("second"), 81, &PLAIN)
+    );
+    assert_eq!(above_lines(&folded, 81, Some(3), &PLAIN).len(), 3);
+}
+
+/// L again leaves the log view: its first frame clears the console's
+/// visible screen and draws the whole panel alone from its top, no line of
+/// the log above it, and the frames after it print none of the game's
+/// lines, a warning only counted.
+#[test]
+fn switching_back_draws_the_panel_alone() {
+    let mut model = readme_sample();
+    let mut drawn = Drawn::default();
+    assert!(paint(&mut model, &mut drawn, at(24.0)).is_some());
+    model.switch();
+    assert!(
+        paint(&mut model, &mut drawn, at(24.2))
+            .unwrap()
+            .starts_with(WIPE)
+    );
+    model.event(
+        &event(24_300, Level::WARN, "storage", "a slow read", &[]),
+        at(24.3),
+    );
+    let more = paint(&mut model, &mut drawn, at(24.4)).unwrap();
+    assert!(!more.contains(WIPE));
+    let more = shown(&more);
+    assert_eq!(more.len(), 4, "{more:#?}");
+    assert!(more[0].ends_with("a slow read"), "{more:#?}");
+    model.switch();
+    let back = paint(&mut model, &mut drawn, at(24.6)).unwrap();
+    assert!(back.starts_with(WIPE), "{back:?}");
+    let panel = draw(&model, at(24.6), 81, 40, &PLAIN);
+    assert_eq!(panel.len(), 26, "{panel:#?}");
+    assert_eq!(shown(&back), panel);
+    assert!(
+        panel[24].starts_with("│ 0:24 elapsed · 1 warning · L shows the log "),
+        "{}",
+        panel[24]
+    );
+    model.event(
+        &event(24_700, Level::WARN, "storage", "a slower read", &[]),
+        at(24.7),
+    );
+    let after = paint(&mut model, &mut drawn, at(24.8)).unwrap();
+    assert!(!after.contains(WIPE) && !after.contains("a slower read"));
+    assert_eq!(shown(&after), draw(&model, at(24.8), 81, 40, &PLAIN));
+}
+
+/// The footer's left names the view and its key, whole at every width the
+/// panel takes and in both palettes: L shows the log under the whole
+/// panel, the log · L shows the panel in the log view's compact form. The
+/// hint stays on the right where it fits after them; a short room leaves
+/// out the hint first, then the counts, the lines only in the log first
+/// and the errors last. Nothing is cut, and the footer fills its room.
+#[test]
+fn the_footer_names_the_view_at_every_width() {
+    let hint = "Ctrl+C here closes the game and saves";
+    let mut calm = readme_sample();
+    let mut crowded = readme_sample();
+    crowded.warnings = 12_345;
+    crowded.errors = 1_234;
+    crowded.dropped = 123_456;
+    for log in [false, true] {
+        for model in [&mut calm, &mut crowded] {
+            model.lines = Some(Lines { log, ..PANEL_VIEW });
+        }
+        let (words, hinted, warned, dropped) = if log {
+            ("the log · L shows the panel", 80, 75, usize::MAX)
+        } else {
+            ("L shows the log", 72, 67, 99)
+        };
+        for width in NARROWEST..=WIDEST {
+            for palette in [&COLOURED, &PLAIN] {
+                let footer = |model: &Model| {
+                    let lines = draw(model, at(24.0), width + 1, 40, palette);
+                    let line = if log {
+                        &lines[2]
+                    } else {
+                        &lines[lines.len() - 2]
+                    };
+                    assert_eq!(visible_width(line), width, "{width}: {line}");
+                    visible(line)
+                };
+                let few = footer(&calm);
+                assert!(
+                    few.contains(&format!("0:24 elapsed · {words}")),
+                    "{width}: {few}"
+                );
+                assert_eq!(few.contains(hint), width >= hinted, "{width}: {few}");
+                let many = footer(&crowded);
+                assert!(
+                    many.contains(words) && many.contains(" · 1,234 errors · "),
+                    "{width}: {many}"
+                );
+                assert!(!many.contains('…'), "{width}: {many}");
+                assert_eq!(
+                    many.contains("12,345 warnings"),
+                    width >= warned,
+                    "{width}: {many}"
+                );
+                assert_eq!(
+                    many.contains("123,456 lines only in the log"),
+                    width >= dropped,
+                    "{width}: {many}"
+                );
+            }
+        }
+    }
+}
+
+/// `--verbose` starts in the log view, and without it the panel view
+/// shows. Before the game starts there is no log yet, so the whole panel
+/// shows and nothing mentions L; once it started every line comes above
+/// the panel cut to its title, frames and footer, at any size, and L
+/// switches to the panel alone.
+#[test]
+fn verbose_starts_in_the_log_view() {
+    let verbose = Options {
+        warm: true,
+        verbose: true,
+        alone: false,
+    };
+    assert_eq!(verbose.lines(true), LOG_VIEW);
+    let quiet = Options {
+        verbose: false,
+        ..verbose
+    };
+    assert_eq!(quiet.lines(true), PANEL_VIEW);
+    let mut model = Model::new(header(), Some(verbose.lines(true)));
     model.happened(Step::Prepared(at(0.3)), at(0.3));
     let before = draw(&model, at(0.5), 81, 40, &PLAIN);
     assert_eq!(before.len(), 26, "{before:#?}");
     assert!(before.iter().all(|line| !line.contains("L shows")));
     model.happened(Step::Started, at(0.6));
     model.event(&event(10, Level::INFO, "storage", "a line", &[]), at(0.7));
-    assert_eq!(model.take_above(10, at(0.7)).len(), 1);
+    let taken = model.take_above(10, at(0.7));
+    assert!(!taken.fresh);
+    assert_eq!(
+        taken.lines.iter().map(named).collect::<Vec<_>>(),
+        ["a line"]
+    );
     let lines = draw(&model, at(1.0), 81, 40, &PLAIN);
     assert_eq!(lines.len(), 3, "{lines:#?}");
     assert!(
-        lines[2].starts_with("0:01 elapsed · every line · L shows warnings only"),
+        lines[2].starts_with("0:01 elapsed · the log · L shows the panel"),
         "{lines:#?}"
     );
     for columns in 1..=120 {
@@ -1187,6 +1455,15 @@ fn verbose_starts_full() {
             }
         }
     }
+    model.switch();
+    assert!(model.take_above(10, at(1.1)).fresh);
+    let panel = draw(&model, at(1.1), 81, 40, &PLAIN);
+    assert_eq!(panel.len(), 26, "{panel:#?}");
+    assert!(
+        panel[24].starts_with("│ 0:01 elapsed · L shows the log "),
+        "{}",
+        panel[24]
+    );
 }
 
 /// A run without the panel ends in the panel's own words, with the status
