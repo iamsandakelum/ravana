@@ -216,16 +216,17 @@ pub fn read_title(source: usize, out: &mut [u8]) {
     }
 }
 
-/// Title copies left out because a range was not committed, for the
-/// warnings.
+/// Title copies left out or cut short, for the warnings.
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Copies `length` bytes of title memory from `from` to `to` as the
-/// processor does a title copy at submission, spec 03 3.13: both ranges
-/// must be committed and readable, else the copy is left out, warned the
-/// first 16 times; the bytes are read and written through the safe path,
-/// overlapping ranges as if through a buffer between, and the write is
-/// told to the write log so later refreshes take it. Whether it was done.
+/// processor does a title copy at submission, spec 03 3.13: read and
+/// written through the safe path, which makes memory kept only in the
+/// books of views real as any touch does, overlapping ranges as if through
+/// a buffer between. A source that cannot be read whole leaves the copy
+/// out, and a destination that cannot be written whole cuts it short, each
+/// warned the first 16 times; what was written is told to the write log so
+/// later refreshes take it. Whether it was done whole.
 pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     let (Ok(to), Ok(from), Ok(bytes)) = (
         usize::try_from(to),
@@ -234,18 +235,46 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     ) else {
         return false;
     };
-    if !ravana_sys::vm::readable(from, bytes) || !ravana_sys::vm::readable(to, bytes) {
-        let count = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
-        if count <= 16 {
-            tracing::warn!(target: "d3d12", to = format_args!("{to:#x}"), from = format_args!("{from:#x}"), bytes, count, "a title copy over memory that is not committed is left out");
-        }
+    let mut held = vec![0_u8; bytes];
+    if !ravana_sys::safe::read(from, &mut held) {
+        left_out(
+            to,
+            from,
+            bytes,
+            "a title copy from memory that cannot be read is left out",
+        );
         return false;
     }
-    let mut held = vec![0_u8; bytes];
-    read_title(from, &mut held);
     let written = ravana_sys::safe::write(to, &held);
     ravana_watch::ask::our_writes(to, bytes);
+    if !written {
+        left_out(
+            to,
+            from,
+            bytes,
+            "a title copy into memory that cannot be written is cut short",
+        );
+    }
     written
+}
+
+/// Warns, the first 16 times, of a title copy of `bytes` from `from` to
+/// `to` that `what` says went wrong.
+fn left_out(to: usize, from: usize, bytes: usize, what: &str) {
+    let count = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 16 {
+        tracing::warn!(target: "d3d12", to = format_args!("{to:#x}"), from = format_args!("{from:#x}"), bytes, count, "{what}");
+    }
+}
+
+impl Drop for Copy {
+    /// Ends its wait in the first-show meter when its card side was never
+    /// sent to, so a copy let go does not wait there for ever.
+    fn drop(&mut self) {
+        if self.card.is_some() && !self.sent.load(Ordering::Relaxed) {
+            super::meter::forget(self.serial);
+        }
+    }
 }
 
 impl Copy {

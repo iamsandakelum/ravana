@@ -5,9 +5,11 @@
 //! sooner and more of them the nearer the card's use is to the line. A
 //! copy goes only when its texture alone holds it: no list, slot or
 //! upload names it, and nothing the card wrote is in it. A texture whose
-//! copy went makes it again at its next use and is uploaded again.
+//! copy went makes it again at its next use and is uploaded again. Each
+//! sweep also notes whether the card has room for more copies, for the
+//! passes that make them ahead of draws.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use ravana_core::switches::Number;
@@ -32,6 +34,22 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 /// Copies let go so far, and their bytes.
 static GONE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Whether the card's use was under the line at the last sweep.
+static ROOM: AtomicBool = AtomicBool::new(true);
+
+/// Whether the card had room for more copies of the title's textures when
+/// a sweep last read its memory: its use under the line; yes until a
+/// sweep has read it.
+pub fn has_room() -> bool {
+    ROOM.load(Ordering::Relaxed)
+}
+
+/// Whether a card using `used` bytes of `budget` has room for more
+/// copies: under the line, or with no budget known.
+pub fn room_at(used: u64, budget: u64, percent: Option<i64>) -> bool {
+    budget == 0 || used < line(budget, percent)
+}
 
 /// Milliseconds since the first time anything here asked.
 pub fn now_ms() -> u64 {
@@ -90,6 +108,10 @@ pub fn sweep(host: &Host) {
         return;
     }
     let memory = host.adapter().and_then(crate::video::video_memory);
+    if let Some(memory) = memory {
+        let room = room_at(memory.used, memory.budget, ROOM_PERCENT.get());
+        ROOM.store(room, Ordering::Relaxed);
+    }
     let (idle, cap) = memory.map_or((5_000, None), |memory| {
         terms(memory.used, memory.budget, ROOM_PERCENT.get())
     });

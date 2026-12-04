@@ -366,3 +366,47 @@ fn changed_runs_join_the_last() {
 fn the_compare_program_compiles() {
     assert!(crate::memory::compare::compiled().is_some());
 }
+
+/// On the card, a copy of a buffer object too small for a card side does
+/// not wait in the first-show meter, as shaders read its PC buffer: the
+/// meter's waiting count stands as it was.
+#[test]
+fn copies_without_card_sides_do_not_wait() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let memory = vec![0_u8; usize::try_from(3 * PAGE_BYTES).unwrap()];
+    let start = u64::try_from(memory.as_ptr().expose_provenance())
+        .unwrap()
+        .next_multiple_of(PAGE_BYTES);
+    let object = 0x5150_0010_usize;
+    register(start, PAGE_BYTES, object);
+    let before = crate::memory::meter::read().waiting;
+    let copy = crate::memory::table::find(host, start, 16).unwrap();
+    assert!(copy.card().is_none());
+    assert_eq!(crate::memory::meter::read().waiting, before);
+    drop(copy);
+    unregister(start, object);
+    drop(memory);
+}
+
+/// Title copies go through the safe path: bytes copied between places in
+/// a buffer of our own land whole, overlapping ranges as if through a
+/// buffer between, and a copy from memory nothing maps is left out with
+/// its destination as it was.
+#[test]
+fn title_copies_go_through_the_safe_path() {
+    use crate::memory::copy::copy_title;
+    ravana_sys::safe::install();
+    let mut bytes: Vec<u8> = (0..=255).collect();
+    let base = u64::try_from(bytes.as_mut_ptr().expose_provenance()).unwrap();
+    assert!(copy_title(base + 128, base, 64));
+    assert_eq!(bytes[128..192], (0..64).collect::<Vec<u8>>()[..]);
+    assert!(copy_title(base + 8, base, 16));
+    assert_eq!(bytes[8..24], (0..16).collect::<Vec<u8>>()[..]);
+    assert!(!copy_title(base + 200, 0x1000, 16));
+    assert_eq!(bytes[200..216], (200..216).collect::<Vec<u8>>()[..]);
+}

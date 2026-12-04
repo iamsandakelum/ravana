@@ -6,7 +6,10 @@
 //! the textures they read; at submission an upload is due the first time,
 //! when the write log says the texture's pages were written since, or,
 //! where the log cannot answer, when the bytes' digest changed, and never
-//! once the card wrote the copy.
+//! once the card wrote the copy. A depth texture shaders also write gets
+//! a colour twin beside its copy, spec 07 3.6 for the 32- and 16-bit
+//! depth formats without stencil: unordered views show the twin, and the
+//! lists keep the two in step.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -101,7 +104,30 @@ pub struct PcTexture {
     used_frame: AtomicU64,
     /// The bytes the card gave it.
     bytes: u64,
+    /// A depth copy's colour twin, which shaders write in its place.
+    twin: Option<Arc<PcTexture>>,
+    /// A twin's depth copy.
+    of: OnceLock<Weak<PcTexture>>,
+    /// A depth copy's sides behind the other: [`DEPTH_BEHIND`] and
+    /// [`TWIN_BEHIND`].
+    behind: AtomicU32,
 }
+
+/// The depth side is behind its twin.
+pub const DEPTH_BEHIND: u32 = 1;
+
+/// The twin is behind its depth side.
+pub const TWIN_BEHIND: u32 = 2;
+
+/// Whether depth textures shaders write get twins: `RAVANA_DEPTH_TWINS`,
+/// on unless 0.
+static DEPTH_TWINS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_DEPTH_TWINS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// Colour twins made so far.
+static TWINS: AtomicU64 = AtomicU64::new(0);
 
 impl PcTexture {
     /// The host texture.
@@ -149,6 +175,31 @@ impl PcTexture {
     /// Its host resource flags.
     pub fn flags(&self) -> u32 {
         self.flags
+    }
+
+    /// A depth copy's colour twin.
+    pub fn twin(&self) -> Option<&Arc<PcTexture>> {
+        self.twin.as_ref()
+    }
+
+    /// A twin's depth copy, while it lives.
+    pub fn depth_of(&self) -> Option<Arc<PcTexture>> {
+        self.of.get().and_then(Weak::upgrade)
+    }
+
+    /// A depth copy's sides behind the other.
+    pub fn behind(&self) -> u32 {
+        self.behind.load(Ordering::Acquire)
+    }
+
+    /// Notes `bits` of a depth copy's sides behind.
+    pub fn mark_behind(&self, bits: u32) {
+        self.behind.fetch_or(bits, Ordering::AcqRel);
+    }
+
+    /// Notes `bits` of a depth copy's sides up to date.
+    pub fn clear_behind(&self, bits: u32) {
+        self.behind.fetch_and(!bits, Ordering::AcqRel);
     }
 
     /// When it was last asked for, in the sweep's milliseconds.
@@ -307,6 +358,9 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             used: AtomicU64::new(0),
             used_frame: AtomicU64::new(0),
             bytes,
+            twin: twin_of(host, state.description()),
+            of: OnceLock::new(),
+            behind: AtomicU32::new(0),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -314,6 +368,9 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         }
         super::alias::note_writer(resource, state.address(), state.description());
         let copy = Arc::new(copy);
+        if let Some(twin) = &copy.twin {
+            let _ = twin.of.set(Arc::downgrade(&copy));
+        }
         LIVE.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((resource, Arc::downgrade(&copy)));
@@ -325,6 +382,105 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         copy.touch(super::room::now_ms(), crate::queue::presents());
     }
     slot.clone()
+}
+
+/// The format of the colour twin a depth texture of `description` takes,
+/// spec 07 3.6 at its plainest: its family's typeless format for a
+/// single-sampled texture asking both depth and unordered access in a 32-
+/// or 16-bit depth family without stencil; none for any other texture, or
+/// with `RAVANA_DEPTH_TWINS=0`.
+pub fn twin_format(description: &ResourceDescription) -> Option<u32> {
+    let asked = description.flags & (DEPTH_STENCIL | UNORDERED) == DEPTH_STENCIL | UNORDERED;
+    let format = family(pc_format(description.format));
+    let twinned = asked && matches!(format, 39 | 53) && description.samples <= 1;
+    (twinned && DEPTH_TWINS.on()).then_some(format)
+}
+
+/// The colour twin of a depth texture of `description` shaders also
+/// write, in the format [`twin_format`] gives: a texture of its shape with
+/// unordered access alone, made in that state on the card, resident, its
+/// mapping waited for and named; none where that gives none, or when the
+/// card refuses it, warned of with the card's error and the run ended
+/// for a lost device.
+fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTexture>> {
+    let format = twin_format(description)?;
+    let shape = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION(description.dimension.cast_signed()),
+        Alignment: 0,
+        Width: description.width,
+        Height: description.height,
+        DepthOrArraySize: description.depth_or_array,
+        MipLevels: description.mips,
+        Format: DXGI_FORMAT(format.cast_signed()),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAGS(UNORDERED.cast_signed()),
+    };
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let device = host.device();
+    let mut made: Option<ID3D12Resource> = None;
+    let created = unsafe {
+        device.CreateCommittedResource(
+            &raw const properties,
+            residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+            &raw const shape,
+            D3D12_RESOURCE_STATES(UNORDERED.cast_signed()),
+            None,
+            &raw mut made,
+        )
+    };
+    let resident = made.as_ref().is_some_and(|texture| {
+        texture
+            .cast::<ID3D12Pageable>()
+            .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok())
+    }) && host.mapped().wait(device).is_ok();
+    let Some(texture) = made.filter(|_| created.is_ok() && resident) else {
+        crate::failure::if_lost(|| {
+            format!(
+                "making the colour twin of a {}x{} depth texture",
+                description.width, description.height
+            )
+        });
+        let error = created.err().map_or(0, |error| error.code().0);
+        tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, error = format_args!("{error:#010x}"), "no twin for a depth texture shaders write");
+        return None;
+    };
+    crate::removal::name(&texture, || {
+        format!(
+            "colour twin of a {}x{} depth texture in format {format}",
+            description.width, description.height
+        )
+    });
+    let bytes =
+        unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
+    let made = TWINS.fetch_add(1, Ordering::Relaxed) + 1;
+    if made.is_power_of_two() {
+        tracing::info!(target: "d3d12", made, "colour twins of depth textures made");
+    }
+    Some(Arc::new(PcTexture {
+        texture,
+        state: AtomicU32::new(UNORDERED),
+        base: 0,
+        serial: SERIALS.fetch_add(1, Ordering::Relaxed),
+        format,
+        taken: AtomicU64::new(0),
+        digest: AtomicU64::new(0),
+        written: AtomicBool::new(true),
+        uploads: AtomicU32::new(0),
+        flags: UNORDERED,
+        used: AtomicU64::new(0),
+        used_frame: AtomicU64::new(0),
+        bytes,
+        twin: None,
+        of: OnceLock::new(),
+        behind: AtomicU32::new(0),
+    }))
 }
 
 /// Whether the host refuses render targets or typed unordered access of

@@ -44,6 +44,7 @@ use crate::resource::formats::{
 use crate::resource::objects::buffer_memory_at;
 use crate::resource::objects::description_at;
 use crate::resource::placed::placed_texture;
+use crate::resource::targets::Shape;
 
 /// The view limit at or above which a card is not capped.
 const UNCAPPED: u32 = 1_000_000;
@@ -1041,7 +1042,8 @@ unsafe fn read_resource(
     if unordered.is_some() {
         if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
             copy.mark_written();
-            list.want(&copy, UNORDERED_ACCESS);
+            let written = copy.twin().map_or_else(|| Arc::clone(&copy), Arc::clone);
+            list.want(&written, UNORDERED_ACCESS);
         }
         return;
     }
@@ -1481,6 +1483,12 @@ fn texture_view(
     let Some((copy, _)) = (unsafe { copies::copy_of(resource, ask) }) else {
         return false;
     };
+    let twin = if unordered {
+        copy.twin().map(Arc::clone)
+    } else {
+        None
+    };
+    let copy = twin.unwrap_or(copy);
     let allowed = if unordered {
         copy.flags() & copies::UNORDERED != 0
     } else {
@@ -1495,7 +1503,7 @@ fn texture_view(
     };
     let format = view_format(copy.format(), asked).map(|format| {
         if unordered {
-            linear(format)
+            linear(read_format(format))
         } else {
             read_format(format)
         }
@@ -1525,6 +1533,10 @@ fn texture_view(
         }
         return true;
     };
+    let shape = Shape::of(copy.texture());
+    let Some(words) = super::fit::fit(words, shape, unordered) else {
+        return misshapen(words[1], shape, unordered);
+    };
     if unordered {
         let view: D3D12_UNORDERED_ACCESS_VIEW_DESC = unsafe { std::mem::transmute(words) };
         let described = Some(&raw const view);
@@ -1534,6 +1546,15 @@ fn texture_view(
         unsafe { device.CreateShaderResourceView(copy.texture(), Some(&raw const view), at) };
     }
     true
+}
+
+/// Says once that a view of `dimension` that does not fit a copy of
+/// `shape` is left null. False.
+fn misshapen(dimension: u32, shape: Shape, unordered: bool) -> bool {
+    if !MISSHAPEN_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", dimension, ?shape, unordered, "a view that does not fit its texture's copy is left null");
+    }
+    false
 }
 
 /// The format a view of a copy in `copy` may use for the title's `asked`
@@ -1579,6 +1600,9 @@ const fn unreadable(format: u32) -> bool {
 
 /// Whether a view refused for not fitting the PC was said.
 static UNFIT_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a view refused for not fitting its copy's shape was said.
+static MISSHAPEN_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The description of an undescribed view of the title texture
 /// `title`, in `format`: its dimension, every level from the first and

@@ -14,6 +14,7 @@ use windows::core::{GUID, Interface};
 
 use super::{ask, method};
 use crate::descriptor::copy::{many, poured};
+use crate::descriptor::fit::fit as texture_fit;
 use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
 use crate::descriptor::pc::{
     BufferView, Ring, SHADER_READ, UNORDERED_ACCESS, constant_view, fallback_heaps, heaps_for,
@@ -41,6 +42,7 @@ use crate::resource::copies::UNORDERED;
 use crate::resource::formats::ResourceDescription;
 use crate::resource::objects::create_at;
 use crate::resource::placed::{description_of, placed_texture};
+use crate::resource::targets::Shape;
 
 /// `GetCPUDescriptorHandleForHeapStart` and the GPU one: the start.
 type Start = unsafe extern "system" fn(*mut c_void) -> usize;
@@ -1407,4 +1409,112 @@ fn constant_views_find_their_buffers() {
         assert_eq!(release(made), 0);
     }
     drop(title);
+}
+
+/// Shader and unordered views fit their copies, with shapes of our own:
+/// levels and slices past the copy's are cut and a first one past them
+/// refused; a 2D view of an array becomes its first slice, its later
+/// words moved along; cubes need six slices a cube; a stencil read takes
+/// the second plane and other views the first; kinds of another
+/// dimension or samples, and unordered cubes, are refused.
+#[test]
+fn texture_views_fit_their_shapes() {
+    let flat = Shape {
+        dimension: 3,
+        samples: 1,
+        slices: 1,
+        levels: 4,
+    };
+    let array = Shape { slices: 6, ..flat };
+    let cubes = Shape { slices: 12, ..flat };
+    let sampled = Shape {
+        samples: 4,
+        levels: 1,
+        ..flat
+    };
+    let volume = Shape {
+        dimension: 4,
+        slices: 8,
+        ..flat
+    };
+    let all = u32::MAX;
+    let one = 0x3F80_0000;
+    let shader = |words: [u32; 8]| {
+        let mut full = [0_u32; 10];
+        full[..2].copy_from_slice(&words[..2]);
+        full[2] = 0x1688;
+        full[4..10].copy_from_slice(&words[2..]);
+        full
+    };
+    let viewed = |words: [u32; 8], shape: Shape| texture_fit(shader(words), shape, false);
+    assert_eq!(
+        viewed([28, 4, 1, all, 0, 0, 0, 0], flat),
+        Some(shader([28, 4, 1, all, 0, 0, 0, 0]))
+    );
+    assert_eq!(
+        viewed([28, 4, 2, 5, 0, 0, 0, 0], flat),
+        Some(shader([28, 4, 2, 2, 0, 0, 0, 0]))
+    );
+    assert_eq!(viewed([28, 4, 4, all, 0, 0, 0, 0], flat), None);
+    assert_eq!(
+        viewed([28, 4, 1, all, 0, one, 0, 0], array),
+        Some(shader([28, 5, 1, all, 0, 1, 0, one]))
+    );
+    assert_eq!(
+        viewed([28, 5, 0, all, 4, 10, 0, 0], array),
+        Some(shader([28, 5, 0, all, 4, 2, 0, 0]))
+    );
+    assert_eq!(
+        viewed([47, 4, 0, all, 0, 0, 0, 0], flat),
+        Some(shader([47, 4, 0, all, 1, 0, 0, 0]))
+    );
+    assert_eq!(
+        viewed([28, 4, 0, all, 1, 0, 0, 0], flat),
+        Some(shader([28, 4, 0, all, 0, 0, 0, 0]))
+    );
+    assert_eq!(
+        viewed([28, 9, 0, all, 0, 0, 0, 0], cubes),
+        Some(shader([28, 9, 0, all, 0, 0, 0, 0]))
+    );
+    assert_eq!(viewed([28, 9, 0, all, 0, 0, 0, 0], flat), None);
+    assert_eq!(
+        viewed([28, 10, 0, all, 6, 0, 0, 0], cubes),
+        Some(shader([28, 10, 0, all, 6, 1, 0, 0]))
+    );
+    assert_eq!(viewed([28, 10, 0, all, 12, 1, 0, 0], cubes), None);
+    assert_eq!(
+        viewed([28, 8, 0, all, 0, 0, 0, 0], volume),
+        Some(shader([28, 8, 0, all, 0, 0, 0, 0]))
+    );
+    assert_eq!(viewed([28, 4, 0, all, 0, 0, 0, 0], volume), None);
+    assert_eq!(
+        viewed([28, 6, 0, 0, 0, 0, 0, 0], sampled),
+        Some(shader([28, 6, 0, 0, 0, 0, 0, 0]))
+    );
+    assert_eq!(viewed([28, 6, 0, 0, 0, 0, 0, 0], flat), None);
+    assert_eq!(viewed([28, 4, 0, all, 0, 0, 0, 0], sampled), None);
+    let written = |words: [u32; 6]| {
+        let mut full = [0_u32; 10];
+        full[..6].copy_from_slice(&words);
+        full
+    };
+    let unordered = |words: [u32; 6], shape: Shape| texture_fit(written(words), shape, true);
+    assert_eq!(
+        unordered([28, 4, 1, 1, 0, 0], flat),
+        Some(written([28, 4, 1, 0, 0, 0]))
+    );
+    assert_eq!(
+        unordered([28, 4, 2, 0, 0, 0], array),
+        Some(written([28, 5, 2, 0, 1, 0]))
+    );
+    assert_eq!(unordered([28, 4, 4, 0, 0, 0], flat), None);
+    assert_eq!(
+        unordered([28, 8, 1, 2, all, 0], volume),
+        Some(written([28, 8, 1, 2, all, 0]))
+    );
+    assert_eq!(
+        unordered([28, 8, 1, 2, 9, 0], volume),
+        Some(written([28, 8, 1, 2, 2, 0]))
+    );
+    assert_eq!(unordered([28, 9, 0, 0, 0, 0], cubes), None);
 }
