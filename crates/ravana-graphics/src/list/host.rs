@@ -145,6 +145,9 @@ pub struct HostList {
     uploads: Vec<Upload>,
     /// The PC descriptor heaps its commands bind, kept while it may run.
     kept: Vec<Arc<PcHeap>>,
+    /// Pooled upload buffers its commands read, given back at its next
+    /// reset.
+    pooled: Vec<memory::factory::Buffer>,
 }
 
 /// A copy a PC list moves.
@@ -194,6 +197,7 @@ impl HostList {
             refreshing: HashMap::new(),
             uploads: Vec::new(),
             kept: Vec::new(),
+            pooled: Vec::new(),
         })
     }
 
@@ -255,6 +259,15 @@ impl HostList {
     /// The copies this list moves.
     pub fn noted(&self) -> &[Noted] {
         &self.states
+    }
+
+    /// The state this list leaves `copy` in so far; none when it does not
+    /// move it.
+    pub fn state_of(&self, copy: &Arc<PcTexture>) -> Option<u32> {
+        self.states
+            .iter()
+            .find(|noted| Arc::ptr_eq(&noted.copy, copy))
+            .map(|noted| noted.end)
     }
 
     /// Takes `count` scratch slots of `heap` in a row for this list's
@@ -399,6 +412,21 @@ impl HostList {
         }
     }
 
+    /// Keeps the pooled upload buffer `buffer`, which a recorded command
+    /// reads, until the list is next reset or let go, when it goes back to
+    /// the pool.
+    pub fn hold_pooled(&mut self, buffer: memory::factory::Buffer) {
+        self.worked = true;
+        self.pooled.push(buffer);
+    }
+
+    /// Gives every pooled upload buffer back.
+    fn give_back_pooled(&mut self) {
+        for buffer in self.pooled.drain(..) {
+            memory::factory::give_back(buffer);
+        }
+    }
+
     /// Keeps `buffer`, which a recorded command reads, until the list is
     /// next reset, when its commands have run.
     pub fn hold(&mut self, buffer: memory::factory::Buffer) {
@@ -466,7 +494,8 @@ impl HostList {
             && self.slots.is_empty()
             && self.steps.is_empty()
             && self.uploads.is_empty()
-            && self.kept.is_empty();
+            && self.kept.is_empty()
+            && self.pooled.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         self.deferred.clear();
         self.held.clear();
@@ -477,6 +506,7 @@ impl HostList {
         self.refreshing.clear();
         self.uploads.clear();
         self.kept.clear();
+        self.give_back_pooled();
         self.give_back_slots();
         self.worked = false;
         if untouched {
@@ -535,8 +565,10 @@ impl HostList {
 }
 
 impl Drop for HostList {
-    /// Gives back the scratch slots it still holds.
+    /// Gives back the scratch slots and pooled upload buffers it still
+    /// holds.
     fn drop(&mut self) {
         self.give_back_slots();
+        self.give_back_pooled();
     }
 }

@@ -548,3 +548,259 @@ fn slots_keep_their_copies() {
     assert_eq!(release(other), 0);
     assert_eq!(release(views), 0);
 }
+
+/// Spec 07 3.13's line with values of our own: an 8 GiB card keeps 768
+/// MiB under its budget, a 16 GiB one a twentieth, a 4 GiB one a tenth;
+/// a share asked for is held between 50 and 97 percent.
+#[test]
+fn room_lines() {
+    use crate::resource::room::line;
+    assert_eq!(line(8 << 30, None), 7424 << 20);
+    assert_eq!(line(16 << 30, None), (16 << 30) - (16_u64 << 30) / 20);
+    assert_eq!(line(4 << 30, None), (4_u64 << 30) / 10 * 9);
+    assert_eq!(line(8 << 30, Some(80)), (8_u64 << 30) / 100 * 80);
+    assert_eq!(line(8 << 30, Some(99)), (8_u64 << 30) / 100 * 97);
+}
+
+/// Spec 07 3.14's sweep terms on an 8 GiB card: ten minutes and no cap
+/// well under the line, five seconds down to five steps under it near the
+/// line, a second and a half above it, five seconds and no cap without a
+/// budget.
+#[test]
+fn sweep_terms() {
+    use crate::resource::room::{line, terms};
+    let budget = 8_u64 << 30;
+    let line = line(budget, None);
+    let aim = line - 5 * (budget / 100);
+    assert_eq!(terms(6 << 30, budget, None), (600_000, None));
+    assert_eq!(terms(line, budget, None), (5_000, Some(line - aim)));
+    assert_eq!(terms(budget, budget, None), (1_500, Some(budget - aim)));
+    assert_eq!(terms(budget, 0, None), (5_000, None));
+}
+
+/// On the card, spec 07 3.14: a sweep lets go of the idle copy of a
+/// game-filled texture its texture alone holds, which comes again at the
+/// next use, and keeps a copy something else holds and a render target's.
+#[test]
+fn idle_copies_go() {
+    use crate::resource::room::{now_ms, sweep_with};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    if crate::host::host().is_none() {
+        return;
+    }
+    let alone = resource(0x7720_00E0_0000, 28, 0, 3);
+    let held = resource(0x7720_00F0_0000, 28, 0, 3);
+    let target = resource(0x7720_0100_0000, 28, RENDER_TARGET, 3);
+    let copy = |object: *mut c_void, ask| unsafe { copy_of(object.expose_provenance(), ask) };
+    let first = copy(alone, Ask::Make).unwrap().0.serial();
+    let kept = copy(held, Ask::Make).unwrap().0;
+    let rendered = copy(target, Ask::Make).unwrap().0.serial();
+    let later = now_ms() + 60_000;
+    let frame = crate::queue::presents() + 100;
+    let (count, bytes) = sweep_with(later, frame, 0, None);
+    assert!(count >= 1 && bytes > 0);
+    assert!(copy(alone, Ask::Peek).is_none());
+    let again = copy(alone, Ask::Make).unwrap().0.serial();
+    assert_ne!(again, first);
+    assert_eq!(
+        copy(held, Ask::Peek).map(|(found, _)| found.serial()),
+        Some(kept.serial())
+    );
+    assert_eq!(
+        copy(target, Ask::Peek).map(|(found, _)| found.serial()),
+        Some(rendered)
+    );
+    drop(kept);
+    for object in [alone, held, target] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
+}
+
+/// A 2D description of 64 by 64 texels, one level, in `format` with
+/// `flags`.
+fn square(format: u32, flags: u32) -> ResourceDescription {
+    ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 64,
+        depth_or_array: 1,
+        mips: 1,
+        format,
+        samples: 1,
+        flags,
+        ..ResourceDescription::default()
+    }
+}
+
+/// Spec 07 3.7's alias rule with values of our own: a placed texture in
+/// the shared-exponent format is the alias of one of 32-bit unsigned
+/// words the card writes, alike in shape; not of one of another width, a
+/// depth texture, one in a stand-in's copy or one of other texel bytes,
+/// and not when the placed one is itself written.
+#[test]
+fn alias_rules() {
+    use crate::resource::alias::aliases;
+    let placed = square(67, 0);
+    let written = square(42, RENDER_TARGET | 0x4);
+    assert!(aliases(&placed, &written, false));
+    assert!(!aliases(&placed, &written, true));
+    let wider = ResourceDescription {
+        width: 128,
+        ..written
+    };
+    assert!(!aliases(&placed, &wider, false));
+    assert!(!aliases(&placed, &square(40, DEPTH_STENCIL), false));
+    assert!(!aliases(&square(10, 0), &written, false));
+    assert!(!aliases(&square(67, RENDER_TARGET), &written, false));
+}
+
+/// The footprint of the first level of a 64 by 64 texture of four-byte
+/// texels in `format`, rows 256 bytes apart.
+const fn square_rows(format: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: 0,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT(format.cast_signed()),
+            Width: 64,
+            Height: 64,
+            Depth: 1,
+            RowPitch: 256,
+        },
+    }
+}
+
+/// Records on `list` a copy between level 0 of `texture` and `buffer`
+/// laid out as `rows`: into the texture when `into_texture`, out of it
+/// else.
+fn copy_rows(
+    list: &HostList,
+    (texture, buffer): (&ID3D12Resource, &ID3D12Resource),
+    rows: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    into_texture: bool,
+) {
+    let level = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(texture.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    let bytes = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(buffer.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: rows,
+        },
+    };
+    let (to, from) = if into_texture {
+        (&level, &bytes)
+    } else {
+        (&bytes, &level)
+    };
+    unsafe {
+        list.list().CopyTextureRegion(
+            std::ptr::from_ref(to),
+            0,
+            0,
+            0,
+            std::ptr::from_ref(from),
+            None,
+        );
+    }
+    drop(ManuallyDrop::into_inner(level.pResource));
+    drop(ManuallyDrop::into_inner(bytes.pResource));
+}
+
+/// Closes `list` and runs it on `host`.
+fn run_alone(host: &crate::host::Host, mut list: HostList) {
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    run.run(host);
+}
+
+/// On the card, spec 07 3.7: a placed texture in the shared-exponent
+/// format at the address of a texture of 32-bit unsigned words the card
+/// writes is filled from the writer's copy when a list reads it, word for
+/// word, and left in copy-dest.
+#[test]
+fn alias_copies_fill_placed_textures() {
+    use crate::resource::placed::placed_texture;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let address = 0x7730_0000_0000_u64;
+    let shape = square(42, 0x4);
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            address,
+            &raw const shape,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let writer = out;
+    let (written, _) = unsafe { copy_of(writer.expose_provenance(), Ask::Make) }.unwrap();
+    let words: Vec<u8> = (0..64 * 4 * 64_u32)
+        .map(|index| u8::try_from(index * 5 % 251).unwrap())
+        .collect();
+    let staging = make(host, Kind::Upload, 256 * 64).unwrap();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            words.as_ptr(),
+            std::ptr::with_exposed_provenance_mut(staging.cpu),
+            words.len(),
+        );
+    }
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&written, 0x400);
+    copy_rows(
+        &list,
+        (written.texture(), &staging.resource),
+        square_rows(42),
+        true,
+    );
+    let mut placed_words = [0_u32; 14];
+    placed_words[..10].copy_from_slice(&[3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 67, 1]);
+    let object = placed_texture(address, &placed_words).unwrap();
+    assert!(unsafe { crate::resource::alias::fill(host, &mut list, object, address) });
+    let (placed, _) = unsafe { copy_of(object, Ask::Peek) }.unwrap();
+    assert_eq!(list.state_of(&placed), Some(0x400));
+    list.hold(staging);
+    run_alone(host, list);
+    let back = make(host, Kind::ReadBack, 256 * 64).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&placed, 0x800);
+    copy_rows(
+        &list,
+        (placed.texture(), &back.resource),
+        square_rows(67),
+        false,
+    );
+    run_alone(host, list);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(read, words.len()) };
+    assert_eq!(landed, &words[..]);
+    drop((written, placed));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(writer, 0x10) };
+    assert_eq!(unsafe { release(writer) }, 0);
+}

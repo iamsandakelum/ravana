@@ -80,6 +80,7 @@ impl Run {
 
     /// Runs the lists as [`Run::run`] says, the turn of submissions held.
     fn run_in_turn(self, host: &Host) {
+        crate::resource::room::sweep(host);
         for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
             side.host.prepare();
         }

@@ -996,9 +996,16 @@ fn read_placed(
         }
         return;
     }
-    if let Some(object) = placed_texture(address, resource) {
-        unsafe { read_resource(host, list, object, unordered) };
+    let Some(object) = placed_texture(address, resource) else {
+        return;
+    };
+    if unordered.is_none() && unsafe { crate::resource::alias::fill(host, list, object, address) } {
+        if let Some((copy, _)) = unsafe { copies::copy_of(object, Ask::Make) } {
+            list.want(&copy, SHADER_READ);
+        }
+        return;
     }
+    unsafe { read_resource(host, list, object, unordered) };
 }
 
 /// Makes the resource object at `resource` readable by the commands of

@@ -87,3 +87,35 @@ fn lists_bring_title_memory_up_at_submission() {
     assert_eq!(held(&copy, 4000, 96), title[4000..4096]);
     crate::memory::table::unregister(start, object);
 }
+
+/// Spec 03 3.6's upload buckets with values of our own: at least 64 KiB,
+/// powers of two up to 16 MiB, none above.
+#[test]
+fn upload_buckets() {
+    use crate::memory::factory::bucket;
+    assert_eq!(bucket(1), Some(64 << 10));
+    assert_eq!(bucket(65_537), Some(128 << 10));
+    assert_eq!(bucket(16 << 20), Some(16 << 20));
+    assert_eq!(bucket((16 << 20) + 1), None);
+}
+
+/// On the card: an upload buffer given back is taken again for a size of
+/// its bucket, and one above 16 MiB is made at its own size.
+#[test]
+fn upload_buffers_come_again() {
+    use crate::memory::factory::{give_back, upload};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let first = upload(host, 100 << 10).unwrap();
+    assert_eq!(first.size, 128 << 10);
+    let resource = first.resource.clone();
+    give_back(first);
+    let again = upload(host, 70 << 10).unwrap();
+    assert_eq!(again.resource, resource);
+    let large = upload(host, (16 << 20) + 4096).unwrap();
+    assert_eq!(large.size, (16 << 20) + 4096);
+}
