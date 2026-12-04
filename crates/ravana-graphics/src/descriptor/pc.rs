@@ -35,6 +35,7 @@ use super::view::TitleView;
 use super::write::view_at;
 use crate::host::Host;
 use crate::list::host::HostList;
+use crate::memory::factory::{self, Buffer, Kind};
 use crate::resource::copies::{self, Ask};
 use crate::resource::formats::{element, family, pc_format, typeless};
 use crate::resource::objects::buffer_memory_at;
@@ -233,6 +234,10 @@ pub struct PcHeap {
     built: Box<[AtomicU64]>,
     /// Its scratch slots.
     ring: Mutex<Ring>,
+    /// A view heap's stride table, spec 05 3.14.7 and 3.27: a dword per
+    /// slot in upload memory shaders read; none for samplers or when the
+    /// host gave no memory.
+    strides: Option<Buffer>,
 }
 
 impl PcHeap {
@@ -297,6 +302,38 @@ impl PcHeap {
             }
         }
         taken.map(|first| self.sizing.mirrored + first)
+    }
+
+    /// The card address of its stride table, for the binder's root views
+    /// `t252` and `t255` of space 1; none for a sampler heap.
+    pub fn strides(&self) -> Option<u64> {
+        self.strides.as_ref().map(|buffer| buffer.gpu)
+    }
+
+    /// Puts `word` into its stride table at `slot`, as the slot's view
+    /// gives it ([`stride_word`]); nothing past the table or without one.
+    pub fn set_stride(&self, slot: u32, word: u32) {
+        let Some(buffer) = &self.strides else {
+            return;
+        };
+        if slot >= self.sizing.slots || buffer.cpu == 0 {
+            return;
+        }
+        let at = buffer.cpu + usize::try_from(slot).unwrap_or(0) * 4;
+        unsafe { std::ptr::with_exposed_provenance_mut::<u32>(at).write_volatile(word) };
+    }
+
+    /// The word its stride table holds at `slot`; 0 past the table or
+    /// without one.
+    pub fn stride(&self, slot: u32) -> u32 {
+        let Some(buffer) = &self.strides else {
+            return 0;
+        };
+        if slot >= self.sizing.slots || buffer.cpu == 0 {
+            return 0;
+        }
+        let at = buffer.cpu + usize::try_from(slot).unwrap_or(0) * 4;
+        unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() }
     }
 
     /// Gives back `count` scratch slots from heap slot `first`, as a list
@@ -376,7 +413,65 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         sizing,
         built,
         ring: Mutex::new(Ring::new(sizing.scratch)),
+        strides: if views {
+            factory::make(host, Kind::Upload, u64::from(sizing.slots) * 4)
+        } else {
+            None
+        },
     })
+}
+
+/// The integer formats of buffer views shaders read with their bits as
+/// they are: the 32-, 16- and 8-bit unsigned ones.
+const UNSIGNED_FORMATS: [u32; 11] = [3, 7, 12, 17, 25, 30, 36, 42, 50, 57, 62];
+
+/// The signed integer formats.
+const SIGNED_FORMATS: [u32; 10] = [4, 8, 14, 18, 32, 38, 43, 52, 59, 64];
+
+/// The stride table's word for the view `view`, spec 05 3.14.7: for a
+/// buffer view, the bytes of an element (the title's stride, 1 for raw
+/// dwords, else its format's, 0 when unknown), with bit 31 for a typed
+/// view of an integer format and bit 30 too for a signed one; 0 for any
+/// other view.
+pub fn stride_word(view: Option<&TitleView>) -> u32 {
+    let (words, unordered) = match view {
+        Some(TitleView::Resource {
+            description: Some(words),
+            ..
+        }) => (*words, false),
+        Some(TitleView::Unordered {
+            description: Some(words),
+            ..
+        }) => (*words, true),
+        Some(TitleView::Placed {
+            unordered,
+            resource,
+            view,
+        }) if resource[0] == 1 => {
+            let mut words = [0_u32; 10];
+            words.copy_from_slice(&view[..10]);
+            (words, *unordered)
+        }
+        _ => return 0,
+    };
+    if words[1] != 1 {
+        return 0;
+    }
+    let buffer = BufferView::of(&words, unordered);
+    if buffer.stride != 0 {
+        return buffer.stride & 0x3FFF_FFFF;
+    }
+    if buffer.raw {
+        return 1;
+    }
+    let bytes = u32::try_from(buffer.element()).unwrap_or(0) & 0x3FFF_FFFF;
+    if UNSIGNED_FORMATS.contains(&buffer.format) {
+        bytes | 1 << 31
+    } else if SIGNED_FORMATS.contains(&buffer.format) {
+        bytes | 1 << 31 | 1 << 30
+    } else {
+        bytes
+    }
 }
 
 /// Fills `slots` slots of `kind` from processor handle `start`, `step`
@@ -550,9 +645,30 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     if key != 0 && built.load(Ordering::Acquire) == key {
         return;
     }
+    let made = make_slot_at(host, pc, heap, slot, slot, for_draw);
+    built.store(if made { key } else { 0 }, Ordering::Release);
+}
+
+/// Makes the view in title slot `title_slot` of `heap` into PC slot
+/// `pc_slot` of `pc`, spec 05 3.12 and 3.13 at their plainest: built in
+/// this thread's staging slot and copied in, or the null of its kind when
+/// the record names nothing the card can show, and the slot's stride word
+/// written. A texture view makes the texture's copy only `for_draw`.
+/// Whether a view was made.
+pub fn make_slot_at(
+    host: &Host,
+    pc: &PcHeap,
+    heap: &DescriptorHeap,
+    title_slot: u32,
+    pc_slot: u32,
+    for_draw: bool,
+) -> bool {
+    let Some(handle) = heap.handle(title_slot) else {
+        return false;
+    };
     let device = host.device();
     let Some(staging) = staging_slot(device, pc.kind) else {
-        return;
+        return false;
     };
     let view = unsafe { view_at(handle) };
     let made = view
@@ -565,8 +681,57 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
             null_of(device, staging, view.as_ref());
         }
     }
-    unsafe { device.CopyDescriptorsSimple(1, pc.cpu(slot), staging, pc.kind) };
-    built.store(if made { key } else { 0 }, Ordering::Release);
+    unsafe { device.CopyDescriptorsSimple(1, pc.cpu(pc_slot), staging, pc.kind) };
+    if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
+        pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
+    }
+    made
+}
+
+/// The title address and bytes of the constant view recorded at the
+/// title handle `handle`; none for no record or another view.
+///
+/// # Safety
+///
+/// `handle` is 0 or a descriptor slot.
+pub unsafe fn constant_view(handle: usize) -> Option<(u64, u32)> {
+    match unsafe { view_at(handle) }? {
+        TitleView::Constant { address, size } => Some((address, size)),
+        _ => None,
+    }
+}
+
+/// The title address the view recorded at the title handle `handle`
+/// reads from: a constant view's address, a buffer view's first byte, its
+/// buffer's start and its first element's bytes, and a placed buffer
+/// view's address; none for other views or no record.
+///
+/// # Safety
+///
+/// `handle` is 0 or a descriptor slot.
+pub unsafe fn view_address(handle: usize) -> Option<u64> {
+    let (resource, words, unordered) = match unsafe { view_at(handle) }? {
+        TitleView::Constant { address, .. } => return Some(address),
+        TitleView::Placed { resource, view, .. } if resource[0] == 1 => {
+            return Some(placed_address(&view));
+        }
+        TitleView::Resource {
+            resource,
+            description: Some(words),
+        } => (resource, words, false),
+        TitleView::Unordered {
+            resource,
+            description: Some(words),
+            ..
+        } => (resource, words, true),
+        _ => return None,
+    };
+    if words[1] != 1 {
+        return None;
+    }
+    let (address, _) = unsafe { buffer_memory_at(resource) }?;
+    let view = BufferView::of(&words, unordered);
+    address.checked_add(view.first.checked_mul(view.element())?)
 }
 
 /// The states shaders read a texture's copy in: pixel and non-pixel
@@ -772,7 +937,7 @@ fn make_view(
 ) -> bool {
     let device = host.device();
     match *view {
-        TitleView::Constant { address, size } => constant_view(host, at, address, size),
+        TitleView::Constant { address, size } => make_constant_view(host, at, address, size),
         TitleView::Resource {
             resource,
             description,
@@ -1049,7 +1214,12 @@ fn buffer_view_at(
 /// A constant view of `size` bytes at title `address`, spec 05 3.14.2:
 /// the copy holding them, its card address a multiple of 256, at most 64
 /// KiB rounded up to 256 bytes.
-fn constant_view(host: &Host, at: D3D12_CPU_DESCRIPTOR_HANDLE, address: u64, size: u32) -> bool {
+fn make_constant_view(
+    host: &Host,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    address: u64,
+    size: u32,
+) -> bool {
     let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
     let Some(copy) = crate::memory::table::find(host, address, u64::from(bytes)) else {
         return false;
