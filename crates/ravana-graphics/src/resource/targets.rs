@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::copies::{self, Ask, PcTexture};
 use super::formats::{family, pc_format, typeless};
 use super::objects::description_at;
+use crate::descriptor::fit::cut;
 use crate::descriptor::pc::view_format;
 use crate::descriptor::record::DEPTH_TAG;
 use crate::descriptor::write::TargetRecord;
@@ -276,21 +277,6 @@ impl Kind {
     const fn sampled(self) -> bool {
         matches!(self, Self::Sampled | Self::SampledArray)
     }
-}
-
-/// Cuts the slices `first` and `count` name to the `slices` there are:
-/// none when the first is past them; a count of 0 or past the end cut to
-/// the rest, and all of them, `u32::MAX`, kept.
-fn cut(first: u32, count: u32, slices: u32) -> Option<u32> {
-    if first >= slices {
-        return None;
-    }
-    let rest = slices - first;
-    Some(if count == u32::MAX || (1..=rest).contains(&count) {
-        count
-    } else {
-        rest
-    })
 }
 
 /// The target view `words` made to fit a copy of `shape`, spec 05 3.9 at

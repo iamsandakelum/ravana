@@ -5,6 +5,7 @@
 //! time something asks for it, and the slots written follow it.
 
 pub mod copy;
+pub mod fit;
 pub mod heap;
 pub mod pc;
 pub mod record;
@@ -13,6 +14,7 @@ pub mod sampler;
 pub mod signature;
 pub mod table;
 pub mod view;
+pub mod waits;
 pub mod write;
 
 /// A heap of shader views.

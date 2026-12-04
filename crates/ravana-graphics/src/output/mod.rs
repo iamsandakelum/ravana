@@ -5,11 +5,12 @@
 //! the presenter and its swap chain, the first-start hold, the composer
 //! drawing planes, Ravana's
 //! logo on the start screen, the frames kept for checks, the frame meter
-//! and the window's caption that follows it.
+//! with what submissions cost and the window's caption that follows it.
 
 pub mod caption;
 pub mod capture;
 pub mod composer;
+pub mod costs;
 pub mod display;
 pub mod draw;
 pub mod fit;

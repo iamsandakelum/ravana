@@ -178,7 +178,7 @@ pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
 pub(crate) struct Options {
     /// Builds the pipelines not yet built before the game starts.
     pub(crate) warm: bool,
-    /// Prints the game's log lines above the live panel.
+    /// Starts the live panel in its log view.
     pub(crate) verbose: bool,
     /// Prints the game's log lines without the live panel, even on a
     /// console.
@@ -592,8 +592,9 @@ pub(crate) fn unix_seconds() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Tone, WIDEST, bottom, visible_width};
+    use ravana_core::sheet::Sheet;
 
     use super::{Start, sound};
 
@@ -613,12 +614,9 @@ mod tests {
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ the game's lines follow                Ctrl+C here closes the game and saves │";
 
-    /// The sheet before the game's lines is the mockup's on the reference
-    /// PC, every line as wide as the frame at every width; as lines it
-    /// opens with the title and the card; no sound device is a warning.
-    #[test]
-    fn start_sheet() {
-        let start = Start {
+    /// What the reference PC's run starts the game with.
+    fn reference() -> Start {
+        Start {
             context: String::from("1.0.2.1 · Xbox Series X"),
             graphics: Some(String::from(
                 "NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44",
@@ -628,7 +626,21 @@ mod tests {
             controls: String::from("defaults"),
             game: String::from(r"D:\Games\MyDump · the folder ravana.exe is in"),
             log: String::from(r"%LOCALAPPDATA%\Ravana\logs\game-1796057086.log"),
-        };
+        }
+    }
+
+    /// The sheet before the game's lines on the reference PC, for the
+    /// guard over every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        vec![reference().sheet()]
+    }
+
+    /// The sheet before the game's lines is the mockup's on the reference
+    /// PC, every line as wide as the frame at every width; as lines it
+    /// opens with the title and the card; no sound device is a warning.
+    #[test]
+    fn start_sheet() {
+        let start = reference();
         assert_eq!(
             start.sheet().framed(81, &PLAIN).join("\n"),
             format!("{START}\n{}", bottom(80, &PLAIN))

@@ -460,7 +460,8 @@ fn view_heap(count: u32) -> *mut c_void {
 /// made in the title texture's own format, a depth texture's in the
 /// format that reads its depth; a view asking the sRGB format of a
 /// typeless copy takes it; an unordered view of a copy without unordered
-/// access stays null.
+/// access stays null; so does a view from a level past the copy's, while
+/// an array view of more slices than the copy has is cut to its one.
 #[test]
 fn views_fit_their_copies() {
     use crate::descriptor::heap::{DescriptorHeap, heap_of};
@@ -489,14 +490,19 @@ fn views_fit_their_copies() {
     unsafe { unordered(null, colour, null, std::ptr::null(), handle(1)) };
     unsafe { shader_resource(null, depths, std::ptr::null(), handle(2)) };
     unsafe { shader_resource(null, colour, &raw const srgb, handle(3)) };
+    let past: [u32; 10] = [28, 4, 0x1688, 0, 1, 1, 0, 0, 0, 0];
+    let wide: [u32; 10] = [28, 5, 0x1688, 0, 0, 1, 0, 4, 0, 0];
+    unsafe { shader_resource(null, colour, &raw const past, handle(4)) };
+    unsafe { shader_resource(null, colour, &raw const wide, handle(5)) };
     let heap: &DescriptorHeap = state;
-    for slot in 0..4 {
+    for slot in 0..6 {
         rebuild_slot(host, &card, heap, slot, true);
     }
     assert_eq!(
         (card.shows(0), card.shows(1), card.shows(2), card.shows(3)),
         (true, false, true, true)
     );
+    assert_eq!((card.shows(4), card.shows(5)), (false, true));
     let (copy, _) = unsafe { copy_of(colour.expose_provenance(), Ask::Peek) }.unwrap();
     assert!(typeless(copy.format()));
     drop((copy, card));
@@ -552,15 +558,20 @@ fn slots_keep_their_copies() {
 
 /// Spec 07 3.13's line with values of our own: an 8 GiB card keeps 768
 /// MiB under its budget, a 16 GiB one a twentieth, a 4 GiB one a tenth;
-/// a share asked for is held between 50 and 97 percent.
+/// a share asked for is held between 50 and 97 percent. The card has room
+/// for more copies under its line, and when no budget is known.
 #[test]
 fn room_lines() {
-    use crate::resource::room::line;
+    use crate::resource::room::{line, room_at};
     assert_eq!(line(8 << 30, None), 7424 << 20);
     assert_eq!(line(16 << 30, None), (16 << 30) - (16_u64 << 30) / 20);
     assert_eq!(line(4 << 30, None), (4_u64 << 30) / 10 * 9);
     assert_eq!(line(8 << 30, Some(80)), (8_u64 << 30) / 100 * 80);
     assert_eq!(line(8 << 30, Some(99)), (8_u64 << 30) / 100 * 97);
+    assert!(room_at(7000 << 20, 8 << 30, None));
+    assert!(!room_at(7424 << 20, 8 << 30, None));
+    assert!(!room_at(13_722 << 20, 7123 << 20, None));
+    assert!(room_at(13_722 << 20, 0, None));
 }
 
 /// Spec 07 3.14's sweep terms on an 8 GiB card: ten minutes and no cap
@@ -940,4 +951,102 @@ fn target_views_fit_their_copies() {
             unsafe { method(object, 0x10) };
         assert_eq!(unsafe { release(object) }, 0);
     }
+}
+
+/// The footprint of the first level of a 64 by 32 texture of four-byte
+/// texels in `format`, rows 256 bytes apart.
+const fn wide_rows(format: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: 0,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT(format.cast_signed()),
+            Width: 64,
+            Height: 32,
+            Depth: 1,
+            RowPitch: 256,
+        },
+    }
+}
+
+/// On the card, spec 07 3.6 at its plainest: a 32-bit depth texture
+/// shaders also write gets a colour twin beside its copy, in the family's
+/// typeless format; what a list writes into the twin leaves the depth
+/// side behind, the list's next use of the depth side copies the twin
+/// into it first, and the depth copy read back holds what was written.
+#[test]
+fn depth_twins_keep_in_step() {
+    use crate::resource::copies::DEPTH_BEHIND;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let texture = resource(0x7740_0000_0000, 40, DEPTH_STENCIL | 0x4, 3);
+    let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.unwrap();
+    let twin = copy.twin().cloned().unwrap();
+    assert_eq!((copy.format(), twin.format()), (39, 39));
+    assert!(std::sync::Arc::ptr_eq(&twin.depth_of().unwrap(), &copy));
+    let words: Vec<u8> = (0..64 * 32_u32)
+        .flat_map(|index| (f32::from(u16::try_from(index).unwrap()) / 4096.0).to_le_bytes())
+        .collect();
+    let staging = make(host, Kind::Upload, 256 * 32).unwrap();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            words.as_ptr(),
+            std::ptr::with_exposed_provenance_mut(staging.cpu),
+            words.len(),
+        );
+    }
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&twin, 0x400);
+    copy_rows(
+        &list,
+        (twin.texture(), &staging.resource),
+        wide_rows(41),
+        true,
+    );
+    assert_ne!(copy.behind() & DEPTH_BEHIND, 0);
+    list.want(&copy, 0x800);
+    assert_eq!(copy.behind() & DEPTH_BEHIND, 0);
+    let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
+    copy_rows(
+        &list,
+        (copy.texture(), &back.resource),
+        wide_rows(39),
+        false,
+    );
+    list.hold(staging);
+    run_alone(host, list);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(read, words.len()) };
+    assert_eq!(landed, &words[..]);
+    drop((copy, twin));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
+    assert_eq!(unsafe { release(texture) }, 0);
+}
+
+/// Spec 07 3.13's PC room and 3.14 step 7's way back, with figures of our
+/// own: the PC's memory has room under three quarters of a known shared
+/// budget; copies go back to an 8 GiB card with what is left under its
+/// line, at most 64 MiB a sweep, and none at or over it. Copies may lie in
+/// the PC's memory only with no target, depth, unordered access or denial
+/// of shaders, and no clear value.
+#[test]
+fn pc_memory_terms() {
+    use crate::resource::copies::{DENY_SHADER, pc_fit};
+    use crate::resource::room::{back_room, pc_room_at};
+    assert!(!pc_room_at(0, 0));
+    assert!(pc_room_at(11 << 30, 15 << 30));
+    assert!(!pc_room_at(12 << 30, 15 << 30));
+    assert_eq!(back_room(6000 << 20, 8 << 30, None), 64 << 20);
+    assert_eq!(back_room(7400 << 20, 8 << 30, None), 24 << 20);
+    assert_eq!(back_room(8000 << 20, 8 << 30, None), 0);
+    assert_eq!(back_room(1 << 30, 0, None), 0);
+    let plain = square(28, 0);
+    assert!(pc_fit(&plain, [0; 5]));
+    assert!(!pc_fit(&square(28, RENDER_TARGET), [0; 5]));
+    assert!(!pc_fit(&square(28, DENY_SHADER), [0; 5]));
+    assert!(!pc_fit(&plain, [28, 0, 0, 0, 0]));
 }

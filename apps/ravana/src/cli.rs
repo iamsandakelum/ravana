@@ -1,53 +1,86 @@
-//! Command line definition.
+//! The command line of ravana.exe. Its doc comments are its help, which
+//! help.rs draws as sheets: lower-case phrases in plain words, a command
+//! summed up in its first paragraph and said in full in the next.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use clap::builder::styling::{AnsiColor, Color, Style, Styles};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use ravana_core::{ConfigOverrides, Console};
 
-/// Runs your own Xbox Series dump of the title natively on Windows.
+/// What clap still prints itself, its errors as lines, in the panels'
+/// colours: names and headings bold, what a value stands for quiet, the
+/// error failed, what is valid done and what is not a warning.
+const STYLES: Styles = Styles::styled()
+    .header(Style::new().bold())
+    .usage(Style::new().bold())
+    .literal(Style::new().bold())
+    .placeholder(Style::new().fg_color(Some(Color::Ansi(AnsiColor::BrightBlack))))
+    .context(Style::new().fg_color(Some(Color::Ansi(AnsiColor::BrightBlack))))
+    .error(Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red))))
+    .valid(Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green))))
+    .invalid(Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow))));
+
+/// runs your own Xbox Series dump of the game natively on Windows, with
+/// Ravana underneath.
 #[derive(Debug, Parser)]
 #[command(
     name = "ravana",
+    bin_name = "ravana",
     version,
     override_usage = "ravana [OPTIONS] [COMMAND]",
-    after_help = "With no command, ravana runs the game, as `ravana run` does; started on a \
+    after_help = "With no command, ravana runs the game, as ravana run does; started on a \
                   console of its own, as a double click starts it, it first shows its settings, \
-                  saves and logs, and Enter starts the game."
+                  saves and logs, and Enter starts the game.",
+    styles = STYLES
 )]
 pub(crate) struct Cli {
     /// Where the game and Ravana's own data are.
     #[command(flatten)]
     pub(crate) paths: PathArgs,
-    /// Prints lines instead of panels, as when run from a script.
+    /// lines instead of panels, as when run from a script.
     #[arg(long, global = true)]
     pub(crate) plain: bool,
     /// What to do.
     #[command(subcommand)]
     pub(crate) command: Command,
-    /// Whether the line named no command, so that `run` stands for it.
+    /// Whether the line named no command, so that run stands for it.
     #[arg(skip)]
     pub(crate) bare: bool,
 }
 
-/// Locations that override the environment and the configuration file.
+/// Locations that override the environment and the settings file.
 #[derive(Debug, Args)]
 pub(crate) struct PathArgs {
-    /// The folder of your game dump, holding `game_scarlett_master.exe` (default: the folder
-    /// ravana.exe is in, else the current one, when it holds the game). Never written to.
-    #[arg(long, global = true, value_name = "DIR")]
+    /// your game dump; not needed when ravana.exe is in it or starts there;
+    /// never written to.
+    #[arg(long, global = true, value_name = "FOLDER")]
     pub(crate) game_dir: Option<PathBuf>,
-    /// Ravana's home for caches, saves and logs (default: %LOCALAPPDATA%\Ravana).
-    #[arg(long, global = true, value_name = "DIR")]
+    /// where Ravana keeps its cache, saves and logs; %LOCALAPPDATA%\Ravana
+    /// unless set.
+    #[arg(long, global = true, value_name = "FOLDER")]
     pub(crate) home: Option<PathBuf>,
-    /// A configuration file to read instead of `ravana.toml`.
+    /// a settings file other than ravana.toml.
     #[arg(long, global = true, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
-    /// The console to imitate: series-x (default) or series-s.
-    #[arg(long, global = true, value_name = "CONSOLE")]
+    /// series-x, the default, or series-s: the console to imitate.
+    #[arg(
+        long,
+        global = true,
+        value_name = "CONSOLE",
+        ignore_case = true,
+        value_parser = consoles()
+    )]
     pub(crate) console: Option<Console>,
+}
+
+/// The consoles `--console` takes, by their keys, so that its help and its
+/// mistakes can list them.
+fn consoles() -> impl TypedValueParser<Value = Console> {
+    PossibleValuesParser::new(Console::ALL.map(Console::key)).try_map(|key| key.parse::<Console>())
 }
 
 /// Parses `args`, the program's name first; when they give no command, they
@@ -165,8 +198,9 @@ pub(crate) fn mistake(error: &clap::Error, args: &[OsString]) -> Mistyped {
 
 /// The command `args`, a command line with the program's name first,
 /// names, by its own name: the first word that is neither an option nor an
-/// option's value, when it is a command's.
-fn named(args: &[OsString]) -> Option<String> {
+/// option's value, when it is a command's; clap's own help before it, as in
+/// ravana help warm, is passed over.
+pub(crate) fn named(args: &[OsString]) -> Option<String> {
     let line = Cli::command();
     let mut words = args.iter().skip(1).map(|arg| arg.to_string_lossy());
     while let Some(word) = words.next() {
@@ -181,7 +215,7 @@ fn named(args: &[OsString]) -> Option<String> {
             if valued {
                 words.next();
             }
-        } else if !word.starts_with('-') {
+        } else if word != "help" && !word.starts_with('-') {
             return line
                 .find_subcommand(&*word)
                 .map(|command| command.get_name().to_owned());
@@ -231,76 +265,113 @@ fn clap_words(error: &clap::Error) -> String {
         .to_owned()
 }
 
-/// The commands.
+/// The commands, in the order the help lists them.
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum Command {
-    /// Prepares the game and runs it with Ravana underneath, building first the pipelines
-    /// not yet built for it on this PC.
+    /// starts the game with Ravana underneath, building first the pipelines
+    /// not yet built on this PC; ravana alone does the same.
+    ///
+    /// starts the game with Ravana underneath, its live panel in this window
+    /// and every line of its log in a file, after building the pipelines
+    /// earlier play waited for that this PC has not built yet; ravana alone
+    /// does the same, and started by a double click it first shows the
+    /// settings and saves.
     Run {
-        /// Starts the game at once, leaving the pipelines not yet built to be built while it
-        /// plays.
+        /// starts the game at once, leaving the pipelines not yet built to be
+        /// built while it plays.
         #[arg(long)]
         no_warm: bool,
-        /// Prints every one of the game's log lines above the live panel, not only its
-        /// warnings and errors.
+        /// starts in the log view, every line of the game's log above a
+        /// compact panel; L switches back to the panel alone.
         #[arg(long)]
         verbose: bool,
     },
-    /// Builds the game's pipelines on this PC ahead of play, so the driver has them when the
-    /// game asks; a run built before is taken up where it stopped.
+    /// builds the game's pipelines ahead of play, going on where an earlier
+    /// warm stopped.
+    ///
+    /// builds the game's pipelines on this PC ahead of play, so the driver
+    /// has them when the game asks; a warm stopped before goes on where it
+    /// stopped.
     Warm {
-        /// Processes building at once (default: two thirds of the processor's threads).
-        #[arg(long, value_name = "COUNT")]
-        jobs: Option<usize>,
-        /// Builds again every pipeline, those built before and those set aside too.
-        #[arg(long)]
-        again: bool,
-        /// Stops after giving this many pipelines to build, and says how it went.
-        #[arg(long, value_name = "COUNT")]
-        most: Option<usize>,
-        /// Stops giving out pipelines after this many seconds, and says how it went.
-        #[arg(long = "for", value_name = "SECONDS")]
-        seconds: Option<u64>,
-        /// Builds every pipeline the game has, not only those earlier play drew with or waited for.
+        /// builds every pipeline the game has, not only those earlier play drew
+        /// with or waited for.
         #[arg(long)]
         all: bool,
+        /// builds at once; two thirds of the processor's threads unless set.
+        #[arg(long, value_name = "COUNT")]
+        jobs: Option<usize>,
+        /// stops giving out pipelines after this long, and says how it went.
+        #[arg(long = "for", value_name = "SECONDS")]
+        seconds: Option<u64>,
+        /// stops after giving out this many, and says how it went.
+        #[arg(long, value_name = "COUNT")]
+        most: Option<usize>,
+        /// builds every pipeline again, those built before and those set aside
+        /// too.
+        #[arg(long)]
+        again: bool,
     },
-    /// Checks this PC and the game dump against what Ravana needs. Read-only.
+    /// checks this PC and the game dump; changes nothing.
+    ///
+    /// checks this PC, its graphics card and displays, the game dump and
+    /// Ravana's own files against what Ravana needs; changes nothing.
     Doctor,
-    /// Shows where Ravana reads the game and where it writes its own data.
+    /// shows where Ravana reads the game and keeps its own files.
+    ///
+    /// shows where Ravana reads the game, where it keeps its own files and
+    /// which settings file it read, or where it looked for one.
     Paths,
-    /// Prints every key of every situation and what it presses, with the changes in `[controls]`.
+    /// lists every key of every situation and what it presses.
+    ///
+    /// lists how the controls are set, then every key of every situation and
+    /// what it presses on the controller, marking the changes ravana.toml
+    /// makes.
     Controls {
-        /// Prints the default keys, ignoring `[controls]`.
+        /// lists the default keys, leaving out the changes ravana.toml makes.
         #[arg(long)]
         defaults: bool,
     },
-    /// Lists what the game executable and the DLLs beside it import.
+    /// downloads dlss, fsr or d3d12 from its maker, or imports bcpack FILE.
+    ///
+    /// downloads an optional extra from its maker into Ravana's home,
+    /// keeping each file once its checks pass, or imports the BCPack tables
+    /// from a file you have, with nothing downloaded.
+    Get {
+        /// what to get.
+        #[arg(value_enum)]
+        what: Download,
+        /// the file bcpack imports.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+    /// lists what the game's program and libraries ask of the system.
+    ///
+    /// lists the libraries the game's program and the libraries beside it
+    /// import from, the most functions first, and where each is; changes
+    /// nothing.
     Census {
-        /// Also list every imported function.
+        /// adds the images importing from each library and every function they
+        /// import.
         #[arg(long)]
         list: bool,
     },
-    /// Reads every shader program the game ships, decodes its machine code and translates it. Read-only.
+    /// decodes and translates every shader the game ships; changes nothing in
+    /// the game's folder.
+    ///
+    /// reads every shader the game ships, decodes its machine code and
+    /// translates it, keeping the translations in Ravana's cache; changes
+    /// nothing in the game's folder.
     Shaders {
-        /// Prints the machine code of the shaders whose name contains this text, or
-        /// whose digest, as logs name programs, starts with it; programs kept by a run
-        /// with `RAVANA_KEEP_PROGRAMS=1` are found by digest too.
+        /// prints the code of the shaders whose name holds this text, or whose
+        /// digest starts with it, and translates them; programs a run kept are
+        /// found by their digest too.
         #[arg(long, value_name = "NAME")]
         show: Option<String>,
-        /// Also builds a pipeline of every translated program on this PC's graphics card;
-        /// with `--show`, of each program shown, saying how long the driver took.
+        /// also builds a pipeline of every translated program on this PC's
+        /// graphics card, or of each one shown with --show, saying how long the
+        /// driver took.
         #[arg(long, alias = "build")]
         check: bool,
-    },
-    /// Downloads optional files from their makers (dlss, fsr, d3d12), or imports one you have (bcpack FILE).
-    Get {
-        /// What to get.
-        #[arg(value_enum)]
-        what: Download,
-        /// The file to import, for bcpack.
-        #[arg(value_name = "FILE")]
-        file: Option<PathBuf>,
     },
 }
 
@@ -323,16 +394,18 @@ impl Command {
     }
 }
 
-/// Optional third-party files `ravana get` fetches or imports.
+/// The optional extras ravana get fetches or imports, each said as its help
+/// lists it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Download {
-    /// NVIDIA DLSS Super Resolution and Frame Generation (through Streamline).
+    /// NVIDIA DLSS Super Resolution and Frame Generation, through Streamline.
     Dlss,
-    /// AMD FSR 3.1 upscaling and frame generation (FidelityFX SDK).
+    /// AMD FSR 3.1 upscaling and frame generation, from the FidelityFX SDK.
     Fsr,
     /// Microsoft's Direct3D 12 Agility runtime, for older Windows builds.
     D3d12,
-    /// Microsoft's BCPack decoder tables (rANS models, rank tables, BC7 control words, per-format dictionaries), imported from FILE and checked by SHA-256.
+    /// FILE: Microsoft's BCPack decoder tables, which the game's streamed
+    /// textures need, from a file you have, checked by their SHA-256 hash.
     Bcpack,
 }
 
@@ -353,7 +426,11 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::{Command, Mistyped, mistake, parse_from};
+    use clap::CommandFactory as _;
+    use ravana_core::Console;
+    use ravana_core::panel::{COLOURED, Tone};
+
+    use super::{Cli, Command, Mistyped, STYLES, mistake, named, parse_from};
 
     /// `args` as a command line.
     fn line(args: &[&str]) -> Vec<OsString> {
@@ -430,6 +507,95 @@ mod tests {
             said(&["ravana", "census", "--lsit"]).1,
             "--lsit is not an option of census: the nearest is --list"
         );
+        assert_eq!(
+            said(&["ravana", "--console", "one-x"]),
+            owned(
+                "run",
+                "one-x is not a value of --console: series-x or series-s",
+                "ravana --help"
+            )
+        );
+    }
+
+    /// The console is taken by its key in any case, and the help names the
+    /// consoles there are.
+    #[test]
+    fn consoles_by_key() {
+        let console = |args: &[&str]| parse_from(line(args)).unwrap().paths.console;
+        assert_eq!(
+            console(&["ravana", "--console", "series-s", "doctor"]),
+            Some(Console::SeriesS)
+        );
+        assert_eq!(
+            console(&["ravana", "doctor", "--console", "Series-X"]),
+            Some(Console::SeriesX)
+        );
+        assert_eq!(console(&["ravana", "doctor"]), None);
+        let line = Cli::command();
+        let listed: Vec<String> = line
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("console"))
+            .unwrap()
+            .get_possible_values()
+            .iter()
+            .map(|value| value.get_name().to_owned())
+            .collect();
+        assert_eq!(listed, ["series-x", "series-s"]);
+    }
+
+    /// The command a line names for its help: the first word that is a
+    /// command, after options and their values and after clap's own help.
+    #[test]
+    fn names_the_command_asked_about() {
+        let asked = |args: &[&str]| named(&line(args));
+        assert_eq!(
+            asked(&["ravana", "warm", "--help"]),
+            Some(String::from("warm"))
+        );
+        assert_eq!(asked(&["ravana", "help", "get"]), Some(String::from("get")));
+        assert_eq!(asked(&["ravana", "--game-dir", "doctor", "--help"]), None);
+        assert_eq!(
+            asked(&["ravana", "--plain", "census", "-h"]),
+            Some(String::from("census"))
+        );
+        assert_eq!(asked(&["ravana", "--help"]), None);
+        assert_eq!(asked(&["ravana", "help"]), None);
+    }
+
+    /// The program is ravana wherever clap names it, whatever its file is
+    /// called: in the version it prints and in the usage under its errors.
+    #[test]
+    fn named_ravana_everywhere() {
+        assert_eq!(
+            Cli::command().render_version(),
+            format!("ravana {}\n", env!("CARGO_PKG_VERSION"))
+        );
+        let error = parse_from(line(&[r"C:\Games\ravana.exe", "doctor", "--bogus"]))
+            .err()
+            .unwrap();
+        let said = error.render().to_string();
+        assert!(said.contains("Usage: ravana doctor [OPTIONS]"), "{said}");
+        assert!(!said.contains("ravana.exe"), "{said}");
+    }
+
+    /// What clap still prints itself is coloured in the panels' roles:
+    /// names and headings bold, what a value stands for quiet, the error
+    /// failed, what is valid done and what is not a warning.
+    #[test]
+    fn clap_speaks_in_the_palette() {
+        let roles = [
+            (STYLES.get_header(), Tone::Bold),
+            (STYLES.get_usage(), Tone::Bold),
+            (STYLES.get_literal(), Tone::Bold),
+            (STYLES.get_placeholder(), Tone::Quiet),
+            (STYLES.get_context(), Tone::Quiet),
+            (STYLES.get_error(), Tone::Failed),
+            (STYLES.get_valid(), Tone::Done),
+            (STYLES.get_invalid(), Tone::Warning),
+        ];
+        for (style, tone) in roles {
+            assert_eq!(style.render().to_string(), COLOURED.of(tone), "{tone:?}");
+        }
     }
 
     /// Each command's title words: its view's name, the shaders' by what

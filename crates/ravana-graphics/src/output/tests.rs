@@ -5,10 +5,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::caption::{self, caption};
+use super::costs::{self, Cost, Taken};
 use super::fit::{Place, fit, whole};
 use super::formats::{self, Plane, swap_family, swap_format, view_format};
 use super::hold::{Hold, LONGEST};
-use super::meter::Meter;
+use super::meter::{Figures, Meter};
 use super::pacing::{Pacing, pacing};
 use super::plan::{CANNOT_PRESENT, Composer, Given, Overlay, Path, plan};
 
@@ -327,4 +328,38 @@ fn holds_frames_on_a_first_start() {
     assert!(long.keeps(Some(500), start + Duration::from_secs(119)));
     assert!(!long.keeps(Some(500), start + LONGEST));
     assert!(!long.keeps(Some(500), start + LONGEST + Duration::from_secs(1)));
+}
+
+/// What submissions cost comes out a frame: microseconds as milliseconds
+/// and bytes as megabytes over the second's frames, nothing over none,
+/// filling the frame line's preparing, copies, textures, card and copying
+/// back; what is counted is taken once.
+#[test]
+fn costs_come_out_a_frame() {
+    let taken = Taken {
+        micros: [6_000, 1_500, 750, 27_000, 3_000],
+        bytes: [0, 3 << 20, 1 << 20, 0, 6 << 20],
+    };
+    assert_eq!(taken.per_frame(Cost::Copies, 3), (0.5, 1.0));
+    assert_eq!(taken.per_frame(Cost::Card, 0), (0.0, 0.0));
+    let mut figures = Figures {
+        draws: 40.0,
+        ..Figures::default()
+    };
+    taken.fill(&mut figures, 3);
+    assert_eq!(
+        figures,
+        Figures {
+            preparing: 2.0,
+            copies: (0.5, 1.0),
+            textures: (0.25, 1.0 / 3.0),
+            card: 9.0,
+            copying_back: (1.0, 2.0),
+            draws: 40.0,
+            ..Figures::default()
+        }
+    );
+    costs::add(Cost::Textures, Duration::from_micros(250), 4_096);
+    let first = costs::take();
+    assert!(first.micros[2] >= 250 && first.bytes[2] >= 4_096);
 }

@@ -370,21 +370,24 @@ pub fn gpu_table(handle: u64) -> Option<u64> {
     (slot < card.sizing().mirrored).then(|| card.gpu(slot))
 }
 
+/// Runs `visit` on the first registered heap holding `handle` and its slot
+/// there, the registry held so the heap stays meanwhile; `None` outside
+/// every heap.
+pub fn holding<T>(handle: usize, visit: impl FnOnce(&DescriptorHeap, u32) -> T) -> Option<T> {
+    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    let &(_, _, heap) = registry
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    let heap = unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance(heap)) };
+    let slot = heap.slot(handle)?;
+    Some(visit(heap, slot))
+}
+
 /// Makes the card side follow a write at `handle`: in the first
 /// registered heap holding it, the slot is made on the card, or waits for
 /// the card side.
 pub fn follow(handle: usize) {
-    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
-    let Some(&(_, _, heap)) = registry
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
-    else {
-        return;
-    };
-    let heap = unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance(heap)) };
-    if let Some(slot) = heap.slot(handle) {
-        heap.wait(slot, 1);
-    }
+    holding(handle, |heap, slot| heap.wait(slot, 1));
 }
 
 /// Makes the card side follow a write of `count` slots from `first`,

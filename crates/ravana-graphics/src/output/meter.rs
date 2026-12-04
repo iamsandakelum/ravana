@@ -291,14 +291,15 @@ fn times(intervals: &mut [f64]) -> Times {
     }
 }
 
-/// Speaks `second`: its frame times and frame rate, then every other
-/// part's line, and parks the caption of `window` (an address; 0 for
-/// none).
+/// Speaks `second`: its frame times and frame rate with what its
+/// submissions cost a frame, then every other part's line, and parks the
+/// caption of `window` (an address; 0 for none).
 pub fn speak(second: &Second, window: usize) {
-    let figures = FIGURES
+    let mut figures = FIGURES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .map_or_else(Figures::default, |source| source(second.presents));
+    super::costs::take().fill(&mut figures, second.presents);
     let (fps, milliseconds) = (second.fps(), second.milliseconds());
     let times = &second.times;
     tracing::info!(

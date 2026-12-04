@@ -13,6 +13,7 @@ mod fence;
 mod fresh_tables;
 mod heap_buffers;
 mod host;
+mod levels;
 mod line;
 mod list;
 mod memory;
@@ -29,6 +30,7 @@ mod starts;
 mod steps;
 mod targets;
 mod values;
+mod waits;
 mod xg;
 
 use std::ffi::c_void;

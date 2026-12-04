@@ -9,7 +9,6 @@ dead crates/ravana-core filled_halves
 dead crates/ravana-core for_display
 dead crates/ravana-core is_within
 dead crates/ravana-core mebibytes
-dead crates/ravana-core pieces_width
 dead crates/ravana-core rounded_glyph
 dead crates/ravana-formats ALLOW_RENDER_TARGET
 dead crates/ravana-formats HEADER_BYTES

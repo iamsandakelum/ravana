@@ -41,6 +41,9 @@ static RESIDENT: Timings = Timings::new();
 /// Mappings waited for: how often, for how long.
 static MAPPED: Timings = Timings::new();
 
+/// Waits a run of the kit for another wait covered, so they ran nothing.
+static SHARED: AtomicU64 = AtomicU64::new(0);
+
 /// Calls between the lines that tell how memory was made resident.
 const RESIDENT_EVERY: u64 = 1000;
 
@@ -317,13 +320,20 @@ impl Kit {
 pub struct MappedWait {
     /// The kit, once made.
     kit: Mutex<Option<Kit>>,
+    /// Waits asked for so far.
+    asked: AtomicU64,
+    /// The waits asked for before the last kit run began, all of them
+    /// covered by it.
+    covered: AtomicU64,
 }
 
 impl MappedWait {
     /// Waits until the system has made every mapping into the card's
     /// address space it was asked for on `device` so far; nothing while
-    /// the rule does not hold. Counted, timed, and told at the first and
-    /// every 200th wait.
+    /// the rule does not hold. One run of the kit covers every wait asked
+    /// for before it began, so a wait finding a later run done, or done
+    /// while it waited for the kit, runs nothing. Counted, timed, and told
+    /// at the first and every 200th wait.
     ///
     /// # Errors
     ///
@@ -334,16 +344,49 @@ impl MappedWait {
             return Ok(());
         }
         let started = Instant::now();
+        let ticket = self.asked.fetch_add(1, Ordering::AcqRel) + 1;
+        if !self.run_for(device, ticket)? {
+            SHARED.fetch_add(1, Ordering::Relaxed);
+        }
+        let (calls, total, longest) = MAPPED.add(started);
+        if calls == 1 || calls.is_multiple_of(MAPPED_EVERY) {
+            let shared = SHARED.load(Ordering::Relaxed);
+            tracing::info!(target: "d3d12", calls, shared, total_ms = total / 1000, longest_us = longest, "the card's mappings waited for");
+        }
+        Ok(())
+    }
+
+    /// The waits asked for so far, and how many of them the last run of
+    /// the kit covered.
+    pub fn counts(&self) -> (u64, u64) {
+        (
+            self.asked.load(Ordering::Acquire),
+            self.covered.load(Ordering::Acquire),
+        )
+    }
+
+    /// Runs the kit for the wait numbered `ticket` unless a run that began
+    /// after it was asked for is done, checked again once the kit is
+    /// free; whether it ran.
+    ///
+    /// # Errors
+    ///
+    /// As [`MappedWait::wait`].
+    fn run_for(&self, device: &ID3D12Device, ticket: u64) -> Result<bool, GraphicsError> {
+        if self.covered.load(Ordering::Acquire) >= ticket {
+            return Ok(false);
+        }
         let mut kit = self.kit.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.covered.load(Ordering::Acquire) >= ticket {
+            return Ok(false);
+        }
         let kit = match &mut *kit {
             Some(kit) => kit,
             empty => empty.insert(Kit::make(device)?),
         };
+        let covering = self.asked.load(Ordering::Acquire);
         kit.run()?;
-        let (calls, total, longest) = MAPPED.add(started);
-        if calls == 1 || calls.is_multiple_of(MAPPED_EVERY) {
-            tracing::info!(target: "d3d12", calls, total_ms = total / 1000, longest_us = longest, "the card's mappings waited for");
-        }
-        Ok(())
+        self.covered.fetch_max(covering, Ordering::AcqRel);
+        Ok(true)
     }
 }

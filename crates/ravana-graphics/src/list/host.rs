@@ -25,10 +25,22 @@ use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::memory;
 use crate::queue::values::{self, Written};
-use crate::resource::copies::{PcTexture, Upload, transition};
+use crate::resource::copies::{DEPTH_BEHIND, PcTexture, TWIN_BEHIND, Upload, transition};
 
 /// The most lists the pool keeps.
 const MOST_KEPT: usize = 512;
+
+/// The depth-write state.
+const DEPTH_WRITE: u32 = 0x10;
+
+/// The unordered-access state.
+const UNORDERED_ACCESS: u32 = 0x8;
+
+/// The copy-dest state.
+const COPY_DEST: u32 = 0x400;
+
+/// The copy-source state.
+const COPY_SOURCE: u32 = 0x800;
 
 /// The epochs given out: renewed whenever something a draw's bring-up
 /// depends on changes.
@@ -242,6 +254,48 @@ impl HostList {
     /// the state the list left it in, when that differs.
     pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
         let wanted = copy.legal(wanted);
+        self.keep_in_step(copy, wanted);
+        self.want_plain(copy, wanted);
+    }
+
+    /// Keeps a depth copy and its colour twin in step as this list uses a
+    /// side of them, spec 03 3.6 and spec 07 3.6 at their plainest: a side
+    /// the other side wrote since is first copied into from it, whole, as
+    /// recorded now; writing the depth side, as a target or a copy's
+    /// destination, leaves the twin behind, and writing the twin, through
+    /// unordered views or as a copy's destination, leaves the depth side
+    /// behind.
+    fn keep_in_step(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        if let Some(twin) = copy.twin() {
+            if copy.behind() & DEPTH_BEHIND != 0 {
+                copy.clear_behind(DEPTH_BEHIND);
+                self.sync(twin, copy);
+            }
+            if wanted & (DEPTH_WRITE | COPY_DEST) != 0 {
+                copy.mark_behind(TWIN_BEHIND);
+            }
+        } else if let Some(depth) = copy.depth_of() {
+            if depth.behind() & TWIN_BEHIND != 0 {
+                depth.clear_behind(TWIN_BEHIND);
+                self.sync(&depth, copy);
+            }
+            if wanted & (UNORDERED_ACCESS | COPY_DEST) != 0 {
+                depth.mark_behind(DEPTH_BEHIND);
+            }
+        }
+    }
+
+    /// Records a whole copy of `from` into `to` on this list, the two
+    /// moved to copy-source and copy-dest.
+    fn sync(&mut self, from: &Arc<PcTexture>, to: &Arc<PcTexture>) {
+        self.want_plain(from, COPY_SOURCE);
+        self.want_plain(to, COPY_DEST);
+        unsafe { self.list.CopyResource(to.texture(), from.texture()) };
+    }
+
+    /// Moves `copy` to `wanted` as [`HostList::want`] says, its twin left
+    /// as it is.
+    fn want_plain(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
         if let Some(noted) = self
             .states
             .iter_mut()
@@ -475,6 +529,17 @@ impl HostList {
     ///
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
+        let behind: Vec<(Arc<PcTexture>, Arc<PcTexture>)> = self
+            .states
+            .iter()
+            .filter_map(|noted| Some((Arc::clone(&noted.copy), noted.copy.depth_of()?)))
+            .filter(|(_, depth)| depth.behind() & DEPTH_BEHIND != 0)
+            .collect();
+        for (twin, depth) in behind {
+            depth.clear_behind(DEPTH_BEHIND);
+            self.sync(&twin, &depth);
+            self.want_plain(&depth, depth.legal(0x40 | 0x80));
+        }
         self.left_open = (0, 0);
         self.indirect.close(&self.list);
         self.open = false;

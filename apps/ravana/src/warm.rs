@@ -1965,12 +1965,12 @@ fn tally_rows(tally: &Tally, commit: Option<u64>, now: Instant) -> [Vec<Piece>; 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
 
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Piece, WIDEST, visible_width};
-    use ravana_core::sheet::Row;
+    use ravana_core::sheet::{Row, Sheet};
 
     use super::{
         BOOK_EARLY, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK, Face, Order, Outcome,
@@ -2246,10 +2246,8 @@ mod tests {
         );
     }
 
-    /// A warm with nothing to build prints the sheet of its mockup, 80
-    /// columns wide and without colour.
-    #[test]
-    fn nothing_to_build() {
+    /// The sheet of a warm with nothing to build on the reference PC.
+    fn nothing() -> Sheet {
         let face = Face {
             context: String::from("1.0.2.1 · Xbox Series X"),
             card: String::from("NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44"),
@@ -2259,13 +2257,23 @@ mod tests {
             before: 2_526,
             ..Outcome::default()
         };
-        assert_eq!(
-            nothing_sheet(&outcome, &face).framed(81, &PLAIN).join("\n"),
-            NOTHING
-        );
+        nothing_sheet(&outcome, &face)
+    }
+
+    /// The sheet of a warm with nothing to build, for the guard over every
+    /// view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        vec![nothing()]
+    }
+
+    /// A warm with nothing to build prints the sheet of its mockup, 80
+    /// columns wide and without colour.
+    #[test]
+    fn nothing_to_build() {
+        assert_eq!(nothing().framed(81, &PLAIN).join("\n"), NOTHING);
         for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {
-                for line in nothing_sheet(&outcome, &face).framed(width + 1, palette) {
+                for line in nothing().framed(width + 1, palette) {
                     assert_eq!(visible_width(&line), width, "{width}: {line}");
                 }
             }

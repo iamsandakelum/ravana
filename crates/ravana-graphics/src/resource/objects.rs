@@ -242,6 +242,12 @@ impl Resource {
         self.description.dimension == BUFFER
     }
 
+    /// Whether it lies in memory the title placed it in, a heap of its own
+    /// or an address it mapped, rather than a block of its own.
+    pub fn placed(&self) -> bool {
+        !matches!(self.backing, Backing::Committed { .. })
+    }
+
     /// A buffer's memory: the title address it starts at and its bytes;
     /// `None` for a texture.
     pub fn buffer_memory(&self) -> Option<(u64, u64)> {
@@ -270,6 +276,7 @@ impl Drop for Resource {
     fn drop(&mut self) {
         let object = Object::<Self>::address_of(self);
         crate::descriptor::table::released(object);
+        crate::descriptor::waits::forget(object);
         if let Some((address, _)) = self.buffer_memory() {
             crate::memory::table::unregister(address, object);
         }

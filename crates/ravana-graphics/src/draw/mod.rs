@@ -8,9 +8,11 @@
 //! and dispatches run on the card through them, the texture passes ahead
 //! of draws, the scratch memory of PC lists the processor fills, and the
 //! pick backlog of slots shaders may pick by index with its table stamps,
-//! footprints and heap texture pass, and what a bind sets where the title
-//! gave nothing.
+//! footprints and heap texture pass, the memory notices that make its
+//! slots due and texture memory away from them, and what a bind sets
+//! where the title gave nothing.
 
+pub mod away;
 pub mod backlog;
 pub mod bake;
 pub mod binder;
@@ -20,6 +22,7 @@ pub mod dispatch;
 pub mod footprints;
 pub mod heap_pass;
 pub mod indirect;
+pub mod notices;
 pub mod plan;
 pub mod primitive;
 pub mod run;
