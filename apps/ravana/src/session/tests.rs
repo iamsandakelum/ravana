@@ -224,8 +224,8 @@ fn start_events() -> [Event; 8] {
     ]
 }
 
-/// The lines above the panel of a run on a console whose keys Ravana
-/// reads: warnings and errors, L switching to every line.
+/// The panel view of a run on a console whose keys Ravana reads: no line
+/// above the panel, L switching to the log view.
 const PANEL_VIEW: Lines = Lines {
     every: false,
     key: true,
@@ -875,35 +875,31 @@ fn sums_up() {
     assert_eq!(catalogue::area("cpu"), "processor");
 }
 
-/// Above the panel, warnings and errors show as they come, and every line
-/// does with `--verbose`.
+/// The panel view keeps no line above the panel, not even a warning or an
+/// error, which the footer counts; the log view, as `--verbose` starts,
+/// keeps every line.
 #[test]
-fn shows_warnings_and_errors_above_the_panel() {
-    let problems_only = Lines {
+fn the_panel_view_keeps_no_line_above_it() {
+    let panel_view = Lines {
         every: false,
         key: false,
     };
-    let mut problems = Model::new(header(), Some(problems_only));
-    let mut every = Model::new(
+    let mut panel = Model::new(header(), Some(panel_view));
+    let mut log = Model::new(
         header(),
         Some(Lines {
             every: true,
-            ..problems_only
+            ..panel_view
         }),
     );
-    for model in [&mut problems, &mut every] {
+    for model in [&mut panel, &mut log] {
         for (ms, level) in [(10, Level::INFO), (20, Level::WARN), (30, Level::ERROR)] {
             model.event(&event(ms, level, "storage", "a line", &[]), at(1.0));
         }
     }
-    let shown = problems.take_above(10, at(1.0));
-    assert_eq!(shown.len(), 2);
-    assert!(
-        shown
-            .iter()
-            .all(|entry| !matches!(entry, Above::Logged(line) if line.level == Level::INFO))
-    );
-    assert_eq!(every.take_above(10, at(1.0)).len(), 3);
+    assert_eq!(panel.take_above(10, at(1.0)), Vec::<Above>::new());
+    assert_eq!((panel.warnings, panel.errors), (1, 1));
+    assert_eq!(log.take_above(10, at(1.0)).len(), 3);
 }
 
 /// The run's panel while the warm before play builds the pipelines not yet
@@ -1050,13 +1046,19 @@ fn warm_feeds_the_panel() {
     );
 }
 
-/// Above the panel a run of the same warning is drawn once, then a quiet
+/// In the log view a run of the same warning is drawn once, then a quiet
 /// row under it says how many more times it came, once a second passes
 /// without it or another line comes; a line with another field is not the
 /// same line, and the rows are set in under the message.
 #[test]
 fn repeats_fold() {
-    let mut model = Model::new(header(), Some(PANEL_VIEW));
+    let mut model = Model::new(
+        header(),
+        Some(Lines {
+            every: true,
+            ..PANEL_VIEW
+        }),
+    );
     let warning = |ms: u64, size: &str| {
         event(
             ms,
@@ -1094,19 +1096,19 @@ fn repeats_fold() {
     assert!(matches!(&next[3], Above::Logged(line) if line.level == Level::ERROR));
 }
 
-/// L switches the view above the panel. In the panel view, the default,
-/// only warnings and errors come above the whole panel and its footer says
-/// so and what L does, the hint kept where both fit; in the full view every
-/// line comes and the panel keeps only its title, frames and footer. Once
-/// the run ended the whole panel stays, and without the key nothing
-/// mentions it.
+/// L switches between the panel view, the default, and the log view. The
+/// panel view has no line above the panel and its footer says what L does,
+/// the hint kept where both fit; in the log view every line comes and the
+/// panel keeps only its title, frames and footer. A switch lets go the
+/// lines not yet drawn. Once the run ended the whole panel stays, and
+/// without the key nothing mentions it.
 #[test]
 fn the_key_switches_the_view() {
     let mut model = readme_sample();
     let wide = draw(&model, at(24.0), 105, 40, &PLAIN);
     assert_eq!(wide.len(), 26);
     assert!(
-        wide[24].starts_with("│ 0:24 elapsed · warnings and errors · L shows every line ")
+        wide[24].starts_with("│ 0:24 elapsed · L shows the log ")
             && wide[24].ends_with(" Ctrl+C here closes the game and saves │"),
         "{}",
         wide[24]
@@ -1117,19 +1119,24 @@ fn the_key_switches_the_view() {
         &event(24_010, Level::WARN, "storage", "a slow read", &[]),
         at(24.0),
     );
-    assert_eq!(model.take_above(100, at(24.0)).len(), 1);
+    assert_eq!(model.take_above(100, at(24.0)), Vec::<Above>::new());
     model.switch();
     let compact = draw(&model, at(24.0), 81, 40, &PLAIN);
     assert_eq!(compact.len(), 3, "{compact:#?}");
     assert_eq!(compact[0].trim_end(), "RAVANA 1.0.0 · start screen · 0:24");
     assert!(compact[1].starts_with("frames 30.0 fps"), "{compact:#?}");
     assert!(
-        compact[2].starts_with("0:24 elapsed · 1 warning · every line · L shows warnings only"),
+        compact[2].starts_with("0:24 elapsed · 1 warning · the log · L shows the panel"),
         "{compact:#?}"
     );
     model.event(&info(25_000), at(25.0));
     assert_eq!(model.take_above(100, at(25.0)).len(), 1);
+    model.event(
+        &event(25_500, Level::ERROR, "storage", "a read failed", &[]),
+        at(25.5),
+    );
     model.switch();
+    assert_eq!(model.take_above(100, at(25.5)), Vec::<Above>::new());
     model.event(&info(26_000), at(26.0));
     assert_eq!(model.take_above(100, at(26.0)), Vec::<Above>::new());
     model.lines = Some(Lines {
@@ -1151,7 +1158,7 @@ fn the_key_switches_the_view() {
     assert!(summary.iter().all(|line| !line.contains("L shows")));
 }
 
-/// `--verbose` starts in the full view: once the game started every line
+/// `--verbose` starts in the log view: once the game started every line
 /// comes above the panel, which takes its title, frames and footer alone,
 /// at any size. Before the game starts there is no log yet: the whole
 /// panel shows, and nothing mentions L.
@@ -1174,7 +1181,7 @@ fn verbose_starts_full() {
     let lines = draw(&model, at(1.0), 81, 40, &PLAIN);
     assert_eq!(lines.len(), 3, "{lines:#?}");
     assert!(
-        lines[2].starts_with("0:01 elapsed · every line · L shows warnings only"),
+        lines[2].starts_with("0:01 elapsed · the log · L shows the panel"),
         "{lines:#?}"
     );
     for columns in 1..=120 {

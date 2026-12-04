@@ -1,10 +1,10 @@
 //! `ravana run` on a console: a live panel the launcher draws while the
 //! game runs, from what the game relays on a pipe of its own, the PC's
 //! figures and the launcher's own steps, with the warm before play inside
-//! it and the game's log lines above it, which L in the console switches
-//! between warnings and errors and every line. The launcher is its one
-//! writer, and it outlives the game, so the panel stays as the run's
-//! summary however the game ended.
+//! it. Nothing is printed above it: L in the console switches to the log
+//! view, every one of the game's log lines above a compact panel, and back
+//! to the panel alone. The launcher is its one writer, and it outlives the
+//! game, so the panel stays as the run's summary however the game ended.
 
 mod catalogue;
 mod ending;
@@ -81,13 +81,17 @@ const STATUSES: u32 = 0x8000_0000;
 pub(crate) struct Options {
     /// Builds the pipelines not yet built before the game starts.
     pub(crate) warm: bool,
-    /// Starts with every one of the game's log lines above the panel, not
-    /// only its warnings and errors.
+    /// Starts in the log view, every one of the game's log lines above the
+    /// panel.
     pub(crate) verbose: bool,
     /// Ravana has its console to itself, so a run stopped by an error is
     /// left on screen until a key is pressed.
     pub(crate) alone: bool,
 }
+
+/// Clears the console and what scrolled off it and puts the cursor home,
+/// so a view L switches to starts on an empty console.
+const WIPE: &str = "\x1b[H\x1b[2J\x1b[3J";
 
 /// What the run's threads share.
 #[derive(Debug)]
@@ -224,12 +228,13 @@ fn sample(game: Option<&OwnedHandle>) -> Sample {
 
 /// The painter's thread: samples the PC and the warm before play, draws
 /// the panel over its last frame when it changed, with the lines waiting
-/// above it drawn by the kit to the console's width, and copies it when
-/// asked; until told to stop.
+/// above it drawn by the kit to the console's width, on a cleared console
+/// when L switched the view, and copies it when asked; until told to stop.
 fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>) {
     let mut copy = copy;
     let mut redraw = Redraw::default();
     let mut last: Vec<String> = Vec::new();
+    let mut shown = None;
     let mut console = std::io::stderr();
     let palette = surface.palette();
     let glyphs = surface.glyphs();
@@ -249,12 +254,13 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
         };
         let glances = shared.glances();
         let now = shared.now();
-        let (lines, above, plain) = {
+        let (lines, above, plain, every) = {
             let mut model = shared.model();
             model.sample(figures, now);
             if let Some(glances) = &glances {
                 model.warming(glances, now);
             }
+            let every = model.lines.map(|lines| lines.every);
             let above = model.take_above(LINES_A_FRAME, now);
             let mut view = View {
                 model: &model,
@@ -268,8 +274,14 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
                 view.palette = &PLAIN;
                 render::render(&view)
             });
-            (lines, above, plain)
+            (lines, above, plain, every)
         };
+        if shown.is_some() && shown != every {
+            let _ = console.write_all(WIPE.as_bytes());
+            redraw.keep();
+            last.clear();
+        }
+        shown = every;
         let lines: Vec<String> = lines.iter().map(|line| glyphs.draw(line)).collect();
         let above: Vec<String> = above
             .iter()
@@ -323,8 +335,8 @@ fn read_relay(shared: &Shared, pipe: PipeReader, done: &std::sync::mpsc::Sender<
     let _ = done.send(());
 }
 
-/// Reads the console's keys until `over`: each L or l switches the view
-/// above the panel, and the painter draws at once. Standard input that is
+/// Reads the console's keys until `over`: each L or l switches between the
+/// panel and the log view, and the painter draws at once. Standard input that is
 /// not a console ends it.
 fn read_keys(shared: &Shared, over: &AtomicBool) {
     while !over.load(Ordering::Acquire) {
@@ -405,8 +417,8 @@ fn restore_on_panic() {
 /// Prepares and starts the game with the live panel on `surface`, after
 /// building the pipelines not yet built unless asked not to, the warm shown
 /// inside the panel; waits for it, and leaves the panel as the run's
-/// summary. While it runs, L in the console switches the view above the
-/// panel. An error stops the run in the panel, whose last frame is left
+/// summary. While it runs, L in the console switches between the panel
+/// and the log view. An error stops the run in the panel, whose last frame is left
 /// with the error as its ending.
 ///
 /// # Errors

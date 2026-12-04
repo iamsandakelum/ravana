@@ -514,9 +514,9 @@ pub(crate) struct Model {
 /// The game's log lines shown above the panel, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Lines {
-    /// Whether every line shows, the full log view with the panel cut to
-    /// its compact form, not only warnings and errors above the whole
-    /// panel.
+    /// Whether the log view shows: every one of the game's log lines above
+    /// the panel cut to its compact form. The panel view, the default, has
+    /// no line above it.
     pub(crate) every: bool,
     /// Whether L in the console switches between the two views.
     pub(crate) key: bool,
@@ -733,11 +733,11 @@ impl Model {
         }
     }
 
-    /// Keeps `line`, as the relay passed it, for the view above the panel
-    /// when there is one, or when the relay never greeted, as then nothing
-    /// else is known.
+    /// Keeps `line`, as the relay passed it, for the log view while it
+    /// shows, or with no view at all when the relay never greeted, as then
+    /// nothing else is known.
     fn keep_raw(&mut self, line: String) {
-        if self.lines.is_none() && self.greeted {
+        if !self.lines.map_or(!self.greeted, |lines| lines.every) {
             return;
         }
         self.fold();
@@ -782,13 +782,11 @@ impl Model {
         self.above.push_back(entry);
     }
 
-    /// Takes an event logged by the game, kept for the view above the
-    /// panel when it shows every line or the event is a warning or an
-    /// error; whether the feed changed.
+    /// Takes an event logged by the game, kept only while the log view
+    /// shows: the panel view has no line above the panel, its warnings and
+    /// errors counted in the footer; whether the feed changed.
     pub(crate) fn event(&mut self, event: &Event, now: Duration) -> bool {
-        if let Some(lines) = self.lines
-            && (lines.every || event.level <= Level::WARN)
-        {
+        if self.lines.is_some_and(|lines| lines.every) {
             let line = Logged::new(
                 Duration::from_millis(event.ms),
                 event.level,
@@ -1332,14 +1330,16 @@ impl Model {
             .filter(|_| self.started.is_some() && self.ending.is_none())
     }
 
-    /// Switches the view above the panel, when L switches it: every line
-    /// with the panel compact, or warnings and errors above the whole
-    /// panel. What comes next follows it; lines drawn stay as they are.
+    /// Switches between the panel view and the log view, when L switches
+    /// them: the lines not yet drawn are let go, and the painter clears the
+    /// console for the view it draws next.
     pub(crate) fn switch(&mut self) {
         if let Some(lines) = &mut self.lines
             && lines.key
         {
             lines.every = !lines.every;
+            self.above.clear();
+            self.run = None;
         }
     }
 

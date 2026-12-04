@@ -698,8 +698,8 @@ fn footer(view: &View<'_>, inner: usize) -> String {
 
 /// The footer's left and its hint. The left holds the time elapsed or
 /// played, the warnings, the errors and the events only in the log, then,
-/// while the game runs and L switches the view above the panel, the view
-/// and what L shows. The hint says how to close the game, how to stop the
+/// while the game runs and L switches between the panel and the log view,
+/// the view and what L shows. The hint says how to close the game, how to stop the
 /// warm before play, where every line is, or, for a run stopped on a
 /// console of Ravana's own, that a key closes the window.
 fn footer_parts(view: &View<'_>) -> (Vec<Piece>, &'static str) {
@@ -740,9 +740,9 @@ fn footer_parts(view: &View<'_>) -> (Vec<Piece>, &'static str) {
     }
     if let Some(lines) = model.log_lines().filter(|lines| lines.key) {
         let words = if lines.every {
-            " · every line · L shows warnings only"
+            " · the log · L shows the panel"
         } else {
-            " · warnings and errors · L shows every line"
+            " · L shows the log"
         };
         left.push(piece(Tone::Quiet, words));
     }
