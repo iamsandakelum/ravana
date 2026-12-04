@@ -8,8 +8,8 @@
 
 use ravana_core::display::{DisplayMode, FrameRate};
 use ravana_core::graphics::{
-    DARK_AREAS_MOST, DlssMode, FrameGeneration, TextureDetail, Upscaling, VRAM_LIMIT_LEAST,
-    VRAM_LIMIT_MOST, VramLimit,
+    DARK_AREAS_MOST, DlssMode, FrameGeneration, FrameKind, TextureDetail, Upscaling,
+    VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit,
 };
 use ravana_core::settings::{Change, quoted};
 use ravana_core::{Config, Console, Output};
@@ -151,9 +151,7 @@ impl Row {
 /// Settings chosen together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Preset {
-    /// What suits this PC: every setting at auto.
-    Recommended,
-    /// The console's own upscaler.
+    /// As the console: the game's own upscaler, what Ravana starts with.
     Console,
     /// DLSS Quality.
     Quality,
@@ -165,8 +163,7 @@ pub(crate) enum Preset {
 
 impl Preset {
     /// Every preset, in the order offered.
-    const ALL: [Self; 5] = [
-        Self::Recommended,
+    const ALL: [Self; 4] = [
         Self::Console,
         Self::Quality,
         Self::Balanced,
@@ -176,7 +173,6 @@ impl Preset {
     /// Its name on the screen.
     pub(crate) const fn name(self) -> &'static str {
         match self {
-            Self::Recommended => "recommended",
             Self::Console => "as the console",
             Self::Quality => "quality",
             Self::Balanced => "balanced",
@@ -187,7 +183,6 @@ impl Preset {
     /// Its upscaling, frame generation and textures.
     const fn values(self) -> (Upscaling, FrameGeneration, TextureDetail) {
         match self {
-            Self::Recommended => (Upscaling::Auto, FrameGeneration::Off, TextureDetail::Auto),
             Self::Console => (Upscaling::Game, FrameGeneration::Off, TextureDetail::Auto),
             Self::Quality => (
                 Upscaling::Dlss(DlssMode::Quality),
@@ -248,22 +243,25 @@ impl Shown {
     }
 }
 
-/// `upscaling` in words.
+/// `upscaling` in words, as spec 15 3.1.4 shows the values.
 fn upscaling_words(upscaling: Upscaling) -> String {
     match upscaling {
-        Upscaling::Auto => String::from("auto"),
         Upscaling::Game => String::from("the game's own"),
         Upscaling::Dlss(DlssMode::Dlaa) => String::from("DLAA"),
         Upscaling::Dlss(mode) => format!("DLSS {}", mode.name()),
+        Upscaling::Fsr(mode) => format!("FSR {}", mode.name()),
     }
 }
 
-/// `frames` in words.
+/// `frames` in words: off, or the kind and how many frames are shown for
+/// each the game draws, such as `DLSS 4x`.
 fn frames_words(frames: FrameGeneration) -> String {
-    match frames {
-        FrameGeneration::Off => String::from("off"),
-        setting => format!("{} frames shown for each drawn", setting.key()),
-    }
+    let kind = match frames.kind() {
+        None => return String::from("off"),
+        Some(FrameKind::Dlss) => "DLSS",
+        Some(FrameKind::Fsr) => "FSR",
+    };
+    format!("{kind} {}x", frames.count())
 }
 
 /// How `row` reads with `config` where `here` says: what this build cannot
@@ -488,12 +486,20 @@ pub(crate) fn reset(config: &mut Config) -> Vec<Change> {
 }
 
 /// The change that stores `row`'s value in `config`: its key taken out at
-/// the default, set otherwise. Neither a preset nor a setting the runtime
-/// does not take yet stores anything here.
+/// the default, set otherwise. A preset stores nothing here; its settings
+/// store their own.
 fn writes(row: Row, config: &Config) -> Vec<Change> {
     let graphics = &config.graphics;
     let change = match row {
-        Row::Preset | Row::Upscaling | Row::FrameGeneration => return Vec::new(),
+        Row::Preset => return Vec::new(),
+        Row::Upscaling => match graphics.upscaling {
+            Upscaling::Game => Change::clear("graphics", "upscaling"),
+            upscaling => Change::set("graphics", "upscaling", quoted(upscaling.key())),
+        },
+        Row::FrameGeneration => match graphics.frame_generation {
+            FrameGeneration::Off => Change::clear("graphics", "frame_generation"),
+            frames => Change::set("graphics", "frame_generation", quoted(frames.key())),
+        },
         Row::FrameRate => match config.frame_rate {
             FrameRate::Thirty => Change::clear("game", "frame_rate"),
             rate => Change::set("game", "frame_rate", rate.toml()),
@@ -539,14 +545,14 @@ fn writes(row: Row, config: &Config) -> Vec<Change> {
 pub(crate) mod tests {
     use std::path::PathBuf;
 
-    use ravana_core::display::{DisplayMode, FrameRate};
+    use ravana_core::display::{DisplayMode, FrameRate, Vrr};
     use ravana_core::graphics::{
-        DlssMode, FrameGeneration, Graphics, TextureDetail, Upscaling, VramLimit,
+        DlssMode, FrameGeneration, FsrMode, Graphics, TextureDetail, Upscaling, VramLimit,
     };
     use ravana_core::settings::Change;
     use ravana_core::{Config, ConfigOverrides, Console, Output};
 
-    use super::{Here, NOT_YET, Preset, Row, reset, shown, step, value};
+    use super::{Here, NOT_YET, Preset, Row, reset, shown, step, value, writes};
     use crate::pc::Pc;
 
     /// No change to write.
@@ -564,6 +570,7 @@ pub(crate) mod tests {
             graphics: Graphics::default(),
             display: DisplayMode::Fullscreen,
             frame_rate: FrameRate::Thirty,
+            vrr: Vrr::Auto,
             warm: true,
         }
     }
@@ -591,7 +598,7 @@ pub(crate) mod tests {
     fn presets_read_back() {
         let pc = laptop();
         let mut config = config(PathBuf::from("home"));
-        assert_eq!(Preset::of(&config), Some(Preset::Recommended));
+        assert_eq!(Preset::of(&config), Some(Preset::Console));
         config.graphics.upscaling = Upscaling::Game;
         assert_eq!(Preset::of(&config), Some(Preset::Console));
         config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
@@ -599,7 +606,7 @@ pub(crate) mod tests {
         config.graphics.upscaling = Upscaling::Dlss(DlssMode::Performance);
         config.graphics.texture_detail = TextureDetail::OnDemand;
         assert_eq!(Preset::of(&config), Some(Preset::Performance));
-        config.graphics.frame_generation = FrameGeneration::Double;
+        config.graphics.frame_generation = FrameGeneration::Dlss2x;
         assert_eq!(Preset::of(&config), None);
         let read = shown(Row::Preset, &config, here(&pc));
         assert_eq!(
@@ -661,7 +668,7 @@ pub(crate) mod tests {
         let pc = laptop();
         let mut config = config(PathBuf::from("home"));
         config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
-        config.graphics.frame_generation = FrameGeneration::Quadruple;
+        config.graphics.frame_generation = FrameGeneration::Dlss4x;
         config.display = DisplayMode::Borderless;
         let at = here(&pc);
         let upscaling = shown(Row::Upscaling, &config, at);
@@ -670,7 +677,7 @@ pub(crate) mod tests {
             ("DLSS Quality", NOT_YET)
         );
         let frames = shown(Row::FrameGeneration, &config, at);
-        assert_eq!(frames.value, "4 frames shown for each drawn");
+        assert_eq!(frames.value, "DLSS 4x");
         assert_eq!(frames.note, NOT_YET);
         assert_eq!(shown(Row::FrameRate, &config, at).note, "as the console");
         assert_eq!(shown(Row::Textures, &config, at).note, NOT_YET);
@@ -734,6 +741,42 @@ pub(crate) mod tests {
         let changes = step(Row::Output, &mut config, old, false);
         assert_eq!(changes[0].value.as_deref(), Some("\"2160p\""));
         assert_eq!(step(Row::Console, &mut config, old, true), NONE);
+    }
+
+    /// Case 1 of spec 15, the file's part: `upscaling = "auto"` reads as the
+    /// game's own, the default, so writing it back takes the key out; a
+    /// mode is written by its key, and frame generation the same way.
+    #[test]
+    fn upscaling_keys_leave_at_the_default() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ravana.toml");
+        std::fs::write(&file, "[graphics]\nupscaling = \"auto\"\n").unwrap();
+        let mut config = Config::load(&ConfigOverrides {
+            config_file: Some(file),
+            home: Some(folder.path().to_path_buf()),
+            ..ConfigOverrides::default()
+        })
+        .unwrap();
+        assert_eq!(config.graphics.upscaling, Upscaling::Game);
+        let cleared = writes(Row::Upscaling, &config);
+        assert_eq!(
+            (cleared[0].key, cleared[0].value.as_deref()),
+            ("upscaling", None)
+        );
+        config.graphics.upscaling = Upscaling::Fsr(FsrMode::Balanced);
+        assert_eq!(
+            writes(Row::Upscaling, &config)[0].value.as_deref(),
+            Some("\"fsr-balanced\"")
+        );
+        assert_eq!(
+            writes(Row::FrameGeneration, &config)[0].value.as_deref(),
+            None
+        );
+        config.graphics.frame_generation = FrameGeneration::Dlss3x;
+        assert_eq!(
+            writes(Row::FrameGeneration, &config)[0].value.as_deref(),
+            Some("\"dlss-3x\"")
+        );
     }
 
     /// Reset puts back what this build honours, pipelines built before

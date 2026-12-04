@@ -231,6 +231,7 @@ pub(crate) mod tests {
             graphics: ravana_core::graphics::Graphics::default(),
             display: ravana_core::display::DisplayMode::default(),
             frame_rate: ravana_core::display::FrameRate::default(),
+            vrr: ravana_core::display::Vrr::default(),
             warm: true,
         }
     }

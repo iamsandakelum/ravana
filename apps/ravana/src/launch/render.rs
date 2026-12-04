@@ -727,8 +727,8 @@ mod tests {
 │ game      D:\\Games\\MyDump                                                    │
 │ saves     none yet: the game makes them as it plays                          │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│   preset              recommended                      not in this build yet │
-│   upscaling           auto                             not in this build yet │
+│   preset              as the console                   not in this build yet │
+│   upscaling           the game's own                   not in this build yet │
 │   frame generation    off                              not in this build yet │
 │ » frame rate        < 30 a second >                           as the console │
 │   display             fullscreen                                             │

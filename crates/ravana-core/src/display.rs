@@ -1,5 +1,6 @@
-//! How the game's window is shown and how often the game makes a frame:
-//! the `display` and `frame_rate` keys of `[game]` in `ravana.toml`.
+//! How the game's window is shown, how often the game makes a frame and
+//! whether its frames go at a variable refresh: the `display`, `frame_rate`
+//! and `vrr` keys of `[game]` in `ravana.toml`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -145,11 +146,68 @@ impl fmt::Display for FrameRate {
     }
 }
 
+/// Whether frames go to the display at a variable refresh, spec 15 3.8.4:
+/// the `vrr` key of `[game]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "String")]
+pub enum Vrr {
+    /// Only where the display's refresh rate is not a whole multiple of
+    /// the frame rate.
+    #[default]
+    Auto,
+    /// Wherever the display has it.
+    On,
+    /// Never: each frame waits for a refresh.
+    Off,
+}
+
+impl Vrr {
+    /// Every setting, in the order they are offered.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::On, Self::Off];
+
+    /// The name used in `ravana.toml` and the game's environment.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl FromStr for Vrr {
+    type Err = String;
+
+    /// Parses a [`Vrr::key`], trimmed and in any case.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|setting| setting.key().eq_ignore_ascii_case(text.trim()))
+            .ok_or_else(|| format!("unknown variable refresh `{text}`: use auto, on or off"))
+    }
+}
+
+impl TryFrom<String> for Vrr {
+    type Error = String;
+
+    /// The setting `text` names.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl fmt::Display for Vrr {
+    /// Writes the setting's name.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.key())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
 
-    use super::{DisplayMode, FrameRate};
+    use super::{DisplayMode, FrameRate, Vrr};
 
     /// A table holding the two settings.
     #[derive(Debug, Deserialize)]
@@ -176,6 +234,19 @@ mod tests {
         assert_eq!(read.frame_rate, Some(FrameRate::Sixty));
         assert!(toml::from_str::<Both>("frame_rate = 45").is_err());
         assert!(toml::from_str::<Both>("display = \"tiny\"").is_err());
+    }
+
+    /// The variable refresh setting reads back from its keys, trimmed and
+    /// in any case, auto by default, and refuses what is not one.
+    #[test]
+    fn reads_vrr() {
+        for setting in Vrr::ALL {
+            assert_eq!(setting.key().parse::<Vrr>(), Ok(setting));
+        }
+        assert_eq!(" OFF ".parse::<Vrr>(), Ok(Vrr::Off));
+        assert_eq!(Vrr::default(), Vrr::Auto);
+        let refused = "maybe".parse::<Vrr>().unwrap_err();
+        assert!(refused.contains("auto, on or off"), "{refused}");
     }
 
     /// The game keeps its own pace at 30; other rates name an interval.

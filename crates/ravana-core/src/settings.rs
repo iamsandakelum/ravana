@@ -412,6 +412,7 @@ mod tests {
             graphics: crate::graphics::Graphics::default(),
             display: crate::display::DisplayMode::default(),
             frame_rate: crate::display::FrameRate::default(),
+            vrr: crate::display::Vrr::default(),
             warm: true,
         };
         assert_eq!(

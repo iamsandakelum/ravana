@@ -26,8 +26,14 @@ pub fn set_folder(folder: &Path) -> bool {
     FOLDER.set(folder.to_path_buf()).is_ok()
 }
 
-/// Ravana's data folder, from its settings with nothing overridden.
+/// Ravana's data folder, from its settings with nothing overridden. This
+/// crate's own tests look in a folder of their own under the temporary
+/// folder, so they never read the settings or the tables of the user's
+/// home.
 fn data_folder() -> Result<PathBuf, String> {
+    if cfg!(test) {
+        return Ok(std::env::temp_dir().join("ravana-platform-tests"));
+    }
     Config::load(&ConfigOverrides::default())
         .map(|config| config.data_dir())
         .map_err(|error| format!("Ravana's settings do not read: {error}"))
@@ -60,5 +66,17 @@ pub fn tables() -> Option<&'static Tables> {
             }
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::data_folder;
+
+    /// The crate's tests look for the tables under the temporary folder,
+    /// never in the user's home.
+    #[test]
+    fn tests_keep_out_of_the_home() {
+        assert!(data_folder().unwrap().starts_with(std::env::temp_dir()));
     }
 }

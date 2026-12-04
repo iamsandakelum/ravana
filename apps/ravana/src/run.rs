@@ -125,10 +125,8 @@ pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<Exit
 /// The game's command: the prepared image `game` in its folder, told where
 /// Ravana's home and the game are, its build, the settings file read, the
 /// console to imitate, the `output` to make unless it makes its own, the
-/// `[graphics]` settings, a window when one is asked for, the frame rate
-/// when it is not the game's own and the book of created pipelines the
-/// runtime keeps for `ravana warm`, each where Ravana's own environment
-/// does not set it, the log `log` to write, and whether its lines on the
+/// variables of [`settings_environment`] where Ravana's own environment
+/// does not set them, the log `log` to write, and whether its lines on the
 /// console are in `colour`.
 pub(crate) fn game_command(
     config: &Config,
@@ -155,21 +153,42 @@ pub(crate) fn game_command(
         Some(source) => command.env("RAVANA_CONFIG", source),
         None => command.env_remove("RAVANA_CONFIG"),
     };
+    let unset = unset(settings_environment(config), |variable| {
+        std::env::var_os(variable).is_some()
+    });
+    command.envs(unset);
+    command
+}
+
+/// The variables the game's process takes for `config`'s settings: the
+/// `[graphics]` settings, variable refresh, a window when one is asked for,
+/// the frame rate when it is not the game's own, and the book of created
+/// pipelines the runtime keeps for `ravana warm`.
+pub(crate) fn settings_environment(config: &Config) -> Vec<(&'static str, String)> {
     let window = (config.display == DisplayMode::Windowed).then(|| String::from("1"));
     let rate = config.frame_rate.interval_ms().map(str::to_owned);
-    let asked = config
+    config
         .graphics
         .environment()
         .into_iter()
+        .chain([("RAVANA_VRR", config.vrr.key().to_owned())])
         .chain(window.map(|value| ("RAVANA_WINDOWED", value)))
         .chain(rate.map(|value| ("RAVANA_FRAME_INTERVAL_MS", value)))
-        .chain([("RAVANA_PIPELINE_BOOK", String::from("1"))]);
-    for (variable, value) in asked {
-        if std::env::var_os(variable).is_none() {
-            command.env(variable, value);
-        }
-    }
-    command
+        .chain([("RAVANA_PIPELINE_BOOK", String::from("1"))])
+        .collect()
+}
+
+/// The variables of `asked` that Ravana's own environment, as `set` says
+/// of each, does not set: a variable already set there wins, and the
+/// started process takes it from Ravana's.
+pub(crate) fn unset(
+    asked: Vec<(&'static str, String)>,
+    set: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, String)> {
+    asked
+        .into_iter()
+        .filter(|(variable, _)| !set(variable))
+        .collect()
 }
 
 /// Prepares and starts the game, after building the pipelines not yet
@@ -475,7 +494,7 @@ pub(crate) mod tests {
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Tone, bottom, visible_width};
     use ravana_core::sheet::Sheet;
 
-    use super::{Start, sound};
+    use super::{Start, settings_environment, sound, unset};
     use crate::guard::WIDEST;
 
     /// The sheet `ravana run --plain` prints before the game's lines on the
@@ -507,6 +526,33 @@ pub(crate) mod tests {
             game: String::from(r"D:\Games\MyDump · the folder ravana.exe is in"),
             log: String::from(r"%LOCALAPPDATA%\Ravana\logs\game-1796057086.log"),
         }
+    }
+
+    /// Case 4 of spec 15, the game's part: `[game] vrr = "off"` gives the
+    /// game `RAVANA_VRR=off`, nothing set gives `auto`, and a `RAVANA_VRR`
+    /// already set in Ravana's own environment wins over the file, the game
+    /// taking it from Ravana's; the graphics settings' three come always.
+    #[test]
+    fn tells_the_game_variable_refresh() {
+        let folder = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            let file = folder.path().join("ravana.toml");
+            std::fs::write(&file, text).unwrap();
+            ravana_core::Config::load(&ravana_core::ConfigOverrides {
+                config_file: Some(file),
+                home: Some(folder.path().to_path_buf()),
+                ..ravana_core::ConfigOverrides::default()
+            })
+            .unwrap()
+        };
+        let given = settings_environment(&read(""));
+        assert!(given.contains(&("RAVANA_VRR", String::from("auto"))));
+        assert!(given.contains(&("RAVANA_UPSCALING", String::from("game"))));
+        let given = settings_environment(&read("[game]\nvrr = \"off\"\n"));
+        assert!(given.contains(&("RAVANA_VRR", String::from("off"))));
+        let kept = unset(given.clone(), |variable| variable == "RAVANA_VRR");
+        assert!(kept.iter().all(|(variable, _)| *variable != "RAVANA_VRR"));
+        assert_eq!(kept.len(), given.len() - 1);
     }
 
     /// The sheet before the game's lines on the reference PC, for the

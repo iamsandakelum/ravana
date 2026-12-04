@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::console::Console;
-use crate::display::{DisplayMode, FrameRate};
+use crate::display::{DisplayMode, FrameRate, Vrr};
 use crate::graphics::Graphics;
 use crate::guard;
 use crate::output::Output;
@@ -77,6 +77,8 @@ pub struct Config {
     pub display: DisplayMode,
     /// How often the game makes a frame.
     pub frame_rate: FrameRate,
+    /// Whether frames go to the display at a variable refresh.
+    pub vrr: Vrr,
     /// Whether the pipelines not yet built are built before the game
     /// starts.
     pub warm: bool,
@@ -116,6 +118,8 @@ struct FileGame {
     display: Option<DisplayMode>,
     /// How often the game makes a frame.
     frame_rate: Option<FrameRate>,
+    /// Whether frames go to the display at a variable refresh.
+    vrr: Option<Vrr>,
 }
 
 /// The `[play]` table of `ravana.toml`.
@@ -254,6 +258,7 @@ impl Config {
             graphics,
             display: game.display.unwrap_or_default(),
             frame_rate: game.frame_rate.unwrap_or_default(),
+            vrr: game.vrr.unwrap_or_default(),
             warm: play.warm.unwrap_or(true),
         })
     }
@@ -346,7 +351,7 @@ mod tests {
         places,
     };
     use crate::console::Console;
-    use crate::display::{DisplayMode, FrameRate};
+    use crate::display::{DisplayMode, FrameRate, Vrr};
     use crate::graphics::Graphics;
     use crate::output::Output;
 
@@ -411,6 +416,7 @@ mod tests {
                 output: Some(Output::P1080),
                 display: Some(DisplayMode::Windowed),
                 frame_rate: Some(FrameRate::Sixty),
+                vrr: None,
             },
             graphics: Graphics::default(),
             play: FilePlay { warm: Some(false) },
@@ -466,6 +472,24 @@ mod tests {
         ] {
             assert!(toml::from_str::<FileConfig>(refused).is_err(), "{refused}");
         }
+    }
+
+    /// Case 4 of spec 15, the file's part: `[game] vrr = "off"` reads as
+    /// off, nothing set as auto, and a value it does not know refuses the
+    /// file.
+    #[test]
+    fn variable_refresh() {
+        let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
+        assert_eq!(config.vrr, Vrr::Auto);
+        let parsed = toml::from_str::<FileConfig>("[game]\nvrr = \"off\"\n").unwrap();
+        let config = Config::resolve(
+            &ConfigOverrides::default(),
+            Some((PathBuf::from("ravana.toml"), parsed)),
+            local_app_data,
+        )
+        .unwrap();
+        assert_eq!(config.vrr, Vrr::Off);
+        assert!(toml::from_str::<FileConfig>("[game]\nvrr = \"maybe\"\n").is_err());
     }
 
     /// The output is the display's own unless set, and a bad environment
