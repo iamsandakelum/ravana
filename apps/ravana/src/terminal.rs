@@ -80,6 +80,29 @@ pub(crate) fn live(plain: bool) -> Surface {
     surface
 }
 
+/// Prints `lines`, the result of work a live panel showed on `panel`, on
+/// standard output in the glyphs it takes, unless the panel's last frame
+/// already shows them on the same console; `plain` asks for lines.
+///
+/// # Errors
+///
+/// Returns the error of writing to standard output.
+pub(crate) fn result(lines: &[String], panel: &Surface, plain: bool) -> std::io::Result<()> {
+    let output = surface(Stream::Output, plain);
+    if matches!(
+        (panel, output),
+        (Surface::Console { .. }, Surface::Console { .. })
+    ) {
+        return Ok(());
+    }
+    let glyphs = output.glyphs();
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{}", glyphs.draw(line))?;
+    }
+    out.flush()
+}
+
 /// Whether `stream` is a console that takes colour codes and draws box
 /// drawing one column wide.
 fn takes_panels(stream: Stream) -> bool {

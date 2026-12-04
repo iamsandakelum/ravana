@@ -48,6 +48,20 @@ impl Drop for Handle {
 ///
 /// Returns an error when the address is not HTTPS or the request fails.
 pub fn get(url: &str, range: Option<(u64, u64)>) -> SysResult<Response> {
+    get_with(url, range, &mut |_| {})
+}
+
+/// As [`get`], telling `on_bytes` how many bytes of the body each read
+/// brings as they arrive, so that a download can be shown moving.
+///
+/// # Errors
+///
+/// Returns an error when the address is not HTTPS or the request fails.
+pub fn get_with(
+    url: &str,
+    range: Option<(u64, u64)>,
+    on_bytes: &mut dyn FnMut(u64),
+) -> SysResult<Response> {
     let (host, port, path) = split(url)?;
     let session = Handle(unsafe {
         WinHttpOpen(
@@ -91,7 +105,7 @@ pub fn get(url: &str, range: Option<(u64, u64)>) -> SysResult<Response> {
     unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }
         .map_err(|source| SysError::new("WinHttpReceiveResponse", source))?;
     let status = number(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
-    let body = read_body(&request)?;
+    let body = read_body(&request, on_bytes)?;
     let total = text(&request, WINHTTP_QUERY_CONTENT_RANGE)
         .and_then(|value| {
             value
@@ -148,12 +162,13 @@ fn split(url: &str) -> SysResult<(String, u16, String)> {
     Ok((host, parts.nPort, path))
 }
 
-/// Reads the whole response body.
+/// Reads the whole response body, telling `on_bytes` how many bytes each
+/// read brings.
 ///
 /// # Errors
 ///
 /// Returns an error when reading fails.
-fn read_body(request: &Handle) -> SysResult<Vec<u8>> {
+fn read_body(request: &Handle, on_bytes: &mut dyn FnMut(u64)) -> SysResult<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let mut available = 0_u32;
@@ -172,6 +187,7 @@ fn read_body(request: &Handle) -> SysResult<Vec<u8>> {
         if read == 0 {
             return Ok(body);
         }
+        on_bytes(u64::from(read));
     }
 }
 

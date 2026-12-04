@@ -606,9 +606,17 @@ the one it knows. `ravana doctor` tells you whether the tables are in place.
 
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
-BCPack decoder tables, from D:\Files\bcpack-tables.bin:
-  bcpack-tables.bin                                76 KB  SHA-256 checked
-  in %LOCALAPPDATA%\Ravana\data
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · get bcpack                              BCPack decoder tables │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ from      D:\Files\bcpack-tables.bin                                         │
+│ into      %LOCALAPPDATA%\Ravana\data                                         │
+│ checks    its known SHA-256 hash                                             │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ bcpack-tables.bin                                 76.2 KiB · known SHA-256 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 1 file imported                         the game's streamed textures need it │
+╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
 ```text

@@ -43,7 +43,7 @@ pub(crate) fn sheet(command: &str, error: &anyhow::Error, elapsed: Duration, alo
     let mut left = vec![taken(elapsed)];
     let Some(mistakes) = error.downcast_ref::<Mistakes>() else {
         return Sheet::new(command)
-            .block(vec![stopped(&format!("{error:#}"))])
+            .block(vec![row(&format!("{error:#}"))])
             .footer(left, if alone { KEY } else { "" });
     };
     let count = u64::try_from(mistakes.rows.len()).unwrap_or(u64::MAX);
@@ -86,7 +86,7 @@ pub(crate) fn argument(mistyped: &Mistyped, elapsed: Duration, alone: bool) -> S
         format!("{} lists them", mistyped.help)
     };
     Sheet::new(&mistyped.command)
-        .block(vec![stopped(&mistyped.text)])
+        .block(vec![row(&mistyped.text)])
         .footer(vec![taken(elapsed)], &hint)
 }
 
@@ -100,7 +100,7 @@ fn taken(elapsed: Duration) -> Piece {
 
 /// The failure row of what stopped a command, `text`, on one line and
 /// cleaned to one column a character.
-fn stopped(text: &str) -> Row {
+pub(crate) fn row(text: &str) -> Row {
     Row::status(
         Mark::Failed,
         "stopped",

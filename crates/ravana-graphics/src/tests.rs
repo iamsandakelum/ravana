@@ -2,6 +2,7 @@
 //! DXGI cases, each with values of its own.
 
 mod address;
+mod bake;
 mod copies;
 mod copy_slots;
 mod descriptor;

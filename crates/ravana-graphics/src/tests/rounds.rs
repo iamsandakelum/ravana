@@ -15,7 +15,7 @@ use crate::object::{Object, S_OK};
 
 /// A heap of `kind` with `count` slots and `flags`, at the placement
 /// address and size when they are given: the result and the heap.
-fn heap(kind: u32, count: u32, flags: u32, placement: (u64, u64)) -> (i32, *mut c_void) {
+pub(super) fn heap(kind: u32, count: u32, flags: u32, placement: (u64, u64)) -> (i32, *mut c_void) {
     ravana_sys::probe::install();
     let description = [
         u64::from(kind) | u64::from(count) << 32,

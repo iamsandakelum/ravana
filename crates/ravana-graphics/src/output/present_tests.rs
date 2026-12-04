@@ -7,10 +7,12 @@ use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, ID3D12Resource,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    ID3D12DescriptorHeap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -22,8 +24,10 @@ use windows::core::{Interface, w};
 use super::draw::Shown;
 use super::present::{self, InterfacePlane, Picture};
 use crate::host::Host;
+use crate::list::handoff::{Run, Side};
+use crate::list::host::HostList;
 use crate::queue::Present;
-use crate::resource::copies::{Ask, copy_of};
+use crate::resource::copies::{Ask, RENDER_TARGET, copy_of};
 use crate::resource::formats::ResourceDescription;
 use crate::resource::objects::create_at;
 
@@ -138,6 +142,7 @@ fn presents_into_the_window() {
         assert!(present::show(&bytes));
     }
     assert_eq!(present::logo_found(), Some(false));
+    shows_the_start_screen_through_the_hook(host);
     resize(shown, (80, 60));
     assert!(present::show(&bytes));
     assert_eq!(present::chain(), Some((80, 60, 28)));
@@ -168,9 +173,9 @@ fn presents_into_the_window() {
     unsafe { DestroyWindow(handle) }.unwrap();
 }
 
-/// A title texture of `size` in `format` made at title address `address`,
-/// with no PC copy yet: the object, as an address.
-fn title_texture(address: u64, size: (u64, u32), format: u32) -> usize {
+/// A title texture of `size` in `format` with `flags`, made at title
+/// address `address`, with no PC copy yet: the object, as an address.
+fn title_texture(address: u64, size: (u64, u32), format: u32, flags: u32) -> usize {
     let description = ResourceDescription {
         dimension: 3,
         width: size.0,
@@ -179,6 +184,7 @@ fn title_texture(address: u64, size: (u64, u32), format: u32) -> usize {
         mips: 1,
         format,
         samples: 1,
+        flags,
         ..ResourceDescription::default()
     };
     let mut out = std::ptr::null_mut();
@@ -212,11 +218,12 @@ fn release(object: usize) -> u32 {
 /// Spec 04 3.11.1 through the hook, in the presenter test's window: a
 /// present whose base has no PC copy shows nothing; once the copy is made
 /// the present shows it, the swap chain taking the copy's family, and an
-/// interface plane with a copy of its own is drawn over it in bytes.
+/// interface plane larger than it with a copy of its own, as the title
+/// presents its two planes, is drawn over it in bytes.
 fn shows_presents_through_copies() {
     ravana_sys::probe::install();
-    let base = title_texture(0x7730_0000_0000, (40, 30), 87);
-    let interface = title_texture(0x7730_0010_0000, (40, 30), 28);
+    let base = title_texture(0x7730_0000_0000, (40, 30), 87, 0);
+    let interface = title_texture(0x7730_0010_0000, (60, 45), 28, 0);
     let alone = Present {
         frame: 9,
         base: Some(base),
@@ -251,4 +258,74 @@ fn shows_no_present_without_pc_copies() {
     };
     assert!(!present::show_present(&given));
     assert!(!present::show_present(&Present { frame: 2, ..given }));
+}
+
+/// The start screen's slate as a clear colour.
+const SLATE: [f32; 4] = [32.0 / 255.0, 32.0 / 255.0, 44.0 / 255.0, 1.0];
+
+/// The prompts' white as a clear colour.
+const PROMPTS: [f32; 4] = [1.0; 4];
+
+/// A render target of `size` made at title address `address`, its copy
+/// made as binding the target makes it, and the start screen drawn into
+/// it on the card: the slate everywhere, the prompts' white in the right
+/// half of its bottom band.
+fn start_screen_target(host: &Host, address: u64, size: (u32, u32)) -> usize {
+    let target = title_texture(address, (u64::from(size.0), size.1), 28, RENDER_TARGET);
+    let (copy, _) = unsafe { copy_of(target, Ask::Make) }.unwrap();
+    let views = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        NumDescriptors: 1,
+        ..Default::default()
+    };
+    let heap: ID3D12DescriptorHeap =
+        unsafe { host.device().CreateDescriptorHeap(&raw const views) }.unwrap();
+    let view = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let device = host.device();
+    unsafe { device.CreateRenderTargetView(copy.texture(), None, view) };
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&copy, 0x4);
+    let band = i32::try_from(size.1 * 93 / 100).unwrap();
+    let left = i32::try_from(size.0 * 3 / 4).unwrap();
+    let block = RECT {
+        left,
+        top: band + 1,
+        right: left + 10,
+        bottom: band + 3,
+    };
+    unsafe { list.list().ClearRenderTargetView(view, &SLATE, None) };
+    let recording = list.list();
+    unsafe { recording.ClearRenderTargetView(view, &PROMPTS, Some(&[block])) };
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    run.run(host);
+    target
+}
+
+/// The first picture through the hook: the title's back buffer, a render
+/// target whose copy its binding made and the card drew the start screen
+/// into, is shown by its presents, and the logo's look over the swap
+/// chain's buffer finds the start screen in it.
+fn shows_the_start_screen_through_the_hook(host: &Host) {
+    ravana_sys::probe::install();
+    let screen = start_screen_target(host, 0x7730_0020_0000, (64, 48));
+    let start = Present {
+        frame: 1,
+        base: Some(screen),
+        overlay: None,
+        parameters: 0,
+    };
+    let looking = Instant::now();
+    while present::logo_found() != Some(true) && looking.elapsed() < Duration::from_secs(10) {
+        assert!(present::show_present(&start));
+    }
+    assert_eq!(present::logo_found(), Some(true));
+    assert_eq!(present::chain(), Some((64, 48, 28)));
+    assert_eq!(release(screen), 0);
 }
