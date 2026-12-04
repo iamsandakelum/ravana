@@ -1,7 +1,8 @@
 //! What the lowering asks of the module while it builds it: the integer or
-//! float a constant holds, the dword a float takes its bits from, and how
-//! large a float value can get whatever the program reads. The answers
-//! read what is built and change nothing.
+//! float a constant holds, the dword a float takes its bits from, how large
+//! a float value can get whatever the program reads, and what a value holds
+//! where a condition does. The answers read what is built and change
+//! nothing.
 
 use super::module::{Binary, Cast, Constant, Module, Op, TypeDef, Value};
 use super::op::Operation;
@@ -30,6 +31,15 @@ const BOUNDED: [Operation; 12] = [
 ];
 
 impl Module {
+    /// What `value` holds where `condition` does: a choice by `condition`
+    /// gives its first arm.
+    pub fn chosen_where(&self, value: Value, condition: Value) -> Value {
+        match self.op_of(value) {
+            Some(&Op::Select(by, chosen, _)) if by == condition => chosen,
+            _ => value,
+        }
+    }
+
     /// The width of the integer constant `value` and its value as an
     /// unsigned number of that width.
     pub fn unsigned_value(&self, value: Value) -> Option<(u32, u64)> {

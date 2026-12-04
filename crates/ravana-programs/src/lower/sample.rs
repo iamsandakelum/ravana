@@ -715,7 +715,8 @@ impl Attempt<'_> {
     /// first address dword, as the host's constants, on each axis of an
     /// image of `shape` laid out as `layout` but a slice; undefined without
     /// an offset word, on a cube and past those axes. An axis's offset is
-    /// six bits, a byte apart from the next.
+    /// six bits, a byte apart from the next. Under a guard the word is what
+    /// the lanes the guard holds in read, as only they keep the results.
     ///
     /// # Errors
     ///
@@ -733,7 +734,12 @@ impl Attempt<'_> {
         if !offset || shape.kind == CUBE {
             return Ok(offsets);
         }
-        let word = self.address_dword(op, memory, 0)?;
+        let mut word = self.address_dword(op, memory, 0)?;
+        if self.out.module.int_value(word).is_none()
+            && let Some(guard) = self.guard().ok().flatten()
+        {
+            word = self.out.module.chosen_where(word, guard);
+        }
         let word = self.out.module.int_value(word).ok_or(OFFSET)?;
         for (axis, slot) in (0..layout.spatial).zip(offsets.iter_mut()) {
             let field = (word >> (8 * axis)) & OFFSET_BITS;

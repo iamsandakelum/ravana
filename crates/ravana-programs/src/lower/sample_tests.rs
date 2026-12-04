@@ -19,7 +19,7 @@ use super::card::{
     parameter, table_program, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
-use crate::encode::{LITERAL, int, mimg, smem, sop1, sopc, sopp, vgpr, vop1, vop2};
+use crate::encode::{LITERAL, int, mimg, smem, sop1, sopc, sopp, vgpr, vop1, vop2, vopc};
 use crate::native::{self, Dispatch, ResourceKind, RootKind, StageIo};
 
 /// The heap slot the table starts at.
@@ -55,6 +55,15 @@ const VGPRS: u16 = 48;
 
 /// The first VGPR addresses are made in.
 const AT: u32 = 24;
+
+/// The SGPR code of VCC's low dword.
+const VCC_LOW: u32 = 106;
+
+/// The SGPR code of `EXEC`'s low dword.
+const EXEC_LOW: u32 = 126;
+
+/// The SGPR a narrowing of `EXEC` saves it in.
+const SAVED_EXEC: u32 = 30;
 
 /// The second block of VGPRs stored.
 const SECOND: u32 = STORED + 4;
@@ -588,6 +597,56 @@ fn samples_with_offsets_and_halves() {
             let at = |channel| half(texel(0, x, y, channel));
             stored.extend([at(0) | (at(1) << 16), at(2) | (at(3) << 16), 0, 0]);
             stored
+        },
+    );
+}
+
+/// Spec 11 3.19.5 step 8 (amended 2026-12-04): with `EXEC` narrowed to the
+/// lanes whose x is below 4 and no branch, the offset word moved in under
+/// it is read as those lanes read it, so they sample one across and one
+/// up while the others keep their words.
+#[test]
+fn samples_with_an_offset_moved_in_under_a_narrowed_exec() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, POINT),
+        vec![
+            vopc("v_cmp_gt_u32", int(4), X),
+            sop1("s_and_saveexec_b32", SAVED_EXEC, VCC_LOW),
+        ],
+        set(AT, 0x3F01),
+        centre(AT + 1, X, SIDE),
+        centre(AT + 2, Y, SIDE),
+        sample(
+            "image_sample_lz_o",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+        vec![sop1("s_mov_b32", EXEC_LOW, SAVED_EXEC)],
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    check(
+        &body,
+        (&entries, &views),
+        &[],
+        (&flat_lanes(), &[STORED]),
+        |[_, x, y, _]| {
+            if x < 4 {
+                let (column, row) = (i64::from(x) + 1, i64::from(y) - 1);
+                bits((0..4).map(|channel| clamped(0, column, row, channel)))
+            } else {
+                vec![0; 4]
+            }
         },
     );
 }
