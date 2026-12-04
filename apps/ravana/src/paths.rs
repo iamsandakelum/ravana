@@ -174,12 +174,13 @@ fn settings_row(settings: Option<&Path>) -> Row {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
     use ravana_core::config::GameFrom;
     use ravana_core::panel::{Mark, PLAIN, stray_glyphs};
+    use ravana_core::sheet::Sheet;
     use ravana_core::{Config, Console, Output};
 
     use super::{Facts, Game, facts, layout};
@@ -307,5 +308,17 @@ mod tests {
         };
         assert_eq!(layout(&found).framed(81, &PLAIN).join("\n"), DRAWN);
         assert_eq!(stray_glyphs(include_str!("paths.rs")), Vec::<char>::new());
+    }
+
+    /// The paths' sheets with no game found and of the reference PC, for
+    /// the guard over every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        let missing = facts(&config(None, None), None);
+        let mut found = missing.clone();
+        found.game = Game::Found {
+            folder: PathBuf::from(r"D:\Games\MyDump"),
+            origin: String::from("the folder ravana.exe is in"),
+        };
+        vec![layout(&missing), layout(&found)]
     }
 }

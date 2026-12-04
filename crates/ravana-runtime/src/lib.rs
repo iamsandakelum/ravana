@@ -8,7 +8,9 @@
 //! the changes the run asks for over the executable, attaches the
 //! libraries and runs the executable's TLS callbacks, then calls its entry
 //! point. Threads are told to the title's images as they start, by main's
-//! rule, and as they end; the title's own exit detaches them.
+//! rule, and as they end; the title's own exit detaches them. With
+//! `RAVANA_WARM` set the process runs no title: it builds the pipelines of
+//! the book `ravana warm` asks for and ends, spec 09 3.17.
 
 mod allocator;
 mod bind;
@@ -67,6 +69,9 @@ static CONSOLE: Text = Text::new("RAVANA_CONSOLE");
 
 /// The game's build, the hash of its executable, as the launcher found it.
 static BUILD: Text = Text::new("RAVANA_BUILD");
+
+/// The pipelines of the book `ravana warm` asks this process to build.
+static WARM: Text = Text::new("RAVANA_WARM");
 
 /// Entry of the prepared game executable: runs the title and ends the
 /// process with its exit code.
@@ -275,6 +280,10 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// started.
 fn bootstrap() -> Result<u32, String> {
     init_logging();
+    if let Some(spec) = WARM.get() {
+        ravana_graphics::set_console(console());
+        return Ok(ravana_graphics::pipeline::warm::run(spec));
+    }
     ravana_platform::xmem::low::keep();
     if !std::arch::is_x86_feature_detected!("avx2") {
         return Err(String::from(
@@ -305,6 +314,7 @@ fn bootstrap() -> Result<u32, String> {
     ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
     ravana_graphics::output::meter::set_figures(figures);
     ravana_graphics::output::caption::set_setter(window::set_caption);
+    ravana_watch::hooks::listen(ravana_graphics::draw::notices::told);
     let places = Places {
         game: game.clone(),
         images: images_folder()?,

@@ -54,11 +54,7 @@ impl Translator {
     /// The translator for this PC's card `gpu`, or for a host it knows
     /// nothing of without one, keeping its translations under `cache`.
     pub(crate) fn open(cache: &Path, gpu: Option<&Gpu>) -> Self {
-        let options = Options {
-            host: gpu.map_or_else(HostFacts::default, host_facts),
-            switches: lower_switches(|name| std::env::var(name).ok()),
-            ladder: ladder_switches(|name| std::env::var(name).ok()),
-        };
+        let options = options(gpu);
         let cache = Cache::open(cache, &fingerprint(&options)).ok();
         Self { options, cache }
     }
@@ -74,6 +70,22 @@ impl Translator {
             ),
         }
     }
+}
+
+/// What each translation is told on this PC's card `gpu`, or for a host
+/// the translator knows nothing of without one, as the runtime tells it.
+fn options(gpu: Option<&Gpu>) -> Options {
+    Options {
+        host: gpu.map_or_else(HostFacts::default, host_facts),
+        switches: lower_switches(|name| std::env::var(name).ok()),
+        ladder: ladder_switches(|name| std::env::var(name).ok()),
+    }
+}
+
+/// The fingerprint the translations are kept under on this PC's card
+/// `gpu`, the runtime's own.
+pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
+    fingerprint(&options(gpu))
 }
 
 /// What the translator is told of the card `gpu`: its widest wave; the

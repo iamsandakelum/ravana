@@ -984,8 +984,8 @@ fn depth_twins_keep_in_step() {
         return;
     };
     let texture = resource(0x7740_0000_0000, 40, DEPTH_STENCIL | 0x4, 3);
-    let (copy, twin) = unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.unwrap();
-    let twin = twin.unwrap();
+    let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.unwrap();
+    let twin = copy.twin().cloned().unwrap();
     assert_eq!((copy.format(), twin.format()), (39, 39));
     assert!(std::sync::Arc::ptr_eq(&twin.depth_of().unwrap(), &copy));
     let words: Vec<u8> = (0..64 * 32_u32)
@@ -1025,4 +1025,28 @@ fn depth_twins_keep_in_step() {
     drop((copy, twin));
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
     assert_eq!(unsafe { release(texture) }, 0);
+}
+
+/// Spec 07 3.13's PC room and 3.14 step 7's way back, with figures of our
+/// own: the PC's memory has room under three quarters of a known shared
+/// budget; copies go back to an 8 GiB card with what is left under its
+/// line, at most 64 MiB a sweep, and none at or over it. Copies may lie in
+/// the PC's memory only with no target, depth, unordered access or denial
+/// of shaders, and no clear value.
+#[test]
+fn pc_memory_terms() {
+    use crate::resource::copies::{DENY_SHADER, pc_fit};
+    use crate::resource::room::{back_room, pc_room_at};
+    assert!(!pc_room_at(0, 0));
+    assert!(pc_room_at(11 << 30, 15 << 30));
+    assert!(!pc_room_at(12 << 30, 15 << 30));
+    assert_eq!(back_room(6000 << 20, 8 << 30, None), 64 << 20);
+    assert_eq!(back_room(7400 << 20, 8 << 30, None), 24 << 20);
+    assert_eq!(back_room(8000 << 20, 8 << 30, None), 0);
+    assert_eq!(back_room(1 << 30, 0, None), 0);
+    let plain = square(28, 0);
+    assert!(pc_fit(&plain, [0; 5]));
+    assert!(!pc_fit(&square(28, RENDER_TARGET), [0; 5]));
+    assert!(!pc_fit(&square(28, DENY_SHADER), [0; 5]));
+    assert!(!pc_fit(&plain, [28, 0, 0, 0, 0]));
 }

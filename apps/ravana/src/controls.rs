@@ -330,13 +330,14 @@ fn layer_has_motion(table: &Table, layer: Layer) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use ravana_core::panel::{
         COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
     };
+    use ravana_core::sheet::Sheet;
     use ravana_core::{Config, Console, Output};
 
     use super::{Mistakes, sheet, table};
@@ -574,5 +575,20 @@ mod tests {
             "{said}"
         );
         assert!(table(&config(&file), true).is_ok());
+    }
+
+    /// The controls' sheets of the defaults and of one change, for the
+    /// guard over every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        let changed =
+            ravana_input::controls("[controls.on_foot]\njump = [\"Space\", \"Mouse4\"]\n").unwrap();
+        vec![
+            sheet(&ravana_input::controls("").unwrap(), None, false),
+            sheet(
+                &changed,
+                Some(Path::new(r"D:\Games\MyDump\ravana.toml")),
+                false,
+            ),
+        ]
     }
 }

@@ -410,3 +410,52 @@ fn title_copies_go_through_the_safe_path() {
     assert!(!copy_title(base + 200, 0x1000, 16));
     assert_eq!(bytes[200..216], (200..216).collect::<Vec<u8>>()[..]);
 }
+
+/// Spec 01 3.18's idle time for windows by the PC's free memory, with
+/// figures of our own: five minutes with 16 GiB free, ten seconds with 8,
+/// five with 3, two with 1.
+#[test]
+fn window_idle_terms() {
+    use crate::memory::table::idle_ms;
+    assert_eq!(idle_ms(16 << 30), 300_000);
+    assert_eq!(idle_ms(12 << 30), 300_000);
+    assert_eq!(idle_ms(8 << 30), 10_000);
+    assert_eq!(idle_ms(3 << 30), 5_000);
+    assert_eq!(idle_ms(1 << 30), 2_000);
+}
+
+/// On the card, spec 01 3.18: a window stays while something besides the
+/// table holds it, while it was asked for within the idle time, and while
+/// fewer than four frames passed since; held by the table alone and idle
+/// long enough, the sweep lets it go, and the next ask makes it again.
+#[test]
+fn idle_windows_go() {
+    use crate::memory::table::{find, has_window, sweep_windows};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let memory = vec![0_u8; 64 << 10];
+    let address = u64::try_from(memory.as_ptr().expose_provenance()).unwrap() + 16;
+    let held = find(host, address, 64).unwrap();
+    assert!(has_window(address));
+    let now = crate::resource::room::now_ms();
+    let later = now + 1_000_000;
+    sweep_windows(later, 1_000, 1_000);
+    assert!(has_window(address));
+    drop(held);
+    sweep_windows(now, 1_000, 10_000);
+    assert!(has_window(address));
+    sweep_windows(later, 2, 1_000);
+    assert!(has_window(address));
+    let (count, bytes) = sweep_windows(later, 1_000, 1_000);
+    assert!(count >= 1 && bytes >= WINDOW, "{count} {bytes}");
+    assert!(!has_window(address));
+    let again = find(host, address, 64).unwrap();
+    assert!(has_window(address));
+    drop(again);
+    sweep_windows(later, 1_000, 1_000);
+    drop(memory);
+}

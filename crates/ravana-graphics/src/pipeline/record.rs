@@ -122,6 +122,12 @@ impl Record {
         *self.asked.get_or_init(Instant::now)
     }
 
+    /// Notes that a draw or dispatch asks for it: whether this is the
+    /// first ask.
+    pub fn note_asked(&self) -> bool {
+        self.asked.set(Instant::now()).is_ok()
+    }
+
     /// Its key.
     pub const fn key(&self) -> [u8; 16] {
         self.key

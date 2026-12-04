@@ -62,6 +62,15 @@ pub fn note_writer(resource: usize, address: u64, description: &ResourceDescript
     }
 }
 
+/// Whether a texture the card writes was made at `address`, so a placed
+/// texture there may be its alias; no copy is made to tell.
+pub fn has_writer(address: u64) -> bool {
+    WRITERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&address)
+}
+
 /// Whether the placed texture `placed` is the alias of the written one
 /// `written`, spec 07 3.7: neither a buffer, the placed one game-filled,
 /// both of one sample, alike in dimension, width, height, levels and
@@ -232,8 +241,9 @@ fn buffer_for(host: &Host, serial: u64, total: u64) -> Option<Buffer> {
 /// leaves in copy-dest, and the writer put back where the list had it
 /// when that rendered or was written; once in a list while the writer
 /// stays in copy-source. Whether it was filled so: false for no writer,
-/// two textures not alike part for part, or no copy or buffer, and the
-/// caller uploads from title memory instead.
+/// two textures not alike part for part, a placed copy holding only some
+/// levels, or no copy or buffer, and the caller uploads from title memory
+/// instead.
 ///
 /// # Safety
 ///
@@ -248,6 +258,9 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
     let Some((placed, _)) = (unsafe { copies::copy_of(object, Ask::Make) }) else {
         return false;
     };
+    if placed.base() != 0 {
+        return false;
+    }
     if list.state_of(&placed).is_some() && list.state_of(&writer) == Some(COPY_SOURCE) {
         return true;
     }

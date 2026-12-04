@@ -13,15 +13,16 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use ravana_formats::{Error as LayoutError, Texture};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CLEAR_VALUE, D3D12_DEPTH_STENCIL_VALUE, D3D12_FEATURE_DATA_FORMAT_SUPPORT,
-    D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
-    D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
+    D3D12_CLEAR_VALUE, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_DEPTH_STENCIL_VALUE,
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_MEMORY_POOL_L0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION,
     D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER,
@@ -81,6 +82,8 @@ pub struct PcTexture {
     state: AtomicU32,
     /// The title level that is the copy's level 0.
     base: u32,
+    /// Whether it lies in the PC's memory, made while the card was full.
+    in_pc: bool,
     /// Tells successive copies of one texture apart.
     serial: u64,
     /// Its host DXGI format.
@@ -111,6 +114,9 @@ pub struct PcTexture {
     /// A depth copy's sides behind the other: [`DEPTH_BEHIND`] and
     /// [`TWIN_BEHIND`].
     behind: AtomicU32,
+    /// Made in place of a copy with fewer levels, whose slots are made
+    /// again once this one is filled.
+    grown: AtomicBool,
 }
 
 /// The depth side is behind its twin.
@@ -228,13 +234,130 @@ impl PcTexture {
     pub fn uploads(&self) -> u32 {
         self.uploads.load(Ordering::Relaxed)
     }
+
+    /// Whether it was made in place of a copy with fewer levels and its
+    /// slots wait to be made again.
+    pub fn is_grown(&self) -> bool {
+        self.grown.load(Ordering::Acquire)
+    }
+
+    /// Notes the slots of the copy it replaced made again.
+    pub fn settle(&self) {
+        self.grown.store(false, Ordering::Release);
+    }
+
+    /// Whether an upload of the title's bytes into it was sent, so lists
+    /// sent after read them.
+    pub fn filled(&self) -> bool {
+        self.taken.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether it lies in the PC's memory.
+    pub fn in_pc(&self) -> bool {
+        self.in_pc
+    }
+}
+
+/// Whether copies may be made in the PC's memory while the card is full:
+/// `RAVANA_TEXTURES_IN_PC`, on unless 0.
+static TEXTURES_IN_PC: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_TEXTURES_IN_PC",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+thread_local! {
+    /// Whether copies this thread makes go to the PC's memory.
+    static PC_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Copies made in the PC's memory that may still be alive, with their
+/// title textures, for the way back to the card.
+static IN_PC: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
+
+/// Copies made in the PC's memory so far.
+static MADE_IN_PC: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `work` with the copies this thread makes going to the PC's memory
+/// when they may, spec 07 3.4 step 9's scoped mode; its answer.
+pub fn in_pc_mode<T>(work: impl FnOnce() -> T) -> T {
+    let before = PC_MODE.with(|mode| mode.replace(true));
+    let answer = work();
+    PC_MODE.with(|mode| mode.set(before));
+    answer
+}
+
+/// Whether a copy of a texture of `description` with clear value `clear`
+/// may lie in the PC's memory, spec 07 3.4 step 9: one with no target,
+/// depth, unordered access or denial of shaders, and no clear value.
+pub fn pc_fit(description: &ResourceDescription, clear: [u32; 5]) -> bool {
+    host_flags(description.flags) == 0 && clear[0] == 0
+}
+
+/// Whether a new copy of a texture of `description` with clear value
+/// `clear` goes to the PC's memory: one that may lie there, with textures
+/// in the PC's memory allowed, while this thread asks for it or while the
+/// card has no room and the PC's memory has.
+fn pc_wanted(description: &ResourceDescription, clear: [u32; 5]) -> bool {
+    pc_fit(description, clear)
+        && TEXTURES_IN_PC.on()
+        && (PC_MODE.with(std::cell::Cell::get)
+            || (!super::room::has_room() && super::room::pc_has_room()))
+}
+
+/// Notes `copy` of the title texture at `resource` as made in the PC's
+/// memory, for the way back to the card; told at the first and every
+/// 500th.
+fn record_pc_copy(resource: usize, copy: &Arc<PcTexture>) {
+    IN_PC
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((resource, Arc::downgrade(copy)));
+    let made = MADE_IN_PC.fetch_add(1, Ordering::Relaxed) + 1;
+    if made == 1 || made.is_multiple_of(500) {
+        tracing::info!(target: "d3d12", made, "copies of the title's textures made in the PC's memory while the card is full");
+    }
+}
+
+/// Lets go of copies in the PC's memory so their next use makes them on
+/// the card, spec 07 3.14 step 7, up to `room` bytes: each idle since
+/// `before` milliseconds and frame `frame`, held by its texture alone and
+/// nothing the card wrote in it; the rest stay listed, copies gone and
+/// textures let go are forgotten. The copies let go and their bytes.
+pub fn back_to_card(before: u64, frame: u64, room: u64) -> (u64, u64) {
+    let listed = std::mem::take(&mut *IN_PC.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut kept = Vec::new();
+    let mut gone = (0, 0);
+    for (resource, weak) in listed {
+        let Some(copy) = weak.upgrade() else {
+            continue;
+        };
+        let idle = copy.used() <= before
+            && copy.used_frame.load(Ordering::Relaxed) <= frame
+            && !copy.is_written();
+        if gone.1 >= room || !idle {
+            kept.push((resource, weak));
+            continue;
+        }
+        let bytes = copy.bytes();
+        if unsafe { let_go(resource, copy) } {
+            gone.0 += 1;
+            gone.1 += bytes;
+        } else {
+            kept.push((resource, weak));
+        }
+    }
+    IN_PC
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(kept);
+    gone
 }
 
 /// A copy and its twin, shared with the lists that use them.
 pub type Copies = (Arc<PcTexture>, Option<Arc<PcTexture>>);
 
 /// A title texture's PC side.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PcSide {
     /// The copy and its twin once made; the outermost lock when making one.
     slot: Mutex<Option<Copies>>,
@@ -242,6 +365,67 @@ pub struct PcSide {
     used: AtomicU64,
     /// The host refused to make the copy: it is never tried again.
     refused: AtomicBool,
+    /// The lowest first level a view asked for while there was no copy,
+    /// or since a copy was taken out to grow; `u32::MAX` for none.
+    wanted: AtomicU32,
+    /// The next copy replaces one with fewer levels.
+    grown: AtomicBool,
+    /// Whether its copies may hold only some levels, once asked: 0 not
+    /// asked yet, 1 no, 2 yes.
+    fits: AtomicU8,
+    /// The base level last worked out, with the first level it was for:
+    /// the first level plus one in the high half, 0 for none.
+    last_base: AtomicU64,
+    /// The copy taken out of the slot last for one with more levels, kept
+    /// for the views that show it until that one is filled.
+    replaced: Mutex<Option<Arc<PcTexture>>>,
+}
+
+impl Default for PcSide {
+    /// No copy, nothing refused, no level asked for.
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            used: AtomicU64::new(0),
+            refused: AtomicBool::new(false),
+            wanted: AtomicU32::new(u32::MAX),
+            grown: AtomicBool::new(false),
+            fits: AtomicU8::new(0),
+            last_base: AtomicU64::new(0),
+            replaced: Mutex::new(None),
+        }
+    }
+}
+
+impl PcSide {
+    /// Whether copies of the texture of `description` may hold only some
+    /// of its levels, asked once.
+    fn fits(&self, description: &ResourceDescription) -> bool {
+        match self.fits.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let fits = super::levels::shape_fits(description);
+                self.fits.store(if fits { 2 } else { 1 }, Ordering::Relaxed);
+                fits
+            }
+        }
+    }
+
+    /// The base level of the texture of `description` for views from
+    /// `first`, worked out again only when the first level differs from
+    /// the last asked, as most views of a texture share theirs.
+    fn base_for(&self, description: &ResourceDescription, first: u32) -> u32 {
+        let tag = u64::from(first) + 1;
+        let last = self.last_base.load(Ordering::Relaxed);
+        if last >> 32 == tag {
+            return u32::try_from(last & u64::from(u32::MAX)).unwrap_or(0);
+        }
+        let base = super::levels::base_level(description, first);
+        self.last_base
+            .store(tag << 32 | u64::from(base), Ordering::Relaxed);
+        base
+    }
 }
 
 /// Serials of copies made, in order.
@@ -324,19 +508,30 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             return None;
         }
         let host = crate::host::host()?;
-        let Some((texture, format, initial, bytes)) = make_texture(
+        let base = held_base(state, side);
+        let in_pc = pc_wanted(state.description(), state.clear_value());
+        let Some(Made {
+            texture,
+            format,
+            initial,
+            bytes,
+            in_pc,
+        }) = make_texture(
             host,
-            state.description(),
+            &super::levels::cut(state.description(), base),
             state.creation_state(),
             state.clear_value(),
-        ) else {
+            in_pc,
+        )
+        else {
             side.refused.store(true, Ordering::Release);
             return None;
         };
         crate::removal::name(&texture, || {
             let shape = state.description();
+            let memory = if in_pc { "the PC's" } else { "the card's" };
             format!(
-                "copy of the title texture at {:#x}, {}x{}x{} in format {}",
+                "copy of the title texture at {:#x}, {}x{}x{} in format {} from level {base}, in {memory} memory",
                 state.address(),
                 shape.width,
                 shape.height,
@@ -344,10 +539,13 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
                 shape.format
             )
         });
+        let whole = layout(state.description()).map_or(bytes, |texture| texture.size);
+        super::levels::count(base, bytes, whole);
         let copy = PcTexture {
             texture,
             state: AtomicU32::new(initial),
-            base: 0,
+            base,
+            in_pc,
             serial: SERIALS.fetch_add(1, Ordering::Relaxed),
             format,
             taken: AtomicU64::new(0),
@@ -361,6 +559,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             twin: twin_of(host, state.description()),
             of: OnceLock::new(),
             behind: AtomicU32::new(0),
+            grown: AtomicBool::new(side.grown.swap(false, Ordering::AcqRel)),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -370,6 +569,12 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         let copy = Arc::new(copy);
         if let Some(twin) = &copy.twin {
             let _ = twin.of.set(Arc::downgrade(&copy));
+        }
+        if copy.is_grown() {
+            super::levels::grown(resource, &copy);
+        }
+        if copy.in_pc {
+            record_pc_copy(resource, &copy);
         }
         LIVE.lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -382,6 +587,109 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         copy.touch(super::room::now_ms(), crate::queue::presents());
     }
     slot.clone()
+}
+
+/// The level a new copy of the texture `state` describes starts at, spec
+/// 07 3.4 step 4: with held levels on, for a placed texture that is no
+/// alias of a texture the card writes, the base level for the lowest first
+/// level its views asked for; else 0.
+fn held_base(state: &Resource, side: &PcSide) -> u32 {
+    let wanted = side.wanted.load(Ordering::Acquire);
+    if wanted == u32::MAX
+        || !super::levels::on()
+        || !state.placed()
+        || super::alias::has_writer(state.address())
+    {
+        return 0;
+    }
+    super::levels::base_level(state.description(), wanted)
+}
+
+/// Asks the title texture at `resource` for views from level `first`, spec
+/// 07 3.5's wanting a level, with held levels on and for a placed texture
+/// whose copies may hold only some levels: with no copy yet the lowest
+/// first level asked is kept for its making; a copy starting above the
+/// level views from `first` need is taken out of the texture's slot, so
+/// the next use makes one with the levels asked, and kept beside it for
+/// the views that show it until that one is filled. The copy taken out;
+/// none otherwise.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> {
+    if !super::levels::on() || !is_resource(resource) {
+        return None;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let state = unsafe { Object::<Resource>::state(object) };
+    let side = state.pc_side()?;
+    if !state.placed() || !side.fits(state.description()) {
+        return None;
+    }
+    let first = first.min(super::levels::MOST_FIRST);
+    let mut slot = side.slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((copy, _)) = slot.as_ref() else {
+        side.wanted.fetch_min(first, Ordering::AcqRel);
+        return None;
+    };
+    if copy.base == 0 || copy.base <= side.base_for(state.description(), first) {
+        return None;
+    }
+    let (old, _) = slot.take()?;
+    side.wanted.store(first, Ordering::Release);
+    side.grown.store(true, Ordering::Release);
+    *side.replaced.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&old));
+    drop(slot);
+    Some(old)
+}
+
+/// The copy taken out last of the slot of the live title texture at
+/// `resource` for one with more levels, while that one waits to be
+/// filled.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn replaced_of(resource: usize) -> Option<Arc<PcTexture>> {
+    if !is_resource(resource) {
+        return None;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let side = unsafe { Object::<Resource>::state(object) }.pc_side()?;
+    side.replaced
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// The copy `grown` replaced, given up now `grown` is filled, when the
+/// live title texture at `resource` still names `grown`; none otherwise.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn give_up_replaced(resource: usize, grown: &Arc<PcTexture>) -> Option<Arc<PcTexture>> {
+    if !is_resource(resource) {
+        return None;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let side = unsafe { Object::<Resource>::state(object) }.pc_side()?;
+    let slot = side.slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let named = slot
+        .as_ref()
+        .is_some_and(|(copy, _)| Arc::ptr_eq(copy, grown));
+    drop(slot);
+    if !named {
+        return None;
+    }
+    side.replaced
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
 }
 
 /// The format of the colour twin a depth texture of `description` takes,
@@ -430,7 +738,7 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
             &raw const properties,
             residency::heap_flags(D3D12_HEAP_FLAG_NONE),
             &raw const shape,
-            D3D12_RESOURCE_STATES(UNORDERED.cast_signed()),
+            D3D12_RESOURCE_STATES(UNORDERED_ACCESS.cast_signed()),
             None,
             &raw mut made,
         )
@@ -465,8 +773,9 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
     }
     Some(Arc::new(PcTexture {
         texture,
-        state: AtomicU32::new(UNORDERED),
+        state: AtomicU32::new(UNORDERED_ACCESS),
         base: 0,
+        in_pc: false,
         serial: SERIALS.fetch_add(1, Ordering::Relaxed),
         format,
         taken: AtomicU64::new(0),
@@ -480,6 +789,7 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
         twin: None,
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
+        grown: AtomicBool::new(false),
     }))
 }
 
@@ -624,18 +934,54 @@ pub fn clear_of(clear: [u32; 5], flags: u32, stands_in: impl Fn(u32) -> bool) ->
     value
 }
 
+/// A host texture made for a copy: the texture, its host format, the
+/// state it is in, the bytes it took, and whether it lies in the PC's
+/// memory.
+struct Made {
+    /// The texture.
+    texture: ID3D12Resource,
+    /// Its host format.
+    format: u32,
+    /// The state it was made in.
+    initial: u32,
+    /// The bytes it took.
+    bytes: u64,
+    /// Whether it lies in the PC's memory.
+    in_pc: bool,
+}
+
+/// The heap a copy is made in: the card's own memory, or with `in_pc` the
+/// PC's, which the card reads over the bus and no processor maps, spec 07
+/// 3.4 step 9.
+fn heap_for(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
+    if in_pc {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
+    }
+}
+
 /// A host texture for the title texture of `description`, made from its
 /// creation `state` with `clear` where the copy renders or holds depth:
-/// committed in the card's own memory, made resident and mapped before it
-/// is named. The texture, its host format and the state it is in; none,
-/// warned of with the host's error, when the host refuses, and the run
-/// ended when it refused for a lost device.
+/// committed in the PC's memory when `in_pc` asks and the host takes it
+/// there, else in the card's own memory, made resident and mapped before
+/// it is named. None, warned of with the host's error, when the host
+/// refuses, and the run ended when it refused for a lost device.
 fn make_texture(
     host: &Host,
     description: &ResourceDescription,
     state: u32,
     clear: [u32; 5],
-) -> Option<(ID3D12Resource, u32, u32, u64)> {
+    in_pc: bool,
+) -> Option<Made> {
     let refused = refusals(host);
     let stands_in = |format: u32| {
         STAND_IN_FORMATS
@@ -663,35 +1009,38 @@ fn make_texture(
     };
     let wants_clear = flags & (RENDER_TARGET | DEPTH_STENCIL) != 0 && clear[0] != 0;
     let clear_value = wants_clear.then(|| clear_of(clear, description.flags, stands_in));
-    let properties = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
     let device = host.device();
-    let mut made: Option<ID3D12Resource> = None;
-    let created = unsafe {
-        device.CreateCommittedResource(
-            &raw const properties,
-            residency::heap_flags(D3D12_HEAP_FLAG_NONE),
-            &raw const shape,
-            D3D12_RESOURCE_STATES(initial.cast_signed()),
-            clear_value.as_ref().map(std::ptr::from_ref),
-            &raw mut made,
-        )
+    let committed = |in_pc: bool| {
+        let properties = heap_for(in_pc);
+        let mut made: Option<ID3D12Resource> = None;
+        let created = unsafe {
+            device.CreateCommittedResource(
+                &raw const properties,
+                residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+                &raw const shape,
+                D3D12_RESOURCE_STATES(initial.cast_signed()),
+                clear_value.as_ref().map(std::ptr::from_ref),
+                &raw mut made,
+            )
+        };
+        created.and_then(|()| made.ok_or_else(windows::core::Error::empty))
     };
-    let texture = match (created, made) {
-        (Ok(()), Some(texture)) => texture,
-        (created, _) => {
-            crate::failure::if_lost(|| {
-                format!(
-                    "making a host texture of {}x{} in format {format}",
-                    description.width, description.height
-                )
-            });
-            let error = created.err().map_or(0, |error| error.code().0);
-            tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, flags, error = format_args!("{error:#010x}"), "no host texture");
-            return None;
-        }
+    let (texture, in_pc) = match in_pc.then(|| committed(true)) {
+        Some(Ok(texture)) => (texture, true),
+        _ => match committed(false) {
+            Ok(texture) => (texture, false),
+            Err(error) => {
+                crate::failure::if_lost(|| {
+                    format!(
+                        "making a host texture of {}x{} in format {format}",
+                        description.width, description.height
+                    )
+                });
+                let error = error.code().0;
+                tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, flags, error = format_args!("{error:#010x}"), "no host texture");
+                return None;
+            }
+        },
     };
     let resident = texture
         .cast::<ID3D12Pageable>()
@@ -702,7 +1051,13 @@ fn make_texture(
     }
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
-    Some((texture, format, initial, bytes))
+    Some(Made {
+        texture,
+        format,
+        initial,
+        bytes,
+        in_pc,
+    })
 }
 
 /// Where one subresource lies in a staging buffer, as the host lays it.
@@ -735,10 +1090,11 @@ pub const fn subresource(index: u32, mips: u32, slices: u32) -> (u32, u32, u32) 
 }
 
 /// Fills `staging` with `texture`'s subresources from `title`, the bytes
-/// of its memory as read: each detiled from its plane into the host's
-/// `footprints`, in subresource order, `slices` slices to a level. The
-/// host's total for a staging buffer ends at the last row's bytes, not
-/// its pitch, so the last subresource may hold less than whole pitches.
+/// of its memory as read, for a copy whose level 0 is the texture's level
+/// `base`: each detiled from its plane into the host's `footprints`, in
+/// the copy's subresource order, `slices` slices to a level. The host's
+/// total for a staging buffer ends at the last row's bytes, not its pitch,
+/// so the last subresource may hold less than whole pitches.
 ///
 /// # Errors
 ///
@@ -750,10 +1106,13 @@ pub fn detile_into(
     title: &[u8],
     footprints: &[Footprint],
     staging: &mut [u8],
+    base: u32,
 ) -> Result<(), LayoutError> {
+    let held = texture.mips.saturating_sub(base).max(1);
     for (index, footprint) in footprints.iter().enumerate() {
         let index = u32::try_from(index).map_err(|_| LayoutError::Invalid)?;
-        let (plane, mip, slice) = subresource(index, texture.mips, slices);
+        let (plane, level, slice) = subresource(index, held, slices);
+        let mip = level + base;
         let layer = usize::try_from(plane)
             .ok()
             .and_then(|plane| texture.planes.get(plane))
@@ -778,6 +1137,10 @@ pub fn detile_into(
 
 /// The host state of a texture its copies write.
 const COPY_DEST: u32 = 0x400;
+
+/// The host state of a texture shaders write through unordered views, the
+/// state a depth texture's colour twin is made and kept in.
+const UNORDERED_ACCESS: u32 = 0x8;
 
 /// Every subresource, for a transition.
 const ALL_SUBRESOURCES: u32 = u32::MAX;
@@ -845,13 +1208,15 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
     true
 }
 
-/// The upload `upload` when it is due, its title memory read whole
-/// without faulting and every subresource detiled into a staging buffer
-/// at the host's footprints: due the first time, then when the write log
-/// says pages of the texture were written since the last upload, or,
-/// where the log cannot answer, when the bytes' digest differs from the
-/// last upload's. None as well for a texture without a console layout
-/// (said once) or when the host gives no staging memory.
+/// The upload `upload` when it is due, its title memory read without
+/// faulting and every subresource of the copy detiled into a staging
+/// buffer at the host's footprints: due the first time, then when the
+/// write log says pages of the texture were written since the last
+/// upload, or, where the log cannot answer, when the bytes' digest differs
+/// from the last upload's. A copy holding the levels from its base on
+/// reads and watches only the bytes those levels lie in, spec 07 3.5, as
+/// the rest is other textures' memory. None as well for a texture without
+/// a console layout (said once) or when the host gives no staging memory.
 pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
     let description = &upload.description;
@@ -861,7 +1226,12 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         }
         return None;
     };
-    let size = usize::try_from(texture.size).ok()?;
+    let base = copy.base();
+    let held = match texture.planes.first() {
+        Some(plane) if base > 0 => plane.offset + plane.layout.bytes_from(base),
+        _ => texture.size,
+    };
+    let size = usize::try_from(held.min(texture.size)).ok()?;
     let from = usize::try_from(upload.address).ok()?;
     let (stamp, watched) = due(copy, from, from.checked_add(size)?)?;
     let mut title = vec![0_u8; size];
@@ -882,14 +1252,14 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         u32::from(description.depth_or_array.max(1))
     };
     let planes = u32::try_from(texture.planes.len()).ok()?;
-    let count = planes * texture.mips * slices;
+    let count = planes * texture.mips.saturating_sub(base).max(1) * slices;
     let (footprints, placed, total) = footprints_of(host, copy.texture(), count)?;
     let buffer = factory::upload(host, total)?;
     let length = usize::try_from(total).ok()?;
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(std::ptr::with_exposed_provenance_mut(buffer.cpu), length)
     };
-    if let Err(error) = detile_into(&texture, slices, &title, &footprints, bytes) {
+    if let Err(error) = detile_into(&texture, slices, &title, &footprints, bytes, base) {
         tracing::warn!(target: "d3d12", ?error, width = description.width, height = description.height, format = description.format, "a texture could not be detiled for its upload");
         return None;
     }

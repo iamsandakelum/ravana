@@ -920,7 +920,7 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
@@ -1308,5 +1308,18 @@ mod tests {
             d3d12.lines()[0],
             "RAVANA 1.0.0 · get d3d12 · Direct3D 12 Agility 1.614.1"
         );
+    }
+
+    /// The BCPack tables imported and a file refused, for the guard over
+    /// every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        vec![
+            imported(
+                r"D:\Files\bcpack-tables.bin",
+                r"%LOCALAPPDATA%\Ravana\data",
+                u64::try_from(TABLES_BYTES).unwrap(),
+            ),
+            refusal(r"D:\Files\x.bin", "x.bin", 4_096, true),
+        ]
     }
 }

@@ -8,12 +8,15 @@
 //! ones; two more workers take screen passes only, so passes the title
 //! runs once are not lost behind a world's worth of pipelines. General
 //! workers run at the lowest priority, screen workers below normal. A
-//! worker that empties the queue saves the pipeline library. Starting the
-//! workers gives the output the count of records waiting, for the hold on
-//! a first start: every start is one until the list of pipelines to build
-//! early is kept. A draw waits for its pipeline within the frame's wait
-//! budget, spec 09 3.8: a few milliseconds a frame for ordinary pipelines
-//! and ten seconds for passes over the screen, each wait reserving what is
+//! worker that empties the queue saves the pipeline library and the play
+//! history. Starting the workers on a cold start, when the history's early
+//! list is empty, gives the output the count of records waiting, for the
+//! hold on a first start. A record an earlier run asked for is started at
+//! its creation, and one whose making took a second or more is slow, as
+//! the history says, which learns both from this run. A draw waits for its
+//! pipeline within the frame's wait budget, spec 09 3.8: a few
+//! milliseconds a frame for ordinary pipelines and ten seconds for passes
+//! over the screen, each wait reserving what is
 //! left of the frame's so other threads of the frame do not wait as well;
 //! a draw whose pipeline is still being made when the budget runs out is
 //! dropped for that frame and counted. A record first asked for 30 seconds
@@ -342,7 +345,9 @@ fn workers() -> usize {
             }
         }
         tracing::info!(target: "pipelines", general, screens, slow = slow.min(64), started, "pipeline workers started");
-        crate::output::hold::hold_on_first_start(waiting);
+        if super::history::cold_start() {
+            crate::output::hold::hold_on_first_start(waiting);
+        }
         started
     })
 }
@@ -352,10 +357,13 @@ fn workers() -> usize {
 fn work(screens_only: bool, slow_limit: usize) {
     loop {
         let record = QUEUE.next(screens_only, slow_limit);
-        let result = record
-            .result()
-            .cloned()
-            .unwrap_or_else(|| host_build::make(&record));
+        let result = record.result().cloned().unwrap_or_else(|| {
+            let started = Instant::now();
+            let made = host_build::make(&record);
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            super::history::note_made(&record.key_hex(), ms);
+            made
+        });
         made(&record, result);
     }
 }
@@ -371,6 +379,7 @@ fn made(record: &Record, result: super::record::Made) {
             tracing::info!(target: "pipelines", made = MADE.load(Ordering::Relaxed), ?library, "the pipeline queue drained");
         }
         host_build::save(false);
+        super::history::save();
     }
 }
 
@@ -387,7 +396,8 @@ pub fn start(record: &Arc<Record>, priority: u8) {
         }
         return;
     }
-    QUEUE.start(record, priority, false);
+    let slow = SLOW.on() && super::history::slow(&record.key_hex());
+    QUEUE.start(record, priority, slow);
 }
 
 /// Records queued and not made now.
@@ -403,11 +413,12 @@ fn waiting() -> usize {
 
 /// Starts `record` at its creation where it should be, spec 09 3.16: a
 /// record making the first scene's inputs as asked for, so it goes to the
-/// screen list; any other as early with `RAVANA_EARLY_ALL=1`.
+/// screen list; one an earlier run asked for, or any with
+/// `RAVANA_EARLY_ALL=1`, as early.
 pub fn created(record: &Arc<Record>) {
     if record.scene_input() {
         start(record, REQUESTED);
-    } else if EARLY_ALL.on() {
+    } else if EARLY_ALL.on() || super::history::wanted_early(&record.key_hex()) {
         start(record, EARLY);
     }
 }
@@ -432,6 +443,9 @@ pub fn ask(record: &Arc<Record>) -> Option<Arc<HostPipeline>> {
 /// since the record was first asked for without a result, the first
 /// result published standing; said for the first few.
 fn ask_patiently(record: &Arc<Record>, patience: Duration) -> Option<Arc<HostPipeline>> {
+    if record.note_asked() {
+        super::history::note_used(&record.key_hex());
+    }
     request(record);
     let asked = record.first_asked();
     let made = record
