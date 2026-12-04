@@ -651,6 +651,33 @@ fn copies_wait_for_room() {
     drop((filled_memory, target_memory, memory));
 }
 
+/// The PC short of memory refuses no copy: with the PC's memory under its
+/// line and the PC short, the PC's memory has room and takes a copy, and
+/// past its line it refuses as before; the pool of upload buffers, which
+/// the sweep lets go while the PC is short, gives back the bytes it kept.
+#[test]
+fn short_memory_refuses_no_copy() {
+    use crate::resource::room::{pc_has_room, read, take_pc};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    read((0, 0), (1 << 30, 4 << 30), true);
+    assert!(pc_has_room());
+    assert!(take_pc(64 << 10));
+    read((0, 0), (4 << 30, 4 << 30), true);
+    assert!(!take_pc(64 << 10));
+    read((0, 0), (0, 0), false);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(buffer) = crate::memory::factory::upload(host, 64 << 10) else {
+        return;
+    };
+    crate::memory::factory::give_back(buffer);
+    assert!(crate::memory::factory::trim_uploads() >= 64 << 10);
+    assert_eq!(crate::memory::factory::trim_uploads(), 0);
+}
+
 /// Spec 07 3.13's staging budget with values of our own: by the card's
 /// line, 96 MiB up to 6 GiB, 192 MiB to 12 GiB and when unknown, 256 MiB
 /// over 12 GiB and 384 MiB from 20 GiB, at most 128 MiB with limited host
