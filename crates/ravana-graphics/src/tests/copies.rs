@@ -20,8 +20,9 @@ use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 use crate::object::S_OK;
 use crate::resource::copies::{
-    Ask, DENY_SHADER, DEPTH_STENCIL, Footprint, PcTexture, RENDER_TARGET, UNORDERED, ask_upload,
-    clear_of, copy_of, detile_into, host_flags, host_format, initial_state, subresource,
+    Ask, DENY_SHADER, DEPTH_STENCIL, Footprint, PcTexture, RENDER_TARGET, UNORDERED, Upload,
+    ask_upload, clear_of, copy_of, detile_into, host_flags, host_format, initial_state, staged,
+    subresource,
 };
 use crate::resource::formats::{self, ResourceDescription};
 use crate::resource::objects::create_at;
@@ -217,6 +218,111 @@ fn title_bytes_detile_into_staging() {
         let at = 4096 + row * 256;
         assert_eq!(staging[at..at + 128], level1[row * 128..row * 128 + 128]);
     }
+}
+
+/// The host's total for a staging buffer ends at the last row's bytes,
+/// not its pitch: a 1 by 1 texture detiles into four bytes at a 256-byte
+/// pitch, and three are too few.
+#[test]
+fn staging_ends_at_the_last_rows_bytes() {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 1,
+        height: 1,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut title = vec![0_u8; usize::try_from(texture.size).unwrap()];
+    layer
+        .layout
+        .tile(&mut title[start..], 0, 0, &[9, 8, 7, 6], 4, 4)
+        .unwrap();
+    let footprint = Footprint {
+        offset: 0,
+        row_pitch: 256,
+        rows: 1,
+        depth: 1,
+    };
+    let mut staging = [0_u8; 4];
+    detile_into(&texture, 1, &title, &[footprint], &mut staging).unwrap();
+    assert_eq!(staging, [9, 8, 7, 6]);
+    let mut short = [0_u8; 3];
+    assert!(detile_into(&texture, 1, &title, &[footprint], &mut short).is_err());
+}
+
+/// On the card, a texture whose rows are narrower than the host's
+/// 256-byte pitch, 24 texels across and two rows down, is staged for its
+/// upload, each row at its pitch.
+#[test]
+fn narrow_rows_are_staged() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 24,
+        height: 2,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let skip = base - title.as_ptr().expose_provenance();
+    let rows = pattern(24, 2, 5);
+    layer
+        .layout
+        .tile(&mut title[skip + start..], 0, 0, &rows, 96, 96 * 2)
+        .unwrap();
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let (copy, _) = unsafe { copy_of(out.expose_provenance(), Ask::Make) }.unwrap();
+    let upload = Upload {
+        copy,
+        address: base as u64,
+        description,
+    };
+    let staged = staged(host, &upload).unwrap();
+    assert_eq!(staged.placed[0].Footprint.RowPitch, 256);
+    let read = std::ptr::with_exposed_provenance::<u8>(staged.buffer.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(read, 256 + 96) };
+    assert_eq!(landed[..96], rows[..96]);
+    assert_eq!(landed[256..], rows[96..]);
+    drop((staged, upload));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    drop(title);
 }
 
 /// Records on `list` a read-back of the first level, 64 by 16 texels, of

@@ -557,7 +557,9 @@ pub const fn subresource(index: u32, mips: u32, slices: u32) -> (u32, u32, u32) 
 
 /// Fills `staging` with `texture`'s subresources from `title`, the bytes
 /// of its memory as read: each detiled from its plane into the host's
-/// `footprints`, in subresource order, `slices` slices to a level.
+/// `footprints`, in subresource order, `slices` slices to a level. The
+/// host's total for a staging buffer ends at the last row's bytes, not
+/// its pitch, so the last subresource may hold less than whole pitches.
 ///
 /// # Errors
 ///
@@ -579,7 +581,7 @@ pub fn detile_into(
             .ok_or(LayoutError::Invalid)?;
         let from = usize::try_from(layer.offset).map_err(|_| LayoutError::Invalid)?;
         let tiled = title.get(from..).ok_or(LayoutError::TooSmall)?;
-        let end = footprint.offset + footprint.bytes();
+        let end = (footprint.offset + footprint.bytes()).min(staging.len());
         let linear = staging
             .get_mut(footprint.offset..end)
             .ok_or(LayoutError::TooSmall)?;
