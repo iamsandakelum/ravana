@@ -272,7 +272,7 @@ pub fn slot_made(
     let span = view
         .and_then(placed_span)
         .filter(|_| !state.stamps.lately(slot, frame, switches));
-    let stale = {
+    let outdated = {
         let mut footprints = state
             .footprints
             .lock()
@@ -284,9 +284,12 @@ pub fn slot_made(
             Vec::new()
         }
     };
-    if stale.iter().any(|&old| state.shadow.write(old) != Some(0)) {
+    if outdated
+        .iter()
+        .any(|&old| state.shadow.write(old) != Some(0))
+    {
         let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
-        for &old in &stale {
+        for &old in &outdated {
             backlog.remove(old);
         }
     }
@@ -300,7 +303,7 @@ pub fn slot_made(
             buffers.changed.insert(slot);
         }
     }
-    stale
+    outdated
 }
 
 /// The heap buffer pass over the title view heap `heap` on `list`, spec
