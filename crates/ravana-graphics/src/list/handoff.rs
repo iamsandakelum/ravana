@@ -47,12 +47,14 @@ impl Run {
     }
 
     /// Runs the lists in order on `host`'s queue and waits for them, the
-    /// copies' changes sent before them and what shaders wrote brought
+    /// title's own writes into its placed descriptor heaps followed and
+    /// the copies' changes sent before them and what shaders wrote brought
     /// back after them; then each does the writes it deferred, gives its
     /// upload memory back and goes to the pool. A signal or event the card
     /// refuses is logged and the submission goes on, as nothing waits for
     /// it then.
     pub fn run(self, host: &Host) {
+        crate::descriptor::round::round(host);
         let plan = crate::memory::back::before(host);
         for side in &self.sides {
             side.host.submitting();
