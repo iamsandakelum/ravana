@@ -955,9 +955,9 @@ fn tables_row(tables: Tables) -> Row {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ravana_core::panel::{Mark, PLAIN, Tone, stray_glyphs};
-    use ravana_core::sheet::Row;
+    use ravana_core::sheet::{Row, Sheet};
     use ravana_d3d::probe::{Adapter, Capabilities, DriverVersion, Output, Vendor};
     use ravana_sys::cpu::{CoreLayout, Extension};
     use ravana_sys::display::{Link, Target};
@@ -1282,5 +1282,18 @@ mod tests {
         for line in report(&facts).sheet(&context(&facts)).framed(81, &PLAIN) {
             assert_eq!(stray_glyphs(&line), Vec::<char>::new(), "{line}");
         }
+    }
+
+    /// The doctor's sheets of the reference PC and of one without the game
+    /// or the tables, for the guard over every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        let facts = fixture();
+        let mut lost = fixture();
+        lost.game = Game::Missing;
+        lost.tables = Tables::Missing;
+        vec![
+            report(&facts).sheet(&context(&facts)),
+            report(&lost).sheet(&context(&lost)),
+        ]
     }
 }

@@ -11,6 +11,9 @@ mod cli;
 mod controls;
 mod doctor;
 mod get;
+#[cfg(test)]
+mod guard;
+mod help;
 mod launch;
 mod locate;
 mod paths;
@@ -30,6 +33,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use clap::CommandFactory as _;
 use clap::error::ErrorKind;
 use ravana_core::panel::{Mark, Surface};
 use ravana_sys::console::Stream;
@@ -102,10 +106,12 @@ fn tell(cli: &Cli, error: &anyhow::Error, elapsed: Duration, alone: bool) -> boo
 }
 
 /// Tells of `args`, a command line clap refused with `error`, `elapsed` in:
-/// help and the version as clap prints them; on a console that takes a
-/// sheet, one saying what is wrong and whose help lists what the line may
-/// say, or that a key closes the window when `alone`; else clap's own
-/// words. The exit code clap gives, and whether a sheet told of it.
+/// the help asked for as a sheet on standard output, of the command the
+/// line names or of the whole line; the version as clap prints it; on a
+/// console that takes a sheet, one saying what is wrong and whose help
+/// lists what the line may say, or that a key closes the window when
+/// `alone`; else clap's own words, without colour when `--plain` asks for
+/// lines. The exit code clap gives, and whether a sheet told of it.
 fn refused(
     error: &clap::Error,
     args: &[OsString],
@@ -113,25 +119,33 @@ fn refused(
     alone: bool,
 ) -> (ExitCode, bool) {
     let code = ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
-    let asked = matches!(
-        error.kind(),
-        ErrorKind::DisplayHelp
-            | ErrorKind::DisplayVersion
-            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-    );
     let plain = args.iter().any(|arg| arg == "--plain");
-    if !asked
-        && matches!(
-            terminal::surface(Stream::Error, plain),
-            Surface::Console { .. }
-        )
-    {
+    match error.kind() {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            let sheet = help::sheet(&Cli::command(), cli::named(args).as_deref());
+            let _ = terminal::print(&sheet, Stream::Output, plain);
+            return (code, false);
+        }
+        ErrorKind::DisplayVersion => {
+            let _ = error.print();
+            return (code, false);
+        }
+        _ => {}
+    }
+    if matches!(
+        terminal::surface(Stream::Error, plain),
+        Surface::Console { .. }
+    ) {
         let sheet = stopped::argument(&cli::mistake(error, args), elapsed, alone);
         if terminal::print(&sheet, Stream::Error, plain).is_ok() {
             return (code, true);
         }
     }
-    let _ = error.print();
+    if plain {
+        eprint!("{}", error.render());
+    } else {
+        let _ = error.print();
+    }
     (code, false)
 }
 
