@@ -15,6 +15,11 @@ use super::record::{
     set_blend_factor, set_depth_bounds, set_scissors, set_stencil_reference, set_topology,
     set_viewports,
 };
+use super::state::{
+    dispatch, draw, set_compute_constant, set_compute_constants, set_compute_table,
+    set_compute_view, set_graphics_constant, set_graphics_constants, set_graphics_table,
+    set_graphics_view, set_index_buffer, set_pipeline, set_render_targets, set_vertex_buffers,
+};
 use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
 
 /// The first older slot the newer layout moves.
@@ -33,6 +38,12 @@ pub mod slot {
     pub const CLOSE: usize = 9;
     /// `Reset`.
     pub const RESET: usize = 10;
+    /// `DrawInstanced`.
+    pub const DRAW: usize = 12;
+    /// `DrawIndexedInstanced`.
+    pub const DRAW_INDEXED: usize = 13;
+    /// `Dispatch`.
+    pub const DISPATCH: usize = 14;
     /// `IASetPrimitiveTopology`.
     pub const TOPOLOGY: usize = 20;
     /// `RSSetViewports`.
@@ -43,6 +54,8 @@ pub mod slot {
     pub const BLEND_FACTOR: usize = 23;
     /// `OMSetStencilRef`.
     pub const STENCIL_REFERENCE: usize = 24;
+    /// `SetPipelineState`.
+    pub const SET_PIPELINE: usize = 25;
     /// `ResourceBarrier`.
     pub const RESOURCE_BARRIER: usize = 26;
     /// `BeginQuery`.
@@ -53,6 +66,26 @@ pub mod slot {
     pub const RESOLVE_QUERY_DATA: usize = 30;
     /// `SetDescriptorHeaps`.
     pub const SET_DESCRIPTOR_HEAPS: usize = 32;
+    /// `SetComputeRootDescriptorTable`.
+    pub const COMPUTE_TABLE: usize = 35;
+    /// `SetGraphicsRootDescriptorTable`.
+    pub const GRAPHICS_TABLE: usize = 36;
+    /// `SetComputeRoot32BitConstant`.
+    pub const COMPUTE_CONSTANT: usize = 37;
+    /// `SetGraphicsRoot32BitConstant`.
+    pub const GRAPHICS_CONSTANT: usize = 38;
+    /// `SetComputeRoot32BitConstants`.
+    pub const COMPUTE_CONSTANTS: usize = 39;
+    /// `SetGraphicsRoot32BitConstants`.
+    pub const GRAPHICS_CONSTANTS: usize = 40;
+    /// The root views, compute and graphics in turn: CBV, SRV, UAV.
+    pub const ROOT_VIEWS: usize = 41;
+    /// `IASetIndexBuffer`.
+    pub const INDEX_BUFFER: usize = 47;
+    /// `IASetVertexBuffers`.
+    pub const VERTEX_BUFFERS: usize = 48;
+    /// `OMSetRenderTargets`.
+    pub const RENDER_TARGETS: usize = 50;
     /// `ClearDepthStencilView`.
     pub const CLEAR_DEPTH: usize = 51;
     /// `ClearRenderTargetView`.
@@ -65,6 +98,12 @@ pub mod slot {
     pub const EXECUTE_INDIRECT: usize = 59;
     /// `OMSetDepthBoundsX`.
     pub const DEPTH_BOUNDS: usize = 68;
+    /// `DispatchX`.
+    pub const DISPATCH_X: usize = 78;
+    /// `DispatchMeshX`.
+    pub const DISPATCH_MESH_X: usize = 98;
+    /// `DispatchMesh`.
+    pub const DISPATCH_MESH: usize = 127;
     /// `SetPixelShaderDepthForceZOrderX`.
     pub const DEPTH_FORCE_Z_ORDER: usize = 73;
     /// `DriverHintX`.
@@ -148,6 +187,29 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::GET_TYPE] = get_type as *const ();
     slots[slot::CLOSE] = close as *const ();
     slots[slot::RESET] = reset as *const ();
+    slots[slot::DRAW] = draw as *const ();
+    slots[slot::DRAW_INDEXED] = draw as *const ();
+    slots[slot::DISPATCH] = dispatch as *const ();
+    slots[slot::SET_PIPELINE] = set_pipeline as *const ();
+    slots[slot::COMPUTE_TABLE] = set_compute_table as *const ();
+    slots[slot::GRAPHICS_TABLE] = set_graphics_table as *const ();
+    slots[slot::COMPUTE_CONSTANT] = set_compute_constant as *const ();
+    slots[slot::GRAPHICS_CONSTANT] = set_graphics_constant as *const ();
+    slots[slot::COMPUTE_CONSTANTS] = set_compute_constants as *const ();
+    slots[slot::GRAPHICS_CONSTANTS] = set_graphics_constants as *const ();
+    slots[slot::ROOT_VIEWS] = set_compute_view as *const ();
+    slots[slot::ROOT_VIEWS + 1] = set_graphics_view as *const ();
+    slots[slot::ROOT_VIEWS + 2] = set_compute_view as *const ();
+    slots[slot::ROOT_VIEWS + 3] = set_graphics_view as *const ();
+    slots[slot::ROOT_VIEWS + 4] = set_compute_view as *const ();
+    slots[slot::ROOT_VIEWS + 5] = set_graphics_view as *const ();
+    slots[slot::INDEX_BUFFER] = set_index_buffer as *const ();
+    slots[slot::VERTEX_BUFFERS] = set_vertex_buffers as *const ();
+    slots[slot::RENDER_TARGETS] = set_render_targets as *const ();
+    slots[in_layout(slot::EXECUTE_INDIRECT, newer)] = draw as *const ();
+    slots[in_layout(slot::DISPATCH_X, newer)] = dispatch as *const ();
+    slots[in_layout(slot::DISPATCH_MESH_X, newer)] = draw as *const ();
+    slots[in_layout(slot::DISPATCH_MESH, newer)] = draw as *const ();
     slots[slot::TOPOLOGY] = set_topology as *const ();
     slots[slot::VIEWPORTS] = set_viewports as *const ();
     slots[slot::SCISSORS] = set_scissors as *const ();
