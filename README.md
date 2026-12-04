@@ -409,18 +409,19 @@ and the window becomes its panel:
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-The panel is drawn again a few times a second. The frames row traces the last
-22 to 46 seconds, one mark a second, as many as the window's width allows, as a
-line that stays flat while frames come on time and rises where they came late
-(`┴`, `┸`) or stopped (`╂`), beside the frame rate, the 1% low (the rate of the
-slowest frame in a hundred) and the time a frame takes. Under it are the memory
-the game holds against the PC's, the graphics card's memory against the budget
-Windows grants it and the PC's commit against its limit, each marked `!` when it
-runs short; then pipelines, streaming, and where frames and sound go. The feed
-tells in plain words what happened and when. Nothing is printed above the
-panel: warnings and errors are counted in its footer and every line goes to the
-log named at the top. <kbd>L</kbd> switches to the log view, every line above a
-compact panel, and back to the panel alone; `--verbose` starts in the log view.
+The panel fills its window, as the launch screen does, and is drawn again a few
+times a second. The frames row traces the last 22 to 46 seconds, one mark a
+second, as many as the window's width allows, as a line that stays flat while
+frames come on time and rises where they came late (`┴`, `┸`) or stopped (`╂`),
+beside the frame rate, the 1% low (the rate of the slowest frame in a hundred)
+and the time a frame takes. Under it are the memory the game holds against the
+PC's, the graphics card's memory against the budget Windows grants it and the
+PC's commit against its limit, each marked `!` when it runs short; then
+pipelines, streaming, and where frames and sound go. The feed tells in plain
+words what happened and when. Nothing is printed above the panel: warnings and
+errors are counted in its footer and every line goes to the log named at the
+top. <kbd>L</kbd> switches to the log view, every line above a compact panel,
+and back to the panel alone; `--verbose` starts in the log view.
 
 When the game ends, the panel stays in a terminal as the run's summary: average
 frame rate and 1% low, the peak of each memory row, and how it ended, in plain
