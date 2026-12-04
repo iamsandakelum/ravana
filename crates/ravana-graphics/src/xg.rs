@@ -133,7 +133,8 @@ fn laid_out(description: &ResourceDescription) -> Option<ResourceDescription> {
 /// `XGCreateTextureComputer(description, computer out)`: a computer of
 /// the description's layout, holding one reference; invalid for no
 /// description or out pointer, and, warned of, for a texture the layouts
-/// refuse or one of more than 15 levels.
+/// refuse or one of more than 15 levels. Its answer is told with
+/// `RAVANA_LOG_CREATES=1`, as the device's creators' are.
 ///
 /// # Safety
 ///
@@ -143,6 +144,21 @@ pub unsafe extern "system" fn create_texture_computer(
     description: *const ResourceDescription,
     out: *mut *mut c_void,
 ) -> i32 {
+    let before = object::room_before(out);
+    let result = unsafe { make_computer(description, out) };
+    object::tell_made("XGCreateTextureComputer", result, out, before);
+    result
+}
+
+/// A computer of the description's layout, holding one reference; invalid
+/// for no description or out pointer, and, warned of, for a texture the
+/// layouts refuse or one of more than 15 levels.
+///
+/// # Safety
+///
+/// `description` is null or a description; `out` is null or room for a
+/// pointer.
+unsafe fn make_computer(description: *const ResourceDescription, out: *mut *mut c_void) -> i32 {
     if description.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
