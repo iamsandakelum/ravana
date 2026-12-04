@@ -729,6 +729,68 @@ fn phases_move_forward() {
     assert_eq!(model.phase, Phase::Closed);
 }
 
+/// Spec 15's start lines read as rows: what upscales as the line says it,
+/// and an upscaler or frame generation asked for that does not run as a
+/// warning naming whose it is and why.
+#[test]
+fn start_lines_read_as_rows() {
+    let mut model = Model::new(header(), None);
+    model.happened(Step::Started, at(0.0));
+    let why = [("kind", "FSR"), ("reason", "not in this build yet")];
+    model.event(
+        &event(
+            10,
+            Level::INFO,
+            "d3d12",
+            "upscaling: the game's own upscaler, as the console",
+            &[],
+        ),
+        at(0.5),
+    );
+    model.event(
+        &event(
+            20,
+            Level::WARN,
+            "d3d12",
+            "upscaling: refused; asked fsr-quality: not in this build yet",
+            &why,
+        ),
+        at(0.5),
+    );
+    model.event(
+        &event(
+            30,
+            Level::WARN,
+            "d3d12",
+            "frame generation: runs off; asked fsr-2x: not in this build yet",
+            &why,
+        ),
+        at(0.5),
+    );
+    let rows: Vec<(Mark, &str)> = model
+        .feed
+        .rows()
+        .rev()
+        .take(3)
+        .map(|row| (row.mark, row.text.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                Mark::Warning,
+                "FSR frame generation runs off: not in this build yet"
+            ),
+            (
+                Mark::Warning,
+                "FSR can't run, the game's own upscales: not in this build yet"
+            ),
+            (Mark::Info, "the game's own upscaler, as the console"),
+        ]
+    );
+    assert_eq!(model.warnings, 2);
+}
+
 /// Warnings the catalogue does not know are counted on one row per area,
 /// repeats on one row, and crash reports never count.
 #[test]

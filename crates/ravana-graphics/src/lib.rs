@@ -15,6 +15,7 @@ pub mod descriptor;
 pub mod device;
 pub mod draw;
 pub mod dxgi;
+pub mod effective;
 pub mod error;
 pub mod failure;
 pub mod features;

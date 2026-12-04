@@ -931,6 +931,9 @@ impl Model {
                 self.feed
                     .push(Mark::Done, at, "graphics device ready", taken);
             }
+            Meaning::UpscalingRefused | Meaning::Upscaling | Meaning::FramesOff => {
+                self.ways(meaning, event, at);
+            }
             Meaning::Route => self.route(event, at),
             Meaning::FrameInterval => {
                 let interval = event
@@ -957,6 +960,46 @@ impl Model {
             Meaning::Suspending => self.reach(Phase::Closing),
             Meaning::SuspendLate | Meaning::Ended => self.ended = true,
             _ => {}
+        }
+    }
+
+    /// Takes a start line of spec 15 3.1.6, from `event` at `at`, which
+    /// means `meaning`: what upscales as asked, said as the line says it,
+    /// or the upscaler or frame generation asked for not running, with
+    /// whose it is and why from the line's fields.
+    fn ways(&mut self, meaning: Meaning, event: &Event, at: Duration) {
+        let kind = event.field("kind").filter(|kind| !kind.is_empty());
+        let reason = event
+            .field("reason")
+            .filter(|reason| !reason.is_empty())
+            .map_or_else(String::new, |reason| format!(": {reason}"));
+        let (mark, text) = match meaning {
+            Meaning::UpscalingRefused => (
+                Mark::Warning,
+                format!(
+                    "{} can't run, the game's own upscales{reason}",
+                    kind.unwrap_or("the upscaler asked for")
+                ),
+            ),
+            Meaning::FramesOff => (
+                Mark::Warning,
+                match kind {
+                    Some(kind) => format!("{kind} frame generation runs off{reason}"),
+                    None => format!("frame generation runs off{reason}"),
+                },
+            ),
+            Meaning::Upscaling => (
+                Mark::Info,
+                event
+                    .message
+                    .strip_prefix("upscaling: ")
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            _ => return,
+        };
+        if !text.is_empty() {
+            self.feed.push(mark, at, text, String::new());
         }
     }
 

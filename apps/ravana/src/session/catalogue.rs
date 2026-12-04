@@ -17,6 +17,12 @@ pub(crate) enum Meaning {
     Adapter,
     /// The graphics device is ready.
     DeviceReady,
+    /// The upscaler asked for could not run, and the game's own upscales.
+    UpscalingRefused,
+    /// What upscales, as asked.
+    Upscaling,
+    /// The frame generation asked for runs off.
+    FramesOff,
     /// The route frames take to the display.
     Route,
     /// The card refused frames shown between refreshes.
@@ -59,7 +65,7 @@ pub(crate) enum Match {
 /// The events of note: target, the message or the text it starts or ends
 /// with past its filled-in part, how it matches, and what it means; the
 /// first that matches counts.
-pub(crate) const KEYS: [(&str, &str, Match, Meaning); 17] = [
+pub(crate) const KEYS: [(&str, &str, Match, Meaning); 20] = [
     (
         "imports",
         "the executable's imports are bound",
@@ -83,6 +89,19 @@ pub(crate) const KEYS: [(&str, &str, Match, Meaning); 17] = [
         "the card's device is ready",
         Match::Whole,
         Meaning::DeviceReady,
+    ),
+    (
+        "d3d12",
+        "upscaling: refused",
+        Match::Start,
+        Meaning::UpscalingRefused,
+    ),
+    ("d3d12", "upscaling: ", Match::Start, Meaning::Upscaling),
+    (
+        "d3d12",
+        "frame generation: runs off",
+        Match::Start,
+        Meaning::FramesOff,
     ),
     ("host", "presented through: ", Match::Start, Meaning::Route),
     (
@@ -191,6 +210,9 @@ pub(crate) const fn row(meaning: Meaning) -> Option<(Mark, &'static str)> {
         Meaning::Bound
         | Meaning::Adapter
         | Meaning::DeviceReady
+        | Meaning::UpscalingRefused
+        | Meaning::Upscaling
+        | Meaning::FramesOff
         | Meaning::Route
         | Meaning::FrameInterval
         | Meaning::Hidden
@@ -299,6 +321,30 @@ mod tests {
         );
         assert_eq!(
             meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "upscaling: refused; asked dlss-quality: not in this build yet"
+            )),
+            Some(Meaning::UpscalingRefused)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::INFO,
+                "upscaling: the game's own upscaler, as the console"
+            )),
+            Some(Meaning::Upscaling)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "frame generation: runs off; asked dlss-2x: not in this build yet"
+            )),
+            Some(Meaning::FramesOff)
+        );
+        assert_eq!(
+            meaning(&event(
                 "runtime",
                 Level::INFO,
                 "the game signed in its user, offline twice"
@@ -337,6 +383,24 @@ mod tests {
             )),
             Some(Meaning::Ended)
         );
+    }
+
+    /// Case 79 of spec 15: no key stands behind an earlier one that takes
+    /// its messages, so a key that begins with another, under the same
+    /// target, comes before it.
+    #[test]
+    fn longer_keys_come_first() {
+        for (place, &(target, key, _, _)) in KEYS.iter().enumerate() {
+            for &(before, earlier, how, _) in &KEYS[..place] {
+                let takes = before == target
+                    && match how {
+                        Match::Whole => key == earlier,
+                        Match::Start => key.starts_with(earlier),
+                        Match::End => key.ends_with(earlier),
+                    };
+                assert!(!takes, "`{earlier}` takes the messages of `{key}`");
+            }
+        }
     }
 
     /// Every row the catalogue adds fits the feed at 80 columns.

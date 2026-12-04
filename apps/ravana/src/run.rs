@@ -181,10 +181,10 @@ pub(crate) fn game_command(
         Some(source) => command.env("RAVANA_CONFIG", source),
         None => command.env_remove("RAVANA_CONFIG"),
     };
-    let unset = unset(settings_environment(config), |variable| {
+    let given = unset(settings_environment(config), |variable| {
         std::env::var_os(variable).is_some()
     });
-    command.envs(unset);
+    command.envs(given);
     command
 }
 
