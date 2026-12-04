@@ -663,7 +663,7 @@ pub fn frame_width(columns: usize) -> Option<usize> {
 
 /// The cells of the graphic of a status row `inner` columns wide, such as
 /// a bar or a trace: the columns left beside its mark, its name and 39
-/// columns of text, at most [`GRAPHIC_MOST`].
+/// columns of text, at most 46, its width in a frame of 104 columns.
 pub fn graphic_cells(inner: usize) -> usize {
     inner.saturating_sub(ROW_FIXED).min(GRAPHIC_MOST)
 }
