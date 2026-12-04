@@ -432,6 +432,8 @@ dependencies = [
  "ravana-shader",
  "ravana-sys",
  "ravana-watch",
+ "windows",
+ "zlib-rs",
 ]
 
 [[package]]
