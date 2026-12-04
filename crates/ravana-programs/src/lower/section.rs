@@ -27,7 +27,7 @@ use super::operand::inline;
 use super::own_bits::prove_own_bits;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
-use crate::front::ir::{Op, Site, Value};
+use crate::front::ir::{Op, Program, Site, Value};
 use crate::hash::{FastMap, FastSet};
 use crate::isa::Encoding;
 use crate::isa::effects::{Register, effects};
@@ -189,6 +189,19 @@ enum Held {
         /// The lanes summed, a bit each.
         lanes: u64,
     },
+    /// A dword, the high one where `upper`, of the 64-bit float sum over
+    /// the lanes `lanes` of the doubles whose low and high dwords the
+    /// masked terms `low` and `high` put in.
+    Double {
+        /// The low dwords' term.
+        low: usize,
+        /// The high dwords' term.
+        high: usize,
+        /// The lanes summed, a bit each.
+        lanes: u64,
+        /// Whether it is the high dword.
+        upper: bool,
+    },
 }
 
 /// A masked term: each lane's value of `source` where the mask that the
@@ -223,6 +236,103 @@ enum Shape {
     /// The high dword of the 64-bit sum over every lane of the wave of the
     /// values whose dwords two terms put in, the low's then the high's.
     WideSum(usize, usize),
+    /// A dword, the high one where the flag says so, of the 64-bit float
+    /// sum over every lane of the wave of the doubles whose dwords two
+    /// terms put in, the low's then the high's.
+    DoubleSum(usize, usize, bool),
+}
+
+/// What the idiom check learns of a value a whole-wave section writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Simulated {
+    /// The same constant in every lane.
+    Constant,
+    /// A value from before the section.
+    Own(Value),
+    /// A reduction over every lane of a masked term: the reduction, the
+    /// term's value from before, and the mask its lanes come from.
+    Active(Reduction, Value, Option<Value>),
+    /// A prefix of a masked term, as [`Simulated::Active`] gives it.
+    Prefix(Reduction, Value, Option<Value>),
+    /// Anything else.
+    Other,
+}
+
+/// What each value the whole-wave section of `program` from instruction
+/// `start` to `end` of `block` writes turned out to be.
+pub(super) fn simulated(
+    program: &Program,
+    block: usize,
+    start: usize,
+    end: usize,
+) -> Vec<(Value, Simulated)> {
+    let ops = &program.blocks[block].ops;
+    let lanes = if program.wave64 { 64 } else { 32 };
+    let Some(Field::Scalar { code: saved, .. }) = ops[start].fields.destination else {
+        return Vec::new();
+    };
+    let mut run = Run::new(lanes, u16::from(saved));
+    for (place, op) in ops.iter().enumerate().take(end).skip(start + 1) {
+        run.step(op, Site { block, op: place });
+    }
+    let term_of = |index: usize| -> Option<(Value, Option<Value>)> {
+        let term = run.terms.get(index)?;
+        let op = program.blocks.get(term.site.block)?.ops.get(term.site.op)?;
+        let mask = match term.mask {
+            Field::Scalar { code, .. } => op.read(Register::scalar(u16::from(code))),
+            _ => None,
+        };
+        Some((term.source, mask))
+    };
+    run.written
+        .keys()
+        .map(|&value| {
+            let made = match run.shape(value) {
+                Some(Shape::Constant(_)) => Simulated::Constant,
+                Some(Shape::Own(own)) => Simulated::Own(own),
+                Some(Shape::Active(reduction, term)) => term_of(term)
+                    .map_or(Simulated::Other, |(source, mask)| {
+                        Simulated::Active(reduction, source, mask)
+                    }),
+                Some(Shape::Prefix(reduction, term, _)) => term_of(term)
+                    .map_or(Simulated::Other, |(source, mask)| {
+                        Simulated::Prefix(reduction, source, mask)
+                    }),
+                Some(Shape::Masked(_) | Shape::WideSum(..) | Shape::DoubleSum(..)) | None => {
+                    Simulated::Other
+                }
+            };
+            (value, made)
+        })
+        .collect()
+}
+
+/// Where the whole-wave section starting at instruction `start` of `ops`
+/// ends: the first later instruction writing `EXEC` from the mask the
+/// start saved; none where `start` starts no section or it does not end
+/// among `ops`.
+pub(super) fn section_end_in(ops: &[Op], start: usize) -> Option<usize> {
+    let op = ops.get(start)?;
+    if !starts_section(op) {
+        return None;
+    }
+    let Some(Field::Scalar { code, .. }) = op.fields.destination else {
+        return None;
+    };
+    let saved = op
+        .writes
+        .iter()
+        .find(|&&(register, _)| register == Register::scalar(u16::from(code)))
+        .map(|&(_, value)| value)?;
+    let exec = Register::scalar(EXEC_LOW);
+    ops.iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, op)| {
+            op.writes.iter().any(|&(register, _)| register == exec)
+                && op.reads.iter().any(|&(_, value)| value == saved)
+        })
+        .map(|(end, _)| end)
 }
 
 /// What lowering the values leaving one section has made so far.
@@ -254,6 +364,9 @@ enum Written {
     Vector(Vec<Held>),
     /// A scalar's value.
     Scalar(Held),
+    /// A pair of VGPRs' lanes, the low one's then the high one's, as a
+    /// 64-bit step writes them.
+    Pair(Vec<Held>, Vec<Held>),
 }
 
 /// A section's run over the console's lanes.
@@ -399,6 +512,13 @@ impl Run {
                 Some(Written::Scalar(held)) if place == 0 && !register.is_vector() => {
                     Written::Scalar(*held)
                 }
+                Some(Written::Pair(low, high)) if place < 2 && register.is_vector() => {
+                    Written::Vector(if place == 0 {
+                        low.clone()
+                    } else {
+                        high.clone()
+                    })
+                }
                 _ if register.is_vector() => {
                     Written::Vector(vec![Held::Unknown; self.lanes as usize])
                 }
@@ -411,6 +531,7 @@ impl Run {
                 Written::Scalar(held) => {
                     self.scalars.insert(register, *held);
                 }
+                Written::Pair(..) => {}
             }
             self.written.insert(value, here);
         }
@@ -521,6 +642,7 @@ impl Run {
             }
             "v_cndmask_b32" => self.masked(op, site).map(Written::Vector),
             "v_add_co_ci_u32" => self.wide_step(op),
+            "v_add_f64" => self.double_step(op),
             "v_bfrev_b32" => Some(Written::Vector(
                 self.source(op, 0)
                     .into_iter()
@@ -617,6 +739,126 @@ impl Run {
                 })
                 .collect(),
         ))
+    }
+
+    /// What `v_add_f64` `op`, without DPP and with `EXEC` full, writes in
+    /// each lane: the low and high dwords of the 64-bit float sum of its two
+    /// doubles, each a lane's own pair of terms or a sum of one pair, over
+    /// lanes apart; one as it is where the other is 0; nothing the run
+    /// follows otherwise.
+    fn double_step(&self, op: &Op) -> Option<Written> {
+        if op.fields.modifiers.dpp.is_some() || self.exec != Some(self.every()) {
+            return None;
+        }
+        let first = self.pair_source(op, 0)?;
+        let second = self.pair_source(op, 1)?;
+        let (low, high) = first
+            .into_iter()
+            .zip(second)
+            .map(|(a, b)| self.double_sum(a, b))
+            .unzip();
+        Some(Written::Pair(low, high))
+    }
+
+    /// What each lane holds of the 64-bit source `index` of `op`, its low
+    /// and high dwords: a pair of VGPRs, a pair of SGPRs alike in every
+    /// lane, or the constant 0; none for another operand.
+    fn pair_source(&self, op: &Op, index: usize) -> Option<Vec<(Held, Held)>> {
+        let lanes = self.lanes as usize;
+        match op.fields.sources.get(index).copied().flatten()? {
+            Field::Vector {
+                register,
+                dwords: 2,
+            } => {
+                let [low, high] = [0, 1].map(|at| {
+                    let register = Register::vector(u16::from(register) + at);
+                    self.vectors.get(&register).cloned().unwrap_or_else(|| {
+                        vec![op.read(register).map_or(Held::Unknown, Held::Own); lanes]
+                    })
+                });
+                Some(low.into_iter().zip(high).collect())
+            }
+            Field::Scalar { code, dwords: 2 } => {
+                let code = u16::from(code);
+                let pair = (self.scalar(op, code), self.scalar(op, code + 1));
+                Some(vec![pair; lanes])
+            }
+            Field::Inline(0x80) => Some(vec![(Held::Constant(0), Held::Constant(0)); lanes]),
+            _ => None,
+        }
+    }
+
+    /// What the two dwords of the 64-bit float sum of a lane's doubles `a`
+    /// and `b`, each its low and high dwords, hold: one as it is where the
+    /// other is 0 in both; the sum over the lanes of both of one pair of
+    /// terms where they are apart; nothing the run follows otherwise.
+    fn double_sum(&self, a: (Held, Held), b: (Held, Held)) -> (Held, Held) {
+        let zero = (Held::Constant(0), Held::Constant(0));
+        if b == zero {
+            return a;
+        }
+        if a == zero {
+            return b;
+        }
+        match (self.double_pair(a), self.double_pair(b)) {
+            (Some((low, high, first)), Some((other_low, other_high, second)))
+                if low == other_low && high == other_high && first & second == 0 =>
+            {
+                let lanes = first | second;
+                (
+                    Held::Double {
+                        low,
+                        high,
+                        lanes,
+                        upper: false,
+                    },
+                    Held::Double {
+                        low,
+                        high,
+                        lanes,
+                        upper: true,
+                    },
+                )
+            }
+            _ => (Held::Unknown, Held::Unknown),
+        }
+    }
+
+    /// The pair of terms, low then high, and the lanes a lane's double
+    /// holds of a 64-bit float sum: one lane's own two terms, put in alike,
+    /// or a sum's two dwords.
+    fn double_pair(&self, (low, high): (Held, Held)) -> Option<(usize, usize, u64)> {
+        match (low, high) {
+            (
+                Held::Lanes {
+                    term: low,
+                    reduction: None,
+                    lanes,
+                },
+                Held::Lanes {
+                    term: high,
+                    reduction: None,
+                    lanes: other,
+                },
+            ) if lanes == other && self.paired(low, high) => Some((low, high, lanes)),
+            (
+                Held::Double {
+                    low,
+                    high,
+                    lanes,
+                    upper: false,
+                },
+                Held::Double {
+                    low: other_low,
+                    high: other_high,
+                    lanes: other,
+                    upper: true,
+                },
+            ) if low == other_low && high == other_high && lanes == other => {
+                Some((low, high, lanes))
+            }
+            _ => None,
+        }
     }
 
     /// What the high dword of the 64-bit sum of a lane's two values, each
@@ -796,6 +1038,7 @@ impl Run {
         match self.written.get(&value)? {
             Written::Scalar(held) => self.scalar_shape(*held),
             Written::Vector(lanes) => self.vector_shape(lanes),
+            Written::Pair(..) => None,
         }
     }
 
@@ -813,6 +1056,14 @@ impl Run {
             }
             Held::Wide { low, high, lanes } if lanes == self.every() && self.paired(low, high) => {
                 Some(Shape::WideSum(low, high))
+            }
+            Held::Double {
+                low,
+                high,
+                lanes,
+                upper,
+            } if lanes == self.every() && self.paired(low, high) => {
+                Some(Shape::DoubleSum(low, high, upper))
             }
             _ => None,
         }
@@ -884,7 +1135,7 @@ impl Run {
                         && count > 1
                         && *reduction.get_or_insert(made) == made
                 }
-                Held::Unknown | Held::Own(_) | Held::Wide { .. } => false,
+                Held::Unknown | Held::Own(_) | Held::Wide { .. } | Held::Double { .. } => false,
             };
             if !fits {
                 return None;
@@ -1082,28 +1333,7 @@ impl Attempt<'_> {
     /// `EXEC` from the mask the start saved; none where `start` starts no
     /// section or the section does not end in its block.
     pub(super) fn section_end(&self, block: usize, start: usize) -> Option<usize> {
-        let ops = &self.ir.blocks.get(block)?.ops;
-        let op = ops.get(start)?;
-        if !starts_section(op) {
-            return None;
-        }
-        let Some(Field::Scalar { code, .. }) = op.fields.destination else {
-            return None;
-        };
-        let saved = op
-            .writes
-            .iter()
-            .find(|&&(register, _)| register == Register::scalar(u16::from(code)))
-            .map(|&(_, value)| value)?;
-        let exec = Register::scalar(EXEC_LOW);
-        ops.iter()
-            .enumerate()
-            .skip(start + 1)
-            .find(|(_, op)| {
-                op.writes.iter().any(|&(register, _)| register == exec)
-                    && op.reads.iter().any(|&(_, value)| value == saved)
-            })
-            .map(|(end, _)| end)
+        section_end_in(&self.ir.blocks.get(block)?.ops, start)
     }
 
     /// Lowers the instructions of `block` between the section's start and
@@ -1335,6 +1565,14 @@ impl Attempt<'_> {
                 let high = term(self, high)?;
                 self.wide_summed(at.block, low, high)?
             }
+            Shape::DoubleSum(low, high, upper) => {
+                if self.mesh.is_some() {
+                    return Err(MESH_REDUCTION);
+                }
+                let low = term(self, low)?;
+                let high = term(self, high)?;
+                self.double_summed(at.block, [low, high], upper)?
+            }
             Shape::Prefix(reduction, index, inclusive) => {
                 if self.mesh.is_some() {
                     return Err(MESH_REDUCTION);
@@ -1462,6 +1700,87 @@ impl Attempt<'_> {
         let upper = self.join(upper_low, upper_high);
         let total = self.binary(Binary::Add, lower, upper);
         Ok(self.split(total)[1])
+    }
+
+    /// A dword, the high one where `upper`, of the 64-bit float sum over
+    /// the console wave of each lane's double whose dwords are `low` and
+    /// `high`: the host wave's sum, and where a console wave of 64 runs as
+    /// two host waves that exchange, the halves' sums exchanged a dword at a
+    /// time, made doubles again and added, the lower half's first.
+    ///
+    /// # Errors
+    ///
+    /// Refuses where not every lane of the console wave runs `block`, its
+    /// block needed.
+    fn double_summed(
+        &mut self,
+        block: usize,
+        [low, high]: [dxil::Value; 2],
+        upper: bool,
+    ) -> Result<dxil::Value, &'static str> {
+        let value = self.made_double(low, high);
+        let double = self.out.module.double();
+        let byte = self.out.types.byte;
+        let function = self.out.module.operation(
+            Operation::WaveActiveOp,
+            double,
+            double,
+            &[double, byte, byte],
+        );
+        let kind = self.out.module.i8(0);
+        let signed = self.out.module.i8(0);
+        let mut sum = self.out.module.call_operation(
+            self.current,
+            function,
+            Operation::WaveActiveOp,
+            &[value, kind, signed],
+        );
+        let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
+        if exchanging {
+            if !self.every_lane(block) {
+                return Err(self.need(block, WHERE_NOT_EVERY));
+            }
+            let [low, high] = self.split_double(sum);
+            let [lower_low, upper_low] = self.exchange(low);
+            let [lower_high, upper_high] = self.exchange(high);
+            let lower = self.made_double(lower_low, lower_high);
+            let higher = self.made_double(upper_low, upper_high);
+            sum = self.binary(Binary::FAdd, lower, higher);
+        }
+        Ok(self.split_double(sum)[usize::from(upper)])
+    }
+
+    /// The double whose low and high dwords are `low` and `high`.
+    fn made_double(&mut self, low: dxil::Value, high: dxil::Value) -> dxil::Value {
+        let double = self.out.module.double();
+        let int = self.out.types.int;
+        let function =
+            self.out
+                .module
+                .operation(Operation::MakeDouble, double, double, &[int, int]);
+        self.out
+            .module
+            .call_operation(self.current, function, Operation::MakeDouble, &[low, high])
+    }
+
+    /// The low and high dwords of the double `x`.
+    fn split_double(&mut self, x: dxil::Value) -> [dxil::Value; 2] {
+        let double = self.out.module.double();
+        let int = self.out.types.int;
+        let pair = self
+            .out
+            .module
+            .structure(Some("dx.types.splitdouble"), &[int, int]);
+        let function = self
+            .out
+            .module
+            .operation(Operation::SplitDouble, double, pair, &[double]);
+        let split =
+            self.out
+                .module
+                .call_operation(self.current, function, Operation::SplitDouble, &[x]);
+        let block = self.current;
+        [0, 1].map(|field| self.out.module.extract(block, split, field))
     }
 
     /// The sum the console's balanced tree in lane order makes of the

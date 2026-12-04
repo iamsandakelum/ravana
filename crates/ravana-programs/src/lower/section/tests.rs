@@ -5,7 +5,9 @@
 //! whole, and a masked term whose identity a VGPR holds.
 
 use super::{Held, Reduction, Run, Shape, Term, Written, dpp_source, moved_mask};
-use crate::encode::{LITERAL, built, int, sop1, sopp, vgpr, vop1, vop2, vop3_carry, vop3_three};
+use crate::encode::{
+    LITERAL, built, int, sop1, sopp, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three,
+};
 use crate::front::ir::{Program, Site, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::{Dpp, Field};
@@ -400,5 +402,52 @@ fn wide_adds_make_sums_of_pairs() {
             },
             "lane {lane}"
         );
+    }
+}
+
+/// Spec 12 3.19 simulation step 5, `v_add_f64`: each lane's two dwords put
+/// in by `v_cndmask_b32` over VGPRs the section cleared, under the saved
+/// mask, each pair of lanes brought together by DPP8 moves of either dword
+/// and added as doubles, leaves each lane both dwords of the 64-bit float
+/// sum over its pair.
+#[test]
+fn double_adds_make_sums_of_pairs() {
+    let swap = (0..8_u32).fold(0, |word, place| word | ((place ^ 1) << (8 + 3 * place)));
+    let mut words = vec![
+        sop1("s_or_saveexec_b32", SAVED, MINUS_ONE),
+        vop1("v_mov_b32", 1, int(0)),
+        vop1("v_mov_b32", 2, int(0)),
+    ];
+    words.extend(vop3_three("v_cndmask_b32", 1, vgpr(1), vgpr(3), SAVED));
+    words.extend(vop3_three("v_cndmask_b32", 2, vgpr(2), vgpr(4), SAVED));
+    words.extend([
+        vop1("v_mov_b32", 5, DPP8),
+        swap | 1,
+        vop1("v_mov_b32", 6, DPP8),
+        swap | 2,
+    ]);
+    words.extend(vop3("v_add_f64", 1, vgpr(5), vgpr(1)));
+    words.extend([sop1("s_mov_b32", EXEC_LOW, SAVED), sopp("s_endpgm", 0)]);
+    let (program, run) = ran(&words, false);
+    let Some(Written::Vector(low)) = left_in(&program, &run, 1) else {
+        panic!("v1 was written");
+    };
+    let Some(Written::Vector(high)) = left_in(&program, &run, 2) else {
+        panic!("v2 was written");
+    };
+    for lane in 0..32_u32 {
+        let lanes = 0b11 << (lane & !1);
+        for (upper, held) in [(false, low[lane as usize]), (true, high[lane as usize])] {
+            assert_eq!(
+                held,
+                Held::Double {
+                    low: 0,
+                    high: 1,
+                    lanes,
+                    upper,
+                },
+                "lane {lane}"
+            );
+        }
     }
 }

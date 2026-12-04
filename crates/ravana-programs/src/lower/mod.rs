@@ -77,6 +77,7 @@ mod lanes;
 mod lds;
 #[cfg(test)]
 mod lds_tests;
+pub(crate) mod local;
 mod mesh;
 mod operand;
 pub mod options;
