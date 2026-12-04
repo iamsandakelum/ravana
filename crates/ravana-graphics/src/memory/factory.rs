@@ -113,9 +113,22 @@ impl Kind {
 }
 
 /// A buffer of `kind` of `size` bytes on `host`'s device, at least one
-/// byte; none, with a warning and the device's error, when the device
-/// refuses it, and the run ended when it refused for a lost device.
+/// byte, resident and its mapping waited for, as anything may name it;
+/// none, with a warning and the device's error, when the device refuses
+/// it, and the run ended when it refused for a lost device.
 pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
+    made(host, kind, size, true)
+}
+
+/// A buffer as [`make`] makes it for lists sent after it alone, never
+/// named in a descriptor heap: resident, its mapping not waited for, as
+/// the lists sent after a mapping wait for it themselves.
+pub fn make_for_lists(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
+    made(host, kind, size, false)
+}
+
+/// A buffer as [`make`] makes it, its mapping waited for when `named`.
+fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     let size = size.max(1);
     let (properties, flags, state) = kind.shape();
     let description = D3D12_RESOURCE_DESC {
@@ -159,7 +172,7 @@ pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     let resident = resource
         .cast::<ID3D12Pageable>()
         .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok());
-    if !resident || host.mapped().wait(device).is_err() {
+    if !resident || (named && host.mapped().wait(device).is_err()) {
         tracing::warn!(target: "d3d12", ?kind, size, "a PC buffer could not be made resident");
         return None;
     }
@@ -217,10 +230,12 @@ fn row(bucket: u64) -> usize {
 
 /// An upload buffer of at least `size` bytes for a copy, spec 03 3.6: a
 /// pooled one of its bucket when one was given back, else made at the
-/// bucket's size; above 16 MiB made at its own size.
+/// bucket's size; above 16 MiB made at its own size. Made for the lists
+/// that copy from it, which are sent after it, so its mapping is not
+/// waited for.
 pub fn upload(host: &Host, size: u64) -> Option<Buffer> {
     let Some(bucket) = bucket(size) else {
-        return make(host, Kind::Upload, size);
+        return make_for_lists(host, Kind::Upload, size);
     };
     let kept = POOL
         .lock()
@@ -231,7 +246,7 @@ pub fn upload(host: &Host, size: u64) -> Option<Buffer> {
         POOLED.fetch_sub(buffer.size, Ordering::Relaxed);
         return Some(buffer);
     }
-    make(host, Kind::Upload, bucket)
+    make_for_lists(host, Kind::Upload, bucket)
 }
 
 /// Gives the upload buffer `buffer`, its list done with it, back to the

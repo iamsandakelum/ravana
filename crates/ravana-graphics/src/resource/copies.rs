@@ -397,9 +397,10 @@ pub fn twin_format(description: &ResourceDescription) -> Option<u32> {
 
 /// The colour twin of a depth texture of `description` shaders also
 /// write, in the format [`twin_format`] gives: a texture of its shape with
-/// unordered access alone, made in that state on the card, resident and
-/// named; none where that gives none, or when the card refuses it, warned
-/// of with the card's error and the run ended for a lost device.
+/// unordered access alone, made in that state on the card, resident, its
+/// mapping waited for and named; none where that gives none, or when the
+/// card refuses it, warned of with the card's error and the run ended
+/// for a lost device.
 fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTexture>> {
     let format = twin_format(description)?;
     let shape = D3D12_RESOURCE_DESC {
@@ -437,7 +438,7 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
         texture
             .cast::<ID3D12Pageable>()
             .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok())
-    });
+    }) && host.mapped().wait(device).is_ok();
     let Some(texture) = made.filter(|_| created.is_ok() && resident) else {
         crate::failure::if_lost(|| {
             format!(

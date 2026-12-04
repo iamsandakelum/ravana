@@ -558,15 +558,20 @@ fn slots_keep_their_copies() {
 
 /// Spec 07 3.13's line with values of our own: an 8 GiB card keeps 768
 /// MiB under its budget, a 16 GiB one a twentieth, a 4 GiB one a tenth;
-/// a share asked for is held between 50 and 97 percent.
+/// a share asked for is held between 50 and 97 percent. The card has room
+/// for more copies under its line, and when no budget is known.
 #[test]
 fn room_lines() {
-    use crate::resource::room::line;
+    use crate::resource::room::{line, room_at};
     assert_eq!(line(8 << 30, None), 7424 << 20);
     assert_eq!(line(16 << 30, None), (16 << 30) - (16_u64 << 30) / 20);
     assert_eq!(line(4 << 30, None), (4_u64 << 30) / 10 * 9);
     assert_eq!(line(8 << 30, Some(80)), (8_u64 << 30) / 100 * 80);
     assert_eq!(line(8 << 30, Some(99)), (8_u64 << 30) / 100 * 97);
+    assert!(room_at(7000 << 20, 8 << 30, None));
+    assert!(!room_at(7424 << 20, 8 << 30, None));
+    assert!(!room_at(13_722 << 20, 7123 << 20, None));
+    assert!(room_at(13_722 << 20, 0, None));
 }
 
 /// Spec 07 3.14's sweep terms on an 8 GiB card: ten minutes and no cap
