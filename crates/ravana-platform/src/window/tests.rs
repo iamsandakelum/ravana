@@ -8,7 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::{PROPERTY, hook, shrink};
+use super::{PROPERTY, WINDOW, hook, set_caption, shrink};
 
 /// The system commands the test window's own procedure received.
 static COMMANDS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -120,4 +120,55 @@ fn the_keyboard_menu_never_reaches_the_title() {
         .clone();
     assert_eq!(heard, [minimize]);
     unsafe { DestroyWindow(window) }.unwrap();
+}
+
+/// Runs the messages waiting for this thread's windows.
+fn pump() {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    let mut message = MSG::default();
+    while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+        unsafe { DispatchMessageW(&raw const message) };
+    }
+}
+
+/// The title's window keeps Ravana's caption: set from any thread through
+/// a posted message its own thread takes, while the title's own window
+/// titles, set or sent, are kept out; another hooked window takes its
+/// own as before.
+#[test]
+fn the_title_keeps_ravanas_caption() {
+    let window = hidden(w!("STATIC"));
+    unsafe { hook(window) };
+    let other = hidden(w!("STATIC"));
+    unsafe { hook(other) };
+    let before = WINDOW.swap(window.0.addr(), std::sync::atomic::Ordering::AcqRel);
+    assert!(set_caption(window.0.addr(), "Americas | Ravana"));
+    pump();
+    assert_eq!(text(window), "Americas | Ravana");
+    unsafe { SetWindowTextW(window, w!("Own title")) }.unwrap();
+    assert_eq!(text(window), "Americas | Ravana");
+    let own = w!("Sent title");
+    let _ = unsafe {
+        SendMessageW(
+            window,
+            windows::Win32::UI::WindowsAndMessaging::WM_SETTEXT,
+            None,
+            Some(LPARAM(own.as_ptr().expose_provenance().cast_signed())),
+        )
+    };
+    assert_eq!(text(window), "Americas | Ravana");
+    assert!(set_caption(
+        window.0.addr(),
+        "Americas | Ravana (30 fps, 33.3 ms/frame 0 draws/frame)"
+    ));
+    pump();
+    assert_eq!(
+        text(window),
+        "Americas | Ravana (30 fps, 33.3 ms/frame 0 draws/frame)"
+    );
+    unsafe { SetWindowTextW(other, w!("Other")) }.unwrap();
+    assert_eq!(text(other), "Other");
+    WINDOW.store(before, std::sync::atomic::Ordering::Release);
+    unsafe { DestroyWindow(window) }.unwrap();
+    unsafe { DestroyWindow(other) }.unwrap();
 }
