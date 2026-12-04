@@ -37,8 +37,9 @@ pub enum Told {
     Moved,
     /// The game freed the range: what was noted of its allocation goes.
     Freed,
-    /// Pages were written through the runtime's own views of them, and
-    /// textures placed there and picked by index are due again.
+    /// Pages were written through the runtime's own views of them:
+    /// textures placed there and picked by index are due again, or the
+    /// range is kept for decoration bakes, as `RAVANA_PAGE_WRITES` says.
     PagesWritten,
 }
 

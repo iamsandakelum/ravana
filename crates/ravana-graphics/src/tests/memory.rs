@@ -528,7 +528,7 @@ fn submissions_ask_the_log_once() {
     };
     let size = 256 << 10;
     let placement = ravana_sys::vm::Placement {
-        lowest: 1 << 32,
+        lowest: 0x18_0000_0000,
         highest: (1 << 37) - 1,
         alignment: 64 << 10,
         top_down: false,
@@ -575,6 +575,57 @@ fn submissions_ask_the_log_once() {
             (byte, byte, byte, byte)
         );
     }
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, spec 01 3.10: with a query standing over write-watched
+/// title memory, a copy that took its pages and finds nothing written
+/// since takes nothing and asks nothing; new bytes written there are
+/// taken at the next refresh. The memory is written whole first, as the
+/// kernel's write watch counts the first touch of a fresh page, the copy's
+/// own read among them, as a write.
+#[test]
+fn nothing_new_takes_nothing() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 128 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1A_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0040_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    let range = [(memory, memory + size)];
+    let refreshed = |copy: &crate::memory::copy::Copy| {
+        ravana_watch::ask::submission(&range);
+        let taken = copy.refresh(base, length);
+        ravana_watch::ask::end_standing();
+        taken
+    };
+    assert!(ravana_sys::safe::write(memory, &vec![1; size]));
+    assert!(ravana_sys::safe::write(memory + 64, &[5; 64]));
+    assert!(refreshed(&copy) >= 64);
+    assert_eq!(refreshed(&copy), 0);
+    assert!(ravana_sys::safe::write(memory + 4096, &[6; 64]));
+    assert!(refreshed(&copy) >= 64);
+    let at = |offset: usize| unsafe {
+        *std::ptr::with_exposed_provenance::<u8>(copy.buffer().cpu + offset)
+    };
+    assert_eq!((at(64), at(4096)), (5, 6));
+    drop(copy);
     unregister(base, object);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
