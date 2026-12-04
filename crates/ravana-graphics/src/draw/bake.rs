@@ -11,6 +11,9 @@
 //! runs the heap texture pass as the early pass, and a bake runs it again
 //! within what is left of the frame's bake time, both on the draw's own
 //! list, whose lead-in lands their uploads before the draw runs.
+//! A bake never reads its own targets, nor a texture the title denies
+//! shader reads of, and one whose colour targets are not all on the card
+//! is dropped, as its outputs would go nowhere or into the wrong targets.
 //! `RAVANA_EARLY_TEXTURES_MS` (12) and `RAVANA_BAKE_TEXTURES_MS` (1,500)
 //! give their budgets, 0 turning each off; with `RAVANA_BAKE_EXACT` (on)
 //! a bake's pass runs marked as baking, and after the frame's first draw
@@ -28,7 +31,7 @@ use super::heap_pass::{self, Budget, Publish, Served, texture_pass};
 use super::plan::{DESCRIPTOR_DWORDS, TablePlan};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc;
-use crate::descriptor::record::TARGET_TAG;
+use crate::descriptor::record::{DEPTH_TAG, TARGET_TAG};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::{target_record, view_at};
 use crate::host::Host;
@@ -36,7 +39,9 @@ use crate::list::host::HostList;
 use crate::list::state::{DrawState, Root};
 use crate::object::Object;
 use crate::pipeline::host_build::HostPipeline;
+use crate::resource::copies::{self, Ask, DENY_SHADER};
 use crate::resource::objects::{buffer_memory_at, description_at};
+use crate::resource::placed::placed_texture;
 use ravana_programs::native::ResourceKind;
 
 /// The early pass's budget in milliseconds a frame.
@@ -126,6 +131,9 @@ static SERVED_NEWS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Passes run ahead of bakes.
 static BAKE_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// Bake draws dropped for a colour target with no PC copy.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Early passes run.
 static EARLY_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -328,23 +336,66 @@ fn candidate_words(ahead: &Ahead<'_>) -> Vec<u32> {
     words
 }
 
-/// Whether slot `slot` of the title view heap `heap` holds a shader view
-/// of a texture: of a texture object, or of a texture placed in title
-/// memory.
-fn holds_texture(heap: &DescriptorHeap, slot: u32) -> bool {
-    let Some(handle) = heap.handle(slot) else {
-        return false;
-    };
-    match unsafe { view_at(handle) } {
-        Some(TitleView::Resource { resource, .. }) => unsafe { description_at(resource) }
-            .is_some_and(|description| description.dimension != 1),
-        Some(TitleView::Placed {
+/// The texture object slot `slot` of the title view heap `heap` shows
+/// through a shader view: a texture object, or the object standing for a
+/// texture placed in title memory; none for anything else.
+pub fn texture_in(heap: &DescriptorHeap, slot: u32) -> Option<usize> {
+    let handle = heap.handle(slot)?;
+    match unsafe { view_at(handle) }? {
+        TitleView::Resource { resource, .. } => unsafe { description_at(resource) }
+            .filter(|description| description.dimension != 1)
+            .map(|_| resource),
+        TitleView::Placed {
             unordered: false,
             resource,
-            ..
-        }) => resource[0] != 1,
-        _ => false,
+            view,
+        } if resource[0] != 1 => {
+            placed_texture(u64::from(view[11]) << 32 | u64::from(view[10]), &resource)
+        }
+        _ => None,
     }
+}
+
+/// Whether the texture object `texture` may be a source of a bake drawing
+/// into the texture objects `targets`: not one of them, as a texture is
+/// not read and rendered to at once, and not one the title denies shader
+/// reads of.
+pub fn may_source(texture: usize, targets: &[usize]) -> bool {
+    !targets.contains(&texture)
+        && unsafe { description_at(texture) }
+            .is_none_or(|description| description.flags & DENY_SHADER == 0)
+}
+
+/// The texture objects the colour and depth targets `state` binds show,
+/// a slot with no record or a null view left out, and whether every
+/// colour target's texture has its PC copy.
+///
+/// # Safety
+///
+/// Each of `state`'s target handles is 0 or a title target slot's 40
+/// bytes, whose resource is 0, a live object or memory that is no object
+/// of Ravana's.
+pub unsafe fn bound_targets(state: &DrawState) -> (Vec<usize>, bool) {
+    let colours = state.targets.iter().map(|&handle| (handle, TARGET_TAG));
+    let depth = (state.depth != 0).then_some((state.depth, DEPTH_TAG));
+    let mut textures = Vec::with_capacity(state.targets.len() + 1);
+    let mut on_card = true;
+    for (handle, tag) in colours.chain(depth) {
+        let Some(record) = (unsafe { target_record(handle, tag) }) else {
+            continue;
+        };
+        let resource = usize::try_from(record.resource).unwrap_or(0);
+        if resource == 0 {
+            continue;
+        }
+        let texture = unsafe { description_at(resource) }.is_some_and(|title| title.dimension != 1);
+        if tag == TARGET_TAG && texture && unsafe { copies::copy_of(resource, Ask::Peek) }.is_none()
+        {
+            on_card = false;
+        }
+        textures.push(resource);
+    }
+    (textures, on_card)
 }
 
 /// Brings up the sources `slots` of the title view heap at `view_heap`
@@ -369,12 +420,15 @@ pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32
     slots.len()
 }
 
-/// The sources of the bake draw `ahead`: the slots of its view heap that
-/// hold a texture view and whose numbers are among its candidate words.
-fn bake_sources(ahead: &Ahead<'_>) -> Vec<u32> {
+/// The sources of the bake draw `ahead` drawing into the texture objects
+/// `targets`: the slots of its view heap whose numbers are among its
+/// candidate words and that show a texture it may read.
+fn bake_sources(ahead: &Ahead<'_>, targets: &[usize]) -> Vec<u32> {
     let object = std::ptr::with_exposed_provenance::<c_void>(ahead.view_heap);
     let heap = unsafe { Object::<DescriptorHeap>::state(object) };
-    sources(candidate_words(ahead), |word| holds_texture(heap, word))
+    sources(candidate_words(ahead), |word| {
+        texture_in(heap, word).is_some_and(|texture| may_source(texture, targets))
+    })
 }
 
 /// The milliseconds a pass is given for `micros` left, a part of one
@@ -483,7 +537,9 @@ pub unsafe fn bake_pass(
 /// The hook ahead of a graphics draw, spec 06 3.19: the first graphics
 /// draw of a frame runs the early pass, and a bake draw the pass ahead of
 /// a bake with its sources brought up, the frame's bake time starting
-/// again at its first draw; nothing without a view heap. Whether to draw.
+/// again at its first draw; nothing without a view heap. A bake whose
+/// colour targets are not all on the card is dropped, said at powers of
+/// two. Whether to draw.
 pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
     let (early, bake) = (budget(&EARLY, EARLY_DEFAULT), budget(&BAKE, BAKE_DEFAULT));
     if (early == 0 && bake == 0) || ahead.pipeline.compute {
@@ -500,15 +556,24 @@ pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
         .iter()
         .map(|stage| stage.shader.short.as_str());
     let baking = bake > 0 && is_bake(shaders, &shape_of(ahead.state));
-    if !(baking || first && early > 0) || ahead.view_heap == 0 {
+    let (host, view_heap) = (ahead.host, ahead.view_heap);
+    if !baking {
+        if first && early > 0 && view_heap != 0 {
+            unsafe { early_pass(host, ahead.list, view_heap, early) };
+        }
         return true;
     }
-    let (host, view_heap) = (ahead.host, ahead.view_heap);
-    if baking {
-        let sources = bake_sources(ahead);
+    let (targets, on_card) = unsafe { bound_targets(ahead.state) };
+    if !on_card {
+        let dropped = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped.is_power_of_two() {
+            tracing::warn!(target: "d3d12", dropped, "a bake draw whose targets are not on the card is dropped");
+        }
+        return false;
+    }
+    if view_heap != 0 {
+        let sources = bake_sources(ahead, &targets);
         unsafe { bake_pass(host, ahead.list, view_heap, (bake, first), &sources) };
-    } else {
-        unsafe { early_pass(host, ahead.list, view_heap, early) };
     }
     true
 }
