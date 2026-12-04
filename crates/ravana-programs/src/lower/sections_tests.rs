@@ -15,7 +15,7 @@ use super::halves_tests::{
 use super::options::{LowerModes, LowerSwitches};
 use super::{LowerInput, lower};
 use crate::emit::console_signature::ConsoleSignatures;
-use crate::encode::{LITERAL, int, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three};
+use crate::encode::{LITERAL, int, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vopc};
 use crate::prepare::prepare;
 
 /// The SGPR pair a section saves `EXEC` in.
@@ -477,6 +477,125 @@ fn halves_sum_16_bit_floats_as_a_tree() {
     for found in stored(&native, [0; 4]) {
         for (thread, got) in (0..THREADS).zip(found) {
             assert_eq!(got, [tree, 0, 0, 0], "thread {thread}");
+        }
+    }
+}
+
+/// The VGPR pair a section's 64-bit float sum works in.
+const DOUBLE: u32 = 20;
+
+/// The VGPR pair DPP and permlane reads of a 64-bit float sum go to.
+const DOUBLE_MOVED: u32 = 22;
+
+/// The words of a section summing the doubles whose dwords the VGPRs `low`
+/// and `high` hold over every lane of the console wave, the lanes `EXEC`
+/// left out taking 0 from VGPRs the section clears first, into the SGPRs
+/// from `read`, as the console's compiler expands a 64-bit float wave sum:
+/// DPP moves of both dwords, each pair then added as doubles.
+fn double_reduction(low: u32, high: u32, read: u32) -> Vec<u32> {
+    let mut words = vec![
+        sop1("s_or_saveexec_b64", SAVED, MINUS_ONE),
+        vop1("v_mov_b32", DOUBLE, int(0)),
+        vop1("v_mov_b32", DOUBLE + 1, int(0)),
+    ];
+    words.extend(vop3_three(
+        "v_cndmask_b32",
+        DOUBLE,
+        vgpr(DOUBLE),
+        vgpr(low),
+        SAVED,
+    ));
+    words.extend(vop3_three(
+        "v_cndmask_b32",
+        DOUBLE + 1,
+        vgpr(DOUBLE + 1),
+        vgpr(high),
+        SAVED,
+    ));
+    let moves = [
+        (
+            DPP8,
+            eights(DOUBLE, [1, 0, 3, 2, 5, 4, 7, 6]),
+            eights(DOUBLE + 1, [1, 0, 3, 2, 5, 4, 7, 6]),
+        ),
+        (
+            DPP8,
+            eights(DOUBLE, [2, 2, 0, 0, 6, 6, 4, 4]),
+            eights(DOUBLE + 1, [2, 2, 0, 0, 6, 6, 4, 4]),
+        ),
+        (
+            DPP8,
+            eights(DOUBLE, [4, 4, 4, 4, 0, 0, 0, 0]),
+            eights(DOUBLE + 1, [4, 4, 4, 4, 0, 0, 0, 0]),
+        ),
+        (
+            DPP,
+            rows(DOUBLE, ROW_MIRROR, true),
+            rows(DOUBLE + 1, ROW_MIRROR, true),
+        ),
+    ];
+    for (code, first, second) in moves {
+        words.extend([
+            vop1("v_mov_b32", DOUBLE_MOVED, code),
+            first,
+            vop1("v_mov_b32", DOUBLE_MOVED + 1, code),
+            second,
+        ]);
+        words.extend(vop3("v_add_f64", DOUBLE, vgpr(DOUBLE_MOVED), vgpr(DOUBLE)));
+    }
+    for at in [0, 1] {
+        words.extend(vop3_three(
+            "v_permlanex16_b32",
+            DOUBLE_MOVED + at,
+            vgpr(DOUBLE + at),
+            int(0),
+            int(0),
+        ));
+    }
+    words.extend(vop3("v_add_f64", DOUBLE, vgpr(DOUBLE_MOVED), vgpr(DOUBLE)));
+    words.extend(vop3("v_readlane_b32", UPPER, vgpr(DOUBLE), int(32)));
+    words.extend(vop3("v_readlane_b32", UPPER + 1, vgpr(DOUBLE + 1), int(32)));
+    words.extend(vop3("v_add_f64", DOUBLE, UPPER, vgpr(DOUBLE)));
+    words.extend(vop3("v_readlane_b32", read, vgpr(DOUBLE), int(0)));
+    words.extend(vop3("v_readlane_b32", read + 1, vgpr(DOUBLE + 1), int(0)));
+    words.push(sop1("s_mov_b64", EXEC_LOW, SAVED));
+    words
+}
+
+/// Spec 12 3.19 and spec 11 3.13.2, the 64-bit float sum: the lanes below
+/// 6 of each console wave put in 2.5 and the rest nothing, summed over the
+/// console wave of 64 lanes as its compiler expands it and made a float,
+/// give every lane of both console waves of the group 15; -1.5 from the
+/// lanes below 3 gives -4.5.
+#[test]
+fn halves_sum_doubles() {
+    for (below, high, sum) in [(6, 0x4004_0000, 15.0_f32), (3, 0xBFF8_0000, -4.5)] {
+        let body = [
+            vec![
+                vop1("v_mov_b32", 14, int(0)),
+                vop1("v_mov_b32", 15, LITERAL),
+                high,
+                vopc("v_cmpx_gt_u32", int(below), LANE),
+            ],
+            double_reduction(14, 15, 40),
+            vec![
+                sop1("s_mov_b64", EXEC_LOW, MINUS_ONE),
+                vop1("v_cvt_f32_f64", RESULTS, 40),
+                vop1("v_mov_b32", RESULTS + 1, int(0)),
+                vop1("v_mov_b32", RESULTS + 2, int(0)),
+                vop1("v_mov_b32", RESULTS + 3, int(0)),
+            ],
+        ]
+        .concat();
+        let native = program(&words(&body), THREADS, 0);
+        for found in stored(&native, [0; 4]) {
+            for (thread, got) in (0..THREADS).zip(found) {
+                assert_eq!(
+                    got,
+                    [sum.to_bits(), 0, 0, 0],
+                    "thread {thread}, below {below}"
+                );
+            }
         }
     }
 }

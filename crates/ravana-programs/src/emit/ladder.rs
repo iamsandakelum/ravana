@@ -21,6 +21,7 @@ use crate::front::forms::{without_early_outs, without_skips};
 use crate::front::ir::{Exit, Program};
 use crate::lanes::regions::{Regions, Variant, loop_branches};
 use crate::lower::Refusal;
+use crate::lower::local::check_local_idiom;
 use crate::lower::options::LowerModes;
 use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
@@ -528,8 +529,7 @@ fn wave_latch(program: &Program, block: usize) -> bool {
 /// Whether the allocation idiom is proven over `prepared`, so local waves
 /// give each lane what the console does but for the order of slots.
 fn idiom_holds(prepared: &Prepared) -> bool {
-    let _ = prepared;
-    false
+    check_local_idiom(&prepared.program, &prepared.lanes).is_ok()
 }
 
 #[cfg(test)]
