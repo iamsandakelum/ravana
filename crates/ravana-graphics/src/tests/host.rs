@@ -31,7 +31,7 @@ use crate::{residency, video};
 
 /// One test at a time at the card: work from several threads at once, each
 /// on a queue of its own, now and then never finishes.
-static CARD: Mutex<()> = Mutex::new(());
+pub(super) static CARD: Mutex<()> = Mutex::new(());
 
 /// The card is chosen by a name it holds, in any case, else by the most
 /// memory of its own, the first of equals; a name nothing holds falls
@@ -275,6 +275,23 @@ fn the_host_device_on_the_card() {
     let host = Host::on(Some(&card.adapter)).unwrap();
     assert!(!host.software(), "{}", card.name);
     check_host(&host);
+}
+
+/// On the card, a PC list the title resets again without closing it
+/// between is closed first, so both resets succeed, and a list closed and
+/// reset once more is as before; neither is fatal to the run.
+#[test]
+fn the_host_device_resets_a_list_still_open() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut list = crate::list::host::HostList::make(host).unwrap();
+    list.reset().unwrap();
+    list.reset().unwrap();
+    list.close().unwrap();
+    list.reset().unwrap();
+    list.close().unwrap();
 }
 
 /// A title list's method at older slot `old`, in the newer layout.
@@ -618,5 +635,203 @@ fn the_host_device_sends_copies_to_their_card_sides() {
     let bytes = unsafe { std::slice::from_raw_parts(read, 4096) };
     let at = usize::try_from(offset).unwrap_or(0);
     assert_eq!(bytes, &title[at..at + 4096]);
+    crate::memory::table::unregister(start, object);
+}
+
+/// Runs `record` on a fresh PC list on the card and waits for it.
+fn run_on_card(host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+    let Ok(mut list) = crate::list::host::HostList::fresh(host) else {
+        panic!("no PC list");
+    };
+    record(list.list());
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+}
+
+/// The words of the read-back buffer `back`, `count` of them.
+fn read_words(back: &crate::memory::factory::Buffer, count: usize) -> Vec<u32> {
+    let at = std::ptr::with_exposed_provenance::<u32>(back.cpu);
+    unsafe { std::slice::from_raw_parts(at, count) }.to_vec()
+}
+
+/// Spec 03 3.8 on the card: the compare program hashes every piece of a
+/// copy that starts inside its first piece exactly as the watch's
+/// processor hash does; after one byte of a piece changes, its compare
+/// flags that piece alone and every result carries the folded hash.
+#[test]
+fn the_host_device_hashes_pieces_as_the_processor_does() {
+    use crate::memory::factory::{Kind, make};
+    use crate::memory::pieces::{count, hashed};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(kit) = crate::memory::compare::kit(host) else {
+        panic!("no compare program");
+    };
+    let start = 0x3_0000_1230_u64;
+    let length = 5 * (64_u64 << 10) + 4096;
+    let size = length.div_ceil(16) * 16;
+    let pieces = count(start, length);
+    let Some(copy) = make(host, Kind::Shared, size) else {
+        panic!("no copy buffer");
+    };
+    let bytes = |copy: &crate::memory::factory::Buffer| {
+        let at = std::ptr::with_exposed_provenance_mut::<u8>(copy.cpu);
+        unsafe { std::slice::from_raw_parts_mut(at, usize::try_from(size).unwrap_or(0)) }
+    };
+    let mut seed = 0x2468_ACE1_u32;
+    for byte in bytes(&copy).iter_mut() {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        *byte = (seed >> 16).to_le_bytes()[0];
+    }
+    let hash_bytes = (pieces + 2) * 16;
+    let (Some(hashes), Some(results), Some(back)) = (
+        make(host, Kind::Unordered, hash_bytes),
+        make(host, Kind::Unordered, pieces * 4),
+        make(host, Kind::ReadBack, hash_bytes),
+    ) else {
+        panic!("no compare buffers");
+    };
+    let pass = |mode: u32| crate::memory::compare::Pass {
+        mode,
+        first: 0,
+        count: u32::try_from(pieces).unwrap_or(0),
+        skew: u32::try_from(start % (64 << 10)).unwrap_or(0),
+        size: u32::try_from(size).unwrap_or(0),
+        result: 0,
+    };
+    let addresses = (copy.gpu, hashes.gpu, results.gpu);
+    run_on_card(host, |list| unsafe {
+        crate::memory::compare::record(kit, list, pass(0), addresses);
+    });
+    run_on_card(host, |list| unsafe {
+        list.CopyBufferRegion(&back.resource, 0, &hashes.resource, 0, hash_bytes);
+    });
+    let stored = read_words(&back, usize::try_from(pieces * 4).unwrap_or(0));
+    for piece in 0..pieces {
+        let (low, high) = hashed(start, length, piece, size);
+        let (low, high) = (
+            usize::try_from(low).unwrap_or(0),
+            usize::try_from(high).unwrap_or(0),
+        );
+        let expected = ravana_watch::hash::piece(&bytes(&copy)[low..high]);
+        let at = usize::try_from(piece * 4).unwrap_or(0);
+        assert_eq!(stored[at..at + 4], expected, "piece {piece}");
+    }
+    bytes(&copy)[2 * (64 << 10) + 100] ^= 0xFF;
+    run_on_card(host, |list| unsafe {
+        crate::memory::compare::record(kit, list, pass(1), addresses);
+    });
+    run_on_card(host, |list| unsafe {
+        list.CopyBufferRegion(&back.resource, 0, &results.resource, 0, pieces * 4);
+    });
+    let words = read_words(&back, usize::try_from(pieces).unwrap_or(0));
+    for piece in 0..pieces {
+        let (low, high) = hashed(start, length, piece, size);
+        let (low, high) = (
+            usize::try_from(low).unwrap_or(0),
+            usize::try_from(high).unwrap_or(0),
+        );
+        let folded = ravana_watch::hash::fold(ravana_watch::hash::piece(&bytes(&copy)[low..high]));
+        let word = words[usize::try_from(piece).unwrap_or(0)];
+        assert_eq!(
+            (word & 1, word >> 1),
+            (u32::from(piece == 2), folded),
+            "piece {piece}"
+        );
+    }
+}
+
+/// Spec 01 3.11 and 3.12 for copies with card sides, on the card: a
+/// declared range is hashed before the lists; a "shader" write to the
+/// card side and a title write beside it in the same piece meet after the
+/// lists, the piece is flagged and fetched, and title memory takes the
+/// card's bytes where the card changed them and keeps its own elsewhere.
+#[test]
+fn the_host_device_writes_back_what_shaders_wrote() {
+    use crate::memory::factory::{Kind, make};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 16_usize << 20;
+    let mut title = vec![0x11_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0003_usize;
+    crate::memory::table::register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    let Some(card) = copy.card() else {
+        crate::memory::table::unregister(start, object);
+        return;
+    };
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    let offset = 3_u64 << 20;
+    crate::memory::back::declare(&copy, start + offset, 128 << 10);
+    let plan = crate::memory::back::before(host);
+    assert!(copy.hash_buffer_made().is_some());
+    let Some(upload) = make(host, Kind::Upload, 16) else {
+        panic!("no upload buffer");
+    };
+    let written = [0xC4_u8; 16];
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { at.copy_from_nonoverlapping(written.as_ptr(), 16) };
+    run_on_card(host, |list| unsafe {
+        list.CopyBufferRegion(&card.card.resource, offset + 1000, &upload.resource, 0, 16);
+    });
+    let near = usize::try_from(offset).unwrap_or(0) + 5000;
+    title[near] = 0x77;
+    crate::memory::back::after(host, &plan);
+    let place = usize::try_from(offset).unwrap_or(0) + 1000;
+    assert_eq!(title[place..place + 16], written);
+    assert_eq!(
+        (title[place - 1], title[place + 16], title[near]),
+        (0x11, 0x11, 0x77)
+    );
+    assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
+    crate::memory::table::unregister(start, object);
+}
+
+/// Spec 01 3.11 and 3.12 for a copy without a card side, on the card's
+/// device: a declared range is snapshotted before the lists; a "shader"
+/// write to the copy and a title write beside it meet after them, and
+/// title memory takes the shader's bytes and keeps its own.
+#[test]
+fn the_host_device_writes_back_copies_without_card_sides() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 256_usize << 10;
+    let mut title = vec![0x22_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0004_usize;
+    crate::memory::table::register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    if copy.card().is_some() {
+        crate::memory::table::unregister(start, object);
+        return;
+    }
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    crate::memory::back::declare(&copy, start + 70_000, 4_000);
+    let plan = crate::memory::back::before(host);
+    let shader = std::ptr::with_exposed_provenance_mut::<u8>(copy.buffer().cpu + 71_000);
+    unsafe { shader.write_bytes(0xD5, 8) };
+    title[72_000] = 0x99;
+    crate::memory::back::after(host, &plan);
+    assert_eq!(title[71_000..71_008], [0xD5; 8]);
+    assert_eq!(
+        (title[70_999], title[71_008], title[72_000]),
+        (0x22, 0x22, 0x99)
+    );
+    assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
     crate::memory::table::unregister(start, object);
 }

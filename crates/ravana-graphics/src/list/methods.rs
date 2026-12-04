@@ -5,14 +5,24 @@
 //! with the host lists they record into; until then they stay unwritten.
 
 use super::barrier::{barrier_groups, resource_barrier, sync};
+use super::copy::{
+    copy_buffer_region, copy_memory, copy_resource, copy_resource_x, copy_texture_region,
+    copy_texture_region_x,
+};
 use super::object::{
     Allocator, List, QueryHeap, allocate, close, driver_hint, get_type, nothing, reset, wait_32,
     wait_64, write_32, write_64,
 };
 use super::query::resolve;
+use super::record::{clear_depth, clear_target, set_heaps};
 use super::record::{
     set_blend_factor, set_depth_bounds, set_scissors, set_stencil_reference, set_topology,
     set_viewports,
+};
+use super::state::{
+    set_compute_constant, set_compute_constants, set_compute_table, set_compute_view,
+    set_graphics_constant, set_graphics_constants, set_graphics_table, set_graphics_view,
+    set_index_buffer, set_pipeline, set_render_targets, set_vertex_buffers,
 };
 use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
 
@@ -32,6 +42,18 @@ pub mod slot {
     pub const CLOSE: usize = 9;
     /// `Reset`.
     pub const RESET: usize = 10;
+    /// `DrawInstanced`.
+    pub const DRAW: usize = 12;
+    /// `DrawIndexedInstanced`.
+    pub const DRAW_INDEXED: usize = 13;
+    /// `Dispatch`.
+    pub const DISPATCH: usize = 14;
+    /// `CopyBufferRegion`.
+    pub const COPY_BUFFER_REGION: usize = 15;
+    /// `CopyTextureRegion`.
+    pub const COPY_TEXTURE_REGION: usize = 16;
+    /// `CopyResource`.
+    pub const COPY_RESOURCE: usize = 17;
     /// `IASetPrimitiveTopology`.
     pub const TOPOLOGY: usize = 20;
     /// `RSSetViewports`.
@@ -42,6 +64,8 @@ pub mod slot {
     pub const BLEND_FACTOR: usize = 23;
     /// `OMSetStencilRef`.
     pub const STENCIL_REFERENCE: usize = 24;
+    /// `SetPipelineState`.
+    pub const SET_PIPELINE: usize = 25;
     /// `ResourceBarrier`.
     pub const RESOURCE_BARRIER: usize = 26;
     /// `BeginQuery`.
@@ -50,6 +74,32 @@ pub mod slot {
     pub const END_QUERY: usize = 29;
     /// `ResolveQueryData`.
     pub const RESOLVE_QUERY_DATA: usize = 30;
+    /// `SetDescriptorHeaps`.
+    pub const SET_DESCRIPTOR_HEAPS: usize = 32;
+    /// `SetComputeRootDescriptorTable`.
+    pub const COMPUTE_TABLE: usize = 35;
+    /// `SetGraphicsRootDescriptorTable`.
+    pub const GRAPHICS_TABLE: usize = 36;
+    /// `SetComputeRoot32BitConstant`.
+    pub const COMPUTE_CONSTANT: usize = 37;
+    /// `SetGraphicsRoot32BitConstant`.
+    pub const GRAPHICS_CONSTANT: usize = 38;
+    /// `SetComputeRoot32BitConstants`.
+    pub const COMPUTE_CONSTANTS: usize = 39;
+    /// `SetGraphicsRoot32BitConstants`.
+    pub const GRAPHICS_CONSTANTS: usize = 40;
+    /// The root views, compute and graphics in turn: CBV, SRV, UAV.
+    pub const ROOT_VIEWS: usize = 41;
+    /// `IASetIndexBuffer`.
+    pub const INDEX_BUFFER: usize = 47;
+    /// `IASetVertexBuffers`.
+    pub const VERTEX_BUFFERS: usize = 48;
+    /// `OMSetRenderTargets`.
+    pub const RENDER_TARGETS: usize = 50;
+    /// `ClearDepthStencilView`.
+    pub const CLEAR_DEPTH: usize = 51;
+    /// `ClearRenderTargetView`.
+    pub const CLEAR_TARGET: usize = 52;
     /// `SetComputeRootSignature`.
     pub const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
     /// `SetGraphicsRootSignature`.
@@ -58,6 +108,12 @@ pub mod slot {
     pub const EXECUTE_INDIRECT: usize = 59;
     /// `OMSetDepthBoundsX`.
     pub const DEPTH_BOUNDS: usize = 68;
+    /// `DispatchX`.
+    pub const DISPATCH_X: usize = 78;
+    /// `DispatchMeshX`.
+    pub const DISPATCH_MESH_X: usize = 98;
+    /// `DispatchMesh`.
+    pub const DISPATCH_MESH: usize = 127;
     /// `SetPixelShaderDepthForceZOrderX`.
     pub const DEPTH_FORCE_Z_ORDER: usize = 73;
     /// `DriverHintX`.
@@ -78,6 +134,12 @@ pub mod slot {
     pub const WAIT_32: usize = 71;
     /// `Wait64BitValueX`.
     pub const WAIT_64: usize = 72;
+    /// `CopyMemoryToMemoryX`.
+    pub const COPY_MEMORY_X: usize = 60;
+    /// `CopyTextureRegionX`.
+    pub const COPY_TEXTURE_REGION_X: usize = 83;
+    /// `CopyResourceX`.
+    pub const COPY_RESOURCE_X: usize = 84;
 }
 
 /// The methods only the newer layout has, at their slots there.
@@ -100,7 +162,8 @@ pub const fn in_layout(old: usize, newer: bool) -> usize {
     }
 }
 
-/// `Reset` of an allocator: nothing is held by it.
+/// `Reset` of an allocator, and the console's second form at slot 9:
+/// nothing is held by it.
 extern "system" fn reset_allocator(_this: *mut std::ffi::c_void) -> i32 {
     S_OK
 }
@@ -114,6 +177,7 @@ pub static ALLOCATOR: Table = Table({
     );
     slots[7] = object::get_device::<Allocator> as *const ();
     slots[8] = reset_allocator as *const ();
+    slots[9] = reset_allocator as *const ();
     slots
 });
 
@@ -139,6 +203,36 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::GET_TYPE] = get_type as *const ();
     slots[slot::CLOSE] = close as *const ();
     slots[slot::RESET] = reset as *const ();
+    slots[slot::DRAW] = crate::draw::run::draw_instanced as *const ();
+    slots[slot::DRAW_INDEXED] = crate::draw::run::draw_indexed as *const ();
+    slots[slot::DISPATCH] = crate::draw::run::dispatch as *const ();
+    slots[slot::COPY_BUFFER_REGION] = copy_buffer_region as *const ();
+    slots[slot::COPY_TEXTURE_REGION] = copy_texture_region as *const ();
+    slots[slot::COPY_RESOURCE] = copy_resource as *const ();
+    slots[in_layout(slot::COPY_MEMORY_X, newer)] = copy_memory as *const ();
+    slots[in_layout(slot::COPY_TEXTURE_REGION_X, newer)] = copy_texture_region_x as *const ();
+    slots[in_layout(slot::COPY_RESOURCE_X, newer)] = copy_resource_x as *const ();
+    slots[slot::SET_PIPELINE] = set_pipeline as *const ();
+    slots[slot::COMPUTE_TABLE] = set_compute_table as *const ();
+    slots[slot::GRAPHICS_TABLE] = set_graphics_table as *const ();
+    slots[slot::COMPUTE_CONSTANT] = set_compute_constant as *const ();
+    slots[slot::GRAPHICS_CONSTANT] = set_graphics_constant as *const ();
+    slots[slot::COMPUTE_CONSTANTS] = set_compute_constants as *const ();
+    slots[slot::GRAPHICS_CONSTANTS] = set_graphics_constants as *const ();
+    slots[slot::ROOT_VIEWS] = set_compute_view as *const ();
+    slots[slot::ROOT_VIEWS + 1] = set_graphics_view as *const ();
+    slots[slot::ROOT_VIEWS + 2] = set_compute_view as *const ();
+    slots[slot::ROOT_VIEWS + 3] = set_graphics_view as *const ();
+    slots[slot::ROOT_VIEWS + 4] = set_compute_view as *const ();
+    slots[slot::ROOT_VIEWS + 5] = set_graphics_view as *const ();
+    slots[slot::INDEX_BUFFER] = set_index_buffer as *const ();
+    slots[slot::VERTEX_BUFFERS] = set_vertex_buffers as *const ();
+    slots[slot::RENDER_TARGETS] = set_render_targets as *const ();
+    slots[in_layout(slot::EXECUTE_INDIRECT, newer)] =
+        crate::draw::run::execute_indirect as *const ();
+    slots[in_layout(slot::DISPATCH_X, newer)] = crate::draw::run::dispatch_x as *const ();
+    slots[in_layout(slot::DISPATCH_MESH_X, newer)] = crate::draw::run::dispatch_mesh_x as *const ();
+    slots[in_layout(slot::DISPATCH_MESH, newer)] = crate::draw::run::dispatch_mesh as *const ();
     slots[slot::TOPOLOGY] = set_topology as *const ();
     slots[slot::VIEWPORTS] = set_viewports as *const ();
     slots[slot::SCISSORS] = set_scissors as *const ();
@@ -148,6 +242,9 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::BEGIN_QUERY] = nothing as *const ();
     slots[slot::END_QUERY] = nothing as *const ();
     slots[slot::RESOLVE_QUERY_DATA] = resolve as *const ();
+    slots[slot::SET_DESCRIPTOR_HEAPS] = set_heaps as *const ();
+    slots[slot::CLEAR_DEPTH] = clear_depth as *const ();
+    slots[slot::CLEAR_TARGET] = clear_target as *const ();
     slots[slot::SET_COMPUTE_ROOT_SIGNATURE] = nothing as *const ();
     slots[slot::SET_GRAPHICS_ROOT_SIGNATURE] = nothing as *const ();
     slots[in_layout(slot::DEPTH_BOUNDS, newer)] = set_depth_bounds as *const ();

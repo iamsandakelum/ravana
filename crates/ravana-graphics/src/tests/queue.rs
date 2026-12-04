@@ -5,16 +5,21 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Fence};
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12Resource,
+};
 use windows::core::{GUID, Interface};
 
 use super::{ask, method};
 use crate::device;
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, S_OK};
+use crate::queue::present::{self, PLANE_BYTES};
 use crate::queue::{
-    self, ConsoleDescription, Description, TIMESTAMP_FREQUENCY, has_newer_layout, in_layout,
-    registry, slot,
+    self, ConsoleDescription, Description, Present, TIMESTAMP_FREQUENCY, has_newer_layout,
+    in_layout, presents, registry, slot,
 };
+use crate::resource::formats::ResourceDescription;
+use crate::resource::objects::{create_at, description_at, is_resource};
 
 /// `Release`.
 type Release = unsafe extern "system" fn(*mut c_void) -> u32;
@@ -238,4 +243,108 @@ fn the_registry_of_kinds() {
     assert_eq!(registry::kind(address), Some(3));
     registry::forget(address);
     assert_eq!(registry::kind(address), None);
+}
+
+/// `PresentX` at the newer layout's 0x100 succeeds and counts the
+/// present.
+#[test]
+fn presents_are_counted() {
+    let queue = made(Description::default(), true);
+    let present: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *const c_void) -> i32 =
+        unsafe { method(queue, 0x100) };
+    let before = presents();
+    assert_eq!(
+        unsafe { present(queue, 0, std::ptr::null(), std::ptr::null()) },
+        S_OK
+    );
+    assert!(presents() > before);
+}
+
+/// A plane entry's prefix: the frame token, the resource count, four
+/// unused bytes and the pointer to the resource pointers, padded to a
+/// whole entry.
+fn plane_entry(count: u32, resources: *const usize) -> [u8; PLANE_BYTES] {
+    let mut entry = [0_u8; PLANE_BYTES];
+    entry[..8].copy_from_slice(&0x5EED_u64.to_le_bytes());
+    entry[8..12].copy_from_slice(&count.to_le_bytes());
+    entry[16..24].copy_from_slice(&(resources.expose_provenance() as u64).to_le_bytes());
+    entry
+}
+
+/// A 2D texture of `width` by 48 texels at `address`, made through the
+/// resource-at-address creator.
+fn texture_at(address: u64, width: u64) -> usize {
+    let description = ResourceDescription {
+        dimension: 3,
+        width,
+        height: 48,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        ..ResourceDescription::default()
+    };
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            address,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out.expose_provenance()
+}
+
+/// Spec 08 3.9's planes as the output is given them: the base is the
+/// first entry's first resource and the overlay the second entry's when it
+/// is one of Ravana's resources and not the base; no planes, a count of 0,
+/// a null pointer, something not a resource or the base again give none,
+/// and a resource's description is read where it is one.
+#[test]
+fn presents_give_the_output_their_planes() {
+    ravana_sys::probe::install();
+    let base = texture_at(0x7700_0000_0000, 96);
+    let overlay = texture_at(0x7700_0010_0000, 80);
+    let stranger = 0x4242_u64;
+    let firsts = [base, overlay, (&raw const stranger).expose_provenance()];
+    let mut entries = [0_u8; 2 * PLANE_BYTES];
+    entries[..PLANE_BYTES].copy_from_slice(&plane_entry(1, &raw const firsts[0]));
+    entries[PLANE_BYTES..].copy_from_slice(&plane_entry(2, &raw const firsts[1]));
+    let at = entries.as_ptr().expose_provenance();
+    let both = present::read(9, 2, at, 0x1234);
+    assert_eq!(
+        both,
+        Present {
+            frame: 9,
+            base: Some(base),
+            overlay: Some(overlay),
+            parameters: 0x1234,
+        }
+    );
+    assert_eq!(present::read(9, 1, at, 0).overlay, None);
+    assert_eq!(present::read(9, 0, at, 0).base, None);
+    assert_eq!(present::read(9, 2, 0, 0).base, None);
+    entries[PLANE_BYTES..].copy_from_slice(&plane_entry(1, &raw const firsts[0]));
+    assert_eq!(present::read(9, 2, at, 0).overlay, None);
+    entries[PLANE_BYTES..].copy_from_slice(&plane_entry(1, &raw const firsts[2]));
+    assert_eq!(present::read(9, 2, at, 0).overlay, None);
+    entries[..PLANE_BYTES].copy_from_slice(&plane_entry(0, &raw const firsts[0]));
+    assert_eq!(present::read(9, 2, at, 0).base, None);
+    entries[..PLANE_BYTES].copy_from_slice(&plane_entry(1, std::ptr::null()));
+    assert_eq!(present::read(9, 1, at, 0).base, None);
+    let described = unsafe { description_at(overlay) };
+    assert_eq!(
+        described.map(|found| (found.width, found.height, found.format)),
+        Some((80, 48, 28))
+    );
+    assert_eq!(unsafe { description_at(firsts[2]) }, None);
+    assert!(!is_resource(0));
+    for resource in [base, overlay] {
+        assert_eq!(release(std::ptr::with_exposed_provenance_mut(resource)), 0);
+    }
 }

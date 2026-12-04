@@ -9,7 +9,16 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
 use windows::core::{GUID, IUnknown, Interface};
+
+/// Whether every creator's answer is logged: `RAVANA_LOG_CREATES=1`.
+static LOG_CREATES: Flag = Flag::new("RAVANA_LOG_CREATES", Rule::OnlyIfOne);
+
+/// Whether boxed objects are kept whole past their last release instead of
+/// freed: `RAVANA_KEEP_FREED=1`, so that a pointer the title keeps past it
+/// still finds the object, and a run shows whether that was its fault.
+static KEEP_FREED: Flag = Flag::new("RAVANA_KEEP_FREED", Rule::OnlyIfOne);
 
 /// `S_OK`.
 pub const S_OK: i32 = 0;
@@ -150,6 +159,10 @@ static CALLED: [[AtomicU64; WORDS]; KINDS] =
 /// The kinds and ids a query found nothing for, each warned of once.
 static UNANSWERED: Mutex<BTreeSet<(u8, [u8; 16])>> = Mutex::new(BTreeSet::new());
 
+/// Tables of objects the title asked for a structure with the object
+/// first, each told once.
+static OBJECT_FIRST: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
 /// Private data by the owner's address and the id's bytes.
 type Store = BTreeMap<(usize, [u8; 16]), Vec<u8>>;
 
@@ -158,17 +171,23 @@ static PRIVATE: Mutex<Store> = Mutex::new(BTreeMap::new());
 
 /// What the title's inlined code expects at the start of every object:
 /// the method table, bookkeeping bits (the device index in the lowest
-/// three, always 0) and a reference count.
+/// three, always 0, and [`LET_GO`] once the last reference is gone) and a
+/// reference count.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Header {
     /// The method table.
     table: *const *const (),
     /// The device index and bookkeeping bits.
-    bits: u32,
+    bits: AtomicU32,
     /// References held.
     count: AtomicU32,
 }
+
+/// The bookkeeping bit marking an object whose last reference is gone:
+/// a reference taken or given back after that is refused and told, so a
+/// pointer the title keeps past the last release frees nothing twice.
+pub const LET_GO: u32 = 1 << 31;
 
 /// A method table.
 #[repr(transparent)]
@@ -199,7 +218,7 @@ impl<T> Object<T> {
         Self {
             header: Header {
                 table: table.0.as_ptr(),
-                bits: 0,
+                bits: AtomicU32::new(0),
                 count: AtomicU32::new(0),
             },
             inner,
@@ -255,25 +274,39 @@ pub unsafe fn read_id(iid: *const GUID) -> Option<GUID> {
     (!iid.is_null()).then(|| unsafe { iid.read_unaligned() })
 }
 
-/// `AddRef`: one reference more; the count after.
+/// `AddRef`: one reference more; the count after. An object already let
+/// go keeps its count of 0, and the call is told, as it would bring the
+/// object back for a second free.
 ///
 /// # Safety
 ///
-/// `this` is a live object.
+/// `this` is a live object, or one let go whose memory is still there.
 pub unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
     let header = unsafe { &*this.cast::<Header>() };
+    if header.bits.load(Ordering::Acquire) & LET_GO != 0 {
+        tell_misuse(this.addr(), "AddRef");
+        return 0;
+    }
     header.count.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
 /// `Release` of a boxed object with state `T`: one reference fewer unless
-/// none is left; the last one removes the object's private data, then
-/// frees it. The count after.
+/// none is left; the last one lets the object go: it removes the object's
+/// private data, then frees it, told with `RAVANA_LOG_CREATES=1`, or with
+/// `RAVANA_KEEP_FREED=1` keeps it whole, its memory and state as they
+/// were, and tells so. A release of an object already let go, or of one
+/// holding no reference, changes nothing and is told. The count after.
 ///
 /// # Safety
 ///
-/// `this` is a live object made by [`Object::boxed`] with state `T`.
+/// `this` is a live object made by [`Object::boxed`] with state `T`, or
+/// one let go whose memory is still there.
 pub unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
     let header = unsafe { &*this.cast::<Header>() };
+    if header.bits.load(Ordering::Acquire) & LET_GO != 0 {
+        tell_misuse(this.addr(), "Release");
+        return 0;
+    }
     let before = header
         .count
         .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -281,13 +314,36 @@ pub unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
         });
     match before {
         Ok(1) => {
-            forget_private(this.addr());
-            drop(unsafe { Box::from_raw(this.cast::<Object<T>>()) });
+            unsafe { let_go::<T>(this, KEEP_FREED.on()) };
             0
         }
         Ok(count) => count - 1,
-        Err(_) => 0,
+        Err(_) => {
+            tell_misuse(this.addr(), "Release with no reference held");
+            0
+        }
     }
+}
+
+/// What the last release of the boxed object at `this` does: it marks the
+/// object [`LET_GO`]; then with `keep` it keeps the object whole and tells
+/// so, else it removes the object's private data, frees it and tells so
+/// with `RAVANA_LOG_CREATES=1`.
+///
+/// # Safety
+///
+/// `this` is a live object made by [`Object::boxed`] with state `T`, and
+/// no reference to it is left; unless `keep`, it is gone after.
+pub unsafe fn let_go<T>(this: *mut c_void, keep: bool) {
+    let header = unsafe { &*this.cast::<Header>() };
+    header.bits.fetch_or(LET_GO, Ordering::AcqRel);
+    if keep {
+        tell_kept(this.addr());
+        return;
+    }
+    forget_private(this.addr());
+    drop(unsafe { Box::from_raw(this.cast::<Object<T>>()) });
+    tell_freed(this.addr());
 }
 
 /// `Release` of an object that lives as long as the process: one
@@ -586,14 +642,115 @@ fn note_unwritten(kind: u8, slot: usize) {
     if word.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
         return;
     }
-    let caller =
-        title_caller().map_or_else(String::new, |address| match ravana_sys::process::module_at(
-            address,
-        ) {
-            Some((module, base)) => format!("{module}+{:#x}", address - base),
-            None => format!("{address:#x}"),
-        });
+    let caller = title_caller().map_or_else(String::new, place);
     tracing::warn!(target: "d3d12", object = kind.name(), slot = format_args!("{:#x}", slot * 8), caller, "the title called a graphics method Ravana has not written");
+}
+
+/// What the room `out` a creator was given holds before the call, when
+/// creators' answers are logged; `None` when they are not.
+pub fn room_before(out: *mut *mut c_void) -> Option<u64> {
+    LOG_CREATES.on().then(|| room(out)).flatten()
+}
+
+/// The pointer the room `out` holds, read without faulting; `None` for no
+/// room or one that cannot be read.
+fn room(out: *mut *mut c_void) -> Option<u64> {
+    let mut bytes = [0_u8; 8];
+    (!out.is_null() && ravana_sys::safe::read(out.addr(), &mut bytes))
+        .then(|| u64::from_le_bytes(bytes))
+}
+
+/// With `RAVANA_LOG_CREATES=1`, logs in one line what the creator named
+/// `creator` answered: its result, the room the title gave for the new
+/// object, what the room held before the call and holds after it, read
+/// without faulting, whether that changed, and where the title called
+/// from. A room left as it was shows what the title will read there.
+pub fn tell_made(creator: &str, result: i32, out: *mut *mut c_void, before: Option<u64>) {
+    if !LOG_CREATES.on() {
+        return;
+    }
+    let after = room(out);
+    let shown = |value: Option<u64>| {
+        value.map_or_else(|| String::from("unread"), |value| format!("{value:#x}"))
+    };
+    let caller = title_caller().map_or_else(String::new, place);
+    tracing::info!(target: "d3d12", creator, result = format_args!("{:#010x}", result.cast_unsigned()), out = format_args!("{:#x}", out.addr()), before = shown(before), after = shown(after), written = before != after, caller, "a creator answered");
+}
+
+/// With `RAVANA_LOG_CREATES=1`, logs in one line that the object at
+/// `address` was freed at its last release, and where the title called
+/// from, so a pointer the title keeps past it can be matched.
+fn tell_freed(address: usize) {
+    if !LOG_CREATES.on() {
+        return;
+    }
+    let caller = title_caller().map_or_else(String::new, place);
+    tracing::info!(target: "d3d12", object = format_args!("{address:#x}"), caller, "an object was freed at its last release");
+}
+
+/// Warns that the title called `call` on the object at `address` after its
+/// last reference was gone, and where it called from: the reference it
+/// keeps is one Ravana never counted, or one it gave back already.
+fn tell_misuse(address: usize, call: &str) {
+    let caller = title_caller().map_or_else(String::new, place);
+    tracing::warn!(target: "d3d12", object = format_args!("{address:#x}"), call, caller, "the title used an object's reference count after its last reference was gone");
+}
+
+/// Logs in one line that the object at `address` was kept whole at its
+/// last release, as `RAVANA_KEEP_FREED=1` asks, and where the title called
+/// from.
+fn tell_kept(address: usize) {
+    let caller = title_caller().map_or_else(String::new, place);
+    tracing::info!(target: "d3d12", object = format_args!("{address:#x}"), caller, "an object was kept whole past its last release");
+}
+
+/// Which of `first` and `second`, the first two arguments of the method
+/// `getter` that gives back a structure, is the room for it and which the
+/// object: the title's device calls pass the room first and the object
+/// second, so that is taken, unless `second` is no object of one of
+/// `tables` while `first` is one, when the call passed the object first;
+/// that is told once per table with the getter and where the title called
+/// from. Taken the other way, the structure was written over the object
+/// itself.
+pub fn room_and_object(
+    first: *mut c_void,
+    second: *mut c_void,
+    tables: &[&Table],
+    getter: &str,
+) -> (*mut c_void, *mut c_void) {
+    if has_table(second.addr(), tables) || !has_table(first.addr(), tables) {
+        return (first, second);
+    }
+    let key = tables.first().map_or(0, |table| table.0.as_ptr().addr());
+    let fresh = OBJECT_FIRST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key);
+    if fresh {
+        let caller = title_caller().map_or_else(String::new, place);
+        tracing::warn!(target: "d3d12", getter, object = format_args!("{:#x}", first.addr()), caller, "the title asked an object for a structure with the object first; the room is taken second");
+    }
+    (second, first)
+}
+
+/// Whether the word at `address`, read without faulting, is the start of
+/// one of `tables`: the address holds an object of one of them.
+fn has_table(address: usize, tables: &[&Table]) -> bool {
+    let mut word = [0_u8; 8];
+    address != 0
+        && ravana_sys::safe::read(address, &mut word)
+        && tables.iter().any(|table| {
+            usize::try_from(u64::from_le_bytes(word)).ok() == Some(table.0.as_ptr().addr())
+        })
+}
+
+/// `address` as the module holding it and the offset into it, such as
+/// `game.exe+0x1f00`; bare when no module holds it.
+fn place(address: usize) -> String {
+    match ravana_sys::process::module_at(address) {
+        Some((module, base)) => format!("{module}+{:#x}", address - base),
+        None => format!("{address:#x}"),
+    }
 }
 
 /// The first return address on the calling thread's stack outside the

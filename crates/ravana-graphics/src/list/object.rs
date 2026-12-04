@@ -21,6 +21,7 @@ use windows::core::{GUID, Interface};
 
 use super::host::{Deferred, HostList};
 use super::record::{self, Recorded};
+use super::state::DrawState;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, S_OK};
@@ -141,6 +142,10 @@ pub struct ListState {
     pub gate: Vec<ValueWait>,
     /// What the list set that a PC list continuing it is given again.
     pub recorded: Recorded,
+    /// The title's view and sampler heaps bound, 0 for none.
+    pub heaps: [usize; 2],
+    /// What the list binds for its draws and dispatches.
+    pub state: DrawState,
 }
 
 impl Drop for ListState {
@@ -172,6 +177,8 @@ impl List {
                 earlier: Vec::new(),
                 gate: Vec::new(),
                 recorded: Recorded::default(),
+                heaps: [0; 2],
+                state: DrawState::default(),
             }),
         }
     }
@@ -249,6 +256,8 @@ pub unsafe extern "system" fn reset(
     }
     fields.gate.clear();
     fields.recorded = Recorded::default();
+    fields.heaps = [0; 2];
+    fields.state = DrawState::default();
     if let Some(host) = fields.host.as_mut() {
         if let Err(error) = host.reset() {
             crate::failure::fail(&format!("a list could not be reset: {error}"));
@@ -557,8 +566,19 @@ unsafe fn record_wait(this: *mut c_void, wait: ValueWait) {
             "a list's commands were refused when it was cut at a wait: {error}"
         ));
     }
-    if let Some(current) = fields.host.as_ref() {
-        record::replay(current, &fields.recorded);
+    let ListState {
+        host,
+        recorded,
+        state,
+        ..
+    } = &mut *fields;
+    if let Some(current) = host.as_mut() {
+        record::replay(current, recorded);
+        if let Some(device) = crate::host::made() {
+            unsafe {
+                crate::draw::targets::bind_targets(device, current, &state.targets, state.depth);
+            }
+        }
     }
     let waits = std::mem::replace(&mut fields.gate, vec![wait]);
     fields.earlier.push(Part {

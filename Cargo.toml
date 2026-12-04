@@ -33,6 +33,7 @@ anyhow = "1.0.104"
 blake3 = "1.8.8"
 clap = { version = "4.6.10", features = ["derive"] }
 memchr = "2.8.3"
+mimalloc = { version = "0.1.48", default-features = false }
 opus-pure = "=0.2.3"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }

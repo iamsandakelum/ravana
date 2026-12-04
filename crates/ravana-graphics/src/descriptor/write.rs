@@ -249,17 +249,22 @@ pub unsafe extern "system" fn depth(
     unsafe { target(DEPTH_TAG, resource, description, handle) };
 }
 
-/// The target record at `handle` with `tag`, when there is one.
+/// The target record at `handle` with `tag`, when there is one, read
+/// without faulting: a handle into memory that cannot be read holds none.
 ///
 /// # Safety
 ///
-/// `handle` is 0 or 40 readable bytes.
+/// `handle` is 0 or any address; a fault reading it is recovered by the
+/// process's handler of safe copies.
 pub unsafe fn target_record(handle: usize, tag: u32) -> Option<TargetRecord> {
     if handle == 0 {
         return None;
     }
-    let at = std::ptr::with_exposed_provenance::<TargetRecord>(handle);
-    let record = unsafe { at.read_unaligned() };
+    let mut bytes = [0_u8; size_of::<TargetRecord>()];
+    if !ravana_sys::safe::read(handle, &mut bytes) {
+        return None;
+    }
+    let record = unsafe { bytes.as_ptr().cast::<TargetRecord>().read_unaligned() };
     (record.tag == tag).then_some(record)
 }
 

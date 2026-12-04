@@ -39,6 +39,7 @@ const ALLOWED_NAMES: &[&str] = &[
 const ALLOWED_BINARIES: &[&str] = &[
     "apps/ravana/ravana.ico",
     "crates/ravana-gpu/src/splash/logo.png",
+    "crates/ravana-graphics/src/output/logo/logo.png",
     ".github/logo-ink.png",
 ];
 

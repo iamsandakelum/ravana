@@ -405,7 +405,7 @@ mod tests {
     const FOOT: &str = "\
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 14 situations · defaults      [controls] in ravana.toml changes them in play │
-└──────────────────────────────────────────────────────────────────────────────┘";
+└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
 
     /// The defaults give one block for each of the fourteen situations
     /// with keys, drawn as the mockup has them and exactly as wide as the
@@ -515,6 +515,9 @@ mod tests {
             console: Console::default(),
             output: Output::default(),
             graphics: ravana_core::graphics::Graphics::default(),
+            display: ravana_core::display::DisplayMode::default(),
+            frame_rate: ravana_core::display::FrameRate::default(),
+            warm: true,
         }
     }
 

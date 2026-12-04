@@ -2,12 +2,14 @@
 
 pub mod accessibility;
 pub mod audio;
+pub mod clock;
 pub mod console;
 pub mod cpu;
 pub mod display;
 mod error;
 pub mod fault;
 pub mod file;
+pub mod keys;
 pub mod launch;
 pub mod library;
 pub mod machine;

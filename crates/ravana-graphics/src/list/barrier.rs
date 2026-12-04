@@ -2,14 +2,15 @@
 //! 32-byte layout. A barrier naming a buffer, or an unordered-access
 //! barrier naming nothing, comes to a wait for every unordered access, as
 //! the title's buffer barriers order its compute passes; an aliasing
-//! barrier between nothing and nothing stays one. A barrier naming a
-//! texture moves its PC copy, which is not written yet: it is dropped,
-//! said once. Pipeline syncs and enhanced barrier groups wait for every
-//! unordered access; the groups are not read.
+//! barrier between nothing and nothing stays one. A transition of a
+//! texture moves its PC copy, when it has one, to the state the
+//! transition ends in as the copy can take it, and an unordered-access
+//! barrier naming a texture with a copy waits for every unordered access.
+//! Pipeline syncs and enhanced barrier groups wait for every unordered
+//! access; the groups are not read.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
@@ -20,6 +21,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::host::HostList;
 use super::object::List;
 use crate::object::Object;
+use crate::resource::copies::{self, Ask};
 use crate::resource::objects::Resource;
 
 /// A transition.
@@ -33,9 +35,6 @@ pub const UNORDERED: u32 = 2;
 
 /// The flag of a transition's first half alone.
 pub const BEGIN_ONLY: u32 = 1;
-
-/// Whether a barrier naming a texture was said.
-static TEXTURE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A barrier as the title lays it out, the PC's 32 bytes.
 #[repr(C)]
@@ -72,8 +71,8 @@ pub struct Plan {
     pub every_access: bool,
     /// An aliasing barrier between any resources.
     pub any_aliasing: bool,
-    /// Whether a barrier named a texture, dropped while its PC copy is
-    /// not written.
+    /// Whether a barrier named a texture, whose copy the list moves
+    /// itself.
     pub texture: bool,
 }
 
@@ -202,12 +201,41 @@ pub unsafe extern "system" fn resource_barrier(
     host.title_call();
     let length = usize::try_from(count).unwrap_or(0);
     let given = unsafe { std::slice::from_raw_parts(barriers, length) };
-    let plan = plan(given, |resource| unsafe { named(resource) });
-    if plan.texture && !TEXTURE_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "a barrier names a texture, whose PC copy is not written yet: it is dropped");
+    let mut plan = plan(given, |resource| unsafe { named(resource) });
+    if plan.texture && unsafe { move_copies(host, given) } {
+        plan.every_access = true;
     }
     record(host, plan);
     0
+}
+
+/// Moves on `host` the copies of the textures `barriers` transition to
+/// the states the transitions end in, as each copy can take them, spec 06
+/// 3.13: nothing for a texture without a copy or for a transition's first
+/// half alone, and nothing recorded at a copy's first use in the list.
+/// Whether an unordered-access barrier named a texture with a copy.
+///
+/// # Safety
+///
+/// Every resource `barriers` name is 0 or a live resource.
+unsafe fn move_copies(host: &mut HostList, barriers: &[TitleBarrier]) -> bool {
+    let mut access = false;
+    for barrier in barriers {
+        let Some((copy, _)) = (unsafe { copies::copy_of(barrier.resource, Ask::Peek) }) else {
+            continue;
+        };
+        match barrier.kind {
+            TRANSITION if barrier.flags & BEGIN_ONLY == 0 => {
+                let after = u32::try_from(barrier.rest & u64::from(u32::MAX)).unwrap_or(0);
+                host.want(&copy, unsafe {
+                    copies::legal_state(barrier.resource, after)
+                });
+            }
+            UNORDERED => access = true,
+            _ => {}
+        }
+    }
+    access
 }
 
 /// `SyncTopOfPipeX` and `SyncBottomOfPipeX(flags, control, address,

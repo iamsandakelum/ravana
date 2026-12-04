@@ -167,6 +167,33 @@ pub struct Copy {
     sent: AtomicBool,
     /// Itself, for the touched list.
     myself: Weak<Copy>,
+    /// Offset ranges shaders of submissions not yet written back may be
+    /// writing.
+    pending: Mutex<Vec<(u64, u64)>>,
+    /// The card buffer of its pieces' hashes, made at its first declared
+    /// write.
+    hashes: Mutex<Option<Buffer>>,
+}
+
+/// Puts the runs where `merged` differs from `title`, both of title
+/// memory at `at`, into title memory, told to the watch; a run that cannot
+/// be put is warned of.
+fn put_runs(at: usize, merged: &[u8], title: &[u8]) {
+    let mut index = 0;
+    while index < merged.len() {
+        if merged[index] == title[index] {
+            index += 1;
+            continue;
+        }
+        let end = (index..merged.len())
+            .find(|&place| merged[place] == title[place])
+            .unwrap_or(merged.len());
+        if !ravana_sys::safe::write(at + index, &merged[index..end]) {
+            tracing::warn!(target: "d3d12", address = format_args!("{:#x}", at + index), "what shaders wrote could not be put into title memory");
+        }
+        ravana_watch::ask::our_writes(at + index, end - index);
+        index = end;
+    }
 }
 
 /// Reads title memory at `source` into `out`, never faulting: whole when
@@ -187,6 +214,38 @@ pub fn read_title(source: usize, out: &mut [u8]) {
             }
         }
     }
+}
+
+/// Title copies left out because a range was not committed, for the
+/// warnings.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Copies `length` bytes of title memory from `from` to `to` as the
+/// processor does a title copy at submission, spec 03 3.13: both ranges
+/// must be committed and readable, else the copy is left out, warned the
+/// first 16 times; the bytes are read and written through the safe path,
+/// overlapping ranges as if through a buffer between, and the write is
+/// told to the write log so later refreshes take it. Whether it was done.
+pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
+    let (Ok(to), Ok(from), Ok(bytes)) = (
+        usize::try_from(to),
+        usize::try_from(from),
+        usize::try_from(length),
+    ) else {
+        return false;
+    };
+    if !ravana_sys::vm::readable(from, bytes) || !ravana_sys::vm::readable(to, bytes) {
+        let count = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 16 {
+            tracing::warn!(target: "d3d12", to = format_args!("{to:#x}"), from = format_args!("{from:#x}"), bytes, count, "a title copy over memory that is not committed is left out");
+        }
+        return false;
+    }
+    let mut held = vec![0_u8; bytes];
+    read_title(from, &mut held);
+    let written = ravana_sys::safe::write(to, &held);
+    ravana_watch::ask::our_writes(to, bytes);
+    written
 }
 
 impl Copy {
@@ -217,6 +276,172 @@ impl Copy {
             touched: AtomicBool::new(false),
             sent: AtomicBool::new(false),
             myself,
+            pending: Mutex::new(Vec::new()),
+            hashes: Mutex::new(None),
+        }
+    }
+
+    /// Declares `[address, address + length)` written by shaders of the
+    /// next submission: the offsets declared, kept pending once; none for
+    /// a range outside the copy.
+    pub fn declare(&self, address: u64, length: u64) -> Option<(u64, u64)> {
+        let from = address.max(self.start);
+        let to = address.saturating_add(length).min(self.start + self.length);
+        if from >= to {
+            return None;
+        }
+        let range = (from - self.start, to - self.start);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if !pending.contains(&range) {
+            pending.push(range);
+        }
+        Some(range)
+    }
+
+    /// The offset ranges pending.
+    pub fn pending(&self) -> Vec<(u64, u64)> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Done with `ranges` of a submission that was waited for: every
+    /// pending range among them goes.
+    pub fn done(&self, ranges: &[(u64, u64)]) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|range| {
+                !ranges
+                    .iter()
+                    .any(|&(from, to)| from <= range.0 && range.1 <= to)
+            });
+    }
+
+    /// The card address of its hashes, made now when it has none, and
+    /// whether they were; none without a card side or room for them.
+    pub fn hash_buffer(&self, host: &crate::host::Host) -> Option<(u64, bool)> {
+        self.card.as_ref()?;
+        let mut hashes = self.hashes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(buffer) = hashes.as_ref() {
+            return Some((buffer.gpu, false));
+        }
+        let pieces = super::pieces::count(self.start, self.length);
+        let buffer =
+            super::factory::make(host, super::factory::Kind::Unordered, (pieces + 2) * 16)?;
+        let gpu = buffer.gpu;
+        *hashes = Some(buffer);
+        Some((gpu, true))
+    }
+
+    /// The card address of its hashes, when they were made.
+    pub fn hash_buffer_made(&self) -> Option<u64> {
+        self.hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|buffer| buffer.gpu)
+    }
+
+    /// The PC side's bytes from offset `from` to `to`; none without a PC
+    /// mapping.
+    pub fn held(&self, from: u64, to: u64) -> Vec<u8> {
+        let (Ok(offset), Ok(bytes)) = (
+            usize::try_from(from),
+            usize::try_from(to.saturating_sub(from)),
+        ) else {
+            return Vec::new();
+        };
+        if self.buffer.cpu == 0 {
+            return Vec::new();
+        }
+        let at = std::ptr::with_exposed_provenance::<u8>(self.buffer.cpu + offset);
+        unsafe { std::slice::from_raw_parts(at, bytes) }.to_vec()
+    }
+
+    /// Merges what shaders wrote into the bytes from offset `from`, whose
+    /// snapshot before the lists was `before`, with title memory: within
+    /// the first and last byte the copy changed, a byte the copy changed
+    /// while title memory still holds the snapshot's is the copy's, every
+    /// other the title's; the copy takes them and the runs differing from
+    /// title memory are put there. Title memory that cannot be read is
+    /// left as it is.
+    pub fn merge_snapshot(&self, from: u64, before: &[u8]) {
+        let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
+            return;
+        };
+        let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+        let held = unsafe { std::slice::from_raw_parts_mut(at, before.len()) };
+        let changed = |index: &usize| held[*index] != before[*index];
+        let Some(first) = (0..before.len()).find(changed) else {
+            return;
+        };
+        let last = (0..before.len()).rev().find(changed).unwrap_or(first);
+        let stretch = first..last + 1;
+        let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
+        let mut title = vec![0_u8; stretch.len()];
+        if !ravana_sys::safe::read(title_at, &mut title) {
+            return;
+        }
+        let merged: Vec<u8> = stretch
+            .clone()
+            .zip(&title)
+            .map(|(index, &now)| {
+                if held[index] != before[index] && now == before[index] {
+                    held[index]
+                } else {
+                    now
+                }
+            })
+            .collect();
+        put_runs(title_at, &merged, &title);
+        held[stretch].copy_from_slice(&merged);
+    }
+
+    /// Merges `fetched`, the card side's bytes from offset `from`, into the
+    /// copy and title memory: within the first and last byte the card
+    /// changed, a byte the card changed is the card's and every other the
+    /// title's, the PC side takes them, the runs differing from title
+    /// memory are put there, and the stretch goes up with the next send;
+    /// title memory that cannot be read leaves the PC side the card's
+    /// bytes.
+    pub fn merge(&self, from: u64, fetched: &[u8]) {
+        let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
+            return;
+        };
+        let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+        let held = unsafe { std::slice::from_raw_parts_mut(at, fetched.len()) };
+        let changed = |index: &usize| fetched[*index] != held[*index];
+        let Some(first) = (0..fetched.len()).find(changed) else {
+            return;
+        };
+        let last = (0..fetched.len()).rev().find(changed).unwrap_or(first);
+        let stretch = first..last + 1;
+        let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
+        let mut title = vec![0_u8; stretch.len()];
+        if ravana_sys::safe::read(title_at, &mut title) {
+            let merged: Vec<u8> = stretch
+                .clone()
+                .zip(&title)
+                .map(|(index, &old)| {
+                    if fetched[index] == held[index] {
+                        old
+                    } else {
+                        fetched[index]
+                    }
+                })
+                .collect();
+            put_runs(title_at, &merged, &title);
+            held[stretch.clone()].copy_from_slice(&merged);
+        } else {
+            held[stretch.clone()].copy_from_slice(&fetched[stretch.clone()]);
+        }
+        if let Some(card) = &self.card {
+            card.changed(from + stretch.start as u64, from + stretch.end as u64);
+            if !self.touched.swap(true, Ordering::AcqRel) {
+                super::card::touch(self.myself.clone());
+            }
         }
     }
 
@@ -224,6 +449,14 @@ impl Copy {
     /// PC buffer.
     pub fn shader_buffer(&self) -> &Buffer {
         self.card.as_ref().map_or(&self.buffer, |card| &card.card)
+    }
+
+    /// The card address shaders read title `address` at: in the buffer
+    /// shaders bind, as far into it as the address lies past the copy's
+    /// start; none outside the copy.
+    pub fn gpu_at(&self, address: u64) -> Option<u64> {
+        let offset = address.checked_sub(self.start)?;
+        (offset < self.length).then(|| self.shader_buffer().gpu + offset)
     }
 
     /// The card side, when it has one.

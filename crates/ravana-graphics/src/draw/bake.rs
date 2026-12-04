@@ -1,0 +1,382 @@
+//! Texture passes ahead of draws, spec 06 3.19 at its plainest. While it
+//! loads, the title bakes its characters' skin and decorations into
+//! textures with pixel shaders that pick their sources by index, and a
+//! source that is not on the card is baked as nothing, once, for the run.
+//! A bake draw is one of the listed bake shaders, or by its shape: no
+//! depth, at least four colour targets, the first a square of at least
+//! 512 texels. Ahead of one, every texture the draw can pick, a slot whose
+//! number is a word of its constants or of its structured buffers' records,
+//! is made on the card and brought up from title memory in the list's
+//! lead-in, before the draw runs. The first graphics draw of each frame is
+//! where the early pass runs. Both passes upload through the heap texture
+//! pass, which is not written yet: until it is, the early pass does
+//! nothing and a bake brings only its sources up. `RAVANA_EARLY_TEXTURES_MS`
+//! (12) and `RAVANA_BAKE_TEXTURES_MS` (1,500) give their budgets, 0 turning
+//! each off.
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use ravana_core::switches::Number;
+
+use super::plan::{DESCRIPTOR_DWORDS, TablePlan};
+use crate::descriptor::heap::DescriptorHeap;
+use crate::descriptor::pc;
+use crate::descriptor::record::TARGET_TAG;
+use crate::descriptor::view::TitleView;
+use crate::descriptor::write::{target_record, view_at};
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::list::state::{DrawState, Root};
+use crate::object::Object;
+use crate::pipeline::host_build::HostPipeline;
+use crate::resource::copies;
+use crate::resource::objects::{buffer_memory_at, description_at};
+use ravana_programs::native::ResourceKind;
+
+/// The early pass's budget in milliseconds a frame.
+static EARLY: Number = Number::new("RAVANA_EARLY_TEXTURES_MS");
+
+/// The bake passes' budget in milliseconds a frame.
+static BAKE: Number = Number::new("RAVANA_BAKE_TEXTURES_MS");
+
+/// The early pass's budget when the switch is unset.
+const EARLY_DEFAULT: i64 = 12;
+
+/// The bake passes' budget when the switch is unset.
+const BAKE_DEFAULT: i64 = 1_500;
+
+/// The short hashes of the bake shaders: the pixel shaders, then the full
+/// screen baker's vertex stage and the decoration projection mesh.
+pub const BAKE_SHADERS: [&str; 9] = [
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    "fa455c8a3c32577b",
+    "d126bcae5d5d8d26",
+    "fcee612943c008e0",
+    "089d6271be6650ef",
+    "d4111a6e6ea49d91",
+];
+
+/// The colour targets a bake draw has at least, by its shape.
+const BAKE_TARGETS: usize = 4;
+
+/// The side of a bake draw's square first target at least, in texels.
+const BAKE_SIDE: u64 = 512;
+
+/// The most sources a bake brings up.
+pub const MOST_SOURCES: usize = 1_024;
+
+/// The byte of a constant buffer holding the first record a bake reads.
+const RECORDS_FIRST: usize = 0x78;
+
+/// The most records a bake reads of a structured buffer by its constants.
+const MOST_RECORDS: u64 = 256;
+
+/// The bytes of a structured buffer a bake reads when its constants name
+/// no records.
+const RECORD_BYTES: u64 = 64 << 10;
+
+/// What the draw path gives the hook ahead of a graphics draw.
+#[derive(Debug)]
+pub struct Ahead<'a> {
+    /// The host.
+    pub host: &'a Host,
+    /// The PC list the draw records into.
+    pub list: &'a mut HostList,
+    /// The host pipeline bound.
+    pub pipeline: &'a HostPipeline,
+    /// What the title's list binds.
+    pub state: &'a DrawState,
+    /// The title's view heap bound, as an address; 0 for none.
+    pub view_heap: usize,
+}
+
+/// The frame the last graphics draw belonged to.
+static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Bake draws met.
+static BAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Sources asked for, and those whose upload was asked.
+static SOURCES: AtomicU64 = AtomicU64::new(0);
+
+/// Sources whose upload was asked.
+static UPLOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the early pass waiting for the heap texture pass was said.
+static EARLY_SAID: AtomicBool = AtomicBool::new(false);
+
+/// A switch's budget in milliseconds, `default` when it is unset; 0 off.
+fn budget(switch: &Number, default: i64) -> u64 {
+    u64::try_from(switch.or(default)).unwrap_or(0)
+}
+
+/// What a bake draw's shape is judged by: whether a depth target is
+/// bound, and the width and height of each colour target, none for one
+/// whose texture is unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shape {
+    /// Whether a depth target is bound.
+    pub depth: bool,
+    /// Each colour target's width and height.
+    pub targets: Vec<Option<(u64, u32)>>,
+}
+
+/// Whether a draw is a bake: a stage of one of the `shaders` is a bake
+/// shader, or by `shape` no depth, at least four colour targets, the first
+/// a square of at least 512 texels.
+pub fn is_bake<'a>(shaders: impl IntoIterator<Item = &'a str>, shape: &Shape) -> bool {
+    if shaders
+        .into_iter()
+        .any(|short| BAKE_SHADERS.contains(&short))
+    {
+        return true;
+    }
+    !shape.depth
+        && shape.targets.len() >= BAKE_TARGETS
+        && shape.targets[0]
+            .is_some_and(|(width, height)| width == u64::from(height) && width >= BAKE_SIDE)
+}
+
+/// The shape of the targets `state` binds.
+fn shape_of(state: &DrawState) -> Shape {
+    let size = |handle: usize| {
+        let record = unsafe { target_record(handle, TARGET_TAG) }?;
+        let resource = usize::try_from(record.resource).ok()?;
+        let description = unsafe { description_at(resource) }?;
+        Some((description.width, description.height))
+    };
+    Shape {
+        depth: state.depth != 0,
+        targets: state.targets.iter().map(|&handle| size(handle)).collect(),
+    }
+}
+
+/// The candidate words of a bake, in the order first met, at most
+/// [`MOST_SOURCES`] distinct non-zero ones kept, each of which `holds`
+/// says names a slot holding a texture view.
+pub fn sources(words: impl IntoIterator<Item = u32>, holds: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut met = HashSet::new();
+    let mut found = Vec::new();
+    for word in words {
+        if found.len() >= MOST_SOURCES {
+            break;
+        }
+        if word != 0 && met.insert(word) && holds(word) {
+            found.push(word);
+        }
+    }
+    found
+}
+
+/// The records a bake reads of a structured buffer of `bytes` with
+/// `stride`, by the first and end record the constants `words` name at
+/// byte 0x78 and 0x7c: their byte range when end is past first, by at
+/// most 256 records, inside the buffer; else its first 64 KiB.
+pub fn record_bytes(words: &[u32], stride: u64, bytes: u64) -> (u64, u64) {
+    let at = RECORDS_FIRST / 4;
+    let named = words.get(at).zip(words.get(at + 1));
+    if let Some((&first, &end)) = named {
+        let (first, end) = (u64::from(first), u64::from(end));
+        if end > first && end - first <= MOST_RECORDS && stride > 0 && end * stride <= bytes {
+            return (first * stride, end * stride);
+        }
+    }
+    (0, bytes.min(RECORD_BYTES))
+}
+
+/// The words of title memory `[address, address + bytes)`, none where it
+/// cannot be read.
+fn words_at(address: u64, bytes: u64) -> Vec<u32> {
+    let length = usize::try_from(bytes / 4 * 4).unwrap_or(0);
+    let mut read = vec![0_u8; length];
+    if length == 0 || !ravana_sys::safe::read(usize::try_from(address).unwrap_or(0), &mut read) {
+        return Vec::new();
+    }
+    read.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect()
+}
+
+/// A structured buffer a bake reads: its title address and bytes and the
+/// stride of its records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Records {
+    /// Where its first element lies.
+    address: u64,
+    /// Its bytes from there.
+    bytes: u64,
+    /// The bytes of a record.
+    stride: u64,
+}
+
+/// The structured buffer `view` shows, when it shows one: a buffer view
+/// with a stride, its first element and count.
+fn records_of(view: &TitleView) -> Option<Records> {
+    let (TitleView::Resource {
+        resource,
+        description: Some(words),
+    }
+    | TitleView::Unordered {
+        resource,
+        description: Some(words),
+        ..
+    }) = view
+    else {
+        return None;
+    };
+    let (start, length) = unsafe { buffer_memory_at(*resource) }?;
+    let first = u64::from(words[4]) | u64::from(words[5]) << 32;
+    let stride = u64::from(words[7]);
+    let address = start.checked_add(first.checked_mul(stride)?)?;
+    let bytes = (u64::from(words[6]) * stride).min(length.saturating_sub(address - start));
+    (stride > 0).then_some(Records {
+        address,
+        bytes,
+        stride,
+    })
+}
+
+/// The words a bake draw's sources are named by: its root constants, the
+/// constant buffers its stages read through tables, and the records of
+/// the structured buffers they read through tables.
+fn candidate_words(ahead: &Ahead<'_>) -> Vec<u32> {
+    let roots = &ahead.state.graphics;
+    let mut words: Vec<u32> = roots
+        .iter()
+        .filter_map(|root| match root {
+            Root::Constants(values) => Some(values.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let mut constants = Vec::new();
+    let mut buffers = Vec::new();
+    for stage in &ahead.pipeline.stages {
+        let plan = TablePlan::of(
+            &stage.translation.resources,
+            &stage.translation.program.views,
+        );
+        for slot in &plan.slots {
+            let Some(Root::Table(table)) = roots.get(usize::from(slot.slot)) else {
+                continue;
+            };
+            for entry in &slot.entries {
+                let number = u64::from(entry.offset / DESCRIPTOR_DWORDS);
+                let handle = usize::try_from(table + number * 32).unwrap_or(0);
+                let Some(view) = (unsafe { view_at(handle) }) else {
+                    continue;
+                };
+                match (entry.kind, &view) {
+                    (ResourceKind::Cbv, TitleView::Constant { address, size }) => {
+                        constants.push(words_at(*address, u64::from(*size)));
+                    }
+                    (ResourceKind::Srv | ResourceKind::Uav, view) => {
+                        buffers.extend(records_of(view));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let named = constants.first().cloned().unwrap_or_default();
+    for read in &constants {
+        words.extend_from_slice(read);
+    }
+    for records in buffers {
+        let (from, to) = record_bytes(&named, records.stride, records.bytes);
+        words.extend(words_at(records.address + from, to - from));
+    }
+    words
+}
+
+/// Whether slot `slot` of the title view heap `heap` holds a view of a
+/// texture object.
+fn holds_texture(heap: &DescriptorHeap, slot: u32) -> bool {
+    texture_in(heap, slot).is_some()
+}
+
+/// The texture object slot `slot` of `heap` holds a view of, when it does.
+fn texture_in(heap: &DescriptorHeap, slot: u32) -> Option<usize> {
+    let handle = heap.handle(slot)?;
+    let TitleView::Resource { resource, .. } = (unsafe { view_at(handle) })? else {
+        return None;
+    };
+    let description = unsafe { description_at(resource) }?;
+    (description.dimension != 1).then_some(resource)
+}
+
+/// Brings up the sources `slots` of the title view heap at `view_heap`
+/// for a bake recorded into `list` on `host`: each slot made on the card
+/// for a draw, which makes its texture's copy, and its texture asked to
+/// be uploaded from title memory in the list's lead-in. The uploads asked.
+pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32]) -> usize {
+    let object = std::ptr::with_exposed_provenance::<c_void>(view_heap);
+    let heap = unsafe { Object::<DescriptorHeap>::state(object) };
+    let Some(card) = heap.card_side() else {
+        return 0;
+    };
+    let mut asked = 0;
+    for &slot in slots {
+        pc::rebuild_slot(host, &card, heap, slot, true);
+        if let Some(texture) = texture_in(heap, slot)
+            && unsafe { copies::ask_upload(list, texture) }
+        {
+            asked += 1;
+        }
+    }
+    asked
+}
+
+/// The sources of the bake draw `ahead`: the slots of its view heap that
+/// hold a texture view and whose numbers are among its candidate words.
+fn bake_sources(ahead: &Ahead<'_>) -> Vec<u32> {
+    let object = std::ptr::with_exposed_provenance::<c_void>(ahead.view_heap);
+    let heap = unsafe { Object::<DescriptorHeap>::state(object) };
+    sources(candidate_words(ahead), |word| holds_texture(heap, word))
+}
+
+/// The hook ahead of a graphics draw, spec 06 3.19: a bake draw has its
+/// sources brought up; the first graphics draw of a frame is where the
+/// early pass runs, which waits for the heap texture pass. Whether to draw.
+pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
+    let (early, bake) = (budget(&EARLY, EARLY_DEFAULT), budget(&BAKE, BAKE_DEFAULT));
+    if (early == 0 && bake == 0) || ahead.pipeline.compute {
+        return true;
+    }
+    let frame = crate::queue::presents();
+    let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+    let shaders = ahead
+        .pipeline
+        .stages
+        .iter()
+        .map(|stage| stage.shader.short.as_str());
+    let baking = bake > 0 && is_bake(shaders, &shape_of(ahead.state));
+    if !(baking || first && early > 0) {
+        return true;
+    }
+    if ahead.view_heap == 0 {
+        return true;
+    }
+    if !baking {
+        if !EARLY_SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(target: "d3d12", early, "the early texture pass waits for the heap texture pass");
+        }
+        return true;
+    }
+    let slots = bake_sources(ahead);
+    let asked = bring_up(ahead.host, ahead.list, ahead.view_heap, &slots);
+    let bakes = BAKES.fetch_add(1, Ordering::Relaxed) + 1;
+    let sources = SOURCES.fetch_add(slots.len() as u64, Ordering::Relaxed) + slots.len() as u64;
+    let uploads = UPLOADS.fetch_add(asked as u64, Ordering::Relaxed) + asked as u64;
+    if bakes.is_power_of_two() {
+        tracing::info!(target: "d3d12", bakes, sources, uploads, "a bake draw's sources are brought up from title memory");
+    }
+    true
+}

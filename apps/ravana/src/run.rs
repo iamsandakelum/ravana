@@ -8,6 +8,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use ravana_core::display::DisplayMode;
 use ravana_core::panel::{self, Mark, Piece, Surface, Tone};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_core::{Config, Console, Output, logging, relay};
@@ -217,9 +218,10 @@ pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<Exit
 /// The game's command: the prepared image `game` in its folder, told where
 /// Ravana's home and the game are, its build, the settings file read, the
 /// console to imitate, the `output` to make unless it makes its own, the
-/// `[graphics]` settings where Ravana's own environment does not set them,
-/// the log `log` to write, and whether its lines on the console are in
-/// `colour`.
+/// `[graphics]` settings, a window when one is asked for and the frame
+/// rate when it is not the game's own, each where Ravana's own environment
+/// does not set it, the log `log` to write, and whether its lines on the
+/// console are in `colour`.
 pub(crate) fn game_command(
     config: &Config,
     game: &Prepared,
@@ -246,7 +248,15 @@ pub(crate) fn game_command(
         Some(source) => command.env("RAVANA_CONFIG", source),
         None => command.env_remove("RAVANA_CONFIG"),
     };
-    for (variable, value) in config.graphics.environment() {
+    let window = (config.display == DisplayMode::Windowed).then(|| String::from("1"));
+    let rate = config.frame_rate.interval_ms().map(str::to_owned);
+    let asked = config
+        .graphics
+        .environment()
+        .into_iter()
+        .chain(window.map(|value| ("RAVANA_WINDOWED", value)))
+        .chain(rate.map(|value| ("RAVANA_FRAME_INTERVAL_MS", value)));
+    for (variable, value) in asked {
         if std::env::var_os(variable).is_none() {
             command.env(variable, value);
         }
@@ -429,7 +439,7 @@ fn sound(playback: &ravana_sys::SysResult<Option<String>>) -> Vec<Piece> {
 
 /// The runtime the game is to run on: the fresh one, while it is written,
 /// when `RAVANA_RUNTIME` is `fresh`; else the one it has run on so far.
-fn runtime() -> Runtime {
+pub(crate) fn runtime() -> Runtime {
     match std::env::var("RAVANA_RUNTIME") {
         Ok(value) if value.trim().eq_ignore_ascii_case("fresh") => Runtime::Fresh,
         _ => Runtime::Old,

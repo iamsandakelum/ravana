@@ -1,11 +1,17 @@
 //! The graphics crate's tests: the spec's object, device, feature and
 //! DXGI cases, each with values of its own.
 
+mod address;
+mod bake;
+mod copies;
+mod copy_slots;
 mod descriptor;
 mod device;
 mod dxgi;
 mod features;
 mod fence;
+mod fresh_tables;
+mod heap_buffers;
 mod host;
 mod line;
 mod list;
@@ -16,6 +22,9 @@ mod pages;
 mod pipeline;
 mod queue;
 mod resource;
+mod rounds;
+mod steps;
+mod targets;
 mod values;
 mod xg;
 

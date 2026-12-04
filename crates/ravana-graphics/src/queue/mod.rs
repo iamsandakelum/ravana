@@ -26,10 +26,12 @@ use crate::object::{
 pub mod fallback;
 pub mod line;
 pub mod pages;
+pub mod present;
 pub mod registry;
 pub mod values;
 
 use fallback::Held;
+pub use present::{Present, set_output};
 
 /// Ticks a second of the times the queues' work writes: 100 MHz.
 pub const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
@@ -158,6 +160,7 @@ const fn table(newer: bool) -> [*const (); SLOTS] {
     slots[slot::EXECUTE] = execute as *const ();
     slots[in_layout(slot::EXECUTE_X, newer)] = execute_x as *const ();
     slots[in_layout(slot::SIGNAL, newer)] = signal as *const ();
+    slots[in_layout(slot::PRESENT, newer)] = present_x as *const ();
     slots[in_layout(slot::WAIT, newer)] = wait as *const ();
     slots[in_layout(slot::GET_DESC, newer)] = description as *const ();
     slots[in_layout(slot::COPY_PAGE_MAPPINGS, newer)] = pages::copy_page_mappings as *const ();
@@ -280,13 +283,16 @@ unsafe extern "system" fn timestamp_frequency(_this: *mut c_void, out: *mut u64)
 /// # Safety
 ///
 /// `out` is null or room for a description; `this` is a live queue.
-unsafe extern "system" fn description(
-    out: *mut Description,
-    this: *mut c_void,
-) -> *mut Description {
+unsafe extern "system" fn description(first: *mut c_void, second: *mut c_void) -> *mut c_void {
+    let (out, this) = object::room_and_object(
+        first,
+        second,
+        &[&OLD, &NEWER],
+        "ID3D12CommandQueue::GetDesc",
+    );
     if !out.is_null() {
         let queue = unsafe { Object::<Queue>::state(this) };
-        unsafe { out.write_unaligned(queue.description) };
+        unsafe { out.cast::<Description>().write_unaligned(queue.description) };
     }
     out
 }
@@ -380,8 +386,7 @@ static CUT_SUBMISSIONS_LOGGED: AtomicU32 = AtomicU32::new(0);
 const CUT_SUBMISSIONS_TOLD: u32 = 8;
 
 /// `ExecuteCommandLists(count, lists)`, with the line off and lists cut at
-/// their waits: what changed on copies' PC sides is sent to their card
-/// sides first; when the queue holds nothing, the lists before the first
+/// their waits: when the queue holds nothing, the lists before the first
 /// one cut at a wait run at once and are waited for; the rest go behind
 /// what the queue holds, part by part, each part behind its waits, and the
 /// queues release what they hold. Without a host device nothing runs, said
@@ -401,7 +406,6 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
         }
         return;
     };
-    crate::memory::card::send(host);
     let length = usize::try_from(count).unwrap_or(0);
     let pointers = unsafe { std::slice::from_raw_parts(lists, length) };
     let titles: Vec<&List> = pointers
@@ -463,4 +467,50 @@ unsafe extern "system" fn execute_x(
     _flags: u32,
 ) {
     unsafe { execute(this, count, lists) };
+}
+
+/// Whether presents pass waits nothing meets: `RAVANA_WAIT_FORCE`, on
+/// unless 0.
+static WAIT_FORCE: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_WAIT_FORCE",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// The presents so far.
+static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a present with nothing to show it on was said.
+static UNSHOWN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The presents so far.
+pub fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
+/// `PresentX(planes, plane parameters, parameters)`, with the line off:
+/// what the queues hold is released, forced past waits nothing meets
+/// unless `RAVANA_WAIT_FORCE=0`, as waits are not kept across frames; the
+/// present is counted, told at frames that are powers of two, and given
+/// with its planes to the output once one is set. While no output shows
+/// the picture, that is said once.
+///
+/// # Safety
+///
+/// `this` is a live queue.
+unsafe extern "system" fn present_x(
+    _this: *mut c_void,
+    planes: u32,
+    plane_parameters: *const c_void,
+    parameters: *const c_void,
+) -> i32 {
+    fallback::release(WAIT_FORCE.on());
+    let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if frame.is_power_of_two() {
+        tracing::info!(target: "d3d12", frame, "the title presents");
+    }
+    let given = present::read(frame, planes, plane_parameters.addr(), parameters.addr());
+    if !present::show(&given) && !UNSHOWN_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "the title presents, but the output that shows its picture is not written yet");
+    }
+    S_OK
 }

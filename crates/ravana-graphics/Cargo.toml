@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 blake3.workspace = true
 ravana-core.workspace = true
+ravana-d3d.workspace = true
 ravana-formats.workspace = true
 ravana-loader.workspace = true
 ravana-programs.workspace = true
@@ -18,6 +19,7 @@ ravana-sys.workspace = true
 ravana-watch.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zlib-rs.workspace = true
 
 [dependencies.windows]
 workspace = true
@@ -27,9 +29,12 @@ features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Performance",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ]
 
 [lints]

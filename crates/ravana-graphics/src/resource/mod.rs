@@ -2,14 +2,17 @@
 //! sizes resources take, the title's heaps and resources over title
 //! memory, the sizes the device tells, and the properties of a custom heap
 //! standing for each kind of heap, the console's memory being one, unified
-//! and coherent. The card's side of that memory, the PC's copies of
-//! textures and what keeps them fresh come later.
+//! and coherent; the PC's copies of textures, their uploads and states,
+//! and the render-target and depth views made on them.
 
 use std::ffi::c_void;
 
+pub mod copies;
 pub mod formats;
 pub mod objects;
+pub mod placed;
 pub mod sizes;
+pub mod targets;
 
 /// `D3D12_HEAP_TYPE_DEFAULT`.
 const DEFAULT: i32 = 1;

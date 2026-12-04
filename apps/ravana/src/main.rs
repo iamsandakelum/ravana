@@ -11,8 +11,10 @@ mod cli;
 mod controls;
 mod doctor;
 mod get;
+mod launch;
 mod locate;
 mod paths;
+mod pc;
 mod report;
 mod run;
 mod session;
@@ -49,8 +51,9 @@ static AmdPowerXpressRequestHighPerformance: u32 = 1;
 /// Parses the command line, runs the chosen command, `run` when none is
 /// given, and tells of a failure: as a sheet on a console that takes one,
 /// as a line otherwise. Started on a console of its own, as a double click
-/// starts it, a failure keeps the window open until a key is pressed, so
-/// what went wrong can be read; the sheet's hint says so.
+/// starts it, no command shows the launch screen first, and a failure keeps
+/// the window open until a key is pressed, so what went wrong can be read;
+/// the sheet's hint says so.
 fn main() -> ExitCode {
     let began = Instant::now();
     let alone = ravana_sys::launch::own_console();
@@ -132,9 +135,10 @@ fn refused(
     (code, false)
 }
 
-/// Runs the command `cli` names and returns the process exit code; a run
-/// stopped by an error is left on screen until a key is pressed when
-/// Ravana has its console to itself, `alone`.
+/// Runs the command `cli` names and returns the process exit code: with no
+/// command on a console of Ravana's own, `alone`, the launch screen, which
+/// starts the game when asked; a run stopped by an error is left on screen
+/// until a key is pressed when Ravana has its console to itself.
 ///
 /// # Errors
 ///
@@ -156,10 +160,11 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
             terminal::print(&paths::sheet(&config), Stream::Output, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Run { .. } if launch::wanted(cli.bare, cli.plain, alone) => launch::run(&config),
         Command::Run { no_warm, verbose } => run::run(
             &config,
             run::Options {
-                warm: !no_warm,
+                warm: !no_warm && config.warm,
                 verbose: *verbose,
                 plain: cli.plain,
             },
@@ -191,18 +196,18 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
             alone,
         ),
         Command::Census { list } => {
-            print!("{}", census::render(&config, *list)?);
+            terminal::print(&census::sheet(&config, *list)?, Stream::Output, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Shaders { show: None, check } => {
-            print!("{}", shaders::census(&config, *check, cli.plain)?);
+            shaders::census(&config, *check, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Shaders {
             show: Some(name),
             check,
         } => {
-            print!("{}", shaders::show(&config, name, *check)?);
+            shaders::show(&config, name, *check, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Get { what, file } => {

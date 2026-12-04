@@ -1,12 +1,17 @@
 //! The PC's lists the title's lists record into: a direct allocator with
-//! a graphics list on it, made open, and what the list must do once it has
-//! run, its bottom-of-pipe writes. A title list takes a fresh one at every
+//! a graphics list on it, made open, what it asks of title memory at
+//! submission before it runs (refreshes of the copies of title memory its
+//! commands read, title copies done by the processor, fills of its
+//! scratch and rectangles expanded into it, and uploads of the title
+//! textures it reads), and what the list must do once it has run,
+//! its bottom-of-pipe writes. A title list takes a fresh one at every
 //! submission, left open and empty for the title's next reset, which then
 //! has nothing to undo; lists that have run are reset and kept for the
 //! next, at most 512, as making them cost tens of milliseconds a frame.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -15,9 +20,12 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+use crate::descriptor::pc::PcHeap;
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
+use crate::memory;
 use crate::queue::values::{self, Written};
+use crate::resource::copies::{PcTexture, Upload, transition};
 
 /// The most lists the pool keeps.
 const MOST_KEPT: usize = 512;
@@ -48,6 +56,45 @@ pub struct Deferred {
     pub written: Written,
 }
 
+/// What a PC list asks of title memory at submission, before it runs, in
+/// the order its commands asked, spec 03 3.6 and 3.13.
+#[derive(Debug, Clone)]
+pub enum Step {
+    /// A copy of title memory brought up to date over `[from, to)`.
+    Refresh {
+        /// The copy.
+        copy: Arc<memory::copy::Copy>,
+        /// The first title address.
+        from: u64,
+        /// The title address past the last.
+        to: u64,
+    },
+    /// `length` bytes of title memory copied from `from` to `to` by the
+    /// processor, where the console's card would copy them.
+    Copy {
+        /// Where to.
+        to: u64,
+        /// Where from.
+        from: u64,
+        /// How many bytes.
+        length: u64,
+    },
+    /// Rectangles of title vertices expanded by the processor into the
+    /// list's scratch, spec 06 3.7.1.
+    Expand(crate::draw::primitive::Expansion),
+    /// `length` bytes of title memory at `from` filled by the processor
+    /// into the list's scratch at processor address `into`, spec 03's
+    /// scratch fills.
+    Fill {
+        /// The title address.
+        from: u64,
+        /// Where in the scratch.
+        into: usize,
+        /// How many bytes.
+        length: u64,
+    },
+}
+
 /// A PC list.
 #[derive(Debug)]
 pub struct HostList {
@@ -69,6 +116,44 @@ pub struct HostList {
     /// When left open for the title's next reset: (title calls + 1, epoch
     /// + 1); zeros when not.
     left_open: (u64, u64),
+    /// Whether it is open, recording.
+    open: bool,
+    /// Buffers its commands read, kept until its next reset.
+    held: Vec<memory::factory::Buffer>,
+    /// The title textures' copies it moves, each with the state it takes
+    /// the copy in and the one it leaves it in.
+    states: Vec<Noted>,
+    /// Scratch descriptor slots its commands read, as (heap, first slot,
+    /// count), given back once it has run.
+    slots: Vec<(Arc<PcHeap>, u32, u32)>,
+    /// What its indirect executions' clamps keep: budget and scratch
+    /// (spec 06 2.6).
+    pub indirect: crate::draw::clamp::ListIndirect,
+    /// The upload memory its commands read and the processor fills, held
+    /// until it is reset (spec 03's scratch memory).
+    pub scratch: crate::draw::scratch::Scratch,
+    /// The tables its draws made afresh in scratch slots, until it is
+    /// reset (spec 06 3.6.2).
+    pub tables: crate::draw::tables::FreshTables,
+    /// What it asks of title memory at submission, in order.
+    steps: Vec<Step>,
+    /// Where the refresh of each copy asked since the last title copy lies
+    /// among the steps, by the copy's serial.
+    refreshing: HashMap<u64, usize>,
+    /// The title textures it reads whose uploads are decided at
+    /// submission, one for each copy.
+    uploads: Vec<Upload>,
+}
+
+/// A copy a PC list moves.
+#[derive(Debug)]
+pub struct Noted {
+    /// The copy, kept alive while the list may name it.
+    pub copy: Arc<PcTexture>,
+    /// The state the list takes it in at its start.
+    pub start: u32,
+    /// The state the list leaves it in.
+    pub end: u32,
 }
 
 impl HostList {
@@ -96,6 +181,16 @@ impl HostList {
             epoch: EPOCHS.fetch_add(1, Ordering::Relaxed),
             title_calls: 0,
             left_open: (0, 0),
+            open: true,
+            held: Vec::new(),
+            states: Vec::new(),
+            slots: Vec::new(),
+            indirect: crate::draw::clamp::ListIndirect::default(),
+            scratch: crate::draw::scratch::Scratch::default(),
+            tables: crate::draw::tables::FreshTables::default(),
+            steps: Vec::new(),
+            refreshing: HashMap::new(),
+            uploads: Vec::new(),
         })
     }
 
@@ -120,9 +215,193 @@ impl HostList {
         self.deferred.push(write);
     }
 
+    /// Moves `copy` to `wanted` in this list: its first use notes the
+    /// state the list takes it in, which the lead-in list brings it to at
+    /// submission, and records nothing; a later one records the move from
+    /// the state the list left it in, when that differs.
+    pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        if let Some(noted) = self
+            .states
+            .iter_mut()
+            .find(|noted| Arc::ptr_eq(&noted.copy, copy))
+        {
+            if noted.end != wanted {
+                transition(&self.list, copy.texture(), noted.end, wanted);
+                noted.end = wanted;
+            }
+            return;
+        }
+        self.worked = true;
+        self.states.push(Noted {
+            copy: Arc::clone(copy),
+            start: wanted,
+            end: wanted,
+        });
+    }
+
+    /// The copies this list moves.
+    pub fn noted(&self) -> &[Noted] {
+        &self.states
+    }
+
+    /// Takes `count` scratch slots of `heap` in a row for this list's
+    /// commands, spec 05 3.25.3: held until the list is next reset or let
+    /// go, when its commands have run; the first slot, none when the heap
+    /// has no such run free.
+    pub fn take_slots(&mut self, heap: &Arc<PcHeap>, count: u32) -> Option<u32> {
+        let first = heap.take(count)?;
+        self.worked = true;
+        self.slots.push((Arc::clone(heap), first, count));
+        Some(first)
+    }
+
+    /// Asks for `[address, address + length)` of the copy of title memory
+    /// `copy` to be brought up to date at submission, before the list
+    /// runs, spec 03 3.13: what one copy is asked for between two title
+    /// copies joins into one range, from the lowest address asked to the
+    /// highest end.
+    pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
+        let end = address.saturating_add(length);
+        if let Some(&index) = self.refreshing.get(&copy.serial())
+            && let Some(Step::Refresh { from, to, .. }) = self.steps.get_mut(index)
+        {
+            *from = (*from).min(address);
+            *to = (*to).max(end);
+            return;
+        }
+        self.refreshing.insert(copy.serial(), self.steps.len());
+        self.steps.push(Step::Refresh {
+            copy: Arc::clone(copy),
+            from: address,
+            to: end,
+        });
+    }
+
+    /// The card address of title `address` in the copy of title memory
+    /// holding it, made now if there is none, with the bytes from
+    /// `address` to the copy's end; `length` bytes from `address`, or all
+    /// to the copy's end for a length of 0, are asked to be brought up to
+    /// date at submission. None when no copy holds it or can be made.
+    pub fn find(&mut self, host: &Host, address: u64, length: u64) -> Option<(u64, u64)> {
+        let copy = memory::table::find(host, address, length)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        let rest = (start + bytes).checked_sub(address)?;
+        let asked = if length == 0 { rest } else { length.min(rest) };
+        self.refresh(&copy, address, asked);
+        Some((gpu, rest))
+    }
+
+    /// Asks for rectangles of title vertices to be expanded at submission,
+    /// after the steps asked before it.
+    pub fn defer_expand(&mut self, expansion: crate::draw::primitive::Expansion) {
+        self.worked = true;
+        self.steps.push(Step::Expand(expansion));
+    }
+
+    /// The card address of a copy on 256 bytes, in the list's scratch, of
+    /// `length` bytes of title memory at `from`, filled at submission
+    /// after the steps asked before it, spec 03's scratch fills: the same
+    /// bytes are filled once until the list next writes title memory. None
+    /// when no scratch can be had.
+    pub fn fill(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
+        if let Some(gpu) = self.scratch.filled(from, length) {
+            return Some(gpu);
+        }
+        let piece = self.scratch.take(host, length)?;
+        self.worked = true;
+        self.steps.push(Step::Fill {
+            from,
+            into: piece.cpu,
+            length,
+        });
+        self.scratch.note_fill(from, length, piece.gpu);
+        Some(piece.gpu)
+    }
+
+    /// Asks for `length` bytes of title memory to be copied from `from` to
+    /// `to` at submission, before the list runs, spec 03 3.6: done by the
+    /// processor where the console's card would copy them, after the
+    /// refreshes asked before it and before those asked after, which take
+    /// what it wrote. Nothing for no bytes.
+    pub fn defer_copy(&mut self, to: u64, from: u64, length: u64) {
+        if length == 0 {
+            return;
+        }
+        self.refreshing.clear();
+        self.scratch.forget_fills();
+        self.steps.push(Step::Copy { to, from, length });
+    }
+
+    /// Asks for `upload` to be decided at submission and, when due,
+    /// recorded in the list's lead-in; one for each copy.
+    pub fn ask_upload(&mut self, upload: Upload) {
+        let serial = upload.copy.serial();
+        if !self
+            .uploads
+            .iter()
+            .any(|known| known.copy.serial() == serial)
+        {
+            self.uploads.push(upload);
+        }
+    }
+
+    /// The uploads it asked for.
+    pub fn uploads(&self) -> &[Upload] {
+        &self.uploads
+    }
+
+    /// What it asks of title memory at submission, in order.
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// Does at submission, before the list runs, what it asked of title
+    /// memory, in order: each refresh brings its range of its copy up to
+    /// date and each title copy is done by the processor. The bytes
+    /// refreshed and the bytes copied.
+    pub fn prepare(&self) -> (u64, u64) {
+        let mut done = (0, 0);
+        for step in &self.steps {
+            match step {
+                Step::Refresh { copy, from, to } => done.0 += copy.refresh(*from, to - from),
+                Step::Copy { to, from, length } => {
+                    if memory::copy::copy_title(*to, *from, *length) {
+                        done.1 += length;
+                    }
+                }
+                Step::Expand(expansion) => expansion.run(),
+                Step::Fill { from, into, length } => {
+                    crate::draw::scratch::fill(*from, *into, *length);
+                }
+            }
+        }
+        done
+    }
+
+    /// Gives back every scratch slot the list took.
+    fn give_back_slots(&mut self) {
+        for (heap, first, count) in self.slots.drain(..) {
+            heap.give_back(first, count);
+        }
+    }
+
+    /// Keeps `buffer`, which a recorded command reads, until the list is
+    /// next reset, when its commands have run.
+    pub fn hold(&mut self, buffer: memory::factory::Buffer) {
+        self.worked = true;
+        self.held.push(buffer);
+    }
+
     /// Whether anything that does work was recorded since it was opened.
     pub fn worked(&self) -> bool {
         self.worked
+    }
+
+    /// Notes that a command doing work was recorded, a draw or a
+    /// dispatch, so a wait recorded after it cuts the list there.
+    pub fn note_work(&mut self) {
+        self.worked = true;
     }
 
     /// Leaves the list open and empty for the title's next reset, or with
@@ -151,31 +430,51 @@ impl HostList {
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
         self.left_open = (0, 0);
+        self.indirect.close(&self.list);
+        self.open = false;
         check("Close", unsafe { self.list.Close() })
     }
 
     /// Resets the list once its last submission has finished: nothing is
     /// done in the driver when it was left open and nothing was recorded
-    /// since, and it is closed first when something was.
+    /// since, no buffer held among it; a list still open, left so or reset
+    /// again by the title without a close between, is closed first. The
+    /// buffers it held go.
     ///
     /// # Errors
     ///
     /// [`GraphicsError::Call`] when the driver refuses.
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
         let marks = std::mem::take(&mut self.left_open);
-        let untouched = marks != (0, 0) && marks == (self.title_calls + 1, self.epoch + 1);
+        let untouched = marks != (0, 0)
+            && marks == (self.title_calls + 1, self.epoch + 1)
+            && self.held.is_empty()
+            && self.states.is_empty()
+            && self.slots.is_empty()
+            && self.steps.is_empty()
+            && self.uploads.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         self.deferred.clear();
+        self.held.clear();
+        self.scratch.reset();
+        self.tables.reset();
+        self.states.clear();
+        self.steps.clear();
+        self.refreshing.clear();
+        self.uploads.clear();
+        self.give_back_slots();
         self.worked = false;
         if untouched {
             self.left_open = (0, 0);
             return Ok(());
         }
-        if marks != (0, 0) {
-            check("Close", unsafe { self.list.Close() })?;
+        if self.open {
+            self.close()?;
         }
         check("Reset", unsafe { self.allocator.Reset() })?;
-        check("Reset", unsafe { self.list.Reset(&self.allocator, None) })
+        check("Reset", unsafe { self.list.Reset(&self.allocator, None) })?;
+        self.open = true;
+        Ok(())
     }
 
     /// The list, to record into.
@@ -186,6 +485,12 @@ impl HostList {
     /// The list's newest interface, when the driver has it.
     pub fn newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
         self.newest.as_ref()
+    }
+
+    /// Takes the indirect budget's words its last run left, as it is
+    /// submitted again.
+    pub fn submitting(&self) -> [u32; 5] {
+        self.indirect.submitting()
     }
 
     /// The list as the queue takes it.
@@ -211,5 +516,12 @@ impl HostList {
         if idle.len() < MOST_KEPT {
             idle.push(self);
         }
+    }
+}
+
+impl Drop for HostList {
+    /// Gives back the scratch slots it still holds.
+    fn drop(&mut self) {
+        self.give_back_slots();
     }
 }

@@ -1,0 +1,248 @@
+//! Spec 06 cases 28, 30, 31, 33 and 34 on WARP and the card: records
+//! clamped by kind with a count and a garbage tail, a saturated budget,
+//! the lane order a group charges in, a budget that starts empty at every
+//! recording, and a scratch kept, grown and moved back to common.
+
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+};
+
+use super::{Clamp, ListIndirect, Records, record, widest};
+use crate::draw::indirect::{DISPATCH, DRAW, INDEXED};
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::memory::factory::{self, Buffer, Kind};
+
+/// The budget a list's clamps may spend.
+const BUDGET: u32 = 1 << 27;
+
+/// Hosts on WARP and on the card when there is one, each with its clamp.
+fn hosts() -> Vec<(Host, Clamp)> {
+    let factory: Option<IDXGIFactory4> =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
+    let warp: Option<IDXGIAdapter1> =
+        factory.and_then(|factory| unsafe { factory.EnumWarpAdapter() }.ok());
+    let card = crate::adapter::chosen().map(|card| card.adapter);
+    let hosts: Vec<(Host, Clamp)> = [warp, card]
+        .into_iter()
+        .flatten()
+        .filter_map(|adapter| Host::on(Some(&adapter)).ok())
+        .map(|host| {
+            let clamp = Clamp::new(host.device(), widest(&host)).unwrap();
+            (host, clamp)
+        })
+        .collect();
+    assert!(!hosts.is_empty());
+    hosts
+}
+
+/// A buffer of `kind` of `bytes` on `host` holding `words` from byte `at`.
+fn buffer(host: &Host, kind: Kind, bytes: u64, at: usize, words: &[u32]) -> Buffer {
+    let made = factory::make(host, kind, bytes).unwrap();
+    let start = std::ptr::with_exposed_provenance_mut::<u32>(made.cpu);
+    for (index, &word) in words.iter().enumerate() {
+        unsafe { start.wrapping_add(at / 4 + index).write_volatile(word) };
+    }
+    made
+}
+
+/// The first `count` words of the processor-visible `buffer`.
+fn words(buffer: &Buffer, count: usize) -> Vec<u32> {
+    let start = std::ptr::with_exposed_provenance::<u32>(buffer.cpu);
+    (0..count)
+        .map(|index| unsafe { start.wrapping_add(index).read_volatile() })
+        .collect()
+}
+
+/// Closes `list` and runs it on `host`, waiting for it.
+fn ran(host: &Host, list: &mut HostList) {
+    list.close().unwrap();
+    host.run_now(&[list.command_list()]).unwrap();
+}
+
+/// Spec 06 case 28: dispatch records of stride 24 at offset 64 with a
+/// count of 3, then of 2: the valid groups run, x cut to 65,535, the budget
+/// charged exactly those groups times 64, every word of an active record
+/// copied, nothing past the count written.
+#[test]
+fn clamps_dispatches_by_their_count() {
+    let records: Vec<[u32; 6]> = vec![
+        [3, 2, 1, 7, 8, 9],
+        [5, 1, 1, 10, 11, 12],
+        [(1 << 20) + 1, 1, 1, 13, 14, 15],
+        [u32::MAX, u32::MAX, u32::MAX, 16, 17, 18],
+    ];
+    let flat: Vec<u32> = records.concat();
+    for (host, clamp) in hosts() {
+        let source = buffer(&host, Kind::Upload, 64 + 4096 * 24, 64, &flat);
+        let three = buffer(&host, Kind::Upload, 16, 0, &[3]);
+        let two = buffer(&host, Kind::Upload, 16, 0, &[2]);
+        let first = buffer(&host, Kind::Shared, 4096 * 24, 0, &[]);
+        let second = buffer(&host, Kind::Shared, 4096 * 24, 0, &[]);
+        let budget = buffer(&host, Kind::Shared, 256, 0, &[0; 5]);
+        let mut list = HostList::make(&host).unwrap();
+        for (count, scratch) in [(&three, &first), (&two, &second)] {
+            let asked = Records {
+                kind: DISPATCH,
+                stride: 24,
+                most: 4096,
+                source: source.gpu,
+                offset: 64,
+                count: Some((count.gpu, 0)),
+                ahead: false,
+            };
+            assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
+        }
+        ran(&host, &mut list);
+        let made = words(&first, 24);
+        assert_eq!(made[..6], [3, 2, 1, 7, 8, 9]);
+        assert_eq!(made[6..12], [5, 1, 1, 10, 11, 12]);
+        assert_eq!(made[12..18], [65_535, 1, 1, 13, 14, 15]);
+        assert_eq!(made[18..24], [0; 6]);
+        assert_eq!(words(&second, 18)[12..], [0; 6]);
+        assert_eq!(words(&budget, 1)[0], (6 + 5 + 65_535 + 6 + 5) * 64);
+    }
+}
+
+/// Spec 06 case 30: 128 indexed records of 2^22 indices, the last 2^23,
+/// each of every instance: instances become 16 at a cost of 2^26, two
+/// fit, whichever group charges first, the rest run empty with their other
+/// words kept, the last is refused outright, and exactly 2^27 is spent.
+#[test]
+fn saturates_the_budget() {
+    let mut flat = Vec::new();
+    for index in 0..128_u32 {
+        let count = if index == 127 { 1 << 23 } else { 1 << 22 };
+        flat.extend([count, u32::MAX, index, 1000 + index, 2000 + index]);
+    }
+    for (host, clamp) in hosts() {
+        let source = buffer(&host, Kind::Upload, 128 * 20, 0, &flat);
+        let scratch = buffer(&host, Kind::Shared, 128 * 20, 0, &[]);
+        let budget = buffer(&host, Kind::Shared, 256, 0, &[0; 5]);
+        let mut list = HostList::make(&host).unwrap();
+        let asked = Records {
+            kind: INDEXED,
+            stride: 20,
+            most: 128,
+            source: source.gpu,
+            offset: 0,
+            count: None,
+            ahead: false,
+        };
+        assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
+        ran(&host, &mut list);
+        let made = words(&scratch, 128 * 5);
+        let mut fitted = 0;
+        for index in 0..128_usize {
+            let place = index * 5;
+            let counts = [made[place], made[place + 1]];
+            if counts == [1 << 22, 16] && index < 127 {
+                fitted += 1;
+            } else {
+                assert_eq!(counts, [0, 0], "record {index}");
+            }
+            assert_eq!(made[place + 2..place + 5], flat[place + 2..place + 5]);
+        }
+        assert_eq!(fitted, 2);
+        let spent = words(&budget, 5);
+        assert_eq!(spent[0], BUDGET);
+        assert_eq!(spent[3], 125);
+        assert_eq!(spent[4], 1 << 26);
+        assert_eq!(words(&source, 2), [1 << 22, u32::MAX]);
+    }
+}
+
+/// Spec 06 case 33: with 300 left, draws of 100, 250, 50 and 100 charge in
+/// lane order: the first fits, the second runs empty, the last two fit,
+/// and 50 is left.
+#[test]
+fn charges_in_lane_order() {
+    let flat: Vec<u32> = [100, 250, 50, 100]
+        .into_iter()
+        .flat_map(|count| [count, 1, 0, 0])
+        .collect();
+    for (host, clamp) in hosts() {
+        let source = buffer(&host, Kind::Upload, 64, 0, &flat);
+        let scratch = buffer(&host, Kind::Shared, 64, 0, &[]);
+        let budget = buffer(&host, Kind::Shared, 256, 0, &[BUDGET - 300, 0, 0, 0, 0]);
+        let mut list = HostList::make(&host).unwrap();
+        let asked = Records {
+            kind: DRAW,
+            stride: 16,
+            most: 4,
+            source: source.gpu,
+            offset: 0,
+            count: None,
+            ahead: false,
+        };
+        assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
+        ran(&host, &mut list);
+        let made = words(&scratch, 16);
+        let counts: Vec<[u32; 2]> = made
+            .chunks(4)
+            .map(|record| [record[0], record[1]])
+            .collect();
+        assert_eq!(counts, [[100, 1], [0, 0], [50, 1], [100, 1]]);
+        assert_eq!(words(&budget, 1)[0], BUDGET - 50);
+    }
+}
+
+/// Spec 06 cases 31 and 34: a list's clamps keep its scratch readable as
+/// arguments and reuse it within its room; a larger one replaces it, the
+/// old kept until the list has run; the budget starts empty at every
+/// recording, so a small record after clamps that spent it all runs empty,
+/// and runs after a reset.
+#[test]
+fn keeps_budget_and_scratch_per_recording() {
+    let big: Vec<u32> = [1 << 22, 1 << 22]
+        .into_iter()
+        .flat_map(|count| [count, 16, 0, 0])
+        .collect();
+    for (host, clamp) in hosts() {
+        let source = buffer(&host, Kind::Upload, 128 << 10, 0, &big);
+        let small = buffer(&host, Kind::Upload, 64, 0, &[3, 1, 0, 0]);
+        let mut list = HostList::make(&host).unwrap();
+        let mut indirect = ListIndirect::default();
+        let draws = |source: &Buffer, most: u32| Records {
+            kind: DRAW,
+            stride: 16,
+            most,
+            source: source.gpu,
+            offset: 0,
+            count: None,
+            ahead: false,
+        };
+        let first = indirect
+            .clamp_with(&host, list.list(), &clamp, &draws(&source, 2))
+            .unwrap();
+        assert!(indirect.readable);
+        let again = indirect
+            .clamp_with(&host, list.list(), &clamp, &draws(&small, 1))
+            .unwrap();
+        assert_eq!(first, again);
+        let _ = indirect
+            .clamp_with(&host, list.list(), &clamp, &draws(&small, 1))
+            .unwrap();
+        let grown = indirect
+            .clamp_with(&host, list.list(), &clamp, &draws(&source, 8192))
+            .unwrap();
+        assert_ne!(grown, first);
+        assert_eq!(indirect.replaced.len(), 1);
+        indirect.close(list.list());
+        assert!(!indirect.readable);
+        ran(&host, &mut list);
+        let spent = indirect.submitting();
+        assert_eq!(spent[0], BUDGET);
+        assert_eq!(spent[3], 4);
+        assert_eq!(indirect.submitting(), [0; 5]);
+        list.reset().unwrap();
+        let kept = indirect
+            .clamp_with(&host, list.list(), &clamp, &draws(&small, 1))
+            .unwrap();
+        assert_eq!(kept, grown);
+        assert!(indirect.replaced.is_empty());
+        indirect.close(list.list());
+        ran(&host, &mut list);
+        assert_eq!(indirect.submitting()[..4], [3, 0, 0, 0]);
+    }
+}

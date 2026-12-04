@@ -5,11 +5,11 @@
 //! then zeroed; a placed resource lies in its heap, which it keeps; a
 //! resource at an address lies in memory the title mapped itself. Both
 //! allocators are the platform's, handed over when the device is made.
-//! The card's side of that memory is not written yet: the first buffer
-//! and the first texture say so.
+//! The card sees a buffer's memory through the copies of title memory,
+//! which it is registered with, and a texture's through its PC copy.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use super::HeapProperties;
+use super::copies::PcSide;
 use super::formats::{BUFFER, ResourceDescription, footprint};
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, S_OK, Table, unwritten_slots};
 
@@ -47,9 +48,6 @@ const COMMON: u32 = 0;
 
 /// Refusals of memory so far, shared by every kind.
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
-
-/// Whether the missing card side of buffers and of textures was said.
-static CARD_SIDE_SAID: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 /// The page pools the title registered: each its first address and pages,
 /// `None` once unregistered; a pool's handle is its index plus 1.
@@ -115,16 +113,6 @@ fn zeroed(allocator: Allocator, size: u64, attributes: u64) -> Option<usize> {
     }
     unsafe { std::ptr::write_bytes(block.cast::<u8>(), 0, length) };
     Some(block.expose_provenance())
-}
-
-/// Says once for each kind, buffers and textures, that the card does not
-/// see the title memory resources lie in yet.
-fn card_side_missing(dimension: u32) {
-    let kind = usize::from(dimension != BUFFER);
-    if !CARD_SIDE_SAID[kind].swap(true, Ordering::Relaxed) {
-        let what = if kind == 0 { "buffers" } else { "textures" };
-        tracing::warn!(target: "d3d12", what, "the card's side of title memory is not written yet: the card does not see the memory this kind of resource lies in");
-    }
 }
 
 /// `D3D12_HEAP_DESC`, 48 bytes.
@@ -212,6 +200,9 @@ pub struct Resource {
     creation_state: u32,
     /// Its clear value: format then four words.
     clear: [u32; 5],
+    /// A texture's PC side: its copy on the card, made at first use;
+    /// unused for a buffer.
+    pc: PcSide,
 }
 
 impl Answers for Resource {
@@ -236,6 +227,16 @@ impl Resource {
         self.clear
     }
 
+    /// Its description.
+    pub fn description(&self) -> &ResourceDescription {
+        &self.description
+    }
+
+    /// A texture's PC side; none for a buffer.
+    pub fn pc_side(&self) -> Option<&PcSide> {
+        (!self.is_buffer()).then_some(&self.pc)
+    }
+
     /// Whether it is a buffer.
     pub fn is_buffer(&self) -> bool {
         self.description.dimension == BUFFER
@@ -249,7 +250,7 @@ impl Resource {
     }
 
     /// The title address its memory starts at.
-    fn address(&self) -> u64 {
+    pub fn address(&self) -> u64 {
         match self.backing {
             Backing::Committed { address, .. } | Backing::At { address } => address as u64,
             Backing::Placed { heap, offset } => {
@@ -319,19 +320,58 @@ pub(crate) static RESOURCE_TABLE: Table = Table({
     slots
 });
 
+/// Whether `address` holds one of Ravana's resource objects: its first
+/// word, read without faulting, is the resources' table. A freed object
+/// whose memory nothing has taken yet still reads as one.
+pub fn is_resource(address: usize) -> bool {
+    let mut first = [0_u8; 8];
+    address != 0
+        && ravana_sys::safe::read(address, &mut first)
+        && usize::try_from(u64::from_le_bytes(first)).ok() == Some(RESOURCE_TABLE.0.as_ptr().addr())
+}
+
+/// The description of the resource object at `address` when it is one of
+/// Ravana's, with its dimension, size, levels and DXGI format; `None`
+/// otherwise.
+///
+/// # Safety
+///
+/// `address` is 0, a live object, or memory that is no object of Ravana's.
+pub unsafe fn description_at(address: usize) -> Option<ResourceDescription> {
+    if !is_resource(address) {
+        return None;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(address);
+    Some(unsafe { Object::<Resource>::state(object) }.description)
+}
+
+/// The title memory of the buffer object at `address` when it is one of
+/// Ravana's: its first address and bytes; `None` for a texture or
+/// anything else.
+///
+/// # Safety
+///
+/// `address` is 0, a live object, or memory that is no object of Ravana's.
+pub unsafe fn buffer_memory_at(address: usize) -> Option<(u64, u64)> {
+    if !is_resource(address) {
+        return None;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(address);
+    unsafe { Object::<Resource>::state(object) }.buffer_memory()
+}
+
 /// A heap's `GetDesc`, which returns a structure: the room for it comes
 /// first and the heap second; written to `out`, and `out` given back.
 ///
 /// # Safety
 ///
 /// `out` is null or room for a description; `this` is a live heap.
-unsafe extern "system" fn heap_description(
-    out: *mut HeapDescription,
-    this: *mut c_void,
-) -> *mut HeapDescription {
+unsafe extern "system" fn heap_description(first: *mut c_void, second: *mut c_void) -> *mut c_void {
+    let (out, this) = object::room_and_object(first, second, &[&HEAP_TABLE], "ID3D12Heap::GetDesc");
     if !out.is_null() {
         let heap = unsafe { Object::<Heap>::state(this) };
-        unsafe { out.write_unaligned(heap.description) };
+        let room = out.cast::<HeapDescription>();
+        unsafe { room.write_unaligned(heap.description) };
     }
     out
 }
@@ -384,14 +424,13 @@ pub unsafe extern "system" fn create_heap(
     unsafe { object::give::<Heap>(Object::boxed(&HEAP_TABLE, heap), iid, out) }
 }
 
-/// A new resource handed to the title as `iid`, the missing card side
-/// said once for its kind.
+/// A new resource handed to the title as `iid`, a buffer registered with
+/// the copies of title memory.
 ///
 /// # Safety
 ///
 /// `iid` is null or an id; `out` is null or room for a pointer.
 unsafe fn make(resource: Resource, iid: *const GUID, out: *mut *mut c_void) -> i32 {
-    card_side_missing(resource.description.dimension);
     let made = Object::boxed(&RESOURCE_TABLE, resource);
     let state = unsafe { Object::<Resource>::state(made) };
     if let Some((address, width)) = state.buffer_memory() {
@@ -453,6 +492,7 @@ unsafe fn committed(
         },
         creation_state: state,
         clear: unsafe { clear_value(clear) },
+        pc: PcSide::default(),
     };
     unsafe { make(resource, iid, out) }
 }
@@ -551,6 +591,7 @@ pub unsafe extern "system" fn create_placed(
         },
         creation_state: state,
         clear: unsafe { clear_value(clear) },
+        pc: PcSide::default(),
     };
     unsafe { make(resource, iid, out) }
 }
@@ -594,6 +635,7 @@ pub unsafe extern "system" fn create_at(
         backing: Backing::At { address },
         creation_state: COMMON,
         clear: unsafe { clear_value(clear) },
+        pc: PcSide::default(),
     };
     unsafe { make(resource, iid, out) }
 }
@@ -629,12 +671,15 @@ extern "system" fn unmap(_this: *mut c_void) {}
 ///
 /// `out` is null or room for a description; `this` is a live resource.
 unsafe extern "system" fn resource_description(
-    out: *mut ResourceDescription,
-    this: *mut c_void,
-) -> *mut ResourceDescription {
+    first: *mut c_void,
+    second: *mut c_void,
+) -> *mut c_void {
+    let (out, this) =
+        object::room_and_object(first, second, &[&RESOURCE_TABLE], "ID3D12Resource::GetDesc");
     if !out.is_null() {
         let resource = unsafe { Object::<Resource>::state(this) };
-        unsafe { out.write_unaligned(resource.description) };
+        let room = out.cast::<ResourceDescription>();
+        unsafe { room.write_unaligned(resource.description) };
     }
     out
 }

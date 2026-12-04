@@ -85,6 +85,101 @@ pub unsafe extern "system" fn allocation_info(
     out
 }
 
+/// The bytes between newer resource descriptions: the plain description
+/// with the sampler-feedback mip region in its tail.
+pub const NEWER_DESCRIPTION: usize = 64;
+
+/// `D3D12_RESOURCE_ALLOCATION_INFO1`: where an item lies among the others,
+/// its alignment and its bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ItemInfo {
+    /// Where it starts.
+    pub offset: u64,
+    /// Its alignment.
+    pub alignment: u64,
+    /// Its bytes.
+    pub size: u64,
+}
+
+/// What `descriptions` take together, as [`together`], with each item's
+/// place: an item with no size, and every one after it, gets
+/// (`u64::MAX`, 0, `u64::MAX`).
+pub fn together_with_items(
+    descriptions: &[ResourceDescription],
+) -> (AllocationInfo, Vec<ItemInfo>) {
+    let mut total = AllocationInfo {
+        size: 0,
+        alignment: LEAST_ALIGNMENT,
+    };
+    let mut items = Vec::with_capacity(descriptions.len());
+    for description in descriptions {
+        let Some((size, alignment)) = footprint(description) else {
+            tracing::warn!(target: "d3d12", format = description.format, dimension = description.dimension, "no size for a resource asked about");
+            let unknown = ItemInfo {
+                offset: u64::MAX,
+                alignment: 0,
+                size: u64::MAX,
+            };
+            items.resize(descriptions.len(), unknown);
+            let whole = AllocationInfo {
+                size: u64::MAX,
+                alignment: 0,
+            };
+            return (whole, items);
+        };
+        let offset = total.size.next_multiple_of(alignment);
+        items.push(ItemInfo {
+            offset,
+            alignment,
+            size,
+        });
+        total.size = offset.saturating_add(size);
+        total.alignment = total.alignment.max(alignment);
+    }
+    (total, items)
+}
+
+/// `GetResourceAllocationInfo2(visible, count, descriptions, items)`,
+/// device slot 0x360: as `GetResourceAllocationInfo` over the newer
+/// descriptions, 64 bytes apart, each item's place written to `items`
+/// when it is not null; the answer's room comes first and the device
+/// second.
+///
+/// # Safety
+///
+/// `descriptions` is null or `count` newer descriptions; `items` is null
+/// or room for `count` items; `out` is null or room for the answer.
+pub unsafe extern "system" fn allocation_info_2(
+    out: *mut AllocationInfo,
+    _device: *mut c_void,
+    _visible: u32,
+    count: u32,
+    descriptions: *const u8,
+    items: *mut ItemInfo,
+) -> *mut AllocationInfo {
+    let listed: Vec<ResourceDescription> = if descriptions.is_null() {
+        Vec::new()
+    } else {
+        (0..usize::try_from(count).unwrap_or(0))
+            .map(|index| {
+                let at = descriptions.wrapping_add(index * NEWER_DESCRIPTION);
+                unsafe { at.cast::<ResourceDescription>().read_unaligned() }
+            })
+            .collect()
+    };
+    let (total, places) = together_with_items(&listed);
+    if !items.is_null() {
+        for (index, place) in places.iter().enumerate() {
+            unsafe { items.wrapping_add(index).write_unaligned(*place) };
+        }
+    }
+    if !out.is_null() {
+        unsafe { out.write_unaligned(total) };
+    }
+    out
+}
+
 /// `D3D12_PLACED_SUBRESOURCE_FOOTPRINT`, 32 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

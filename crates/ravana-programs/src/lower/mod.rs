@@ -55,6 +55,7 @@ mod format_tests;
 mod global;
 #[cfg(test)]
 mod global_tests;
+mod group;
 mod half;
 #[cfg(test)]
 mod half_tests;
@@ -79,6 +80,7 @@ mod lds;
 mod lds_tests;
 pub(crate) mod local;
 mod mesh;
+mod minima;
 mod operand;
 pub mod options;
 mod order;

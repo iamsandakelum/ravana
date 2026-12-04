@@ -10,6 +10,7 @@
 //! point. Threads are told to the title's images as they start, by main's
 //! rule, and as they end; the title's own exit detaches them.
 
+mod allocator;
 mod bind;
 mod changes;
 mod cpu;
@@ -27,8 +28,15 @@ mod watchdog;
 #[cfg(test)]
 mod tests;
 
+/// Where Ravana's own Rust allocations go, spec 02 3.10: mimalloc unless
+/// `RAVANA_ALLOCATOR=system`, kept apart from the process heap the title
+/// uses.
+#[global_allocator]
+static ALLOCATOR: allocator::Chosen = allocator::Chosen;
+
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ravana_core::Console;
@@ -183,6 +191,41 @@ fn install_handlers(home: &Path) {
     });
 }
 
+/// Tells the presenter and the input system of the title's window.
+fn window_made(window: usize) {
+    ravana_graphics::output::present::use_window(window);
+    ravana_input::use_window(window);
+}
+
+/// The frame line's figures for a second of `frames` frames: the title's
+/// draws a frame, counted from its draw calls since the second before.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "draws and frames in a second are far below 2^52"
+)]
+fn figures(frames: u64) -> ravana_graphics::output::meter::Figures {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (draws, _) = ravana_graphics::list::state::called();
+    let since = draws.saturating_sub(LAST.swap(draws, Ordering::Relaxed));
+    let per_frame = if frames == 0 {
+        0.0
+    } else {
+        since as f64 / frames as f64
+    };
+    ravana_graphics::output::meter::Figures {
+        draws: per_frame,
+        ..Default::default()
+    }
+}
+
+/// Tells the logo on the start screen of each press of A the title takes,
+/// which leaves that screen.
+fn left_start_screen(buttons: u32) {
+    if buttons & ravana_input::pad::A != 0 {
+        ravana_graphics::output::start_screen_left();
+    }
+}
+
 /// The folder the prepared executable was started from, where the
 /// launcher prepares the title's libraries too.
 ///
@@ -246,8 +289,11 @@ fn bootstrap() -> Result<u32, String> {
     mount(&game, &home)?;
     install_handlers(&home);
     lifecycle::watch_console();
-    window::on_window(ravana_input::use_window);
+    window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
+    ravana_input::on_press(left_start_screen);
+    ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
+    ravana_graphics::output::meter::set_figures(figures);
     let places = Places {
         game: game.clone(),
         images: images_folder()?,

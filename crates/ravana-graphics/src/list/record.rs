@@ -1,20 +1,26 @@
 //! What a list sets on its PC list as the title records: topology,
 //! viewports, scissors, blend factor, stencil reference and depth bounds
 //! are set on the PC list at once and kept, so a PC list that continues
-//! the title's list after a cut is given them again. Without a PC list
-//! nothing is set or kept.
+//! the title's list after a cut is given them again. Clears of targets
+//! go through views of their textures' copies. Without a PC list nothing
+//! is set or kept.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ravana_core::switches::Text;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
-use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_VIEWPORT,
+};
 
 use super::host::HostList;
 use super::object::{List, ListState};
+use crate::descriptor::record::{DEPTH_TAG, TARGET_TAG};
+use crate::descriptor::write::target_record;
 use crate::object::Object;
+use crate::resource::targets::{DEPTH_WRITE, target_view};
 
 /// The most viewports or scissors a call sets.
 pub const MOST_RECTANGLES: usize = 16;
@@ -294,4 +300,134 @@ pub unsafe extern "system" fn set_depth_bounds(this: *mut c_void, least: f32, mo
             apply_depth_bounds(host, (least, most));
         });
     }
+}
+
+/// Whether a clear naming a handle with no target record was said.
+static CLEAR_SAID: AtomicBool = AtomicBool::new(false);
+
+/// `SetDescriptorHeaps(count, heaps)`, binding only: both heap slots
+/// cleared, then each heap given put in the view or the sampler slot by
+/// its kind; nothing is recorded. Without a PC list nothing is kept.
+///
+/// # Safety
+///
+/// `this` is a live list; `heaps` is null or `count` pointers, each null
+/// or a live descriptor heap.
+pub unsafe extern "system" fn set_heaps(this: *mut c_void, count: u32, heaps: *const *mut c_void) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    if fields.host.is_none() {
+        return;
+    }
+    fields.heaps = [0; 2];
+    if heaps.is_null() {
+        return;
+    }
+    let given = unsafe { std::slice::from_raw_parts(heaps, usize::try_from(count).unwrap_or(0)) };
+    for &heap in given.iter().filter(|heap| !heap.is_null()) {
+        let kind = unsafe { Object::<crate::descriptor::heap::DescriptorHeap>::state(heap) }.kind();
+        if let Some(slot) = fields
+            .heaps
+            .get_mut(usize::try_from(kind).unwrap_or(usize::MAX))
+        {
+            *slot = heap.expose_provenance();
+        }
+    }
+}
+
+/// A clear of a target the title recorded, as a title call, spec 06
+/// 3.14: the record at `handle` with `tag` made into a view of its
+/// texture's copy in its ring, the copy wanted in `state`, or in the
+/// view's own state for none, and `record` given the PC list and the
+/// view. Nothing without a PC list or a copy; a handle with no record of
+/// its kind is said once.
+///
+/// # Safety
+///
+/// `this` is a live list; `handle` is 0 or 40 readable bytes.
+unsafe fn clear(
+    this: *mut c_void,
+    handle: usize,
+    tag: u32,
+    state: Option<u32>,
+    record: impl FnOnce(&HostList, D3D12_CPU_DESCRIPTOR_HANDLE),
+) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let Some(pc) = fields.host.as_mut() else {
+        return;
+    };
+    pc.title_call();
+    let Some(found) = (unsafe { target_record(handle, tag) }) else {
+        if !CLEAR_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", handle = format_args!("{handle:#x}"), "a clear names a handle with no target record: it is left out");
+        }
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(target) = (unsafe { target_view(host, &found) }) else {
+        return;
+    };
+    let Some(copy) = &target.copy else {
+        return;
+    };
+    pc.want(copy, state.unwrap_or(target.state));
+    record(pc, target.at);
+}
+
+/// `ClearRenderTargetView(handle, colour, count, rectangles)`, spec 06
+/// 3.14: the render target's copy cleared through a view of it in the
+/// ring, in the render-target state; nothing for no colour.
+///
+/// # Safety
+///
+/// `this` is a live list; `handle` is 0 or a target slot; `colour` is
+/// null or four floats; `rectangles` is null or `count` rectangles.
+pub unsafe extern "system" fn clear_target(
+    this: *mut c_void,
+    handle: usize,
+    colour: *const [f32; 4],
+    count: u32,
+    rectangles: *const RECT,
+) {
+    if colour.is_null() {
+        return;
+    }
+    let colour = unsafe { colour.read_unaligned() };
+    let rectangles = unsafe { given(rectangles, count) };
+    let rectangles = (!rectangles.is_empty()).then_some(rectangles);
+    let record = |pc: &HostList, at| unsafe {
+        pc.list().ClearRenderTargetView(at, &colour, rectangles);
+    };
+    unsafe { clear(this, handle, TARGET_TAG, None, record) };
+}
+
+/// `ClearDepthStencilView(handle, flags, depth, stencil, count,
+/// rectangles)`, spec 06 3.14: the depth texture's copy cleared through a
+/// view of it in the ring, in the depth-write state, the depth for flag 1
+/// and the stencil for flag 2.
+///
+/// # Safety
+///
+/// `this` is a live list; `handle` is 0 or a target slot; `rectangles` is
+/// null or `count` rectangles.
+pub unsafe extern "system" fn clear_depth(
+    this: *mut c_void,
+    handle: usize,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    count: u32,
+    rectangles: *const RECT,
+) {
+    let rectangles = unsafe { given(rectangles, count) };
+    let rectangles = (!rectangles.is_empty()).then_some(rectangles);
+    let which = D3D12_CLEAR_FLAGS((flags & 3).cast_signed());
+    let record = |pc: &HostList, at| unsafe {
+        pc.list()
+            .ClearDepthStencilView(at, which, depth, stencil, rectangles);
+    };
+    unsafe { clear(this, handle, DEPTH_TAG, Some(DEPTH_WRITE), record) };
 }

@@ -264,9 +264,15 @@ pub(super) struct Attempt<'a> {
     /// The regions of the branches each lane takes its own way, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) regions: OnceCell<Option<Regions>>,
+    /// Whether every thread of the group runs each block alike, made once
+    /// asked for; none where a block leaves by an address in registers.
+    pub(super) group_alike: OnceCell<Option<Vec<bool>>>,
     /// What a lane read after a whole-wave section takes of a lane that
     /// holds a reduction over the wave, by the read's site.
     pub(super) section_reads: FastMap<Site, Form>,
+    /// Whether each whole-wave section, by its start, is a minimum
+    /// waterfall's minimum, once asked.
+    pub(super) minima: FastMap<Site, bool>,
     /// The table entries a `glc` dword load reads a view for writing
     /// through, whose raw accesses for writing are globally coherent.
     pub(super) coherent: Vec<(Base, u32)>,
@@ -389,7 +395,9 @@ impl<'a> Attempt<'a> {
             needs: laid.needs,
             order: laid.order,
             regions: OnceCell::new(),
+            group_alike: OnceCell::new(),
             section_reads: FastMap::default(),
+            minima: FastMap::default(),
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],

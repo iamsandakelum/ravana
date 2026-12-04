@@ -37,6 +37,9 @@ use crate::prepare::{prepare, prepare_form};
 /// The SGPR code of VCC's low dword.
 const VCC_LOW: u32 = 106;
 
+/// The threads of a group of one console wave of 32 lanes.
+const HALF_WAVE: u32 = 32;
+
 /// The SGPR pair a branch saves `EXEC` in.
 const BRANCH_SAVED: u32 = 24;
 
@@ -737,4 +740,102 @@ fn widens_fetches_only_where_every_stuck_program_is() {
     let (made, rung) = laddered(&native, ladder);
     assert!(made.unwrap_err().outside_branch());
     assert_eq!(rung, Rung::Plain);
+}
+
+/// Spec 12 3.7 with pair meetings: the wave OR in a branch the lanes below
+/// `s0` take, skipped on SCC, in a group of two console waves, widened, so
+/// that each console wave's halves meet on their own: every lane below
+/// `s0` of each console wave stores the OR of its console wave's bits
+/// there.
+#[test]
+fn widens_a_wave_or_in_a_branch_of_two_console_waves() {
+    let native = program(&words(&ored_below(true)), THREADS, 0);
+    let ladder = LadderSwitches {
+        local: WaveLocal::Off,
+        wide: WaveWide::Every,
+        deep_skips: false,
+        ..LadderSwitches::default()
+    };
+    let (made, rung) = laddered(&native, ladder);
+    assert_eq!(rung, Rung::Widened);
+    let made = made.unwrap();
+    for below in [1, 10, 33, 40, 64] {
+        for found in stored_by(&made, THREADS, below) {
+            for (thread, got) in (0..THREADS).zip(found) {
+                let lane = thread % WAVE;
+                let expected = if lane < below { ored(below) } else { 0 };
+                assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
+}
+
+/// The words of a branch the lanes below `s0` take, skipped where none is
+/// left, setting SCC to whether `s1` is 7 inside, `EXEC` put back by a move
+/// that leaves SCC as it is, and a branch on SCC after the join storing 2
+/// where taken, else 1.
+fn scc_after_a_branch() -> Vec<u32> {
+    vec![
+        vopc("v_cmp_gt_u32", 0, LANE),
+        sop1("s_and_saveexec_b32", BRANCH_SAVED, VCC_LOW),
+        sopp("s_cbranch_execz", 1),
+        sopc("s_cmp_eq_u32", 1, int(7)),
+        sop1("s_mov_b32", EXEC_LOW, BRANCH_SAVED),
+        sopp("s_cbranch_scc1", 2),
+        vop1("v_mov_b32", RESULTS, int(1)),
+        sopp("s_branch", 1),
+        vop1("v_mov_b32", RESULTS, int(2)),
+        vop1("v_mov_b32", RESULTS + 1, int(0)),
+        vop1("v_mov_b32", RESULTS + 2, int(0)),
+        vop1("v_mov_b32", RESULTS + 3, int(0)),
+    ]
+}
+
+/// Spec 12 8.10.8: `if (t < s0) { SCC = (s1 == 7) }` with a branch on SCC
+/// after the join, in console waves of 32 lanes, is refused as lowered, "a
+/// lane mask read as data"; the ladder widens it at the skip, and every
+/// lane stores, for (lanes inside, s1), (0, 7) 1, (10, 7) 2, (10, 3) 1,
+/// (32, 3) 1 and (32, 7) 2.
+#[test]
+fn widens_an_scc_set_in_a_branch() {
+    let mut native = program(&words(&scc_after_a_branch()), HALF_WAVE, 0);
+    native.wave64 = false;
+    let prepared = prepare(&native).unwrap();
+    let lowered = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: LowerModes::default(),
+    });
+    assert_eq!(
+        lowered.outcome.unwrap_err().reason,
+        "a lane mask read as data"
+    );
+    let (made, rung) = laddered(&native, LadderSwitches::default());
+    assert_eq!(rung, Rung::MaskWidened);
+    let made = made.unwrap();
+    assert_eq!(signed(&made.finished.container), made.finished.container);
+    let output = LowerOutput {
+        finished: made.finished.clone(),
+        user_data: made.user_words.clone(),
+        samplers: made.sampler_words.clone(),
+    };
+    for (below, value, expected) in [(0, 7, 1), (10, 7, 2), (10, 3, 1), (32, 3, 1), (32, 7, 2)] {
+        let mut user_data = [0; 8];
+        user_data[0] = below;
+        user_data[1] = value;
+        for mut gpu in gpus_of_wave(32) {
+            let start = vec![0; 4 * HALF_WAVE as usize];
+            let dwords = ran(&mut gpu, &output, &user_data, &start);
+            for (thread, got) in (0..HALF_WAVE).zip(dwords.chunks(4)) {
+                assert_eq!(
+                    got,
+                    [expected, 0, 0, 0],
+                    "thread {thread}, s0 {below}, s1 {value}"
+                );
+            }
+        }
+    }
 }
