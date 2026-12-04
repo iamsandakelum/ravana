@@ -507,25 +507,58 @@ fn held_by(host: &Host, view: &TitleView) -> Option<Held> {
     };
     match *view {
         TitleView::Constant { address, size } => memory(address, u64::from(size.max(1))),
-        TitleView::Resource { resource, .. } | TitleView::Unordered { resource, .. } => {
-            match unsafe { buffer_memory_at(resource) } {
-                Some((address, width)) => memory(address, width),
-                None => shown_copy(resource).map(Held::Texture),
-            }
-        }
-        TitleView::Placed { resource, view, .. } => {
+        TitleView::Resource {
+            resource,
+            description,
+        } => match unsafe { buffer_memory_at(resource) } {
+            Some((address, width)) => buffer_held(host, address, width, description, false),
+            None => shown_copy(resource).map(Held::Texture),
+        },
+        TitleView::Unordered {
+            resource,
+            description,
+            ..
+        } => match unsafe { buffer_memory_at(resource) } {
+            Some((address, width)) => buffer_held(host, address, width, description, true),
+            None => shown_copy(resource).map(Held::Texture),
+        },
+        TitleView::Placed {
+            unordered,
+            resource,
+            view,
+        } => {
             let address = placed_address(&view);
             if resource[0] == 1 {
-                memory(
-                    address,
-                    u64::from(resource[5]) << 32 | u64::from(resource[4]),
-                )
+                let width = u64::from(resource[5]) << 32 | u64::from(resource[4]);
+                let mut words = [0_u32; 10];
+                words.copy_from_slice(&view[..10]);
+                buffer_held(host, address, width, Some(words), unordered)
             } else {
                 shown_copy(placed_texture(address, &resource)?).map(Held::Texture)
             }
         }
         TitleView::PcSampler(_) | TitleView::ConsoleSampler(_) => None,
     }
+}
+
+/// The copy a buffer view of the `width` bytes of title memory at
+/// `address`, described by `description` or by nothing, reads, which its
+/// slot keeps alive: the one [`buffer_source`] finds for a buffer view's
+/// description, else the copy holding the buffer.
+fn buffer_held(
+    host: &Host,
+    address: u64,
+    width: u64,
+    description: Option<[u32; 10]>,
+    unordered: bool,
+) -> Option<Held> {
+    let copy = match description {
+        Some(words) if words[1] == 1 => {
+            buffer_source(host, address, width, &words, unordered).map(|(copy, _)| copy)
+        }
+        _ => crate::memory::table::find(host, address, width),
+    };
+    copy.map(Held::Memory)
 }
 
 /// The copy views of the title texture at `resource` show now: its copy,
@@ -1447,7 +1480,8 @@ fn placed_buffer_view(
 /// memory at `address`, spec 05 3.14.5 at its plainest: over the copy of
 /// title memory holding them, its first element moved by where the
 /// buffer starts in the copy, a structured view on 16 bytes made raw, and
-/// a shader-resource view's components in their own places; refused,
+/// a shader-resource view's components in their own places, or over an
+/// exact copy of its own bytes as [`buffer_source`] finds; refused,
 /// said once, where the PC would not take the view, and for a view of
 /// another dimension than a buffer.
 fn buffer_view_at(
@@ -1461,16 +1495,10 @@ fn buffer_view_at(
     if words[1] != 1 {
         return false;
     }
-    let Some(copy) = crate::memory::table::find(host, address, width) else {
-        return false;
-    };
-    let (start, length) = copy.range();
-    let Some(offset) = address.checked_sub(start) else {
-        return false;
-    };
-    let Some(view) = placed_in_copy(BufferView::of(words, unordered), offset, length) else {
+    let Some((copy, view)) = buffer_source(host, address, width, words, unordered) else {
         if !BUFFER_REFUSED_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", format = words[0], unordered, "a buffer view the PC would not take is left null");
+            let asked = BufferView::of(words, unordered);
+            tracing::warn!(target: "d3d12", format = words[0], unordered, first = asked.first, count = asked.count, stride = asked.stride, raw = asked.raw, "a buffer view the PC would not take is left null");
         }
         return false;
     };
@@ -1487,6 +1515,36 @@ fn buffer_view_at(
         unsafe { device.CreateShaderResourceView(buffer, Some(&raw const description), at) };
     }
     true
+}
+
+/// The copy a buffer view of the `width` bytes of title memory at
+/// `address`, described by `words`, reads, and the view over it, spec 05
+/// 3.14.5 and spec 01 3.5: the copy holding the buffer when the view fits
+/// it there; else, for a shader-resource view, an exact copy of the view's
+/// own bytes, the view counted from its first; none where neither fits.
+pub fn buffer_source(
+    host: &Host,
+    address: u64,
+    width: u64,
+    words: &[u32; 10],
+    unordered: bool,
+) -> Option<(Arc<crate::memory::copy::Copy>, BufferView)> {
+    let copy = crate::memory::table::find(host, address, width)?;
+    let (start, length) = copy.range();
+    let offset = address.checked_sub(start)?;
+    let view = BufferView::of(words, unordered);
+    if let Some(placed) = placed_in_copy(view, offset, length) {
+        return Some((copy, placed));
+    }
+    if unordered {
+        return None;
+    }
+    let element = view.element();
+    let begin = address.checked_add(view.first.checked_mul(element)?)?;
+    let bytes = u64::from(view.count).checked_mul(element)?;
+    let exact = crate::memory::exact::get_or_make(host, begin, bytes)?;
+    let placed = placed_in_copy(BufferView { first: 0, ..view }, 0, bytes)?;
+    Some((exact, placed))
 }
 
 /// A constant view of `size` bytes at title `address`, spec 05 3.14.2:

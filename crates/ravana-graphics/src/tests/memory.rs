@@ -459,3 +459,54 @@ fn idle_windows_go() {
     sweep_windows(later, 1_000, 1_000);
     drop(memory);
 }
+
+/// Spec 01 3.5's limits on exact copies: some bytes, at most 64 MiB, from
+/// a dword.
+#[test]
+fn exact_copy_limits() {
+    use crate::memory::exact::{MOST, fits};
+    assert!(fits(0x1000, 16));
+    assert!(fits(0x1004, MOST));
+    assert!(!fits(0x1000, 0));
+    assert!(!fits(0x1000, MOST + 1));
+    assert!(!fits(0x1002, 16));
+}
+
+/// On the card, spec 01 3.5: a shader-resource view of four 16-byte
+/// texels starting 8 bytes into a buffer object of title memory starts on
+/// no element of the object's copy, so it reads an exact copy of its own
+/// 64 bytes, counted from its first; bringing the object's memory up to
+/// date brings the title's bytes into the exact copy too. An unordered
+/// view of the same bytes is still refused.
+#[test]
+fn views_off_their_elements_read_exact_copies() {
+    use crate::descriptor::pc::buffer_source;
+    use crate::memory::exact::refresh_within;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut memory = vec![0_u8; 256 << 10];
+    let base = u64::try_from(memory.as_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0020_usize;
+    register(base, 256 << 10, object);
+    let texels: Vec<u8> = (0..64_u8)
+        .map(|at| at.wrapping_mul(3).wrapping_add(1))
+        .collect();
+    memory[8..72].copy_from_slice(&texels);
+    let read: [u32; 10] = [2, 1, 0x1688, 0, 0, 0, 4, 0, 0, 0];
+    let written: [u32; 10] = [2, 1, 0, 0, 4, 0, 0, 0, 0, 0];
+    let (exact, view) = buffer_source(host, base + 8, 64, &read, false).unwrap();
+    assert_eq!(exact.range(), (base + 8, 64));
+    assert_eq!((view.first, view.count), (0, 4));
+    assert!(buffer_source(host, base + 8, 64, &written, true).is_none());
+    assert!(refresh_within(base, base + (256 << 10)) >= 64);
+    let landed = std::ptr::with_exposed_provenance::<u8>(exact.buffer().cpu);
+    let landed = unsafe { std::slice::from_raw_parts(landed, 64) };
+    assert_eq!(landed, &texels[..]);
+    drop(exact);
+    unregister(base, object);
+    drop(memory);
+}
