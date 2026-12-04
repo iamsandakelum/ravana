@@ -124,6 +124,31 @@ impl Layer {
         }
     }
 
+    /// The situation in words, as `ravana controls` names its keys: on
+    /// foot, aiming and so on; the layer of a situation Ravana cannot read
+    /// is unsure.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::OnFoot => "on foot",
+            Self::Aiming => "aiming",
+            Self::Passenger => "passenger",
+            Self::Driving => "driving",
+            Self::Bicycle => "bicycle",
+            Self::Aircraft => "aircraft",
+            Self::Swimming => "swimming",
+            Self::Parachute => "parachute",
+            Self::Melee => "melee",
+            Self::Unknown => "unsure",
+            Self::Wheel => "wheel",
+            Self::Phone => "phone",
+            Self::Menu => "menu",
+            Self::Map => "map",
+            Self::TextEntry => "typing",
+            Self::Overlay => "overlay",
+        }
+    }
+
     /// The layer `name` names.
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
@@ -416,13 +441,25 @@ mod tests {
     use crate::action::{Control, Side, Target};
     use crate::layout::Layout;
 
-    /// Layers name themselves; stacks index themselves.
+    /// Layers name themselves, in words too, each apart from the others,
+    /// lower case and short enough for a row's name; stacks index
+    /// themselves.
     #[test]
     fn names_and_indices() {
         for (index, layer) in LAYERS.iter().enumerate() {
             assert_eq!(layer.index(), index);
             assert_eq!(Layer::named(layer.name()), Some(*layer));
+            let words = layer.words();
+            assert!(words.chars().count() <= 11, "{words}");
+            assert_eq!(words, words.to_lowercase());
+            assert_eq!(
+                LAYERS.iter().filter(|other| other.words() == words).count(),
+                1,
+                "{words}"
+            );
         }
+        assert_eq!(Layer::OnFoot.words(), "on foot");
+        assert_eq!(Layer::Unknown.words(), "unsure");
         let all = Stack::all();
         assert_eq!(all.len(), STACKS);
         for (index, stack) in all.iter().enumerate() {

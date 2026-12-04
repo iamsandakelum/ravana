@@ -23,6 +23,17 @@ const INDENT: usize = 2;
 /// The columns a console is taken to have when it does not say.
 const COLUMNS: usize = 80;
 
+/// A line under a row's text: its pieces, and a detail quietly on their
+/// right, which goes right-aligned on a line of its own when it does not
+/// fit beside them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Under {
+    /// Its pieces.
+    pub text: Vec<Piece>,
+    /// Its detail; empty for none.
+    pub detail: String,
+}
+
 /// A row of a sheet.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
@@ -38,7 +49,7 @@ pub enum Row {
         /// Its text.
         text: Vec<Piece>,
         /// Lines under its text.
-        more: Vec<Vec<Piece>>,
+        more: Vec<Under>,
     },
     /// A mark, a field of five columns, such as a count or a clock, text,
     /// a detail on the right, and lines under the text.
@@ -52,7 +63,7 @@ pub enum Row {
         /// Its detail.
         detail: String,
         /// Lines under its text.
-        more: Vec<Vec<Piece>>,
+        more: Vec<Under>,
     },
     /// A mark, text and a detail on the right, such as a file and its
     /// size.
@@ -120,9 +131,21 @@ impl Row {
     /// The row with `lines` added under its text; item rows and free
     /// pieces take none.
     #[must_use]
-    pub fn more(mut self, lines: Vec<Vec<Piece>>) -> Self {
+    pub fn more(self, lines: Vec<Vec<Piece>>) -> Self {
+        lines
+            .into_iter()
+            .fold(self, |row, text| row.under(text, ""))
+    }
+
+    /// The row with a line of `text` added under its text, `detail`
+    /// quietly on its right; item rows and free pieces take none.
+    #[must_use]
+    pub fn under(mut self, text: Vec<Piece>, detail: &str) -> Self {
         match &mut self {
-            Self::Status { more, .. } | Self::Timed { more, .. } => more.extend(lines),
+            Self::Status { more, .. } | Self::Timed { more, .. } => more.push(Under {
+                text,
+                detail: detail.to_owned(),
+            }),
             Self::Item { .. } | Self::Text(_) => {}
         }
         self
@@ -446,7 +469,7 @@ fn status_lines(
     name: &str,
     bar: Option<(f64, Tone)>,
     text: &[Piece],
-    more: &[Vec<Piece>],
+    more: &[Under],
     inner: usize,
     palette: &Palette,
 ) -> Vec<String> {
@@ -497,7 +520,7 @@ fn beside(
     indent: usize,
     text: &str,
     detail: &str,
-    more: &[Vec<Piece>],
+    more: &[Under],
     inner: usize,
     palette: &Palette,
     first: &dyn Fn(&str, &str) -> String,
@@ -550,34 +573,52 @@ fn own_line(detail: &str, inner: usize, palette: &Palette) -> Vec<String> {
 }
 
 /// Each of `more` wrapped `indent` columns in, every line `inner` columns
-/// wide.
-fn under(more: &[Vec<Piece>], indent: usize, inner: usize, palette: &Palette) -> Vec<String> {
+/// wide, its detail quietly on the right of its last line, or right-aligned
+/// on a line of its own when it does not fit there.
+fn under(more: &[Under], indent: usize, inner: usize, palette: &Palette) -> Vec<String> {
     let indent = indent.min(inner.saturating_sub(1));
     let room = inner - indent;
-    more.iter()
-        .flat_map(|line| panel::wrap_pieces(line, room, room))
-        .map(|line| format!("{}{}", " ".repeat(indent), panel::fit(&line, room, palette)))
-        .collect()
+    let mut lines = Vec::new();
+    for Under { text, detail } in more {
+        let wrapped = panel::wrap_pieces(text, room, room);
+        let last = wrapped.len() - 1;
+        let width = detail.chars().count();
+        let fits = detail.is_empty()
+            || (panel::pieces_width(&wrapped[last]) + 1 + width <= room && width + 2 <= room);
+        for (index, line) in wrapped.iter().enumerate() {
+            let here = if index == last && fits { detail } else { "" };
+            lines.push(format!(
+                "{}{}",
+                " ".repeat(indent),
+                panel::spread(line, &[(Tone::Quiet, here.to_owned())], room, palette)
+            ));
+        }
+        if !fits {
+            lines.extend(own_line(detail, inner, palette));
+        }
+    }
+    lines
 }
 
 /// The lines of a row too narrow for text beside its head, each `inner`
-/// columns wide: `head` on a line of its own, then `text`, `detail` and
-/// each of `more` wrapped under it, set in where there is room.
+/// columns wide: `head` on a line of its own, then `text` with `detail` on
+/// its right and each of `more` wrapped under it, set in where there is
+/// room.
 fn stacked(
     head: String,
     text: &[Piece],
     detail: &str,
-    more: &[Vec<Piece>],
+    more: &[Under],
     inner: usize,
     palette: &Palette,
 ) -> Vec<String> {
     let indent = if inner > 2 * INDENT { INDENT } else { 0 };
-    let mut parts: Vec<Vec<Piece>> = Vec::new();
-    if panel::pieces_width(text) > 0 {
-        parts.push(text.to_vec());
-    }
-    if !detail.is_empty() {
-        parts.push(vec![(Tone::Quiet, detail.to_owned())]);
+    let mut parts: Vec<Under> = Vec::new();
+    if panel::pieces_width(text) > 0 || !detail.is_empty() {
+        parts.push(Under {
+            text: text.to_vec(),
+            detail: detail.to_owned(),
+        });
     }
     parts.extend(more.iter().cloned());
     let mut lines = vec![head];
@@ -586,9 +627,10 @@ fn stacked(
 }
 
 /// The plain lines of `row`: the row on one line without a graphic, then
-/// each line under it on its own, set in under the row's text.
+/// each line under it on its own with its detail, set in under the row's
+/// text.
 fn row_text(row: &Row) -> Vec<String> {
-    let (line, indent, more): (String, usize, &[Vec<Piece>]) = match row {
+    let (line, indent, more): (String, usize, &[Under]) = match row {
         Row::Status {
             mark,
             name,
@@ -622,10 +664,12 @@ fn row_text(row: &Row) -> Vec<String> {
         Row::Text(pieces) => (text_of(pieces), 0, &[]),
     };
     std::iter::once(trimmed(&line))
-        .chain(
-            more.iter()
-                .map(|line| trimmed(&format!("{}{}", " ".repeat(indent), text_of(line)))),
-        )
+        .chain(more.iter().map(|line| {
+            trimmed(&with_detail(
+                format!("{}{}", " ".repeat(indent), text_of(&line.text)),
+                &line.detail,
+            ))
+        }))
         .collect()
 }
 
@@ -640,7 +684,7 @@ fn with_detail(mut line: String, detail: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Row, Sheet};
+    use super::{Row, Sheet, Under};
     use crate::panel::{
         BRAND, COLOURED, Glyphs, Mark, NAME, PLAIN, Palette, Piece, Surface, Tone, frame_width,
         square_glyph, stray_glyphs, visible_width,
@@ -704,6 +748,30 @@ mod tests {
                 Tone::Quiet,
                 "ravana get bcpack FILE imports them",
             )]]),
+            Row::status(
+                Mark::Info,
+                "on foot",
+                vec![
+                    piece(Tone::Plain, "32 actions"),
+                    dot(),
+                    piece(Tone::Plain, "1 changed"),
+                    dot(),
+                    piece(Tone::Quiet, "[controls.on_foot]"),
+                ],
+            )
+            .more(vec![vec![piece(Tone::Plain, "view              V (View)")]])
+            .under(changed_jump(), "changed"),
+        ]
+    }
+
+    /// A line under a row with keys and the quiet controls they press.
+    fn changed_jump() -> Vec<Piece> {
+        vec![
+            piece(Tone::Plain, "jump              Space"),
+            piece(Tone::Quiet, " (X)"),
+            dot(),
+            piece(Tone::Plain, "Mouse4"),
+            piece(Tone::Quiet, " (X)"),
         ]
     }
 
@@ -828,7 +896,7 @@ mod tests {
             add(value);
         }
         for row in sheet.blocks.iter().flatten() {
-            let more: &[Vec<Piece>] = match row {
+            let more: &[Under] = match row {
                 Row::Status { text, more, .. } => {
                     add(text);
                     more.as_slice()
@@ -853,7 +921,8 @@ mod tests {
                 }
             };
             for line in more {
-                add(line);
+                add(&line.text);
+                add(&[(Tone::Quiet, line.detail.clone())]);
             }
         }
         for columns in 40..=300 {
@@ -985,6 +1054,41 @@ mod tests {
         assert_eq!(
             drawn[0],
             format!("{BRAND} - doctor - 1.0.2.1 - Xbox Series X")
+        );
+    }
+
+    /// A line under a row keeps its detail quietly on its right, under the
+    /// row's text; where the two do not fit on one line the detail goes
+    /// right-aligned on a line of its own, and the lines for scripts keep
+    /// it after two spaces.
+    #[test]
+    fn details_under_rows() {
+        let sheet = Sheet::new("controls").block(vec![
+            Row::status(
+                Mark::Info,
+                "on foot",
+                vec![piece(Tone::Plain, "32 actions")],
+            )
+            .under(changed_jump(), "changed"),
+        ]);
+        let framed = sheet.framed(81, &PLAIN);
+        assert_eq!(
+            framed[4],
+            "│               jump              Space (X) · Mouse4 (X)               changed │"
+        );
+        let narrow = sheet.framed(65, &COLOURED);
+        let shown: Vec<String> = narrow.iter().map(|line| visible(line)).collect();
+        assert!(
+            shown.contains(&format!("│ {:>60} │", "changed")),
+            "{shown:#?}"
+        );
+        assert!(narrow.iter().any(|line| line.contains("\x1b[90mchanged")));
+        assert!(sheet.lines().contains(&String::from(
+            "              jump              Space (X) · Mouse4 (X)  changed"
+        )));
+        assert_eq!(
+            Row::item(Mark::Done, "a", "b").under(changed_jump(), "changed"),
+            Row::item(Mark::Done, "a", "b")
         );
     }
 
