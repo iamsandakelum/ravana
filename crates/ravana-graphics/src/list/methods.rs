@@ -5,6 +5,10 @@
 //! with the host lists they record into; until then they stay unwritten.
 
 use super::barrier::{barrier_groups, resource_barrier, sync};
+use super::copy::{
+    copy_buffer_region, copy_memory, copy_resource, copy_resource_x, copy_texture_region,
+    copy_texture_region_x,
+};
 use super::object::{
     Allocator, List, QueryHeap, allocate, close, driver_hint, get_type, nothing, reset, wait_32,
     wait_64, write_32, write_64,
@@ -44,6 +48,12 @@ pub mod slot {
     pub const DRAW_INDEXED: usize = 13;
     /// `Dispatch`.
     pub const DISPATCH: usize = 14;
+    /// `CopyBufferRegion`.
+    pub const COPY_BUFFER_REGION: usize = 15;
+    /// `CopyTextureRegion`.
+    pub const COPY_TEXTURE_REGION: usize = 16;
+    /// `CopyResource`.
+    pub const COPY_RESOURCE: usize = 17;
     /// `IASetPrimitiveTopology`.
     pub const TOPOLOGY: usize = 20;
     /// `RSSetViewports`.
@@ -124,6 +134,12 @@ pub mod slot {
     pub const WAIT_32: usize = 71;
     /// `Wait64BitValueX`.
     pub const WAIT_64: usize = 72;
+    /// `CopyMemoryToMemoryX`.
+    pub const COPY_MEMORY_X: usize = 60;
+    /// `CopyTextureRegionX`.
+    pub const COPY_TEXTURE_REGION_X: usize = 83;
+    /// `CopyResourceX`.
+    pub const COPY_RESOURCE_X: usize = 84;
 }
 
 /// The methods only the newer layout has, at their slots there.
@@ -190,6 +206,12 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::DRAW] = crate::draw::run::draw_instanced as *const ();
     slots[slot::DRAW_INDEXED] = crate::draw::run::draw_indexed as *const ();
     slots[slot::DISPATCH] = crate::draw::run::dispatch as *const ();
+    slots[slot::COPY_BUFFER_REGION] = copy_buffer_region as *const ();
+    slots[slot::COPY_TEXTURE_REGION] = copy_texture_region as *const ();
+    slots[slot::COPY_RESOURCE] = copy_resource as *const ();
+    slots[in_layout(slot::COPY_MEMORY_X, newer)] = copy_memory as *const ();
+    slots[in_layout(slot::COPY_TEXTURE_REGION_X, newer)] = copy_texture_region_x as *const ();
+    slots[in_layout(slot::COPY_RESOURCE_X, newer)] = copy_resource_x as *const ();
     slots[slot::SET_PIPELINE] = set_pipeline as *const ();
     slots[slot::COMPUTE_TABLE] = set_compute_table as *const ();
     slots[slot::GRAPHICS_TABLE] = set_graphics_table as *const ();
