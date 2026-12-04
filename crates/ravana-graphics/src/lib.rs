@@ -17,6 +17,7 @@ pub mod dxgi;
 pub mod error;
 pub mod failure;
 pub mod features;
+pub mod fence;
 pub mod host;
 pub mod object;
 pub mod queue;

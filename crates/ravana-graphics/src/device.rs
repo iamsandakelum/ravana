@@ -77,6 +77,7 @@ static TABLE: Table = Table({
     slots[7] = node_count as *const ();
     slots[8] = crate::queue::create as *const ();
     slots[13] = crate::features::check as *const ();
+    slots[36] = crate::fence::create as *const ();
     slots[37] = removed_reason as *const ();
     slots[48] = crate::queue::create_x as *const ();
     slots[57] = refuse_graphics as *const ();

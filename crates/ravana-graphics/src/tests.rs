@@ -4,6 +4,7 @@
 mod device;
 mod dxgi;
 mod features;
+mod fence;
 mod host;
 mod line;
 mod object;

@@ -8,6 +8,8 @@
 //! its work.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandQueue, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable,
@@ -18,8 +20,11 @@ use crate::object::{
     self, Answers, E_INVALIDARG, Kind, Object, S_OK, SLOTS, Table, unwritten_slots,
 };
 
+pub mod fallback;
 pub mod line;
 pub mod registry;
+
+use fallback::Held;
 
 /// Ticks a second of the times the queues' work writes: 100 MHz.
 pub const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
@@ -109,6 +114,8 @@ pub struct Queue {
     list_type: u32,
     /// Its description in the PC's form.
     description: Description,
+    /// What it holds while a wait of its stands, in order.
+    held: Mutex<Vec<Held>>,
 }
 
 impl Answers for Queue {
@@ -122,9 +129,12 @@ impl Answers for Queue {
 }
 
 impl Drop for Queue {
-    /// Forgets the queue's kind once it is let go.
+    /// Takes the queue out of the waiting set and forgets its kind once it
+    /// is let go; what it still holds is dropped, signals never set.
     fn drop(&mut self) {
-        registry::forget(Object::<Self>::address_of(self));
+        let address = Object::<Self>::address_of(self);
+        fallback::remove(address);
+        registry::forget(address);
     }
 }
 
@@ -140,7 +150,10 @@ const fn table(newer: bool) -> [*const (); SLOTS] {
     slots[slot::BEGIN_EVENT] = nothing as *const ();
     slots[slot::END_EVENT] = nothing as *const ();
     slots[in_layout(slot::TIMESTAMP_FREQUENCY, newer)] = timestamp_frequency as *const ();
+    slots[in_layout(slot::SIGNAL, newer)] = signal as *const ();
+    slots[in_layout(slot::WAIT, newer)] = wait as *const ();
     slots[in_layout(slot::GET_DESC, newer)] = description as *const ();
+    slots[in_layout(slot::SIGNAL_2, newer)] = signal_2 as *const ();
     slots
 }
 
@@ -177,6 +190,7 @@ pub unsafe fn make(
     let queue = Queue {
         list_type: description.list_type,
         description,
+        held: Mutex::new(Vec::new()),
     };
     let made = Object::boxed(table, queue);
     let result = unsafe { object::give::<Queue>(made, iid, out) };
@@ -266,4 +280,83 @@ unsafe extern "system" fn description(
         unsafe { out.write_unaligned(queue.description) };
     }
     out
+}
+
+/// Waits the queues were given that were logged so far.
+static WAITS_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// How many waits are logged.
+const WAITS_TOLD: u32 = 8;
+
+/// `Signal(fence, value)`: held behind what the queue holds, else the
+/// fence set now and the queues let release what they hold.
+///
+/// # Safety
+///
+/// `this` is a live queue; `fence` is null or a live fence.
+unsafe extern "system" fn signal(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+    if fence.is_null() {
+        return E_INVALIDARG;
+    }
+    let queue = unsafe { Object::<Queue>::state(this) };
+    {
+        let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if !held.is_empty() {
+            held.push(unsafe { fallback::signal(fence, value) });
+            return S_OK;
+        }
+    }
+    unsafe { crate::fence::set(fence, value) };
+    fallback::release(false);
+    S_OK
+}
+
+/// `Signal2X(fence, value, bottom sync, top sync)`: as `Signal`, the
+/// console's sync settings left aside.
+///
+/// # Safety
+///
+/// As [`signal`].
+unsafe extern "system" fn signal_2(
+    this: *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+    _bottom: u32,
+    _top: u32,
+) -> i32 {
+    unsafe { signal(this, fence, value) }
+}
+
+/// `Wait(fence, value)`: on the console a queue runs nothing it is given
+/// until the fence reaches the value, which is how the title orders work
+/// between its queues. A queue holding anything, or a fence below the
+/// value, holds the wait, unless waits are not honoured; a wait for a
+/// value reached, with nothing held, is nothing.
+///
+/// # Safety
+///
+/// `this` is a live queue; `fence` is null or a live fence.
+unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+    if fence.is_null() {
+        return E_INVALIDARG;
+    }
+    let queue = unsafe { Object::<Queue>::state(this) };
+    let reached = unsafe { crate::fence::value(fence) };
+    let honoured = fallback::waits_honoured();
+    let behind = {
+        let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let behind = !held.is_empty() || reached < value;
+        if behind && honoured {
+            held.push(unsafe { fallback::wait(fence, value) });
+        }
+        behind
+    };
+    if behind && WAITS_LOGGED.fetch_add(1, Ordering::Relaxed) < WAITS_TOLD {
+        tracing::debug!(target: "d3d12", queue = format_args!("{:#x}", this.addr()), value, reached, "a queue holds its work behind a wait");
+    }
+    if behind && honoured {
+        fallback::add(this.addr());
+        fallback::release(false);
+    }
+    S_OK
 }
