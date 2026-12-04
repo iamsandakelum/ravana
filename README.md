@@ -103,10 +103,10 @@ game's own code on your PC.
 >
 > A new runtime is being built to play the story at a steady 30 frames per second,
 > with less memory and no stutter. It already runs the game through a five-minute
-> test at the game's own 30 frames per second without a crash, but it draws
-> nothing on screen yet: the window stays black until the game's drawing runs on
-> the graphics card, which is the work in progress now. [Status](#status) lists
-> exactly what works.
+> test at the game's own 30 frames per second without a crash, but it shows
+> nothing on screen yet: the window stays black until the last parts of the
+> game's drawing on the graphics card are written, which is the work in progress
+> now. [Status](#status) lists exactly what works.
 
 > [!NOTE]
 > Ravana contains no game files and never will. You need your own legally
@@ -769,11 +769,13 @@ work, but only NVIDIA cards are tested so far.
 That is the goal, and it is not there yet: the world, which now loads, still
 draws with visible faults. Ravana runs the game's own rendering, including the
 console's own upscaler, at the Series X settings, or the Series S settings if
-you choose them. Two things change the look today, both on by default:
-Ravana's logo on the start screen (`RAVANA_LOGO=0` leaves it out), and an
-estimate of the light the game's rays would find (`dark_areas = 0` in
-`[graphics]` turns it off). Anything else that changes the look, such as DLSS,
-will be your choice and off by default.
+you choose them. Three things change the look today, all on by default:
+Ravana's logo on the start screen (`RAVANA_LOGO=0` leaves it out), an estimate
+of the light the game's rays would find (`dark_areas = 0` in `[graphics]`
+turns it off), and, on cards under 12 GB, textures brought in as there is
+room, so one can look blurred or grey for a moment (`texture_detail` in
+`[graphics]` sets it). Anything else that changes the look, such as DLSS, will
+be your choice and off by default.
 </details>
 
 <details>
@@ -804,10 +806,12 @@ nothing else to keep track of.
 
 Ravana contains no files, artwork or programs from the game, the console or
 its platform. To work with the game it holds a few facts about the supported
-build: where it keeps some values, which button does what, and the bytes of
-the few places it changes, checked before it changes them. It is not
-affiliated with any of their makers. You are responsible for using your own
-legally obtained copy.
+build: how to recognise it (its ID, its version and its program's hash) and
+its start screen; where it keeps some values and what a few of its stops
+mean; which button does what; the names or digests of a few of its files,
+screens, shaders and icons; and the bytes of the few places it changes,
+checked before it changes them. It is not affiliated with any of their
+makers. You are responsible for using your own legally obtained copy.
 </details>
 
 ## Troubleshooting
@@ -901,7 +905,7 @@ its place.
 **The new runtime** *(in progress)*
 
 Built to play the story at a steady 30 frames per second, with less memory and
-no stutter. `ravana run` does not use it yet.
+no stutter. `ravana run` does not use it by default yet.
 
 - [x] **Console services**: memory, drives and files, DirectStorage, sound, the game runtime's services, the window and the network guard
   - [x] The game runs on them through a five-minute test without a crash, its frame loop at 30 frames per second
@@ -916,7 +920,7 @@ no stutter. `ravana run` does not use it yet.
   - [x] Texture copies on the card, with the game's clears and barriers
   - [x] Pipelines built by background workers
   - [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
-  - [ ] The game's draws on the card: draws, dispatches and copy commands are in; memory read by address and the passes that bind resources by index are being written (in progress)
+  - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
 
 **The program and its screens**
 - [x] PC and dump check (`ravana doctor`)
@@ -927,8 +931,8 @@ no stutter. `ravana run` does not use it yet.
 - [x] Single-file build (`cargo xtask dist`)
 - [x] Optional downloads with signature and hash checks (`ravana get`)
 - [ ] Every screen of `ravana.exe` in the live panel's look
-  - [x] `ravana doctor`, `ravana paths`, `ravana controls` and the error screens
-  - [ ] `ravana get`, the warm-up panel, the run's log view (<kbd>L</kbd> switches between warnings only and every line), `ravana census`, `ravana shaders` and the help (in progress)
+  - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get` and the error screens
+  - [ ] The warm-up panel, the run's log view (<kbd>L</kbd> switches between warnings only and every line), `ravana census`, `ravana shaders` and the help (in progress)
 - [ ] A launch screen when you double-click `ravana.exe`, with Ravana's settings and your saves (in progress)
 
 **What comes after**
@@ -1108,7 +1112,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-hle` | Console system services and the game runtime's services, for the first runtime | Working into the story |
 | `crates/ravana-gpu` | The first runtime's console Direct3D 12: the game's memory on the card, views, textures, command lists, pipelines, presentation | Working: menus at 30 frames per second; the story at a few frames a minute to a frame or two a second |
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; the first runtime's translator, writing PC programs as DXIL | Translates every program |
-| `crates/ravana-runtime` | The new runtime's library inside the game's process: binds the game's imports, loads its libraries and starts it | Runs the game; not used by `ravana run` yet |
+| `crates/ravana-runtime` | The new runtime's library inside the game's process: binds the game's imports, loads its libraries and starts it | Runs the game; not used by `ravana run` by default yet |
 | `crates/ravana-platform` | The new runtime's console services: memory manager, drives and files, DirectStorage, sound, the game runtime's services, window, network guard | Runs the game through a five-minute test at 30 frames per second |
 | `crates/ravana-graphics` | The new runtime's console Direct3D 12 on the PC's: copies of the game's memory, descriptors, lists and draws, textures, pipelines, the picture | Being built; nothing on screen yet |
 | `crates/ravana-programs` | The new shader translator: console GPU programs lowered from 64-lane to 32-lane waves and written as DXIL | 25,682 of 25,694 programs |
