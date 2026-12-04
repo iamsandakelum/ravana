@@ -29,6 +29,7 @@ pub mod output;
 pub mod pacing;
 pub mod pipeline;
 pub mod queue;
+pub mod removal;
 pub mod residency;
 pub mod resource;
 pub mod video;

@@ -138,6 +138,12 @@ pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
     let length = entry.end - key.0;
     let size = length.div_ceil(super::copy::PAGE) * super::copy::PAGE;
     let buffer = factory::make(host, Kind::Shared, size)?;
+    crate::removal::name(&buffer.resource, || {
+        format!(
+            "copy of the title's buffer object at {:#x}, {length} bytes",
+            key.0
+        )
+    });
     let copy = made(host, key.0, length, buffer, false);
     if size >= 16 << 20 {
         tracing::info!(target: "d3d12", start = format_args!("{:#x}", key.0), length, "a copy of a buffer object");
@@ -177,6 +183,9 @@ fn window(host: &Host, address: u64, end: u64) -> Option<Arc<Copy>> {
         return Some(Arc::clone(copy));
     }
     let buffer = factory::make(host, Kind::Shared, key.1)?;
+    crate::removal::name(&buffer.resource, || {
+        format!("window on title memory at {:#x}, {} bytes", key.0, key.1)
+    });
     let copy = made(host, key.0, key.1, buffer, true);
     windows.insert(key, Arc::clone(&copy));
     Some(copy)
