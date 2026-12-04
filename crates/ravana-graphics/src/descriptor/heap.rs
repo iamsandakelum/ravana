@@ -4,12 +4,13 @@
 //! views or samplers are in a registry the writers of descriptors look
 //! them up in; their card side is made the first time something asks for
 //! it, slots written before then waiting for it in the heap's pending
-//! list and slots written after made on the card at once.
+//! list and slots written after made on the card at once. What the title
+//! writes into a placed one as bytes, with no call, rounds follow at each
+//! submission (`round`).
 
 use std::alloc::Layout;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12DescriptorHeap, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable,
@@ -17,6 +18,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use super::pc::{self, PcHeap};
+use super::round::Seen;
 use super::{SAMPLERS, VIEWS, increment};
 use crate::object::{
     self, Answers, E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, Table, unwritten_slots,
@@ -31,9 +33,6 @@ const SHADER_VISIBLE: u32 = 1;
 /// The shader-visible heaps of views or samplers: start, end and the heap
 /// object.
 static REGISTRY: RwLock<Vec<(usize, usize, usize)>> = RwLock::new(Vec::new());
-
-/// Whether a placed shader-visible heap was said.
-static UNWATCHED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Slots written before the heap's card side exists, each once.
 #[derive(Debug, Default)]
@@ -78,6 +77,8 @@ pub struct DescriptorHeap {
     /// Its card side once asked for: the PC heap, or none when the host
     /// refused it.
     card: OnceLock<Option<Arc<PcHeap>>>,
+    /// What rounds keep of it.
+    seen: Mutex<Seen>,
 }
 
 impl Answers for DescriptorHeap {
@@ -127,6 +128,21 @@ impl DescriptorHeap {
         }
         let offset = usize::try_from(u64::from(slot) * u64::from(self.increment())).ok()?;
         self.start.checked_add(offset)
+    }
+
+    /// Whether it lies at the title's placement address.
+    pub const fn placed(&self) -> bool {
+        self.own.is_none()
+    }
+
+    /// Its card side when it was made, without making it.
+    pub fn made_card_side(&self) -> Option<Arc<PcHeap>> {
+        self.card.get().cloned().flatten()
+    }
+
+    /// What rounds keep of it, locked.
+    pub fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The slots written before its card side exists, in order.
@@ -299,9 +315,6 @@ pub unsafe extern "system" fn create(
         (memory.expose_provenance(), Some(layout))
     };
     let visible = words[2] & SHADER_VISIBLE != 0 && matches!(words[0], VIEWS | SAMPLERS);
-    if placed && visible && !UNWATCHED_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "the title's own writes into a placed shader-visible descriptor heap are not watched yet");
-    }
     let heap = DescriptorHeap {
         description: words,
         start,
@@ -309,6 +322,7 @@ pub unsafe extern "system" fn create(
         visible,
         pending: Mutex::new(Pending::default()),
         card: OnceLock::new(),
+        seen: Mutex::new(Seen::default()),
     };
     let made = Object::boxed(&TABLE, heap);
     if visible {
@@ -318,6 +332,15 @@ pub unsafe extern "system" fn create(
             .push((start, start + size, made.expose_provenance()));
     }
     unsafe { object::give::<DescriptorHeap>(made, iid, out) }
+}
+
+/// Runs `visit` over every registered heap, the registry held so none
+/// goes meanwhile.
+pub fn each_visible(mut visit: impl FnMut(&DescriptorHeap)) {
+    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    for &(_, _, heap) in registry.iter() {
+        visit(unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance(heap)) });
+    }
 }
 
 /// The card side of the title heap object at `heap`, made at its first
