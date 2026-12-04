@@ -984,8 +984,8 @@ fn depth_twins_keep_in_step() {
         return;
     };
     let texture = resource(0x7740_0000_0000, 40, DEPTH_STENCIL | 0x4, 3);
-    let (copy, twin) = unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.unwrap();
-    let twin = twin.unwrap();
+    let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.unwrap();
+    let twin = copy.twin().cloned().unwrap();
     assert_eq!((copy.format(), twin.format()), (39, 39));
     assert!(std::sync::Arc::ptr_eq(&twin.depth_of().unwrap(), &copy));
     let words: Vec<u8> = (0..64 * 32_u32)
