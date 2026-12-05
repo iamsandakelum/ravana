@@ -46,6 +46,12 @@ thread_local! {
 /// The bytes of a page the write log keeps.
 pub const PAGE: u64 = 64 << 10;
 
+/// The bytes of a part of a page, the kernel's page.
+const PART: u64 = 4 << 10;
+
+/// The parts of a page.
+const PARTS: u64 = PAGE / PART;
+
 /// Stale bytes of one refresh from which they are taken on the helpers.
 const LONG_TAKE: u64 = 1 << 20;
 
@@ -91,6 +97,46 @@ pub(crate) fn changed_dwords(at: u64, title: &[u8], held: &[u8], runs: &mut Vec<
     if title[position..length] != held[position..length] {
         add(position, length);
     }
+}
+
+/// `runs` with each run the copy held cut to the 4 KiB parts of its pages
+/// the write log marks written since their taking, spec 01 3.9's stale
+/// planning: `again` gives each such page in page order, with the stamp
+/// it was taken at, and `masks` its parts, bit `n` for part `n`.
+/// Neighbouring parts join, across page lines too, so a page with every
+/// part marked stays whole; a page the log gives no parts for, and runs
+/// the copy never held, stay whole.
+pub fn cut_to_parts(runs: Vec<Run>, again: &[(u64, u64)], masks: &[u16]) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len());
+    for run in runs {
+        if !run.known || run.from >= run.to {
+            out.push(run);
+            continue;
+        }
+        for page in run.from / PAGE..=(run.to - 1) / PAGE {
+            let mask = again
+                .binary_search_by_key(&page, |&(known, _)| known)
+                .ok()
+                .and_then(|at| masks.get(at).copied())
+                .unwrap_or(u16::MAX);
+            for part in (0..PARTS).filter(|part| mask & (1 << part) != 0) {
+                let low = (page * PAGE + part * PART).max(run.from);
+                let high = (page * PAGE + (part + 1) * PART).min(run.to);
+                if low >= high {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some(last) if last.known && last.to == low => last.to = high,
+                    _ => out.push(Run {
+                        from: low,
+                        to: high,
+                        known: true,
+                    }),
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `run` cut into parts that each end at most [`TAKE_PART`] bytes past
@@ -143,6 +189,9 @@ pub struct Notes {
     pub last: WholeNote,
     /// The longest range taken whole.
     pub longest: WholeNote,
+    /// The pages the copy held that the last planning found written since,
+    /// each with the stamp it was taken at, in page order.
+    pub again: Vec<(u64, u64)>,
 }
 
 /// A run of stale bytes to take: title addresses, and whether the copy
@@ -185,6 +234,7 @@ impl Notes {
         };
         let base = start / PAGE;
         let mut runs: Vec<Run> = Vec::new();
+        self.again.clear();
         let mut written = written.iter().peekable();
         for page in from / PAGE..=(to - 1) / PAGE {
             while written.next_if(|&&(found, _)| found < page).is_some() {}
@@ -206,6 +256,9 @@ impl Notes {
                 *slot = now;
             }
             let known = taken != 0;
+            if known {
+                self.again.push((page, taken));
+            }
             let (low, high) = (low.max(from), high.min(to));
             match runs.last_mut() {
                 Some(run) if run.to == low && run.known == known => run.to = high,
@@ -858,12 +911,23 @@ impl Copy {
                 &mut written,
             );
             if let Some(now) = asked {
-                let runs = self
-                    .notes
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
-                return self.take_runs(runs);
+                let (runs, again) = {
+                    let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+                    let runs =
+                        notes.stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
+                    (runs, std::mem::take(&mut notes.again))
+                };
+                if again.is_empty() {
+                    return self.take_runs(runs);
+                }
+                let masks: Vec<u16> = {
+                    let reading = ravana_watch::reading();
+                    again
+                        .iter()
+                        .map(|&(page, taken)| reading.parts_after(page, taken))
+                        .collect()
+                };
+                return self.take_runs(cut_to_parts(runs, &again, &masks));
             }
             self.unwatched.store(true, Ordering::Relaxed);
         }

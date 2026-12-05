@@ -943,3 +943,94 @@ fn kept_stores_take_changed_dwords() {
     unregister(base, object);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
+
+/// Spec 01 case 24 with values of our own: a known run is cut to the 4 KiB
+/// parts the log marks written since its taking, neighbours joined across
+/// the page line; a page with every part marked, a page the log gives no
+/// parts for and a run never taken stay whole.
+#[test]
+fn stale_runs_cut_to_parts() {
+    use crate::memory::copy::cut_to_parts;
+    let at = |page: u64, part: u64, bytes: u64| page * PAGE_BYTES + part * 4096 + bytes;
+    let known = |from: u64, to: u64| Run {
+        from,
+        to,
+        known: true,
+    };
+    let runs = vec![
+        known(at(20, 2, 40), at(22, 0, 0)),
+        Run {
+            from: at(22, 0, 0),
+            to: at(23, 0, 0),
+            known: false,
+        },
+        known(at(25, 0, 0), at(25, 11, 9)),
+        known(at(30, 0, 0), at(31, 0, 0)),
+        known(at(33, 0, 0), at(33, 4, 0)),
+    ];
+    let again = [(20, 3), (21, 3), (25, 7), (30, 7)];
+    let masks = [0b1000_0000_0000_1100, 0b10_0001, 1 << 11, u16::MAX];
+    assert_eq!(
+        cut_to_parts(runs, &again, &masks),
+        [
+            known(at(20, 2, 40), at(20, 4, 0)),
+            known(at(20, 15, 0), at(21, 1, 0)),
+            known(at(21, 5, 0), at(21, 6, 0)),
+            Run {
+                from: at(22, 0, 0),
+                to: at(23, 0, 0),
+                known: false,
+            },
+            known(at(25, 11, 0), at(25, 11, 9)),
+            known(at(30, 0, 0), at(31, 0, 0)),
+            known(at(33, 0, 0), at(33, 4, 0)),
+        ]
+    );
+}
+
+/// On the card, spec 01 3.9: a copy of 128 KiB of write-watched title
+/// memory, taken whole, takes after the game writes eight bytes only the
+/// 4 KiB part they lie in, not their 64 KiB page.
+#[test]
+fn known_pages_take_written_parts() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 128 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1A_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0043_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    assert!(ravana_sys::safe::write(memory, &vec![3; size]));
+    let range = [(memory, memory + size)];
+    let refreshed = |copy: &crate::memory::copy::Copy| {
+        ravana_watch::ask::submission(&range);
+        let taken = copy.refresh(base, length);
+        ravana_watch::ask::end_standing();
+        taken
+    };
+    assert_eq!(refreshed(&copy), length);
+    assert!(ravana_sys::safe::write(memory + 70_002, &[9; 8]));
+    assert_eq!(refreshed(&copy), 4096);
+    let at = std::ptr::with_exposed_provenance::<u8>(copy.buffer().cpu + 70_000);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(at, 12) },
+        [3, 3, 9, 9, 9, 9, 9, 9, 9, 9, 3, 3]
+    );
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
