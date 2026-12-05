@@ -179,13 +179,23 @@ struct Counting {
     _tally: Buffer,
 }
 
+/// The counting program's bytecode, compiled the first time it is asked
+/// for; why it did not compile.
+fn program() -> Result<&'static [u8], String> {
+    static CODE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+    CODE.get_or_init(|| {
+        ravana_d3d::compile_hlsl(SOURCE, "main", "cs_5_1").map_err(|error| error.to_string())
+    })
+    .as_deref()
+    .map_err(Clone::clone)
+}
+
 /// The counting program, its lists and its queue on the device of `host`.
 fn counting(host: &Host) -> Result<Counting, String> {
     let device = host.device();
-    let code =
-        ravana_d3d::compile_hlsl(SOURCE, "main", "cs_5_1").map_err(|error| error.to_string())?;
+    let code = program()?;
     let root: ID3D12RootSignature =
-        unsafe { device.CreateRootSignature(0, &code) }.map_err(|error| error.message())?;
+        unsafe { device.CreateRootSignature(0, code) }.map_err(|error| error.message())?;
     let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
         CS: D3D12_SHADER_BYTECODE {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::{Keeping, keep, keeping_of};
+use super::{Keeping, keep, keeping_of, program};
 
 /// Unset and anything but 0 or `turns` keep the card awake always, 0
 /// never, `turns` by turns.
@@ -19,14 +19,19 @@ fn reads_the_switch() {
     assert_eq!(keeping_of(Some(" turns")), Keeping::ByTurns);
 }
 
-/// On the card: while wanted the counting program is sent and runs, and,
-/// told to stop, the thread waits for what it sent and ends; while not
-/// wanted nothing is sent.
+/// On the card, in the tests' turn at it and with the program compiled
+/// first: while wanted the counting program is sent and runs, and, told to
+/// stop, the thread waits for what it sent and ends; while not wanted
+/// nothing is sent.
 #[test]
 fn the_card_is_kept_busy_while_wanted() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(host) = crate::host::host().filter(|host| !host.software()) else {
         return;
     };
+    assert!(program().is_ok());
     for (wanted, time) in [(true, 300), (false, 50)] {
         let stop = Arc::new(AtomicBool::new(false));
         let told = Arc::clone(&stop);

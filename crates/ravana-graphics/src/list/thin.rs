@@ -3,25 +3,28 @@
 //! calls a frame, and working each out inside the call keeps its recording
 //! threads busy while the card waits; on the console such a call only
 //! writes a few words that the card reads when the list runs. A call given
-//! to [`write()`] keeps what it reads at the call, joins its list's [`Stream`]
-//! behind the calls before it, and a thread applies the stream in order,
-//! several lists at once, the call returning at once. A submission writes
-//! its own last call into each list's stream, which takes the list's PC
-//! side out once the calls before it are applied, and the submission waits
-//! in the line until every one has; on a queue off the line it waits for
-//! the streams at once. A reset or a release drops the calls written down
-//! for no submission, as they will not run. A list that binds a bake's
-//! pipeline is applied at its calls from then on, once the calls written
-//! down before are, `RAVANA_THIN_BAKE`: the pass ahead of a bake draw
-//! uploads every texture slot due at that moment, which holds only when
-//! the lists recorded before it are applied before it. Off by default
-//! until a run has measured it.
+//! to [`write()`] keeps what it reads at the call and is written, closure
+//! and all, into its list's chunk of words behind the calls before it,
+//! with no allocation and no lock but the list's own; a chunk goes to the
+//! threads once it holds 1,024 words, or at the list's close, and a thread
+//! applies a list's chunks in order, several lists at once. A submission
+//! writes its own last call into each list's stream, which takes the
+//! list's PC side out once the calls before it are applied, and the
+//! submission waits in the line until every one has; on a queue off the
+//! line it waits for the streams at once. A reset or a release drops the
+//! calls written down for no submission, as they will not run. A list that
+//! binds a bake's pipeline is applied at its calls from then on, once the
+//! calls handed over before are, `RAVANA_THIN_BAKE`: the pass ahead of a
+//! bake draw uploads every texture slot due at that moment, which holds
+//! only when the lists recorded before it are applied before it. Off by
+//! default until a run has measured it.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Number, Rule};
@@ -47,79 +50,250 @@ const MOST_THREADS: usize = 32;
 /// How a list that binds a bake's pipeline is applied: `RAVANA_THIN_BAKE`,
 /// 2 unless set; 0 by the threads like any other, 1 at its calls from that
 /// bind until it binds another pipeline, once its own calls written down
-/// are applied, 2 as 1 and once every list's calls written down before are
+/// are applied, 2 as 1 and once every list's calls handed over before are
 /// applied too.
 static BAKE_ORDER: Number = Number::new("RAVANA_THIN_BAKE");
 
 /// The bake order by default.
 const BAKE_ORDER_DEFAULT: i64 = 2;
 
+/// A bake order at which a bake's bind waits for every list.
+const AFTER_EVERY_LIST: u8 = 2;
+
+/// The words at which a list's chunk goes to the threads.
+const CHUNK_WORDS: usize = 1024;
+
+/// The chunks kept for use again at most.
+const SPARE_CHUNKS: usize = 256;
+
+/// The words a chunk kept for use again may hold room for at most.
+const SPARE_WORDS: usize = 16 * CHUNK_WORDS;
+
 /// Since the streams' last line: calls applied by the threads and their
-/// microseconds, streams emptied, binds of a bake's pipeline from which a
-/// list was applied at its calls, and the microseconds the title waited
-/// before them.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// microseconds, chunks applied, streams emptied, calls dropped unapplied,
+/// binds of a bake's pipeline from which a list was applied at its calls,
+/// and the microseconds the title waited before them.
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// One call in this many on each of the game's threads is timed, its time
+/// standing for all of them.
+const TIMED_ONE_IN: u64 = 16;
+
+/// Since the calls' last line: the game's list calls and the microseconds
+/// its threads spent inside them, both from the calls timed.
+static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// The list calls this thread made, for the one in sixteen it times.
+    static MADE: Cell<u64> = const { Cell::new(0) };
+}
 
 /// The streams of lists made while the switch was on, for a bake's bind to
 /// wait on; some are gone.
 static STREAMS: Mutex<Vec<Weak<Stream>>> = Mutex::new(Vec::new());
 
-/// A bake order of 2 or more.
-const AFTER_EVERY_LIST: u8 = 2;
-
-/// The bake order, 0 to 2.
-fn bake_order() -> u8 {
-    u8::try_from(BAKE_ORDER.or(BAKE_ORDER_DEFAULT).clamp(0, 2)).unwrap_or(2)
-}
+/// Chunks kept for use again.
+static SPARE: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
 
 /// A pipeline the tests have stand for a bake's, by address.
 #[cfg(test)]
 pub static TEST_BAKE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// One call written down: what it does to its list, applied later.
-pub type Call = Box<dyn FnOnce() + Send>;
+/// `mutex` locked, whatever a thread that panicked holding it left.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-/// A list's calls not applied yet, in order, how many of the first belong
-/// to submitted recordings, whether a thread has them to apply, and the
-/// calls written down and those applied or dropped so far.
+/// The bake order, 0 to 2.
+fn bake_order() -> u8 {
+    u8::try_from(BAKE_ORDER.or(BAKE_ORDER_DEFAULT).clamp(0, 2)).unwrap_or(AFTER_EVERY_LIST)
+}
+
+/// A call written into a chunk: what applies its closure, what drops it
+/// unapplied, and the word the closure starts at.
+#[derive(Clone, Copy)]
+struct Entry {
+    /// Applies the closure at the given word, moving it out.
+    apply: unsafe fn(*mut u64),
+    /// Drops the closure at the given word unapplied.
+    drop: unsafe fn(*mut u64),
+    /// The closure's first word.
+    at: usize,
+}
+
+/// Calls written down together, in order: each call's entry, and the words
+/// the closures lie in.
+#[derive(Default)]
+struct Chunk {
+    /// The calls.
+    entries: Vec<Entry>,
+    /// The closures' words.
+    words: Vec<u64>,
+}
+
+impl Chunk {
+    /// Writes `call` in behind the calls before it: its closure moved into
+    /// whole words, or a box of it when it asks for more than a word's
+    /// alignment.
+    fn push<F: FnOnce() + Send + 'static>(&mut self, call: F) {
+        if align_of::<F>() > align_of::<u64>() {
+            self.place(Box::new(call));
+        } else {
+            self.place(call);
+        }
+    }
+
+    /// Writes , whose alignment is at most a word's, into whole words
+    /// behind the calls before it.
+    fn place<F: FnOnce() + Send + 'static>(&mut self, call: F) {
+        let words = size_of::<F>().div_ceil(size_of::<u64>());
+        let at = self.words.len();
+        self.words.resize(at + words, 0);
+        let place = self.words.as_mut_ptr().wrapping_add(at).cast::<F>();
+        unsafe { place.write(call) };
+        self.entries.push(Entry {
+            apply: apply_at::<F>,
+            drop: drop_at::<F>,
+            at,
+        });
+    }
+
+    /// Whether it holds no call.
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether it is full enough to go to the threads.
+    fn full(&self) -> bool {
+        self.words.len() >= CHUNK_WORDS || self.entries.len() >= CHUNK_WORDS
+    }
+
+    /// Applies its calls in order, emptying it, those after `cut` first
+    /// says so dropped unapplied; how many were applied and dropped.
+    fn apply(&mut self, cut: impl Fn() -> bool) -> (u64, u64) {
+        let base = self.words.as_mut_ptr();
+        let (mut applied, mut dropped) = (0, 0);
+        let mut cutting = false;
+        for entry in self.entries.drain(..) {
+            cutting = cutting || cut();
+            if cutting {
+                unsafe { (entry.drop)(base.wrapping_add(entry.at)) };
+                dropped += 1;
+            } else {
+                unsafe { (entry.apply)(base.wrapping_add(entry.at)) };
+                applied += 1;
+            }
+        }
+        self.words.clear();
+        (applied, dropped)
+    }
+
+    /// Drops its calls unapplied, emptying it; how many.
+    fn discard(&mut self) -> u64 {
+        let base = self.words.as_mut_ptr();
+        let calls = self.entries.len();
+        for entry in self.entries.drain(..) {
+            unsafe { (entry.drop)(base.wrapping_add(entry.at)) };
+        }
+        self.words.clear();
+        u64::try_from(calls).unwrap_or(u64::MAX)
+    }
+}
+
+impl Drop for Chunk {
+    /// Drops the calls still in it unapplied.
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+/// Applies the closure of type `F` at `at`, moving it out.
+///
+/// # Safety
+///
+/// `at` holds a closure of type `F` written by [`Chunk::push`], neither
+/// applied nor dropped yet.
+unsafe fn apply_at<F: FnOnce()>(at: *mut u64) {
+    let call = unsafe { at.cast::<F>().read() };
+    call();
+}
+
+/// Drops the closure of type `F` at `at` unapplied.
+///
+/// # Safety
+///
+/// As [`apply_at`].
+unsafe fn drop_at<F>(at: *mut u64) {
+    unsafe { std::ptr::drop_in_place(at.cast::<F>()) };
+}
+
+/// A chunk kept for use again, or a new one.
+fn spare() -> Chunk {
+    locked(&SPARE).pop().unwrap_or_default()
+}
+
+/// Keeps `chunk`, emptied, for use again, while few are kept and its room
+/// is not out of the ordinary.
+fn give_spare(chunk: Chunk) {
+    if chunk.is_empty() && chunk.words.capacity() <= SPARE_WORDS {
+        let mut spare = locked(&SPARE);
+        if spare.len() < SPARE_CHUNKS {
+            spare.push(chunk);
+        }
+    }
+}
+
+/// A list's chunks handed over and not applied yet, in order, how many of
+/// the first belong to submitted recordings, whether a thread has them to
+/// apply, and the chunks handed over and those applied or dropped so far.
 #[derive(Default)]
 struct Pending {
-    /// The calls not applied yet.
-    calls: VecDeque<Call>,
-    /// How many of the first calls belong to submitted recordings, which
+    /// The chunks not applied yet.
+    chunks: VecDeque<Chunk>,
+    /// How many of the first chunks belong to submitted recordings, which
     /// run whatever the list does after.
     submitted: usize,
     /// Whether a thread has them to apply.
     busy: bool,
-    /// Calls written down so far.
+    /// Chunks handed over so far.
     written: u64,
-    /// Calls applied or dropped so far.
+    /// Chunks applied or dropped so far.
     done: u64,
-    /// Threads waiting for calls written down by a moment.
+    /// Threads waiting for the chunks handed over by a moment.
     waiters: u32,
 }
 
-/// A list's stream: its calls not applied yet, and the wake of those that
-/// wait for them to be applied.
+/// A list's stream: the calls written at its calls and not handed over
+/// yet, the chunks handed over and not applied, the wake of those that
+/// wait for them, and whether the list is applied at its calls.
 #[derive(Default)]
 pub struct Stream {
-    /// The calls and whether they are being applied.
+    /// The calls written down and not handed over yet.
+    front: Mutex<Chunk>,
+    /// The chunks handed over.
     pending: Mutex<Pending>,
-    /// Woken as the stream empties, and as calls are done while a thread
+    /// Woken as the stream empties, and as chunks are done while a thread
     /// waits for them.
     applied: Condvar,
     /// Whether the list is applied at its calls, from a bind of a bake's
     /// pipeline.
     at_call: AtomicBool,
+    /// How many times calls of no submitted recording were dropped, which
+    /// a chunk of such calls being applied stops at.
+    cuts: AtomicU64,
+    /// How many submissions were written down, each keeping the chunk
+    /// being applied, which comes before it, from a drop made after it.
+    submits: AtomicU64,
 }
 
 impl std::fmt::Debug for Stream {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = locked(&self.pending);
         formatter
             .debug_struct("Stream")
-            .field("calls", &pending.calls.len())
+            .field("chunks", &pending.chunks.len())
             .field("busy", &pending.busy)
+            .field("here", &self.at_call.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -130,7 +304,7 @@ impl Stream {
     pub fn opened() -> Arc<Self> {
         let stream = Arc::new(Self::default());
         if THIN.on() {
-            let mut live = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut live = locked(&STREAMS);
             if live.len() >= 256 && live.len().is_power_of_two() {
                 live.retain(|known| known.strong_count() > 0);
             }
@@ -139,25 +313,44 @@ impl Stream {
         stream
     }
 
-    /// Writes `call` down behind the calls before it, for a thread to apply.
-    pub fn defer(self: &Arc<Self>, call: Call) {
-        self.put(call, false);
+    /// Writes `call` down behind the calls before it, the chunk going to
+    /// the threads once full.
+    pub fn defer(self: &Arc<Self>, call: impl FnOnce() + Send + 'static) {
+        let mut front = locked(&self.front);
+        front.push(call);
+        if front.full() {
+            self.send_front(&mut front, false);
+        }
     }
 
-    /// As [`Stream::defer`], for the last call of a submitted recording: it
-    /// and every call before it are applied whatever the list does after.
-    pub fn defer_submitted(self: &Arc<Self>, call: Call) {
-        self.put(call, true);
+    /// As [`Stream::defer`], for the last call of a submitted recording,
+    /// handed over at once: it and every call before it are applied
+    /// whatever the list does after.
+    pub fn defer_submitted(self: &Arc<Self>, call: impl FnOnce() + Send + 'static) {
+        self.submits.fetch_add(1, Ordering::Release);
+        let mut front = locked(&self.front);
+        front.push(call);
+        self.send_front(&mut front, true);
     }
 
-    /// Writes `call` down, the last call of a submitted recording when
-    /// `submitted`, and hands the stream to a thread when none has it.
-    fn put(self: &Arc<Self>, call: Call, submitted: bool) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.calls.push_back(call);
+    /// Hands the calls written down to the threads.
+    pub fn flush(self: &Arc<Self>) {
+        let mut front = locked(&self.front);
+        self.send_front(&mut front, false);
+    }
+
+    /// Hands the calls of `front` over, the last of a submitted recording
+    /// when `submitted`, and the stream to a thread when none has it.
+    fn send_front(self: &Arc<Self>, front: &mut Chunk, submitted: bool) {
+        if front.is_empty() {
+            return;
+        }
+        let chunk = std::mem::replace(front, spare());
+        let mut pending = locked(&self.pending);
+        pending.chunks.push_back(chunk);
         pending.written += 1;
         if submitted {
-            pending.submitted = pending.calls.len();
+            pending.submitted = pending.chunks.len();
         }
         if !pending.busy {
             pending.busy = true;
@@ -167,9 +360,10 @@ impl Stream {
     }
 
     /// Waits until every call written down is applied.
-    pub fn settle(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        while pending.busy || !pending.calls.is_empty() {
+    pub fn settle(self: &Arc<Self>) {
+        self.flush();
+        let mut pending = locked(&self.pending);
+        while pending.busy || !pending.chunks.is_empty() {
             pending = self
                 .applied
                 .wait(pending)
@@ -177,24 +371,42 @@ impl Stream {
         }
     }
 
-    /// Drops the calls not applied yet that belong to no submitted
-    /// recording, as they will not run.
+    /// Drops the calls written down for no submitted recording, as they
+    /// will not run, a chunk of them being applied stopping at its next
+    /// call.
     pub fn drop_unsubmitted(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept = pending.submitted;
-        let dropped: Vec<Call> = pending.calls.drain(kept..).collect();
-        pending.done += u64::try_from(dropped.len()).unwrap_or(u64::MAX);
-        if pending.waiters > 0 {
-            self.applied.notify_all();
+        self.cuts.fetch_add(1, Ordering::Release);
+        let mut front = std::mem::take(&mut *locked(&self.front));
+        let mut dropped: Vec<Chunk> = {
+            let mut pending = locked(&self.pending);
+            let kept = pending.submitted;
+            let dropped: Vec<Chunk> = pending.chunks.drain(kept..).collect();
+            pending.done += u64::try_from(dropped.len()).unwrap_or(u64::MAX);
+            if pending.waiters > 0 {
+                self.applied.notify_all();
+            }
+            dropped
+        };
+        let calls = front.discard() + dropped.iter_mut().map(Chunk::discard).sum::<u64>();
+        COUNTS[4].fetch_add(calls, Ordering::Relaxed);
+        for chunk in dropped {
+            give_spare(chunk);
         }
-        drop(pending);
-        drop(dropped);
+        give_spare(front);
     }
 
-    /// Waits until the calls written down by now are applied or dropped,
-    /// those written down after not waited for.
+    /// Drops the calls of no submitted recording and waits until the rest
+    /// are applied: those of a list let go of.
+    pub fn abandon(self: &Arc<Self>) {
+        self.drop_unsubmitted();
+        self.settle();
+    }
+
+    /// Waits until the chunks handed over by now are applied or dropped,
+    /// those handed over after and the calls not handed over not waited
+    /// for.
     fn wait_handed(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = locked(&self.pending);
         let target = pending.written;
         pending.waiters += 1;
         while pending.done < target {
@@ -206,25 +418,33 @@ impl Stream {
         pending.waiters -= 1;
     }
 
-    /// Drops the calls of no submitted recording and waits until the rest
-    /// are applied: those of a list let go of.
-    pub fn abandon(&self) {
-        self.drop_unsubmitted();
-        self.settle();
-    }
-
-    /// Applies the calls written down, in order, until none is left,
-    /// counted.
+    /// Applies the chunks handed over, in order, until none is left,
+    /// counted; a chunk of no submitted recording stops at a drop of such
+    /// calls made meanwhile, unless a submission written down since keeps
+    /// it.
     fn apply(&self) {
         let began = Instant::now();
-        let mut applied = 0;
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(call) = pending.calls.pop_front() {
+        let (mut calls, mut dropped, mut chunks) = (0, 0, 0);
+        let mut pending = locked(&self.pending);
+        while let Some(mut chunk) = pending.chunks.pop_front() {
+            let kept = pending.submitted > 0;
             pending.submitted = pending.submitted.saturating_sub(1);
+            let (cuts, submits) = (
+                self.cuts.load(Ordering::Acquire),
+                self.submits.load(Ordering::Acquire),
+            );
             drop(pending);
-            call();
-            applied += 1;
-            pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let cut = || {
+                !kept
+                    && self.cuts.load(Ordering::Acquire) != cuts
+                    && self.submits.load(Ordering::Acquire) == submits
+            };
+            let (applied, cut) = chunk.apply(cut);
+            calls += applied;
+            dropped += cut;
+            chunks += 1;
+            give_spare(chunk);
+            pending = locked(&self.pending);
             pending.done += 1;
             if pending.waiters > 0 {
                 self.applied.notify_all();
@@ -233,13 +453,15 @@ impl Stream {
         pending.busy = false;
         self.applied.notify_all();
         drop(pending);
-        COUNTS[0].fetch_add(applied, Ordering::Relaxed);
+        COUNTS[0].fetch_add(calls, Ordering::Relaxed);
         COUNTS[1].fetch_add(micros_since(began), Ordering::Relaxed);
-        COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        COUNTS[2].fetch_add(chunks, Ordering::Relaxed);
+        COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        COUNTS[4].fetch_add(dropped, Ordering::Relaxed);
     }
 }
 
-/// The streams with calls to apply, and the threads' wake.
+/// The streams with chunks to apply, and the threads' wake.
 #[derive(Default)]
 struct Workers {
     /// The streams waiting for a thread.
@@ -251,10 +473,7 @@ struct Workers {
 impl Workers {
     /// Gives `stream` to a thread.
     fn send(&self, stream: Arc<Stream>) {
-        self.waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(stream);
+        locked(&self.waiting).push_back(stream);
         self.came.notify_one();
     }
 
@@ -273,7 +492,7 @@ impl Workers {
     fn serve_for_ever(&self) {
         loop {
             let stream = {
-                let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut waiting = locked(&self.waiting);
                 loop {
                     if let Some(stream) = waiting.pop_front() {
                         break stream;
@@ -295,19 +514,35 @@ fn micros_since(began: Instant) -> u64 {
 }
 
 /// The streams' line each meter second, per frame: calls applied by the
-/// threads and their milliseconds on all of them, streams emptied, binds
-/// of a bake's pipeline from which a list was applied at its calls, and
-/// the milliseconds the title waited before them.
+/// threads and their milliseconds on all of them, chunks applied, streams
+/// emptied, calls dropped unapplied, binds of a bake's pipeline from which
+/// a list was applied at its calls, and the milliseconds the title waited
+/// before them.
 fn speak(frames: u64, _long: bool) {
-    let [calls, micros, emptied, binds, waited] = COUNTS
+    let [calls, micros, chunks, emptied, dropped, binds, waited] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    if calls + binds == 0 {
+    if calls + dropped + binds == 0 {
         return;
     }
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
-    tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), emptied = per(emptied), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN)");
+    tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN)");
+}
+
+/// The calls' line each meter second, per frame: the game's list calls and
+/// the milliseconds its threads spent inside them, from the calls timed,
+/// one in sixteen, with the switch or without.
+fn speak_calls(frames: u64, _long: bool) {
+    let [calls, micros] = CALLS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if calls == 0 {
+        return;
+    }
+    let per = |count: u64| format!("{:.0}", per_frame(count, frames));
+    let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
+    tracing::info!(target: "host", calls = per(calls), inside_ms = millis(micros), written_down = THIN.on(), "the game's list calls a frame and its threads' time inside them, one in 16 timed");
 }
 
 /// `count` a frame of `frames` frames.
@@ -344,9 +579,10 @@ fn workers() -> &'static Workers {
 }
 
 /// Applies `call`, a call of the list at `this` with what it read at the
-/// call, given the list again: at once without the switch; with it,
-/// written down in the list's stream for a thread to apply after the calls
-/// before it, the call returning at once.
+/// call, given the list again: at once without the switch or while the
+/// list is applied at its calls; with it, written down in the list's
+/// stream for a thread to apply after the calls before it, the call
+/// returning at once.
 ///
 /// # Safety
 ///
@@ -367,8 +603,18 @@ pub unsafe fn write_submitted(this: *mut c_void, call: impl FnOnce(*mut c_void) 
     unsafe { written(this, call, true) };
 }
 
+/// Whether this thread times the list call it makes now: one in sixteen.
+fn timed_now() -> bool {
+    MADE.with(|made| {
+        let count = made.get().wrapping_add(1);
+        made.set(count);
+        count % TIMED_ONE_IN == 0
+    })
+}
+
 /// [`write()`], the call the last of a submitted recording when
-/// `submitted`.
+/// `submitted`; one call in sixteen on each thread timed, for the calls'
+/// line.
 ///
 /// # Safety
 ///
@@ -378,23 +624,56 @@ unsafe fn written(
     call: impl FnOnce(*mut c_void) + Send + 'static,
     submitted: bool,
 ) {
+    static SPEAKING: Once = Once::new();
+    if !timed_now() {
+        unsafe { written_now(this, call, submitted) };
+        return;
+    }
+    SPEAKING.call_once(|| crate::output::meter::add_speaker(speak_calls));
+    let began = Instant::now();
+    unsafe { written_now(this, call, submitted) };
+    CALLS[0].fetch_add(TIMED_ONE_IN, Ordering::Relaxed);
+    CALLS[1].fetch_add(micros_since(began) * TIMED_ONE_IN, Ordering::Relaxed);
+}
+
+/// [`written`] itself: at once without the switch or while the list is
+/// applied at its calls, else written down.
+///
+/// # Safety
+///
+/// As [`write()`].
+unsafe fn written_now(
+    this: *mut c_void,
+    call: impl FnOnce(*mut c_void) + Send + 'static,
+    submitted: bool,
+) {
     if !THIN.on() {
         call(this);
         return;
     }
-    let list = unsafe { Object::<List>::state(this) };
-    if list.stream().at_call.load(Ordering::Relaxed) {
+    let stream = unsafe { Object::<List>::state(this) }.stream();
+    if stream.at_call.load(Ordering::Relaxed) {
         call(this);
         return;
     }
     let at = this.expose_provenance();
-    let call: Call = Box::new(move || {
-        call(std::ptr::with_exposed_provenance_mut::<c_void>(at));
-    });
+    let call = move || call(std::ptr::with_exposed_provenance_mut::<c_void>(at));
     if submitted {
-        list.stream().defer_submitted(call);
+        stream.defer_submitted(call);
     } else {
-        list.stream().defer(call);
+        stream.defer(call);
+    }
+}
+
+/// Hands the calls the list at `this` wrote down to the threads, as its
+/// close does.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe fn send_written(this: *mut c_void) {
+    if THIN.on() {
+        unsafe { Object::<List>::state(this) }.stream().flush();
     }
 }
 
@@ -415,8 +694,8 @@ unsafe fn draws_bake(pipeline: *mut c_void) -> bool {
 /// Notes that the list at `this` binds the pipeline at `pipeline`, before
 /// the bind is written down: from a bind of a bake's, with a bake order
 /// of 1 or more, the list is applied at its calls once its own calls
-/// written down are applied and, with 2, once every list's calls written
-/// down before are too, the wait counted; from a bind of another, its
+/// written down are applied and, with 2, once every list's calls handed
+/// over before are too, the wait counted; from a bind of another, its
 /// calls are written down again.
 ///
 /// # Safety
@@ -437,21 +716,17 @@ pub unsafe fn pipeline_set(this: *mut c_void, pipeline: *mut c_void) {
         return;
     }
     let began = Instant::now();
+    stream.flush();
     if order >= AFTER_EVERY_LIST {
-        let live: Vec<Arc<Stream>> = STREAMS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let live: Vec<Arc<Stream>> = locked(&STREAMS).iter().filter_map(Weak::upgrade).collect();
         for other in live.iter().filter(|other| !Arc::ptr_eq(other, stream)) {
             other.wait_handed();
         }
     }
     stream.settle();
     stream.at_call.store(true, Ordering::Relaxed);
-    COUNTS[3].fetch_add(1, Ordering::Relaxed);
-    COUNTS[4].fetch_add(micros_since(began), Ordering::Relaxed);
+    COUNTS[5].fetch_add(1, Ordering::Relaxed);
+    COUNTS[6].fetch_add(micros_since(began), Ordering::Relaxed);
 }
 
 /// Drops the calls of the list at `this` written down for no submitted

@@ -1,11 +1,13 @@
 //! The streams of list calls: each applies its calls in the order they
-//! were written down, many streams side by side keep each its own order,
-//! settling waits for a call a thread is still applying, abandoning drops
-//! the calls behind it, dropping what no submission named keeps the calls
-//! of submitted recordings, catching up waits only for the calls written
-//! down before, and a bake's bind waits for every list's calls before it.
+//! were written down, chunk after chunk, many streams side by side keep
+//! each its own order, settling waits for a call a thread is still
+//! applying, abandoning drops the calls behind it, dropping what no
+//! submission named keeps the calls of submitted recordings, catching up
+//! waits only for the chunks handed over before, a bake's bind waits for
+//! every list's calls before it, and closures of every size and alignment
+//! are applied and dropped once.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,23 +21,24 @@ type Written = (Arc<Stream>, Arc<Mutex<Vec<u32>>>);
 fn write_down(stream: &Arc<Stream>, seen: &Arc<Mutex<Vec<u32>>>, count: u32) {
     for number in 0..count {
         let seen = Arc::clone(seen);
-        stream.defer(Box::new(move || {
+        stream.defer(move || {
             seen.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(number);
-        }));
+        });
     }
 }
 
-/// A stream applies 200 calls in the order they were written down.
+/// A stream applies 5,000 calls in the order they were written down, over
+/// many chunks.
 #[test]
 fn streams_apply_their_calls_in_order() {
     let stream = Arc::new(Stream::default());
     let seen = Arc::new(Mutex::new(Vec::new()));
-    write_down(&stream, &seen, 200);
+    write_down(&stream, &seen, 5000);
     stream.settle();
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-    assert_eq!(*seen, (0..200).collect::<Vec<_>>());
+    assert_eq!(*seen, (0..5000).collect::<Vec<_>>());
 }
 
 /// Twelve streams written down by turns, applied by the threads side by
@@ -52,20 +55,20 @@ fn many_streams_keep_each_order() {
         .collect();
     for turn in 0..10 {
         for (stream, seen) in &streams {
-            for number in 0..20 {
+            for number in 0..200 {
                 let seen = Arc::clone(seen);
-                stream.defer(Box::new(move || {
+                stream.defer(move || {
                     seen.lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .push(turn * 20 + number);
-                }));
+                        .push(turn * 200 + number);
+                });
             }
         }
     }
     for (stream, seen) in &streams {
         stream.settle();
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(*seen, (0..200).collect::<Vec<_>>());
+        assert_eq!(*seen, (0..2000).collect::<Vec<_>>());
     }
 }
 
@@ -75,16 +78,16 @@ fn settling_waits_for_the_call_being_applied() {
     let stream = Arc::new(Stream::default());
     let done = Arc::new(AtomicBool::new(false));
     let marked = Arc::clone(&done);
-    stream.defer(Box::new(move || {
+    stream.defer(move || {
         std::thread::sleep(Duration::from_millis(50));
         marked.store(true, Ordering::Release);
-    }));
+    });
     stream.settle();
     assert!(done.load(Ordering::Acquire));
 }
 
 /// Abandoning a stream waits for the call a thread is applying and drops
-/// the calls behind it, which are never applied.
+/// the calls behind it in its chunk, which are never applied.
 #[test]
 fn abandoning_drops_the_calls_behind_the_one_applied() {
     let stream = Arc::new(Stream::default());
@@ -93,19 +96,19 @@ fn abandoning_drops_the_calls_behind_the_one_applied() {
         Arc::new(AtomicBool::new(false)),
     );
     let (marked_began, marked_done) = (Arc::clone(&began), Arc::clone(&done));
-    stream.defer(Box::new(move || {
+    stream.defer(move || {
         marked_began.store(true, Ordering::Release);
         std::thread::sleep(Duration::from_millis(50));
         marked_done.store(true, Ordering::Release);
-    }));
+    });
     let seen = Arc::new(Mutex::new(Vec::new()));
     write_down(&stream, &seen, 20);
+    stream.flush();
     while !began.load(Ordering::Acquire) {
         std::thread::yield_now();
     }
     stream.abandon();
     assert!(done.load(Ordering::Acquire));
-    stream.settle();
     assert_eq!(*seen.lock().unwrap_or_else(PoisonError::into_inner), []);
 }
 
@@ -115,17 +118,19 @@ fn abandoning_drops_the_calls_behind_the_one_applied() {
 fn dropping_keeps_the_calls_submitted() {
     let stream = Arc::new(Stream::default());
     let (open, gate) = std::sync::mpsc::channel::<()>();
-    stream.defer(Box::new(move || {
+    stream.defer(move || {
         let _ = gate.recv();
-    }));
+    });
     let seen = Arc::new(Mutex::new(Vec::new()));
     write_down(&stream, &seen, 3);
     let last = Arc::clone(&seen);
-    stream.defer_submitted(Box::new(move || {
+    stream.defer_submitted(move || {
         last.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(100);
-    }));
+    });
+    write_down(&stream, &seen, 5);
+    stream.flush();
     write_down(&stream, &seen, 5);
     stream.drop_unsubmitted();
     let _ = open.send(());
@@ -136,17 +141,18 @@ fn dropping_keeps_the_calls_submitted() {
     );
 }
 
-/// Catching up waits for the calls written down before it, held until
-/// they may go, and not for one written down after.
+/// Catching up waits for the chunks handed over before it, held until
+/// they may go, and not for calls written down after.
 #[test]
 fn catching_up_waits_for_the_calls_before() {
     let stream = Arc::new(Stream::default());
     let (open, gate) = std::sync::mpsc::channel::<()>();
-    stream.defer(Box::new(move || {
+    stream.defer(move || {
         let _ = gate.recv();
-    }));
+    });
     let seen = Arc::new(Mutex::new(Vec::new()));
     write_down(&stream, &seen, 2);
+    stream.flush();
     let caught = Arc::new(AtomicBool::new(false));
     let waiting = {
         let (stream, caught) = (Arc::clone(&stream), Arc::clone(&caught));
@@ -158,9 +164,9 @@ fn catching_up_waits_for_the_calls_before() {
     std::thread::sleep(Duration::from_millis(30));
     assert!(!caught.load(Ordering::Acquire), "held behind the gate");
     let (later, late_gate) = std::sync::mpsc::channel::<()>();
-    stream.defer(Box::new(move || {
+    stream.defer(move || {
         let _ = late_gate.recv();
-    }));
+    });
     let _ = open.send(());
     assert!(waiting.join().is_ok());
     assert!(caught.load(Ordering::Acquire));
@@ -169,8 +175,65 @@ fn catching_up_waits_for_the_calls_before() {
     stream.settle();
 }
 
+/// A closure of each size, from none to many words, and one asking for
+/// more than a word's alignment are each applied once, and dropped once
+/// when their calls are dropped unapplied.
+#[test]
+fn closures_of_every_shape_are_applied_and_dropped_once() {
+    #[repr(align(64))]
+    struct Wide([u8; 64]);
+    let stream = Arc::new(Stream::default());
+    let applied = Arc::new(AtomicUsize::new(0));
+    let alive = Arc::new(());
+    let noted = || (Arc::clone(&applied), Arc::clone(&alive));
+    let (count, held) = noted();
+    stream.defer(move || {
+        drop(held);
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let ((count, held), seven) = (noted(), [7_u8; 7]);
+    stream.defer(move || {
+        assert_eq!(seven, [7; 7]);
+        drop(held);
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let ((count, held), nine) = (noted(), [9_u8; 9]);
+    stream.defer(move || {
+        assert_eq!(nine, [9; 9]);
+        drop(held);
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let ((count, held), hundred) = (noted(), [100_u8; 100]);
+    stream.defer(move || {
+        assert_eq!(hundred, [100; 100]);
+        drop(held);
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let ((count, held), many) = (noted(), [1_u8; 4000]);
+    stream.defer(move || {
+        assert_eq!(many, [1; 4000]);
+        drop(held);
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let ((count, held), wide) = (noted(), Wide([3; 64]));
+    stream.defer(move || {
+        assert_eq!(wide.0[63], 3);
+        drop(held);
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    stream.settle();
+    assert_eq!(applied.load(Ordering::Relaxed), 6);
+    assert_eq!(Arc::strong_count(&alive), 1);
+    for _ in 0..5 {
+        let held = Arc::clone(&alive);
+        stream.defer(move || drop(held));
+    }
+    stream.drop_unsubmitted();
+    assert_eq!(Arc::strong_count(&alive), 1);
+}
+
 /// With `RAVANA_THIN`, a list binding a bake's pipeline waits until the
-/// calls another list wrote down before are applied, then is applied at
+/// calls another list handed over before are applied, then is applied at
 /// its calls, until it binds another pipeline.
 #[test]
 fn a_bake_bind_waits_for_every_list_before_it() {
@@ -223,6 +286,7 @@ fn a_bake_bind_waits_for_every_list_before_it() {
     let marked = Arc::clone(&applied);
     let mark = move |_| marked.store(true, Ordering::Release);
     unsafe { super::write(other, mark) };
+    unsafe { super::send_written(other) };
     let bound = Arc::new(AtomicBool::new(false));
     let binding = {
         let (at, bake, bound) = (
@@ -264,4 +328,14 @@ fn a_bake_bind_waits_for_every_list_before_it() {
         assert_eq!(unsafe { release::<List>(object) }, 0);
     }
     assert_eq!(unsafe { release::<Pipeline>(pipeline) }, 0);
+}
+
+/// A thread times one list call in sixteen: of its first 32, the 16th and
+/// the 32nd.
+#[test]
+fn one_call_in_sixteen_is_timed() {
+    let timed = std::thread::spawn(|| (1..=32).filter(|_| super::timed_now()).count())
+        .join()
+        .unwrap();
+    assert_eq!(timed, 2);
 }
