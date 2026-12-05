@@ -186,7 +186,7 @@ impl List {
                 heaps: [0; 2],
                 state: DrawState::default(),
             }),
-            thin: Arc::default(),
+            thin: Stream::opened(),
         }
     }
 
@@ -293,6 +293,7 @@ pub unsafe extern "system" fn reset(
         return E_INVALIDARG;
     }
     unsafe { super::thin::drop_unsubmitted(this) };
+    unsafe { super::thin::pipeline_set(this, pipeline) };
     let bound = pipeline.expose_provenance();
     let started = move |this: *mut c_void| {
         let pipeline = std::ptr::with_exposed_provenance_mut::<c_void>(bound);
@@ -467,8 +468,9 @@ unsafe fn started(made: i32, out: *mut *mut c_void, pipeline: *mut c_void) -> i3
     if made == S_OK && !out.is_null() && !pipeline.is_null() {
         let list = unsafe { out.read() };
         if !list.is_null() {
-            let list = unsafe { state::<List>(list) };
-            unsafe { super::state::start_with(&mut list.lock().state, pipeline) };
+            unsafe { super::thin::pipeline_set(list, pipeline) };
+            let fields = unsafe { state::<List>(list) };
+            unsafe { super::state::start_with(&mut fields.lock().state, pipeline) };
         }
     }
     made

@@ -39,6 +39,7 @@ use crate::host::Host;
 use crate::list::host::HostList;
 use crate::list::state::{DrawState, Root};
 use crate::object::Object;
+use crate::pipeline::Pipeline;
 use crate::pipeline::host_build::HostPipeline;
 use crate::resource::copies::{self, Ask, DENY_SHADER};
 use crate::resource::objects::{buffer_memory_at, description_at};
@@ -145,6 +146,16 @@ static PASS_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A switch's budget in milliseconds, `default` when it is unset; 0 off.
 fn budget(switch: &Number, default: i64) -> u64 {
     u64::try_from(switch.or(default)).unwrap_or(0)
+}
+
+/// Whether draws with `pipeline` bake, as a list's order is judged at its
+/// bind: the bake's budget is on and a stage of it is a bake shader.
+pub fn bakes_with(pipeline: &Pipeline) -> bool {
+    budget(&BAKE, BAKE_DEFAULT) > 0
+        && pipeline
+            .stages()
+            .iter()
+            .any(|shader| BAKE_SHADERS.contains(&shader.short.as_str()))
 }
 
 /// What a bake draw's shape is judged by: whether a depth target is
