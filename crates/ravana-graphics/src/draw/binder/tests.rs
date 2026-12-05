@@ -69,6 +69,8 @@ struct Slots {
     asked: Vec<Asked>,
     /// The stride table's card address.
     strides: Option<u64>,
+    /// The addresses root unordered views were declared written from.
+    declared: Vec<u64>,
 }
 
 /// What title memory by address was asked with.
@@ -105,6 +107,10 @@ impl Heaps for Slots {
         self.free = self.free.checked_sub(1)?;
         self.given.push((address, writes));
         Some(0xD000 + 32 * (u64::try_from(self.given.len()).unwrap_or(0) - 1))
+    }
+
+    fn declare(&mut self, address: u64) {
+        self.declared.push(address);
     }
 
     fn mirrored(&self) -> Option<u32> {
@@ -235,12 +241,22 @@ type Views = (Vec<RootView>, Vec<RootView>, Vec<RootView>);
 
 /// A stage of four user dwords reading `words`, the table entries
 /// `resources`, the root views `views` and the views `picked` picks by a
-/// root constant.
+/// root constant, whose programs store nothing.
 fn program_stage(
     words: Vec<UserWord>,
     resources: Vec<Binding>,
-    (cbvs, srvs, uavs): Views,
+    views: Views,
     picked: Vec<View>,
+) -> StageBinding {
+    stage_storing(words, resources, views, (picked, Stores::default()))
+}
+
+/// [`program_stage`] whose programs store as `stores` says.
+fn stage_storing(
+    words: Vec<UserWord>,
+    resources: Vec<Binding>,
+    (cbvs, srvs, uavs): Views,
+    (picked, stores): (Vec<View>, Stores),
 ) -> StageBinding {
     let program = HostProgram {
         kind: Kind::Pixel,
@@ -265,7 +281,7 @@ fn program_stage(
         shader: intern("pixel", &[0xB1; 32]),
         translation: Arc::new(Translation {
             program,
-            stores: Stores::default(),
+            stores,
             group: [0; 3],
             resources,
         }),
@@ -407,6 +423,54 @@ fn binds_a_stage() {
         (&mut heaps, &Zero),
         &mut kept
     ));
+}
+
+/// The root unordered views of a stage that stores are declared written
+/// from their addresses, tabled on 16 bytes and direct alike, after they
+/// are bound; a tabled one off 16 bytes, which binds nothing, a root
+/// shader-resource view and the views of a stage that does not store are
+/// not.
+#[test]
+fn root_unordered_views_of_stores_are_declared() {
+    let mut roots = roots();
+    roots[4] = Root::View(0x4000);
+    roots[5] = Root::View(0x3014);
+    let both = |storing_stage: bool, direct: bool| {
+        let stores = Stores {
+            any: storing_stage,
+            by_address: false,
+        };
+        let stage = stage_storing(
+            vec![word(0, 0, WordKind::Constants, 1)],
+            Vec::new(),
+            (
+                Vec::new(),
+                vec![view(3, 2, !direct)],
+                vec![view(4, 3, !direct), view(5, 4, !direct)],
+            ),
+            (Vec::new(), stores),
+        );
+        let mut heaps = Slots {
+            free: 8,
+            ..Slots::default()
+        };
+        let inputs = Inputs {
+            direct,
+            ..inputs(&roots)
+        };
+        assert!(bind_stage(
+            &stage,
+            &inputs,
+            [None, None],
+            (&mut heaps, &Zero),
+            &mut Kept::default()
+        ));
+        heaps.declared
+    };
+    assert_eq!(both(true, false), [0x4000]);
+    assert_eq!(both(true, true), [0x4000, 0x3014]);
+    assert_eq!(both(false, false), [] as [u64; 0]);
+    assert_eq!(both(false, true), [] as [u64; 0]);
 }
 
 /// Direct, root views bind as root views where a copy holds them, and a
