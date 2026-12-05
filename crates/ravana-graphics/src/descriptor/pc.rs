@@ -685,7 +685,7 @@ fn null_raw_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 /// Makes at `at` the plain sampler: point filtering, clamped, no
-/// comparison, one level.
+/// comparison, every level.
 fn plain_sampler(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let description = D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -697,7 +697,7 @@ fn plain_sampler(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         BorderColor: [0.0; 4],
         MinLOD: 0.0,
-        MaxLOD: 0.0,
+        MaxLOD: f32::MAX,
     };
     unsafe { device.CreateSampler(&raw const description, at) };
 }
