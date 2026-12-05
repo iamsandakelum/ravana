@@ -15,8 +15,9 @@
 //! before is still running. Each sweep lets go of the empty blocks past
 //! those kept: 64 while the card uses under 85 % of its budget, else 2,
 //! and in the PC's memory at most 8, 1 while the PC is short and none
-//! while its commit is critical; no block is made in the PC's memory while
-//! upload buffers are refused. A copy the card has no room for takes free
+//! while its commit is critical; the PC's pool makes 64 blocks at most, a
+//! GiB, and none while the PC is short or upload buffers are refused. A
+//! copy the card has no room for takes free
 //! space in the card's blocks before the PC's memory. `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of
 //! its own again. The meter's longer line tells the blocks and what lies
 //! in them.
@@ -63,6 +64,11 @@ const SPARE_KEPT: usize = 64;
 
 /// The most empty blocks the PC's pool keeps.
 const PC_KEPT: usize = 8;
+
+/// The most blocks the PC's pool makes: 64, a GiB, as copies the card read
+/// over the bus past that took the memory the PC lacked until the card was
+/// lost, at 272 blocks in combined-12 and combined-16.
+const PC_MOST: usize = 64;
 
 /// The milliseconds a piece given back rests before it is used again.
 const REST_MS: u64 = 2_500;
@@ -345,6 +351,20 @@ impl Pool {
 /// The card's pool.
 static CARD: Mutex<Pool> = Mutex::new(Pool::new(0));
 
+/// Whether the PC's pool may make another block with `blocks` made, the PC
+/// `short` of memory or not and upload buffers `refused` or not: under its
+/// most blocks, the PC not short and no upload buffer refused.
+pub const fn pc_grows(blocks: usize, short: bool, refused: bool) -> bool {
+    blocks < PC_MOST && !short && !refused
+}
+
+/// Whether the PC's pool has made its most blocks, so no copy goes to the
+/// PC's memory and the texture pass holds its slots back until it has
+/// room on the card.
+pub fn pc_capped() -> bool {
+    lock(&PC).figures().0 >= PC_MOST
+}
+
 /// The PC's pool.
 static PC: Mutex<Pool> = Mutex::new(Pool::new(PC_BLOCK));
 
@@ -604,8 +624,12 @@ fn texture_in(
     }
     let now = now_ms();
     let kept = if in_pc { &PC_SPARES } else { &SPARES }.load(Ordering::Relaxed);
-    let size = lock(pool).block_size();
-    let grows = grow && !(in_pc && super::room::uploads_refused());
+    let (size, blocks) = {
+        let pool = lock(pool);
+        (pool.block_size(), pool.figures().0)
+    };
+    let grows =
+        grow && (!in_pc || pc_grows(blocks, super::room::short(), super::room::uploads_refused()));
     let (piece, heap) = lock(pool).take(
         (info.SizeInBytes, info.Alignment.max(1)),
         (now, kept),
