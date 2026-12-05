@@ -12,6 +12,16 @@
 //! written since; a submission keeps such rounds off while its own copies
 //! may write records, and while copies grown for more levels are shown.
 //! `RAVANA_HEAP_SYNC_ASIDE=0` runs every round on the submitting thread.
+//!
+//! With `RAVANA_HEAP_SYNC_AT_SUBMIT` (on unless 0) the round is asked as
+//! the title submits, before the line takes the submission, spec 05's
+//! marks: the submission is given the number of a round that begins after
+//! its submit, asked when none waits to begin, and waits for that round,
+//! or a later one where a wait its queue went past was met in memory or a
+//! submission prepared before it wrote a placed heap's memory, so the
+//! round runs while it waits in the line. A record the title writes after
+//! submitting is left to a later round, as the console's card could miss
+//! it too.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +40,22 @@ static ASIDE: Flag = Flag::new("RAVANA_HEAP_SYNC_ASIDE", Rule::OnUnlessZero);
 /// milliseconds: `RAVANA_HEAP_SYNC_EARLY`.
 static EARLY: Number = Number::new("RAVANA_HEAP_SYNC_EARLY");
 
+/// Whether rounds are asked at the title's submit:
+/// `RAVANA_HEAP_SYNC_AT_SUBMIT`, on unless 0.
+static AT_SUBMIT: Flag = Flag::new("RAVANA_HEAP_SYNC_AT_SUBMIT", Rule::OnUnlessZero);
+
+/// Since the meter last spoke: rounds asked at a submit, preparings that
+/// found theirs asked earlier, preparings that asked theirs late, those
+/// with no mark, and preparings whose copies wrote a placed heap's memory.
+static MARKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The round every submission prepared from now on waits for at least: one
+/// begun after a submission's copies wrote a placed heap's memory.
+static PREP_FLOOR: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the marks' line was given to the meter.
+static MARKS_SPEAKING: AtomicBool = AtomicBool::new(false);
+
 /// [`EARLY`] when the switch is unset.
 const EARLY_DEFAULT: i64 = 4;
 
@@ -43,6 +69,8 @@ struct Counts {
     asked: u64,
     /// Rounds done: every round asked up to this one has run.
     done: u64,
+    /// The round begun last: every round asked up to it has begun.
+    running: u64,
     /// When the last asked round began.
     began: Option<Instant>,
 }
@@ -51,6 +79,7 @@ struct Counts {
 static COUNTS: Mutex<Counts> = Mutex::new(Counts {
     asked: 0,
     done: 0,
+    running: 0,
     began: None,
 });
 
@@ -160,6 +189,109 @@ pub fn ask_early() -> Option<Ticket> {
     Some(Ticket(ticket))
 }
 
+/// Whether marks are taken: rounds asked at the title's submit, rounds
+/// aside and their thread started, and a round asked before.
+fn marking(counts: &Counts) -> bool {
+    AT_SUBMIT.on()
+        && ASIDE.on()
+        && STARTED.get() == Some(&true)
+        && (counts.asked != 0 || counts.done != 0)
+}
+
+/// The number of a round that begins after now, asked when none waits to
+/// begin, as the title submits, spec 05's mark: the round asked last when
+/// it has not begun, else the next, asked here; 0 when marks are not
+/// taken.
+pub fn round_after_now() -> u64 {
+    if !AT_SUBMIT.on() {
+        return 0;
+    }
+    let mut counts = counts();
+    if !marking(&counts) {
+        return 0;
+    }
+    let (mark, ask) = round_after(counts.asked, counts.running);
+    if !ask {
+        return mark;
+    }
+    counts.asked = mark;
+    drop(counts);
+    CHANGED.notify_all();
+    MARKS[0].fetch_add(1, Ordering::Relaxed);
+    mark
+}
+
+/// With rounds `asked` asked and round `running` begun last, each round
+/// run in the order asked: the number of a round that begins after now,
+/// and whether it must be asked, the round asked last when it has not
+/// begun, else the next.
+pub const fn round_after(asked: u64, running: u64) -> (u64, bool) {
+    if asked > running {
+        (asked, false)
+    } else {
+        (asked + 1, true)
+    }
+}
+
+/// Whether rounds are asked at the title's submit,
+/// `RAVANA_HEAP_SYNC_AT_SUBMIT`.
+pub fn marks_on() -> bool {
+    AT_SUBMIT.on()
+}
+
+/// The round a submission about to be prepared with `mark` waits for:
+/// asked when it was not, at least the round begun after the last
+/// preparing whose copies wrote a placed heap's memory; none without a
+/// mark, when the submission asks its round as it is prepared.
+pub fn after(mark: u64) -> Option<Ticket> {
+    if !AT_SUBMIT.on() {
+        return None;
+    }
+    if mark == 0 {
+        MARKS[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if !MARKS_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    let mark = mark.max(PREP_FLOOR.load(Ordering::Relaxed));
+    let mut counts = counts();
+    if !marking(&counts) {
+        return None;
+    }
+    let late = counts.asked < mark;
+    counts.asked = counts.asked.max(mark);
+    drop(counts);
+    if late {
+        CHANGED.notify_all();
+        MARKS[2].fetch_add(1, Ordering::Relaxed);
+    } else {
+        MARKS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(Ticket(mark))
+}
+
+/// A submission's copies of title memory wrote a placed heap's memory:
+/// every submission prepared after it waits for a round begun after now.
+pub fn copies_wrote_heaps() {
+    let next = counts().asked + 1;
+    PREP_FLOOR.fetch_max(next, Ordering::Relaxed);
+    MARKS[4].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Tells what the marks did a frame in the last second, when rounds were
+/// asked at the title's submit.
+fn speak(frames: u64, _long: bool) {
+    let [asked, earlier, late, unmarked, wrote] = MARKS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if asked + earlier + late + unmarked == 0 {
+        return;
+    }
+    let frames = frames.max(1);
+    tracing::info!(target: "d3d12", asked_at_submit = asked / frames, found_earlier = earlier / frames, asked_late = late / frames, no_mark = unmarked / frames, copies_wrote_heaps = wrote / frames, "record rounds asked at the title's submit, a frame");
+}
+
 /// Whether the round thread runs, starting it the first time with the
 /// process's host; not without one.
 fn started() -> bool {
@@ -187,6 +319,7 @@ fn next() -> Option<u64> {
     loop {
         if counts.asked > counts.done {
             counts.began = Some(Instant::now());
+            counts.running = counts.asked;
             return Some(counts.asked);
         }
         let lately = counts
