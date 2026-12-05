@@ -833,6 +833,13 @@ pub fn slot_made(
             if let Some(levels) = view.and_then(|view| placed_levels(view, start)) {
                 footprints.note_levels(slot, levels);
             }
+            if !seen && let Some(TitleView::Placed { resource, view, .. }) = view {
+                crate::resource::levels::note_view(
+                    view[1],
+                    view[4],
+                    crate::resource::formats::levels(&description_of(resource)),
+                );
+            }
             outdated
         } else {
             footprints.forget(slot);

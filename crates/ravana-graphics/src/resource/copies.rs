@@ -726,15 +726,36 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
 /// show, so a copy made before any of its views is made starts there too;
 /// else 0.
 fn held_base(state: &Resource, side: &PcSide) -> u32 {
-    if !super::levels::on() || !state.placed() || super::alias::has_writer(state.address()) {
-        return 0;
+    let (base, start) = base_and_start(state, side);
+    super::levels::note_start(start);
+    base
+}
+
+/// [`held_base`] and why the copy starts there, for the census of held
+/// levels.
+fn base_and_start(state: &Resource, side: &PcSide) -> (u32, super::levels::Start) {
+    use super::levels::Start;
+    if !state.placed() {
+        return (0, Start::NotPlaced);
+    }
+    if !super::levels::on() || super::alias::has_writer(state.address()) {
+        return (0, Start::Off);
+    }
+    if let Some(unfit) = super::levels::unfit(state.description()) {
+        return (0, unfit);
     }
     let viewed = crate::draw::heap_pass::first_viewed(state.address()).unwrap_or(u32::MAX);
-    let first = side.wanted.load(Ordering::Acquire).min(viewed);
-    if first == u32::MAX {
-        return 0;
+    let wanted = side.wanted.load(Ordering::Acquire);
+    match (wanted, viewed) {
+        (u32::MAX, u32::MAX) => return (0, Start::Unknown),
+        (0, _) => return (0, Start::Wanted),
+        (_, 0) => return (0, Start::Viewed),
+        _ => {}
     }
-    super::levels::base_level(state.description(), first)
+    match super::levels::base_level(state.description(), wanted.min(viewed)) {
+        0 => (0, Start::Rounded),
+        base => (base, Start::Held),
+    }
 }
 
 /// Asks the title texture at `resource` for views from level `first`, spec

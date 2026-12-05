@@ -71,6 +71,36 @@ fn shapes_that_hold_some_levels() {
     assert!(!shape_fits(&texture(256, 256, 9, 28, 25, 0)));
 }
 
+/// The census of held levels tells the rule a texture breaks first,
+/// written before its shape and its shape before its pipes, and counts the
+/// title's views of 2D textures by first level up to 3, 2D arrays and
+/// others from the first level and above it.
+#[test]
+fn census_tells_why_copies_start_where_they_do() {
+    use crate::resource::levels::{Start, unfit, view_bucket};
+    let plain = texture(256, 256, 9, 28, 9, 0);
+    assert_eq!(unfit(&plain), None);
+    assert_eq!(
+        unfit(&texture(256, 256, 1, 28, 25, RENDER_TARGET)),
+        Some(Start::Written)
+    );
+    assert_eq!(unfit(&texture(256, 256, 1, 28, 25, 0)), Some(Start::Shape));
+    assert_eq!(unfit(&texture(256, 256, 9, 28, 25, 0)), Some(Start::Pipes));
+    let buckets = [
+        (4, 0),
+        (4, 1),
+        (4, 2),
+        (4, 3),
+        (4, 9),
+        (5, 0),
+        (5, 2),
+        (9, 0),
+        (9, 1),
+    ]
+    .map(|(dimension, first)| view_bucket(dimension, first));
+    assert_eq!(buckets, [0, 1, 2, 3, 3, 4, 5, 6, 7]);
+}
+
 /// Base levels of a 256 by 256 texture of four-byte texels in 64 KiB
 /// blocks, whose levels from the third share the first block: views from
 /// the first level hold all; from the second, the levels from there;
