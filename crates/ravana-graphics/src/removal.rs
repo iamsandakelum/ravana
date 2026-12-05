@@ -111,6 +111,36 @@ pub fn kept() -> bool {
     KEPT.on()
 }
 
+/// What the runtime answers an ask for the records of a device that
+/// stands, when it keeps them.
+const STANDING: i32 = 0x887A_0022_u32.cast_signed();
+
+/// Says once, of `device` just made, whether it keeps the records: what it
+/// answers when asked for the lists and the faulting page before any
+/// loss, as the runtime refuses such an ask as not yet available on a
+/// device that keeps them, and answers otherwise on one that does not,
+/// warned of.
+pub fn tell_kept(device: &ID3D12Device) {
+    if !KEPT.on() {
+        return;
+    }
+    let Ok(records) = device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+        tracing::warn!(target: "d3d12", "the device has no removal records to ask: a lost card will not be told by list or page");
+        return;
+    };
+    let lists = unsafe { records.GetAutoBreadcrumbsOutput1() }
+        .err()
+        .map_or(0, |error| error.code().0);
+    let pages = unsafe { records.GetPageFaultAllocationOutput1() }
+        .err()
+        .map_or(0, |error| error.code().0);
+    let kept = lists == STANDING && pages == STANDING;
+    tracing::info!(target: "d3d12", kept, lists = format_args!("{lists:#010x}"), pages = format_args!("{pages:#010x}"), "the device's removal records, as it answers before any loss");
+    if !kept {
+        tracing::warn!(target: "d3d12", "the device does not keep its removal records though they were asked for: a lost card will not be told by list or page");
+    }
+}
+
 /// Turns the records on for the devices made after, when they are kept:
 /// every operation with its context, and the objects at faulting pages.
 /// Whether they are on.

@@ -41,6 +41,7 @@ use windows::core::Interface;
 
 use super::formats::{ResourceDescription, family, layout, pc_format};
 use super::objects::{Resource, description_at, is_resource};
+use super::unread::Why;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer};
@@ -1894,11 +1895,13 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         if !upload.now && last != 0 && frame + 1 < last + PARTLY_FRAMES {
             copy.partly_at.store(last, Ordering::Release);
             count_upload(LEFT_OUT);
+            super::unread::note(Why::Waiting, (from, size), description, base);
             return None;
         }
     }
     if !whole && title.iter().all(|&byte| byte == 0) {
         count_upload(LEFT_OUT);
+        super::unread::note(Why::Zeros, (from, size), description, base);
         return None;
     }
     let digest = if check == Check::Written {

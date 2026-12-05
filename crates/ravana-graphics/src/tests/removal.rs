@@ -361,3 +361,30 @@ fn list_names_are_read_back() {
     assert!(names.starts_with("host list "), "{names}");
     assert!(names.ends_with(", a list without a name"), "{names}");
 }
+
+/// On the card, the device made for the tests keeps its removal records,
+/// as they were turned on before it was made: asked for its lists and its
+/// faulting page while it stands, it answers that they are not available
+/// yet, as only a device keeping them does.
+#[test]
+fn the_device_keeps_its_records() {
+    use windows::Win32::Graphics::Direct3D12::ID3D12DeviceRemovedExtendedData1;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::removal::kept() {
+        return;
+    }
+    let records: ID3D12DeviceRemovedExtendedData1 = host.device().cast().unwrap();
+    let standing = 0x887A_0022_u32.cast_signed();
+    let lists = unsafe { records.GetAutoBreadcrumbsOutput1() }
+        .err()
+        .map(|error| error.code().0);
+    let pages = unsafe { records.GetPageFaultAllocationOutput1() }
+        .err()
+        .map(|error| error.code().0);
+    assert_eq!((lists, pages), (Some(standing), Some(standing)));
+}

@@ -524,6 +524,42 @@ fn title_reads_pass_over_stack_guard_pages() {
     unsafe { vm::free(base, 0, 0x8000) }.unwrap();
 }
 
+/// The 64 KiB blocks of title memory a read cannot read whole, as told of
+/// uploads left out: of four blocks with the second and fourth reserved
+/// only, those two, with no book view there; a range starting inside the
+/// first counts each block it touches once.
+#[test]
+fn unread_blocks_of_reserved_memory() {
+    use crate::memory::copy::{Unread, unread_blocks};
+    use ravana_sys::vm::{self, Placement};
+    const BLOCK: usize = 64 << 10;
+    ravana_watch::fault::install();
+    let base = vm::allocate(None, 4 * BLOCK, 0x2000, 0x04, Placement::ANYWHERE).unwrap();
+    for block in [0, 2] {
+        vm::allocate(
+            Some(base + block * BLOCK),
+            BLOCK,
+            0x1000,
+            0x04,
+            Placement::ANYWHERE,
+        )
+        .unwrap();
+    }
+    let whole = Unread {
+        blocks: 4,
+        without_book: 2,
+        in_book: 0,
+    };
+    assert_eq!(unread_blocks(base, 4 * BLOCK), whole);
+    let inside = Unread {
+        blocks: 3,
+        without_book: 1,
+        in_book: 0,
+    };
+    assert_eq!(unread_blocks(base + BLOCK / 2, 2 * BLOCK), inside);
+    unsafe { vm::free(base, 0, 0x8000) }.unwrap();
+}
+
 /// Spec 01 3.18's idle time for windows by the PC's free memory, with
 /// figures of our own: five minutes with 16 GiB free, ten seconds with 8,
 /// five with 3, two with 1.
@@ -2341,6 +2377,124 @@ fn steps_take_the_copy_flights_write_through() {
     unregister(base + offset, inner_object);
     unregister(base, outer_object);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, a fill over two neighbouring buffer objects that flights
+/// behind a fence write, each through its own copy, with title memory
+/// before them, is done on the card piece by piece: each object's bytes
+/// out of its copy and the title's out of a copy holding them, laid side
+/// by side where the fill's slot points; its submission does not wait.
+/// Should it wait, a watchdog signals the fence after five seconds.
+#[test]
+fn steps_take_fills_piece_by_piece() {
+    use crate::list::host::HostList;
+    use crate::list::{card_steps, flights};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_FENCE_FLAG_NONE,
+        ID3D12DescriptorHeap, ID3D12Fence,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let Some(memory) = title_block(0x1E_0000_0000, size) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let (first, second, small) = (base + 0x1_0100, base + 0x1_0200, 0x100_u64);
+    let (first_object, second_object) = (0x5150_00B0_usize, 0x5150_00B1_usize);
+    register(first, small, first_object);
+    register(second, small, second_object);
+    let one = crate::memory::table::find(host, first, small).unwrap();
+    let two = crate::memory::table::find(host, second, small).unwrap();
+    assert_ne!(one.serial(), two.serial());
+    if let (Some(one_card), Some(two_card)) = (one.card(), two.card()) {
+        flights::force_stage(2);
+        card_steps::force(Some(2));
+        one.refresh(first, small);
+        two.refresh(second, small);
+        let description = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        let slots: ID3D12DescriptorHeap =
+            unsafe { host.device().CreateDescriptorHeap(&raw const description) }.unwrap();
+        let slot = unsafe { slots.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let blocker: ID3D12Fence =
+            unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        crate::list::send::wait_sent();
+        unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+        let unblock = Unblock(blocker.clone());
+        let (told, heard) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if heard.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = unsafe { blocker.Signal(1) };
+            }
+        });
+        let mut list = HostList::fresh(host).unwrap();
+        list.declare_written(&one, first, small);
+        list.declare_written(&two, second, small);
+        let uploads = (
+            written_by_card(&list, &one_card.card.resource, 0, 0x3C),
+            written_by_card(&list, &two_card.card.resource, 0, 0x4D),
+        );
+        submit_alone(host, list);
+        let started = Instant::now();
+        let mut list = HostList::fresh(host).unwrap();
+        let filled = list.fill_for_slot(host, (base + 0x1_0000, 0x300), (slot, 0x300));
+        submit_alone(host, list);
+        let took = started.elapsed();
+        let flying = !flights::idle();
+        let made = card_steps::last();
+        let _ = told.send(());
+        let _ = watchdog.join();
+        drop(unblock);
+        flights::drain();
+        card_steps::force(None);
+        flights::force(false);
+        assert!(filled.is_some(), "no scratch for the fill");
+        assert!(
+            took < Duration::from_secs(2),
+            "the fill's submission waited {took:?} for the flights"
+        );
+        assert!(
+            flying,
+            "the flights had landed before the fill's submission"
+        );
+        let (between, pointed) = made.expect("the fill was not done on the card");
+        assert_eq!(pointed.len(), 1);
+        let mut expected = vec![0x5A_u8; 0x300];
+        expected[0x100..0x110].fill(0x3C);
+        expected[0x200..0x210].fill(0x4D);
+        assert_eq!(
+            read_back(host, &between.resource, pointed[0].1, 0x300),
+            expected
+        );
+        drop((uploads, slots));
+    }
+    drop((one, two));
+    unregister(second, second_object);
+    unregister(first, first_object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// `size` bytes of write-watched memory of the game's at `lowest` or
+/// above, every byte 0x5A; none when it cannot be had.
+fn title_block(lowest: usize, size: usize) -> Option<usize> {
+    let placement = ravana_sys::vm::Placement {
+        lowest,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement).ok()?;
+    assert!(ravana_sys::safe::write(memory, &vec![0x5A; size]));
+    Some(memory)
 }
 
 /// Records into `list` a copy of 16 bytes of `byte` to `at` in `card`, as a
