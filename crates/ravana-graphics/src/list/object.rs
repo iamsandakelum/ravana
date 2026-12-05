@@ -242,7 +242,7 @@ pub unsafe extern "system" fn get_type(this: *mut c_void) -> u32 {
 
 /// `Close`: the PC list, when there is one, is closed; a command recorded
 /// into it that the driver refuses is fatal to the run. Written down with
-/// `RAVANA_THIN`.
+/// `RAVANA_THIN`, the list's calls handed to the threads with it.
 ///
 /// # Safety
 ///
@@ -250,6 +250,7 @@ pub unsafe extern "system" fn get_type(this: *mut c_void) -> u32 {
 pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
     let closed = |this: *mut c_void| unsafe { close_now(this) };
     unsafe { super::thin::write(this, closed) };
+    unsafe { super::thin::send_written(this) };
     S_OK
 }
 
