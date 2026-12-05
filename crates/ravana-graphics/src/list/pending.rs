@@ -98,8 +98,12 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 /// changes only the megabytes compared, found unchanged and taken, with
 /// their runs; the megabytes of landed pages left and taken; the
 /// refreshes of memory not watched and what they took whole, the stale
-/// runs of pages held before and never held, and, among all of those, what
-/// exact copies took.
+/// runs of pages held before and never held, among all of those what
+/// exact copies took, and the milliseconds, summed over the threads, of
+/// the filter, the submission's question and its guards, the refreshes'
+/// asking and planning, their taking, their questions alone and their
+/// looks whether nothing is new, with the refreshes that asked and the
+/// pages they planned.
 pub fn tell_counts(frames: u64) {
     tell_questions(frames);
     let [flushes, spans, known, spread] = COUNTS
@@ -109,7 +113,8 @@ pub fn tell_counts(frames: u64) {
     let [echoed, landed_taken] = memory::copy::echo_tally();
     let [unwatched, whole, held, fresh] = memory::copy::taken_tally();
     let exact = EXACT_TAKEN.swap(0, Ordering::Relaxed);
-    let [asking, taking] = memory::copy::time_tally();
+    let [asking, taking, alone, looks] = memory::copy::time_tally();
+    let [asked_spans, asked_pages] = memory::copy::asked_tally();
     let [filter, question, guards] = PHASES
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
@@ -120,7 +125,7 @@ pub fn tell_counts(frames: u64) {
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let megabytes =
         |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
-    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), exact_mb = megabytes(exact), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), "refreshes per frame, beside their part");
+    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), exact_mb = megabytes(exact), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), question_alone_ms = millis(alone), looks_ms = millis(looks), asked_spans = per(asked_spans), asked_pages = per(asked_pages), "refreshes per frame, beside their part");
 }
 
 /// Tells, for a meter second of `frames` frames, what the submissions'
@@ -131,14 +136,20 @@ pub fn tell_counts(frames: u64) {
 /// milliseconds and the longest call, the waits for ranges another thread
 /// held with their milliseconds, the milliseconds noting in the log and
 /// those of the queries in all; then every other thread's kernel calls
-/// and their milliseconds.
+/// and their milliseconds; then the ranges asked one by one, answered
+/// from a standing query's coverage, as quiet, by the kernel and by guards
+/// put on there and then with their milliseconds; and the times a thread
+/// found the log's lock taken.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's nanoseconds are far below 2^52"
 )]
 fn tell_questions(frames: u64) {
     use ravana_watch::ask::Tally;
+    static LOG_WAITS: AtomicU64 = AtomicU64::new(0);
     let (tally, longest) = ravana_watch::ask::take_tally();
+    let waits = ravana_watch::log_waits();
+    let log_waits = waits.saturating_sub(LOG_WAITS.swap(waits, Ordering::Relaxed));
     if tally.iter().all(|&count| count == 0) {
         return;
     }
@@ -164,7 +175,13 @@ fn tell_questions(frames: u64) {
         queries_ms = millis(Tally::SubmissionNs),
         other_calls = per(Tally::OtherCalls),
         other_ms = millis(Tally::OtherNs),
-        "the write log's questions per frame: the submitting thread's queries, then every other kernel call"
+        ranges_covered = per(Tally::Covered),
+        ranges_quiet = per(Tally::Quiet),
+        ranges_kernel = per(Tally::Kernel),
+        ranges_guarded = per(Tally::Guarded),
+        ranges_guarded_ms = millis(Tally::GuardedNs),
+        log_lock_waits = format!("{:.1}", per_frame(log_waits, frames)),
+        "the write log's questions per frame: the submitting thread's queries, then every other kernel call, then the ranges asked one by one"
     );
 }
 
@@ -217,8 +234,9 @@ impl Pending {
         COUNTS[0].fetch_add(1, Ordering::Relaxed);
         COUNTS[1].fetch_add(self.spans.len() as u64, Ordering::Relaxed);
         let light = memory::copy::light();
+        let checked = light && self.spans.len() <= ONE_HOLD;
         let mut taken = 0;
-        if light && self.spans.len() <= ONE_HOLD {
+        if checked {
             let mut known = Vec::new();
             timed(Phase::Filter, || {
                 let reading = ravana_watch::reading();
@@ -251,11 +269,11 @@ impl Pending {
         let spans = std::mem::take(&mut self.spans);
         taken += if spreads() && spans.len() >= FEWEST_SPREAD {
             COUNTS[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-            spread(spans, light)
+            spread(spans, light, checked)
         } else {
             spans
                 .iter()
-                .map(|(copy, from, to)| refresh(copy, *from, *to))
+                .map(|(copy, from, to)| refresh(copy, *from, *to, checked))
                 .sum()
         };
         if batch {
@@ -285,9 +303,10 @@ fn spreading(text: Option<&str>, processors: Option<usize>) -> bool {
 /// Brings `spans` up to date on the helpers and this thread, spec 01 3.9
 /// step 3: with light refresh in chunks of 32, each chunk of a flush of
 /// more than 256 first dropping, under a hold of the write log of its own,
-/// the spans whose copies know nothing is new; without, a job each. The
-/// bytes taken.
-fn spread(spans: Vec<Span>, light: bool) -> u64 {
+/// the spans whose copies know nothing is new; without, a job each. A span
+/// already found not known, `checked`, or so found by its chunk, is not
+/// looked at again. The bytes taken.
+fn spread(spans: Vec<Span>, light: bool, checked: bool) -> u64 {
     let taken = Arc::new(AtomicU64::new(0));
     let spans: Arc<[Span]> = spans.into();
     if light {
@@ -313,7 +332,7 @@ fn spread(spans: Vec<Span>, light: bool) -> u64 {
                     if quiet {
                         exact_within(*from, *to)
                     } else {
-                        refresh(copy, *from, *to)
+                        refresh(copy, *from, *to, checked || filtered)
                     }
                 })
                 .sum();
@@ -325,7 +344,7 @@ fn spread(spans: Vec<Span>, light: bool) -> u64 {
                 let (all, sum) = (Arc::clone(&spans), Arc::clone(&taken));
                 Box::new(move || {
                     if let Some((copy, from, to)) = all.get(index) {
-                        sum.fetch_add(refresh(copy, *from, *to), Ordering::Relaxed);
+                        sum.fetch_add(refresh(copy, *from, *to, false), Ordering::Relaxed);
                     }
                 }) as wide::Job
             })
@@ -337,8 +356,13 @@ fn spread(spans: Vec<Span>, light: bool) -> u64 {
 
 /// Brings `[from, to)` of `copy` up to date, and the exact copies over it:
 /// the bytes taken.
-fn refresh(copy: &Copy, from: u64, to: u64) -> u64 {
-    copy.refresh(from, to - from) + exact_within(from, to)
+fn refresh(copy: &Copy, from: u64, to: u64, checked: bool) -> u64 {
+    let taken = if checked {
+        copy.refresh_checked(from, to - from)
+    } else {
+        copy.refresh(from, to - from)
+    };
+    taken + exact_within(from, to)
 }
 
 /// Brings the exact copies over title memory `[from, to)` up to date,
