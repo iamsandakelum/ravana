@@ -1,5 +1,6 @@
 //! Spec 05 3.20 on the card: a slot of a texture not filled yet shows the
-//! grey stand-in, and its copy once the submission filling it has run.
+//! grey stand-in, and its copy from the submission whose lead-in records
+//! its first upload on, scratch slots of tables made afresh too.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
@@ -9,12 +10,12 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::copy_slots::{pattern, release, title_texture};
 use super::rounds::heap;
 use crate::descriptor::heap::DescriptorHeap;
-use crate::descriptor::pc::{PcHeap, rebuild_slot};
-use crate::descriptor::standin::{set_on, show};
+use crate::descriptor::pc::{PcHeap, make_slot_at, rebuild_slot};
+use crate::descriptor::standin::{set_on, show, take_noted};
 use crate::descriptor::write::shader_resource;
 use crate::host::Host;
 use crate::list::handoff::{Run, Side};
-use crate::list::host::HostList;
+use crate::list::host::{HostList, Standing};
 use crate::object::{Object, S_OK};
 use crate::resource::copies::{Ask, ask_upload, copy_of};
 
@@ -60,11 +61,11 @@ fn submit(host: &Host, upload: usize) {
     .run(host);
 }
 
-/// A shader view of a texture whose copy is made for a draw before its
-/// first upload has run shows the stand-in, the very descriptor a 2D view
-/// of the stand-in makes; the submission carrying the upload fills the
-/// copy, and the next submission makes the slot again over the copy. A
-/// view of integers takes no stand-in.
+/// A shader view of a texture whose copy is made for a draw before a
+/// lead-in records its first upload shows the stand-in, the very
+/// descriptor a 2D view of the stand-in makes; the submission whose
+/// lead-in records the upload makes the slot again over the copy before
+/// its list runs. A view of integers takes no stand-in.
 #[test]
 fn slots_stand_in_until_filled() {
     let _turn = super::host::CARD
@@ -108,10 +109,68 @@ fn slots_stand_in_until_filled() {
     assert_eq!(slot_bytes(&card, 4, size), stand_in);
     submit(host, texture.expose_provenance());
     assert_ne!(copy.uploaded_in(), 0);
-    assert_eq!(slot_bytes(&card, 4, size), stand_in);
-    submit(host, 0);
     assert_ne!(slot_bytes(&card, 4, size), stand_in);
     drop(copy);
+    assert_eq!((release(views), release(texture)), (0, 0));
+    drop(memory);
+}
+
+/// A scratch slot of a table made afresh that showed the stand-in, noted
+/// on its list, shows it until that list's submission, whose lead-in
+/// records the copy's first upload and which makes the slot again over
+/// the copy before the list runs.
+#[test]
+fn fresh_slots_stand_in_until_filled() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let _on = On::new();
+    let size = unsafe {
+        host.device()
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    };
+    let size = usize::try_from(size).unwrap();
+    let (made, views) = heap(0, 16, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let title: &'static DescriptorHeap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let Some(card) = title.card_side() else {
+        panic!("no card side of a view heap");
+    };
+    let (memory, texture) = title_texture(&pattern(23));
+    let handle = title.handle(6).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), handle) };
+    let scratch = card.take(1).unwrap();
+    take_noted();
+    make_slot_at(host, &card, title, 6, scratch, true);
+    let copy = take_noted().unwrap();
+    let standing = slot_bytes(&card, scratch, size);
+    let mut list = HostList::fresh(host).unwrap();
+    list.note_standing(Standing {
+        pc: std::sync::Arc::clone(&card),
+        heap: title,
+        title_slot: 6,
+        pc_slot: scratch,
+        copy: copy.clone(),
+    });
+    assert!(unsafe { ask_upload(&mut list, texture.expose_provenance()) });
+    assert!(list.close().is_ok());
+    assert_eq!(slot_bytes(&card, scratch, size), standing);
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    assert!(copy.upgrade().is_some_and(|copy| copy.filled()));
+    assert_ne!(slot_bytes(&card, scratch, size), standing);
+    card.give_back(scratch, 1);
+    drop(card);
     assert_eq!((release(views), release(texture)), (0, 0));
     drop(memory);
 }

@@ -1745,10 +1745,15 @@ pub fn carried() -> Vec<Upload> {
 }
 
 /// Whether views may show `copy` itself: always one the card renders,
-/// holds depth in or writes, or one it wrote; a game-filled one once the
-/// submission that ran its first upload has finished.
+/// holds depth in or writes, or one it wrote; a game-filled one once a
+/// lead-in has recorded its first upload, as the lists behind that lead-in
+/// and every later submission read it filled, or once the submission that
+/// noted it uploaded otherwise has finished.
 pub fn shown_yet(copy: &PcTexture) -> bool {
-    if copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0 || copy.is_written() {
+    if copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0
+        || copy.is_written()
+        || copy.filled()
+    {
         return true;
     }
     let at = copy.uploaded_in();

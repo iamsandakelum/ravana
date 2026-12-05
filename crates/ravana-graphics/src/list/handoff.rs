@@ -186,6 +186,12 @@ impl Run {
         costs::timed(Part::Remakes, || {
             crate::descriptor::waits::release();
             crate::descriptor::standin::swap(host);
+            let fresh = self
+                .sides
+                .iter()
+                .map(|side| side.host.remake_standing(host))
+                .sum();
+            crate::descriptor::standin::remade(fresh);
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         drop(awake);
