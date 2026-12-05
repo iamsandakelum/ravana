@@ -1161,3 +1161,51 @@ fn each_compare_keeps_its_results() {
     }
     drop(copies);
 }
+
+/// Spec 03 3.10 on the card, with flights on for this thread: the pieces a
+/// compare flags are fetched on the copy queue of the landing's own, and a
+/// "shader" write to the card side reaches title memory as on the queue
+/// that draws, the title's bytes beside it kept.
+#[test]
+fn fetches_go_on_a_copy_queue_while_flying() {
+    use crate::memory::factory::{Kind, make};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 2_usize << 20;
+    let title = vec![0x5A_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0073_usize;
+    crate::memory::table::register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    let Some(card) = copy.card() else {
+        crate::memory::table::unregister(start, object);
+        return;
+    };
+    crate::list::flights::force(true);
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    let offset = 1_u64 << 20;
+    let declared = crate::memory::back::declared(&copy, start + offset, 64 << 10);
+    let mut plan = crate::memory::back::before(host, declared.into_iter().collect());
+    let Some(upload) = make(host, Kind::Upload, 16) else {
+        panic!("no upload buffer");
+    };
+    let written = [0x3C_u8; 16];
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { at.copy_from_nonoverlapping(written.as_ptr(), 16) };
+    run_on_card(host, |list| unsafe {
+        list.CopyBufferRegion(&card.card.resource, offset + 300, &upload.resource, 0, 16);
+    });
+    crate::memory::back::queue_compare(host, &mut plan);
+    assert!(host.run_now(&[]).is_ok());
+    crate::memory::back::after(host, plan);
+    crate::list::flights::force(false);
+    let place = usize::try_from(offset).unwrap_or(0) + 300;
+    assert_eq!(title[place..place + 16], written);
+    assert_eq!((title[place - 1], title[place + 16]), (0x5A, 0x5A));
+    crate::memory::table::unregister(start, object);
+}

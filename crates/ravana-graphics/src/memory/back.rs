@@ -19,6 +19,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Number, Rule};
+use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 
 use super::card::Ranges;
 use super::compare::{self, Pass};
@@ -578,15 +579,18 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)]) {
         places.push(at);
         at += to - from;
     }
-    run_on_card(host, |list| {
+    let record = |commands: &ID3D12GraphicsCommandList| {
         for ((copy, _), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
             if let Some(card) = copy.card() {
                 let (target, source, length) = (&fetch.resource, &card.card.resource, to - from);
-                let commands = list.list();
                 unsafe { commands.CopyBufferRegion(target, place, source, from, length) };
             }
         }
-    });
+    };
+    let aside = crate::list::flights::on() && super::fetch::run(host, record);
+    if !aside {
+        run_on_card(host, |list| record(list.list()));
+    }
     for ((copy, _), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
         let length = usize::try_from(to - from).unwrap_or(0);
         let start = fetch.cpu + usize::try_from(place).unwrap_or(0);
