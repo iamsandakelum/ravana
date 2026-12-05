@@ -64,12 +64,14 @@ use crate::memory::address::{self, Ready, ReadyInputs};
 use crate::memory::copy::read_title;
 use crate::memory::table;
 use crate::object::Object;
+use crate::output::capture::at::Watch;
 use crate::output::capture::views;
 use crate::pipeline::Pipeline;
 use crate::pipeline::build_queue;
 use crate::pipeline::builder;
 use crate::pipeline::host_build::HostPipeline;
 use crate::pipeline::root::{self, ViewKind};
+use crate::resource::copies::PcTexture;
 
 /// Counts a dispatch flagged as counted in threads as groups at `0`.
 static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnUnlessZero);
@@ -747,13 +749,13 @@ unsafe fn run(
     }
     let fold = fold(&made);
     twins_back(host, pc, (state, recorded));
-    if !bind_call(
+    let Some(watched) = bind_watched(
         host,
         pc,
         (state, *heaps),
-        &made,
+        (&made, pipeline),
         (call, indexed, threads, fold),
-    ) {
+    ) else {
         if builds {
             builder::rest(
                 crate::frames_begun(),
@@ -762,10 +764,13 @@ unsafe fn run(
         }
         dropped(Why::Unbound);
         return;
-    }
+    };
     pc.indirect.keep(Arc::clone(&made));
     note_call(pc, pipeline, || format!("{call:?}"));
-    if record(pc, state, recorded.topology, &made) {
+    snap(host, pc, &watched, "before");
+    let recorded_call = record(pc, state, recorded.topology, &made);
+    snap(host, pc, &watched, "after");
+    if recorded_call {
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
         if call == Call::Dispatch {
@@ -778,6 +783,64 @@ unsafe fn run(
         pc.indirect.dispatched();
     } else if stores(&made) {
         pc.indirect.close_batch(Closed::Store);
+    }
+}
+
+/// A watched call, `RAVANA_CAPTURE_AT`, with the copies it named; none
+/// and no copies for a call not watched.
+type Watched = (Option<Watch>, Vec<Arc<PcTexture>>);
+
+/// Binds `made` for `call` on `pc` as [`bind_call`] does, noting the
+/// copies it names when the call of the title's `pipeline` is watched:
+/// the watch with them; none when the call cannot be bound.
+fn bind_watched(
+    host: &Host,
+    pc: &mut HostList,
+    (state, heaps): (&DrawState, [usize; 2]),
+    (made, pipeline): (&HostPipeline, &Pipeline),
+    (call, indexed, threads, fold): (Call, bool, u32, u32),
+) -> Option<Watched> {
+    let watch = crate::output::capture::at::watched(pipeline);
+    let bound = bind_call(
+        host,
+        pc,
+        (state, heaps),
+        made,
+        (call, indexed, threads, fold),
+    );
+    let named = watched_copies(pc, watch.as_ref(), call == Call::Dispatch);
+    bound.then_some((watch, named))
+}
+
+/// The copies the call just bound on `pc` named, when it is watched,
+/// `RAVANA_CAPTURE_AT`: those it wanted, the depth copies of the twins
+/// among them, and for a draw, not a `dispatch`, the targets it renders
+/// to; none otherwise.
+fn watched_copies(pc: &HostList, watch: Option<&Watch>, dispatch: bool) -> Vec<Arc<PcTexture>> {
+    let named = crate::output::capture::at::end();
+    if watch.is_none() {
+        return Vec::new();
+    }
+    let mut copies: Vec<Arc<PcTexture>> = Vec::with_capacity(named.len());
+    let depths = named.iter().filter_map(|copy| copy.depth_of());
+    let targets = if dispatch {
+        Vec::new()
+    } else {
+        pc.targets.copies()
+    };
+    for copy in named.iter().cloned().chain(depths).chain(targets) {
+        if !copies.iter().any(|known| Arc::ptr_eq(known, &copy)) {
+            copies.push(copy);
+        }
+    }
+    copies
+}
+
+/// Copies back on `pc`, of `host`'s device, the copies a watched call
+/// named as they stand `when` it runs, when it is watched.
+fn snap(host: &Host, pc: &HostList, (watch, copies): &Watched, when: &str) {
+    if let Some(watch) = watch {
+        crate::output::capture::at::snap(host.device(), pc, copies, (watch, when));
     }
 }
 
@@ -1360,13 +1423,13 @@ unsafe fn run_indirect(
         return;
     };
     pc.note_work();
-    if !bind_call(
+    let Some(watched) = bind_watched(
         host,
         pc,
         (state, *heaps),
-        &made,
+        (&made, pipeline),
         (call, kind == INDEXED, 0, 0),
-    ) {
+    ) else {
         if builds {
             builder::rest(
                 crate::frames_begun(),
@@ -1375,9 +1438,11 @@ unsafe fn run_indirect(
         }
         dropped(Why::Unbound);
         return;
-    }
+    };
     note_call(pc, pipeline, || format!("indirect {call:?} most {most}"));
+    snap(host, pc, &watched, "before");
     execute(pc, made_signature, &reading);
+    snap(host, pc, &watched, "after");
     read_back(
         host,
         pc,

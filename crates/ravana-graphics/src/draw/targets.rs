@@ -42,6 +42,16 @@ pub struct TargetStates {
 }
 
 impl TargetStates {
+    /// The copies of the targets bound last: the render targets', then the
+    /// depth target's.
+    pub(crate) fn copies(&self) -> Vec<Arc<PcTexture>> {
+        self.colours
+            .iter()
+            .cloned()
+            .chain(self.depth.iter().map(|(copy, _)| Arc::clone(copy)))
+            .collect()
+    }
+
     /// The targets just bound: `colours`, wanted in rendering, and
     /// `depth`, wanted in the state its view asks.
     pub(crate) fn bound(

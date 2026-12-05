@@ -197,3 +197,14 @@ fn indirect_records_are_told_word_by_word() {
     assert_eq!(words(&record, 4), "6");
     assert_eq!(words(&record, 64), "6 1 2710 9090909");
 }
+
+/// The programs `RAVANA_CAPTURE_AT` watches are named by short hashes,
+/// comma-separated, in any case, with spaces and empty items left out.
+#[test]
+fn watched_programs_are_named_by_short_hashes() {
+    assert_eq!(
+        super::at::parse(" F0C91B4D2578F5BF, ,e070816c3b889df0,"),
+        vec!["f0c91b4d2578f5bf".to_owned(), "e070816c3b889df0".to_owned()]
+    );
+    assert_eq!(super::at::parse(""), Vec::<String>::new());
+}
