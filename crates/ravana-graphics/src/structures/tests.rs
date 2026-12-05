@@ -1,8 +1,8 @@
 //! Host ray-tracing structures: ranges cut and joined, instances given
 //! host structures, the formats the host builds from, structures ended by
 //! others over their bytes, and, on the card, levels built, updated,
-//! copied and refused, and built from the console's packed indices and
-//! quantised positions.
+//! copied and refused, built from the console's packed indices and
+//! quantised positions, and ended as the title gives their memory back.
 
 use std::collections::BTreeMap;
 use std::sync::PoisonError;
@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::slabs::{give_range, scratch_size, take_range};
 use super::{
     ALLOW_UPDATE, BOOK, COUNTS, Inputs, Job, NAMELESS, Refusal, Triangles, UNPACKED_INDICES,
-    UNPACKED_POSITIONS, UPDATE, UPDATES, at, bottom_of, overlapping, record_copy, record_jobs,
-    rewrite, shape_of,
+    UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made, bottom_of, given_back, overlapping,
+    record_copy, record_jobs, rewrite, shape_of,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -324,4 +324,39 @@ fn packed_geometries_are_built_on_the_card() {
     );
     let sizes = sizes_on_the_card(host, list, &[destination]);
     assert!(sizes[0] > 0, "{sizes:?}");
+}
+
+/// On the card: a structure ends when the title gives its memory back,
+/// and every structure in a block of structure memory when the block goes
+/// back; one elsewhere stays.
+#[test]
+fn structures_end_with_their_memory() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let block = 0x7E00_0040_0000_u64;
+    let (first, second, apart) = (block + 0x1000, block + 0x3000, block + 0x10_0000);
+    block_made(block, 0x8000);
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [first, second, apart].map(|at| job(at, 0, 0, Inputs::Bottom(vec![triangles])));
+    record_jobs(host, &mut list, &jobs, false);
+    assert!(
+        [first, second, apart]
+            .iter()
+            .all(|&address| at(address).is_some())
+    );
+    given_back(apart);
+    assert_eq!(at(apart), None);
+    assert!(at(first).is_some() && at(second).is_some());
+    given_back(block);
+    assert_eq!((at(first), at(second)), (None, None));
 }

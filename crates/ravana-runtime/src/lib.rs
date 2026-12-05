@@ -26,6 +26,7 @@ mod notices;
 mod output;
 mod pager;
 mod stacks;
+mod structures;
 mod stubs;
 mod upscaler;
 mod watchdog;
@@ -355,6 +356,7 @@ fn bootstrap() -> Result<u32, String> {
     ravana_prompts::install(image.base_address(), BUILD.get());
     pager::install(image.base_address(), BUILD.get())?;
     heap::install(image.base_address(), BUILD.get());
+    structures::install(image.base_address(), BUILD.get());
     output::apply(image, console);
     upscaler::apply(image, console);
     changes::write_sites(image);

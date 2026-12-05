@@ -17,8 +17,9 @@
 //! A structure lies in Ravana's own memory, in the book of
 //! structures under the title address it was built at, with the bytes the
 //! title gave it there: a structure built over part of another's ends the
-//! other, as the title's memory there was given again; one built there
-//! again reuses its range when it fits. A list keeps every range it builds,
+//! other, as the title's memory there was given again, and one whose
+//! memory the title gives back ends with it, every one in a block given
+//! back too; one built there again reuses its range when it fits. A list keeps every range it builds,
 //! copies or reads, and a top level those of the bottom levels it names,
 //! so no range is used again while anything may still read it.
 //!
@@ -201,9 +202,10 @@ struct Structure {
 static BOOK: Mutex<BTreeMap<u64, Structure>> = Mutex::new(BTreeMap::new());
 
 /// Builds, updates, rehydrates, copies, instances naming no host
-/// structure, calls on no list of Ravana's, and geometries whose indices
-/// and whose positions were unpacked, since the start.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// structure, calls on no list of Ravana's, geometries whose indices and
+/// whose positions were unpacked, and structures ended as the title gave
+/// their memory back, since the start.
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Where [`COUNTS`] counts builds.
 const BUILDS: usize = 0;
@@ -229,19 +231,67 @@ const UNPACKED_INDICES: usize = 6;
 /// Where it counts geometries whose positions were unpacked.
 const UNPACKED_POSITIONS: usize = 7;
 
+/// Where it counts structures ended as the title gave their memory back.
+const GIVEN_BACK: usize = 8;
+
+/// The blocks of structure memory the title was given, by address, with
+/// their bytes.
+static BLOCKS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
 /// Structures not built since the start, in [`REFUSALS`]' order.
 static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// Whether the structures' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title's structures are built on the host: asked with
-/// `RAVANA_HOST_STRUCTURES=1`, ray tracing not set off, and a card that
-/// answers DXR 1.1.
+/// Whether host structures are asked for: `RAVANA_HOST_STRUCTURES=1` and
+/// ray tracing not set off, whatever the card answers.
+pub fn wanted() -> bool {
+    STRUCTURES.on() && crate::effective::asked().0 != RayTracing::Off
+}
+
+/// Whether the title's structures are built on the host: asked for, on a
+/// card that answers DXR 1.1.
 pub fn on() -> bool {
-    STRUCTURES.on()
-        && crate::effective::asked().0 != RayTracing::Off
-        && crate::rays::dxr_1_1().is_some()
+    wanted() && crate::rays::dxr_1_1().is_some()
+}
+
+/// Notes the block of structure memory of `size` bytes the title was given
+/// at `memory`.
+pub fn block_made(memory: u64, size: u64) {
+    if memory != 0 && size != 0 {
+        BLOCKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(memory, size);
+    }
+}
+
+/// Ends the structures in the title's structure memory given back at
+/// `memory`: every one in its block where it is a block, else the one
+/// built there.
+pub fn given_back(memory: u64) {
+    let block = BLOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&memory);
+    let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let ended: Vec<u64> = match block {
+        Some(size) => book
+            .range(memory..memory.saturating_add(size))
+            .map(|(&at, _)| at)
+            .collect(),
+        None => book
+            .contains_key(&memory)
+            .then_some(memory)
+            .into_iter()
+            .collect(),
+    };
+    for at in &ended {
+        book.remove(at);
+    }
+    drop(book);
+    COUNTS[GIVEN_BACK].fetch_add(u64::try_from(ended.len()).unwrap_or(0), Ordering::Relaxed);
 }
 
 /// Records `jobs` at this place of the title's `list`, rehydrates when
@@ -1075,8 +1125,9 @@ pub fn overlapping<T>(
 /// Tells, on the meter's longer lines, the builds, updates, rehydrates and
 /// copies recorded since the start, the instances naming no host
 /// structure, the calls on no list of Ravana's, the geometries whose
-/// indices or positions were unpacked, the structures not built by why,
-/// those in the book, and the buffers they lie in.
+/// indices or positions were unpacked, the structures ended as the title
+/// gave their memory back, those not built by why, those in the book, and
+/// the buffers they lie in.
 fn speak(_frames: u64, long: bool) {
     if !long {
         return;
@@ -1097,6 +1148,7 @@ fn speak(_frames: u64, long: bool) {
         no_list = counts[NO_LIST],
         unpacked_indices = counts[UNPACKED_INDICES],
         unpacked_positions = counts[UNPACKED_POSITIONS],
+        given_back = counts[GIVEN_BACK],
         refused_boxes = refused[0],
         refused_empty = refused[1],
         refused_unreadable = refused[2],
