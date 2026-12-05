@@ -54,10 +54,10 @@ void main(uint3 thread : SV_DispatchThreadID)
 const TALLY_BYTES: u64 = 256;
 
 /// How long after the last submission the card is still kept busy.
-const QUIET_MS: u64 = 250;
+const IDLE_AFTER_MS: u64 = 250;
 
 /// How long a turn lasts with `turns`.
-const TURN_MS: u64 = 20_000;
+const SWITCH_EVERY_MS: u64 = 20_000;
 
 /// The dispatches in flight at most.
 const IN_FLIGHT: u64 = 2;
@@ -113,8 +113,8 @@ static STARTED: Once = Once::new();
 fn wanted() -> bool {
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
     last != 0
-        && now + 1 < last + QUIET_MS
-        && (keeping() != Keeping::ByTurns || now / TURN_MS % 2 == 1)
+        && now + 1 < last + IDLE_AFTER_MS
+        && (keeping() != Keeping::ByTurns || now / SWITCH_EVERY_MS % 2 == 1)
 }
 
 /// Notes that a submission of the title's went to the card: the thread
@@ -127,8 +127,10 @@ pub fn submitted() {
     }
     let now = now_ms();
     let before = LAST.swap(now + 1, Ordering::Relaxed);
-    if keeping == Keeping::ByTurns && before.saturating_sub(1) / TURN_MS != now / TURN_MS {
-        tracing::info!(target: "d3d12", on = now / TURN_MS % 2 == 1, "the card is kept awake by turns (RAVANA_CARD_AWAKE=turns)");
+    if keeping == Keeping::ByTurns
+        && before.saturating_sub(1) / SWITCH_EVERY_MS != now / SWITCH_EVERY_MS
+    {
+        tracing::info!(target: "d3d12", on = now / SWITCH_EVERY_MS % 2 == 1, "the card is kept awake by turns (RAVANA_CARD_AWAKE=turns)");
     }
     STARTED.call_once(start);
 }
@@ -144,7 +146,7 @@ fn start() {
         .name(String::from("ravana-card-awake"))
         .spawn(move || {
             if let Err(error) = keep(host, &wanted, &NEVER) {
-                tracing::warn!(target: "d3d12", %error, "the card is not kept awake");
+                tracing::warn!(target: "d3d12", %error, "the keep-alive could not start, so the card may slow between submissions");
             }
         });
     match started {
