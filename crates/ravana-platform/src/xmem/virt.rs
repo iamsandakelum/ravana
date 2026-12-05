@@ -138,8 +138,9 @@ pub fn reservation_32(base: usize, len: usize) -> Option<(usize, usize)> {
         .find(|&(start, bytes)| start <= base && end <= start.saturating_add(bytes))
 }
 
-/// Counts a request; the 1st, 2nd, 4th, 8th... of a kind are logged with
-/// the megabytes so far and the last range.
+/// Counts a request, refused ones too at address 0; the 1st, 2nd, 4th,
+/// 8th... of a kind are logged with the megabytes so far and the last
+/// range, so a run tells where the title's memory lies.
 fn count_request(protect: u32, kind: u32, flags: u64, address: usize, size: usize) {
     let mut protections = PROTECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
     let entry = protections
@@ -151,7 +152,7 @@ fn count_request(protect: u32, kind: u32, flags: u64, address: usize, size: usiz
         .1
         .saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
     if entry.0.is_power_of_two() {
-        tracing::debug!(
+        tracing::info!(
             target: "xmem",
             protect = format_args!("{protect:#x}"),
             kind = format_args!("{kind:#x}"),
@@ -245,6 +246,7 @@ pub unsafe extern "system" fn virtual_alloc(
                 let holders = vm::holders(0, FOUR_GIB - 1);
                 tracing::warn!(target: "xmem", size, holders = ?holders.iter().take(8).collect::<Vec<_>>(), "no room below 4 GiB for a 32-bit request; what holds that range");
             }
+            count_request(protect, host_kind, flags, 0, size);
             return std::ptr::null_mut();
         }
     };
