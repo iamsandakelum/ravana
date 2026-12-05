@@ -232,6 +232,10 @@ impl Run {
                         out.push((*to, to + length));
                         out.push((*from, from + length));
                     }
+                    Step::Placed(placed) => {
+                        out.push((placed.to, placed.to + placed.length));
+                        out.push((placed.from, placed.from + placed.length));
+                    }
                     Step::Fill { from, length, .. } => out.push((*from, from + length)),
                     Step::Expand(expansion) => {
                         let bytes = expansion.rectangles * 3 * expansion.stride;
