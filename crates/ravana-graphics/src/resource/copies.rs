@@ -449,7 +449,8 @@ pub struct PcSide {
     /// The host refused to make the copy: it is never tried again.
     refused: AtomicBool,
     /// The lowest first level a view asked for while there was no copy,
-    /// or since a copy was taken out to grow; `u32::MAX` for none.
+    /// or since a copy was taken out to grow; `u32::MAX` for none, as
+    /// again once a copy is let go.
     wanted: AtomicU32,
     /// The next copy replaces one with fewer levels.
     grown: AtomicBool,
@@ -596,7 +597,10 @@ pub fn idle(before: u64, frame: u64) -> Vec<(usize, Arc<PcTexture>)> {
 /// Lets go of `copy`, the copy of the title texture at `resource`, when
 /// the texture still names it and holds it alone besides the caller: no
 /// list, slot or upload holds it, and it is dropped on the releasing
-/// thread. Whether it went.
+/// thread; the levels its views asked for are forgotten with it, as the
+/// reference's are, so the next copy starts from the views of its own
+/// time, the texture's memory holding another texture by then as often as
+/// not. Whether it went.
 ///
 /// # Safety
 ///
@@ -619,6 +623,7 @@ pub unsafe fn let_go(resource: usize, copy: Arc<PcTexture>) -> bool {
         return false;
     }
     let taken = slot.take();
+    side.wanted.store(u32::MAX, Ordering::Release);
     drop(slot);
     super::release::elsewhere((taken, copy));
     true

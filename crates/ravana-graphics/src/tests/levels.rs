@@ -332,6 +332,53 @@ fn held_levels_grow() {
     drop(title);
 }
 
+/// On the card, as the reference forgets the levels asked of a copy with
+/// it: a texture placed in title memory and viewed from its first level
+/// gets a copy with every level; once no slot shows it and it is let go, a
+/// view from the third level, as the texture's memory holds by then, gets
+/// a copy holding the levels from there, 64 by 64 with seven levels.
+#[test]
+fn levels_asked_go_with_the_copy() {
+    use crate::resource::copies::let_go;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (title, out) = placed(&texture(256, 256, 9, 28, 9, 0));
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_third: [u32; 10] = [28, 4, 0x1688, 0, 2, u32::MAX, 0, 0, 0, 0];
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, out, &raw const from_first, state.handle(0).unwrap()) };
+    rebuild_slot(host, &card, heap, 0, true);
+    let (whole, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(whole.base(), 0);
+    unsafe { shader_resource(null, null, std::ptr::null(), state.handle(0).unwrap()) };
+    rebuild_slot(host, &card, heap, 0, true);
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &whole)), Vec::<u32>::new());
+    assert!(unsafe { let_go(resource, whole) });
+    unsafe { shader_resource(null, out, &raw const from_third, state.handle(1).unwrap()) };
+    rebuild_slot(host, &card, heap, 1, true);
+    let (held, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    let shape = unsafe { held.texture().GetDesc() };
+    assert_eq!(held.base(), 2);
+    assert_eq!((shape.Width, shape.Height, shape.MipLevels), (64, 64, 7));
+    drop((held, card));
+    release(out);
+    release(views);
+    drop(title);
+}
+
 /// On the card, spec 07 3.5 as the spec keeps what the card wrote: a copy
 /// holding the levels from the third that the card wrote is not grown for
 /// a view from the first level, as the copy made in its place would be

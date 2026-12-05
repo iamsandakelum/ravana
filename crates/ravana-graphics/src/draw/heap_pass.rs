@@ -700,25 +700,27 @@ fn placed_span(view: &TitleView) -> Option<(u64, u64)> {
 }
 
 /// What the placed texture view `view`, its texture at `start`, reads,
-/// spec 05 2.13: the first level a 2D view shows, 0 for any other view,
-/// and the end of the memory the level title memory is read from for it
-/// and the smaller ones take; none for a texture without a console layout.
+/// spec 05 2.13: the first level the view shows, its fifth word whatever
+/// its dimension, as the reference notes it, and the end of the memory
+/// the level title memory is read from for a 2D view's first level, 0 for
+/// any other view, and the smaller ones take; none for a texture without
+/// a console layout.
 fn placed_levels(view: &TitleView, start: u64) -> Option<Levels> {
     let TitleView::Placed { resource, view, .. } = view else {
         return None;
     };
-    let first = if view[1] == 4 {
-        view[4].min(crate::resource::levels::MOST_FIRST)
-    } else {
-        0
-    };
+    let most = crate::resource::levels::MOST_FIRST;
+    let reads_from = if view[1] == 4 { view[4].min(most) } else { 0 };
     let texture = crate::resource::formats::layout(&description_of(resource))?;
     let plane = texture.planes.first()?;
-    let read = crate::resource::levels::read_from(&plane.layout, first);
+    let read = crate::resource::levels::read_from(&plane.layout, reads_from);
     let end = start
         .checked_add(plane.offset)?
         .checked_add(plane.layout.bytes_from(read))?;
-    Some(Levels { first, end })
+    Some(Levels {
+        first: view[4].min(most),
+        end,
+    })
 }
 
 /// The lowest first level the placed views of the texture at `start` in
