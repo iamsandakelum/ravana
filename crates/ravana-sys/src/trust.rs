@@ -6,9 +6,11 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
 use windows::Win32::Security::WinTrust::{
-    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-    WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+    WINTRUST_DATA_PROVIDER_FLAGS, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
+    WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
+    WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows::core::PCWSTR;
 
@@ -16,6 +18,21 @@ use windows::core::PCWSTR;
 /// NUL-terminated UTF-16 `path`, or `None` when it carries no valid
 /// signature.
 pub fn signer(path: &[u16]) -> Option<String> {
+    signed_by(path, WINTRUST_DATA_PROVIDER_FLAGS(0))
+}
+
+/// [`signer`] with nothing fetched from the network: certificates only
+/// from what Windows holds already and no revocation asked, for a check
+/// made as the game starts, which must not wait on a connection.
+pub fn signer_offline(path: &[u16]) -> Option<String> {
+    signed_by(
+        path,
+        WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+    )
+}
+
+/// [`signer`] with the trust provider's `flags`.
+fn signed_by(path: &[u16], flags: WINTRUST_DATA_PROVIDER_FLAGS) -> Option<String> {
     if path.last() != Some(&0) {
         return None;
     }
@@ -33,6 +50,7 @@ pub fn signer(path: &[u16]) -> Option<String> {
             pFile: &raw mut file,
         },
         dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: flags,
         ..WINTRUST_DATA::default()
     };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;

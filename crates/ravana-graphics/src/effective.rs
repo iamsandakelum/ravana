@@ -71,15 +71,17 @@ pub struct Effective {
 
 impl Effective {
     /// What this build runs of `ray_tracing`, `upscaling` and
-    /// `frame_generation` asked for, one arm a setting.
+    /// `frame_generation` asked for, one arm a setting, DLSS running when
+    /// `dlss` says it started.
     pub const fn of(
         ray_tracing: RayTracing,
         upscaling: Upscaling,
         frame_generation: FrameGeneration,
+        dlss: Result<(), &'static str>,
     ) -> Self {
         Self {
             ray_tracing: rays(ray_tracing),
-            upscaling: upscaler(upscaling),
+            upscaling: upscaler(upscaling, dlss),
             frame_generation: frames(frame_generation),
         }
     }
@@ -96,13 +98,16 @@ const fn rays(asked: RayTracing) -> Outcome<RayTracing> {
     }
 }
 
-/// Upscaling's arm: the game's own upscaler, DLSS and FSR not running yet.
-const fn upscaler(asked: Upscaling) -> Outcome<Upscaling> {
+/// Upscaling's arm: the game's own as asked, DLSS when it started, else
+/// the game's own with the reason it did not, and FSR not running yet.
+const fn upscaler(asked: Upscaling, dlss: Result<(), &'static str>) -> Outcome<Upscaling> {
     match asked {
         Upscaling::Game => Outcome::as_asked(asked),
-        Upscaling::Dlss(_) | Upscaling::Fsr(_) => {
-            Outcome::instead(asked, Upscaling::Game, NOT_BUILT)
-        }
+        Upscaling::Dlss(_) => match dlss {
+            Ok(()) => Outcome::as_asked(asked),
+            Err(why) => Outcome::instead(asked, Upscaling::Game, why),
+        },
+        Upscaling::Fsr(_) => Outcome::instead(asked, Upscaling::Game, NOT_BUILT),
     }
 }
 
@@ -120,14 +125,32 @@ const fn frames(asked: FrameGeneration) -> Outcome<FrameGeneration> {
     }
 }
 
-/// What runs, read from the game's environment the first time it is asked
-/// for, so nothing reads the variables a second time.
-pub fn effective() -> &'static Effective {
-    EFFECTIVE.get_or_init(|| {
-        Effective::of(
+/// The three settings as asked for, read once.
+static ASKED: OnceLock<(RayTracing, Upscaling, FrameGeneration)> = OnceLock::new();
+
+/// The ray tracing, upscaling and frame generation the game's environment
+/// asks for, read the first time asked, so nothing reads the variables a
+/// second time.
+pub fn asked() -> (RayTracing, Upscaling, FrameGeneration) {
+    *ASKED.get_or_init(|| {
+        (
             read(RAY_TRACING.name(), RAY_TRACING.get()),
             read(UPSCALING.name(), UPSCALING.get()),
             read(FRAME_GENERATION.name(), FRAME_GENERATION.get()),
+        )
+    })
+}
+
+/// What runs of what was asked for, worked out the first time it is asked
+/// for, after DLSS's start.
+pub fn effective() -> &'static Effective {
+    EFFECTIVE.get_or_init(|| {
+        let (ray_tracing, upscaling, frame_generation) = asked();
+        Effective::of(
+            ray_tracing,
+            upscaling,
+            frame_generation,
+            crate::upscale::started(),
         )
     })
 }
@@ -208,9 +231,13 @@ const fn frames_kind(frames: FrameGeneration) -> Option<&'static str> {
 /// tracing while every mode runs as this build always has.
 fn lines(effective: &Effective) -> Vec<Line> {
     let upscaling = effective.upscaling;
-    let mut lines = vec![match upscaling.why {
-        None => Line::tells("upscaling: the game's own upscaler, as the console"),
-        Some(why) => Line::warns(
+    let mut lines = vec![match (upscaling.why, upscaling.runs) {
+        (None, Upscaling::Dlss(mode)) => Line::tells(format!(
+            "upscaling: DLSS {}, through NVIDIA Streamline",
+            mode.name()
+        )),
+        (None, _) => Line::tells("upscaling: the game's own upscaler, as the console"),
+        (Some(why), _) => Line::warns(
             format!("upscaling: refused; asked {}: {why}", upscaling.asked.key()),
             upscaler_kind(upscaling.asked),
             why,
@@ -250,16 +277,20 @@ mod tests {
 
     use super::{Effective, Line, NOT_BUILT, Outcome, lines, read};
 
+    /// Why DLSS did not start in these tests.
+    const NOT_FETCHED: &str = "its files are not fetched (ravana get dlss)";
+
     /// Case 78 of spec 15: hardware asked for before its way is built runs
-    /// as the build does, with no line; DLSS Quality runs the game's own,
-    /// refused with the reason; DLSS 2x runs off with the reason; each
-    /// line warns and names whose way was asked for.
+    /// as the build does, with no line; DLSS Quality where DLSS did not
+    /// start runs the game's own, refused with the reason; DLSS 2x runs off
+    /// with the reason; each line warns and names whose way was asked for.
     #[test]
     fn unbuilt_ways_run_as_the_build_does() {
         let effective = Effective::of(
             RayTracing::Hardware,
             Upscaling::Dlss(DlssMode::Quality),
             FrameGeneration::Dlss2x,
+            Err(NOT_FETCHED),
         );
         assert_eq!(
             effective.ray_tracing,
@@ -277,10 +308,10 @@ mod tests {
                 Line {
                     warns: true,
                     message: String::from(
-                        "upscaling: refused; asked dlss-quality: not in this build yet"
+                        "upscaling: refused; asked dlss-quality: its files are not fetched (ravana get dlss)"
                     ),
                     kind: Some("DLSS"),
-                    reason: Some(NOT_BUILT),
+                    reason: Some(NOT_FETCHED),
                 },
                 Line {
                     warns: true,
@@ -296,6 +327,7 @@ mod tests {
             RayTracing::Off,
             Upscaling::Fsr(FsrMode::Balanced),
             FrameGeneration::Fsr2x,
+            Ok(()),
         );
         assert_eq!(off.ray_tracing.runs, RayTracing::Software);
         let told = lines(&off);
@@ -311,6 +343,7 @@ mod tests {
             RayTracing::default(),
             Upscaling::default(),
             FrameGeneration::default(),
+            Err(NOT_FETCHED),
         );
         assert_eq!(effective.ray_tracing.why, None);
         assert_eq!(effective.upscaling.why, None);
@@ -324,6 +357,40 @@ mod tests {
                 reason: None,
             }]
         );
+    }
+
+    /// DLSS runs as asked once it started, told in one line without a
+    /// warning; FSR still runs the game's own.
+    #[test]
+    fn dlss_runs_once_started() {
+        let effective = Effective::of(
+            RayTracing::Software,
+            Upscaling::Dlss(DlssMode::Balanced),
+            FrameGeneration::Off,
+            Ok(()),
+        );
+        assert_eq!(
+            effective.upscaling.runs,
+            Upscaling::Dlss(DlssMode::Balanced)
+        );
+        assert_eq!(effective.upscaling.why, None);
+        assert_eq!(
+            lines(&effective),
+            [Line {
+                warns: false,
+                message: String::from("upscaling: DLSS Balanced, through NVIDIA Streamline"),
+                kind: None,
+                reason: None,
+            }]
+        );
+        let fsr = Effective::of(
+            RayTracing::Software,
+            Upscaling::Fsr(FsrMode::Quality),
+            FrameGeneration::Off,
+            Ok(()),
+        );
+        assert_eq!(fsr.upscaling.runs, Upscaling::Game);
+        assert_eq!(fsr.upscaling.why, Some(NOT_BUILT));
     }
 
     /// A variable reads as its setting's key; unset or unreadable, it asks

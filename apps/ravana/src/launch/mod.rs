@@ -718,7 +718,7 @@ pub(crate) mod tests {
 
     use ravana_core::Config;
     use ravana_core::display::DisplayMode;
-    use ravana_core::graphics::{DlssMode, Upscaling};
+    use ravana_core::graphics::FrameGeneration;
     use ravana_core::panel::Tone;
     use ravana_sys::keys::Key;
 
@@ -870,7 +870,7 @@ pub(crate) mod tests {
     fn answers_keys() {
         let home = tempfile::tempdir().unwrap();
         let mut screen = screen_in(home.path());
-        assert_eq!(Row::ALL[screen.row], Row::FrameRate);
+        assert_eq!(Row::ALL[screen.row], Row::Upscaling);
         assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
         assert_eq!(answer(&mut screen, Key::Escape), Next::Quit);
         assert_eq!(answer(&mut screen, Key::Char('q')), Next::Quit);
@@ -1000,13 +1000,20 @@ pub(crate) mod tests {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("ravana.toml");
         let mut screen = screen_in(home.path());
-        screen.config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
-        std::fs::write(&file, "[graphics]\nupscaling = \"dlss-quality\"\n").unwrap();
+        screen.config.graphics.frame_generation = FrameGeneration::Dlss4x;
+        std::fs::write(&file, "[graphics]\nframe_generation = \"dlss-4x\"\n").unwrap();
+        screen.row = Row::ALL
+            .iter()
+            .position(|row| *row == Row::FrameRate)
+            .unwrap();
         answer(&mut screen, Key::Right);
         assert_eq!(screen.news, None);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("[game]\nframe_rate = 40"), "{text}");
-        screen.row = 1;
+        screen.row = Row::ALL
+            .iter()
+            .position(|row| *row == Row::FrameGeneration)
+            .unwrap();
         let before = screen.config.clone();
         answer(&mut screen, Key::Right);
         assert_eq!(screen.config, before);
@@ -1019,7 +1026,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "[graphics]\nupscaling = \"dlss-quality\"\n\n[game]\n"
+            "[graphics]\nframe_generation = \"dlss-4x\"\n\n[game]\n"
         );
         let game = home.path().join("game");
         std::fs::create_dir_all(&game).unwrap();
