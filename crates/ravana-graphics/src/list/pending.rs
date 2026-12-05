@@ -46,9 +46,6 @@ type Span = (Arc<Copy>, u64, u64);
 /// whose copies knew nothing was new, and those spread over the helpers.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Since the last counts line: the bytes exact copies over the spans took.
-static EXACT_TAKEN: AtomicU64 = AtomicU64::new(0);
-
 /// Since the last counts line: the title copies of submissions that wrote a
 /// texture an earlier list of the same submission reads.
 static AFTER_READS: AtomicU64 = AtomicU64::new(0);
@@ -105,8 +102,8 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 /// changes only the megabytes compared, found unchanged and taken, with
 /// their runs; the megabytes of landed pages left and taken; the
 /// refreshes of memory not watched and what they took whole, the stale
-/// runs of pages held before and never held, among all of those what
-/// exact copies took, and the milliseconds, summed over the threads, of
+/// runs of pages held before and never held, and the milliseconds,
+/// summed over the threads, of
 /// the filter, the submission's question and its guards, the refreshes'
 /// asking and planning, their taking, their questions alone and their
 /// looks whether nothing is new, with the refreshes that asked and the
@@ -123,7 +120,6 @@ pub fn tell_counts(frames: u64) {
     let [parts, compared, unchanged, taken, runs] = memory::copy::changes_tally();
     let [echoed, landed_taken] = memory::copy::echo_tally();
     let [unwatched, whole, held, fresh] = memory::copy::taken_tally();
-    let exact = EXACT_TAKEN.swap(0, Ordering::Relaxed);
     let [asking, taking, alone, looks] = memory::copy::time_tally();
     let [asked_spans, asked_pages] = memory::copy::asked_tally();
     let [filter, question, guards] = PHASES
@@ -136,7 +132,7 @@ pub fn tell_counts(frames: u64) {
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let megabytes =
         |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
-    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), exact_mb = megabytes(exact), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), question_alone_ms = millis(alone), looks_ms = millis(looks), asked_spans = per(asked_spans), asked_pages = per(asked_pages), "refreshes per frame, beside their part");
+    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), question_alone_ms = millis(alone), looks_ms = millis(looks), asked_spans = per(asked_spans), asked_pages = per(asked_pages), "refreshes per frame, beside their part");
 }
 
 /// Tells, for a meter second of `frames` frames, what the submissions'
@@ -229,11 +225,11 @@ impl Pending {
         &self.spans
     }
 
-    /// Brings every pending span up to date, its copy and the exact copies
-    /// over it, and forgets them, spec 01 3.9's flush: with light refresh
-    /// and at most 256 pending, the spans whose copies know nothing is new
-    /// are dropped under one shared hold of the write log, their exact
-    /// copies still brought up; with no submission query standing, the
+    /// Brings every pending span's copy up to date over it and forgets
+    /// them, spec 01 3.9's flush: with light refresh and at most 256
+    /// pending, the spans whose copies know nothing is new are dropped
+    /// under one shared hold of the write log; with no submission query
+    /// standing, the
     /// rest of watched memory is asked of the log in one batch; four or
     /// more go over the helpers when flushes spread, one after another
     /// otherwise. The bytes taken.
@@ -246,24 +242,14 @@ impl Pending {
         COUNTS[1].fetch_add(self.spans.len() as u64, Ordering::Relaxed);
         let light = memory::copy::light();
         let checked = light && self.spans.len() <= ONE_HOLD;
-        let mut taken = 0;
         if checked {
-            let mut known = Vec::new();
+            let before = self.spans.len();
             timed(Phase::Filter, || {
                 let reading = ravana_watch::reading();
-                self.spans.retain(|(copy, from, to)| {
-                    let quiet = copy.knows_nothing_new(&reading, *from, *to);
-                    if quiet {
-                        known.push((*from, *to));
-                    }
-                    !quiet
-                });
+                self.spans
+                    .retain(|(copy, from, to)| !copy.knows_nothing_new(&reading, *from, *to));
             });
-            COUNTS[2].fetch_add(known.len() as u64, Ordering::Relaxed);
-            taken += known
-                .into_iter()
-                .map(|(from, to)| exact_within(from, to))
-                .sum::<u64>();
+            COUNTS[2].fetch_add((before - self.spans.len()) as u64, Ordering::Relaxed);
         }
         let batch = self.spans.len() > 1 && !ravana_watch::standing();
         if batch {
@@ -278,7 +264,7 @@ impl Pending {
             ravana_watch::ask::batch(&ranges);
         }
         let spans = std::mem::take(&mut self.spans);
-        taken += if spreads() && spans.len() >= FEWEST_SPREAD {
+        let taken = if spreads() && spans.len() >= FEWEST_SPREAD {
             COUNTS[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
             spread(spans, light, checked)
         } else {
@@ -341,7 +327,7 @@ fn spread(spans: Vec<Span>, light: bool, checked: bool) -> u64 {
                 .zip(known)
                 .map(|((copy, from, to), quiet)| {
                     if quiet {
-                        exact_within(*from, *to)
+                        0
                     } else {
                         refresh(copy, *from, *to, checked || filtered)
                     }
@@ -365,23 +351,13 @@ fn spread(spans: Vec<Span>, light: bool, checked: bool) -> u64 {
     taken.load(Ordering::Relaxed)
 }
 
-/// Brings `[from, to)` of `copy` up to date, and the exact copies over it:
-/// the bytes taken.
+/// Brings `[from, to)` of `copy` up to date: the bytes taken.
 fn refresh(copy: &Copy, from: u64, to: u64, checked: bool) -> u64 {
-    let taken = if checked {
+    if checked {
         copy.refresh_checked(from, to - from)
     } else {
         copy.refresh(from, to - from)
-    };
-    taken + exact_within(from, to)
-}
-
-/// Brings the exact copies over title memory `[from, to)` up to date,
-/// counted for the counts line: the bytes taken.
-fn exact_within(from: u64, to: u64) -> u64 {
-    let taken = memory::exact::refresh_within(from, to);
-    EXACT_TAKEN.fetch_add(taken, Ordering::Relaxed);
-    taken
+    }
 }
 
 /// What a submission of `lists` asks the write log about, spec 01 3.8
