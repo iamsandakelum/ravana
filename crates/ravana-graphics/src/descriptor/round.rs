@@ -29,7 +29,7 @@ use super::record::VIEW_TAG;
 use crate::draw::heap_pass;
 use crate::draw::stamps::{READ, Stamps, now};
 use crate::host::Host;
-use crate::memory::copy::Notes;
+use crate::memory::copy::{Notes, PAGE as NOTE_PAGE};
 
 /// Whether a heap the write log cannot answer for was said.
 static UNWATCHED_SAID: AtomicBool = AtomicBool::new(false);
@@ -57,7 +57,7 @@ static SPENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// What a round counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Told {
-    /// Pages of 4 KiB looked at.
+    /// Pages of 64 KiB looked at.
     Pages,
     /// Slots looked at.
     Looked,
@@ -89,9 +89,6 @@ const LEFT_FRAMES: u32 = 8;
 /// The frames a constant or placed view's new record waits for a draw
 /// before a round makes it.
 const WAIT_FRAMES: u64 = 4;
-
-/// The bytes of a page.
-const PAGE: u64 = 4096;
 
 /// Adds `count` to what a round told of `told`.
 fn tell(told: Told, count: u64) {
@@ -173,12 +170,7 @@ impl Seen {
                 &mut written,
             );
             if let Some(now) = asked {
-                return self
-                    .notes
-                    .stale(from, (from, to), &written, now, false)
-                    .iter()
-                    .map(|run| (run.from, run.to))
-                    .collect();
+                return self.written_since((from, to), &written, now);
             }
             self.unwatched = true;
             if !UNWATCHED_SAID.swap(true, Ordering::Relaxed) {
@@ -186,6 +178,31 @@ impl Seen {
             }
         }
         vec![(from, to)]
+    }
+
+    /// The runs of the heap's range `[from, to)` whose pages the write
+    /// log's stamps `written` (page, stamp), answered at `now`, show
+    /// written since they were last looked at, those pages then noted
+    /// looked at; the notes hold every page of the range from first use, so
+    /// a page no write touched since stays out.
+    pub fn written_since(
+        &mut self,
+        (from, to): (u64, u64),
+        written: &[(u64, u64)],
+        now: u64,
+    ) -> Vec<(u64, u64)> {
+        if from >= to {
+            return Vec::new();
+        }
+        let pages = usize::try_from((to - 1) / NOTE_PAGE - from / NOTE_PAGE + 1).unwrap_or(0);
+        if self.notes.taken.len() < pages {
+            self.notes.taken.resize(pages, 0);
+        }
+        self.notes
+            .stale(from, (from, to), written, now, false)
+            .iter()
+            .map(|run| (run.from, run.to))
+            .collect()
     }
 
     /// The slots of `shape` from `first` whose record in `bytes`, which
@@ -417,7 +434,7 @@ fn round_of(host: &Host, title: &DescriptorHeap, card: &PcHeap, frame: u64) -> b
         if first >= last {
             continue;
         }
-        tell(Told::Pages, (run.1 - run.0).div_ceil(PAGE));
+        tell(Told::Pages, (run.1 - run.0).div_ceil(NOTE_PAGE));
         let at = shape.start + u64::from(first) * shape.step;
         let length = usize::try_from(u64::from(last - first) * shape.step).unwrap_or(0);
         let mut bytes = vec![0_u8; length];

@@ -26,6 +26,7 @@ mod queue;
 mod rays;
 mod removal;
 mod resource;
+mod ring;
 mod rounds;
 mod samplers;
 mod standin;

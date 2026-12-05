@@ -177,11 +177,23 @@ impl Run {
     }
 }
 
+/// Whether `upload` may wait for a later submission once the staging
+/// window is spent: only the first upload of a texture other than a video
+/// plane, whose views show a stand-in meanwhile. A copy that was given a
+/// picture before still holds it, so an upload of it that waits leaves an
+/// older picture on screen, a whole ring of frames old for a video's
+/// buffers; and a video plane shows its frame or none. Neither waits, as
+/// spec 07 3.8 has it: a ring of video buffers never shows an older
+/// picture.
+pub fn may_wait(upload: &copies::Upload) -> bool {
+    !upload.now && !upload.copy.filled() && !upload.description.is_plane()
+}
+
 /// The lead-in list of the PC list `side`, spec 03 and spec 07 3.8: a
 /// fresh PC list, closed, recording first the uploads that are due, those
 /// `carried` from submissions before and then those of the title textures
 /// `side` reads, each staged while the staging budget allows, or always
-/// when asked to go now, the rest carried to the next submission, each
+/// when it may not wait, the rest carried to the next submission, each
 /// copy moved to copy-dest for it; then moving each copy `side` names
 /// from the state the lists submitted before it leave it in to the state
 /// `side` takes it in. None when nothing is uploaded or moved, or, said
@@ -197,7 +209,7 @@ fn lead_in(
     let staging = Instant::now();
     let mut staged: Vec<(&copies::Upload, Staged)> = Vec::new();
     for upload in carried.iter().chain(side.uploads()) {
-        if !upload.now && !copies::may_stage() {
+        if may_wait(upload) && !copies::may_stage() {
             copies::carry(upload);
             continue;
         }

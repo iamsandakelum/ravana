@@ -1613,7 +1613,9 @@ fn make_constant_view(
 /// 05 3.14.3 and 3.14.4: through its copy, made only `for_draw`, with the
 /// view's format the copy's own where it names that or nothing, its own
 /// where the copy is typeless of its family, and refused where of another
-/// family; a buffer object's views wait for a later slice.
+/// family; a buffer object's views wait for a later slice. A shader view
+/// of a copy not filled yet shows the grey stand-in, except a video
+/// plane's, whose upload goes in the submission of the draw asking it.
 fn texture_view(
     device: &ID3D12Device,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -1683,7 +1685,8 @@ fn texture_view(
         },
         _ => return unfit(copy.format(), asked, unordered),
     };
-    if !unordered && standin::stands_in(&copy) {
+    let plane = title.as_ref().is_some_and(ResourceDescription::is_plane);
+    if !unordered && !plane && standin::stands_in(&copy) {
         let view = words.or_else(|| {
             title
                 .zip(format)

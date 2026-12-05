@@ -295,3 +295,28 @@ fn rounds_leave_draws_tables() {
     }
     drop(memory);
 }
+
+/// A round looks only at the pages the write log shows written since it
+/// last looked: every page of the heap the first time, then none while no
+/// write comes, then only the page written, once.
+#[test]
+fn looks_only_at_pages_written_since() {
+    let page = 64_u64 << 10;
+    let from = 0x1_0000_0000_u64;
+    let to = from + 3 * page;
+    let mut seen = Seen::default();
+    assert_eq!(seen.written_since((from, to), &[], 5), vec![(from, to)]);
+    assert_eq!(
+        seen.written_since((from, to), &[], 6),
+        Vec::<(u64, u64)>::new()
+    );
+    let written = [(from / page + 1, 7)];
+    assert_eq!(
+        seen.written_since((from, to), &written, 8),
+        vec![(from + page, from + 2 * page)]
+    );
+    assert_eq!(
+        seen.written_since((from, to), &written, 9),
+        Vec::<(u64, u64)>::new()
+    );
+}
