@@ -362,6 +362,23 @@ fn new_views_make_guarded_ones_check_again() {
     assert_eq!(reported(b.0, b.1).unwrap(), blocks(b.0, b.1));
 }
 
+/// Memory a book view shows counts as mapped though Windows has only a
+/// placeholder there, before and after it is made real, while a
+/// placeholder no view shows does not.
+#[test]
+fn book_views_count_as_mapped() {
+    let _serial = serial();
+    book_hooks();
+    let shown = Shown::new(1, 1);
+    let at = ravana_sys::vm::reserve_placeholder(BLOCK, HIGH).unwrap();
+    assert!(!crate::hooks::mapped(at, 1));
+    add_book_view(at, BLOCK, &shown, 0);
+    assert!(!ravana_sys::vm::readable(at, 1));
+    assert!(crate::hooks::mapped(at, 1));
+    assert!(crate::hooks::make_real(at, 1));
+    assert!(crate::hooks::mapped(at, 1));
+}
+
 /// Case 8.9.61: a books-only view is guarded in the books, and a real one
 /// once made real.
 #[test]

@@ -1021,8 +1021,8 @@ fn due_slots(state: &HeapState, frame: u64, baking: bool, room: bool) -> Vec<Due
 /// `heap`, in `frame` while the memory of the placed texture its `view`
 /// shows is away, spec 05 3.21: looked at again 4 frames on, its print
 /// kept, until its wait has passed, then made null on `host` and done.
-/// None while the memory is there, which ends its wait, or for another
-/// view.
+/// None while the memory is there, a book view showing it or Windows
+/// having it, which ends its wait, or for another view.
 fn away_verdict(
     host: &Host,
     pc: &PcHeap,
@@ -1032,7 +1032,7 @@ fn away_verdict(
     frame: u64,
 ) -> Option<Verdict> {
     let address = view.and_then(placed_at)?;
-    if ravana_sys::vm::readable(address, 1) {
+    if ravana_watch::hooks::mapped(address, 1) {
         away::back(heap, slot.slot);
         return None;
     }
