@@ -104,7 +104,7 @@ pub fn note(record: &Arc<Record>) {
 }
 
 /// Whether the builder runs at a dispatch of it in `frame`: never without
-/// `RAVANA_BVH_BUILDER=1`; otherwise as [`decide`] says, its pipelines
+/// `RAVANA_BVH_BUILDER=1`; otherwise as `decide` says, its pipelines
 /// made there and then.
 pub fn runs(frame: u64) -> bool {
     if !on() {
