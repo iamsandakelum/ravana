@@ -88,9 +88,10 @@ fn places_records() {
 }
 
 /// Spec 06 3.10.2: a pass over three jobs, a dispatch record read by two
-/// executions, a draw of too many vertices and a dispatch past the groups
-/// one may run, clamps each into its place, x cut to 65,535 and the draw
-/// emptied, and charges the dispatches' groups times 64 once for each
+/// executions, a draw of too many vertices and a dispatch of 70,000 groups
+/// along X, clamps each into its place, the draw emptied and the wide
+/// dispatch run whole on a card that runs wide dispatches, else cut to
+/// 65,535, and charges the dispatches' groups times 64 once for each
 /// execution reading them.
 #[test]
 fn clamps_jobs_together() {
@@ -119,9 +120,10 @@ fn clamps_jobs_together() {
         list.close().unwrap();
         host.run_now(&[list.command_list()]).unwrap();
         let placed = words(&destination, 24);
+        let wide = widest(&host).clamp(65_535, 70_000);
         assert_eq!(placed[0..3], [3, 2, 1]);
         assert_eq!(placed[8..12], [0, 0, 0, 0]);
-        assert_eq!(placed[16..19], [65_535, 1, 1]);
-        assert_eq!(words(&budget, 1)[0], (6 * 2 + 65_535) * 64);
+        assert_eq!(placed[16..19], [wide, 1, 1]);
+        assert_eq!(words(&budget, 1)[0], (6 * 2 + wide) * 64);
     }
 }
