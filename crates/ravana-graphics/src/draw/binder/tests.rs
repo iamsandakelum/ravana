@@ -20,7 +20,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12RootSignature,
 };
 
-use super::{Bind, Fresh, Heaps, Inputs, Recorder, Table, bind_stage, prepare_draw, table_of};
+use super::{
+    Bind, Fresh, Heaps, Inputs, Recorder, Table, bind_stage, ordered_tables, prepare_draw, table_of,
+};
 use crate::draw::buffers::{Copies, Held};
 use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::words::{BoundHeap, HostWords};
@@ -813,4 +815,25 @@ fn prepares_draws() {
     let mut kept = Kept::default();
     assert!(!prepare_draw(0b101, &state, true, &mut One, &mut kept));
     assert!(prepare_draw(0b101, &state, false, &mut One, &mut kept));
+}
+
+/// Each stage with a table of rasterizer-ordered views has it bound at the
+/// view heap's start, as its programs index it by heap slot; a stage
+/// without one binds nothing for it.
+#[test]
+fn binds_ordered_tables_at_the_view_heap() {
+    let mut ordered = stage(Vec::new(), Vec::new(), Vec::new());
+    ordered.roots.ordered = Some(5);
+    let plain = stage(Vec::new(), Vec::new(), Vec::new());
+    assert_eq!(
+        ordered_tables(&[plain, ordered], 0x7000),
+        [Bind::Table {
+            parameter: 5,
+            gpu: 0x7000,
+        }]
+    );
+    assert_eq!(
+        ordered_tables(&[stage(Vec::new(), Vec::new(), Vec::new())], 0x7000),
+        []
+    );
 }
