@@ -1,0 +1,395 @@
+//! Helper threads for wide work, spec 01 3.20: kept for what a submission
+//! spreads over several threads, its refreshes among them, and started
+//! together at the first use, each placed as the write watch places its
+//! helpers. Jobs given together are queued, as many helpers woken as can
+//! take them, and the giving thread takes jobs as well until none is
+//! left, then waits for the last to end; fewer than two run at once on
+//! the giving thread. While a submission is prepared, hot mode keeps idle
+//! helpers awake a little while after their last job.
+
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use ravana_core::switches::Number;
+
+/// How many helpers to keep: `RAVANA_WIDE_THREADS`, 1 to 32, else three
+/// eighths of the logical processors, 2 to 8.
+static THREADS: Number = Number::new("RAVANA_WIDE_THREADS");
+
+/// Microseconds a helper looks for jobs awake before it sleeps, and the
+/// giving thread for the last job's end: `RAVANA_WIDE_SPIN`, 0 by default.
+static SPIN: Number = Number::new("RAVANA_WIDE_SPIN");
+
+/// Microseconds an idle helper stays awake after its last job or a
+/// submission's start while a submission is prepared:
+/// `RAVANA_PASSES_HOT`, 1 by default, 0 for never.
+static HOT: Number = Number::new("RAVANA_PASSES_HOT");
+
+/// Helpers before the clamp where Windows does not say how many logical
+/// processors there are.
+const UNKNOWN_HELPERS: usize = 4;
+
+/// Pause hints a turn of a helper's wait awake.
+const PAUSES: u32 = 32;
+
+/// Turns of a wait awake between two yields of the processor.
+const TURNS_TO_YIELD: u32 = 16;
+
+/// A piece of work.
+pub type Job = Box<dyn FnOnce() + Send>;
+
+/// The helpers' shared state.
+struct Helpers {
+    /// The jobs not taken yet.
+    queue: Mutex<VecDeque<Job>>,
+    /// Signalled when jobs come or hot mode begins.
+    woken: Condvar,
+    /// How many jobs are queued, read without the lock.
+    queued: AtomicUsize,
+    /// How many hold hot mode.
+    holders: AtomicUsize,
+    /// Microseconds from `epoch` of the last job begun or ended, or hot
+    /// mode taken.
+    busy: AtomicU64,
+    /// When the helpers began.
+    epoch: Instant,
+    /// How many helpers there are.
+    count: usize,
+}
+
+/// The helpers, started at the first use.
+static HELPERS: OnceLock<Helpers> = OnceLock::new();
+
+/// How many helpers to keep.
+fn count() -> usize {
+    helpers_for(
+        THREADS.get(),
+        std::thread::available_parallelism().ok().map(usize::from),
+    )
+}
+
+/// How many helpers `asked` for gives, 1 to 32, or without it a PC of
+/// `processors` logical processors, `None` where Windows does not say:
+/// three eighths of them, 2 to 8.
+fn helpers_for(asked: Option<i64>, processors: Option<usize>) -> usize {
+    asked
+        .and_then(|asked| usize::try_from(asked.clamp(1, 32)).ok())
+        .unwrap_or_else(|| {
+            processors
+                .map_or(UNKNOWN_HELPERS, |processors| processors * 3 / 8)
+                .clamp(2, 8)
+        })
+}
+
+/// A switch's microseconds, none below 0.
+fn micros(switch: &Number, default: i64) -> u64 {
+    u64::try_from(switch.or(default)).unwrap_or(0)
+}
+
+impl Helpers {
+    /// Microseconds since the helpers began.
+    fn now(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether an idle helper stays awake: hot mode is held and its time
+    /// since the last job or its taking has not passed.
+    fn awake(&self) -> bool {
+        let hot = micros(&HOT, 1);
+        hot != 0
+            && self.holders.load(Ordering::Acquire) > 0
+            && self.now().saturating_sub(self.busy.load(Ordering::Relaxed)) < hot
+    }
+
+    /// The next job, taken from the queue.
+    fn take(&self) -> Option<Job> {
+        let job = self
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()?;
+        self.queued.fetch_sub(1, Ordering::AcqRel);
+        Some(job)
+    }
+
+    /// A helper's next job: looked for awake while the spin or hot mode
+    /// allows, then waited for asleep.
+    fn next(&self) -> Job {
+        loop {
+            wait_awake(micros(&SPIN, 0), || self.queued.load(Ordering::Acquire) > 0);
+            let mut turns = 0_u32;
+            while self.queued.load(Ordering::Acquire) == 0 && self.awake() {
+                for _ in 0..PAUSES {
+                    std::hint::spin_loop();
+                }
+                turns = turns.wrapping_add(1);
+                if turns.is_multiple_of(TURNS_TO_YIELD) {
+                    std::thread::yield_now();
+                }
+            }
+            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(job) = queue.pop_front() {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+                return job;
+            }
+            if self.awake() {
+                continue;
+            }
+            queue = self
+                .woken
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(job) = queue.pop_front() {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+                return job;
+            }
+        }
+    }
+
+    /// A helper's life: each job run, its start and end noted.
+    fn serve(&self) {
+        ravana_watch::place_helper();
+        loop {
+            let job = self.next();
+            self.busy.store(self.now(), Ordering::Relaxed);
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(job));
+            self.busy.store(self.now(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Waits awake at most `most` microseconds for `ready`.
+fn wait_awake(most: u64, ready: impl Fn() -> bool) {
+    if most == 0 {
+        return;
+    }
+    let began = Instant::now();
+    while !ready() && began.elapsed().as_micros() < u128::from(most) {
+        for _ in 0..16 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// The helpers, made and started at the first call.
+fn helpers() -> &'static Helpers {
+    let mut fresh = false;
+    let helpers = HELPERS.get_or_init(|| {
+        fresh = true;
+        Helpers {
+            queue: Mutex::new(VecDeque::new()),
+            woken: Condvar::new(),
+            queued: AtomicUsize::new(0),
+            holders: AtomicUsize::new(0),
+            busy: AtomicU64::new(0),
+            epoch: Instant::now(),
+            count: count(),
+        }
+    });
+    if fresh {
+        for index in 0..helpers.count {
+            let started = std::thread::Builder::new()
+                .name(format!("ravana-helper-{index}"))
+                .spawn(move || {
+                    if let Some(helpers) = HELPERS.get() {
+                        helpers.serve();
+                    }
+                });
+            if let Err(error) = started {
+                tracing::warn!(target: "d3d12", %error, "a helper thread could not be started");
+            }
+        }
+    }
+    helpers
+}
+
+/// Counts a shared countdown down when dropped, a job that panics too.
+struct Done(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for Done {
+    /// Takes one from the count and wakes the giver at none left.
+    fn drop(&mut self) {
+        let (left, ended) = &*self.0;
+        let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            ended.notify_all();
+        }
+    }
+}
+
+/// Runs `jobs` on the helpers and this thread, spec 01 3.20, and returns
+/// once every one has ended.
+pub fn run(jobs: Vec<Job>) {
+    if jobs.len() < 2 {
+        for job in jobs {
+            job();
+        }
+        return;
+    }
+    let helpers = helpers();
+    let countdown = Arc::new((Mutex::new(jobs.len()), Condvar::new()));
+    let wake = (jobs.len() - 1).min(helpers.count);
+    {
+        let mut queue = helpers.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        for job in jobs {
+            let done = Done(Arc::clone(&countdown));
+            helpers.queued.fetch_add(1, Ordering::AcqRel);
+            queue.push_back(Box::new(move || {
+                let _done = done;
+                job();
+            }));
+        }
+    }
+    if wake >= helpers.count {
+        helpers.woken.notify_all();
+    } else {
+        for _ in 0..wake {
+            helpers.woken.notify_one();
+        }
+    }
+    while let Some(job) = helpers.take() {
+        job();
+    }
+    let (left, ended) = &*countdown;
+    wait_awake(micros(&SPIN, 0), || {
+        left.try_lock().is_ok_and(|left| *left == 0)
+    });
+    let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
+    while *left > 0 {
+        left = ended.wait(left).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Calls `work` with each number below `count` on the helpers and this
+/// thread, each taking the next number when free: for many small pieces
+/// of work, where a job each would be mostly queue.
+pub fn each(count: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    in_chunks(count, 1, move |range| range.for_each(&work));
+}
+
+/// Calls `work` with the ranges of `chunk` numbers below `count` on the
+/// helpers and this thread, each taking the next range when free.
+pub fn in_chunks(count: usize, chunk: usize, work: impl Fn(Range<usize>) + Send + Sync + 'static) {
+    let chunk = chunk.max(1);
+    let ranges = count.div_ceil(chunk);
+    if ranges == 0 {
+        return;
+    }
+    let next = Arc::new(AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let jobs = (0..(helpers().count + 1).min(ranges))
+        .map(|_| {
+            let (next, work) = (Arc::clone(&next), Arc::clone(&work));
+            Box::new(move || {
+                loop {
+                    let first = next.fetch_add(chunk, Ordering::Relaxed);
+                    if first >= count {
+                        break;
+                    }
+                    work(first..(first + chunk).min(count));
+                }
+            }) as Job
+        })
+        .collect();
+    run(jobs);
+}
+
+/// Hot mode held while a submission is prepared, spec 01 3.20.
+#[derive(Debug)]
+pub struct Hot(bool);
+
+/// Takes hot mode where a submission's preparing begins: the first
+/// holder wakes every helper, and idle helpers stay awake for
+/// `RAVANA_PASSES_HOT` microseconds after their last job; nothing at 0.
+pub fn hot() -> Hot {
+    if micros(&HOT, 1) == 0 {
+        return Hot(false);
+    }
+    let helpers = helpers();
+    helpers.busy.store(helpers.now(), Ordering::Relaxed);
+    if helpers.holders.fetch_add(1, Ordering::AcqRel) == 0 {
+        let _queue = helpers.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        helpers.woken.notify_all();
+    }
+    Hot(true)
+}
+
+impl Drop for Hot {
+    /// Lets hot mode go.
+    fn drop(&mut self) {
+        if self.0
+            && let Some(helpers) = HELPERS.get()
+        {
+            helpers.holders.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{Job, each, helpers_for, hot, in_chunks, run};
+
+    /// Spec 01 case 20 with counts of our own: every job runs once, and
+    /// the runner returns only once all have.
+    #[test]
+    fn every_job_runs_once() {
+        for count in [0_usize, 1, 3, 9, 257] {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let jobs = (0..count)
+                .map(|_| {
+                    let ran = Arc::clone(&ran);
+                    Box::new(move || {
+                        ran.fetch_add(1, Ordering::Relaxed);
+                    }) as Job
+                })
+                .collect();
+            run(jobs);
+            assert_eq!(ran.load(Ordering::Relaxed), count);
+        }
+    }
+
+    /// Spec 01 case 20 with counts of our own: with the helpers held
+    /// awake, each index is visited once, and chunks of seven cover every
+    /// index once.
+    #[test]
+    fn every_index_once_while_awake() {
+        let _awake = hot();
+        for count in [2_usize, 5, 11, 33, 777] {
+            let seen: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..count).map(|_| AtomicUsize::new(0)).collect());
+            let marks = Arc::clone(&seen);
+            each(count, move |index| {
+                marks[index].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(seen.iter().all(|mark| mark.load(Ordering::Relaxed) == 1));
+            let sum = Arc::new(AtomicUsize::new(0));
+            let total = Arc::clone(&sum);
+            in_chunks(count, 7, move |range| {
+                total.fetch_add(range.map(|index| index + 1).sum(), Ordering::Relaxed);
+            });
+            assert_eq!(sum.load(Ordering::Relaxed), count * (count + 1) / 2);
+        }
+    }
+
+    /// Spec 01 3.20's count with values of our own: as asked, 1 to 32;
+    /// else three eighths of the logical processors, 2 to 8, and 4 where
+    /// Windows does not say.
+    #[test]
+    fn helpers_by_processors() {
+        assert_eq!(helpers_for(Some(0), Some(24)), 1);
+        assert_eq!(helpers_for(Some(5), None), 5);
+        assert_eq!(helpers_for(Some(99), Some(2)), 32);
+        assert_eq!(helpers_for(None, Some(24)), 8);
+        assert_eq!(helpers_for(None, Some(12)), 4);
+        assert_eq!(helpers_for(None, Some(3)), 2);
+        assert_eq!(helpers_for(None, None), 4);
+    }
+}

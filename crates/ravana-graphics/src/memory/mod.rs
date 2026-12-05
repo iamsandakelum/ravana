@@ -17,6 +17,7 @@ pub mod factory;
 pub mod meter;
 pub mod pieces;
 pub mod table;
+pub mod wide;
 
 /// The seconds between card-memory lines.
 const LINE_EVERY: u64 = 5;

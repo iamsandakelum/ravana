@@ -681,6 +681,10 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_CARD_ROOM_FOR_BUFFERS` | `0` | on | Card buffers are granted until the card is 97% full. `0` stops them at 80%, leaving more room for everything else |
 | `RAVANA_CARD_WINDOWS_MB` | MiB; `0` for none | none under an 8 GiB budget, else 9% of it, up to 1024 | The most that card buffers for copies outside buffer objects take together |
 | `RAVANA_LIGHT_REFRESH` | `0` | on | Refreshes of the copies take shortcuts: memory proven unwritten since a copy took it is skipped without asking Windows, and copies note the whole ranges they took. `0` checks every page each time; slow, for chasing stale copies |
+| `RAVANA_WIDE_REFRESH` | `0`, `1` | on with 4 logical processors or more | A submission's copies are brought up to date on the helper threads, 32 copies to a thread at a time, and a megabyte or more of one copy in quarter-megabyte parts. `0` brings them up one after another on the submitting thread; `1` spreads them on any PC |
+| `RAVANA_WIDE_THREADS` | 1 to 32 | three eighths of the logical processors, 2 to 8 | How many helper threads Ravana keeps for the work it spreads, such as bringing copies up to date |
+| `RAVANA_WIDE_SPIN` | microseconds | 0 | How long a helper thread, and a thread waiting for the helpers, stays awake looking for work before it sleeps |
+| `RAVANA_PASSES_HOT` | microseconds; `0` for never | 1 | Each submission wakes the helper threads as its preparing begins, and an idle helper stays awake this long after its last work while it lasts |
 | `RAVANA_SCRATCH_POOL` | `0` | on | Command lists share their scratch memory through up to 128 MiB of spare chunks, given back when a list is reset. `0` lets each list keep its own, which takes more memory |
 | `RAVANA_SCRATCH_WB` | `0` | on | Scratch memory lies in write-back memory, written through the processor's cache. `0` uses the upload heap |
 | `RAVANA_UPLOAD_LOW` | `0` | on | Upload memory the game takes from its command allocators lies between 4 GiB and 128 GiB, as translated shaders read 40-bit addresses. `0` lets it lie anywhere, and above 1 TiB it then reads as zeros. For diagnosis |
