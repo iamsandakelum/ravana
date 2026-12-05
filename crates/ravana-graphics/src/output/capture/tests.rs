@@ -79,6 +79,21 @@ fn names_and_judges_frames() {
 }
 
 /// A texture a kept frame drew is named by its tag and saved scaled to
+/// A texture's raw values: the distinct ones tallied, the commonest first,
+/// and every texel of a small texture, a 24-bit depth without its stencil;
+/// none for a format not read raw.
+#[test]
+fn raw_values_of_small_textures() {
+    use super::pixels::raw_values;
+    let tiles = frame(3, 2, 62, vec![1, 1, 7, 1, 0, 0]);
+    let text = raw_values(&tiles).unwrap();
+    assert!(text.starts_with("format 62 3x2, 3 distinct values\n0x1 3\n0x0 2\n0x7 1\n"));
+    assert!(text.ends_with("1 1 7\n1 0 0\n"));
+    let depth = frame(1, 1, 45, vec![0x34, 0x12, 0x00, 0xFF]);
+    assert!(raw_values(&depth).unwrap().ends_with("1234\n"));
+    assert!(raw_values(&frame(1, 1, 28, vec![0; 4])).is_none());
+}
+
 /// show what it holds: single floats over their range, 24-bit depth over
 /// its range, colours over the 99.5th hundredth of their channels with infinities
 /// as zero, and formats read neither way left out.
