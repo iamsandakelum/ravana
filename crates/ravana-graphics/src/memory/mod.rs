@@ -18,6 +18,7 @@ pub mod exact;
 pub mod factory;
 pub mod feed;
 pub mod fetch;
+pub mod finals;
 pub mod meter;
 pub mod own;
 pub mod pieces;

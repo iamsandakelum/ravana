@@ -532,6 +532,8 @@ pub struct Copy {
     /// statements alone; nothing refreshes it, declares its shaders'
     /// writes or brings them back.
     fed: bool,
+    /// What it holds of final ranges of title memory, `super::finals`.
+    finals: super::finals::Held,
 }
 
 /// Puts the runs where `merged` differs from `title`, both of title
@@ -561,6 +563,7 @@ fn put_runs(at: usize, merged: &[u8], title: &[u8]) -> bool {
         }
         ravana_watch::ask::our_writes(at + index, end - index);
         super::feed::layer_wrote(at + index, end - index);
+        super::finals::written(at + index, end - index, true);
         put = true;
         index = end;
     }
@@ -720,6 +723,7 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     let written = ravana_sys::safe::write(to, &held);
     ravana_watch::ask::our_writes(to, bytes);
     super::feed::layer_wrote(to, bytes);
+    super::finals::written(to, bytes, false);
     if !written {
         left_out(
             to,
@@ -800,6 +804,7 @@ impl Copy {
             used: AtomicU64::new(0),
             used_frame: AtomicU64::new(0),
             fed: false,
+            finals: super::finals::Held::new(),
         }
     }
 
@@ -1376,6 +1381,7 @@ impl Copy {
         if !landed.own_view {
             ravana_watch::ask::our_writes(title + low, high - low);
             super::feed::layer_wrote(title + low, high - low);
+            super::finals::written(title + low, high - low, true);
         }
         self.note_landed(from + low as u64, from + high as u64);
     }
@@ -1769,12 +1775,37 @@ impl Copy {
     }
 
     /// Brings `[from, to)` of the copy, where no shader of a submission not
-    /// done yet writes, up to date with title memory: the bytes taken.
-    /// Nothing is asked or taken where the write log already knows nothing
-    /// new was written there, looked at unless `checked`; otherwise the log
-    /// is asked what was written and only stale runs are taken; memory it
+    /// done yet writes, up to date with title memory: the bytes taken. The
+    /// parts of final ranges it meets are taken once a generation and else
+    /// left alone, nothing asked, `super::finals`. Elsewhere nothing is
+    /// asked or taken where the write log already knows nothing new was
+    /// written there, looked at unless `checked`; otherwise the log is
+    /// asked what was written and only stale runs are taken; memory it
     /// cannot answer for is marked not watched, for good, and taken whole.
     fn refresh_free(&self, from: u64, to: u64, checked: bool) -> u64 {
+        let (Ok(low), Ok(high)) = (usize::try_from(from), usize::try_from(to)) else {
+            return self.refresh_plain(from, to, checked);
+        };
+        let finals = super::finals::refresh(&self.finals, (low, high), |start, end| {
+            let (start, end) = (start as u64, end as u64);
+            self.take(start, end);
+            end - start
+        });
+        let Some((plain, taken)) = finals else {
+            return self.refresh_plain(from, to, checked);
+        };
+        taken
+            + plain
+                .into_iter()
+                .map(|(start, end)| self.refresh_plain(start as u64, end as u64, false))
+                .sum::<u64>()
+    }
+
+    /// Brings `[from, to)`, which shaders of no flight write and no final
+    /// range meets, up to date as the write log answers for it, the look
+    /// whether it knows nothing new left out when `checked`: the bytes
+    /// taken.
+    fn refresh_plain(&self, from: u64, to: u64, checked: bool) -> u64 {
         if !self.unwatched.load(Ordering::Relaxed) {
             if !checked {
                 let looking = std::time::Instant::now();
