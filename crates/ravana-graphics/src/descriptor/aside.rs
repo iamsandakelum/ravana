@@ -1,16 +1,17 @@
 //! Record rounds aside, spec 05 3.24. A submission's round makes the
 //! descriptors the card reads from the records the title copied into its
-//! placed heaps, and in the reference it took 13 ms a frame of the
+//! placed heaps, which the spec measured at 13 ms a frame of the
 //! submitting thread. Here it runs on a thread of its own,
-//! `ravana-heap-sync`: a submission asks for a round once its own copies of
-//! title memory are done, prepares the rest meanwhile, and waits for the
-//! round before its lists go to the queue. While rounds are being asked,
-//! the thread also runs an unasked round each `RAVANA_HEAP_SYNC_EARLY`
-//! milliseconds it stands idle (4; 0 none), so the round a submission
-//! waits for finds only what was written since; a submission keeps such
-//! rounds off while its own copies may write records, and while copies
-//! grown for more levels are shown. `RAVANA_HEAP_SYNC_ASIDE=0` runs every
-//! round on the submitting thread.
+//! `ravana-heap-sync`: a submission asks for a round as the title submits
+//! it, so the round runs while the submission waits its turn and prepares,
+//! asks a fresh one only where its own copies of title memory wrote a
+//! placed heap's memory, and waits for its round before its lists go to
+//! the queue. While rounds are being asked, the thread also runs an
+//! unasked round each `RAVANA_HEAP_SYNC_EARLY` milliseconds it stands idle
+//! (4; 0 none), so the round a submission waits for finds only what was
+//! written since; a submission keeps such rounds off while its own copies
+//! may write records, and while copies grown for more levels are shown.
+//! `RAVANA_HEAP_SYNC_ASIDE=0` runs every round on the submitting thread.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -89,6 +90,14 @@ impl Ticket {
     pub fn wait(self) {
         drop(self);
     }
+
+    /// `later`, a round asked after this one, in its place: rounds run in
+    /// the order asked, so waiting for `later` waits for this one too, and
+    /// this one is let go without a wait of its own.
+    pub fn superseded(mut self, later: Self) -> Self {
+        self.0 = 0;
+        later
+    }
 }
 
 impl Drop for Ticket {
@@ -130,16 +139,25 @@ pub fn hold_off() -> Calm {
 /// started the first time, or on `host` here at once when rounds are not
 /// aside or the thread cannot start.
 pub fn ask(host: &Host) -> Ticket {
-    if !ASIDE.on() || !started() {
+    ask_early().unwrap_or_else(|| {
         super::round::round(host);
-        return Ticket(0);
+        Ticket(0)
+    })
+}
+
+/// Asks for a round on the round thread as a submission comes, before it
+/// waits its turn, so the round runs meanwhile; none where rounds do not
+/// run aside, as a round run here belongs to the submission's turn.
+pub fn ask_early() -> Option<Ticket> {
+    if !ASIDE.on() || !started() {
+        return None;
     }
     let mut counts = counts();
     counts.asked += 1;
     let ticket = counts.asked;
     drop(counts);
     CHANGED.notify_all();
-    Ticket(ticket)
+    Some(Ticket(ticket))
 }
 
 /// Whether the round thread runs, starting it the first time with the

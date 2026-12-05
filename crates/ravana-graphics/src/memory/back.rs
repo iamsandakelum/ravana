@@ -167,7 +167,9 @@ pub fn left_total() -> u64 {
 /// kept pending in the copy until the submission that runs them is done
 /// with it; none for a range outside the copy, and none for a copy whose
 /// shaders' writes stay on the card, its bytes counted as left there.
+/// Either way the copy is noted as one shaders write.
 pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared> {
+    copy.note_written();
     if left_on_card(copy) {
         let (start, size) = copy.range();
         let from = address.max(start);
@@ -225,6 +227,53 @@ fn queue_on_card(host: &Host, record: impl FnOnce(&HostList)) -> Option<HostList
     }
     host.queue_lists(&[list.command_list()]);
     Some(list)
+}
+
+/// Bytes a title copy done on the card at its place in a submission's
+/// lists put into title memory as the submission was prepared: the
+/// destination's copy of title memory, the title address and the bytes.
+pub type Handed = (Arc<Copy>, u64, Vec<u8>);
+
+/// Gives each of `handed` to what its copy is compared with after the
+/// lists, once `plan`'s sends and snapshots are taken, spec 04 3.4 at
+/// submission, step 4: a copy with a card side takes the bytes into its
+/// PC side, unsent; one without has them written into the snapshot of its
+/// declared range. After the lists only what the card did to them after
+/// the copy then counts as the card's: a counter copied to zero and
+/// counted up, a source a shader wrote in between.
+pub fn hand_on(plan: &mut Plan, handed: Vec<Handed>) {
+    for (copy, address, bytes) in handed {
+        if copy.card().is_some() {
+            copy.take_placed(address, &bytes);
+            continue;
+        }
+        let Some(offset) = address.checked_sub(copy.range().0) else {
+            continue;
+        };
+        let end = offset + bytes.len() as u64;
+        for (held, from, before) in &mut plan.snapshots {
+            if !Arc::ptr_eq(held, &copy) {
+                continue;
+            }
+            let (low, high) = (offset.max(*from), end.min(*from + before.len() as u64));
+            let (Ok(into), Ok(out), Ok(count)) = (
+                usize::try_from(low - *from),
+                usize::try_from(low - offset),
+                usize::try_from(high.saturating_sub(low)),
+            ) else {
+                continue;
+            };
+            if count == 0 {
+                continue;
+            }
+            if let (Some(target), Some(source)) = (
+                before.get_mut(into..into + count),
+                bytes.get(out..out + count),
+            ) {
+                target.copy_from_slice(source);
+            }
+        }
+    }
 }
 
 /// Runs `record` on a fresh PC list on the card and waits for it; false

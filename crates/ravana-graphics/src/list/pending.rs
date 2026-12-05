@@ -17,6 +17,7 @@ use ravana_core::switches::Text;
 
 use super::host::{HostList, Step};
 use crate::memory;
+use crate::memory::back::Handed;
 use crate::memory::copy::Copy;
 use crate::memory::wide;
 use crate::output::costs::{self, Part};
@@ -300,6 +301,16 @@ pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
 /// are done where they stand. The time of each kind is counted as its
 /// part of preparing. The bytes refreshed and the bytes copied.
 pub fn prepare(lists: &[&HostList]) -> (u64, u64) {
+    prepare_handing(lists, &mut Vec::new())
+}
+
+/// Does what [`prepare`] does, and the processor's part of each title
+/// copy the card does at its place, spec 04 3.4 at submission, where it
+/// stands, after the refreshes pending before it; as every submission
+/// before it was waited for, no submission in the air may write its
+/// bytes. What each such part put into title memory joins `handed`, for
+/// what its copy is compared with after the lists.
+pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u64) {
     let mut pending = Pending::default();
     let mut done = (0, 0);
     let mut spent = [Duration::ZERO; costs::PARTS];
@@ -317,6 +328,17 @@ pub fn prepare(lists: &[&HostList]) -> (u64, u64) {
                 if memory::copy::copy_title(*to, *from, *length) {
                     done.1 += length;
                 }
+                spent[Part::TitleCopies as usize] += copying.elapsed();
+                continue;
+            }
+            Step::Placed(placed) => {
+                done.0 += pending.bring_up();
+                spent[Part::Refresh as usize] += started.elapsed();
+                let copying = Instant::now();
+                if let Some(bytes) = placed.at_submission(true) {
+                    handed.push((Arc::clone(&placed.copy), placed.to, bytes));
+                }
+                done.1 += placed.length;
                 spent[Part::TitleCopies as usize] += copying.elapsed();
                 continue;
             }

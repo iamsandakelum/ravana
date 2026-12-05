@@ -17,6 +17,7 @@ use super::host::{HostList, Noted, Step};
 use super::object::List;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
+use crate::descriptor::aside::Ticket;
 use crate::host::Host;
 use crate::output::costs::{self, Cost, Part};
 use crate::resource::copies::{self, PcTexture, Staged, transition};
@@ -61,33 +62,53 @@ impl Run {
         self.order.is_empty()
     }
 
-    /// Runs the lists in order on `host`'s queue and waits for them: the
-    /// write log is asked once about everything they bring up to date,
-    /// spec 01 3.22's submission query, which stands while they do; each
-    /// first does what it asked of title memory, the title's own writes
-    /// into its placed descriptor heaps are followed by a round run aside
-    /// while the copies' changes are sent and the lead-ins staged, and
-    /// waited for before the lists run, each behind its lead-in; what
-    /// shaders wrote is brought back after them; then each does the writes
-    /// it deferred, gives its upload memory back and goes to the pool, and
-    /// the slots of copies grown copies replaced are made again once those
-    /// are filled, rounds kept off meanwhile.
+    /// Runs the lists in order on `host`'s queue and waits for them: a
+    /// round over the title's own writes into its placed descriptor heaps
+    /// is asked as the submission comes, and runs aside while it waits its
+    /// turn; the write log is asked once about everything the lists bring
+    /// up to date, spec 01 3.22's submission query, which stands while they
+    /// do; each first does what it asked of title memory, a fresh round
+    /// asked only where those copies wrote a placed heap's memory; once the
+    /// sends are taken, what the copies the card does at their place put
+    /// into title memory goes to what their copies are compared with after
+    /// the lists, and the round is waited for before the lists run, each
+    /// behind its lead-in; what shaders wrote is brought back after them;
+    /// then each does the writes it deferred, gives its upload memory back
+    /// and goes to the pool, and the slots of copies grown copies replaced
+    /// are made again once those are filled, rounds kept off meanwhile.
     /// A signal or event the card refuses is logged and the submission goes
     /// on, as nothing waits for it then.
     pub fn run(self, host: &Host) {
+        let early = crate::descriptor::aside::ask_early();
         if INSIDE.with(Cell::get) {
-            self.run_in_turn(host);
+            self.run_in_turn(host, early);
             return;
         }
         let _turn = SUBMITTING.lock().unwrap_or_else(PoisonError::into_inner);
         INSIDE.with(|inside| inside.set(true));
-        self.run_in_turn(host);
+        self.run_in_turn(host, early);
         INSIDE.with(|inside| inside.set(false));
     }
 
+    /// Whether a list's own copies of title memory wrote the memory of a
+    /// placed descriptor heap, whose records a round asked before them may
+    /// have read half written.
+    fn copies_wrote_heaps(&self) -> bool {
+        self.sides.iter().any(|side| {
+            side.host.steps().iter().any(|step| match step {
+                Step::Copy { to, length, .. } => crate::descriptor::heap::in_placed(*to, *length),
+                Step::Placed(placed) => {
+                    crate::descriptor::heap::in_placed(placed.to, placed.length)
+                }
+                _ => false,
+            })
+        })
+    }
+
     /// Runs the lists as [`Run::run`] says, the turn of submissions held,
-    /// each part of its preparing counted.
-    fn run_in_turn(self, host: &Host) {
+    /// with the round `early` asked as the submission came, each part of
+    /// its preparing counted.
+    fn run_in_turn(self, host: &Host, early: Option<Ticket>) {
         let started = Instant::now();
         let flying = super::flights::on();
         if flying {
@@ -111,18 +132,29 @@ impl Run {
             }
             ravana_watch::guards::guard_batch(&ranges);
         });
-        let (refreshed, copied) = super::pending::prepare(&lists);
+        let mut handed = Vec::new();
+        let (refreshed, copied) = super::pending::prepare_handing(&lists, &mut handed);
         let brought = refreshed + copied;
         costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         drop(calm);
-        let round = costs::timed(Part::RoundWait, || crate::descriptor::aside::ask(host));
+        let round = match early {
+            Some(early) if !self.copies_wrote_heaps() => early,
+            early => {
+                let fresh = costs::timed(Part::RoundWait, || crate::descriptor::aside::ask(host));
+                match early {
+                    Some(early) => early.superseded(fresh),
+                    None => fresh,
+                }
+            }
+        };
         let declared = self
             .sides
             .iter()
             .flat_map(|side| side.host.declared().iter().cloned())
             .collect();
-        let plan = crate::memory::back::before(host, declared);
+        let mut plan = crate::memory::back::before(host, declared);
+        crate::memory::back::hand_on(&mut plan, handed);
         for side in &self.sides {
             side.host.submitting();
         }

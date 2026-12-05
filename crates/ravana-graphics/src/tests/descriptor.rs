@@ -979,7 +979,7 @@ fn views_made_readable() {
         .iter()
         .filter_map(|step| match *step {
             Step::Refresh { from, to, .. } => Some((from, to)),
-            Step::Copy { .. } | Step::Expand(_) | Step::Fill { .. } => None,
+            Step::Copy { .. } | Step::Expand(_) | Step::Fill { .. } | Step::Placed(_) => None,
         })
         .collect();
     assert_eq!(asked, [(start, start + 8192)]);

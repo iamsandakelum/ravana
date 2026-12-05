@@ -11,12 +11,18 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
+    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
+    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_GLOBAL, D3D12_FEATURE_D3D12_OPTIONS12,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_ALIASING_BARRIER,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_UAV_BARRIER, ID3D12Device, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7,
 };
+use windows::core::Interface;
 
 use super::host::HostList;
 use super::object::List;
@@ -144,6 +150,45 @@ fn any_aliasing() -> D3D12_RESOURCE_BARRIER {
             }),
         },
     }
+}
+
+/// Whether the host's device takes enhanced barriers, asked once.
+static ENHANCED: OnceLock<bool> = OnceLock::new();
+
+/// Whether `device` takes enhanced barriers; not when it does not say.
+fn takes_enhanced(device: &ID3D12Device) -> bool {
+    let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>()).unwrap_or(0);
+    let pointer = (&raw mut data).cast::<c_void>();
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, pointer, size) }
+        .is_ok_and(|()| data.EnhancedBarriersSupported.as_bool())
+}
+
+/// Records on `list` a wait for everything recorded before it, its writes
+/// seen by everything after, spec 04 3.4's full barrier: a global barrier
+/// from all work to all work where `device` takes enhanced barriers, asked
+/// once a process, else an aliasing barrier between any resources and a
+/// wait for every unordered access.
+pub fn everything(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) {
+    let enhanced = *ENHANCED.get_or_init(|| takes_enhanced(device));
+    if enhanced && let Ok(newer) = list.cast::<ID3D12GraphicsCommandList7>() {
+        let all = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        }];
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: all.as_ptr(),
+            },
+        };
+        unsafe { newer.Barrier(&[group]) };
+        return;
+    }
+    unsafe { list.ResourceBarrier(&[any_aliasing(), every_access()]) };
 }
 
 /// Records what `plan` comes to on `host` in one call, if anything.

@@ -334,6 +334,20 @@ pub unsafe extern "system" fn create(
     unsafe { object::give::<DescriptorHeap>(made, iid, out) }
 }
 
+/// Whether `[address, address + length)` meets the memory of a registered
+/// heap placed in title memory, as a copy into a placed heap's records
+/// does.
+pub fn in_placed(address: u64, length: u64) -> bool {
+    let end = address.saturating_add(length);
+    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    registry.iter().any(|&(start, past, heap)| {
+        (start as u64) < end
+            && address < past as u64
+            && unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance(heap)) }
+                .placed()
+    })
+}
+
 /// Runs `visit` over every registered heap, the registry held so none
 /// goes meanwhile.
 pub fn each_visible(mut visit: impl FnMut(&DescriptorHeap)) {

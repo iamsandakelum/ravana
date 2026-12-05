@@ -22,6 +22,7 @@ mod object;
 mod pacing;
 mod pages;
 mod pipeline;
+mod placed;
 mod queue;
 mod rays;
 mod removal;
