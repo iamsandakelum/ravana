@@ -44,16 +44,17 @@ use crate::resource::copies::transition;
 
 /// The pass's vertex program: one triangle over the whole target.
 const CORNERS: &str = r"
-float4 corner(uint i : SV_VertexID) : SV_Position {
-    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
+float4 whole_target(uint index : SV_VertexID) : SV_Position {
+    uint2 bits = uint2(index & 1, index >> 1);
+    return float4(float2(bits) * 4.0 - 1.0, 0.0, 1.0);
 }
 ";
 
 /// The pass's pixel program for a 16-bit twin of whole steps.
 const STEPS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
+#define SIGNATURE "DescriptorTable(SRV(t0, numDescriptors = 1), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<uint> twin : register(t0);
-[RootSignature(RS)]
+[RootSignature(SIGNATURE)]
 float plane(float4 p : SV_Position) : SV_Depth {
     return float(twin.Load(int4(int2(p.xy), 0, 0))) * asfloat(0x37800080);
 }
@@ -61,9 +62,9 @@ float plane(float4 p : SV_Position) : SV_Depth {
 
 /// The pass's pixel program for a 32-bit float twin.
 const FLOATS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
+#define SIGNATURE "DescriptorTable(SRV(t0, numDescriptors = 1), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<float> twin : register(t0);
-[RootSignature(RS)]
+[RootSignature(SIGNATURE)]
 float plane(float4 p : SV_Position) : SV_Depth {
     return twin.Load(int4(int2(p.xy), 0, 0));
 }
@@ -168,7 +169,7 @@ impl Pass {
 /// `steps` or floats and a depth plane of `format`.
 fn build(device: &ID3D12Device, steps: bool, format: u32) -> Result<Pipeline, String> {
     let vertex =
-        ravana_d3d::compile_hlsl(CORNERS, "corner", "vs_5_1").map_err(|error| error.to_string())?;
+        ravana_d3d::compile_hlsl(CORNERS, "whole_target", "vs_5_1").map_err(|error| error.to_string())?;
     let pixel = ravana_d3d::compile_hlsl(if steps { STEPS } else { FLOATS }, "plane", "ps_5_1")
         .map_err(|error| error.to_string())?;
     let root: ID3D12RootSignature =
