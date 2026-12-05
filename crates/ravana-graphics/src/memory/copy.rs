@@ -60,16 +60,37 @@ pub fn changes_tally() -> [u64; 5] {
 static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Since the last counts line, summed over the threads that refreshed:
-/// microseconds of asking the write log and planning the stale runs, and
-/// microseconds of taking them.
-static TIMES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// microseconds of asking the write log and planning the stale runs,
+/// microseconds of taking them, microseconds of the question to the log
+/// alone, and microseconds of looking whether the log knows nothing new.
+static TIMES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// What the refreshes' times hold, the counts starting again: microseconds asking
-/// and planning, then taking.
-pub fn time_tally() -> [u64; 2] {
+/// Since the last counts line: refreshes that asked the write log, and the
+/// 64 KiB pages they planned.
+static ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What the refreshes' times hold, the counts starting again: microseconds
+/// asking and planning, taking, the question alone and the looks whether
+/// nothing is new.
+pub fn time_tally() -> [u64; 4] {
     TIMES
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+/// The refreshes that asked the write log and the pages they planned since
+/// the last call, the counts starting again.
+pub fn asked_tally() -> [u64; 2] {
+    ASKED
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+thread_local! {
+    /// Room for the write log's answer to a refresh's question.
+    static WRITTEN: RefCell<Vec<(u64, u64)>> = const {
+        RefCell::new(Vec::new())
+    };
 }
 
 /// Adds `since`'s time to the count of `kind` in [`TIMES`].
@@ -1531,6 +1552,19 @@ impl Copy {
     /// gaps between them brought up; a submission declares its own after its
     /// refreshes, so these are the flights' alone.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
+        self.refresh_with(address, length, false)
+    }
+
+    /// [`Copy::refresh`] for a span whose flush has just looked whether the
+    /// write log knows nothing new there and found it does not, so the look
+    /// is not made again.
+    pub fn refresh_checked(&self, address: u64, length: u64) -> u64 {
+        self.refresh_with(address, length, true)
+    }
+
+    /// [`Copy::refresh`], the look whether the log knows nothing new left
+    /// out when `checked`.
+    fn refresh_with(&self, address: u64, length: u64, checked: bool) -> u64 {
         let from = address.max(self.start);
         let to = address.saturating_add(length).min(self.start + self.length);
         if from >= to {
@@ -1545,19 +1579,19 @@ impl Copy {
             .filter(|&(low, high)| low < to && from < high)
             .collect();
         if busy.is_empty() {
-            return self.refresh_free(from, to);
+            return self.refresh_free(from, to, checked);
         }
         busy.sort_unstable();
         let mut at = from;
         let mut taken = 0;
         for (low, high) in busy {
             if low > at {
-                taken += self.refresh_free(at, low);
+                taken += self.refresh_free(at, low, false);
             }
             at = at.max(high);
         }
         if at < to {
-            taken += self.refresh_free(at, to);
+            taken += self.refresh_free(at, to, false);
         }
         taken
     }
@@ -1565,26 +1599,33 @@ impl Copy {
     /// Brings `[from, to)` of the copy, where no shader of a submission not
     /// done yet writes, up to date with title memory: the bytes taken.
     /// Nothing is asked or taken where the write log already knows nothing
-    /// new was written there; otherwise the log is asked what was written
-    /// and only stale runs are taken; memory it cannot answer for is marked
-    /// not watched, for good, and taken whole.
-    fn refresh_free(&self, from: u64, to: u64) -> u64 {
+    /// new was written there, looked at unless `checked`; otherwise the log
+    /// is asked what was written and only stale runs are taken; memory it
+    /// cannot answer for is marked not watched, for good, and taken whole.
+    fn refresh_free(&self, from: u64, to: u64, checked: bool) -> u64 {
         if !self.unwatched.load(Ordering::Relaxed) {
-            let known = {
-                let reading = ravana_watch::reading();
-                self.knows_nothing_new(&reading, from, to)
-            };
-            if known {
-                return 0;
+            if !checked {
+                let looking = std::time::Instant::now();
+                let known = {
+                    let reading = ravana_watch::reading();
+                    self.knows_nothing_new(&reading, from, to)
+                };
+                count_time(3, looking);
+                if known {
+                    return 0;
+                }
             }
             let asking = std::time::Instant::now();
-            let mut written = Vec::new();
+            let mut written = WRITTEN.take();
             let asked = ravana_watch::ask::query(
                 usize::try_from(from).unwrap_or(0),
                 usize::try_from(to).unwrap_or(0),
                 true,
                 &mut written,
             );
+            count_time(2, asking);
+            ASKED[0].fetch_add(1, Ordering::Relaxed);
+            ASKED[1].fetch_add(to.div_ceil(PAGE) - from / PAGE, Ordering::Relaxed);
             if let Some(now) = asked {
                 let (runs, again) = {
                     let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1605,11 +1646,13 @@ impl Copy {
                     cut_to_parts(runs, &again, &masks)
                 };
                 count_time(0, asking);
+                WRITTEN.set(written);
                 let taking = std::time::Instant::now();
                 let bytes = self.take_runs(runs);
                 count_time(1, taking);
                 return bytes;
             }
+            WRITTEN.set(written);
             self.unwatched.store(true, Ordering::Relaxed);
         }
         TAKEN[0].fetch_add(1, Ordering::Relaxed);
