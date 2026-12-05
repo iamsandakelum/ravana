@@ -47,7 +47,7 @@ const STREAMLINE_FILES: [&str; 8] = [
     "nvngx_dlssg.dll",
 ];
 
-/// The FidelityFX SDK release with FSR 3.1.
+/// The AMD FSR SDK release, its upscaling and frame generation.
 const FIDELITYFX_TAG: &str = "v2.4.0";
 
 /// FidelityFX files and the SHA-256 of the copies Ravana knows, or `None`
@@ -165,7 +165,7 @@ type Fetch = fn(&mut Panel, &Path) -> Result<()>;
 pub(crate) enum Extra {
     /// NVIDIA DLSS through Streamline.
     Dlss,
-    /// AMD FSR from the FidelityFX SDK.
+    /// AMD FSR from AMD's FSR SDK.
     Fsr,
     /// Microsoft's Direct3D 12 Agility runtime.
     D3d12,
@@ -188,7 +188,7 @@ impl Extra {
     pub(crate) fn release(self) -> String {
         match self {
             Self::Dlss => format!("Streamline {STREAMLINE_TAG}"),
-            Self::Fsr => format!("FidelityFX SDK {FIDELITYFX_TAG}"),
+            Self::Fsr => format!("AMD FSR SDK {FIDELITYFX_TAG}"),
             Self::D3d12 => format!("Agility SDK {AGILITY_VERSION}"),
         }
     }
@@ -802,7 +802,7 @@ fn streamline(panel: &mut Panel, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// FSR from the FidelityFX SDK, as its panel words it.
+/// FSR from AMD's FSR SDK, as its panel words it.
 fn fidelityfx_source() -> Source {
     Source {
         words: "get fsr",
@@ -810,7 +810,7 @@ fn fidelityfx_source() -> Source {
         from: vec![
             plain("AMD's GitHub"),
             dot(),
-            plain(format!("FidelityFX SDK {FIDELITYFX_TAG}")),
+            plain(format!("AMD FSR SDK {FIDELITYFX_TAG}")),
         ],
         checks: "known SHA-256 hashes and AMD's signature",
         needed: None,
@@ -1181,7 +1181,7 @@ pub(crate) mod tests {
             said,
             [
                 ("DLSS", String::from("Streamline v2.14.16"), 67),
-                ("FSR", String::from("FidelityFX SDK v2.4.0"), 83),
+                ("FSR", String::from("AMD FSR SDK v2.4.0"), 83),
                 ("D3D12", String::from("Agility SDK 1.614.1"), 3),
             ]
         );
@@ -1235,7 +1235,7 @@ pub(crate) mod tests {
     const FSR: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
 │ RAVANA 1.0.0 · get fsr                                           AMD FSR 3.1 │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ from      AMD's GitHub · FidelityFX SDK v2.4.0                               │
+│ from      AMD's GitHub · AMD FSR SDK v2.4.0                                  │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\amd-fidelityfx-v2.4.0            │
 │ checks    known SHA-256 hashes and AMD's signature                           │
 ├──────────────────────────────────────────────────────────────────────────────┤

@@ -137,10 +137,10 @@ impl Row {
                 "Builds the pipelines earlier play needed before the game starts, so play does not stall while the driver builds them."
             }
             Self::Get(Extra::Dlss) => {
-                "NVIDIA's DLSS upscaling and frame generation for RTX cards, from NVIDIA's GitHub and checked by NVIDIA's signature. Nothing uses it yet."
+                "NVIDIA DLSS for any RTX card, frame generation for RTX 40 and 50 cards, from NVIDIA's GitHub and checked by NVIDIA's signature. Nothing uses it yet."
             }
             Self::Get(Extra::Fsr) => {
-                "AMD's FSR 3.1 upscaling and frame generation for any card, from AMD's GitHub and checked by AMD's signature and known hashes. Nothing uses it yet."
+                "AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's signature. Nothing uses it yet."
             }
             Self::Get(Extra::D3d12) => {
                 "Microsoft's newer Direct3D 12 runtime, from nuget.org and checked by known hashes and Microsoft's signature. Windows 11 has a current one already."
@@ -652,7 +652,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             read(Row::Get(Extra::Fsr)),
-            (String::from("ready"), String::from("FidelityFX SDK v2.4.0"))
+            (String::from("ready"), String::from("AMD FSR SDK v2.4.0"))
         );
         assert_eq!(
             read(Row::Get(Extra::D3d12)).1,

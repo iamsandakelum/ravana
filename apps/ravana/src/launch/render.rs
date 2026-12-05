@@ -807,8 +807,8 @@ mod tests {
 │ » get FSR             not here                Enter fetches it (about 83 MB) │
 │   get D3D12           not here                 Enter fetches it (about 3 MB) │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ AMD's FSR 3.1 upscaling and frame generation for any card, from AMD's GitHub │
-│ and checked by AMD's signature and known hashes. Nothing uses it yet.        │
+│ AMD FSR Upscaling and Frame Generation for any card, machine-learned on      │
+│ recent Radeon cards, checked by AMD's signature. Nothing uses it yet.        │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Enter fetch · Esc quit · S saves · L log · R reset             arrows choose │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -870,7 +870,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("│ NVIDIA's DLSS upscaling and frame generation"),
+            text.contains(
+                "│ NVIDIA DLSS for any RTX card, frame generation for RTX 40 and 50 cards"
+            ),
             "{text}"
         );
         let mut told = chosen;
