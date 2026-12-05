@@ -71,13 +71,14 @@ pub fn tell_counts(frames: u64) {
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let [parts, compared, unchanged, taken, runs] = memory::copy::changes_tally();
+    let [echoed, landed_taken] = memory::copy::echo_tally();
     if flushes == 0 {
         return;
     }
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let megabytes =
         |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
-    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), "refreshes per frame, beside their part");
+    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), "refreshes per frame, beside their part");
 }
 
 /// A submission's refreshes not done yet: one span per copy.

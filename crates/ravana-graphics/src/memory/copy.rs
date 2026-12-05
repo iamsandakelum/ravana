@@ -25,6 +25,22 @@ static LIGHT_REFRESH: Flag = Flag::new("RAVANA_LIGHT_REFRESH", Rule::OnUnlessZer
 /// anything but 0; off, the others take whole runs.
 static SEND_CHANGED: Flag = Flag::new("RAVANA_SEND_CHANGED", Rule::SetNotZero);
 
+/// Whether a refresh compares the pages a landing put shaders' bytes in and
+/// takes only those the game changed too: `RAVANA_LAND_ECHO`, on unless 0.
+static ECHO_SKIP: Flag = Flag::new("RAVANA_LAND_ECHO", Rule::OnUnlessZero);
+
+/// Since the last counts line: bytes of landed pages found as the landing
+/// left them, and bytes of landed pages the game changed too.
+static ECHOES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What the landing-echo takes counted since the last call, the counts
+/// starting again: bytes left as the landing left them, then bytes taken.
+pub fn echo_tally() -> [u64; 2] {
+    ECHOES
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
 /// Since the last counts line: parts of long takes given to the helpers;
 /// then, of takes of changes only, the bytes compared, those of pages
 /// found unchanged, those taken and the runs they made.
@@ -39,7 +55,7 @@ pub fn changes_tally() -> [u64; 5] {
 }
 
 thread_local! {
-    /// Title memory read for a take of changes only, a piece at a time.
+    /// Title memory read by the takes that compare, a piece at a time.
     static PIECE_READ: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -322,6 +338,12 @@ pub struct Copy {
     /// The card buffer of its pieces' hashes, made at its first declared
     /// write.
     hashes: Mutex<Option<Buffer>>,
+    /// Per 4 KiB page from the one holding its start, whether a landing
+    /// put shaders' bytes there since the page was last taken: bit `n % 64`
+    /// of word `n / 64`, made at the first landing.
+    landed_pages: Mutex<Vec<u64>>,
+    /// Whether a landing was ever noted.
+    landed_any: AtomicBool,
     /// When it was last asked for, in the sweep's milliseconds.
     used: AtomicU64,
     /// The frame it was last asked for in.
@@ -330,9 +352,10 @@ pub struct Copy {
 
 /// Puts the runs where `merged` differs from `title`, both of title
 /// memory at `at`, into title memory, told to the watch; a run that cannot
-/// be put is warned of.
-fn put_runs(at: usize, merged: &[u8], title: &[u8]) {
+/// be put is warned of. Whether any byte was put.
+fn put_runs(at: usize, merged: &[u8], title: &[u8]) -> bool {
     let mut index = 0;
+    let mut put = false;
     while index < merged.len() {
         if merged[index] == title[index] {
             index += 1;
@@ -345,8 +368,10 @@ fn put_runs(at: usize, merged: &[u8], title: &[u8]) {
             tracing::warn!(target: "d3d12", address = format_args!("{:#x}", at + index), "what shaders wrote could not be put into title memory");
         }
         ravana_watch::ask::our_writes(at + index, end - index);
+        put = true;
         index = end;
     }
+    put
 }
 
 /// Reads title memory at `source` into `out`, never faulting and never
@@ -509,6 +534,8 @@ impl Copy {
             myself,
             pending: Mutex::new(Vec::new()),
             hashes: Mutex::new(None),
+            landed_pages: Mutex::new(Vec::new()),
+            landed_any: AtomicBool::new(false),
             used: AtomicU64::new(0),
             used_frame: AtomicU64::new(0),
         }
@@ -656,7 +683,7 @@ impl Copy {
                 }
             })
             .collect();
-        put_runs(title_at, &merged, &title);
+        let _ = put_runs(title_at, &merged, &title);
         held[stretch].copy_from_slice(&merged);
     }
 
@@ -693,7 +720,9 @@ impl Copy {
                     }
                 })
                 .collect();
-            put_runs(title_at, &merged, &title);
+            if put_runs(title_at, &merged, &title) {
+                self.note_landed(from + first as u64, from + stretch.end as u64);
+            }
             held[stretch.clone()].copy_from_slice(&merged);
         } else {
             held[stretch.clone()].copy_from_slice(&fetched[stretch.clone()]);
@@ -798,13 +827,128 @@ impl Copy {
     /// Takes the stale run `run` into the copy, spec 01 3.9's taking of
     /// one run: a copy with a card side that keeps stores, or any with
     /// `RAVANA_SEND_CHANGED`, takes the dwords that differ from its PC
-    /// side; any other takes the run whole.
+    /// side; one with a card side that held the run, with landings noted
+    /// and `RAVANA_LAND_ECHO`, leaves what only a landing wrote; any other
+    /// takes the run whole.
     fn take_run(&self, run: Run) {
         match &self.card {
             Some(card) if self.changes_only.load(Ordering::Relaxed) || SEND_CHANGED.on() => {
                 self.take_changed(card, run);
             }
+            Some(card)
+                if run.known && self.landed_any.load(Ordering::Acquire) && ECHO_SKIP.on() =>
+            {
+                self.take_echoed(card, run);
+            }
             _ => self.take(run.from, run.to),
+        }
+    }
+
+    /// Notes that a landing put shaders' bytes into title memory over the
+    /// offsets `[from, to)`, spec 01 3.12: the 4 KiB pages holding them.
+    fn note_landed(&self, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        let first = self.start / PART;
+        let (Ok(low), Ok(high), Ok(all)) = (
+            usize::try_from((self.start + from) / PART - first),
+            usize::try_from((self.start + to).div_ceil(PART) - first),
+            usize::try_from((self.start + self.length).div_ceil(PART) - first),
+        ) else {
+            return;
+        };
+        let mut pages = self
+            .landed_pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pages.is_empty() {
+            pages.resize(all.div_ceil(64), 0);
+        }
+        for page in low..high.min(all) {
+            if let Some(word) = pages.get_mut(page / 64) {
+                *word |= 1 << (page % 64);
+            }
+        }
+        drop(pages);
+        self.landed_any.store(true, Ordering::Release);
+    }
+
+    /// Takes `run`, which the copy held, leaving what only a landing wrote,
+    /// spec 01 3.9's landing-echo take: the notes of its 4 KiB pages lying
+    /// wholly in the run are cleared, pages without a note are taken as
+    /// any run, joined up to 64 KiB, and a noted page that title memory
+    /// holds as the PC side does is left as it is, while one the game
+    /// changed too is taken whole and marked for the card side.
+    fn take_echoed(&self, card: &CardSide, run: Run) {
+        let first = self.start / PART;
+        let mut stretches: Vec<(u64, u64, bool)> = Vec::new();
+        {
+            let mut pages = self
+                .landed_pages
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut at = run.from;
+            while at < run.to {
+                let next = ((at / PART + 1) * PART).min(run.to);
+                let page = usize::try_from(at / PART - first).unwrap_or(usize::MAX);
+                let word = pages.get_mut(page / 64);
+                let noted = word
+                    .as_ref()
+                    .is_some_and(|word| **word >> (page % 64) & 1 != 0);
+                if noted
+                    && next - at == PART
+                    && let Some(word) = word
+                {
+                    *word &= !(1 << (page % 64));
+                }
+                match stretches.last_mut() {
+                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
+                    _ => stretches.push((at, next, noted)),
+                }
+                at = next;
+            }
+        }
+        let mut marked = false;
+        PIECE_READ.with_borrow_mut(|read| {
+            for &(from, to, noted) in &stretches {
+                if !noted {
+                    self.take(from, to);
+                    continue;
+                }
+                let (Ok(offset), Ok(bytes), Ok(source)) = (
+                    usize::try_from(from - self.start),
+                    usize::try_from(to - from),
+                    usize::try_from(from),
+                ) else {
+                    continue;
+                };
+                if self.buffer.cpu == 0 {
+                    continue;
+                }
+                read.resize(bytes, 0);
+                read_title(source, read.as_mut_slice());
+                let place = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+                let held = unsafe { std::slice::from_raw_parts_mut(place, bytes) };
+                let mut at = from;
+                while at < to {
+                    let next = ((at / PART + 1) * PART).min(to);
+                    let range = usize::try_from(at - from).unwrap_or(0)
+                        ..usize::try_from(next - from).unwrap_or(0);
+                    if read[range.clone()] == held[range.clone()] {
+                        ECHOES[0].fetch_add(next - at, Ordering::Relaxed);
+                    } else {
+                        ECHOES[1].fetch_add(next - at, Ordering::Relaxed);
+                        held[range.clone()].copy_from_slice(&read[range]);
+                        card.changed(at - self.start, next - self.start);
+                        marked = true;
+                    }
+                    at = next;
+                }
+            }
+        });
+        if marked && !self.touched.swap(true, Ordering::AcqRel) {
+            super::card::touch(self.myself.clone());
         }
     }
 
