@@ -70,6 +70,9 @@ struct Switched {
     simulating: Option<u32>,
     /// Frames generated for each drawn, as last asked.
     generated: u32,
+    /// Presents to pass before generation is switched on again after the
+    /// card had no room for it.
+    held: u32,
 }
 
 /// The state between presents.
@@ -77,7 +80,15 @@ static SWITCHED: Mutex<Switched> = Mutex::new(Switched {
     on: false,
     simulating: None,
     generated: 0,
+    held: 0,
 });
+
+/// Presents that pass before generation, held off as the card had no room
+/// for it, is asked again.
+const HELD_PRESENTS: u32 = 300;
+
+/// Whether generation was said held off for want of room on the card.
+static HELD_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Presents with generation on and off since the last line, and frames it
 /// presented.
@@ -247,6 +258,7 @@ pub(crate) fn present_begins(frame: u64, back: [u32; 2], place: [u32; 4]) -> Opt
         PRESENTED.store(noted.number, Ordering::Relaxed);
         tag(library, token, &viewport, &noted, place)
     });
+    let on = on && (switched.on || room_for_generation(&mut switched));
     let raise = on && switched.on && RAISE.swap(false, Ordering::Relaxed);
     if on != switched.on || raise {
         switch(generation, &viewport, on, back, &mut switched);
@@ -256,6 +268,24 @@ pub(crate) fn present_begins(frame: u64, back: [u32; 2], place: [u32; 4]) -> Opt
     drop(switched);
     mark(generation, abi::PRESENT_START, token);
     Some(Presenting { token, frame })
+}
+
+/// Whether generation, off, may be switched on: the card has room for its
+/// buffers, else it is held off for [`HELD_PRESENTS`] presents, said once,
+/// as switching it on over a full card pages the card's memory out.
+fn room_for_generation(switched: &mut Switched) -> bool {
+    if switched.held > 0 {
+        switched.held -= 1;
+        return false;
+    }
+    if crate::resource::room::has_room() {
+        return true;
+    }
+    switched.held = HELD_PRESENTS;
+    if !HELD_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "DLSS Frame Generation is held off: the card has no room for its buffers, and switching it on would page the card's memory out");
+    }
+    false
 }
 
 /// Sets `noted`'s constants for the frame of `token` on `viewport` and
@@ -313,7 +343,11 @@ const fn tag_of(resource: *mut abi::Resource, buffer: u32, extent: abi::Extent) 
 
 /// Switches generation `on` or off on `viewport` for a back buffer `back`
 /// wide and high, asking as many frames generated as [`generated`] allows
-/// of what the card answers, and notes it in `switched` when it took.
+/// of what the card answers, and notes it in `switched` when it took, the
+/// library's warning that the card is over its budget meaning it did, as
+/// it does for DLSS: read as a refusal, generation was switched on again
+/// at every present, 126 times in combined-19, its buffers made again each
+/// time until the card stood at 9.3 GB of its 7.1 GB.
 fn switch(
     generation: Generation,
     viewport: &abi::Viewport,
@@ -346,7 +380,7 @@ fn switch(
     options.failed = Some(present_failed);
     let code = unsafe { (generation.set_options)(viewport, &raw const options) };
     tracing::info!(target: "d3d12", on, result = abi::result(code), "DLSS Frame Generation switched");
-    if code == 0 {
+    if code == 0 || code == abi::WARN_OUT_OF_VRAM {
         switched.on = on;
         if on {
             switched.generated = options.generated;
