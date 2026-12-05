@@ -313,6 +313,30 @@ unsafe fn ask_upload(list: &mut HostList, resource: usize, baking: bool) -> u64 
     bytes
 }
 
+/// Whether the placed texture `view` shows, the object at `resource`, is
+/// the alias of a texture the card writes and was filled from that
+/// writer on `list` of `host`'s device, as the reference's pass reads an
+/// alias before it asks an upload: title memory holds nothing the card
+/// wrote, so such a texture is never uploaded from it.
+///
+/// # Safety
+///
+/// `resource` is a live object.
+unsafe fn filled_from_writer(
+    host: &Host,
+    list: &mut HostList,
+    view: Option<&TitleView>,
+    resource: usize,
+) -> bool {
+    let Some(address) = view.and_then(placed_at) else {
+        return false;
+    };
+    let Ok(address) = u64::try_from(address) else {
+        return false;
+    };
+    unsafe { crate::resource::alias::fill(host, list, resource, address) }
+}
+
 /// Counts the time since a pass `began` among the frame's passes, unless
 /// it ran for a bake, `baking`.
 fn count_time(began: Instant, baking: bool) {
@@ -998,7 +1022,11 @@ pub unsafe fn texture_pass(
             served.complete = false;
             break;
         }
-        let bytes = unsafe { ask_upload(list, resource, baking) };
+        let bytes = if unsafe { filled_from_writer(host, list, view.as_ref(), resource) } {
+            0
+        } else {
+            unsafe { ask_upload(list, resource, baking) }
+        };
         served.bytes += bytes;
         SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
