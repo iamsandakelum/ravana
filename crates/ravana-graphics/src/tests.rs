@@ -22,6 +22,7 @@ mod line;
 mod list;
 mod memory;
 mod object;
+mod own;
 mod pacing;
 mod pages;
 mod pipeline;

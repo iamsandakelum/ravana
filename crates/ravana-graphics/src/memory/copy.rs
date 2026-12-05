@@ -1142,7 +1142,7 @@ impl Copy {
     /// sent yet, or sent later, the card's older bytes are not taken for
     /// shader writes and those runs are left out; elsewhere each byte the
     /// card changed goes into the PC side and title memory, every other
-    /// byte of both left to the refresh, landed as [`Copy::land`] lands
+    /// byte of both left to the refresh, landed as `Copy::land` lands
     /// them, its notes joining `landings`. The PC side is read before the
     /// runs left out are asked, as a refresh marks its runs before it
     /// writes them. Nothing goes back up: the card holds these bytes or a
@@ -1191,7 +1191,7 @@ impl Copy {
     /// title's in title memory; the PC side takes the card's bytes, which
     /// the card holds already, so nothing goes back up, spec 03 3.10, and
     /// the title's newer bytes come with the refresh as any of its writes
-    /// do. Landed as [`Copy::land`] lands them, its notes joining
+    /// do. Landed as `Copy::land` lands them, its notes joining
     /// `landings`.
     pub fn merge(&self, from: u64, fetched: &[u8], landings: &mut Landings) {
         let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
