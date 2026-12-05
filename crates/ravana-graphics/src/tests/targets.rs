@@ -611,6 +611,44 @@ fn room_accounts() {
     assert_eq!(pc_line(0), 0);
 }
 
+/// Spec 07 3.13's room check and spec 01 3.16's room kept, with figures of
+/// our own: the floor is a quarter of the budget up to 2 GiB, none with no
+/// budget; read at 5 GiB in use under a 6 GiB line with 600 MiB kept, a
+/// copy of 512 MiB is not taken and one of 256 MiB is, given back again;
+/// render targets record growth of a step, restarting the clock, and a
+/// fall without it; their room is what they lack, none once they hold half
+/// and stood still long enough, and kept for the run with no settling;
+/// buffer copies keep their maximum up to 1 GiB less those alive and
+/// refused.
+#[test]
+fn room_kept_for_buffers_and_targets() {
+    use crate::memory::card::kept_for;
+    use crate::resource::room::{Account, floor, targets_after, targets_kept};
+    let gib = 1_u64 << 30;
+    let mib = 1_u64 << 20;
+    assert_eq!(floor(6 * gib), 1536 * mib);
+    assert_eq!(floor(16 * gib), 2 * gib);
+    assert_eq!(floor(0), 0);
+    let account = Account::new();
+    account.read(5 * gib, 6 * gib);
+    assert!(!account.take_keeping(512 * mib, 600 * mib));
+    assert!(account.take_keeping(256 * mib, 600 * mib));
+    assert!(account.has_room_keeping(200 * mib) && !account.has_room_keeping(800 * mib));
+    account.give_back(256 * mib);
+    assert_eq!(account.in_use(), 5 * gib);
+    assert_eq!(targets_after(0, 0, 100 * mib, 10), (100 * mib, 10));
+    assert_eq!(targets_after(100 * mib, 10, 150 * mib, 40), (100 * mib, 10));
+    assert_eq!(targets_after(100 * mib, 10, 170 * mib, 70), (170 * mib, 70));
+    assert_eq!(targets_after(170 * mib, 70, 90 * mib, 99), (90 * mib, 70));
+    assert_eq!(targets_kept(3 * gib, gib, 30_000, 20_000), 2 * gib);
+    assert_eq!(targets_kept(3 * gib, 2 * gib, 30_000, 20_000), 0);
+    assert_eq!(targets_kept(3 * gib, 2 * gib, 10_000, 20_000), gib);
+    assert_eq!(targets_kept(3 * gib, 2 * gib, 30_000, 0), gib);
+    assert_eq!(kept_for(1282 * mib, 1159 * mib, 0), 0);
+    assert_eq!(kept_for(512 * mib, 100 * mib, 12 * mib), 400 * mib);
+    assert_eq!(kept_for(2 * gib, 300 * mib, 124 * mib), 600 * mib);
+}
+
 /// Spec 07 3.14's sweep terms on an 8 GiB card: ten minutes and no cap
 /// well under the line, five seconds down to five steps under it near the
 /// line, a second and a half above it, five seconds and no cap without a

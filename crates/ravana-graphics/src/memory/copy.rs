@@ -7,6 +7,7 @@
 //! and takes only the stale pages; memory the log cannot answer for is
 //! not watched, for good, and taken whole every time.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, Weak};
 
@@ -19,8 +20,173 @@ use super::factory::Buffer;
 /// part: `RAVANA_LIGHT_REFRESH`, on unless 0.
 static LIGHT_REFRESH: Flag = Flag::new("RAVANA_LIGHT_REFRESH", Rule::OnUnlessZero);
 
+/// Whether every copy with a card side takes only the dwords title memory
+/// changed, as copies that keep stores do: `RAVANA_SEND_CHANGED`, set to
+/// anything but 0; off, the others take whole runs.
+static SEND_CHANGED: Flag = Flag::new("RAVANA_SEND_CHANGED", Rule::SetNotZero);
+
+/// Whether a refresh compares the pages a landing put shaders' bytes in and
+/// takes only those the game changed too: `RAVANA_LAND_ECHO`, on unless 0.
+static ECHO_SKIP: Flag = Flag::new("RAVANA_LAND_ECHO", Rule::OnUnlessZero);
+
+/// Since the last counts line: bytes of landed pages found as the landing
+/// left them, and bytes of landed pages the game changed too.
+static ECHOES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What the landing-echo takes counted since the last call, the counts
+/// starting again: bytes left as the landing left them, then bytes taken.
+pub fn echo_tally() -> [u64; 2] {
+    ECHOES
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+/// Since the last counts line: parts of long takes given to the helpers;
+/// then, of takes of changes only, the bytes compared, those of pages
+/// found unchanged, those taken and the runs they made.
+static TAKES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// What the takes counted since the last call, the counts starting again:
+/// parts, then bytes compared, unchanged and taken, then runs.
+pub fn changes_tally() -> [u64; 5] {
+    TAKES
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+/// Since the last counts line: refreshes of memory the write log cannot
+/// answer for and the bytes they took whole, then the bytes of stale runs
+/// of pages the copy held and of pages it never held.
+static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What the refreshes took since the last call, the counts starting
+/// again: refreshes of memory not watched and their bytes, then bytes of
+/// stale runs held before and never held.
+pub fn taken_tally() -> [u64; 4] {
+    TAKEN
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+thread_local! {
+    /// Title memory read by the takes that compare, a piece at a time.
+    static PIECE_READ: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// The bytes of a page the write log keeps.
 pub const PAGE: u64 = 64 << 10;
+
+/// The bytes of a part of a page, the kernel's page.
+const PART: u64 = 4 << 10;
+
+/// The parts of a page.
+const PARTS: u64 = PAGE / PART;
+
+/// Stale bytes of one refresh from which they are taken on the helpers.
+const LONG_TAKE: u64 = 1 << 20;
+
+/// The most bytes of a part of a long take past the page line at or
+/// before its start.
+const TAKE_PART: u64 = 256 << 10;
+
+/// Whether ranges a copy took whole stand for the pages they hold in
+/// part, `RAVANA_LIGHT_REFRESH`: refreshes then drop what is known to be
+/// unchanged and spread over the helpers.
+pub fn light() -> bool {
+    LIGHT_REFRESH.on()
+}
+
+/// Puts into `runs` the byte runs of `title`, read from title address
+/// `at`, that differ from `held` by whole dwords of title memory: a dword
+/// with any byte changed goes whole, cut to the slices, and neighbours
+/// join.
+pub(crate) fn changed_dwords(at: u64, title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
+    let length = title.len().min(held.len());
+    let mut add = |from: usize, to: usize| match runs.last_mut() {
+        Some(last) if last.1 == from => last.1 = to,
+        _ => runs.push((from, to)),
+    };
+    let lead = usize::try_from((4 - at % 4) % 4).unwrap_or(0).min(length);
+    if title[..lead] != held[..lead] {
+        add(0, lead);
+    }
+    let mut position = lead;
+    while position + 4 <= length {
+        if position + 64 <= length
+            && title[position..position + 64] == held[position..position + 64]
+        {
+            position += 64;
+            continue;
+        }
+        if title[position..position + 4] != held[position..position + 4] {
+            add(position, position + 4);
+        }
+        position += 4;
+    }
+    if title[position..length] != held[position..length] {
+        add(position, length);
+    }
+}
+
+/// `runs` with each run the copy held cut to the 4 KiB parts of its pages
+/// the write log marks written since their taking, spec 01 3.9's stale
+/// planning: `again` gives each such page in page order, with the stamp
+/// it was taken at, and `masks` its parts, bit `n` for part `n`.
+/// Neighbouring parts join, across page lines too, so a page with every
+/// part marked stays whole; a page the log gives no parts for, and runs
+/// the copy never held, stay whole.
+pub fn cut_to_parts(runs: Vec<Run>, again: &[(u64, u64)], masks: &[u16]) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len());
+    for run in runs {
+        if !run.known || run.from >= run.to {
+            out.push(run);
+            continue;
+        }
+        for page in run.from / PAGE..=(run.to - 1) / PAGE {
+            let mask = again
+                .binary_search_by_key(&page, |&(known, _)| known)
+                .ok()
+                .and_then(|at| masks.get(at).copied())
+                .unwrap_or(u16::MAX);
+            for part in (0..PARTS).filter(|part| mask & (1 << part) != 0) {
+                let low = (page * PAGE + part * PART).max(run.from);
+                let high = (page * PAGE + (part + 1) * PART).min(run.to);
+                if low >= high {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some(last) if last.known && last.to == low => last.to = high,
+                    _ => out.push(Run {
+                        from: low,
+                        to: high,
+                        known: true,
+                    }),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `run` cut into parts that each end at most [`TAKE_PART`] bytes past
+/// the page line at or before their start.
+fn parts_of(run: Run) -> impl Iterator<Item = Run> {
+    let mut at = run.from;
+    std::iter::from_fn(move || {
+        if at >= run.to {
+            return None;
+        }
+        let end = (at / PAGE * PAGE + TAKE_PART).min(run.to);
+        let part = Run {
+            from: at,
+            to: end,
+            known: run.known,
+        };
+        at = end;
+        Some(part)
+    })
+}
 
 /// The serial numbers given out.
 static SERIALS: AtomicU64 = AtomicU64::new(1);
@@ -53,6 +219,9 @@ pub struct Notes {
     pub last: WholeNote,
     /// The longest range taken whole.
     pub longest: WholeNote,
+    /// The pages the copy held that the last planning found written since,
+    /// each with the stamp it was taken at, in page order.
+    pub again: Vec<(u64, u64)>,
 }
 
 /// A run of stale bytes to take: title addresses, and whether the copy
@@ -95,6 +264,7 @@ impl Notes {
         };
         let base = start / PAGE;
         let mut runs: Vec<Run> = Vec::new();
+        self.again.clear();
         let mut written = written.iter().peekable();
         for page in from / PAGE..=(to - 1) / PAGE {
             while written.next_if(|&&(found, _)| found < page).is_some() {}
@@ -116,6 +286,9 @@ impl Notes {
                 *slot = now;
             }
             let known = taken != 0;
+            if known {
+                self.again.push((page, taken));
+            }
             let (low, high) = (low.max(from), high.min(to));
             match runs.last_mut() {
                 Some(run) if run.to == low && run.known == known => run.to = high,
@@ -164,6 +337,9 @@ pub struct Copy {
     /// Whether write-combined memory holds all of it: memory the game's
     /// processor writes and the card reads, never the other way.
     combined: bool,
+    /// Whether its card side takes only the dwords title memory changed:
+    /// shaders store into it where nothing declares, spec 01 3.6.
+    changes_only: AtomicBool,
     /// Whether it is on the touched list since its card side last sent.
     touched: AtomicBool,
     /// Whether its card side was ever sent to.
@@ -176,6 +352,12 @@ pub struct Copy {
     /// The card buffer of its pieces' hashes, made at its first declared
     /// write.
     hashes: Mutex<Option<Buffer>>,
+    /// Per 4 KiB page from the one holding its start, whether a landing
+    /// put shaders' bytes there since the page was last taken: bit `n % 64`
+    /// of word `n / 64`, made at the first landing.
+    landed_pages: Mutex<Vec<u64>>,
+    /// Whether a landing was ever noted.
+    landed_any: AtomicBool,
     /// When it was last asked for, in the sweep's milliseconds.
     used: AtomicU64,
     /// The frame it was last asked for in.
@@ -184,9 +366,10 @@ pub struct Copy {
 
 /// Puts the runs where `merged` differs from `title`, both of title
 /// memory at `at`, into title memory, told to the watch; a run that cannot
-/// be put is warned of.
-fn put_runs(at: usize, merged: &[u8], title: &[u8]) {
+/// be put is warned of. Whether any byte was put.
+fn put_runs(at: usize, merged: &[u8], title: &[u8]) -> bool {
     let mut index = 0;
+    let mut put = false;
     while index < merged.len() {
         if merged[index] == title[index] {
             index += 1;
@@ -199,8 +382,10 @@ fn put_runs(at: usize, merged: &[u8], title: &[u8]) {
             tracing::warn!(target: "d3d12", address = format_args!("{:#x}", at + index), "what shaders wrote could not be put into title memory");
         }
         ravana_watch::ask::our_writes(at + index, end - index);
+        put = true;
         index = end;
     }
+    put
 }
 
 /// Reads title memory at `source` into `out`, never faulting and never
@@ -357,11 +542,14 @@ impl Copy {
                 usize::try_from(start).unwrap_or(usize::MAX),
                 usize::try_from(length).unwrap_or(usize::MAX),
             ),
+            changes_only: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             sent: AtomicBool::new(false),
             myself,
             pending: Mutex::new(Vec::new()),
             hashes: Mutex::new(None),
+            landed_pages: Mutex::new(Vec::new()),
+            landed_any: AtomicBool::new(false),
             used: AtomicU64::new(0),
             used_frame: AtomicU64::new(0),
         }
@@ -509,7 +697,7 @@ impl Copy {
                 }
             })
             .collect();
-        put_runs(title_at, &merged, &title);
+        let _ = put_runs(title_at, &merged, &title);
         held[stretch].copy_from_slice(&merged);
     }
 
@@ -546,7 +734,9 @@ impl Copy {
                     }
                 })
                 .collect();
-            put_runs(title_at, &merged, &title);
+            if put_runs(title_at, &merged, &title) {
+                self.note_landed(from + first as u64, from + stretch.end as u64);
+            }
             held[stretch.clone()].copy_from_slice(&merged);
         } else {
             held[stretch.clone()].copy_from_slice(&fetched[stretch.clone()]);
@@ -638,6 +828,197 @@ impl Copy {
         self.combined
     }
 
+    /// Switches it to changes only from now on, spec 01 3.6's keep stores:
+    /// shaders store into it where nothing declares, so its refreshes send
+    /// up only the dwords title memory changed and leave the card's other
+    /// bytes alone.
+    pub fn keep_stores(&self) {
+        if !self.changes_only.swap(true, Ordering::Relaxed) {
+            tracing::debug!(target: "d3d12", start = format_args!("{:#x}", self.start), bytes = self.length, "a copy keeps what shaders store in it: its refreshes send up only what title memory changed");
+        }
+    }
+
+    /// Takes the stale run `run` into the copy, spec 01 3.9's taking of
+    /// one run: a copy with a card side that keeps stores, or any with
+    /// `RAVANA_SEND_CHANGED`, takes the dwords that differ from its PC
+    /// side; one with a card side that held the run, with landings noted
+    /// and `RAVANA_LAND_ECHO`, leaves what only a landing wrote; any other
+    /// takes the run whole.
+    fn take_run(&self, run: Run) {
+        match &self.card {
+            Some(card) if self.changes_only.load(Ordering::Relaxed) || SEND_CHANGED.on() => {
+                self.take_changed(card, run);
+            }
+            Some(card)
+                if run.known && self.landed_any.load(Ordering::Acquire) && ECHO_SKIP.on() =>
+            {
+                self.take_echoed(card, run);
+            }
+            _ => self.take(run.from, run.to),
+        }
+    }
+
+    /// Notes that a landing put shaders' bytes into title memory over the
+    /// offsets `[from, to)`, spec 01 3.12: the 4 KiB pages holding them.
+    fn note_landed(&self, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        let first = self.start / PART;
+        let (Ok(low), Ok(high), Ok(all)) = (
+            usize::try_from((self.start + from) / PART - first),
+            usize::try_from((self.start + to).div_ceil(PART) - first),
+            usize::try_from((self.start + self.length).div_ceil(PART) - first),
+        ) else {
+            return;
+        };
+        let mut pages = self
+            .landed_pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pages.is_empty() {
+            pages.resize(all.div_ceil(64), 0);
+        }
+        for page in low..high.min(all) {
+            if let Some(word) = pages.get_mut(page / 64) {
+                *word |= 1 << (page % 64);
+            }
+        }
+        drop(pages);
+        self.landed_any.store(true, Ordering::Release);
+    }
+
+    /// Takes `run`, which the copy held, leaving what only a landing wrote,
+    /// spec 01 3.9's landing-echo take: the notes of its 4 KiB pages lying
+    /// wholly in the run are cleared, pages without a note are taken as
+    /// any run, joined up to 64 KiB, and a noted page that title memory
+    /// holds as the PC side does is left as it is, while one the game
+    /// changed too is taken whole and marked for the card side.
+    fn take_echoed(&self, card: &CardSide, run: Run) {
+        let first = self.start / PART;
+        let mut stretches: Vec<(u64, u64, bool)> = Vec::new();
+        {
+            let mut pages = self
+                .landed_pages
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut at = run.from;
+            while at < run.to {
+                let next = ((at / PART + 1) * PART).min(run.to);
+                let page = usize::try_from(at / PART - first).unwrap_or(usize::MAX);
+                let word = pages.get_mut(page / 64);
+                let noted = word
+                    .as_ref()
+                    .is_some_and(|word| **word >> (page % 64) & 1 != 0);
+                if noted
+                    && next - at == PART
+                    && let Some(word) = word
+                {
+                    *word &= !(1 << (page % 64));
+                }
+                match stretches.last_mut() {
+                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
+                    _ => stretches.push((at, next, noted)),
+                }
+                at = next;
+            }
+        }
+        let mut marked = false;
+        PIECE_READ.with_borrow_mut(|read| {
+            for &(from, to, noted) in &stretches {
+                if !noted {
+                    self.take(from, to);
+                    continue;
+                }
+                let (Ok(offset), Ok(bytes), Ok(source)) = (
+                    usize::try_from(from - self.start),
+                    usize::try_from(to - from),
+                    usize::try_from(from),
+                ) else {
+                    continue;
+                };
+                if self.buffer.cpu == 0 {
+                    continue;
+                }
+                read.resize(bytes, 0);
+                read_title(source, read.as_mut_slice());
+                let place = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+                let held = unsafe { std::slice::from_raw_parts_mut(place, bytes) };
+                let mut at = from;
+                while at < to {
+                    let next = ((at / PART + 1) * PART).min(to);
+                    let range = usize::try_from(at - from).unwrap_or(0)
+                        ..usize::try_from(next - from).unwrap_or(0);
+                    if read[range.clone()] == held[range.clone()] {
+                        ECHOES[0].fetch_add(next - at, Ordering::Relaxed);
+                    } else {
+                        ECHOES[1].fetch_add(next - at, Ordering::Relaxed);
+                        held[range.clone()].copy_from_slice(&read[range]);
+                        card.changed(at - self.start, next - self.start);
+                        marked = true;
+                    }
+                    at = next;
+                }
+            }
+        });
+        if marked && !self.touched.swap(true, Ordering::AcqRel) {
+            super::card::touch(self.myself.clone());
+        }
+    }
+
+    /// Takes into the PC side the dwords of `run` that title memory holds
+    /// otherwise, a 64 KiB page at a time, each run marked for the card
+    /// side; the whole run where the copy never held it and no shader
+    /// write was ever declared, as both sides then began as zeros together.
+    fn take_changed(&self, card: &CardSide, run: Run) {
+        if self.buffer.cpu == 0 {
+            return;
+        }
+        let whole = !run.known && self.hash_buffer_made().is_none();
+        let mut runs = Vec::new();
+        let mut marked = false;
+        PIECE_READ.with_borrow_mut(|read| {
+            let mut at = run.from;
+            while at < run.to {
+                let end = (at / PAGE * PAGE + PAGE).min(run.to);
+                let (Ok(offset), Ok(bytes), Ok(source)) = (
+                    usize::try_from(at - self.start),
+                    usize::try_from(end - at),
+                    usize::try_from(at),
+                ) else {
+                    return;
+                };
+                read.resize(bytes, 0);
+                read_title(source, read.as_mut_slice());
+                let place = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+                let held = unsafe { std::slice::from_raw_parts_mut(place, bytes) };
+                if whole {
+                    runs.clear();
+                    runs.push((0, bytes));
+                } else {
+                    changed_dwords(at, read, held, &mut runs);
+                }
+                let taken: usize = runs.iter().map(|&(low, high)| high - low).sum();
+                TAKES[1].fetch_add(bytes as u64, Ordering::Relaxed);
+                if runs.is_empty() {
+                    TAKES[2].fetch_add(bytes as u64, Ordering::Relaxed);
+                }
+                TAKES[3].fetch_add(taken as u64, Ordering::Relaxed);
+                TAKES[4].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                for &(low, high) in &runs {
+                    held[low..high].copy_from_slice(&read[low..high]);
+                    let first = at - self.start + low as u64;
+                    card.changed(first, first + (high - low) as u64);
+                    marked = true;
+                }
+                at = end;
+            }
+        });
+        if marked && !self.touched.swap(true, Ordering::AcqRel) {
+            super::card::touch(self.myself.clone());
+        }
+    }
+
     /// Takes title memory `[from, to)` into the copy.
     fn take(&self, from: u64, to: u64) {
         let (Ok(offset), Ok(bytes)) = (
@@ -663,7 +1044,7 @@ impl Copy {
     /// Brings `[address, address + length)` of the copy up to date with
     /// title memory: the bytes taken. Nothing is asked or taken where the
     /// write log already knows nothing new was written there; otherwise
-    /// the log is asked what was written and only stale pages are taken;
+    /// the log is asked what was written and only stale runs are taken;
     /// memory it cannot answer for is marked not watched, for good, and
     /// taken whole.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
@@ -673,7 +1054,11 @@ impl Copy {
             return 0;
         }
         if !self.unwatched.load(Ordering::Relaxed) {
-            if self.nothing_new(from, to) {
+            let known = {
+                let reading = ravana_watch::reading();
+                self.knows_nothing_new(&reading, from, to)
+            };
+            if known {
                 return 0;
             }
             let mut written = Vec::new();
@@ -684,31 +1069,96 @@ impl Copy {
                 &mut written,
             );
             if let Some(now) = asked {
-                let runs = self
-                    .notes
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
-                return runs
-                    .iter()
-                    .map(|run| {
-                        self.take(run.from, run.to);
-                        run.to - run.from
-                    })
-                    .sum();
+                let (runs, again) = {
+                    let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+                    let runs =
+                        notes.stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
+                    (runs, std::mem::take(&mut notes.again))
+                };
+                if again.is_empty() {
+                    return self.take_runs(runs);
+                }
+                let masks: Vec<u16> = {
+                    let reading = ravana_watch::reading();
+                    again
+                        .iter()
+                        .map(|&(page, taken)| reading.parts_after(page, taken))
+                        .collect()
+                };
+                return self.take_runs(cut_to_parts(runs, &again, &masks));
             }
             self.unwatched.store(true, Ordering::Relaxed);
         }
+        TAKEN[0].fetch_add(1, Ordering::Relaxed);
+        TAKEN[1].fetch_add(to - from, Ordering::Relaxed);
         self.take(from, to);
         to - from
     }
 
-    /// Whether the write log knows nothing was written in `[from, to)` of
-    /// the copy since it took those pages, spec 01 3.10: the range quiet or
-    /// inside a standing query's coverage, every page taken, and none found
-    /// written after its taking or after a whole-range note holding the
-    /// range.
-    fn nothing_new(&self, from: u64, to: u64) -> bool {
+    /// Takes the stale `runs` into the copy, spec 01 3.9's taking of runs:
+    /// with light refresh, runs of 1 MiB or more in all are cut into parts
+    /// ending at most 256 KiB past a page line, taken on the helpers a part
+    /// at a time; otherwise one after another. The bytes taken.
+    fn take_runs(&self, runs: Vec<Run>) -> u64 {
+        let bytes = runs.iter().map(|run| run.to - run.from).sum();
+        let held: u64 = runs
+            .iter()
+            .filter(|run| run.known)
+            .map(|run| run.to - run.from)
+            .sum();
+        TAKEN[2].fetch_add(held, Ordering::Relaxed);
+        TAKEN[3].fetch_add(bytes - held, Ordering::Relaxed);
+        if bytes >= LONG_TAKE
+            && LIGHT_REFRESH.on()
+            && let Some(copy) = self.myself.upgrade()
+        {
+            let parts: Vec<Run> = runs.into_iter().flat_map(parts_of).collect();
+            TAKES[0].fetch_add(parts.len() as u64, Ordering::Relaxed);
+            super::wide::each(parts.len(), move |index| {
+                if let Some(&part) = parts.get(index) {
+                    copy.take_run(part);
+                }
+            });
+            return bytes;
+        }
+        for run in runs {
+            self.take_run(run);
+        }
+        bytes
+    }
+
+    /// Whether memory it copies is watched: the write log can answer for
+    /// it, so it takes part in batch questions.
+    pub fn watched(&self) -> bool {
+        !self.unwatched.load(Ordering::Relaxed)
+    }
+
+    /// Whether the write log, held by `reading`, knows that nothing was
+    /// written in title memory `[from, to)` since the copy took it, spec
+    /// 01 3.10: yes for a range outside the copy; no for memory not
+    /// watched or for a range shaders of a submission not done yet may be
+    /// writing; else whether the range is quiet or inside a standing
+    /// query's coverage, every page taken, and none found written after
+    /// its taking or after a whole-range note holding the range.
+    pub fn knows_nothing_new(&self, reading: &ravana_watch::Reading, from: u64, to: u64) -> bool {
+        let from = from.max(self.start);
+        let to = to.min(self.start + self.length);
+        if from >= to {
+            return true;
+        }
+        if self.unwatched.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (low, high) = (from - self.start, to - self.start);
+        if self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|&(start, end)| start < high && low < end)
+        {
+            return false;
+        }
         let first = from / PAGE;
         let last = to.div_ceil(PAGE);
         let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -727,6 +1177,6 @@ impl Copy {
             .map(|note| note.stamp)
             .max()
             .unwrap_or(0);
-        ravana_watch::reading().nothing_new(first, last, pages, whole)
+        reading.nothing_new(first, last, pages, whole)
     }
 }

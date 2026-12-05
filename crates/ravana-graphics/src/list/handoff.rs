@@ -105,21 +105,26 @@ impl Run {
     /// its preparing counted.
     fn run_in_turn(self, host: &Host, early: Option<Ticket>) {
         let started = Instant::now();
+        let awake = crate::memory::wide::hot();
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
         costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
         let refreshing = Instant::now();
+        let lists: Vec<&HostList> = self
+            .order
+            .iter()
+            .filter_map(|&index| self.sides.get(index))
+            .map(|side| &side.host)
+            .collect();
         costs::timed(Part::WatchAsk, || {
+            ravana_watch::ask::more(&super::pending::asked(&lists));
             let mut ranges = Vec::new();
-            for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-                side.host.refresh_ranges(&mut ranges);
+            for list in &lists {
+                list.refresh_ranges(&mut ranges);
             }
-            ravana_watch::ask::more(&ranges);
+            ravana_watch::guards::guard_batch(&ranges);
         });
-        let mut brought = 0;
-        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            let (refreshed, copied) = side.host.prepare();
-            brought += refreshed + copied;
-        }
+        let (refreshed, copied) = super::pending::prepare(&lists);
+        let brought = refreshed + copied;
         costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         drop(calm);
@@ -165,6 +170,7 @@ impl Run {
             crate::descriptor::standin::swap(host);
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
+        drop(awake);
         let running = Instant::now();
         if let Err(error) = host.run_now(&lists) {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");

@@ -249,13 +249,37 @@ impl Drop for CardSide {
     }
 }
 
+/// The room kept on the card for buffer copies not made yet, spec 01
+/// 3.16, of a maximum of `most` bytes with `live` bytes of card sides
+/// alive and `refused` bytes refused for want of room: the maximum up to
+/// 1 GiB less both, as a refused copy is not asked for again.
+pub const fn kept_for(most: u64, live: u64, refused: u64) -> u64 {
+    let most = if most < 1 << 30 { most } else { 1 << 30 };
+    most.saturating_sub(live.saturating_add(refused))
+}
+
+/// The room the copies of the title's textures keep on a card of `budget`
+/// bytes for buffer copies not made yet, spec 07 3.13: with card copies
+/// on and room kept for them, [`kept_for`] the copies' maximum; else none.
+pub fn room_kept(budget: Option<u64>) -> u64 {
+    if !CARD_BUFFERS.on() || !ROOM_FOR_BUFFERS.on() {
+        return 0;
+    }
+    kept_for(
+        limits(budget).most,
+        LIVE.load(Ordering::Relaxed),
+        REFUSED_BYTES.load(Ordering::Relaxed),
+    )
+}
+
 /// A card side of `size` bytes for a copy, a window's when `window`, when
-/// the card has room for it: card copies on, the size at least the least
-/// and below 1 GiB, the card under its fill line with it (97 hundredths
-/// with room kept for copies, else 80; 80 for windows), the room's
-/// account of the card taking its bytes, and the copies'
-/// total within its maximum. A refusal for want of room is counted and
-/// told, the first 64 and then every 32nd.
+/// the card has room for it, spec 01 3.16: card copies on, the size at
+/// least the least and below 1 GiB, a maximum above none, the card under
+/// its fill line with it (97 hundredths for buffer copies with room kept
+/// for them, else 80; 80 for windows), and the copies' total within the
+/// maximum; its bytes are then counted in the card's account. A buffer
+/// copy refused for want of room is counted and told, the first 64 and
+/// then every 32nd.
 pub fn grant(host: &Host, size: u64, window: bool) -> Option<CardSide> {
     if !CARD_BUFFERS.on() || size >= LARGEST_SIDE {
         return None;
@@ -270,7 +294,7 @@ pub fn grant(host: &Host, size: u64, window: bool) -> Option<CardSide> {
     } else {
         (limits.most, &LIVE)
     };
-    if size < limits.least && !window {
+    if (size < limits.least && !window) || most == 0 {
         return None;
     }
     if let (Some(memory), Some(budget)) = (memory, budget) {
@@ -279,11 +303,13 @@ pub fn grant(host: &Host, size: u64, window: bool) -> Option<CardSide> {
         } else {
             80
         };
-        if !under_line(memory.used, budget, size, line) || !crate::resource::room::take_card(size) {
-            let refused = REFUSED.fetch_add(1, Ordering::Relaxed);
-            REFUSED_BYTES.fetch_add(size, Ordering::Relaxed);
-            if refused < 64 || refused.is_multiple_of(32) {
-                tracing::info!(target: "d3d12", size, used_mib = memory.used >> 20, budget_mib = budget >> 20, line, live_mib = LIVE.load(Ordering::Relaxed) >> 20, most_mib = most >> 20, "a copy's card side was refused: the card is full to its line");
+        if !under_line(memory.used, budget, size, line) {
+            if !window {
+                let refused = REFUSED.fetch_add(1, Ordering::Relaxed);
+                REFUSED_BYTES.fetch_add(size, Ordering::Relaxed);
+                if refused < 64 || refused.is_multiple_of(32) {
+                    tracing::info!(target: "d3d12", size, used_mib = memory.used >> 20, budget_mib = budget >> 20, line, live_mib = LIVE.load(Ordering::Relaxed) >> 20, most_mib = most >> 20, "a copy's card side was refused: the card is full to its line");
+                }
             }
             return None;
         }
@@ -296,6 +322,7 @@ pub fn grant(host: &Host, size: u64, window: bool) -> Option<CardSide> {
         total.fetch_sub(size, Ordering::Relaxed);
         return None;
     };
+    crate::resource::room::count_card(size);
     Some(CardSide {
         card,
         dirty: Mutex::new(Vec::new()),

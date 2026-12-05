@@ -243,6 +243,9 @@ fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
         return None;
     }
     let copy = super::table::find(host, address, PAGE)?;
+    if copy.is_window() {
+        copy.keep_stores();
+    }
     let number = number(state, &copy)?;
     let value = (number + 1) | guard(state, &copy);
     let (start, length) = copy.range();
@@ -295,6 +298,9 @@ fn open(state: &mut State, host: &Host, list: &mut HostList, address: u64) {
         };
         if !copy.is_window() && state.open.insert(copy.serial()) {
             unlock(state, &copy);
+            if !back {
+                copy.keep_stores();
+            }
             tracing::debug!(target: "d3d12", start = format_args!("{start:#x}"), bytes = end - start, "a title buffer opened to stores by address");
         }
         if back {

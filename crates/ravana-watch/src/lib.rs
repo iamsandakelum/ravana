@@ -33,6 +33,13 @@ mod tests;
 /// Bytes of a block: the unit of guards and of the write log's pages.
 pub const BLOCK: usize = quiet::BLOCK;
 
+/// Places the calling thread as a helper of Ravana's: at the helpers'
+/// priority and, when `RAVANA_FAST_CORES` reaches their stage, on the
+/// fast cores, as the write watch's own helpers are placed.
+pub fn place_helper() {
+    place::helper();
+}
+
 /// Whether the submission query stands.
 pub fn standing() -> bool {
     log::LOG.standing()

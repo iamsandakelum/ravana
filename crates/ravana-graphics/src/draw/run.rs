@@ -41,6 +41,7 @@ use super::plan::DESCRIPTOR_DWORDS;
 use super::primitive::{Element, Expansion};
 use super::stand_ins;
 use super::tables::{FreshKey, RECORD_BYTES, records_hash};
+use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
 use crate::descriptor::pc::{
@@ -59,6 +60,7 @@ use crate::memory::table;
 use crate::object::Object;
 use crate::pipeline::Pipeline;
 use crate::pipeline::build_queue;
+use crate::pipeline::builder;
 use crate::pipeline::host_build::HostPipeline;
 use crate::pipeline::root::{self, ViewKind};
 
@@ -552,11 +554,29 @@ fn bind_call(
             || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder))
 }
 
+/// The host pipeline of `pipeline` for a call, and whether it is the
+/// ray-tracing structure builder's; none, the call dropped and counted,
+/// while the builder does not run or the pipeline has no host pipeline.
+fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
+    let builds = pipeline.record().builds();
+    if builds && !builder::runs(crate::frames_begun()) {
+        dropped();
+        return None;
+    }
+    let Some(made) = build_queue::ask(pipeline.record()) else {
+        dropped();
+        return None;
+    };
+    Some((made, builds))
+}
+
 /// Runs `call` on the list at `this`: the bound pipeline's host pipeline
 /// asked for, bound with the list's state, a draw's buffers bound for an
 /// `indexed` one or not, the call recorded by `record`, the dispatch
 /// threads word holding `threads`; dropped and counted when anything is
-/// missing.
+/// missing, or when the pipeline is the ray-tracing structure builder's
+/// and the builder does not run, which a call of it that cannot be bound
+/// rests.
 ///
 /// # Safety
 ///
@@ -565,7 +585,7 @@ unsafe fn run(
     this: *mut c_void,
     call: Call,
     (indexed, threads): (bool, u32),
-    record: impl FnOnce(&mut HostList, &DrawState, Option<u32>, &HostPipeline) -> bool,
+    record: impl FnOnce(&mut HostList, &DrawState, Option<u32>, &Arc<HostPipeline>) -> bool,
 ) {
     let Some(host) = crate::host::made() else {
         return;
@@ -589,8 +609,7 @@ unsafe fn run(
     let pipeline = unsafe {
         Object::<Pipeline>::state(std::ptr::with_exposed_provenance::<c_void>(state.pipeline))
     };
-    let Some(made) = build_queue::ask(pipeline.record()) else {
-        dropped();
+    let Some((made, builds)) = asked(pipeline) else {
         return;
     };
     if !binder::fits(&made, call) {
@@ -601,6 +620,12 @@ unsafe fn run(
         return;
     }
     if !bind_call(host, pc, (state, *heaps), &made, (call, indexed, threads)) {
+        if builds {
+            builder::rest(
+                crate::frames_begun(),
+                "a dispatch of it found nothing to bind",
+            );
+        }
         dropped();
         return;
     }
@@ -706,7 +731,7 @@ pub unsafe extern "system" fn draw_instanced(
 ) {
     unsafe { crate::list::state::draw(this) };
     let record =
-        |pc: &mut HostList, state: &DrawState, topology: Option<u32>, made: &HostPipeline| {
+        |pc: &mut HostList, state: &DrawState, topology: Option<u32>, made: &Arc<HostPipeline>| {
             if topology == Some(RECTANGLE_LIST) && !made.rectangles {
                 let drawn = (vertices, instances, first_vertex, first_instance);
                 return expand_rectangles(pc, state, made, drawn);
@@ -735,21 +760,22 @@ pub unsafe extern "system" fn draw_indexed(
     first_instance: u32,
 ) {
     unsafe { crate::list::state::draw(this) };
-    let record = |pc: &mut HostList, _: &DrawState, topology: Option<u32>, made: &HostPipeline| {
-        if topology == Some(RECTANGLE_LIST) && !made.rectangles {
-            return refuse_rectangles();
-        }
-        unsafe {
-            pc.list().DrawIndexedInstanced(
-                indices,
-                instances,
-                first_index,
-                base_vertex,
-                first_instance,
-            );
-        }
-        true
-    };
+    let record =
+        |pc: &mut HostList, _: &DrawState, topology: Option<u32>, made: &Arc<HostPipeline>| {
+            if topology == Some(RECTANGLE_LIST) && !made.rectangles {
+                return refuse_rectangles();
+            }
+            unsafe {
+                pc.list().DrawIndexedInstanced(
+                    indices,
+                    instances,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                );
+            }
+            true
+        };
     unsafe { run(this, Call::Draw, (true, 0), record) };
 }
 
@@ -763,7 +789,8 @@ pub unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32
 }
 
 /// `DispatchX(x, y, z, flags)`: counted in threads when `flags` carries
-/// the console's bit for it and `RAVANA_THREAD_DIMENSIONS` is not `0`.
+/// the console's bit for it and `RAVANA_THREAD_DIMENSIONS` is not `0`,
+/// numbered and noted for the report of a lost device.
 ///
 /// # Safety
 ///
@@ -771,7 +798,7 @@ pub unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32
 pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
     unsafe { crate::list::state::dispatch(this) };
     let threads = counts_threads(flags, !THREAD_DIMENSIONS.on());
-    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, made: &HostPipeline| {
+    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, made: &Arc<HostPipeline>| {
         let asked = if threads {
             let group = made
                 .stages
@@ -785,6 +812,14 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
         if cut && !CUT_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", ?asked, "a dispatch of more than 65,535 groups along an axis, which the card refuses, is cut there");
         }
+        trail::note(
+            pc,
+            Note {
+                what: What::Dispatch { groups: [x, y, z] },
+                pipeline: Some(Arc::clone(made)),
+                record: None,
+            },
+        );
         unsafe { pc.list().Dispatch(x, y, z) };
         true
     };
@@ -801,7 +836,7 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
 ///
 /// `this` is a live list.
 unsafe fn mesh(this: *mut c_void, x: u32) {
-    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, _: &HostPipeline| {
+    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, _: &Arc<HostPipeline>| {
         let Some(newest) = pc.newest() else {
             return false;
         };
@@ -866,7 +901,11 @@ unsafe fn title_address(resource: *mut c_void, offset: u64) -> Option<u64> {
 /// holds, on the list at `this`: clamped into the list's scratch, bound as
 /// a draw, mesh dispatch or dispatch, and executed from the scratch with
 /// the count the clamp wrote there, so the execution reads no title
-/// memory and no record the clamp did not write.
+/// memory and no record the clamp did not write. It is numbered and noted
+/// first, and its clamp writes what it let run in the trail, for the
+/// report of a lost device. One of the ray-tracing structure builder's is
+/// dropped while the builder does not run, and rests it when it cannot be
+/// bound.
 ///
 /// # Safety
 ///
@@ -903,8 +942,7 @@ unsafe fn run_indirect(
     let pipeline = unsafe {
         Object::<Pipeline>::state(std::ptr::with_exposed_provenance::<c_void>(state.pipeline))
     };
-    let Some(made) = build_queue::ask(pipeline.record()) else {
-        dropped();
+    let Some((made, builds)) = asked(pipeline) else {
         return;
     };
     let bytes = u64::from(stride) * u64::from(most.max(1));
@@ -923,6 +961,15 @@ unsafe fn run_indirect(
         dropped();
         return;
     }
+    let recording = pc.list().clone();
+    let number = trail::note(
+        pc,
+        Note {
+            what: What::Indirect { kind, stride, most },
+            pipeline: Some(Arc::clone(&made)),
+            record: Some(Arc::clone(pipeline.record())),
+        },
+    );
     let records = Records {
         kind,
         stride,
@@ -931,14 +978,20 @@ unsafe fn run_indirect(
         offset: 0,
         count: counted.flatten().map(|gpu| (gpu, 0)),
         ahead: false,
+        trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
     };
-    let recording = pc.list().clone();
     if pc.indirect.clamp(host, &recording, &records).is_none() {
         dropped();
         return;
     }
     pc.note_work();
     if !bind_call(host, pc, (state, *heaps), &made, (call, kind == INDEXED, 0)) {
+        if builds {
+            builder::rest(
+                crate::frames_begun(),
+                "an indirect execution of it found nothing to bind",
+            );
+        }
         dropped();
         return;
     }

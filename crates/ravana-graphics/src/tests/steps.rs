@@ -5,6 +5,7 @@ use std::sync::PoisonError;
 
 use crate::list::handoff::{Run, Side};
 use crate::list::host::{HostList, Step};
+use crate::list::pending;
 
 /// `bytes` bytes of the processor's side of `copy` from `offset` on.
 fn held(copy: &crate::memory::copy::Copy, offset: usize, bytes: usize) -> Vec<u8> {
@@ -86,6 +87,86 @@ fn lists_bring_title_memory_up_at_submission() {
     assert_eq!(held(&copy, 4096, 256), title[..256]);
     assert_eq!(held(&copy, 4000, 96), title[4000..4096]);
     crate::memory::table::unregister(start, object);
+}
+
+/// On the card, spec 01 3.8 step 8: two lists of one submission asking
+/// for the same range of a copy of memory nothing watches bring it up
+/// once, where each list took it whole; a title copy in the later list
+/// brings up first what is pending, and the refresh asked after it takes
+/// what it wrote.
+#[test]
+fn a_submission_brings_a_copy_up_once() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length: usize = 2 * (64 << 10);
+    let mut title: Vec<u8> = (0..length)
+        .map(|index| u8::try_from(index * 7 % 241).unwrap_or(0))
+        .collect();
+    title[8192..8448].fill(0);
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0003_usize;
+    crate::memory::table::register(start, length as u64, object);
+    let mut first = HostList::fresh(host).unwrap();
+    let mut second = HostList::fresh(host).unwrap();
+    assert!(first.find(host, start + 8192, 256).is_some());
+    assert!(second.find(host, start + 8192, 256).is_some());
+    let copy = crate::memory::table::peek(start + 8192, 256).unwrap();
+    assert_eq!(pending::prepare(&[&first, &second]), (256, 0));
+    let mut third = HostList::fresh(host).unwrap();
+    let mut fourth = HostList::fresh(host).unwrap();
+    assert!(third.find(host, start + 8192, 256).is_some());
+    fourth.defer_copy(start + 8192, start, 256);
+    assert!(fourth.find(host, start + 8192, 256).is_some());
+    assert_eq!(pending::prepare(&[&third, &fourth]), (512, 256));
+    assert_eq!(title[8192..8448], title[..256]);
+    assert_eq!(held(&copy, 8192, 256), title[..256]);
+    crate::memory::table::unregister(start, object);
+}
+
+/// On the card, spec 01 3.8 step 6.1: a submission asks the write log
+/// about one span per copy across its lists, from the lowest address its
+/// refreshes ask for to the highest end, copies in the order they first
+/// come; once a refresh has found that nothing watches a copy's memory,
+/// the copy is left out.
+#[test]
+fn a_submission_asks_one_span_a_copy() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let half: usize = 64 << 10;
+    let title = vec![1_u8; 2 * half];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let (low, high) = (0x5150_0004_usize, 0x5150_0005_usize);
+    crate::memory::table::register(start, half as u64, low);
+    crate::memory::table::register(start + half as u64, half as u64, high);
+    let mut first = HostList::fresh(host).unwrap();
+    let mut second = HostList::fresh(host).unwrap();
+    assert!(first.find(host, start + 100, 50).is_some());
+    assert!(first.find(host, start + 65_546, 20).is_some());
+    assert!(second.find(host, start + 9_000, 100).is_some());
+    let at = |offset: u64| usize::try_from(start + offset).unwrap();
+    assert_eq!(
+        pending::asked(&[&first, &second]),
+        [(at(100), at(9_100)), (at(65_546), at(65_566))]
+    );
+    assert_eq!(pending::prepare(&[&first, &second]).1, 0);
+    assert_eq!(
+        pending::asked(&[&first, &second]),
+        [] as [(usize, usize); 0]
+    );
+    drop((first, second));
+    crate::memory::table::unregister(start, low);
+    crate::memory::table::unregister(start + half as u64, high);
+    drop(title);
 }
 
 /// Spec 03 3.6's upload buckets with values of our own: at least 64 KiB,

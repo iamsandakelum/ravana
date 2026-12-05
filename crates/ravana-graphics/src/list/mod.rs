@@ -10,6 +10,7 @@ pub mod handoff;
 pub mod host;
 pub mod methods;
 pub mod object;
+pub mod pending;
 pub mod query;
 pub mod record;
 pub mod state;

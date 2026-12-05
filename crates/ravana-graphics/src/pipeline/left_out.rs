@@ -24,9 +24,6 @@ use super::Shader;
 /// The short hashes left out instead of the defaults, when set.
 static LEAVE_OUT: Text = Text::new("RAVANA_LEAVE_OUT");
 
-/// The structure builder runs: `RAVANA_BVH_BUILDER=1`.
-static BVH_BUILDER: Flag = Flag::new("RAVANA_BVH_BUILDER", Rule::OnlyIfOne);
-
 /// Keeps the hit resolves while the builder is off: set to anything but 0.
 static RT_RESOLVE: Flag = Flag::new("RAVANA_RT_RESOLVE", Rule::SetNotZero);
 
@@ -112,7 +109,7 @@ impl Rules {
                 || DEFAULT.iter().map(|&short| short.to_owned()).collect(),
                 listed,
             ),
-            keep_resolves: BVH_BUILDER.on() || RT_RESOLVE.on(),
+            keep_resolves: super::builder::on() || RT_RESOLVE.on(),
             keep_probe_rays: ACTIVATE_RAYS.on(),
             resolve: HIT_RESOLVE,
             probe_rays: PROBE_RAYS,
