@@ -151,6 +151,21 @@ fn holds_slots_back_without_room() {
     assert!(refused(false, false, true));
 }
 
+/// A heap's state notes which slots may hold a footprint: none at first,
+/// a slot once noted, and none again once forgotten; a slot past the heap
+/// may always.
+#[test]
+fn notes_which_slots_may_hold_footprints() {
+    let state = super::HeapState::new(130);
+    assert!(!state.spanned(0) && !state.spanned(129));
+    state.mark_spanned(129, true);
+    state.mark_spanned(64, true);
+    assert!(state.spanned(129) && state.spanned(64) && !state.spanned(65));
+    state.mark_spanned(129, false);
+    assert!(!state.spanned(129) && state.spanned(64));
+    assert!(state.spanned(192));
+}
+
 /// A frame's passes other than a bake's share 8 ms, twice that over a 12
 /// GiB card line with room while the PC is not short of memory, 1,000 at
 /// most; the frame pass's bytes count the frame's whole, another's go on

@@ -658,9 +658,9 @@ fn serve_for_ever(line: &SubmitLine<LineJob>) {
 /// Raises the calling thread above normal and, from `RAVANA_FAST_CORES`
 /// 1 (2 by default), keeps it to the fastest cores of a processor that
 /// mixes core kinds, as frames wait for it.
-fn place() {
+pub(crate) fn place() {
     if let Err(error) = ravana_sys::cpu::set_current_thread_priority(Priority::AboveNormal) {
-        tracing::debug!(target: "d3d12", %error, "the line's thread keeps its priority");
+        tracing::debug!(target: "d3d12", %error, "a thread frames wait for keeps its priority");
     }
     if FAST_CORES.or(FAST_CORES_DEFAULT) < FAST_STAGE {
         return;
@@ -670,7 +670,7 @@ fn place() {
         return;
     }
     if let Err(error) = ravana_sys::cpu::keep_current_thread_on(&fast) {
-        tracing::warn!(target: "d3d12", %error, "the line's thread could not keep to the fast cores");
+        tracing::warn!(target: "d3d12", %error, "a thread frames wait for could not keep to the fast cores");
     }
 }
 
