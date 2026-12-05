@@ -141,6 +141,8 @@ enum Count {
     RefusedMaps,
     /// Hand-outs refused for room or a refused commit.
     RefusedRoom,
+    /// Hand-outs refused past the pool the game asked for.
+    RefusedCapacity,
     /// Blocks given back while a storage read wrote them.
     Rested,
     /// Commits of the arena's pages.
@@ -158,7 +160,7 @@ enum Count {
 }
 
 /// How many counts there are.
-const COUNTS: usize = 22;
+const COUNTS: usize = 23;
 
 /// The counts of the second.
 static SECOND: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
@@ -353,14 +355,26 @@ pub fn reserve(len: usize) -> Option<usize> {
 }
 
 /// The arena `[base, base + len)` was reserved in the place of the pager's
-/// windows: hand-outs come from it from now on, under a pool budget lowered
-/// for the card when it has less memory than the console.
-pub fn open(base: usize, len: usize) {
+/// windows, for a pool of `pool` bytes: hand-outs come from it from now on,
+/// under a pool budget lowered for the card when it has less memory than
+/// the console, and no more by the arena's own count than the pool the
+/// game asked for or that budget, as the pool held no more pages.
+pub fn open(base: usize, len: usize, pool: u64) {
     let pages = len / arena::PAGE;
-    *arena() = Some(Arena::new(base, pages, GAME));
+    let mut arena_now = Arena::new(base, pages, GAME);
     if let Some(title) = TITLE.get() {
         budget::lower(title);
+        let lowered =
+            unsafe { std::ptr::with_exposed_provenance::<u64>(title.budget).read_volatile() };
+        let capacity = match (pool, lowered) {
+            (0, 0) => u64::MAX,
+            (0, budget) | (budget, 0) => budget,
+            (pool, budget) => pool.min(budget),
+        };
+        arena_now.cap(capacity);
+        tracing::info!(target: "xmem", pool_mib = pool >> 20, capacity_mib = capacity >> 20, "the arena hands out no more than the pool the game asked for");
     }
+    *arena() = Some(arena_now);
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         ravana_graphics::output::meter::add_speaker(speak);
     }
@@ -730,6 +744,7 @@ fn speak(_frames: u64, _long: bool) {
         refused_budget = count(Count::RefusedBudget),
         refused_maps = count(Count::RefusedMaps),
         refused_room = count(Count::RefusedRoom),
+        refused_capacity = count(Count::RefusedCapacity),
         rested = count(Count::Rested),
         resting,
         commits = count(Count::Commits),
