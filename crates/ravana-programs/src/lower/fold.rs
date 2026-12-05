@@ -1,11 +1,12 @@
 //! Dispatches folded past the card's groups along an axis. The console runs
 //! more than 65,535 groups along X, the most a PC card takes, so the host
-//! dispatches such a one as rows of 65,535 groups along X, the rows of
-//! each Y one after another, and gives the program the groups asked for
-//! along X in a host word, 0 for a dispatch it did not fold. A compute
-//! program that reads its group's id works the console's id out of the
-//! host's, in the entry block, and the groups past the last row's end
-//! leave at once, whole groups, so no barrier waits for them.
+//! dispatches such a one as rows along X, as many as hold the groups at
+//! 65,535 a row, each the groups over the rows rounded up, the rows of each
+//! Y one after another, and gives the program the groups asked for along X
+//! in a host word, 0 for a dispatch it did not fold. A compute program that
+//! reads its group's id works the console's id out of the host's, in the
+//! entry block, and the few groups of the last row past the groups asked
+//! for leave at once, whole groups, so no barrier waits for them.
 
 use super::attempt::Attempt;
 use crate::dxil::op::Operation;
@@ -65,10 +66,11 @@ impl Attempt<'_> {
     }
 
     /// The console's group id out of the host's and the host word `asked`,
-    /// the groups along X asked for: with `rows` the rows of 65,535 that
-    /// hold them, X is the row within its Y times 65,535 plus the host's X,
-    /// Y the host's Y over the rows, and Z the host's; a group runs where
-    /// nothing was folded or its X lies below the groups asked for.
+    /// the groups along X asked for: with `rows` the rows of at most 65,535
+    /// that hold them and `length` the groups over the rows rounded up, X
+    /// is the row within its Y times `length` plus the host's X, Y the
+    /// host's Y over the rows, and Z the host's; a group runs where nothing
+    /// was folded or its X lies below the groups asked for.
     fn fold(&mut self) -> Folded {
         let asked = self.host_word(HostWord::DispatchFold, 0, 0);
         let [x, y, z] = [0, 1, 2].map(|component| self.host_group(component));
@@ -81,8 +83,11 @@ impl Attempt<'_> {
         let rows = self.out.module.binary(entry, Binary::UDiv, reach, row);
         let none = self.out.module.compare(entry, Predicate::Eq, asked, zero);
         let rows = self.out.module.select(entry, none, one, rows);
+        let spread = self.out.module.binary(entry, Binary::Add, asked, rows);
+        let spread = self.out.module.binary(entry, Binary::Sub, spread, one);
+        let length = self.out.module.binary(entry, Binary::UDiv, spread, rows);
         let within = self.out.module.binary(entry, Binary::URem, y, rows);
-        let before = self.out.module.binary(entry, Binary::Mul, within, row);
+        let before = self.out.module.binary(entry, Binary::Mul, within, length);
         let console_x = self.out.module.binary(entry, Binary::Add, before, x);
         let console_y = self.out.module.binary(entry, Binary::UDiv, y, rows);
         let ids = [

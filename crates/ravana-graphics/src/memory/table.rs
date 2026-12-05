@@ -1,7 +1,8 @@
 //! The tables of copies. Buffer objects register their ranges as the
 //! title makes them, keyed by start address and the object, as several
-//! may share a start; a range is found in the innermost buffer object
-//! holding it, looking back at no more than 64 entries, and that object's
+//! may share a start; a range is found in the buffer object holding it
+//! that starts last at or before it, looking back at no more than 64
+//! entries, and that object's
 //! copy is made when first asked for. Memory outside buffer objects is
 //! copied in windows: from the ask's start rounded down to a 4 MiB line
 //! to its end rounded up to one; a window stood idle long enough, held by
@@ -108,15 +109,15 @@ pub fn unregister(start: u64, object: usize) {
     buffers.remove(&(start, object));
 }
 
-/// The key of the innermost buffer object in `buffers` holding
-/// `[address, end)`, looking back at 64 entries at most.
+/// The key of the buffer object in `buffers` holding `[address, end)`
+/// that starts last at or before `address`, looking back at 64 entries at
+/// most.
 fn holder(buffers: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
     buffers
         .range(..=(address, usize::MAX))
         .rev()
         .take(LOOK_BACK)
-        .filter(|(_, entry)| entry.end >= end)
-        .min_by_key(|((start, _), entry)| entry.end - start)
+        .find(|(_, entry)| entry.end >= end)
         .map(|(&key, _)| key)
 }
 

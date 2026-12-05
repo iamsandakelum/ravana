@@ -6,8 +6,10 @@
 // goes to. Each record is bounded as the clamp of one execution bounds
 // it, charged to the list's budget once for every execution reading it, a
 // group at a time in lane order, and written whole, or empty past the
-// budget. Threads past the table's count do nothing. WIDEST comes as a
-// define.
+// budget. A dispatch of kind FOLDED is folded past WIDEST along X as the
+// clamp of one execution folds it and written as four words, the groups
+// asked along X, 0 for one not folded, then the groups the card runs.
+// Threads past the table's count do nothing. WIDEST comes as a define.
 
 #ifndef WIDEST
 #define WIDEST 65535
@@ -22,6 +24,7 @@
 #define MOST_SIDE 65535u
 #define MOST_JOBS 256u
 #define MOST_WORDS 5u
+#define FOLDED 3u
 
 #define SIGNATURE "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
 
@@ -96,12 +99,13 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
             record[1] = min(record[1], MOST_INSTANCES / max(record[0], 1u));
             cost = record[0] * record[1];
         }
-        else if (kind == 2)
+        else if (kind == 2 || kind == FOLDED)
         {
             uint x = record[0];
             uint y = min(record[1], MOST_SIDE);
             uint z = min(record[2], MOST_SIDE);
-            if (x > WIDEST)
+            bool folds = kind == FOLDED && x > WIDEST;
+            if (x > WIDEST && !folds)
             {
                 x = MOST_SIDE;
             }
@@ -110,11 +114,24 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
                 x = 0;
                 y = 0;
                 z = 0;
+                folds = false;
             }
-            record[0] = x;
-            record[1] = y;
-            record[2] = z;
             cost = x * y * z * 64;
+            if (kind == FOLDED)
+            {
+                uint rows = folds ? (x + MOST_SIDE - 1u) / MOST_SIDE : 1u;
+                record[0] = folds ? x : 0u;
+                record[1] = (x + rows - 1u) / rows;
+                record[2] = y * rows;
+                record[3] = z;
+                words = 4;
+            }
+            else
+            {
+                record[0] = x;
+                record[1] = y;
+                record[2] = z;
+            }
         }
         else
         {
@@ -146,8 +163,7 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     {
         uint spent;
         budget.InterlockedOr(0, 0, spent);
-        uint won = spent;
-        [allow_uav_condition] for (uint round = 0; round < 64; round++)
+        [allow_uav_condition] while (spent < BUDGET)
         {
             uint next = spent;
             for (uint each = 0; each < 64; each++)
@@ -162,7 +178,6 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
                     next += charge;
                 }
             }
-            won = spent;
             if (next == spent)
             {
                 break;
@@ -175,7 +190,7 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
             }
             spent = found;
         }
-        uint running = won;
+        uint running = spent;
         uint refused = 0;
         uint largest = 0;
         for (uint other = 0; other < 64; other++)

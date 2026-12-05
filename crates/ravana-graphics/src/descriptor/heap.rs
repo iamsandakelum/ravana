@@ -156,18 +156,28 @@ impl DescriptorHeap {
 
     /// Makes the card side follow slots `first` on, `count` of them at
     /// most to the heap's end: made on the card at once when the heap has
-    /// its card side, else noted as waiting for it.
+    /// its card side, else noted as waiting for it, the card side looked
+    /// for again under the lock its making drains the waiting slots under,
+    /// so no slot is noted after that drain.
     fn wait(&self, first: u32, count: u32) {
         let end = first.saturating_add(count).min(self.count());
-        if let Some(Some(card)) = self.card.get()
-            && let Some(host) = crate::host::host()
-        {
-            for slot in first..end {
-                pc::rebuild_slot(host, card, self, slot, false);
+        let made = |card: &Arc<PcHeap>| {
+            if let Some(host) = crate::host::host() {
+                for slot in first..end {
+                    pc::rebuild_slot(host, card, self, slot, false);
+                }
             }
+        };
+        if let Some(Some(card)) = self.card.get() {
+            made(card);
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Some(card)) = self.card.get() {
+            drop(pending);
+            made(card);
+            return;
+        }
         for slot in first..end {
             pending.note(slot);
         }
@@ -175,20 +185,22 @@ impl DescriptorHeap {
 
     /// Its card side, spec 05 3.11: made the first time it is asked for, a
     /// shader-visible heap of views or samplers on a card, the slots
-    /// written before then made on it at once; none for other heaps,
-    /// without a card, or when the card refused it.
+    /// written before then made on it at once, under the lock that slots
+    /// waiting for it are noted under; none for other heaps, without a
+    /// card, or when the card refused it.
     pub fn card_side(&self) -> Option<Arc<PcHeap>> {
         if !self.visible {
             return None;
         }
+        if let Some(made) = self.card.get() {
+            return made.clone();
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         self.card
             .get_or_init(|| {
                 let host = crate::host::host()?;
                 let made = Arc::new(pc::make_heap(host, self.kind(), self.count())?);
-                let waiting = std::mem::take(
-                    &mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner),
-                );
-                for slot in waiting.slots {
+                for slot in std::mem::take(&mut *pending).slots {
                     pc::rebuild_slot(host, &made, self, slot, false);
                 }
                 Some(made)

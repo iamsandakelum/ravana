@@ -247,14 +247,15 @@ fn buffer_for(host: &Host, serial: u64, total: u64) -> Option<Buffer> {
 
 /// Fills the copy of the placed texture at `object`, placed at `address`,
 /// from its writer's copy on `list` when it is the writer's alias, spec
-/// 07 3.7: the writer moved to copy-source and its parts copied whole
-/// into the buffer, the buffer into the placed copy, which the list
-/// leaves in copy-dest, and the writer put back where the list had it
-/// when that rendered or was written; once in a list while the writer
-/// stays in copy-source. Whether it was filled so: false for no writer,
-/// two textures not alike part for part, a placed copy holding only some
-/// levels, or no copy or buffer, and the caller uploads from title memory
-/// instead.
+/// 07 3.7: every level of the placed texture wanted first, so a copy made
+/// holding only some levels gives way to one holding them all; the writer
+/// moved to copy-source and its parts copied whole into the buffer, the
+/// buffer into the placed copy, which the list leaves in copy-dest, and
+/// the writer put back where the list had it when that rendered or was
+/// written; once in a list while the writer stays in copy-source. Whether
+/// it was filled so: false for no writer, two textures not alike part for
+/// part, a placed copy still holding only some levels, or no copy or
+/// buffer, and the caller uploads from title memory instead.
 ///
 /// # Safety
 ///
@@ -266,6 +267,7 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
     let Some(writer) = writer_of(address, &description) else {
         return false;
     };
+    unsafe { copies::want_level(object, 0) };
     let Some((placed, _)) = (unsafe { copies::copy_of(object, Ask::Make) }) else {
         return false;
     };

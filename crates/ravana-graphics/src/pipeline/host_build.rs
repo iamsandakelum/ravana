@@ -37,8 +37,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_SHADER_BYTECODE, ID3D12Device, ID3D12Device2,
-    ID3D12PipelineState, ID3D12RootSignature,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_SHADER_BYTECODE, ID3D12CommandSignature, ID3D12Device,
+    ID3D12Device2, ID3D12PipelineState, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::{BOOL, HSTRING, Interface};
@@ -131,6 +131,9 @@ pub struct HostPipeline {
     pub key: String,
     /// Its depth, stencil, cull and blend state in one line.
     pub summary: String,
+    /// The command signature of its folded dispatches, made at the first
+    /// one; none where the device refused it.
+    pub folded: OnceLock<Option<ID3D12CommandSignature>>,
 }
 
 /// Says `reason` the first time.
@@ -480,6 +483,7 @@ fn assemble(
         name,
         key,
         summary: state.as_ref().map_or_else(String::new, summary),
+        folded: OnceLock::new(),
     })
 }
 

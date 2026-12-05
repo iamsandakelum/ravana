@@ -1109,7 +1109,8 @@ unsafe fn read_resource(
     }
     unsafe { copies::ask_upload(list, resource) };
     if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
-        list.want(&copy, SHADER_READ);
+        let state = list.targets.read_state(&copy);
+        list.want(&copy, state);
     }
 }
 

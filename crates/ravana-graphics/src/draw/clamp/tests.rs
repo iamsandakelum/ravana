@@ -18,7 +18,9 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::{Clamp, ListIndirect, Records, count_place, record, widest};
+use crate::draw::batch::PLACE_BYTES;
 use crate::draw::indirect::{DISPATCH, DRAW, INDEXED};
+use crate::draw::scratch::Scratch;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
@@ -73,8 +75,9 @@ fn ran(host: &Host, list: &mut HostList) {
 /// Spec 06 case 28: dispatch records of stride 24 at offset 64 with a
 /// count of 3, then of 2: the valid groups run, x cut to 65,535, the budget
 /// charged exactly those groups times 64, every word of an active record
-/// copied, the records past the count written empty over what the scratch
-/// held, and the count written after the last record there may be. Each
+/// copied, the records past the count left as the scratch held them, as
+/// the execution reads the count and no record past it, and the count
+/// written after the last record there may be. Each
 /// clamp tells its trail at its mark's place, the mark cut to the trail's
 /// 65,536 places, the mark, the title's count, the count kept, the most
 /// records and the first record as asked and as kept, and nothing else.
@@ -108,6 +111,7 @@ fn clamps_dispatches_by_their_count() {
                 count: Some((count.gpu, 0)),
                 ahead: false,
                 trail: Some((trail.gpu, 65_537 + u32::try_from(mark).unwrap())),
+                fold: false,
             };
             assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         }
@@ -120,9 +124,13 @@ fn clamps_dispatches_by_their_count() {
         assert_eq!(made[..6], [3, 2, 1, 7, 8, 9]);
         assert_eq!(made[6..12], [5, 1, 1, 10, 11, 12]);
         assert_eq!(made[12..18], [65_535, 1, 1, 13, 14, 15]);
-        assert_eq!(made[18..24], [0; 6]);
-        assert_eq!(words(&second, 18)[12..], [0; 6]);
-        assert!(words(&first, 4096 * 6)[24..].iter().all(|&word| word == 0));
+        assert_eq!(made[18..24], [u32::MAX; 6]);
+        assert_eq!(words(&second, 18)[12..], [u32::MAX; 6]);
+        assert!(
+            words(&first, 4096 * 6)[24..]
+                .iter()
+                .all(|&word| word == u32::MAX)
+        );
         let place = usize::try_from(count_place(&Records {
             kind: DISPATCH,
             stride: 24,
@@ -132,6 +140,7 @@ fn clamps_dispatches_by_their_count() {
             count: None,
             ahead: false,
             trail: None,
+            fold: false,
         }))
         .unwrap()
             / 4;
@@ -166,6 +175,7 @@ fn saturates_the_budget() {
             count: None,
             ahead: false,
             trail: None,
+            fold: false,
         };
         assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         ran(&host, &mut list);
@@ -213,6 +223,7 @@ fn charges_in_lane_order() {
             count: None,
             ahead: false,
             trail: None,
+            fold: false,
         };
         assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         ran(&host, &mut list);
@@ -251,6 +262,7 @@ fn keeps_budget_and_scratch_per_recording() {
             count: None,
             ahead: false,
             trail: None,
+            fold: false,
         };
         let first = indirect
             .clamp_with(&host, list.list(), &clamp, &draws(&source, 2))
@@ -327,6 +339,7 @@ fn runs_wide_dispatches_whole() {
                     count: None,
                     ahead: false,
                     trail: None,
+                    fold: false,
                 };
                 indirect
                     .clamp_with(&host, list.list(), &clamp, &asked)
@@ -441,6 +454,7 @@ fn executes_from_the_scratch_alone() {
                 count: Some((counted.gpu, 0)),
                 ahead: false,
                 trail: None,
+                fold: false,
             };
             indirect
                 .clamp_with(&host, list.list(), &clamp, &asked)
@@ -464,5 +478,43 @@ fn executes_from_the_scratch_alone() {
             host.run_now(&[list.command_list()]).unwrap();
             assert_eq!(words(&tally, 1)[0], groups, "{most} {count}");
         }
+    }
+}
+
+/// A pass of many executions stays open past a dispatch: an execution
+/// after one joins it at the next place. A wait of the title's, a barrier
+/// or a pipeline sync, closes it once a dispatch came, so the next
+/// execution opens a pass of its own at the first place; an indirect draw
+/// joins while no dispatch came since the pass opened, and closes it
+/// otherwise. On the process's own host alone, as the pass's program is
+/// the process's, made on the first device that asks for it.
+#[test]
+fn keeps_a_pass_open_past_dispatches_until_a_wait() {
+    if let Some(host) = crate::host::host() {
+        let source = buffer(host, Kind::Upload, 256, 0, &[1; 64]);
+        let list = HostList::make(host).unwrap();
+        let mut indirect = ListIndirect::default();
+        let mut scratch = Scratch::default();
+        let mut place = |indirect: &mut ListIndirect, offset: u64, kind: u32| {
+            indirect
+                .batched(
+                    host,
+                    list.list(),
+                    &mut scratch,
+                    (source.gpu, offset, kind, 0),
+                )
+                .map(|(_, place)| place)
+        };
+        assert_eq!(place(&mut indirect, 0, DISPATCH), Some(0));
+        indirect.dispatched();
+        assert_eq!(place(&mut indirect, 16, DISPATCH), Some(PLACE_BYTES.into()));
+        indirect.waited();
+        assert_eq!(place(&mut indirect, 32, DISPATCH), Some(0));
+        indirect.waited();
+        assert_eq!(place(&mut indirect, 48, DRAW), Some(PLACE_BYTES.into()));
+        indirect.dispatched();
+        assert_eq!(place(&mut indirect, 64, DRAW), Some(0));
+        assert_eq!(place(&mut indirect, 80, DISPATCH), Some(PLACE_BYTES.into()));
+        indirect.close(list.list());
     }
 }

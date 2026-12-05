@@ -151,7 +151,7 @@ impl Run {
         let mut plan = crate::memory::back::before(host, declared);
         crate::memory::back::hand_on(&mut plan, handed);
         for side in &self.sides {
-            side.host.submitting();
+            crate::draw::clamped::budget(side.host.submitting());
         }
         let mut leads = Vec::new();
         let mut lists = Vec::new();
