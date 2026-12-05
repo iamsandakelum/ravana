@@ -684,8 +684,8 @@ Ravana works out from the light the visible surfaces send out.
 |---|---|---|---|
 | `RAVANA_CARD_BUFFERS` | `0` | on | Copies of the game's memory that shaders read most get a buffer in video memory beside the one in system memory. `0` has shaders read the system memory copies: slower, but lighter on video memory |
 | `RAVANA_CARD_BUFFERS_MB` | MiB; `0` for none | by the card's budget: up to 12 GiB, 18% of it, 512 to 2048; under 20 GiB, 2048; above, a quarter, up to 8192; 512 when the budget is unknown | The most all such card buffers take together. Lower it when textures run short of video memory |
-| `RAVANA_CARD_BUFFERS_MIN_MB` | MiB, 1 or more | 64 KiB, every copy, when the card's budget is known; 16 when unknown | The smallest copy given a card buffer. Raise it on a card short of memory |
-| `RAVANA_CARD_BUFFERS_MIN_KB` | KiB | unset | The same in KiB, for sizes under a mebibyte; above 0 it replaces `RAVANA_CARD_BUFFERS_MIN_MB` |
+| `RAVANA_CARD_BUFFERS_MIN_MB` | MiB, 1 or more | 64 KiB, every copy | The smallest copy given a card buffer. Raise it on a card short of memory |
+| `RAVANA_CARD_BUFFERS_MIN_KB` | KiB | 64 | The same in KiB, for sizes under a mebibyte; above 0 it replaces `RAVANA_CARD_BUFFERS_MIN_MB` |
 | `RAVANA_CARD_ALL` | `1` | off | Gives every copy a card buffer however small, within the other limits |
 | `RAVANA_CARD_ROOM_FOR_BUFFERS` | `0` | on | Card buffers are granted until the card is 97% full, and texture copies leave room for those not made yet, up to 1 GiB less those made or turned down. `0` stops them at 80% and keeps no room, leaving more for everything else |
 | `RAVANA_CARD_WINDOWS_MB` | MiB; `0` for none | none under an 8 GiB budget, else 9% of it, up to 1024 | The most that card buffers for copies outside buffer objects take together |
