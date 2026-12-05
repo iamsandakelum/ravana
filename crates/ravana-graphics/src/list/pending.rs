@@ -335,7 +335,7 @@ pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u
                 done.0 += pending.bring_up();
                 spent[Part::Refresh as usize] += started.elapsed();
                 let copying = Instant::now();
-                if let Some(bytes) = placed.prepare(true) {
+                if let Some(bytes) = placed.at_submission(true) {
                     handed.push((Arc::clone(&placed.copy), placed.to, bytes));
                 }
                 done.1 += placed.length;

@@ -1,23 +1,23 @@
-//! The title's buffer copies done on the card at their place in its
-//! lists, spec 04 3.4: `RAVANA_COPIES_IN_PLACE`, on unless 0, which does
-//! every title buffer copy on the processor at submission, as before. A
-//! copy done on the processor at submission comes before every draw of the
-//! submission, and the copies of title memory are brought up after it:
-//! draws ahead of it read what it put, two copies to the same bytes with a
-//! draw behind each give both draws the second, and a source a dispatch of
-//! the same submission writes first is read as it was before. So the list
-//! copies, between two waits for everything before, into the destination's
-//! copy of title memory: from the source's copy where shaders write it,
-//! else from scratch the processor fills with the source's bytes at
-//! submission; the destination's range is then declared written, so what
-//! the card made of it comes back after the lists. Title memory takes the
-//! copy at submission as well, for the fills, textures and refreshes over
-//! the same bytes, and what the destination's copy is compared with after
-//! the lists takes the same bytes, so only what the card did to them after
-//! the copy counts as the card's. Copies into memory no copy holds yet,
-//! which nothing on the card has read or written, and those of more than
-//! 8 MiB out of memory shaders never wrote, streaming, stay on the
-//! processor.
+//! The title's buffer copies done by the card where its lists have them,
+//! spec 04 3.4 (`RAVANA_COPIES_IN_PLACE`, on unless 0; 0 has the processor
+//! do every one at submission, as before). Done by the processor, a copy
+//! lands before any work of its submission runs and before the copies of
+//! title memory are brought up, which is not the list's order: work
+//! recorded ahead of the copy already sees its bytes, the last of several
+//! copies to the same bytes is all the work behind any of them sees, and a
+//! source a dispatch of the same submission writes is copied as it stood
+//! before that dispatch. So the list copies between card buffers itself,
+//! fenced on both sides by a wait for all earlier work: from the source's
+//! copy of title memory when shaders write that, else from list scratch
+//! the processor fills with the source's bytes at submission; and the
+//! destination's range is declared written, so the write-back brings back
+//! what the card made of it. The processor still copies in title memory at
+//! submission, where fills, textures and refreshes of the same bytes read
+//! it, and gives the same bytes to what the destination's copy is compared
+//! with after the lists, so only the card's later work on them counts as
+//! the card's. A copy into memory no copy holds yet, which nothing on the
+//! card has touched, or of over 8 MiB from memory no shader writes, which
+//! streams, stays with the processor.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,7 +96,7 @@ fn speak(frames: u64, _long: bool) {
         kib = format_args!("{:.1}", per(bytes) / 1_024.0),
         out_of_shader_writes = format_args!("{:.1}", per(written)),
         on_the_processor = format_args!("{:.1}", per(left)),
-        "title buffer copies a frame, at their place in the lists"
+        "the title's buffer copies, a frame"
     );
 }
 
@@ -128,7 +128,7 @@ impl Placed {
     /// title memory then holds exactly them, for what the destination's
     /// copy is compared with after the lists; none where the source could
     /// not be read whole, which title memory is not given.
-    pub fn prepare(&self, free: bool) -> Option<Vec<u8>> {
+    pub fn at_submission(&self, free: bool) -> Option<Vec<u8>> {
         if !free && self.scratch.is_none() {
             return None;
         }
