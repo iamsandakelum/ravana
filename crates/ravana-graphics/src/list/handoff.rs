@@ -18,7 +18,7 @@ use super::object::List;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::host::Host;
-use crate::output::costs::{self, Cost};
+use crate::output::costs::{self, Cost, Part};
 use crate::resource::copies::{self, PcTexture, Staged, transition};
 
 /// The turn of submissions: one runs at a time, from its lists' steps to
@@ -85,26 +85,29 @@ impl Run {
         INSIDE.with(|inside| inside.set(false));
     }
 
-    /// Runs the lists as [`Run::run`] says, the turn of submissions held.
+    /// Runs the lists as [`Run::run`] says, the turn of submissions held,
+    /// each part of its preparing counted.
     fn run_in_turn(self, host: &Host) {
-        let calm = crate::descriptor::aside::hold_off();
         let started = Instant::now();
-        crate::resource::room::sweep(host);
+        let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
+        costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
         let refreshing = Instant::now();
-        let mut ranges = Vec::new();
-        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            side.host.refresh_ranges(&mut ranges);
-        }
-        ravana_watch::ask::more(&ranges);
+        costs::timed(Part::WatchAsk, || {
+            let mut ranges = Vec::new();
+            for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+                side.host.refresh_ranges(&mut ranges);
+            }
+            ravana_watch::ask::more(&ranges);
+        });
         let mut brought = 0;
         for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
             let (refreshed, copied) = side.host.prepare();
             brought += refreshed + copied;
         }
-        ravana_watch::ask::end_standing();
+        costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         drop(calm);
-        let round = crate::descriptor::aside::ask(host);
+        let round = costs::timed(Part::RoundWait, || crate::descriptor::aside::ask(host));
         let declared = self
             .sides
             .iter()
@@ -116,22 +119,26 @@ impl Run {
         }
         let mut leads = Vec::new();
         let mut lists = Vec::new();
-        let mut carried = copies::carried();
         let mut firsts = Vec::new();
-        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            if let Some(lead) = lead_in(host, &side.host, &carried, &mut firsts) {
-                lists.push(lead.command_list());
-                leads.push(lead);
+        costs::timed(Part::LeadIns, || {
+            let mut carried = copies::carried();
+            for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+                if let Some(lead) = lead_in(host, &side.host, &carried, &mut firsts) {
+                    lists.push(lead.command_list());
+                    leads.push(lead);
+                }
+                carried.clear();
+                lists.push(side.host.command_list());
             }
-            carried.clear();
-            lists.push(side.host.command_list());
-        }
-        for upload in &carried {
-            copies::carry(upload);
-        }
-        round.wait();
-        crate::descriptor::waits::release();
-        crate::descriptor::standin::swap(host);
+            for upload in &carried {
+                copies::carry(upload);
+            }
+        });
+        costs::timed(Part::RoundWait, || round.wait());
+        costs::timed(Part::Remakes, || {
+            crate::descriptor::waits::release();
+            crate::descriptor::standin::swap(host);
+        });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         let running = Instant::now();
         if let Err(error) = host.run_now(&lists) {
