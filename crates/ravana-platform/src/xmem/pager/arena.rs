@@ -129,6 +129,11 @@ impl Arena {
         (page < self.pages).then_some(page)
     }
 
+    /// Whether `address` lies in the arena.
+    pub(super) fn holds(&self, address: usize) -> bool {
+        self.page_of(address).is_some()
+    }
+
     /// The page a block handed out starts at `address` on, if one does.
     fn block_at(&self, address: usize) -> Option<(usize, Block)> {
         let page = self

@@ -22,6 +22,13 @@
 //! - a map with a page count gives back all of its last processor chunk
 //!   but its first slots, which stay handed out in a small page.
 //!
+//! Texture levels' memory comes past the resource maps, from the pager's
+//! own blocks: those are blocks of the arena too, committed whole, given
+//! back by address, the pool's count left to their caller as the pager's
+//! leaves it; their page commands, which mark pool pages and record
+//! mappings for the pager's copy queue, do nothing, and a range's pages
+//! count as busy while a storage read still writes it.
+//!
 //! The pool's count of bytes in use is kept as the pager keeps it, under
 //! the pager's own lock, taken through its own functions: a block adds its
 //! chunk's size rounded to 64 KiB when its map succeeds, a new small page
@@ -144,10 +151,14 @@ enum Count {
     Decommits,
     /// Bytes decommitted.
     Decommitted,
+    /// Blocks for texture levels handed out.
+    LevelBlocks,
+    /// Blocks for texture levels given back.
+    GivenLevelBlocks,
 }
 
 /// How many counts there are.
-const COUNTS: usize = 20;
+const COUNTS: usize = 22;
 
 /// The counts of the second.
 static SECOND: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
@@ -444,6 +455,62 @@ pub unsafe fn unmap(map: *mut u8) {
     unmap_chunks(arena, &locked, unsafe { ResourceMap::new(map) });
 }
 
+/// In the place of the pager's `alloc_block(size)`: a block of the arena
+/// holding `size` bytes, its pages committed, at its address, or 0 when
+/// none is free; the pool's count is its caller's, as the pager's block
+/// leaves it.
+pub fn alloc_block(size: u64) -> usize {
+    let Some(&title) = TITLE.get() else {
+        return 0;
+    };
+    let _locked = Locked::take(title);
+    arena().as_mut().map_or(0, |arena| block_out(arena, size))
+}
+
+/// In the place of the pager's `free_block(address, size)`: the block at
+/// `address` given back; an address outside the arena is let be, as the
+/// pager lets one outside its windows be.
+pub fn free_block(address: usize, size: u64) {
+    let Some(&title) = TITLE.get() else {
+        return;
+    };
+    let _locked = Locked::take(title);
+    if let Some(arena) = arena().as_mut() {
+        block_back(arena, address, size);
+    }
+}
+
+/// In the place of the pager's question whether a pool page under
+/// `[address, address + size)` is busy: whether a storage read still
+/// writes it.
+pub fn busy(address: usize, size: u64) -> bool {
+    crate::dstorage::scheduler::writes(address, usize::try_from(size).unwrap_or(usize::MAX))
+}
+
+/// A block of `arena` for texture levels holding `size` bytes, or 0.
+fn block_out(arena: &mut Arena, size: u64) -> usize {
+    let at = arena.block(round_page(size.max(1)), Side::Card);
+    if at.is_some() {
+        add(Count::LevelBlocks, 1);
+    }
+    at.unwrap_or(0)
+}
+
+/// Gives back to `arena` the block for texture levels at `address`, of
+/// `size` bytes; an address outside the arena is let be.
+fn block_back(arena: &mut Arena, address: usize, size: u64) {
+    if arena.holds(address)
+        && arena.unblock(
+            address,
+            round_page(size.max(1)),
+            Side::Card,
+            "a block for texture levels",
+        )
+    {
+        add(Count::GivenLevelBlocks, 1);
+    }
+}
+
 /// The pager's estimate of a map's bytes before any hand-out: blocks by
 /// their 64 KiB pages, the small chunks' 4 KiB slots, summed in 32 bits,
 /// by the 64 KiB pages they would fill together.
@@ -658,6 +725,8 @@ fn speak(_frames: u64, _long: bool) {
         emptied = count(Count::SmallEmptied),
         made_small = count(Count::MadeSmall),
         trims = count(Count::Trims),
+        level_blocks = count(Count::LevelBlocks),
+        given_level_blocks = count(Count::GivenLevelBlocks),
         refused_budget = count(Count::RefusedBudget),
         refused_maps = count(Count::RefusedMaps),
         refused_room = count(Count::RefusedRoom),

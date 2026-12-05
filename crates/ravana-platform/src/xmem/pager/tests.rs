@@ -9,7 +9,10 @@ use ravana_sys::vm::{self, Placement};
 
 use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
 use super::budget::{CATEGORIES, from_card, lower_to};
-use super::{BREACHES, GAME, Locked, ResourceMap, Title, estimate, map_chunks, unmap_chunks};
+use super::{
+    BREACHES, GAME, Locked, ResourceMap, Title, block_back, block_out, estimate, map_chunks,
+    unmap_chunks,
+};
 
 /// One test at a time: the counts are the process's.
 static TURN: Mutex<()> = Mutex::new(());
@@ -313,4 +316,29 @@ fn the_card_gives_its_ratio() {
     let budget = from_card(6236 << 20, 7270 << 20, gib(10)).unwrap();
     assert_eq!(budget & 0xFFFF, 0);
     assert!(budget > 4400 << 20 && budget < 4440 << 20);
+}
+
+/// A block for texture levels goes out committed and aligned to its size,
+/// the pool's count left to its caller, and comes back decommitted; an
+/// address outside the arena is let be, one given back twice is refused
+/// and counted, and a block larger than the arena is none.
+#[test]
+fn level_blocks_go_out_and_come_back() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(16, 64 << 20);
+    let at = block_out(&mut setup.arena, 200 << 10);
+    assert_ne!(at, 0);
+    assert_eq!((at - setup.base) % (256 << 10), 0);
+    unsafe { std::ptr::with_exposed_provenance_mut::<u8>(at + (200 << 10) - 1).write(1) };
+    assert_eq!(word(setup.title.used), 0);
+    assert_eq!(setup.arena.held().0, 256 << 10);
+    let before = BREACHES.load(Ordering::Relaxed);
+    block_back(&mut setup.arena, setup.base + (64 << 20), 200 << 10);
+    assert_eq!(BREACHES.load(Ordering::Relaxed), before);
+    block_back(&mut setup.arena, at, 200 << 10);
+    assert!(!Setup::committed(at));
+    assert_eq!(setup.arena.held().0, 0);
+    block_back(&mut setup.arena, at, 200 << 10);
+    assert_eq!(BREACHES.load(Ordering::Relaxed), before + 1);
+    assert_eq!(block_out(&mut setup.arena, 2 << 20), 0);
 }

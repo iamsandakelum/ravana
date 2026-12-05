@@ -54,6 +54,23 @@ pub struct StreamPager {
     pub read_back: Function,
     /// The functions the read-back calls.
     pub read_back_calls: ReadBackCalls,
+    /// `alloc_block(size) -> address`, under the pager's lock: a block of
+    /// window A holding `size` bytes, a power of two of 64 KiB pages from
+    /// the pool's buddy allocator, or 0. Texture levels' memory comes from
+    /// it, past the resource maps, and the pool's count is its caller's.
+    pub alloc_block: Function,
+    /// `free_block(address, size)`, under the pager's lock: the block at
+    /// `address` given back; an address outside window A is let be.
+    pub free_block: Function,
+    /// `pages_busy(address, size) -> bool`: whether a pool page under the
+    /// range is still busy, before texture levels there are let go.
+    pub pages_busy: Function,
+    /// `page_command(commands, kind, address, size)`, under the pager's
+    /// lock: marks the pool pages under the range with one of six states
+    /// and records the mapping their windows' pages want for the pager's
+    /// copy queue; through a stream device's method, after a block for
+    /// texture levels is handed out and before it goes back.
+    pub page_command: Function,
     /// `write_back(map)`, which every place function of the streaming
     /// stores ends with, on the resource's map once the resource is built:
     /// while the windows are one it writes back every cache line of the
@@ -173,6 +190,26 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
             new16: 0x4F9_7130,
             plain_size: 0x97_9820,
         },
+        alloc_block: Function {
+            offset: 0x221_B9E0,
+            start: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+            moved: &[],
+        },
+        free_block: Function {
+            offset: 0x4F8_F330,
+            start: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            moved: &[],
+        },
+        pages_busy: Function {
+            offset: 0x4FD_2870,
+            start: PUSH_R14_RSI_RDI_RBX,
+            moved: &[],
+        },
+        page_command: Function {
+            offset: 0xF_7C20,
+            start: PUSH_R14_RSI_RDI_RBX,
+            moved: &[],
+        },
         write_back: Function {
             offset: 0x50F_75C0,
             start: &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04],
@@ -206,13 +243,17 @@ pub fn hooks(blake3: &str) -> Option<&'static Hooks> {
 impl StreamPager {
     /// The functions Ravana replaces, in the order it replaces them, each
     /// with its name for the log.
-    pub fn functions(&self) -> [(&'static str, Function); 5] {
+    pub fn functions(&self) -> [(&'static str, Function); 9] {
         [
             ("init", self.init),
             ("map", self.map),
             ("unmap", self.unmap),
             ("span", self.span),
             ("read-back", self.read_back),
+            ("block", self.alloc_block),
+            ("block release", self.free_block),
+            ("busy pages", self.pages_busy),
+            ("page command", self.page_command),
         ]
     }
 

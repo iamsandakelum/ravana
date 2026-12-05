@@ -5,13 +5,15 @@
 //! read's destination is always its address, never a span of pool pages;
 //! and the texture read-back copies whenever a copy is wanted, as the
 //! game's own does while its windows differ, the texture's address taken as
-//! it is. All or none: every function's start is checked before the first
+//! it is. Texture levels' memory, which the game takes as blocks of the
+//! pager's pool past the resource maps, comes from the arena too: its
+//! blocks and their release, the question whether a range's pages are
+//! busy, and the page commands that would mark pool pages and record their
+//! mappings, which do nothing. All or none: every function's start is checked before the first
 //! is written over. The write-back of placed chunks' cache lines, which the
 //! game runs while its windows are one, as they now are, does nothing: the
 //! card reads copies. `RAVANA_STREAM_ARENA=1` turns it on; off by default
-//! until the game's code that reads the pager's pool and copy queue past
-//! the five replaced functions is served too, as with it on combined-21's
-//! game read a null pointer at +0x523885b in its load and stopped.
+//! until a run with it on stays up.
 
 use std::sync::OnceLock;
 
@@ -103,6 +105,26 @@ unsafe extern "system" fn map(_commands: usize, map: *mut u8) -> u64 {
 unsafe extern "system" fn unmap(_commands: usize, map: *mut u8) {
     unsafe { pager::unmap(map) };
 }
+
+/// In the place of the pager's `alloc_block(size)`: a block of the arena.
+extern "system" fn alloc_block(size: u64) -> u64 {
+    u64::try_from(pager::alloc_block(size)).unwrap_or(0)
+}
+
+/// In the place of the pager's `free_block(address, size)`.
+extern "system" fn free_block(address: u64, size: u64) {
+    pager::free_block(usize::try_from(address).unwrap_or(0), size);
+}
+
+/// In the place of the pager's `pages_busy(address, size)`: whether a
+/// storage read still writes the range.
+extern "system" fn pages_busy(address: u64, size: u64) -> u64 {
+    u64::from(pager::busy(usize::try_from(address).unwrap_or(0), size))
+}
+
+/// In the place of the pager's page command: nothing, as the arena's
+/// blocks stay committed until they go back and nothing is mapped.
+extern "system" fn page_command(_commands: usize, _kind: u32, _address: u64, _size: u64) {}
 
 /// In the place of the pager's `span(address, size)`: no span of pool
 /// pages, so every storage read names its destination by address.
@@ -299,6 +321,10 @@ pub(crate) fn install(base: usize, build: Option<&str>) -> Result<(), String> {
         unmap as *const () as usize,
         span as *const () as usize,
         read_back as *const () as usize,
+        alloc_block as *const () as usize,
+        free_block as *const () as usize,
+        pages_busy as *const () as usize,
+        page_command as *const () as usize,
     ];
     for (number, ((name, site), hook)) in sites.functions().into_iter().zip(hooks).enumerate() {
         match unsafe { detour::replace(base + site.offset, site.start, hook) } {
