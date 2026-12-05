@@ -9,7 +9,10 @@
 //! with its size, and there is none. Upload buffers for copies come from
 //! a pool by size, spec 03 3.6: each of 64 KiB to 16 MiB in powers of two
 //! goes back to the pool once its list is reset, while the pool holds
-//! less than 256 MiB; larger ones are made at their size and never kept.
+//! less than 256 MiB, or 16 MiB while the PC is short of memory, when the
+//! sweep trims it to that and no further, so a frame's sends still find
+//! their buffers; larger ones are made at their size and never kept, and
+//! those let go are dropped on the releasing thread.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -204,6 +207,10 @@ const LARGEST: u64 = 16 << 20;
 /// The most bytes the pool keeps: 256 MiB.
 const POOL_MOST: u64 = 256 << 20;
 
+/// The most bytes the pool keeps while the PC is short of memory, and what
+/// the sweep trims it to then: 16 MiB.
+pub const POOL_SHORT: u64 = 16 << 20;
+
 /// Upload buffers given back, one row per size from 64 KiB up.
 static POOL: Mutex<[Vec<Buffer>; 9]> = Mutex::new([const { Vec::new() }; 9]);
 
@@ -249,22 +256,52 @@ pub fn upload(host: &Host, size: u64) -> Option<Buffer> {
     make_for_lists(host, Kind::Upload, bucket)
 }
 
-/// Lets go of every upload buffer the pool keeps, as the sweep does while
-/// the PC is short of memory: the bytes let go.
-pub fn trim_uploads() -> u64 {
-    let kept = std::mem::take(&mut *POOL.lock().unwrap_or_else(PoisonError::into_inner));
-    let freed: u64 = kept.iter().flatten().map(|buffer| buffer.size).sum();
+/// Lets go of upload buffers the pool keeps until it holds `floor` bytes
+/// or less, the largest first, as the sweep trims it to 16 MiB while the
+/// PC is short of memory, dropped on the releasing thread: the bytes let
+/// go.
+pub fn trim_uploads(floor: u64) -> u64 {
+    let mut gone = Vec::new();
+    {
+        let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept: u64 = pool.iter().flatten().map(|buffer| buffer.size).sum();
+        for row in pool.iter_mut().rev() {
+            while kept > floor {
+                let Some(buffer) = row.pop() else {
+                    break;
+                };
+                kept -= buffer.size;
+                gone.push(buffer);
+            }
+        }
+    }
+    let freed: u64 = gone.iter().map(|buffer| buffer.size).sum();
     POOLED.fetch_sub(freed, Ordering::Relaxed);
+    if !gone.is_empty() {
+        crate::resource::release::elsewhere(gone);
+    }
     freed
 }
 
+/// The most bytes the pool keeps now: 16 MiB while the PC is short of
+/// memory, else 256 MiB.
+fn pool_most() -> u64 {
+    if crate::resource::room::short() {
+        POOL_SHORT
+    } else {
+        POOL_MOST
+    }
+}
+
 /// Gives the upload buffer `buffer`, its list done with it, back to the
-/// pool when it is of a bucket's size and the pool stays within 256 MiB;
-/// else it goes.
+/// pool when it is of a bucket's size and the pool stays within 256 MiB,
+/// or 16 MiB while the PC is short of memory; else it goes, dropped on the
+/// releasing thread.
 pub fn give_back(buffer: Buffer) {
     if bucket(buffer.size) != Some(buffer.size)
-        || POOLED.load(Ordering::Relaxed) + buffer.size > POOL_MOST
+        || POOLED.load(Ordering::Relaxed) + buffer.size > pool_most()
     {
+        crate::resource::release::elsewhere(buffer);
         return;
     }
     POOLED.fetch_add(buffer.size, Ordering::Relaxed);

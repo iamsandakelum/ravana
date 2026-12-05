@@ -350,7 +350,7 @@ pub fn get_or_make(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> 
 
 /// The sweep's turn at the pool, spec 01 3.18 step 1: resting buffers
 /// whose rest is over made ready, and while the PC is `short` of memory,
-/// every ready buffer let go.
+/// every ready buffer let go, dropped on the releasing thread.
 pub fn trim(host: &Host, short: bool) {
     let frame = crate::queue::presents();
     let drained = {
@@ -358,7 +358,9 @@ pub fn trim(host: &Host, short: bool) {
         pool.graduate(frame, host.finished());
         if short { pool.drain() } else { Vec::new() }
     };
-    drop(drained);
+    if !drained.is_empty() {
+        crate::resource::release::elsewhere(drained);
+    }
 }
 
 /// Brings the exact copies over title memory `[from, to)` up to date, as

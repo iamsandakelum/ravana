@@ -583,7 +583,8 @@ pub fn idle(before: u64, frame: u64) -> Vec<(usize, Arc<PcTexture>)> {
 
 /// Lets go of `copy`, the copy of the title texture at `resource`, when
 /// the texture still names it and holds it alone besides the caller: no
-/// list, slot or upload holds it. Whether it went.
+/// list, slot or upload holds it, and it is dropped on the releasing
+/// thread. Whether it went.
 ///
 /// # Safety
 ///
@@ -607,7 +608,7 @@ pub unsafe fn let_go(resource: usize, copy: Arc<PcTexture>) -> bool {
     }
     let taken = slot.take();
     drop(slot);
-    drop((taken, copy));
+    super::release::elsewhere((taken, copy));
     true
 }
 
