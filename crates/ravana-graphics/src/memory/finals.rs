@@ -355,5 +355,161 @@ fn speak(_frames: u64, _long: bool) {
     );
 }
 
+/// Whether the game's write-combined heap may have final ranges:
+/// `RAVANA_FINALS`, on unless 0; with 0 the title-side hooks of its locks
+/// and unlocks are not put in and its buffers are watched as before.
+static FINAL_RANGES: ravana_core::switches::Flag =
+    ravana_core::switches::Flag::new("RAVANA_FINALS", ravana_core::switches::Rule::OnUnlessZero);
+
+/// Whether the write-combined heap may have final ranges.
+pub fn wanted() -> bool {
+    FINAL_RANGES.on()
+}
+
+/// A buffer of the game's as its object holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buffer {
+    /// Its memory flags: the processor kind in bits 0 and 1, bit 2 set when
+    /// its making allocated its memory, `0x980` under `0x1F80` a texture.
+    pub flags: u16,
+    /// Its memory.
+    pub memory: usize,
+    /// Its bytes: its count of elements times their stride.
+    pub length: usize,
+}
+
+impl Buffer {
+    /// Whether it is a texture, which a lock and an unlock dispatch on.
+    const fn texture(&self) -> bool {
+        self.flags & 0x1F80 == 0x980
+    }
+
+    /// Whether its making allocated its memory from the write-combined
+    /// heap: bit 2 set and a processor kind of 0 or 1.
+    const fn owned_here(&self) -> bool {
+        self.flags & 4 != 0 && self.flags & 3 <= 1
+    }
+}
+
+/// A lock of the game's as it stands at a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lock {
+    /// The memory it hands out.
+    pub pointer: usize,
+    /// Its bytes.
+    pub size: usize,
+    /// Its mode: 1 read, 2 write, 3 read and write, 4 discard, 5 no
+    /// overwrite.
+    pub mode: u8,
+    /// Its buffer; none for none.
+    pub buffer: Option<Buffer>,
+}
+
+/// The write locks seen open, by pointer: the end of their range and how
+/// many are open on it.
+static OPEN: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+/// Whether `[at, at + length)` lies in write-combined memory.
+fn write_combined(at: usize, length: usize) -> bool {
+    ravana_watch::combined::contains(at, length.max(1))
+}
+
+/// A lock of the game's opened as `lock`: one that may write ends what is
+/// final where it points, before the game has its pointer, and is noted
+/// open; a read lock changes nothing.
+pub fn locked(lock: Lock) {
+    if lock.pointer == 0 || lock.size == 0 || lock.mode == 1 {
+        return;
+    }
+    let Some(stop) = lock.pointer.checked_add(lock.size) else {
+        return;
+    };
+    if !write_combined(lock.pointer, lock.size) {
+        return;
+    }
+    end(lock.pointer, stop, Ended::LockOpened);
+    let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = open.entry(lock.pointer).or_insert((stop, 0));
+    entry.0 = entry.0.max(stop);
+    entry.1 += 1;
+}
+
+/// The game is about to unlock `lock`, the end of a write window: the part
+/// of its buffer it locked becomes final with a new generation when the
+/// lock was seen open, this was its last opener, it was a write lock and
+/// its buffer is no texture and holds memory it allocated from the
+/// write-combined heap.
+pub fn unlocking(lock: Lock) {
+    if lock.pointer == 0 || lock.size == 0 {
+        return;
+    }
+    let Some(buffer) = lock.buffer else {
+        return;
+    };
+    if !write_combined(lock.pointer, lock.size) {
+        return;
+    }
+    let last = {
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        match open.get_mut(&lock.pointer) {
+            None => None,
+            Some(entry) => {
+                entry.1 = entry.1.saturating_sub(1);
+                let last = entry.1 == 0;
+                if last {
+                    open.remove(&lock.pointer);
+                }
+                Some(last)
+            }
+        }
+    };
+    let start = lock.pointer.max(buffer.memory);
+    let stop = lock
+        .pointer
+        .saturating_add(lock.size)
+        .min(buffer.memory.saturating_add(buffer.length));
+    if last == Some(true)
+        && lock.mode == 2
+        && !buffer.texture()
+        && buffer.owned_here()
+        && start < stop
+        && write_combined(start, stop - start)
+    {
+        make(Class::WriteCombined, (start, stop), buffer.memory);
+    }
+}
+
+/// The game made `buffer`, allocating its memory: whatever was final where
+/// it lies was another buffer's, and ends.
+pub fn created(buffer: Buffer) {
+    if buffer.memory != 0 && buffer.length != 0 && buffer.owned_here() {
+        end(
+            buffer.memory,
+            buffer.memory.saturating_add(buffer.length),
+            Ended::Allocated,
+        );
+    }
+}
+
+/// The game gives back the memory at `memory` of a buffer whose processor
+/// kind is `kind`: what is final in it ends.
+pub fn released(memory: usize, kind: u8) {
+    if memory != 0 && kind <= 1 {
+        end_origin(Class::WriteCombined, memory, Ended::Released);
+    }
+}
+
+/// The game lets go of `buffer`, whose memory may be borrowed and so never
+/// given back by its release: what is final in it ends.
+pub fn buffer_released(buffer: Buffer) {
+    if buffer.memory != 0 && buffer.length != 0 && !buffer.owned_here() {
+        end(
+            buffer.memory,
+            buffer.memory.saturating_add(buffer.length),
+            Ended::Released,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests;

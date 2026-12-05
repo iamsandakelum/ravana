@@ -10,6 +10,13 @@ use super::Function;
 /// The write-combined heap's functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteCombinedWrites {
+    /// `fn(lock) -> bool`: points a lock at a buffer's or a texture's
+    /// memory, its mode set by its caller; true when it did.
+    pub lock: Function,
+    /// `fn(buffer, initial) -> bool`: gives a buffer its memory, allocated
+    /// when `initial` is null or names none, and its resource; true when it
+    /// did.
+    pub create: Function,
     /// `fn(lock)`: the end of every write window, called even when the lock
     /// failed, its caller having cleared it.
     pub unlock: Function,
@@ -30,6 +37,41 @@ pub struct WriteCombinedWrites {
     /// memory or resource is set; it passes the release the memory only
     /// when the buffer allocated it.
     pub buffer_release: Function,
+    /// Where locks, buffers and a release's parts hold what the code read.
+    pub layout: BufferLayout,
+}
+
+/// Where a lock, a buffer and a release's parts hold what the code in
+/// place of their functions reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "every field is where something lies in a game structure"
+)]
+pub struct BufferLayout {
+    /// In a lock: its memory, its bytes (four), its buffer and its mode (a
+    /// byte).
+    pub lock_pointer_at: usize,
+    /// See [`BufferLayout::lock_pointer_at`].
+    pub lock_size_at: usize,
+    /// See [`BufferLayout::lock_pointer_at`].
+    pub lock_buffer_at: usize,
+    /// See [`BufferLayout::lock_pointer_at`].
+    pub lock_mode_at: usize,
+    /// In a buffer: its count of elements (four bytes), their stride (the
+    /// low 12 bits of two), its memory flags (two) and its memory.
+    pub count_at: usize,
+    /// See [`BufferLayout::count_at`].
+    pub stride_at: usize,
+    /// See [`BufferLayout::count_at`].
+    pub flags_at: usize,
+    /// See [`BufferLayout::count_at`].
+    pub memory_at: usize,
+    /// In a release's parts: the memory when the buffer owns it, and its
+    /// processor kind (a byte).
+    pub parts_memory_at: usize,
+    /// See [`BufferLayout::parts_memory_at`].
+    pub parts_kind_at: usize,
 }
 
 /// Three pushes, rsi, rdi and rbx, and a frame of 96 bytes.
@@ -46,6 +88,8 @@ const fn plain(offset: usize, start: &'static [u8]) -> Function {
 
 /// Build 1.0.2.1's.
 pub(crate) const WRITE_COMBINED_1_0_2_1: WriteCombinedWrites = WriteCombinedWrites {
+    lock: plain(0x512_1690, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55]),
+    create: plain(0x6_DC20, &[0x41, 0x57, 0x41, 0x56, 0x56]),
     unlock: plain(0x4E8_ABE0, &[0x49, 0x89, 0xC8, 0x48, 0x8B, 0x49, 0x10]),
     release: plain(0x4FA_FE10, &[0x56, 0x48, 0x83, 0xEC, 0x20]),
     ring_fill: plain(0x249_59D0, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54]),
@@ -60,13 +104,27 @@ pub(crate) const WRITE_COMBINED_1_0_2_1: WriteCombinedWrites = WriteCombinedWrit
     ],
     object_rings: [plain(0xCB_BFE0, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58])],
     buffer_release: plain(0x4FA_FDB0, &[0x56, 0x48, 0x83, 0xEC, 0x40]),
+    layout: BufferLayout {
+        lock_pointer_at: 0,
+        lock_size_at: 0x18,
+        lock_buffer_at: 0x30,
+        lock_mode_at: 0x3C,
+        count_at: 8,
+        stride_at: 0xC,
+        flags_at: 0x10,
+        memory_at: 0x18,
+        parts_memory_at: 0x18,
+        parts_kind_at: 0x10,
+    },
 };
 
 impl WriteCombinedWrites {
     /// The functions code is put in the place of, each with its name for
     /// the log.
-    pub fn functions(&self) -> [(&'static str, Function); 9] {
+    pub fn functions(&self) -> [(&'static str, Function); 11] {
         [
+            ("lock", self.lock),
+            ("creation of a buffer", self.create),
             ("unlock", self.unlock),
             ("release of a buffer's memory", self.release),
             ("ring fill", self.ring_fill),
