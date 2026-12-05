@@ -690,7 +690,8 @@ fn looks_by_words_agree_with_looks_by_blocks() {
         assert_eq!(super::written_blocks(&book, first, last), by_blocks);
     }
     let (first, last) = (base + 37, base + span - 41);
-    super::publish_in(&book, first, last);
+    let found: Vec<u64> = (first..last).collect();
+    super::publish_in(&book, &found);
     for block in base..base + span {
         let settled = book.clean.contains(block) || book.held.contains(block);
         let quiet =
