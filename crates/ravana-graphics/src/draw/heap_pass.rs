@@ -1130,7 +1130,8 @@ fn looked(print: Option<Print>, frame: u64) -> Verdict {
 /// A slot of a placed texture whose memory is away is looked at again 4
 /// frames on, its print kept, until spec 05 3.21's wait has passed, and is
 /// then made null and done, its footprint kept so memory mapped there again
-/// makes it due. The pass alone asks for room, as the reference's does:
+/// makes it due. A slot of a view the texture events serve is done at
+/// once, its texture theirs. The pass alone asks for room, as the reference's does:
 /// while the card has none, a slot whose texture has its copy is still
 /// refreshed, the others are made with their copies in the PC's memory
 /// while it has room and is not short of memory, and else held back,
@@ -1207,7 +1208,7 @@ pub unsafe fn texture_pass(
             .and_then(|handle| unsafe { view_at(handle) });
         let Some(resource) = view
             .as_ref()
-            .filter(|view| shows_texture(Some(*view)))
+            .filter(|view| shows_texture(Some(*view)) && !crate::resource::events::takes(view))
             .and_then(texture_object)
         else {
             told.push((slot.slot, slot.write, Verdict::Finished));

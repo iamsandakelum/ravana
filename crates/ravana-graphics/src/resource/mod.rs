@@ -10,6 +10,7 @@ use std::ffi::c_void;
 pub mod ahead;
 pub mod alias;
 pub mod copies;
+pub mod events;
 pub mod formats;
 pub mod levels;
 pub mod objects;

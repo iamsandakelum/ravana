@@ -10,6 +10,7 @@ mod copy_slots;
 mod descriptor;
 mod device;
 mod dxgi;
+mod events;
 mod features;
 mod fence;
 mod fill_light;
