@@ -737,7 +737,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_ASK_FIRST` | `0` | on | Begins a submission's query on a thread of its own; `0` runs it on the submitting thread. Only the bench tool and tests reach it so far |
 | `RAVANA_ASK_HOLD_ALL` | `1` | off | Each query of the write log holds all memory against other queries rather than only its pages, so queries run one at a time. For diagnosis |
 | `RAVANA_HELPER_PRIORITY` | -2 to 2 | 1: above normal | The priority the write watch's helper threads take. Only the bench tool and tests start one so far |
-| `RAVANA_FAST_CORES` | 0 to 3 | 2 | From 2 up, the write watch's helper threads keep to the performance cores of a hybrid processor |
+| `RAVANA_FAST_CORES` | 0 to 3 | 2 | From 1 up, the thread serving the submission line keeps to the performance cores of a hybrid processor; from 2 up, the write watch's helper threads too |
 
 **Descriptors**
 
@@ -790,6 +790,9 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_SPLIT_WAITS` | `0` | on | A submission's lists are split at their memory waits. `0` drops the waits |
 | `RAVANA_CUT_WAITS` | `0` | on | Lists are cut into parts at their memory waits. `0` drops the waits |
 | `RAVANA_WAIT_FORCE` | `0` | on | At each present, queue waits that nothing has met are passed, as waits are not kept across frames. `0` keeps them, which can stall the picture |
+| `RAVANA_SUBMIT_LINE` | `0` | on | The game's queues put their submissions, signals, waits and presents into one line, which a thread of Ravana's works through in order, so the game's threads never stand behind a wait or a card's run. `0` has the game's threads run their work themselves, holding a queue's work behind its waits |
+| `RAVANA_SUBMIT_DEPTH` | a number, 1 or more | 64 | How many submissions may stand in the line when a submission returns. Past it the game's thread waits for room, unless everything in the line stands at a wait |
+| `RAVANA_SUBMIT_FRAMES` | a number | 1 | How many presents may stand in the line when a present returns: with 1 the frame before must have been shown, with 0 this one too |
 | `RAVANA_WAIT_ASK` | `1` | off | A list's wait on memory that is not committed counts as met, asking Windows each time. For a list that waits on memory the game has freed |
 
 **Streaming**
