@@ -13,7 +13,18 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
 
+use crate::vm::{self, Placement};
 use crate::{SysError, SysResult};
+
+/// Where views of Ravana's own go: from 2^41 up, above the 40-bit range
+/// the title's memory and the upload memory its programs read by address
+/// must share, which a view of a whole section anywhere would crowd.
+const OWN_VIEWS: Placement = Placement {
+    lowest: 1 << 41,
+    highest: 0,
+    alignment: 0,
+    top_down: false,
+};
 
 /// A committed section backed by the page file.
 #[derive(Debug)]
@@ -105,28 +116,31 @@ impl Section {
         self.handle
     }
 
-    /// Maps the whole section read-write.
+    /// Maps the whole section read-write, above the title's 40-bit range
+    /// where Windows can, anywhere else when it cannot.
     ///
     /// # Errors
     ///
     /// Returns an error when Windows cannot map the view.
     pub fn map(&self) -> SysResult<View> {
-        let address = unsafe { MapViewOfFile(self.handle, FILE_MAP_ALL_ACCESS, 0, 0, self.size) };
-        let base = NonNull::new(address.Value.cast::<u8>())
-            .ok_or_else(|| SysError::new("MapViewOfFile", windows::core::Error::from_thread()))?;
-        Ok(View {
-            base,
-            size: self.size,
-        })
+        self.map_part(0, self.size)
     }
 
     /// Maps `size` bytes of the section from byte `offset` read-write,
-    /// anywhere.
+    /// above the title's 40-bit range where Windows can, anywhere else
+    /// when it cannot.
     ///
     /// # Errors
     ///
     /// Returns an error when Windows cannot map the view.
     pub fn map_part(&self, offset: u64, size: usize) -> SysResult<View> {
+        if let Ok(address) = vm::map_read_write(self.handle, offset, size, OWN_VIEWS) {
+            let base = NonNull::new(std::ptr::with_exposed_provenance_mut::<u8>(address))
+                .ok_or_else(|| {
+                    SysError::new("MapViewOfFile3", windows::core::Error::from_thread())
+                })?;
+            return Ok(View { base, size });
+        }
         let high = u32::try_from(offset >> 32).unwrap_or(u32::MAX);
         let low = u32::try_from(offset & 0xFFFF_FFFF).unwrap_or(u32::MAX);
         let address = unsafe { MapViewOfFile(self.handle, FILE_MAP_ALL_ACCESS, high, low, size) };
@@ -247,6 +261,21 @@ mod tests {
         assert!(second.read(0x2000, &mut out));
         assert_eq!(&out, b"seen");
         assert!(!crate::vm::readable(second.as_ptr() as usize + 0x3000, 1));
+    }
+
+    /// Views of Ravana's own lie above the title's 40-bit range, whole and
+    /// in part, and show the section's bytes.
+    #[test]
+    fn own_views_lie_above_the_titles_range() {
+        let section = Section::new(4 << 16).unwrap();
+        let whole = section.map().unwrap();
+        let part = section.map_part(1 << 16, 1 << 16).unwrap();
+        assert!(whole.as_ptr().addr() >= 1 << 41);
+        assert!(part.as_ptr().addr() >= 1 << 41);
+        assert!(whole.write((1 << 16) + 4, b"high"));
+        let mut out = [0_u8; 4];
+        assert!(part.read(4, &mut out));
+        assert_eq!(&out, b"high");
     }
 
     /// A duplicate names the same memory and outlives the original.
