@@ -22,11 +22,11 @@ use crate::prepare::prepare;
 const SAVED: u32 = 30;
 
 /// The VGPR a section works in.
-const WORK: u32 = 16;
+pub(super) const WORK: u32 = 16;
 
 /// The VGPR a section's permlane reads into, or its own masked value is
 /// kept in.
-const ACROSS: u32 = 17;
+pub(super) const ACROSS: u32 = 17;
 
 /// The SGPR the upper half's value is read into.
 const UPPER: u32 = 32;
@@ -55,7 +55,7 @@ fn eights(source: u32, selects: [u32; 8]) -> u32 {
 
 /// The DPP dword of source `source` with control `ctrl`, with bound control
 /// where `bound`, every row and bank writing.
-const fn rows(source: u32, ctrl: u32, bound: bool) -> u32 {
+pub(super) const fn rows(source: u32, ctrl: u32, bound: bool) -> u32 {
     source | (ctrl << 8) | ((bound as u32) << 19) | (0xF << 24) | (0xF << 28)
 }
 

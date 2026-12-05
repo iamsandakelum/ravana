@@ -284,6 +284,7 @@ fn laddered(
         options: &options,
         digest: [0; 16],
         accc_only: false,
+        modes: LowerModes::default(),
     }
     .run(&prepared)
 }
@@ -370,15 +371,7 @@ fn widens_a_wave_or_in_a_branch() {
                 .any(|op| op.machine.name() == "s_and_saveexec_b64")
         })
         .unwrap();
-    let regions = Regions::of(
-        program,
-        &prepared.lanes,
-        Variant {
-            group: false,
-            pairs: false,
-        },
-    )
-    .unwrap();
+    let regions = Regions::of(program, &prepared.lanes, Variant::default()).unwrap();
     assert_eq!(regions.around(&lowered.needs, &prepared.lanes), [branching]);
     let ladder = LadderSwitches {
         local: WaveLocal::Off,
@@ -596,8 +589,8 @@ fn loops_each_console_wave_goes_round_its_own_times() {
         })
         .unwrap();
     let variant = Variant {
-        group: false,
         pairs: true,
+        ..Variant::default()
     };
     let regions = Regions::of(&prepared.program, &prepared.lanes, variant).unwrap();
     assert_eq!(regions.around(&first.needs, &prepared.lanes), [latch]);

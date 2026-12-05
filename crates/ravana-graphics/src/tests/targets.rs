@@ -1050,7 +1050,6 @@ const fn wide_rows(format: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
 /// into it first, and the depth copy read back holds what was written.
 #[test]
 fn depth_twins_keep_in_step() {
-    use crate::resource::copies::DEPTH_BEHIND;
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1082,9 +1081,8 @@ fn depth_twins_keep_in_step() {
         wide_rows(41),
         true,
     );
-    assert_ne!(copy.behind() & DEPTH_BEHIND, 0);
+    list.twins_written();
     list.want(&copy, 0x800);
-    assert_eq!(copy.behind() & DEPTH_BEHIND, 0);
     let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
     copy_rows(
         &list,
@@ -1159,13 +1157,12 @@ fn read_rows(
 /// 32-bit float depth texture with 8-bit stencil shaders also write gets
 /// an 8-bit twin of its stencil plane, a 32-bit float twin of its depth
 /// plane and a buffer between; what a list writes into both twins leaves
-/// the depth side behind, the list's next use of the depth side copies the
-/// stencil twin into the stencil plane through the buffer at once, the
-/// list's close draws the depth plane from its twin, and the two planes
-/// read back hold what was written, bit for bit.
+/// the depth side behind, the list's next use of the depth side gives
+/// both back at once, the stencil twin through the buffer and the depth
+/// plane's twin by a copy, and the two planes read back hold what was
+/// written, bit for bit.
 #[test]
 fn depth_stencil_twins_keep_in_step() {
-    use crate::resource::copies::DEPTH_BEHIND;
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1216,9 +1213,8 @@ fn depth_stencil_twins_keep_in_step() {
         stencil_rows,
         true,
     );
-    assert_ne!(copy.behind() & DEPTH_BEHIND, 0);
+    list.twins_written();
     list.want(&copy, 0x800);
-    assert_eq!(copy.behind() & DEPTH_BEHIND, 0);
     list.hold(staging);
     run_alone(host, list);
     let mut list = HostList::fresh(host).unwrap();

@@ -571,8 +571,8 @@ fn dropped(why: Why) {
 /// Binds `made` for `call` on `pc`, of `host`'s device, from the list's
 /// draw `state` and title `heaps`: the binder's root arguments and, for a
 /// draw, its buffers, `indexed` or not, the dispatch threads word holding
-/// `threads` and the folded dispatch's `fold`; false when the binder
-/// refuses the call.
+/// `threads` and the folded dispatch's `fold`, the twins its views write
+/// then noted written; false when the binder refuses the call.
 fn bind_call(
     host: &Host,
     pc: &mut HostList,
@@ -618,9 +618,13 @@ fn bind_call(
         list: pc,
         title: heaps,
     };
-    binder::bind(made, &inputs, (&mut card, &words), &mut recorder)
+    let bound = binder::bind(made, &inputs, (&mut card, &words), &mut recorder)
         && (call != Call::Draw
-            || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder))
+            || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder));
+    if bound {
+        card.list.twins_written();
+    }
+    bound
 }
 
 /// The host pipeline of `pipeline` for a call, and whether it is the
