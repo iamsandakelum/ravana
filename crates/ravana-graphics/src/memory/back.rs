@@ -24,7 +24,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Number, Rule};
-use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12GraphicsCommandList};
 
 use super::card::Ranges;
 use super::compare::{self, Pass};
@@ -252,17 +252,16 @@ fn speak(_frames: u64, _long: bool) {
 /// range as offsets of it.
 pub type Declared = (Arc<Copy>, u64, u64);
 
-/// The most pairs of results buffers kept for compares to come.
+/// The most results buffers kept for compares to come.
 const SPARE_RESULTS: usize = 8;
 
 /// The buffers the compares and the fetch use.
 #[derive(Debug, Default)]
 struct Area {
-    /// Pairs of results buffers, the card's and its read-back twin, kept
-    /// for compares to come; a submission's compare holds a pair of its
-    /// own until its results are read, as with flights the next one's may
-    /// run before.
-    spare: Vec<(Buffer, Buffer)>,
+    /// Results buffers kept for compares to come; a submission's compare
+    /// holds one of its own until its results are read, as with flights the
+    /// next one's may run before.
+    spare: Vec<Buffer>,
     /// Where fetched pieces come down; only the landing reads it.
     fetch: Option<Buffer>,
 }
@@ -333,8 +332,8 @@ pub struct Plan {
     /// with the bytes it held before the lists.
     snapshots: Vec<(Arc<Copy>, u64, Vec<u8>)>,
     /// The lists put on the queue around the submission's, the sends and
-    /// the hashing anew ahead of them, the compare and the copy of its
-    /// results after them, kept until the card has run them.
+    /// the hashing anew ahead of them and the compare in the call of its
+    /// last lists, kept until the card has run them.
     ahead: Vec<HostList>,
     /// The compare's passes queued after the lists: each copy, its run of
     /// pieces and the first result word; empty when none was queued.
@@ -345,9 +344,9 @@ pub struct Plan {
     /// past the results' room or with no compare at all, each fetched
     /// whole after the lists.
     uncompared: Vec<(Arc<Copy>, u64)>,
-    /// The pair of results buffers the compare fills, held until its
-    /// results are read after the lists.
-    results: Option<(Buffer, Buffer)>,
+    /// The results buffer the compare fills, held until its results are
+    /// read after the lists.
+    results: Option<Buffer>,
     /// The last send put on the queue before the lists, which a fetch after
     /// them ran behind.
     behind: u64,
@@ -392,6 +391,15 @@ impl Plan {
 /// waiting for it, ahead of what is run after it: the list, kept until the
 /// card has run it; none when no list could be had.
 fn queue_on_card(host: &Host, record: impl FnOnce(&HostList)) -> Option<HostList> {
+    let list = closed_on_card(host, record)?;
+    host.queue_lists(&[list.command_list()]);
+    Some(list)
+}
+
+/// Records `record` on a fresh PC list and closes it, for the caller to
+/// put on the queue: the list, kept until the card has run it; none when
+/// no list could be had.
+fn closed_on_card(host: &Host, record: impl FnOnce(&HostList)) -> Option<HostList> {
     let Ok(mut list) = HostList::fresh(host) else {
         tracing::warn!(target: "d3d12", "no PC list for the copies' work on the card");
         return None;
@@ -402,7 +410,6 @@ fn queue_on_card(host: &Host, record: impl FnOnce(&HostList)) -> Option<HostList
             "the copies' work on the card was refused: {error}"
         ));
     }
-    host.queue_lists(&[list.command_list()]);
     Some(list)
 }
 
@@ -670,9 +677,11 @@ fn fetch_area(host: &Host, fetch: u64) -> Option<Buffer> {
     area.fetch.clone()
 }
 
-/// A pair of results buffers for a compare, the card's and its read-back
-/// twin: one kept, or made; none when they cannot be made.
-fn results_pair(host: &Host) -> Option<(Buffer, Buffer)> {
+/// A results buffer for a compare, in the PC's memory, which the compare
+/// writes and the processor reads once the card has run it, as the spec's
+/// compare writes its flags: one kept, or made; none when it cannot be
+/// made.
+fn results_buffer(host: &Host) -> Option<Buffer> {
     let kept = AREA
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -681,32 +690,31 @@ fn results_pair(host: &Host) -> Option<(Buffer, Buffer)> {
     if kept.is_some() {
         return kept;
     }
-    Some((
-        factory::make(host, Kind::Unordered, RESULTS)?,
-        factory::make(host, Kind::ReadBack, RESULTS)?,
-    ))
+    factory::make(host, Kind::Shared, RESULTS)
 }
 
-/// Keeps `pair` for a compare to come, at most [`SPARE_RESULTS`] kept.
-fn keep_results_pair(pair: (Buffer, Buffer)) {
+/// Keeps `results` for a compare to come, at most [`SPARE_RESULTS`] kept.
+fn keep_results(results: Buffer) {
     let mut area = AREA.lock().unwrap_or_else(PoisonError::into_inner);
     if area.spare.len() < SPARE_RESULTS {
-        area.spare.push(pair);
+        area.spare.push(results);
     }
 }
 
-/// Puts on the queue, right after a submission's lists, the compare on
-/// the card of the ranges they declared with card sides, storing the
-/// hashes it finds for a flight unless `RAVANA_COMPARE_STORES=0`, and the
-/// copy of its results to where the processor reads them, spec 01 3.8
-/// step 13: each a list in a call of its own, not waited for, which the
-/// plan keeps with the passes. The pieces no pass compares, of a copy
-/// whose hashes could not be had, past the results' room, or all of them
-/// when there is no compare, are fetched whole after the lists instead,
-/// as the spec's fetch takes every piece of a range not compared.
-pub fn queue_compare(host: &Host, plan: &mut Plan) {
+/// The compare on the card of the ranges a submission's lists declared
+/// with card sides, storing the hashes it finds for a flight unless
+/// `RAVANA_COMPARE_STORES=0`, its flags written straight into a buffer
+/// the processor reads, spec 01 3.8 step 13: a list behind every
+/// unordered write before it, which the plan keeps with the passes, for
+/// the caller to put on the queue in the same call as the submission's
+/// last lists, as the spec sends its compare with them. The pieces no pass
+/// compares, of a copy whose hashes could not be had, past the results'
+/// room, or all of them when there is no compare, are fetched whole after
+/// the lists instead, as the spec's fetch takes every piece of a range not
+/// compared.
+pub fn compare_list(host: &Host, plan: &mut Plan) -> Option<ID3D12CommandList> {
     if plan.declared.is_empty() {
-        return;
+        return None;
     }
     let mut passes: Vec<(Arc<Copy>, (u64, u64), u64)> = Vec::new();
     let mut words = 0_u64;
@@ -722,15 +730,17 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
             words += run.1;
         }
     }
-    let ready = compare::kit(host).and_then(|kit| Some((kit, results_pair(host)?)));
-    let Some((kit, (results, back))) = ready else {
+    let ready = compare::kit(host).and_then(|kit| Some((kit, results_buffer(host)?)));
+    let Some((kit, results)) = ready else {
         for (copy, run, _) in &passes {
             plan.uncompared.extend(whole_run(copy, *run));
         }
-        return;
+        return None;
     };
     let mode = after_mode();
-    let compared = queue_on_card(host, |list| {
+    let compared = closed_on_card(host, |list| {
+        let barrier = [crate::draw::clamp::all_written()];
+        unsafe { list.list().ResourceBarrier(&barrier) };
         for (copy, run, word) in &passes {
             let (Some(card), Some(hashes)) = (copy.card(), copy.hash_buffer_made()) else {
                 continue;
@@ -740,20 +750,18 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
         }
     });
     let Some(compared) = compared else {
-        keep_results_pair((results, back));
+        keep_results(results);
         for (copy, run, _) in &passes {
             plan.uncompared.extend(whole_run(copy, *run));
         }
-        return;
+        return None;
     };
+    let command = compared.command_list();
     plan.ahead.push(compared);
-    plan.ahead.extend(queue_on_card(host, |list| unsafe {
-        list.list()
-            .CopyBufferRegion(&back.resource, 0, &results.resource, 0, words * 4);
-    }));
     plan.passes = passes;
     plan.words = words;
-    plan.results = Some((results, back));
+    plan.results = Some(results);
+    command
 }
 
 /// Each piece of `run`, a first piece and a count, of `copy`.
@@ -814,13 +822,13 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
             list.recycle();
         }
         held.extend(snapshots);
-        if let Some((card_results, back)) = results {
+        if let Some(results) = results {
             if !passes.is_empty() {
-                let flagged = flags(&passes, words, &back);
+                let flagged = flags(&passes, words, &results);
                 pieces_flagged += flagged.len() as u64;
                 cut_to_declared(&flagged, &declared, &mut cut);
             }
-            keep_results_pair((card_results, back));
+            keep_results(results);
         }
         if !uncompared.is_empty() {
             pieces_flagged += uncompared.len() as u64;
