@@ -247,7 +247,7 @@ impl LineWork for LineJob {
             Work::Signal { fence: held, value } => unsafe { fence::set(held.at(), value) },
             Work::Map(mapping) => mapping.map(),
             Work::Present(given) => {
-                crate::list::flights::drain();
+                crate::list::flights::settle_for_present();
                 super::show(&given);
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }

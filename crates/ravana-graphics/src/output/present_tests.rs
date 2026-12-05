@@ -170,8 +170,33 @@ fn presents_into_the_window() {
     assert!(present::show(&bytes));
     assert_eq!(present::chain(), Some((80, 60, 28)));
     shows_presents_through_copies();
+    sends_presents_without_a_wait_at_stage_three(host, &bytes);
     let handle = HWND(std::ptr::with_exposed_provenance_mut(shown));
     unsafe { DestroyWindow(handle) }.unwrap();
+}
+
+/// Spec 03 3.9 stage 3 on the card, once the logo is over: five presents
+/// of `bytes` go to the card without a wait, from a ring of at most three
+/// lists, each behind a value of the submit fence the card reaches; below
+/// stage 3 the ring is left as it was.
+fn sends_presents_without_a_wait_at_stage_three(host: &Host, bytes: &Picture) {
+    let looking = Instant::now();
+    while present::logo_found().is_some() && looking.elapsed() < Duration::from_secs(10) {
+        assert!(present::show(bytes));
+    }
+    assert_eq!(present::logo_found(), None, "the logo is over");
+    crate::list::flights::force_stage(3);
+    for _ in 0..5 {
+        assert!(present::show(bytes));
+    }
+    crate::list::flights::force(false);
+    let sent = present::ahead_values();
+    assert!(!sent.is_empty() && sent.len() <= 3, "{sent:?}");
+    assert!(sent.iter().all(|&value| value > 0), "{sent:?}");
+    assert!(present::show(bytes));
+    assert_eq!(present::ahead_values(), sent);
+    host.run_now(&[]).unwrap();
+    assert!(sent.iter().all(|&value| value <= host.finished()));
 }
 
 /// A title texture of `size` in `format` with `flags`, made at title

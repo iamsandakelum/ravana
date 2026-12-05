@@ -461,6 +461,11 @@ pub fn now_ms() -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Whether the sweep's turn has come: a second since the last.
+pub fn sweep_due() -> bool {
+    now_ms() >= LAST.load(Ordering::Relaxed).saturating_add(EVERY_MS)
+}
+
 /// The line copies are kept under for `budget` bytes: with
 /// `RAVANA_TEXTURE_ROOM_PERCENT` that share of it, 50 to 97; otherwise the
 /// budget less the larger of 768 MiB and a twentieth, never under nine

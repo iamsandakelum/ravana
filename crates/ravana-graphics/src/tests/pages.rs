@@ -249,6 +249,36 @@ impl crate::list::flights::Lands for Nothing {
     fn land(self: Box<Self>, _host: &crate::host::Host) {}
 }
 
+/// On the card, spec 03 3.9 point 1 at stage 3: with a flight held on
+/// the card behind a fence the test signals, a present's wait returns at
+/// once and leaves it in the air, where at stage 2 the present would wait
+/// for it; once the fence is signalled it lands.
+#[test]
+fn presents_wait_for_no_flight_at_stage_three() {
+    use crate::list::flights;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let blocker: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+    let value = host.signal_next().unwrap();
+    flights::force_stage(3);
+    flights::fly(value, &[], 1, Box::new(Nothing));
+    let waited = flights::settle_for_present();
+    let flying = !flights::idle();
+    unsafe { blocker.Signal(1) }.unwrap();
+    flights::drain();
+    flights::force(false);
+    assert!(!waited, "the present waited for nothing");
+    assert!(flying, "the flight stayed in the air");
+    assert!(flights::idle());
+}
+
 /// On the card, spec 03 3.9 with flights on: mappings over memory a flight
 /// in the air may write wait until it has landed, as its writes are for
 /// the pages mapped there before; held on the card behind a fence the test
