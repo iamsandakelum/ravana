@@ -814,6 +814,37 @@ fn urgent_and_given_up_uploads() {
     drop(memory);
 }
 
+/// The title memory an upload reads, which flights in the air must not
+/// be writing: from the texture's start, every byte of its layout for a
+/// copy holding all its levels; none without a console layout.
+#[test]
+fn uploads_name_the_memory_they_read() {
+    use crate::resource::copies::upload_span;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = placed_square(0);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, texture.expose_provenance()) });
+    let mut upload = list.uploads()[0].clone();
+    drop(list);
+    let size = formats::layout(&upload.description).unwrap().size;
+    assert_eq!(
+        upload_span(&upload),
+        Some((upload.address, upload.address + size))
+    );
+    upload.description.layout = 0x200;
+    assert_eq!(upload_span(&upload), None);
+    drop(upload);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
+    assert_eq!(unsafe { release(texture) }, 0);
+    drop(memory);
+}
+
 /// On the card, spec 07 3.4: a texture laid out in a pipe or bank mode,
 /// here 64 KiB blocks in the render order with the pipes' XOR, is not
 /// uploaded from title memory, whose bytes there are those of a target

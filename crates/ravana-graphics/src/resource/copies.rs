@@ -1672,11 +1672,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         return None;
     }
     let base = copy.base();
-    let held = match texture.planes.first() {
-        Some(plane) if base > 0 => plane.offset + plane.layout.bytes_from(base),
-        _ => texture.size,
-    };
-    let size = usize::try_from(held.min(texture.size)).ok()?;
+    let size = usize::try_from(held_bytes(&texture, base)).ok()?;
     let from = usize::try_from(upload.address).ok()?;
     let (stamp, watched) = due(copy, from, from.checked_add(size)?)?;
     let frame = crate::queue::presenting().then(crate::queue::presents);
@@ -1737,6 +1733,36 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         stamp,
         digest,
     })
+}
+
+/// The bytes from a texture's start that a copy holding the levels of
+/// `texture` from `base` on reads, spec 07 3.5: all of them from level 0,
+/// else to the end of its first plane's levels from `base`.
+fn held_bytes(texture: &Texture, base: u32) -> u64 {
+    let held = match texture.planes.first() {
+        Some(plane) if base > 0 => plane.offset + plane.layout.bytes_from(base),
+        _ => texture.size,
+    };
+    held.min(texture.size)
+}
+
+/// The title memory `upload` reads: from the texture's start, the bytes
+/// the levels its copy holds take; none without a console layout.
+pub fn upload_span(upload: &Upload) -> Option<(u64, u64)> {
+    let texture = layout(&upload.description)?;
+    let held = held_bytes(&texture, upload.copy.base());
+    Some((upload.address, upload.address.saturating_add(held)))
+}
+
+/// The title memory the uploads left for a later submission read, as
+/// [`upload_span`] gives it, without taking them.
+pub fn carried_spans() -> Vec<(u64, u64)> {
+    CARRIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(upload_span)
+        .collect()
 }
 
 /// Records into `list` the upload `staged` into `copy`: the copy moved

@@ -238,15 +238,16 @@ impl Run {
 
     /// The title memory its lists read or write at submission, or whose
     /// bytes their shaders' writes are compared with, spec 03 3.9 point 2:
-    /// what their steps copy, fill or expand, and what their shaders are
-    /// declared to write into copies without a card side, which take a
-    /// snapshot at submission that a flight's shaders writing the same
-    /// bytes would leave stale. Refreshes are left out: they leave alone
-    /// what flights may write (spec 01 3.9 step 3), and are looked at after
-    /// the submission's question to the write log instead; so are writes
-    /// declared into copies with a card side, whose compare on the card
-    /// flags only what changed since the compare before it, however many
-    /// flights write the same bytes.
+    /// what their steps copy, fill or expand, the textures their lead-ins
+    /// upload, theirs and those carried from submissions before, and what
+    /// their shaders are declared to write into copies without a card
+    /// side, which take a snapshot at submission that a flight's shaders
+    /// writing the same bytes would leave stale. Refreshes are left out:
+    /// they leave alone what flights may write (spec 01 3.9 step 3), and
+    /// are looked at after the submission's question to the write log
+    /// instead; so are writes declared into copies with a card side, whose
+    /// compare on the card flags only what changed since the compare
+    /// before it, however many flights write the same bytes.
     fn reach(&self) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
         for side in &self.sides {
@@ -268,8 +269,10 @@ impl Run {
                     }
                 }
             }
+            out.extend(side.host.uploads().iter().filter_map(copies::upload_span));
             out.extend(snapshotted_by(&side.host));
         }
+        out.extend(copies::carried_spans());
         out
     }
 }
