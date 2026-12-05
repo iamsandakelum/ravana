@@ -10,7 +10,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12CommandList, ID3D12DeviceChild, ID3D12GraphicsCommandList,
@@ -22,6 +22,7 @@ use windows::core::{GUID, Interface};
 use super::host::{Deferred, HostList};
 use super::record::{self, Recorded};
 use super::state::DrawState;
+use super::thin::Stream;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, S_OK};
@@ -99,6 +100,8 @@ pub struct List {
     prefix: UnsafeCell<[u8; PREFIX]>,
     /// Ravana's fields.
     state: Mutex<ListState>,
+    /// Its calls written down and not applied yet, `RAVANA_THIN`.
+    thin: Arc<Stream>,
 }
 
 unsafe impl Sync for List {}
@@ -183,12 +186,25 @@ impl List {
                 heaps: [0; 2],
                 state: DrawState::default(),
             }),
+            thin: Arc::default(),
         }
     }
 
     /// Ravana's fields, locked.
     pub fn lock(&self) -> MutexGuard<'_, ListState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Its stream of calls written down, `RAVANA_THIN`.
+    pub fn stream(&self) -> &Arc<Stream> {
+        &self.thin
+    }
+}
+
+impl Drop for List {
+    /// Waits until its calls written down are applied, as they name it.
+    fn drop(&mut self) {
+        self.thin.settle();
     }
 }
 
@@ -210,14 +226,16 @@ pub unsafe extern "system" fn get_type(this: *mut c_void) -> u32 {
     unsafe { state::<List>(this) }.kind
 }
 
-/// `Close`: the PC list, when there is one, is closed; a command recorded
-/// into it that the driver refuses is fatal to the run.
+/// `Close`: once its calls written down are applied, the PC list, when
+/// there is one, is closed; a command recorded into it that the driver
+/// refuses is fatal to the run.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
     let list = unsafe { state::<List>(this) };
+    list.thin.settle();
     let mut fields = list.lock();
     if let Some(host) = fields.host.as_mut() {
         host.title_call();
@@ -231,7 +249,8 @@ pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
 }
 
 /// `Reset(allocator, pipeline)` and `ResetX(allocator, pipeline, flags)`:
-/// no allocator is invalid; otherwise the list's upload memory is given
+/// no allocator is invalid; otherwise, once its calls written down are
+/// applied, the list's upload memory is given
 /// back, its parts, waits and the state it set dropped, `pipeline` bound
 /// as it starts, and its PC list reset, a failure of which is fatal to
 /// the run, and given the scissor PC lists start without. The reset is counted as
@@ -251,6 +270,7 @@ pub unsafe extern "system" fn reset(
         return E_INVALIDARG;
     }
     let list = unsafe { state::<List>(this) };
+    list.thin.settle();
     let mut fields = list.lock();
     for blocks in fields.uploads.drain(..) {
         upload::give_back(blocks);
