@@ -17,6 +17,12 @@ static MARK_LATER: AtomicU64 = AtomicU64::new(0);
 /// A test's fence.
 type Fence = Arc<AtomicU64>;
 
+/// The start of the name of a group that takes its time taking along.
+const LAGGING: &str = "lagging";
+
+/// How long such a group takes to take along what follows it.
+const TAKING: Duration = Duration::from_millis(150);
+
 /// What a test's work did: names in the order they ran, the marks
 /// submissions were told, and the waits passed by force.
 #[derive(Debug, Default)]
@@ -113,6 +119,9 @@ impl LineWork for Fake {
         let Self::Group(names, signals, _, _) = self else {
             return Err(next);
         };
+        if names.iter().any(|name| name.starts_with(LAGGING)) {
+            std::thread::sleep(TAKING);
+        }
         match next {
             Self::Wait(fence, value, record) => {
                 let signalled = signals
@@ -439,4 +448,29 @@ fn the_serving_thread() {
     fence.store(5, Ordering::Release);
     within_a_second(|| record.ran().len() == 6);
     assert_eq!(record.ran()[5], "after the wait");
+}
+
+/// A group taking its time to take along what follows it does so with the
+/// line's lock let go: work put on another queue meanwhile goes in at once,
+/// and the group still runs with what it took.
+#[test]
+fn taking_along_lets_the_line_be_put_to() {
+    let (line, record, _) = parts();
+    line.put(
+        1,
+        vec![group("lagging-a", &record), group("lagging-b", &record)],
+    );
+    let line = Arc::new(line);
+    let serving = {
+        let line = Arc::clone(&line);
+        std::thread::spawn(move || look(&line))
+    };
+    std::thread::sleep(Duration::from_millis(40));
+    let began = Instant::now();
+    line.put(2, vec![group("free", &record)]);
+    let waited = began.elapsed();
+    assert!(serving.join().is_ok());
+    assert!(waited < TAKING / 2, "the put waited {waited:?}");
+    look(&line);
+    assert_eq!(record.ran(), ["lagging-a+lagging-b", "free"]);
 }
