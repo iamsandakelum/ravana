@@ -55,16 +55,7 @@ impl Attempt<'_> {
         let limit = self.host_word(HostWord::DispatchThreads, 0, width);
         let int = self.out.types.int;
         let entry = self.out.entry;
-        let group = {
-            let function = self
-                .out
-                .module
-                .operation(Operation::GroupId, int, int, &[int]);
-            let zero = self.int(0);
-            self.out
-                .module
-                .call_operation(entry, function, Operation::GroupId, &[zero])
-        };
+        let group = self.group_id(0);
         let thread = if self.console_lanes {
             self.console_thread(0)
         } else {

@@ -74,6 +74,11 @@ pub struct LowerSwitches {
     /// 64 runs takes the host wave's own first lane, rather than being
     /// refused.
     pub firstlane_own: bool,
+    /// Whether a compute program that reads its group's id works it out
+    /// from a dispatch the host folded past 65,535 groups along X, through
+    /// the host word holding the groups asked for, and leaves the groups
+    /// past them.
+    pub fold_groups: bool,
 }
 
 impl Default for LowerSwitches {
@@ -89,6 +94,7 @@ impl Default for LowerSwitches {
             group_sync: GroupSync::DEFAULT,
             loop_atomics: true,
             firstlane_own: false,
+            fold_groups: false,
         }
     }
 }

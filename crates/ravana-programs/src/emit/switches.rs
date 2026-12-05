@@ -111,8 +111,9 @@ impl LoopLimit {
 /// `RAVANA_MESH_OUTPUT_STRICT` on at any value; `RAVANA_F16_NEAREST`,
 /// `RAVANA_EARLY_DEPTH`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN` on
 /// at `1`; `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops
-/// fenced unless `RAVANA_LDS_LOOP_ATOMICS` is `0`. The loop limit keeps
-/// its default, as only a diagnostics build reads it.
+/// fenced unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; group ids taken from
+/// folded dispatches unless `RAVANA_INDIRECT_FOLD` is `0`. The loop limit
+/// keeps its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     LowerSwitches {
@@ -125,6 +126,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         group_sync: GroupSync::parse(read("RAVANA_GROUP_SYNC").as_deref()),
         loop_atomics: read("RAVANA_LDS_LOOP_ATOMICS").as_deref() != Some("0"),
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
+        fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         ..LowerSwitches::default()
     }
 }

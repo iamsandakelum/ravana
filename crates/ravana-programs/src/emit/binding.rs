@@ -114,11 +114,15 @@ pub enum HostWord {
     TableAddressLow,
     /// The high 32 bits of that address.
     TableAddressHigh,
+    /// The groups along X a dispatch asked for when the host folded it
+    /// into rows of 65,535 groups, the card's most along an axis; 0 for a
+    /// dispatch the host did not fold.
+    DispatchFold,
 }
 
 impl HostWord {
     /// Every host word, by code.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::CopiesBase,
         Self::ViewAddressLow,
         Self::ViewAddressHigh,
@@ -128,6 +132,7 @@ impl HostWord {
         Self::DispatchThreads,
         Self::TableAddressLow,
         Self::TableAddressHigh,
+        Self::DispatchFold,
     ];
 
     /// Its code.

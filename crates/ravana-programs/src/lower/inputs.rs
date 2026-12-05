@@ -104,9 +104,7 @@ impl Attempt<'_> {
             Meaning::ThreadId(component) => {
                 Form::Number(self.system(Operation::ThreadIdInGroup, Some(component)))
             }
-            Meaning::GroupId(component) => {
-                Form::Number(self.system(Operation::GroupId, Some(component)))
-            }
+            Meaning::GroupId(component) => Form::Number(self.group_id(component)),
             Meaning::WaveIndex => {
                 let flat = if self.console_lanes {
                     self.console_number()

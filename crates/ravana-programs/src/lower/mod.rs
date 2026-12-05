@@ -49,6 +49,9 @@ mod float_tests;
 mod flow;
 #[cfg(test)]
 mod flow_tests;
+mod fold;
+#[cfg(test)]
+mod fold_tests;
 mod format;
 #[cfg(test)]
 mod format_tests;
