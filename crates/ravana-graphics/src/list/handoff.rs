@@ -465,6 +465,16 @@ impl super::flights::Lands for Landing {
         self.land_parts(host);
         super::flights::levels_due();
     }
+
+    /// The writes its lists deferred, in the order they ran, as its landing
+    /// does them.
+    fn values(&self) -> Vec<super::host::Deferred> {
+        self.order
+            .iter()
+            .filter_map(|&index| self.sides.get(index))
+            .flat_map(|side| side.host.deferred().iter().copied())
+            .collect()
+    }
 }
 
 impl Landing {

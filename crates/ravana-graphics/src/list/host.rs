@@ -297,6 +297,11 @@ impl HostList {
         self.deferred.push(write);
     }
 
+    /// The writes deferred until the list has run, in order.
+    pub fn deferred(&self) -> &[Deferred] {
+        &self.deferred
+    }
+
     /// Keeps `heap`, which its commands bind, while the list may run, spec
     /// 05 3.26.2; once for each heap.
     pub fn keep_heap(&mut self, heap: &Arc<PcHeap>) {

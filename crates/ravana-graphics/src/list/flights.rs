@@ -18,9 +18,12 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 
+use super::host::Deferred;
+use super::wait::{ValueWait, compares};
 use crate::host::Host;
+use crate::queue::values::Written;
 
 /// The stage of flights, spec 03 3.9: `RAVANA_LATE_WAIT`, 1 for flights
 /// the relay lands, 2 for flights with the game's bytes merged under their
@@ -33,6 +36,10 @@ static LATE_WAIT: Number = Number::new("RAVANA_LATE_WAIT");
 /// to land, spec 03 3.7: `RAVANA_LATE_WAIT_LISTS`, 256 unless set, at
 /// least 1.
 static MOST_LISTS: Number = Number::new("RAVANA_LATE_WAIT_LISTS");
+
+/// Whether a wait for a value a flight in the air will write counts as
+/// met, spec 03 3.9: `RAVANA_MET_BY_FLIGHTS`, on unless 0.
+static MET_BY_FLIGHTS: Flag = Flag::new("RAVANA_MET_BY_FLIGHTS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -54,6 +61,12 @@ pub trait Lands: Send {
 
     /// Lands the rest once every plan of its batch is in title memory.
     fn land(self: Box<Self>, host: &Host);
+
+    /// The values its landing writes once its lists have run, in order;
+    /// none unless it says.
+    fn values(&self) -> Vec<Deferred> {
+        Vec::new()
+    }
 }
 
 /// What lands a flight once the card has run it.
@@ -62,9 +75,9 @@ pub type Land = Box<dyn Lands>;
 /// One thing in the landing line, in the order it came.
 enum Item {
     /// A submission on the card: the host fence's value signalled behind
-    /// it, what lands it, the title memory it may write and how many PC
-    /// lists it ran.
-    Flight(u64, Land, Vec<(u64, u64)>, usize),
+    /// it, what lands it, the title memory it may write, how many PC lists
+    /// it ran and the values its landing writes.
+    Flight(u64, Land, Vec<(u64, u64)>, usize, Vec<Deferred>),
     /// A title fence, by address, to set to a value behind the flights
     /// before it.
     Signal(usize, u64),
@@ -83,6 +96,8 @@ struct Line {
     lists: usize,
     /// How many times the relay has landed what it took, wrapping.
     landings: u64,
+    /// The values the flights being landed write, in order.
+    in_hand: Vec<Deferred>,
 }
 
 /// The line.
@@ -92,6 +107,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     written: Vec::new(),
     lists: 0,
     landings: 0,
+    in_hand: Vec::new(),
 });
 
 /// Why the line is waited for, spec 03 3.9's drain points, each counted a
@@ -181,9 +197,9 @@ thread_local! {
 }
 
 /// Since the last counts line: flights sent and landed, signals set
-/// behind flights, then the relay's microseconds landing and waiting for
-/// the card.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// behind flights, the relay's microseconds landing and waiting for the
+/// card, then waits found met by flights in the air.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Since the last counts line, by reason: waits for the line and their
 /// microseconds.
@@ -273,12 +289,18 @@ fn join(into: &mut Vec<(u64, u64)>, ranges: &[(u64, u64)]) {
 /// until it holds fewer, spec 03 3.7.
 pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     start();
+    let values = land.values();
     {
         let mut line = line();
         join(&mut line.written, written);
         line.lists += lists.max(1);
-        line.items
-            .push_back(Item::Flight(value, land, written.to_vec(), lists.max(1)));
+        line.items.push_back(Item::Flight(
+            value,
+            land,
+            written.to_vec(),
+            lists.max(1),
+            values,
+        ));
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     MOVED.notify_all();
@@ -387,11 +409,81 @@ pub fn idle() -> bool {
 /// line, or being landed, may write: overlaps it, a range that only meets
 /// another's end not touching it.
 pub fn touches(ranges: &[(u64, u64)]) -> bool {
-    let line = line();
+    touches_in(&line().written, ranges)
+}
+
+/// Whether any of `ranges` touches `written`, sorted and joined.
+fn touches_in(written: &[(u64, u64)], ranges: &[(u64, u64)]) -> bool {
     ranges.iter().any(|&(from, to)| {
-        let at = line.written.partition_point(|&(_, end)| end <= from);
-        from < to && line.written.get(at).is_some_and(|&(start, _)| start < to)
+        let at = written.partition_point(|&(_, end)| end <= from);
+        from < to && written.get(at).is_some_and(|&(start, _)| start < to)
     })
+}
+
+/// Whether the flights in the air meet `wait` once they have landed, spec
+/// 03 3.9, unless `RAVANA_MET_BY_FLIGHTS=0`: true when one writes the
+/// wait's place exactly, at least as wide, a value that meets it, the
+/// first such in order, counted; false when they cannot change its value;
+/// none when they may, unknown. A wait found met lets
+/// the work behind it go to the card behind the flight that meets it,
+/// which is the order the wait asks for.
+pub fn meets(wait: &ValueWait) -> Option<bool> {
+    if !MET_BY_FLIGHTS.on() {
+        return Some(false);
+    }
+    let line = line();
+    if line.items.is_empty() && line.in_hand.is_empty() {
+        return Some(false);
+    }
+    let queued = line.items.iter().flat_map(|item| match item {
+        Item::Flight(.., values) => values.as_slice(),
+        Item::Signal(..) => &[],
+    });
+    let found = met_in(&line.written, line.in_hand.iter().chain(queued), wait);
+    drop(line);
+    if found == Some(true) {
+        COUNTS[5].fetch_add(1, Ordering::Relaxed);
+    }
+    found
+}
+
+/// Whether `values`, written in order once flights have landed, meet
+/// `wait`, the flights' shaders writing `written`, spec 03 3.9: true at
+/// the first that writes the wait's place exactly, at least as wide, a
+/// value that meets it; none, unknown, when another overlaps the place or
+/// the shaders may write it; else false.
+fn met_in<'a>(
+    written: &[(u64, u64)],
+    values: impl Iterator<Item = &'a Deferred>,
+    wait: &ValueWait,
+) -> Option<bool> {
+    let width = if wait.wide { 8 } else { 4 };
+    let place = (wait.address, wait.address.saturating_add(width));
+    let mut unsure = touches_in(written, &[place]);
+    let low = |value: u64| {
+        if wait.wide {
+            value
+        } else {
+            value & u64::from(u32::MAX)
+        }
+    };
+    for write in values {
+        let from = u64::try_from(write.address).unwrap_or(u64::MAX);
+        let to = from.saturating_add(u64::try_from(write.bytes).unwrap_or(0));
+        if to <= place.0 || from >= place.1 {
+            continue;
+        }
+        let exact = from == place.0 && to >= place.1;
+        match write.written {
+            Written::Plain(value)
+                if exact && compares(low(value), wait.compare, low(wait.reference)) =>
+            {
+                return Some(true);
+            }
+            _ => unsure = true,
+        }
+    }
+    if unsure { None } else { Some(false) }
 }
 
 /// Notes that levels' slots are due to be made again; the submitting side
@@ -462,7 +554,16 @@ fn relay() {
                     break Err(value);
                 }
                 line.landing = true;
-                break Ok(line.items.drain(..ready).collect::<Vec<Item>>());
+                let taken = line.items.drain(..ready).collect::<Vec<Item>>();
+                line.in_hand = taken
+                    .iter()
+                    .flat_map(|item| match item {
+                        Item::Flight(.., values) => values.as_slice(),
+                        Item::Signal(..) => &[],
+                    })
+                    .copied()
+                    .collect();
+                break Ok(taken);
             }
         };
         let started = Instant::now();
@@ -535,10 +636,11 @@ fn land(host: &Host, mut items: Vec<Item>) {
         let mut line = line();
         line.landing = false;
         line.landings = line.landings.wrapping_add(1);
+        line.in_hand.clear();
         let mut written = Vec::new();
         let mut lists = 0;
         for item in &line.items {
-            if let Item::Flight(_, _, ranges, count) = item {
+            if let Item::Flight(_, _, ranges, count, _) = item {
                 join(&mut written, ranges);
                 lists += count;
             }
@@ -569,11 +671,11 @@ fn helper() {
 
 /// Says once a meter second, when anything flew, what the flights did a
 /// frame: sent, landed, waits for the line and their milliseconds, signals
-/// set behind flights, the waits by reason with their milliseconds, the
-/// relay's milliseconds landing and waiting for the card, and the merges
-/// under flights' writes.
+/// set behind flights, queue waits found met by flights, the waits by
+/// reason with their milliseconds, the relay's milliseconds landing and
+/// waiting for the card, and the merges under flights' writes.
 fn speak(frames: u64, _long: bool) {
-    let [sent, landed, behind, landing, idle] = COUNTS
+    let [sent, landed, behind, landing, idle, met] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let waits = WAITS.each_ref().map(|[count, micros]| {
@@ -609,7 +711,7 @@ fn speak(frames: u64, _long: bool) {
         per(alone),
         per(over)
     );
-    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), reasons, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
+    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
 }
 
 /// `count` a frame of `frames` frames.
@@ -625,9 +727,12 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::{Item, Lands, join, landable, stage_of};
+    use super::{Item, Lands, join, landable, met_in, stage_of};
     use crate::host::Host;
     use crate::list::handoff::{Turn, sweep_turn};
+    use crate::list::host::Deferred;
+    use crate::list::wait::ValueWait;
+    use crate::queue::values::Written;
 
     /// A flight's landing that does nothing, for the line's order alone.
     struct Nothing;
@@ -649,7 +754,7 @@ mod tests {
             .iter()
             .map(|&(kind, value)| {
                 if kind == 'F' {
-                    Item::Flight(value, Box::new(Nothing), Vec::new(), 1)
+                    Item::Flight(value, Box::new(Nothing), Vec::new(), 1, Vec::new())
                 } else {
                     Item::Signal(0, value)
                 }
@@ -699,6 +804,61 @@ mod tests {
         assert_eq!(sweep_turn(true, false, 1, false), Turn::Not);
         assert_eq!(sweep_turn(true, false, 3, true), Turn::Landed);
         assert_eq!(sweep_turn(true, false, 3, false), Turn::Not);
+    }
+
+    /// A write of `bytes` bytes of `written` at `address`.
+    fn write(address: usize, bytes: usize, written: Written) -> Deferred {
+        Deferred {
+            address,
+            bytes,
+            written,
+        }
+    }
+
+    /// A wait at `address` for a value equal to `reference`, 64 bits when
+    /// `wide`.
+    fn equal(address: u64, reference: u64, wide: bool) -> ValueWait {
+        ValueWait {
+            address,
+            compare: 3,
+            reference,
+            wide,
+        }
+    }
+
+    /// Spec 03 3.9's waits met by flights, with values of our own: a
+    /// write of the wait's place, as wide, of a value that meets it meets
+    /// it, the first such in order even with a later one of another value;
+    /// an eight-byte write meets a four-byte wait by its low half; a write
+    /// of another value, one covering part of the place, a clock and a
+    /// shader write over the place leave it unknown; writes elsewhere and
+    /// none at all cannot change it.
+    #[test]
+    fn waits_met_by_the_values_flights_write() {
+        let wait = equal(0x1000, 5, true);
+        let five = write(0x1000, 8, Written::Plain(5));
+        let six = write(0x1000, 8, Written::Plain(6));
+        assert_eq!(met_in(&[], [five].iter(), &wait), Some(true));
+        assert_eq!(met_in(&[], [five, six].iter(), &wait), Some(true));
+        assert_eq!(met_in(&[], [six].iter(), &wait), None);
+        let low = write(0x1000, 8, Written::Plain(0x7_0000_0005));
+        assert_eq!(
+            met_in(&[], [low].iter(), &equal(0x1000, 5, false)),
+            Some(true)
+        );
+        let half = write(0x1004, 4, Written::Plain(0));
+        assert_eq!(met_in(&[], [half].iter(), &wait), None);
+        let narrow = write(0x1000, 4, Written::Plain(5));
+        assert_eq!(met_in(&[], [narrow].iter(), &wait), None);
+        let clock = write(0x1000, 8, Written::GpuClock);
+        assert_eq!(met_in(&[], [clock].iter(), &wait), None);
+        assert_eq!(met_in(&[(0x0F00, 0x1004)], [].iter(), &wait), None);
+        let elsewhere = write(0x2000, 8, Written::Plain(5));
+        assert_eq!(
+            met_in(&[(0x3000, 0x4000)], [elsewhere].iter(), &wait),
+            Some(false)
+        );
+        assert_eq!(met_in(&[], [].iter(), &wait), Some(false));
     }
 
     /// The line's written memory with values of our own: ranges join where

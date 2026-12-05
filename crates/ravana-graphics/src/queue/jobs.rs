@@ -217,7 +217,7 @@ impl LineWork for LineJob {
     fn is_met(condition: &Stand) -> bool {
         match condition {
             Stand::Fence(fence, value) => fence.value() >= *value,
-            Stand::Memory(wait) => wait.met(),
+            Stand::Memory(wait) => wait.met_or_ahead(),
         }
     }
 

@@ -118,7 +118,7 @@ impl Held {
     fn ready(&self, forced: bool) -> bool {
         match self {
             Self::Wait { fence, value, .. } => forced || fence.value() >= *value,
-            Self::Memory(wait, _) => forced || wait.met(),
+            Self::Memory(wait, _) => forced || wait.met_or_ahead(),
             Self::Signal { .. } | Self::Run(_) | Self::Map(_) => true,
         }
     }
