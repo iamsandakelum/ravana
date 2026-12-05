@@ -410,6 +410,26 @@ fn buffer_memory(view: &TitleView) -> Option<(u64, u64)> {
     }
 }
 
+/// The copy the buffer view `view` reads as its slot shows it, and the
+/// bytes it covers there, as [`crate::descriptor::pc::shown_copy`] finds
+/// them for its buffer's memory and description; none for any other view.
+fn shown_range(host: &Host, view: &TitleView) -> Option<Range> {
+    let memory = buffer_memory(view)?;
+    let (description, unordered) = match view {
+        TitleView::Resource { description, .. } => (*description, false),
+        TitleView::Unordered { description, .. } => (*description, true),
+        TitleView::Placed {
+            unordered, view, ..
+        } => {
+            let mut words = [0_u32; 10];
+            words.copy_from_slice(&view[..10]);
+            (Some(words), *unordered)
+        }
+        _ => return None,
+    };
+    crate::descriptor::pc::shown_copy(host, memory, description.as_ref(), unordered)
+}
+
 /// Where the placed texture `view` shows lies at full size, spec 05 3.13
 /// step 3: from its address over the bytes its description takes; none
 /// for any other view or a size not known.
@@ -525,10 +545,12 @@ pub fn slot_made(
 /// The heap buffer pass over the title view heap `heap` on `list`, spec
 /// 06 3.20 and spec 05 3.27 at their plainest, once a frame: the buffer
 /// slots looked at, all of them at the first pass and after it a
-/// sixteenth in turn and those made since, each slot's buffer found in its
-/// copy of title memory; then every range known, joined by copy and cut to
-/// the copy's end, asked of the list to be brought up to date at
-/// submission. Whether it ran, the first time this frame for the heap.
+/// sixteenth in turn and those made since, each slot's view found in the
+/// copy its slot shows over the bytes it covers, the copy holding its
+/// buffer or an exact copy of its own bytes where it starts on no element
+/// of that copy; then every range known, joined by copy and cut to the
+/// copy's end, asked of the list to be brought up to date at submission.
+/// Whether it ran, the first time this frame for the heap.
 pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> bool {
     let Some(state) = state_of(heap) else {
         return false;
@@ -559,13 +581,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
             let view = heap
                 .handle(slot)
                 .and_then(|handle| unsafe { view_at(handle) });
-            let range = view
-                .as_ref()
-                .and_then(buffer_memory)
-                .and_then(|(address, bytes)| {
-                    crate::memory::table::find(host, address, bytes)
-                        .map(|copy| (copy, address, bytes))
-                });
+            let range = view.as_ref().and_then(|view| shown_range(host, view));
             (slot, range)
         })
         .collect();

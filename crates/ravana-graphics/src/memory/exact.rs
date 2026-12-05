@@ -363,30 +363,6 @@ pub fn trim(host: &Host, short: bool) {
     }
 }
 
-/// Brings the exact copies over title memory `[from, to)` up to date, as
-/// a list brings that memory up to date for its commands: the bytes
-/// taken.
-pub fn refresh_within(from: u64, to: u64) -> u64 {
-    let within: Vec<Arc<Copy>> = {
-        let exact = EXACT.read().unwrap_or_else(PoisonError::into_inner);
-        if exact.is_empty() {
-            return 0;
-        }
-        exact
-            .range((from.saturating_sub(MOST), 0)..(to, 0))
-            .filter(|((start, length), _)| start.saturating_add(*length) > from)
-            .map(|(_, kept)| Arc::clone(&kept.copy))
-            .collect()
-    };
-    within
-        .iter()
-        .map(|copy| {
-            let (start, length) = copy.range();
-            copy.refresh(start, length)
-        })
-        .sum()
-}
-
 /// How many exact copies are kept.
 pub fn kept() -> usize {
     EXACT.read().unwrap_or_else(PoisonError::into_inner).len()
