@@ -566,8 +566,9 @@ fn away_verdict(
         away::back(heap, slot.slot);
         return None;
     }
-    if away::gone(heap, slot.slot, pc.built_key(slot.slot), Instant::now()) {
-        null_slot(host, pc, slot.slot);
+    let key = pc.built_key(slot.slot);
+    if away::gone(heap, slot.slot, key, Instant::now()) {
+        null_slot(host, pc, slot.slot, view, key);
         return Some(Verdict::Finished);
     }
     Some(Verdict::Fingerprinted {
