@@ -3,9 +3,10 @@
 //! that value's address, as GPU addresses are the title's own here), its
 //! creation flags and the events waiting for values. Setting a value sets
 //! and forgets every event it reaches and wakes everyone waiting on the
-//! value's address. A wait with no event blocks for up to 250 ms on that
-//! address, letting the queues release what they hold, and then fails
-//! with a warning.
+//! value's address. A wait with no event first waits for everything free
+//! in the submission line to be done, then blocks for up to 250 ms on
+//! that address, letting the queues release what they hold, and then
+//! fails with a warning.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,6 +155,7 @@ unsafe extern "system" fn completed_value(this: *mut c_void) -> u64 {
 
 /// `SetEventOnCompletion(value, event)`: a value already reached sets the
 /// event at once; an event waits for its value; with no event the call
+/// waits for everything free in the submission line to be done, then
 /// blocks for up to 250 ms, letting the queues release what they hold
 /// while it looks, and fails with a warning when the value is not reached.
 ///
@@ -182,14 +184,18 @@ unsafe extern "system" fn set_event_on_completion(
     unsafe { block(fence, value) }
 }
 
-/// Blocks until `fence` reaches `value`, for up to 250 ms: waits on the
-/// value's address up to 10 ms at a time and lets the queues release what
-/// they hold after each; `E_NOTIMPL` with a warning when time runs out.
+/// Blocks until `fence` reaches `value`: first until everything free in
+/// the submission line has been done, then for up to 250 ms, waiting on
+/// the value's address up to 10 ms at a time and letting the queues
+/// release what they hold after each; `E_NOTIMPL` with a warning when
+/// time runs out.
 ///
 /// # Safety
 ///
 /// `fence` is a live fence's state.
 unsafe fn block(fence: &Fence, value: u64) -> i32 {
+    crate::queue::jobs::drain();
+    crate::list::flights::drain();
     let deadline = Instant::now() + BLOCKING_LIMIT;
     fallback::release(false);
     loop {

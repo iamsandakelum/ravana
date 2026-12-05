@@ -1,0 +1,604 @@
+//! The submission line's work, spec 08 3.8.4 to 3.8.9: with the line on,
+//! the title's queues put what they are given into one line, in the order
+//! of the calls, and a thread of Ravana's, `ravana-line`, does it. A
+//! submission's lists are taken from the title's lists at the call: those
+//! before the first list cut at a wait go in as one run, the rest part by
+//! part, each part behind the memory waits gathered before it. A signal
+//! keeps its queue's place behind what the queue has in the line, and is
+//! set at once when that is nothing; a fence wait keeps its queue's place
+//! unless the fence is there already and the queue has nothing in the
+//! line; a present goes behind everything given before it, in every queue.
+//! The thread runs each run on the card and waits for it, so a fence
+//! behind it is set once its lists have run, and it looks again every
+//! millisecond while work stands, so a fence or a value the processor
+//! writes frees a wait as soon as it is there, with no call to bring it.
+//! A wait whose signal comes later holds its own queue and nothing else,
+//! and the title's threads never stand behind it: they only put work in,
+//! waiting for room once more than `RAVANA_SUBMIT_DEPTH` submissions (64)
+//! are in the line and it still has something it can do, at a present
+//! until no more than `RAVANA_SUBMIT_FRAMES` presents (1) are in it, and
+//! before they block on a fence, until everything free in it has been
+//! done. The line runs while `RAVANA_SUBMIT_LINE` is not 0 and waits are
+//! honoured and cut at; otherwise the title's threads run their work,
+//! holding it behind waits queue by queue.
+
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
+
+use ravana_core::switches::{Flag, Number, Rule};
+use ravana_sys::cpu::Priority;
+
+use super::fallback::{self, FenceHold};
+use super::line::{LineWork, SubmitLine, drains_here};
+use super::present::Present;
+use crate::fence;
+use crate::host::Host;
+use crate::list::handoff::{self, Run};
+use crate::list::object::List;
+use crate::list::wait::ValueWait;
+use crate::output::costs::{self, Cost};
+
+/// Whether the title's queues put their work into the line:
+/// `RAVANA_SUBMIT_LINE`, on unless 0.
+static LINE_ON: Flag = Flag::new("RAVANA_SUBMIT_LINE", Rule::OnUnlessZero);
+
+/// The most submissions and presents in the line when a submission
+/// returns: `RAVANA_SUBMIT_DEPTH`.
+static DEPTH: Number = Number::new("RAVANA_SUBMIT_DEPTH");
+
+/// [`DEPTH`] when unset: about two frames of the title's submissions.
+const DEPTH_DEFAULT: usize = 64;
+
+/// The most presents in the line when a present returns:
+/// `RAVANA_SUBMIT_FRAMES`.
+static FRAMES: Number = Number::new("RAVANA_SUBMIT_FRAMES");
+
+/// [`FRAMES`] when unset: the present before was shown, this one may not
+/// be.
+const FRAMES_DEFAULT: usize = 1;
+
+/// Which of Ravana's threads keep to the fast cores of a processor that
+/// mixes core kinds: `RAVANA_FAST_CORES`.
+static FAST_CORES: Number = Number::new("RAVANA_FAST_CORES");
+
+/// [`FAST_CORES`] when unset.
+const FAST_CORES_DEFAULT: i64 = 2;
+
+/// The least [`FAST_CORES`] at which the line's thread keeps to them, as
+/// a frame waits for it.
+const FAST_STAGE: i64 = 1;
+
+/// Submissions put in parts that were logged so far.
+static PARTS_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// How many submissions put in parts are logged.
+const PARTS_TOLD: u32 = 8;
+
+/// Waits passed by force at presents so far, for the warnings.
+static FORCED_TOLD: AtomicU32 = AtomicU32::new(0);
+
+/// How many waits passed by force are always warned of; after them, only
+/// the powers of two.
+const FORCED_TOLD_ALWAYS: u32 = 16;
+
+/// The line, once made.
+static LINE: OnceLock<SubmitLine<LineJob>> = OnceLock::new();
+
+/// Whether the line's thread runs, once its start was tried.
+static SERVED: OnceLock<bool> = OnceLock::new();
+
+/// Submissions and presents put into the line and not yet done.
+static UNDONE: AtomicU64 = AtomicU64::new(0);
+
+/// When each queue's last job was done, by the queue's address.
+static DONE: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
+
+/// What the line counts for its line each second.
+#[derive(Debug, Clone, Copy)]
+enum Count {
+    /// Submissions put in.
+    Submissions,
+    /// Presents put in.
+    Presents,
+    /// The submissions and presents found in the line at each put, summed.
+    Depth,
+    /// The most submissions and presents in the line after a put.
+    Deepest,
+    /// Microseconds the line's thread worked.
+    Working,
+    /// Microseconds the title's threads waited for room.
+    Room,
+    /// Microseconds the title's threads waited at presents.
+    AtPresents,
+    /// Microseconds the title's threads waited in drains.
+    Draining,
+    /// Drains asked by the title's threads.
+    Drains,
+    /// Waits passed by force at presents.
+    Passed,
+}
+
+/// The kinds counted.
+const COUNTS: usize = 10;
+
+/// What the line counted since its last line, in the order of [`Count`].
+static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// A job of the line: the queue it was given to, by address, and what it
+/// is.
+#[derive(Debug)]
+pub struct LineJob {
+    /// The queue's address; the queue itself may be let go meanwhile.
+    queue: usize,
+    /// What the job is.
+    work: Work,
+}
+
+/// What a job of the line is.
+#[derive(Debug)]
+enum Work {
+    /// A wait for a fence to reach a value.
+    Fence {
+        /// The fence.
+        fence: FenceHold,
+        /// The value.
+        value: u64,
+        /// When it was put in.
+        put: Instant,
+    },
+    /// A wait for memory to hold a value that meets it.
+    Memory {
+        /// The wait.
+        wait: ValueWait,
+        /// When it was put in.
+        put: Instant,
+    },
+    /// PC lists to run in order.
+    Run(Run),
+    /// A signal of a fence to a value.
+    Signal {
+        /// The fence.
+        fence: FenceHold,
+        /// The value.
+        value: u64,
+    },
+    /// A present for the output.
+    Present(Present),
+}
+
+/// What a job stands at.
+#[derive(Debug, Clone)]
+pub enum Stand {
+    /// A fence reaching a value.
+    Fence(FenceHold, u64),
+    /// Memory holding a value that meets a wait.
+    Memory(ValueWait),
+}
+
+impl LineJob {
+    /// A job of the queue at `queue`.
+    fn new(queue: usize, work: Work) -> Self {
+        Self { queue, work }
+    }
+}
+
+impl Work {
+    /// For a wait, when it began holding its queue: when it was put in,
+    /// or when the queue's last job before it was done, `last`, if that
+    /// came later; none for anything else.
+    fn holding_since(&self, last: Option<Instant>) -> Option<Instant> {
+        match self {
+            Self::Fence { put, .. } | Self::Memory { put, .. } => {
+                Some(last.map_or(*put, |last| last.max(*put)))
+            }
+            Self::Run(_) | Self::Signal { .. } | Self::Present(_) => None,
+        }
+    }
+}
+
+impl LineWork for LineJob {
+    type Condition = Stand;
+
+    fn condition(&self) -> Option<Stand> {
+        match &self.work {
+            Work::Fence { fence, value, .. } => Some(Stand::Fence(fence.clone(), *value)),
+            Work::Memory { wait, .. } => Some(Stand::Memory(*wait)),
+            Work::Run(_) | Work::Signal { .. } | Work::Present(_) => None,
+        }
+    }
+
+    fn is_met(condition: &Stand) -> bool {
+        match condition {
+            Stand::Fence(fence, value) => fence.value() >= *value,
+            Stand::Memory(wait) => wait.met(),
+        }
+    }
+
+    fn is_present(&self) -> bool {
+        matches!(self.work, Work::Present(_))
+    }
+
+    fn is_submission(&self) -> bool {
+        matches!(self.work, Work::Run(_))
+    }
+
+    fn run(self, forced: bool) {
+        let began = Instant::now();
+        let Self { queue, work } = self;
+        if forced {
+            passed_by_force(&work);
+        }
+        let holding = work.holding_since(last_done(queue));
+        match work {
+            Work::Fence { .. } | Work::Memory { .. } => {}
+            Work::Run(run) => {
+                if let Some(host) = crate::host::made() {
+                    run.run(host);
+                }
+                UNDONE.fetch_sub(1, Ordering::AcqRel);
+            }
+            Work::Signal { fence: held, value } => unsafe { fence::set(held.at(), value) },
+            Work::Present(given) => {
+                crate::list::flights::drain();
+                super::show(&given);
+                UNDONE.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let done = Instant::now();
+        if let Some(since) = holding {
+            costs::add(Cost::SignalHold, done.saturating_duration_since(since), 0);
+        }
+        note_done(queue, done);
+        tally_since(Count::Working, began);
+    }
+}
+
+/// Adds `amount` to what the line counted of `kind`.
+fn tally(kind: Count, amount: u64) {
+    if amount != 0 {
+        COUNTED[kind as usize].fetch_add(amount, Ordering::Relaxed);
+    }
+}
+
+/// Adds the microseconds since `since` to what the line counted of `kind`.
+fn tally_since(kind: Count, since: Instant) {
+    tally(
+        kind,
+        u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX),
+    );
+}
+
+/// The queues' last jobs done, locked.
+fn done() -> MutexGuard<'static, Vec<(usize, Instant)>> {
+    DONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// When the last job of the queue at `queue` was done; none before its
+/// first.
+fn last_done(queue: usize) -> Option<Instant> {
+    done()
+        .iter()
+        .find(|&&(owner, _)| owner == queue)
+        .map(|&(_, at)| at)
+}
+
+/// Notes that a job of the queue at `queue` was done at `at`.
+fn note_done(queue: usize, at: Instant) {
+    let mut done = done();
+    match done.iter_mut().find(|(owner, _)| *owner == queue) {
+        Some((_, last)) => *last = at,
+        None => done.push((queue, at)),
+    }
+}
+
+/// Forgets the queue at `queue`, let go.
+pub(crate) fn forget(queue: usize) {
+    done().retain(|&(owner, _)| owner != queue);
+}
+
+/// Counts a wait passed by force at a present and says so, the first 16
+/// times and then at powers of two: for a fence, the value it wanted and
+/// the one it had reached; for memory, where it looked and the value it
+/// wanted.
+fn passed_by_force(work: &Work) {
+    tally(Count::Passed, 1);
+    let forced = FORCED_TOLD.fetch_add(1, Ordering::Relaxed) + 1;
+    if forced > FORCED_TOLD_ALWAYS && !forced.is_power_of_two() {
+        return;
+    }
+    match work {
+        Work::Fence { fence, value, .. } => {
+            let reached = fence.value();
+            tracing::warn!(target: "d3d12", forced, wanted = value, reached, "the line passed a queue's wait at a present: nothing had brought its fence to the value");
+        }
+        Work::Memory { wait, .. } => {
+            tracing::warn!(target: "d3d12", forced, address = format_args!("{:#x}", wait.address), wanted = wait.reference, "the line passed a queue's wait at a present: memory never held the value");
+        }
+        Work::Run(_) | Work::Signal { .. } | Work::Present(_) => {}
+    }
+}
+
+/// The most submissions and presents in the line when a submission
+/// returns, at least 1.
+fn most_submissions() -> usize {
+    DEPTH
+        .get()
+        .and_then(|most| usize::try_from(most).ok())
+        .unwrap_or(DEPTH_DEFAULT)
+        .max(1)
+}
+
+/// The most presents in the line when a present returns.
+fn most_presents() -> usize {
+    FRAMES
+        .get()
+        .and_then(|most| usize::try_from(most).ok())
+        .unwrap_or(FRAMES_DEFAULT)
+}
+
+/// Whether a queue made now puts its work into the line:
+/// `RAVANA_SUBMIT_LINE` not 0, waits honoured and cut at, and the line's
+/// thread running, started the first time. The crate's own tests leave
+/// it off unless a test asks for it, as their queues expect their work
+/// done when the call returns.
+pub(crate) fn wanted() -> bool {
+    !cfg!(test) && LINE_ON.on() && fallback::cuts_at_waits() && line().is_some()
+}
+
+/// The line, its thread started the first time; none when the thread
+/// cannot start.
+pub(crate) fn line() -> Option<&'static SubmitLine<LineJob>> {
+    let line = LINE.get_or_init(|| SubmitLine::new(super::forces()));
+    SERVED.get_or_init(|| start(line)).then_some(line)
+}
+
+/// The line, when its thread runs; never starts it.
+fn running() -> Option<&'static SubmitLine<LineJob>> {
+    if SERVED.get() == Some(&true) {
+        LINE.get()
+    } else {
+        None
+    }
+}
+
+/// Starts the line's thread on `line`: whether it runs, said with the
+/// line's bounds and its line given to the meter, or warned of when
+/// Windows refuses the thread.
+fn start(line: &'static SubmitLine<LineJob>) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name(String::from("ravana-line"))
+        .spawn(move || serve(line));
+    match spawned {
+        Ok(_) => {
+            crate::output::meter::add_speaker(speak);
+            tracing::info!(target: "d3d12", submissions = most_submissions(), presents = most_presents(), "the title's queues put their work into the submission line, which a thread of Ravana's serves");
+            true
+        }
+        Err(error) => {
+            tracing::warn!(target: "d3d12", %error, "the submission line has no thread: the title's threads run their queue work themselves");
+            false
+        }
+    }
+}
+
+/// The line's thread: placed, then serving `line` for ever; a panic in it
+/// ends the run, as nothing would do the title's work after it.
+fn serve(line: &'static SubmitLine<LineJob>) {
+    place();
+    if catch_unwind(AssertUnwindSafe(|| serve_for_ever(line))).is_err() {
+        crate::failure::fail("the thread serving the submission line panicked");
+    }
+}
+
+/// Serves `line` on the calling thread for ever.
+fn serve_for_ever(line: &SubmitLine<LineJob>) {
+    line.serve();
+}
+
+/// Raises the calling thread above normal and, from `RAVANA_FAST_CORES`
+/// 1 (2 by default), keeps it to the fastest cores of a processor that
+/// mixes core kinds, as frames wait for it.
+fn place() {
+    if let Err(error) = ravana_sys::cpu::set_current_thread_priority(Priority::AboveNormal) {
+        tracing::debug!(target: "d3d12", %error, "the line's thread keeps its priority");
+    }
+    if FAST_CORES.or(FAST_CORES_DEFAULT) < FAST_STAGE {
+        return;
+    }
+    let fast = ravana_sys::cpu::fast_sets().unwrap_or_default();
+    if fast.is_empty() {
+        return;
+    }
+    if let Err(error) = ravana_sys::cpu::keep_current_thread_on(&fast) {
+        tracing::warn!(target: "d3d12", %error, "the line's thread could not keep to the fast cores");
+    }
+}
+
+/// Puts the submission of `titles` to the queue at `queue` into the line,
+/// their PC sides taken from the title's lists now and `host`'s fresh ones
+/// left in their place: the lists before the first one cut at a wait as
+/// one run, the rest part by part, each part behind the memory waits
+/// gathered before it; then waits for room. The first 8 submissions put
+/// in parts are logged.
+pub(crate) fn submit(queue: usize, titles: &[&List], host: &Host) {
+    let Some(line) = line() else {
+        return;
+    };
+    let first = titles
+        .iter()
+        .position(|list| handoff::is_cut(list))
+        .unwrap_or(titles.len());
+    let mut jobs = Vec::new();
+    if first > 0 {
+        let run = handoff::whole(&titles[..first], host);
+        if !run.is_empty() {
+            jobs.push(LineJob::new(queue, Work::Run(run)));
+        }
+    }
+    if first < titles.len() {
+        let put = Instant::now();
+        let parts = handoff::in_parts(&titles[first..], host);
+        if PARTS_LOGGED.fetch_add(1, Ordering::Relaxed) < PARTS_TOLD {
+            let waits: usize = parts.iter().map(|(waits, _)| waits.len()).sum();
+            tracing::debug!(target: "d3d12", lists = titles.len() - first, parts = parts.len(), waits, "a submission goes into the line part by part");
+        }
+        for (waits, run) in parts {
+            let waiting = waits
+                .into_iter()
+                .map(|wait| LineJob::new(queue, Work::Memory { wait, put }));
+            jobs.extend(waiting);
+            if !run.is_empty() {
+                jobs.push(LineJob::new(queue, Work::Run(run)));
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let runs = jobs.iter().filter(|job| job.is_submission()).count();
+    let runs = u64::try_from(runs).unwrap_or(u64::MAX);
+    let before = UNDONE.fetch_add(runs, Ordering::AcqRel);
+    tally(Count::Submissions, runs);
+    tally(Count::Depth, before);
+    COUNTED[Count::Deepest as usize].fetch_max(before + runs, Ordering::Relaxed);
+    line.put(queue, jobs);
+    room(line, before + runs);
+}
+
+/// Waits for room once `queued` submissions and presents are in the line,
+/// more than [`most_submissions`]: until no more submissions than that
+/// are in it, or all it holds stands at something; the wait counted.
+fn room(line: &SubmitLine<LineJob>, queued: u64) {
+    let most = most_submissions();
+    if queued <= u64::try_from(most).unwrap_or(u64::MAX) {
+        return;
+    }
+    let began = Instant::now();
+    line.wait_for_room(most);
+    tally_since(Count::Room, began);
+}
+
+/// Puts a signal of the fence at `fence` to `value` behind what the queue
+/// at `queue` has in the line, or sets the fence at once when the queue
+/// has nothing there; the line looks again either way.
+///
+/// # Safety
+///
+/// `fence` is a live fence.
+pub(crate) unsafe fn signal(queue: usize, fence: *mut c_void, value: u64) {
+    let Some(line) = line() else {
+        unsafe { fence::set(fence, value) };
+        return;
+    };
+    let held = unsafe { FenceHold::take(fence) };
+    let job = LineJob::new(queue, Work::Signal { fence: held, value });
+    line.put_behind(queue, job, false, || unsafe { fence::set(fence, value) });
+}
+
+/// Puts a wait for the fence at `fence` to reach `value` behind what the
+/// queue at `queue` has in the line, keeping its place; a value reached
+/// already, with nothing of the queue's in the line, is nothing. Whether
+/// the wait went in.
+///
+/// # Safety
+///
+/// `fence` is a live fence.
+pub(crate) unsafe fn wait(queue: usize, fence: *mut c_void, value: u64) -> bool {
+    let Some(line) = line() else {
+        return false;
+    };
+    let held = unsafe { FenceHold::take(fence) };
+    let always = held.value() < value;
+    let put = Instant::now();
+    let job = LineJob::new(
+        queue,
+        Work::Fence {
+            fence: held,
+            value,
+            put,
+        },
+    );
+    let mut passed = false;
+    line.put_behind(queue, job, always, || passed = true);
+    !passed
+}
+
+/// Puts the present `given`, of the queue at `queue`, into the line behind
+/// everything given before it, in every queue, then waits until no more
+/// than [`most_presents`] presents are in the line, the wait counted.
+pub(crate) fn present(queue: usize, given: Present) {
+    let Some(line) = line() else {
+        super::show(&given);
+        return;
+    };
+    UNDONE.fetch_add(1, Ordering::AcqRel);
+    tally(Count::Presents, 1);
+    line.put(queue, vec![LineJob::new(queue, Work::Present(given))]);
+    let began = Instant::now();
+    line.wait_for_presents(most_presents());
+    tally_since(Count::AtPresents, began);
+}
+
+/// Has the line looked at again, when its thread runs: a fence or a value
+/// its waits stand at may have moved.
+pub(crate) fn wake() {
+    if let Some(line) = running() {
+        line.wake();
+    }
+}
+
+/// Waits, when the line's thread runs, until everything free in the line
+/// has been done, the wait counted; at once on the line's own thread and
+/// those it waits for.
+pub(crate) fn drain() {
+    let Some(line) = running() else {
+        return;
+    };
+    if !drains_here() {
+        return;
+    }
+    let began = Instant::now();
+    line.drain();
+    tally_since(Count::Draining, began);
+    tally(Count::Drains, 1);
+}
+
+/// Tells, a frame over the second's `frames`, what went through the line:
+/// submissions and presents put in, the line's depth at each put on
+/// average and at its most, the time its thread worked, the time the
+/// title's threads waited for room, at presents and in drains, the
+/// drains, and the waits passed at presents; nothing when nothing went.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts and microseconds are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
+    let counted = COUNTED
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if counted.iter().all(|&count| count == 0) {
+        return;
+    }
+    let of = |kind: Count| counted[kind as usize];
+    let frames = frames.max(1) as f64;
+    let per = |kind: Count| of(kind) as f64 / frames;
+    let ms = |kind: Count| of(kind) as f64 / 1_000.0 / frames;
+    let depth = of(Count::Depth) as f64 / of(Count::Submissions).max(1) as f64;
+    tracing::info!(
+        target: "d3d12",
+        submissions = format_args!("{:.1}", per(Count::Submissions)),
+        presents = format_args!("{:.1}", per(Count::Presents)),
+        depth = format_args!("{depth:.1}"),
+        deepest = of(Count::Deepest),
+        working_ms = format_args!("{:.1}", ms(Count::Working)),
+        room_ms = format_args!("{:.1}", ms(Count::Room)),
+        at_presents_ms = format_args!("{:.1}", ms(Count::AtPresents)),
+        drains_ms = format_args!("{:.1}", ms(Count::Draining)),
+        drains = format_args!("{:.1}", per(Count::Drains)),
+        passed = format_args!("{:.2}", per(Count::Passed)),
+        "the submission line, a frame"
+    );
+}

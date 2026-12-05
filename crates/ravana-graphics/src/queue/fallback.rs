@@ -1,10 +1,11 @@
 //! What queues hold while their waits stand, with the line off: each
 //! queue keeps, in order, the waits it was given that were not met and
 //! everything given to it after them, and the queues holding anything are
-//! in the waiting set. Releasing goes through them until a whole pass
-//! moves nothing, each queue as far as its first wait not met; a wait is
-//! passed by force only when asked (at presents). One thread releases at a
-//! time; the locks go releaser, then a queue's held list, then the
+//! in the waiting set. Releasing wakes the line, whose thread looks at its
+//! own waits, then goes through the queues holding anything until a whole
+//! pass moves nothing, each queue as far as its first wait not met; a wait
+//! is passed by force only when asked (at presents). One thread releases
+//! at a time; the locks go releaser, then a queue's held list, then the
 //! waiting set.
 
 use std::ffi::c_void;
@@ -50,14 +51,27 @@ impl FenceHold {
     /// # Safety
     ///
     /// `fence` is a live fence.
-    unsafe fn take(fence: *mut c_void) -> Self {
+    pub(crate) unsafe fn take(fence: *mut c_void) -> Self {
         unsafe { fence::hold(fence) };
         Self(fence.expose_provenance())
     }
 
     /// The fence.
-    fn at(&self) -> *mut c_void {
+    pub(crate) fn at(&self) -> *mut c_void {
         std::ptr::with_exposed_provenance_mut(self.0)
+    }
+
+    /// The fence's value now.
+    pub(crate) fn value(&self) -> u64 {
+        unsafe { fence::value(self.at()) }
+    }
+}
+
+impl Clone for FenceHold {
+    /// Takes another reference to the same fence.
+    fn clone(&self) -> Self {
+        unsafe { fence::hold(self.at()) };
+        Self(self.0)
     }
 }
 
@@ -100,9 +114,7 @@ impl Held {
     /// or `forced`, anything else at once.
     fn ready(&self, forced: bool) -> bool {
         match self {
-            Self::Wait { fence, value, .. } => {
-                forced || unsafe { fence::value(fence.at()) } >= *value
-            }
+            Self::Wait { fence, value, .. } => forced || fence.value() >= *value,
             Self::Memory(wait, _) => forced || wait.met(),
             Self::Signal { .. } | Self::Run(_) => true,
         }
@@ -203,10 +215,13 @@ pub fn remove(queue: usize) {
     waiting().retain(|&waiter| waiter != queue);
 }
 
-/// Releases what the queues hold, pass after pass until one moves
-/// nothing: each queue's items in order, as far as its first wait not met
-/// unless `forced`; a queue left with nothing leaves the waiting set.
+/// Wakes the line, as a fence or a value its waits stand at may have
+/// moved, then releases what the queues hold, pass after pass until one
+/// moves nothing: each queue's items in order, as far as its first wait
+/// not met unless `forced`; a queue left with nothing leaves the waiting
+/// set.
 pub fn release(forced: bool) {
+    super::jobs::wake();
     if waiting().is_empty() {
         return;
     }
@@ -267,7 +282,7 @@ fn forced_past(item: &Held) {
     }
     match item {
         Held::Wait { fence, value, .. } => {
-            let reached = unsafe { fence::value(fence.at()) };
+            let reached = fence.value();
             tracing::warn!(target: "d3d12", forced, wanted = value, reached, "a queue's wait for a fence value nobody has signalled was passed by force at a present");
         }
         Held::Memory(..) => {
