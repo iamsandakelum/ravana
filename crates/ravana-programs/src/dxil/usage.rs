@@ -44,11 +44,13 @@ pub enum Need {
     /// A viewport or render target array index a vertex program writes or
     /// a geometry program reads.
     ViewportOrLayer,
+    /// Ray queries, of the card's ray-tracing tier 1.1.
+    RayQuery,
 }
 
 impl Need {
     /// Every need.
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Int64,
         Self::Doubles,
         Self::Wave,
@@ -66,6 +68,7 @@ impl Need {
         Self::StencilExport,
         Self::Barycentrics,
         Self::ViewportOrLayer,
+        Self::RayQuery,
     ];
 
     /// Its bit in a [`Usage`].
@@ -93,6 +96,7 @@ impl Need {
             Self::StencilExport => 0x800,
             Self::Barycentrics => 0x40_0000,
             Self::ViewportOrLayer => 0x200,
+            Self::RayQuery => 0x200_0000,
         }
     }
 
@@ -115,6 +119,7 @@ impl Need {
             Self::StencilExport => 0x200,
             Self::Barycentrics => 0x2_0000,
             Self::ViewportOrLayer => 0x2000,
+            Self::RayQuery => 0x10_0000,
         }
     }
 }
@@ -181,6 +186,10 @@ impl Module {
                 }
                 if name.starts_with("dx.op.attributeAtVertex") {
                     usage.add(Need::Barycentrics);
+                }
+                if name.starts_with("dx.op.allocateRayQuery") || name.starts_with("dx.op.rayQuery_")
+                {
+                    usage.add(Need::RayQuery);
                 }
                 if (name.starts_with("dx.op.textureLoad") || name.starts_with("dx.op.bufferLoad"))
                     && self.writable_view(arguments.get(1))

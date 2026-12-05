@@ -23,6 +23,9 @@ pub use tidy::Passes;
 pub use usage::{Need, Usage};
 
 #[cfg(test)]
+mod ray_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::container::{self, BoundResource, Kind, Validation};
     use super::module::{Instruction, Op};
