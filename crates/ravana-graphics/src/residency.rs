@@ -243,6 +243,7 @@ impl Kit {
         let queue: ID3D12CommandQueue = check("CreateCommandQueue", unsafe {
             device.CreateCommandQueue(&raw const description)
         })?;
+        crate::removal::name(&queue, || String::from("the mapping check's copy queue"));
         let allocator: ID3D12CommandAllocator = check("CreateCommandAllocator", unsafe {
             device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
         })?;
@@ -261,6 +262,7 @@ impl Kit {
         let list: ID3D12GraphicsCommandList = check("CreateCommandList", unsafe {
             device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
         })?;
+        crate::removal::name(&list, || String::from("the mapping check's list"));
         unsafe { list.CopyBufferRegion(&target, 0, &source, 0, COPIED) };
         check("Close", unsafe { list.Close() })?;
         let fence: ID3D12Fence = check("CreateFence", unsafe {
@@ -286,6 +288,7 @@ impl Kit {
     /// [`GraphicsError::Timeout`] when the copy takes over ten seconds.
     fn run(&mut self) -> Result<(), GraphicsError> {
         unsafe { self.queue.ExecuteCommandLists(&[Some(self.list.clone())]) };
+        crate::failure::if_lost(|| String::from("the mapping check's copy"));
         self.last += 1;
         check("Signal", unsafe {
             self.queue.Signal(&self.fence, self.last)

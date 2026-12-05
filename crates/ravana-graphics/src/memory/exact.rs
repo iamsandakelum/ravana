@@ -359,6 +359,10 @@ pub fn trim(host: &Host, short: bool) {
         if short { pool.drain() } else { Vec::new() }
     };
     if !drained.is_empty() {
+        crate::failure::note(format!(
+            "the sweep drained {} buffers from the exact copies' pool, the PC short of memory",
+            drained.len()
+        ));
         crate::resource::release::elsewhere(drained);
     }
 }

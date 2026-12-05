@@ -218,6 +218,7 @@ fn counting(host: &Host) -> Result<Counting, String> {
     let queue: ID3D12CommandQueue =
         unsafe { device.CreateCommandQueue(&raw const queue_description) }
             .map_err(|error| error.message())?;
+    crate::removal::name(&queue, || String::from("the keep-awake queue"));
     let tally = factory::make(host, Kind::Unordered, TALLY_BYTES)
         .ok_or_else(|| String::from("no card buffer for the counting program"))?;
     let allocator: ID3D12CommandAllocator =
@@ -227,6 +228,7 @@ fn counting(host: &Host) -> Result<Counting, String> {
         let list: ID3D12GraphicsCommandList = unsafe {
             device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pipeline)
         }?;
+        crate::removal::name(&list, || String::from("a keep-awake list"));
         unsafe { list.SetComputeRootSignature(&root) };
         unsafe { list.SetComputeRootUnorderedAccessView(0, tally.gpu) };
         unsafe { list.Dispatch(1, 1, 1) };

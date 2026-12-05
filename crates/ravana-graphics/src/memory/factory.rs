@@ -175,11 +175,21 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     crate::removal::name(&resource, || {
         format!("Ravana's {kind:?} buffer of {size} bytes")
     });
-    let resident = resource
-        .cast::<ID3D12Pageable>()
-        .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok());
-    if !resident || (named && host.mapped().wait(device).is_err()) {
-        tracing::warn!(target: "d3d12", ?kind, size, "a PC buffer could not be made resident");
+    let refused = match resource.cast::<ID3D12Pageable>() {
+        Ok(pageable) => residency::make_resident(device, &pageable)
+            .err()
+            .map(|error| error.to_string()),
+        Err(error) => Some(error.message()),
+    };
+    let unwaited = refused.is_none() && named && host.mapped().wait(device).is_err();
+    if refused.is_some() || unwaited {
+        crate::failure::if_lost(|| format!("making a PC {kind:?} buffer of {size} bytes resident"));
+        crate::failure::note(format!(
+            "a PC {kind:?} buffer of {size} bytes could not be made resident"
+        ));
+        let error =
+            refused.unwrap_or_else(|| String::from("the card's mapping was not waited for"));
+        tracing::warn!(target: "d3d12", ?kind, size, %error, "a PC buffer could not be made resident");
         return None;
     }
     let cpu = if kind.mapped() {

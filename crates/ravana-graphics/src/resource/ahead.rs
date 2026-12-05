@@ -163,6 +163,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
             };
             let queue: ID3D12CommandQueue =
                 unsafe { device.CreateCommandQueue(&raw const description) }.ok()?;
+            crate::removal::name(&queue, || String::from("the uploads-ahead copy queue"));
             for number in 0..2 {
                 let worker = Worker::new(device, queue.clone())?;
                 std::thread::Builder::new()
@@ -199,6 +200,7 @@ impl Worker {
         let list: ID3D12GraphicsCommandList =
             unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None) }
                 .ok()?;
+        crate::removal::name(&list, || String::from("an uploads-ahead list"));
         unsafe { list.Close() }.ok()?;
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Self {
@@ -244,6 +246,7 @@ impl Worker {
             && unsafe { self.list.Close() }.is_ok()
             && self.list.cast::<ID3D12CommandList>().is_ok_and(|list| {
                 unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
+                crate::failure::if_lost(|| String::from("an uploads-ahead list"));
                 unsafe { self.queue.Signal(&self.fence, value) }.is_ok()
             })
             && unsafe { self.fence.SetEventOnCompletion(value, self.event.0) }.is_ok();

@@ -722,6 +722,10 @@ pub fn sweep(host: &Host) {
     if count > 0 {
         let total = GONE[0].fetch_add(count, Ordering::Relaxed) + count;
         GONE[1].fetch_add(bytes, Ordering::Relaxed);
+        crate::failure::note(format!(
+            "the sweep let go of {count} idle copies of the title's textures, {} MiB",
+            bytes >> 20
+        ));
         tracing::info!(target: "d3d12", count, mib = bytes >> 20, idle_ms = idle, total, used_mib = memory.map_or(0, |memory| memory.used >> 20), budget_mib = memory.map_or(0, |memory| memory.budget >> 20), "idle copies of the title's textures let go");
     }
     let room = memory.map_or(0, |memory| {
@@ -735,6 +739,10 @@ pub fn sweep(host: &Host) {
         let before = now.saturating_sub(BACK_IDLE_MS);
         let (count, bytes) = copies::back_to_card(before, frame.saturating_sub(IDLE_FRAMES), room);
         if count > 0 {
+            crate::failure::note(format!(
+                "the sweep let go of {count} copies in the PC's memory to be made on the card, {} MiB",
+                bytes >> 20
+            ));
             tracing::info!(target: "d3d12", count, mib = bytes >> 20, "copies in the PC's memory let go to be made on the card again");
         }
     }
@@ -743,6 +751,10 @@ pub fn sweep(host: &Host) {
     let (count, bytes) = crate::memory::table::sweep_windows(now, frame, idle);
     if count > 0 {
         let windows = WINDOWS_GONE.fetch_add(count, Ordering::Relaxed) + count;
+        crate::failure::note(format!(
+            "the sweep let go of {count} idle windows on title memory, {} KiB",
+            bytes >> 10
+        ));
         tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
     }
     crate::memory::exact::trim(host, short);
@@ -750,6 +762,10 @@ pub fn sweep(host: &Host) {
         let floor = crate::memory::factory::POOL_SHORT;
         let freed = crate::memory::factory::trim_uploads(floor);
         if freed > 0 {
+            crate::failure::note(format!(
+                "the sweep trimmed the pool of upload buffers by {} MiB, the PC short of memory",
+                freed >> 20
+            ));
             tracing::info!(target: "d3d12", mib = freed >> 20, kept_mib = floor >> 20, "the pool of upload buffers trimmed while the PC is short of memory");
         }
     }
