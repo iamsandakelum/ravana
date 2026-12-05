@@ -7,7 +7,10 @@
 //! when the write log says the texture's pages were written since, or,
 //! where the log cannot answer, when the bytes' digest changed, looked at
 //! once a frame and a video's taken as changing unread, and never once the
-//! card wrote the copy. A depth texture shaders also write gets
+//! card wrote the copy. The pass over textures picked by index looks at a
+//! copy that holds a picture as it asks, by the write log and the digest
+//! of its memory, and asks only what changed, so the lead-ins do not.
+//! A depth texture shaders also write gets
 //! a colour twin beside its copy, spec 07 3.6: for the 32- and 16-bit
 //! depth formats without stencil one of its family, which unordered views
 //! show; for a format with a stencil plane one for each plane, an 8-bit
@@ -357,35 +360,22 @@ pub fn pc_fit(description: &ResourceDescription, clear: [u32; 5]) -> bool {
 }
 
 /// Where a new copy of `bytes` of a texture of `description` with clear
-/// value `clear` goes, spec 07 3.13, whether to the PC's memory: a copy
-/// the card renders, holds depth in or writes goes to the card whatever
-/// the room, counted there. A game-filled one, with textures in the PC's
-/// memory allowed, goes there first while this thread asks for that and
-/// the room's account of it takes the copy; else to the card while it has
-/// room for the copy; else to the PC's memory while its figures, read,
-/// leave room. None, the copy waiting for room, when neither has.
-fn place(description: &ResourceDescription, clear: [u32; 5], bytes: u64) -> Option<bool> {
-    if !pc_fit(description, clear) {
-        super::room::count_card(bytes);
-        return Some(false);
+/// value `clear` goes, whether to the PC's memory, as the reference's
+/// copies go whatever the room: a game-filled one, with textures in the
+/// PC's memory allowed, there while this thread asks for that, which only
+/// the texture pass does once the card has no room and the PC has; any
+/// other to the card, counted there, the card's line passed when it has
+/// no room, so a draw never waits for its textures.
+fn place(description: &ResourceDescription, clear: [u32; 5], bytes: u64) -> bool {
+    if pc_fit(description, clear) && TEXTURES_IN_PC.on() && PC_MODE.with(std::cell::Cell::get) {
+        super::room::count_pc(bytes);
+        return true;
     }
-    let allowed = TEXTURES_IN_PC.on();
-    if allowed && PC_MODE.with(std::cell::Cell::get) && super::room::take_pc(bytes) {
-        return Some(true);
+    if !super::room::has_room() {
+        OVER_LINE.fetch_add(1, Ordering::Relaxed);
     }
-    if super::room::take_card(bytes) {
-        return Some(false);
-    }
-    (allowed && super::room::pc_has_room() && super::room::take_pc(bytes)).then_some(true)
-}
-
-/// Why a texture's copy was not made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unmade {
-    /// Neither memory had room: it is made at a later asking once one has.
-    Waits,
-    /// The host refused it.
-    Refused,
+    super::room::count_card(bytes);
+    false
 }
 
 /// Notes `copy` of the title texture at `resource` as made in the PC's
@@ -450,7 +440,8 @@ pub struct PcSide {
     /// The host refused to make the copy: it is never tried again.
     refused: AtomicBool,
     /// The lowest first level a view asked for while there was no copy,
-    /// or since a copy was taken out to grow; `u32::MAX` for none.
+    /// or since a copy was taken out to grow; `u32::MAX` for none, as
+    /// again once a copy is let go.
     wanted: AtomicU32,
     /// The next copy replaces one with fewer levels.
     grown: AtomicBool,
@@ -522,19 +513,19 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 /// address, for the sweep.
 static LIVE: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
 
-/// Copies held back for want of room so far.
-static WAITED: AtomicU64 = AtomicU64::new(0);
+/// Copies made on the card while it had no room, so far.
+static OVER_LINE: AtomicU64 = AtomicU64::new(0);
 
 /// How many live copies there are and their bytes, on the card and in the
-/// PC's memory, and how many times a copy waited for room so far.
+/// PC's memory, and how many were made on the card past its line so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Totals {
     /// Copies on the card and their bytes.
     pub card: (u64, u64),
     /// Copies in the PC's memory and their bytes.
     pub pc: (u64, u64),
-    /// Copies held back for want of room so far.
-    pub waiting: u64,
+    /// Copies made on the card while it had no room, so far.
+    pub over_line: u64,
     /// The bytes of copies of game-filled textures on the card.
     pub filled: u64,
     /// The bytes on the card of copies the card writes, render targets,
@@ -547,7 +538,7 @@ pub fn totals() -> Totals {
     let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
     live.retain(|(_, copy)| copy.strong_count() > 0);
     let mut totals = Totals {
-        waiting: WAITED.load(Ordering::Relaxed),
+        over_line: OVER_LINE.load(Ordering::Relaxed),
         ..Totals::default()
     };
     for copy in live.iter().filter_map(|(_, copy)| copy.upgrade()) {
@@ -597,7 +588,10 @@ pub fn idle(before: u64, frame: u64) -> Vec<(usize, Arc<PcTexture>)> {
 /// Lets go of `copy`, the copy of the title texture at `resource`, when
 /// the texture still names it and holds it alone besides the caller: no
 /// list, slot or upload holds it, and it is dropped on the releasing
-/// thread. Whether it went.
+/// thread; the levels its views asked for are forgotten with it, as the
+/// reference's are, so the next copy starts from the views of its own
+/// time, the texture's memory holding another texture by then as often as
+/// not. Whether it went.
 ///
 /// # Safety
 ///
@@ -620,6 +614,7 @@ pub unsafe fn let_go(resource: usize, copy: Arc<PcTexture>) -> bool {
         return false;
     }
     let taken = slot.take();
+    side.wanted.store(u32::MAX, Ordering::Release);
     drop(slot);
     super::release::elsewhere((taken, copy));
     true
@@ -647,26 +642,22 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             return None;
         }
         let host = crate::host::host()?;
-        let base = held_base(state, side);
-        let made = make_texture(
-            host,
-            &super::levels::cut(state.description(), base),
-            state.creation_state(),
-            state.clear_value(),
-        );
-        let Made {
+        let (base, coarse) = held_base(state, side);
+        let Some(Made {
             texture,
             format,
             initial,
             bytes,
             in_pc,
-        } = match made {
-            Ok(made) => made,
-            Err(Unmade::Waits) => return None,
-            Err(Unmade::Refused) => {
-                side.refused.store(true, Ordering::Release);
-                return None;
-            }
+        }) = make_texture(
+            host,
+            &super::levels::cut(state.description(), base),
+            state.creation_state(),
+            state.clear_value(),
+        )
+        else {
+            side.refused.store(true, Ordering::Release);
+            return None;
         };
         crate::removal::name(&texture, || {
             let shape = state.description();
@@ -718,15 +709,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         for twin in copy.twin.iter().chain(&copy.plane) {
             let _ = twin.of.set(Arc::downgrade(&copy));
         }
-        if copy.is_grown() {
-            super::levels::grown(resource, &copy);
-        }
-        if copy.in_pc {
-            record_pc_copy(resource, &copy);
-        }
-        LIVE.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((resource, Arc::downgrade(&copy)));
+        note_made(resource, &copy, coarse);
         *slot = Some((copy, None));
         crate::descriptor::waits::made(resource);
     }
@@ -737,22 +720,92 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
     slot.clone()
 }
 
+/// Notes the new `copy` of the title texture at `resource` where its kind
+/// asks: a grown one for the slots of the copy it replaced, a `coarse` one
+/// to grow once the card has room, one in the PC's memory for the way back
+/// to the card, and every one among the live copies for the sweep.
+fn note_made(resource: usize, copy: &Arc<PcTexture>, coarse: bool) {
+    if copy.is_grown() {
+        super::levels::grown(resource, copy);
+    }
+    if coarse {
+        super::levels::note_coarse(resource, copy);
+    }
+    if copy.in_pc {
+        record_pc_copy(resource, copy);
+    }
+    LIVE.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((resource, Arc::downgrade(copy)));
+}
+
 /// The level a new copy of the texture `state` describes starts at, spec
 /// 07 3.4 step 4: with held levels on, for a placed texture that is no
 /// alias of a texture the card writes, the base level for the lowest first
 /// level its views asked for or the view heaps' placed views of its memory
 /// show, so a copy made before any of its views is made starts there too;
-/// else 0.
-fn held_base(state: &Resource, side: &PcSide) -> u32 {
-    if !super::levels::on() || !state.placed() || super::alias::has_writer(state.address()) {
-        return 0;
+/// else 0. While the card has no room, a copy this thread does not make
+/// for the PC's memory starts coarser, at the first level of 256 texels a
+/// side or fewer, blurred until it grows once the card has room, rather
+/// than taking room the card lacks or memory the PC lacks: with whether it
+/// does.
+fn held_base(state: &Resource, side: &PcSide) -> (u32, bool) {
+    let (base, start) = base_and_start(state, side);
+    super::levels::note_start(start);
+    if start.may_hold() && !PC_MODE.with(std::cell::Cell::get) && !super::room::has_room() {
+        let coarse = super::levels::coarse_base(state.description(), base);
+        return (coarse, coarse > base);
+    }
+    (base, false)
+}
+
+/// Whether the live title texture at `resource` names `copy` as its copy
+/// now, without counting a use of it.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn names(resource: usize, copy: &Arc<PcTexture>) -> bool {
+    if !is_resource(resource) {
+        return false;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let state = unsafe { Object::<Resource>::state(object) };
+    state.pc_side().is_some_and(|side| {
+        side.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(held, _)| Arc::ptr_eq(held, copy))
+    })
+}
+
+/// [`held_base`] and why the copy starts there, for the census of held
+/// levels.
+fn base_and_start(state: &Resource, side: &PcSide) -> (u32, super::levels::Start) {
+    use super::levels::Start;
+    if !state.placed() {
+        return (0, Start::NotPlaced);
+    }
+    if !super::levels::on() || super::alias::has_writer(state.address()) {
+        return (0, Start::Off);
+    }
+    if let Some(unfit) = super::levels::unfit(state.description()) {
+        return (0, unfit);
     }
     let viewed = crate::draw::heap_pass::first_viewed(state.address()).unwrap_or(u32::MAX);
-    let first = side.wanted.load(Ordering::Acquire).min(viewed);
-    if first == u32::MAX {
-        return 0;
+    let wanted = side.wanted.load(Ordering::Acquire);
+    match (wanted, viewed) {
+        (u32::MAX, u32::MAX) => return (0, Start::Unknown),
+        (0, _) => return (0, Start::Wanted),
+        (_, 0) => return (0, Start::Viewed),
+        _ => {}
     }
-    super::levels::base_level(state.description(), first)
+    match super::levels::base_level(state.description(), wanted.min(viewed)) {
+        0 => (0, Start::Rounded),
+        base => (base, Start::Held),
+    }
 }
 
 /// Asks the title texture at `resource` for views from level `first`, spec
@@ -1261,17 +1314,6 @@ fn heap_for(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-/// Counts a copy of `bytes` that waits for room and says so, the first
-/// time and at powers of two, with the accounts.
-fn waits_for_room(bytes: u64) -> Unmade {
-    let waited = WAITED.fetch_add(1, Ordering::Relaxed) + 1;
-    if waited.is_power_of_two() {
-        let [card, pc] = super::room::accounts();
-        tracing::info!(target: "d3d12", waited, kib = bytes >> 10, card_mib = card.0 >> 20, card_line_mib = card.1 >> 20, pc_mib = pc.0 >> 20, pc_line_mib = pc.1 >> 20, short = super::room::short(), "a copy of a title texture waits for room on the card and in the PC's memory");
-    }
-    Unmade::Waits
-}
-
 /// A host texture for the title texture of `description`, made from its
 /// creation `state` with `clear` where the copy renders or holds depth:
 /// placed where [`place`] says for its bytes; a copy the title fills, of
@@ -1280,15 +1322,14 @@ fn waits_for_room(bytes: u64) -> Unmade {
 /// PC's memory when that is the place; any other, or one no block takes,
 /// committed in the PC's memory when that is the place and the host takes
 /// it there, else in the card's own memory, made resident and mapped
-/// before it is named. [`Unmade::Waits`] when neither memory has room;
-/// [`Unmade::Refused`], warned of with the host's error, when the host
-/// refuses, and the run ended when it refused for a lost device.
+/// before it is named. None, warned of with the host's error, when the
+/// host refuses, and the run ended when it refused for a lost device.
 fn make_texture(
     host: &Host,
     description: &ResourceDescription,
     state: u32,
     clear: [u32; 5],
-) -> Result<Made, Unmade> {
+) -> Option<Made> {
     let refused = refusals(host);
     let stands_in = |format: u32| {
         STAND_IN_FORMATS
@@ -1319,18 +1360,11 @@ fn make_texture(
     let device = host.device();
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
-    let placed = if bytes == u64::MAX {
-        Some(false)
-    } else {
-        place(description, clear, bytes)
-    };
-    let Some(in_pc) = placed else {
-        return Err(waits_for_room(bytes));
-    };
+    let in_pc = bytes != u64::MAX && place(description, clear, bytes);
     if poolable(description, flags, clear_value.is_some())
         && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc)
     {
-        return Ok(made);
+        return Some(made);
     }
     let committed = |in_pc: bool| {
         let properties = heap_for(in_pc);
@@ -1347,6 +1381,7 @@ fn make_texture(
         };
         created.and_then(|()| made.ok_or_else(windows::core::Error::empty))
     };
+    let in_pc = in_pc && !super::pool::pc_capped();
     let (texture, in_pc) = match in_pc.then(|| committed(true)) {
         Some(Ok(texture)) => (texture, true),
         tried => match committed(false) {
@@ -1365,7 +1400,7 @@ fn make_texture(
                 });
                 let error = error.code().0;
                 tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, flags, error = format_args!("{error:#010x}"), "no host texture");
-                return Err(Unmade::Refused);
+                return None;
             }
         },
     };
@@ -1374,9 +1409,9 @@ fn make_texture(
         .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok());
     if !resident || host.mapped().wait(device).is_err() {
         tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, "a host texture could not be made resident");
-        return Err(Unmade::Refused);
+        return None;
     }
-    Ok(Made {
+    Some(Made {
         texture,
         format,
         initial,
@@ -1397,10 +1432,10 @@ fn poolable(description: &ResourceDescription, flags: u32, cleared: bool) -> boo
 
 /// A host texture of `shape` in its host `format`, made in the state
 /// `initial` and taking `bytes`, cut from a block of the pool on `host`:
-/// with `in_pc`, in a block of the PC's memory, unless the card had no
-/// room for it rather than this thread asking for the PC's memory, when
-/// free space of the card's blocks is taken first; else in a block of the
-/// card's; none where no block takes it.
+/// with `in_pc`, in free space of the card's blocks first, as the
+/// reference's textures the card has no room for take it, else in a block
+/// of the PC's memory; else in a block of the card's; none where no block
+/// takes it.
 fn from_pool(
     host: &Host,
     shape: &D3D12_RESOURCE_DESC,
@@ -1409,12 +1444,11 @@ fn from_pool(
 ) -> Option<Made> {
     let state = D3D12_RESOURCE_STATES(initial.cast_signed());
     let (texture, in_pc) = if in_pc {
-        let holes = (!PC_MODE.with(std::cell::Cell::get))
-            .then(|| super::pool::texture_in_holes(host, shape, state))
-            .flatten();
-        holes.map(|texture| (texture, false)).or_else(|| {
-            super::pool::texture_pc(host, shape, state).map(|texture| (texture, true))
-        })?
+        super::pool::texture_in_holes(host, shape, state)
+            .map(|texture| (texture, false))
+            .or_else(|| {
+                super::pool::texture_pc(host, shape, state).map(|texture| (texture, true))
+            })?
     } else {
         (super::pool::texture(host, shape, state)?, false)
     };
@@ -1540,6 +1574,21 @@ pub struct Upload {
     /// nor carried to a later one: a draw's or a title copy's, which reads
     /// the texture there.
     pub kept: bool,
+    /// Whether the pass over textures picked by index found its memory
+    /// changed from what the copy holds as it asked: staged unread at
+    /// submission.
+    pub changed: bool,
+}
+
+impl Upload {
+    /// Takes in another ask of the same copy, `other`: staged in its own
+    /// submission when either says so, never carried when either keeps
+    /// it, and staged unread when either found its memory changed.
+    pub fn join(&mut self, other: &Self) {
+        self.now |= other.now;
+        self.kept |= other.kept;
+        self.changed |= other.changed;
+    }
 }
 
 /// An upload found due at submission: the staging buffer holding every
@@ -1554,7 +1603,8 @@ pub struct Staged {
     pub placed: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     /// The stamp to note.
     stamp: u64,
-    /// The digest to note; 0 where the write log answered.
+    /// The digest to note of the bytes staged; 0 for a video's bytes
+    /// uploaded unread.
     digest: u64,
 }
 
@@ -1579,8 +1629,9 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
 /// Asks `list` for an upload as [`ask_upload`] does, for a texture the
 /// pass over textures picked by index made a slot of: a first upload goes
 /// ahead of the lists when it may, `super::ahead`, and else waits for the
-/// staging window, carried to a later submission while it is spent;
-/// whether it was asked.
+/// staging window, carried to a later submission while it is spent; one
+/// of a copy that holds a picture is asked only when `looked_in_pass`
+/// finds it due; whether it was asked.
 ///
 /// # Safety
 ///
@@ -1628,20 +1679,68 @@ unsafe fn ask(
     {
         return false;
     }
-    let upload = Upload {
+    let mut upload = Upload {
         copy,
         address: state.address(),
         description,
         now,
         kept,
+        changed: false,
     };
     if now {
         super::ahead::wait_for(&upload.copy);
-    } else if ahead && super::ahead::take(&upload) {
-        return true;
+    } else if ahead {
+        if super::ahead::take(&upload) {
+            return true;
+        }
+        match looked_in_pass(&upload) {
+            Some(changed) => upload.changed = changed,
+            None => return false,
+        }
     }
     list.ask_upload(upload);
     true
+}
+
+/// Spec 07 3.8's check of an upload the pass over textures picked by index
+/// asks of a copy that holds a picture, made in the pass as it asks rather
+/// than in the submission's lead-in, as the spec's pass looks whether a
+/// copy holds what memory holds before it stages an upload: none, the
+/// upload not asked, where the write log saw no write to its memory since
+/// the last upload and it is neither the texture's turn nor hot, or where
+/// the digest of its memory taken in place is the one its copy was filled
+/// with, counted as left out, the copy then noted as holding the memory
+/// as the log's stamp has it; else whether the digest found a change,
+/// which keeps guarded memory hot and has the submission stage the bytes
+/// unread. A copy never filled or filled without a digest, memory the
+/// write log cannot answer for, a texture without a console layout and
+/// memory not digested in place are asked as before, decided at
+/// submission.
+fn looked_in_pass(upload: &Upload) -> Option<bool> {
+    let copy = &upload.copy;
+    let held = copy.digest.load(Ordering::Acquire);
+    if !copy.filled() || held == 0 {
+        return Some(false);
+    }
+    let Some((from, to)) = upload_span(upload)
+        .and_then(|(from, to)| Some((usize::try_from(from).ok()?, usize::try_from(to).ok()?)))
+    else {
+        return Some(false);
+    };
+    let frame = crate::queue::presenting().then(crate::queue::presents);
+    let (stamp, check) = due(copy, (from, to), frame, false)?;
+    if check == Check::Unwatched {
+        return Some(false);
+    }
+    let Some(digest) = digest_in_place(from, to - from) else {
+        return Some(false);
+    };
+    if changed_found(copy, (check, frame), digest) {
+        return Some(true);
+    }
+    copy.taken.fetch_max(stamp, Ordering::AcqRel);
+    count_upload(LEFT_OUT);
+    None
 }
 
 /// Uploads counted since the meter last spoke: of copies that held a
@@ -1805,8 +1904,12 @@ impl Unwatched {
 /// same on the texture's turn and while it is hot, as `due` says, and
 /// where the log cannot answer the bytes are digested at every asking, a
 /// video's uploaded unread, as [`Unwatched`] says; a digest that differs
-/// from the last upload's makes it due. Memory found partly readable is
-/// read once every 30 frames, unless asked to go now, and a read of it
+/// from the last upload's makes it due. One the pass found changed is
+/// due unread, its digest taken then. The digest of the bytes staged is
+/// noted with every upload but a video's taken unread, so that the pass
+/// can tell whether the copy still holds what memory holds. Memory found
+/// partly readable is read once every 30 frames, unless asked to go now,
+/// and a read of it
 /// that finds only zeros is not uploaded, the copy left as it was, so a
 /// texture whose memory the title has not filled yet stays due. A copy
 /// holding the levels from its base on reads
@@ -1840,7 +1943,12 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let base = copy.base();
     let size = usize::try_from(held_bytes(&texture, base)).ok()?;
     let from = usize::try_from(upload.address).ok()?;
-    let (stamp, check) = due(copy, (from, from.checked_add(size)?), frame, upload.now)?;
+    let (stamp, check) = due(
+        copy,
+        (from, from.checked_add(size)?),
+        frame,
+        upload.now || upload.changed,
+    )?;
     let unwatched = || {
         copy.unwatched
             .lock()
@@ -1851,7 +1959,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         _ => Look::Digest,
     };
     let taken = copy.taken.load(Ordering::Acquire);
-    let looked = check != Check::Written && look != Look::Changing;
+    let looked = check != Check::Written && look != Look::Changing && !upload.changed;
     let in_place = looked.then(|| digest_in_place(from, size)).flatten();
     if in_place.is_some_and(|digest| !changed_found(copy, (check, frame), digest)) {
         count_upload(LEFT_OUT);
@@ -1873,17 +1981,16 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         super::unread::note(Why::Zeros, (from, size), description, base);
         return None;
     }
-    let digest = if check == Check::Written {
-        0
-    } else if look == Look::Changing {
+    let digest = if look == Look::Changing {
         count_upload(UNREAD);
         0
     } else {
         let digest = digest_of(&title);
-        let changed = match in_place {
-            Some(_) => taken == 0 || copy.digest.load(Ordering::Acquire) != digest,
-            None => changed_found(copy, (check, frame), digest),
-        };
+        let changed = !looked
+            || match in_place {
+                Some(_) => taken == 0 || copy.digest.load(Ordering::Acquire) != digest,
+                None => changed_found(copy, (check, frame), digest),
+            };
         if !changed {
             count_upload(LEFT_OUT);
             return None;

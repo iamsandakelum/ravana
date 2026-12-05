@@ -747,10 +747,13 @@ fn staging_slot(
 /// known to show that view. A slot past the mirrored
 /// ones is left, and one already made from the same record is left as it
 /// is, unless it showed a copy taken out for a grown one, which is made
-/// again at its next asking. The slot's gate is held from a second look at
-/// what it was made from to the store of the record it is made from now,
-/// so a thread that waited there while another made the same record
-/// leaves the slot as that one made it.
+/// again at its next asking. The slot is noted among the heap's first, its
+/// placed texture's span and first level with them, before its view or
+/// any copy is made, as the reference notes a slot as the title writes
+/// it, so a copy made for it starts at the level it views. The slot's gate
+/// is held from a second look at what it was made from to the store of
+/// the record it is made from now, so a thread that waited there while
+/// another made the same record leaves the slot as that one made it.
 pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, for_draw: bool) {
     let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) else {
         return;
@@ -779,11 +782,12 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
             table::decode(i, g)
         })
         .flatten();
+    let view = unsafe { view_at(handle) };
+    let stale = crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw);
     let slot_now = make_slot_in(host, pc, heap, (slot, slot), for_draw, old.as_ref());
     let made = slot_now == Slot::Made;
     let interim = levels::take_interim();
     let standing = standin::take_noted();
-    let view = unsafe { view_at(handle) };
     if !made
         && !for_draw
         && let Some(view) = &view
@@ -800,7 +804,7 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         standin::wait(handle, copy);
     }
     drop(gate);
-    for stale in crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw) {
+    for stale in stale {
         let key = pc.built_key(stale);
         let shown = heap
             .handle(stale)

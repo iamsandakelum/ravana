@@ -6,16 +6,17 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+    D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use super::method;
 use crate::host::Host;
-use crate::list::handoff::{Run, Side};
+use crate::list::handoff::{Run, Side, may_wait};
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 use crate::object::S_OK;
@@ -357,6 +358,7 @@ fn narrow_rows_are_staged() {
         description,
         now: false,
         kept: false,
+        changed: false,
     };
     let staged = staged(host, &upload).unwrap();
     assert_eq!(staged.placed[0].Footprint.RowPitch, 256);
@@ -370,9 +372,9 @@ fn narrow_rows_are_staged() {
     drop(title);
 }
 
-/// Records on `list` a read-back of the first level of `copy`, `width` by
-/// `height` texels of four bytes, into `back`, the copy wanted in
-/// copy-source.
+/// Records on `list` a read-back of the first `width` by `height` texels,
+/// four bytes each, of the first level of `copy` into `back`, the copy
+/// wanted in copy-source.
 fn copy_out(
     list: &mut HostList,
     copy: &Arc<PcTexture>,
@@ -403,9 +405,23 @@ fn copy_out(
             SubresourceIndex: 0,
         },
     };
+    let corner = D3D12_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: width,
+        bottom: height,
+        back: 1,
+    };
     unsafe {
-        list.list()
-            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
+        list.list().CopyTextureRegion(
+            &raw const target,
+            0,
+            0,
+            0,
+            &raw const source,
+            Some(&raw const corner),
+        );
     }
     drop(ManuallyDrop::into_inner(target.pResource));
     drop(ManuallyDrop::into_inner(source.pResource));
@@ -434,6 +450,34 @@ fn upload_round(host: &Host, resource: usize) -> (Vec<u8>, u32, u32) {
     let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
     let landed = unsafe { std::slice::from_raw_parts(read, 256 * 16) }.to_vec();
     (landed, copy.uploads(), copy.state())
+}
+
+/// Runs on `host` one PC list for which the pass over textures picked by
+/// index asks the upload of the texture at `resource`, reading its copy's
+/// first level back when it was asked: the rows read and the copy's
+/// uploads so far; none when the pass did not ask it.
+fn pass_round(host: &Host, resource: usize) -> Option<(Vec<u8>, u32)> {
+    let mut list = HostList::fresh(host).unwrap();
+    if !unsafe { crate::resource::copies::ask_upload_ahead(&mut list, resource) } {
+        assert!(list.uploads().is_empty());
+        list.recycle();
+        return None;
+    }
+    let back = make(host, Kind::ReadBack, 256 * 16).unwrap();
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    copy_out(&mut list, &copy, &back.resource, (64, 16));
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(read, 256 * 16) }.to_vec();
+    Some((landed, copy.uploads()))
 }
 
 /// On the card: a texture placed at an address in the console's 4 KiB
@@ -760,17 +804,14 @@ fn uploads_ahead_that_stage_nothing_record_zeros() {
     unsafe { vm::free(base, 0, 0x8000) }.unwrap();
 }
 
-/// On the card, spec 07 3.4 step 9 and 3.14 step 7: a copy made while this
-/// thread asks for the PC's memory lies there, in a custom heap of the
-/// PC's pool, takes its upload and reads back as the rows its title memory
-/// was tiled from; let go on the way back to the card, it is made on the
-/// card at its next use.
+/// On the card, spec 07 3.8's check made by the pass over textures picked
+/// by index: a texture in write-watched title memory, uploaded once, is
+/// not asked again by the pass while the write log sees no write to it,
+/// nor when the bytes written are those its copy holds, nor after, its
+/// copy noted as holding them; with new rows written it is asked, staged
+/// at submission and read back as those rows, and then not asked again.
 #[test]
-fn copies_in_pc_memory_go_back_to_the_card() {
-    use crate::resource::copies::{back_to_card, in_pc_mode};
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
-    };
+fn the_pass_asks_only_changed_textures() {
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -790,6 +831,146 @@ fn copies_in_pc_memory_go_back_to_the_card() {
         ..ResourceDescription::default()
     };
     let texture = formats::layout(&description).unwrap();
+    let bytes = usize::try_from(texture.size).unwrap();
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1C_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let reserved = bytes.next_multiple_of(64 << 10);
+    let Ok(memory) = ravana_sys::vm::allocate(None, reserved, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let write_rows = |seed: u8| {
+        let rows = pattern(64, 16, seed);
+        let mut tiled = vec![0_u8; bytes];
+        layer
+            .layout
+            .tile(&mut tiled[start..], 0, 0, &rows, 256, 256 * 16)
+            .unwrap();
+        assert!(ravana_sys::safe::write(memory, &tiled));
+        rows
+    };
+    let rows = write_rows(4);
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            u64::try_from(memory).unwrap(),
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    assert_eq!(upload_round(host, resource), (rows.clone(), 1, 0x800));
+    assert_eq!(pass_round(host, resource), None);
+    assert_eq!(write_rows(4), rows);
+    assert_eq!(pass_round(host, resource), None);
+    assert_eq!(pass_round(host, resource), None);
+    let fresh = write_rows(6);
+    assert_eq!(pass_round(host, resource), Some((fresh, 2)));
+    assert_eq!(pass_round(host, resource), None);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, spec 07's first uploads ahead at submission: a first
+/// upload the pass asked while it could not go ahead, stand-ins off,
+/// reaches the submission still free to wait and goes ahead of the lists
+/// there, the copy queue leaving its copy filled in the common state; one
+/// a later list of the same submission also asks, reading it there, is
+/// joined to that ask and uploaded in the first list's lead-in instead,
+/// its copy left in copy-dest.
+#[test]
+fn first_uploads_that_may_wait_go_ahead_at_submission() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (ahead_memory, ahead) = placed_square(0);
+    let (joined_memory, joined) = placed_square(0);
+    crate::descriptor::standin::set_on(false);
+    let mut first = HostList::fresh(host).unwrap();
+    for made in [ahead, joined] {
+        let resource = made.expose_provenance();
+        assert!(unsafe { crate::resource::copies::ask_upload_ahead(&mut first, resource) });
+    }
+    assert!(first.uploads().iter().all(may_wait));
+    let mut second = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut second, joined.expose_provenance()) });
+    assert!(first.close().is_ok() && second.close().is_ok());
+    crate::descriptor::standin::set_on(true);
+    Run {
+        sides: vec![
+            Side {
+                host: first,
+                uploads: Vec::new(),
+            },
+            Side {
+                host: second,
+                uploads: Vec::new(),
+            },
+        ],
+        order: vec![0, 1],
+    }
+    .run(host);
+    let (went, _) = unsafe { copy_of(ahead.expose_provenance(), Ask::Peek) }.unwrap();
+    crate::resource::ahead::wait_for(&went);
+    crate::descriptor::standin::set_on(false);
+    let (stayed, _) = unsafe { copy_of(joined.expose_provenance(), Ask::Peek) }.unwrap();
+    assert!(went.filled() && stayed.filled());
+    assert_eq!((went.uploads(), went.state()), (1, 0));
+    assert_eq!((stayed.uploads(), stayed.state()), (1, 0x400));
+    drop((went, stayed));
+    for made in [ahead, joined] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { release(made) }, 0);
+    }
+    drop((ahead_memory, joined_memory));
+}
+
+/// On the card, spec 07 3.4 step 9 and 3.14 step 7: a copy made while this
+/// thread asks for the PC's memory, of a texture past half a block, which
+/// no free space of the card's blocks takes first, lies there, in a
+/// custom heap of the PC's memory, takes its upload and reads back as the
+/// rows its title memory was tiled from; let go on the way back to the
+/// card, it is made on the card at its next use.
+#[test]
+fn copies_in_pc_memory_go_back_to_the_card() {
+    use crate::resource::copies::{back_to_card, in_pc_mode};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 4096,
+        height: 2064,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
     let layer = &texture.planes[0];
     let start = usize::try_from(layer.offset).unwrap();
     let mut title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
@@ -798,11 +979,24 @@ fn copies_in_pc_memory_go_back_to_the_card() {
         .expose_provenance()
         .next_multiple_of(64 << 10);
     let skip = base - title.as_ptr().expose_provenance();
-    let rows = pattern(64, 16, 7);
+    let pitch = 4096 * 4;
+    let whole = pattern(4096, 2064, 7);
     layer
         .layout
-        .tile(&mut title[skip + start..], 0, 0, &rows, 256, 256 * 16)
+        .tile(
+            &mut title[skip + start..],
+            0,
+            0,
+            &whole,
+            pitch,
+            pitch * 2064,
+        )
         .unwrap();
+    let rows: Vec<u8> = whole
+        .chunks(pitch)
+        .take(16)
+        .flat_map(|row| row[..256].iter().copied())
+        .collect();
     let mut out = std::ptr::null_mut();
     let made = unsafe {
         create_at(
@@ -878,14 +1072,14 @@ fn placed_square(flags: u32) -> (Vec<u8>, *mut c_void) {
     (title, out)
 }
 
-/// On the card, spec 07 3.13: while the room's accounts leave no room on
-/// the card or in the PC's memory, a game-filled texture's copy waits,
-/// counted, and is not refused; a render target's copy is made on the
-/// card whatever the room; a buffer object's copy waits too. Once the
-/// figures leave room again, the texture's copy and the buffer object's
-/// are made at their next asking.
+/// On the card, as the reference makes copies whatever the room: while
+/// the room's accounts leave none on the card or in the PC's memory, a
+/// game-filled texture's copy is made on the card all the same, counted
+/// as made past the line, and a render target's too; a buffer object's
+/// copy waits, and is made at its next asking once the figures leave
+/// room again.
 #[test]
-fn copies_wait_for_room() {
+fn texture_copies_are_made_without_room() {
     use crate::memory::table::{find, register, unregister};
     use crate::resource::copies::totals;
     use crate::resource::room::{has_room, pc_has_room, read};
@@ -905,15 +1099,15 @@ fn copies_wait_for_room() {
     let full = (100_u64 << 30, 1_u64 << 30);
     read(full, full, false);
     assert!(!has_room() && !pc_has_room());
-    let waited = totals().waiting;
-    assert!(unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.is_none());
-    assert_eq!(totals().waiting, waited + 1);
+    let over = totals().over_line;
+    let (copy, _) = unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.unwrap();
+    assert!(!copy.in_pc());
+    assert_eq!(totals().over_line, over + 1);
     let (target_copy, _) = unsafe { copy_of(target.expose_provenance(), Ask::Make) }.unwrap();
     assert!(!target_copy.in_pc());
     assert!(find(host, start, 64).is_none());
     read((0, 0), (0, 0), false);
     assert!(has_room());
-    let (copy, _) = unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.unwrap();
     assert!(find(host, start, 64).is_some());
     drop((copy, target_copy));
     unregister(start, object);
@@ -924,19 +1118,18 @@ fn copies_wait_for_room() {
     drop((filled_memory, target_memory, memory));
 }
 
-/// The PC short of memory takes no copies into its memory: with the PC's
-/// memory under its line it has room only while the PC is not short, and
-/// past its line it refuses as before; the pool of upload buffers, trimmed
-/// to nothing, gives back the bytes it kept.
+/// The PC short of memory refuses no copy, as the reference's room in the
+/// PC's memory asks only its line: with the PC's memory under its line
+/// and the PC short, the PC's memory has room and takes a copy, and past
+/// its line it refuses as before; the pool of upload buffers, trimmed to
+/// nothing, gives back the bytes it kept.
 #[test]
-fn short_memory_takes_no_copy_into_the_pc() {
+fn short_memory_refuses_no_copy() {
     use crate::resource::room::{pc_has_room, read, take_pc};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     read((0, 0), (1 << 30, 4 << 30), true);
-    assert!(!pc_has_room());
-    read((0, 0), (1 << 30, 4 << 30), false);
     assert!(pc_has_room());
     assert!(take_pc(64 << 10));
     read((0, 0), (4 << 30, 4 << 30), false);
@@ -1078,10 +1271,10 @@ fn urgent_and_given_up_uploads() {
     let mut list = HostList::fresh(host).unwrap();
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert!(!list.uploads()[0].now);
-    assert!(list.uploads()[0].kept && !crate::list::handoff::may_wait(&list.uploads()[0]));
+    assert!(list.uploads()[0].kept && !may_wait(&list.uploads()[0]));
     let mut passed = list.uploads()[0].clone();
     passed.kept = false;
-    assert!(crate::list::handoff::may_wait(&passed));
+    assert!(may_wait(&passed));
     drop(passed);
     assert!(unsafe { ask_upload_now(&mut list, resource) });
     assert!(unsafe { ask_upload(&mut list, resource) });
@@ -1193,7 +1386,9 @@ fn texture_digests_tell_changes() {
 /// On the card, spec 07 3.8 over memory partly readable: a texture of
 /// 64 by 64 texels whose memory has only its first page committed, all
 /// zeros, is not staged and its copy stays unfilled, so it stays due;
-/// once the memory is whole and holds bytes, it is staged.
+/// once the memory is whole and holds bytes, it is staged. The reads that
+/// fault there need the safe copy's handler, put in here whatever ran
+/// before.
 #[test]
 fn partly_readable_zeros_are_not_uploaded() {
     use windows::Win32::System::Memory::{
@@ -1204,6 +1399,7 @@ fn partly_readable_zeros_are_not_uploaded() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     ravana_sys::probe::install();
+    ravana_sys::safe::install();
     let Some(host) = crate::host::host() else {
         return;
     };

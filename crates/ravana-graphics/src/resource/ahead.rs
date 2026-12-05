@@ -8,8 +8,11 @@
 //! texture is noted filled, so the slots that showed its stand-in are made
 //! again before the next submission's lists, where before every first
 //! upload was staged on the submitting thread within the staging budget
-//! and the rest carried. At most 96 MiB are on their way; past that
-//! uploads go into the lists as before. An upload a list must have in its
+//! and the rest carried. Such a first upload that reaches a submission's
+//! lead-in still free to wait, turned down for room when it was asked or
+//! carried from a submission before, goes ahead from there the same way.
+//! At most 96 MiB are on their way; past that uploads go into the lists
+//! as before. An upload a list must have in its
 //! own submission waits for one on its way first, a second at most, and no
 //! list stages one on its way. The copy queue's copies leave the texture
 //! in the common state, from which the lists take it.

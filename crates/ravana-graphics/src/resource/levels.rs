@@ -36,6 +36,158 @@ static GROWN: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
 /// took, and the bytes whole copies would have taken.
 static HELD_MADE: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Why a copy of a title texture starts at the level it starts at, for
+/// the census of held levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The texture lies in a block of its own, not memory the title placed
+    /// it in.
+    NotPlaced,
+    /// Held levels are off, or the texture is the alias of one the card
+    /// writes.
+    Off,
+    /// The texture is rendered to, holds depth or is written.
+    Written,
+    /// Not 2D, more than one slice, one level, or more than one sample.
+    Shape,
+    /// Without a console layout, or with more than one plane.
+    Planes,
+    /// Laid out in a mode whose addresses hang on the console's pipes.
+    Pipes,
+    /// No view asked for a level and no slot of a view heap views it.
+    Unknown,
+    /// A view asked for the first level.
+    Wanted,
+    /// A slot of a view heap views it from the first level.
+    Viewed,
+    /// Its first level asked is above 0, but no level above 0 is one the
+    /// host can have as its first.
+    Rounded,
+    /// Held from a level above 0.
+    Held,
+}
+
+impl Start {
+    /// Whether a copy starting for this cause may hold only some levels:
+    /// placed, held levels on, no alias the card writes, and a shape that
+    /// can.
+    pub const fn may_hold(self) -> bool {
+        matches!(
+            self,
+            Self::Unknown | Self::Wanted | Self::Viewed | Self::Rounded | Self::Held
+        )
+    }
+}
+
+/// The largest side, in texels, a copy made while the card has no room
+/// starts at: 256.
+const COARSE_SIDE: u64 = 256;
+
+/// The copies of a sweep that grow from a coarse start at most.
+pub const MOST_GROWN: usize = 256;
+
+/// Copies made coarse while the card had no room, with their title
+/// textures, to grow once it has room again.
+static COARSE: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
+
+/// Copies made coarse so far, and those a sweep grew.
+static COARSE_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The causes [`Start`] tells apart.
+const STARTS: usize = 11;
+
+/// Copies made since the start, by why they start where they do.
+static STARTED: [AtomicU64; STARTS] = [const { AtomicU64::new(0) }; STARTS];
+
+/// The title's views of placed textures with more than one level since
+/// the start: 2D ones from level 0, 1, 2 and 3 or more; 2D arrays from 0
+/// and above it; others from 0 and above it.
+static VIEWED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Whether the census of held levels was given to the meter.
+static TELLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Gives the census to the meter, once.
+fn tell() {
+    if !TELLING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+}
+
+/// Counts a copy made starting where it does for `start`.
+pub fn note_start(start: Start) {
+    tell();
+    STARTED[start as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts a view the title wrote of a placed texture of `levels` levels,
+/// of view dimension `dimension` from level `first`; textures of one level
+/// are left out.
+pub fn note_view(dimension: u32, first: u32, levels: u32) {
+    if levels <= 1 {
+        return;
+    }
+    tell();
+    if let Some(count) = VIEWED.get(view_bucket(dimension, first)) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Where the census counts a view of dimension `dimension` from level
+/// `first`: 2D views at their first level, 3 for any from 3 on; 2D arrays
+/// at 4 from level 0 and 5 above it; others at 6 from level 0 and 7 above
+/// it.
+pub fn view_bucket(dimension: u32, first: u32) -> usize {
+    match (dimension, first) {
+        (4, first) => usize::try_from(first.min(3)).unwrap_or(3),
+        (5, 0) => 4,
+        (5, _) => 5,
+        (_, 0) => 6,
+        _ => 7,
+    }
+}
+
+/// Tells, on the meter's longer lines, the census of held levels: copies
+/// made by why they start where they do, and the title's views of placed
+/// textures with levels by their first level; nothing before either was
+/// counted.
+fn speak(_frames: u64, long: bool) {
+    if !long {
+        return;
+    }
+    let started = STARTED
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    let viewed = VIEWED.each_ref().map(|count| count.load(Ordering::Relaxed));
+    tracing::info!(
+        target: "d3d12",
+        not_placed = started[Start::NotPlaced as usize],
+        off = started[Start::Off as usize],
+        written = started[Start::Written as usize],
+        shape = started[Start::Shape as usize],
+        planes = started[Start::Planes as usize],
+        pipes = started[Start::Pipes as usize],
+        first_unknown = started[Start::Unknown as usize],
+        wanted_first = started[Start::Wanted as usize],
+        viewed_first = started[Start::Viewed as usize],
+        rounded_down = started[Start::Rounded as usize],
+        held = started[Start::Held as usize],
+        "copies of the title's textures made since the start, by why they start at the level they do"
+    );
+    tracing::info!(
+        target: "d3d12",
+        d2_from_0 = viewed[0],
+        d2_from_1 = viewed[1],
+        d2_from_2 = viewed[2],
+        d2_from_3_on = viewed[3],
+        array_from_0 = viewed[4],
+        array_above_0 = viewed[5],
+        other_from_0 = viewed[6],
+        other_above_0 = viewed[7],
+        "views of placed textures with levels the title wrote since the start, by their first level"
+    );
+}
+
 thread_local! {
     /// Whether the view this thread made last showed a copy other than its
     /// texture's own, one taken out for a grown copy not yet filled.
@@ -65,14 +217,26 @@ pub fn on() -> bool {
 /// slice, more than one level, single-sampled, one plane, and laid out in
 /// a mode whose addresses do not hang on the console's pipes.
 pub fn shape_fits(description: &ResourceDescription) -> bool {
-    let filled = description.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) == 0;
-    filled
-        && description.dimension == 3
-        && description.depth_or_array <= 1
-        && levels(description) > 1
-        && description.samples <= 1
-        && layout(description)
-            .is_some_and(|texture| texture.planes.len() == 1 && !texture.swizzle.xor())
+    unfit(description).is_none()
+}
+
+/// Which rule of [`shape_fits`] a texture of `description` breaks first:
+/// written, its shape, its planes or its pipes; none when it fits.
+pub fn unfit(description: &ResourceDescription) -> Option<Start> {
+    if description.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0 {
+        return Some(Start::Written);
+    }
+    if description.dimension != 3
+        || description.depth_or_array > 1
+        || levels(description) <= 1
+        || description.samples > 1
+    {
+        return Some(Start::Shape);
+    }
+    let Some(texture) = layout(description).filter(|texture| texture.planes.len() == 1) else {
+        return Some(Start::Planes);
+    };
+    texture.swizzle.xor().then_some(Start::Pipes)
 }
 
 /// The level a view from `first` reads title memory from, spec 07 3.5: 0
@@ -122,6 +286,80 @@ pub fn base_level(description: &ResourceDescription, first: u32) -> u32 {
         base -= 1;
     }
     base
+}
+
+/// The level a copy of a texture of `description` that would start at
+/// `base` starts at while the card has no room, blurred rather than left
+/// out until room comes back: the first level from `base` on whose sides
+/// are 256 texels or fewer, as [`base_level`] holds it; `base` for a shape
+/// that cannot hold some levels.
+pub fn coarse_base(description: &ResourceDescription, base: u32) -> u32 {
+    if !shape_fits(description) {
+        return base;
+    }
+    let last = levels(description).saturating_sub(1);
+    let mut first = base;
+    while first < last
+        && (description.width >> first).max(u64::from(description.height >> first)) > COARSE_SIDE
+    {
+        first += 1;
+    }
+    base_level(description, first).max(base)
+}
+
+/// Notes `copy` of the title texture at `resource`, made coarse while the
+/// card had no room, to grow once it has room; told at the first and each
+/// power of two.
+pub fn note_coarse(resource: usize, copy: &Arc<PcTexture>) {
+    COARSE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((resource, Arc::downgrade(copy)));
+    let made = COARSE_COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if made.is_power_of_two() {
+        tracing::info!(target: "d3d12", made, grown = COARSE_COUNTS[1].load(Ordering::Relaxed), "copies of the title's textures made coarse while the card had no room");
+    }
+}
+
+/// Grows the copies made coarse while the card had no room, the card
+/// having room again: the slots of the visible view heaps showing those
+/// their textures still name are made again for draws, which takes each
+/// out for one holding the levels its views ask, shown once filled, as a
+/// view asking a level its copy lacks does; up to `most` of them, the rest
+/// kept for the next sweep, those gone or let go forgotten. The descriptor
+/// rounds stay held off by the caller, the sweep inside a submission's
+/// turn, whose hold taken again here waited for itself and stopped the
+/// line for good (combined-17 at 62.5 s). The copies grown.
+pub fn grow_coarse(host: &Host, most: usize) -> usize {
+    let listed = std::mem::take(&mut *COARSE.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut alive = Vec::new();
+    let mut kept = Vec::new();
+    for (resource, weak) in listed {
+        let Some(copy) = weak.upgrade() else {
+            continue;
+        };
+        if !unsafe { super::copies::names(resource, &copy) } {
+            continue;
+        }
+        if alive.len() < most {
+            alive.push(copy);
+        } else {
+            kept.push((resource, weak));
+        }
+    }
+    COARSE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(kept);
+    if alive.is_empty() {
+        return 0;
+    }
+    let picked: HashSet<usize> = alive.iter().map(|copy| Arc::as_ptr(copy).addr()).collect();
+    crate::descriptor::pc::remake_holding(host, |copy| picked.contains(&Arc::as_ptr(copy).addr()));
+    drop(alive);
+    let grown = picked.len();
+    COARSE_COUNTS[1].fetch_add(u64::try_from(grown).unwrap_or(u64::MAX), Ordering::Relaxed);
+    grown
 }
 
 /// `description` cut to start at level `base`: its sides halved that many
