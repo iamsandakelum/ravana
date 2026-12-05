@@ -8,10 +8,12 @@ use crate::identity;
 mod combined;
 mod heap;
 mod settings;
+mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
+pub use structures::StructureMemory;
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +144,8 @@ pub struct Hooks {
     pub write_combined: WriteCombinedWrites,
     /// The settings manager and the ray tracing fields of its blocks.
     pub settings: SettingsManager,
+    /// The memory of the ray-tracing structures.
+    pub structure_memory: StructureMemory,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -236,6 +240,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     heap_events: heap::HEAP_EVENTS_1_0_2_1,
     write_combined: combined::WRITE_COMBINED_1_0_2_1,
     settings: settings::SETTINGS_1_0_2_1,
+    structure_memory: structures::STRUCTURE_MEMORY_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -419,6 +424,26 @@ mod tests {
         assert_eq!(
             settings.verify(base, |address, _| address != apply),
             Some(settings.apply.offset)
+        );
+    }
+
+    /// The structure memory's two functions lie in the code with a start a
+    /// jump fits in, nothing in it moved, and its check names the first
+    /// whose start differs.
+    #[test]
+    fn the_structure_memory_functions_lie_in_the_code() {
+        let memory = &HOOKS_1_0_2_1.structure_memory;
+        for (_, function) in memory.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let base = 0x1_4000_0000;
+        assert_eq!(memory.verify(base, |_, _| true), None);
+        let given_back = base + memory.given_back.offset;
+        assert_eq!(
+            memory.verify(base, |address, _| address != given_back),
+            Some(memory.given_back.offset)
         );
     }
 
