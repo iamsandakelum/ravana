@@ -7,9 +7,11 @@ use crate::identity;
 
 mod combined;
 mod heap;
+mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
+pub use structures::StructureMemory;
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,23 @@ pub struct StreamPager {
     pub read_back: Function,
     /// The functions the read-back calls.
     pub read_back_calls: ReadBackCalls,
+    /// `alloc_block(size) -> address`, under the pager's lock: a block of
+    /// window A holding `size` bytes, a power of two of 64 KiB pages from
+    /// the pool's buddy allocator, or 0. Texture levels' memory comes from
+    /// it, past the resource maps, and the pool's count is its caller's.
+    pub alloc_block: Function,
+    /// `free_block(address, size)`, under the pager's lock: the block at
+    /// `address` given back; an address outside window A is let be.
+    pub free_block: Function,
+    /// `pages_busy(address, size) -> bool`: whether a pool page under the
+    /// range is still busy, before texture levels there are let go.
+    pub pages_busy: Function,
+    /// `page_command(commands, kind, address, size)`, under the pager's
+    /// lock: marks the pool pages under the range with one of six states
+    /// and records the mapping their windows' pages want for the pager's
+    /// copy queue; through a stream device's method, after a block for
+    /// texture levels is handed out and before it goes back.
+    pub page_command: Function,
     /// `write_back(map)`, which every place function of the streaming
     /// stores ends with, on the resource's map once the resource is built:
     /// while the windows are one it writes back every cache line of the
@@ -121,6 +140,8 @@ pub struct Hooks {
     pub heap_events: HeapEvents,
     /// The writes into the write-combined heap.
     pub write_combined: WriteCombinedWrites,
+    /// The memory of the ray-tracing structures.
+    pub structure_memory: StructureMemory,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -173,6 +194,26 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
             new16: 0x4F9_7130,
             plain_size: 0x97_9820,
         },
+        alloc_block: Function {
+            offset: 0x221_B9E0,
+            start: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+            moved: &[],
+        },
+        free_block: Function {
+            offset: 0x4F8_F330,
+            start: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            moved: &[],
+        },
+        pages_busy: Function {
+            offset: 0x4FD_2870,
+            start: PUSH_R14_RSI_RDI_RBX,
+            moved: &[],
+        },
+        page_command: Function {
+            offset: 0xF_7C20,
+            start: PUSH_R14_RSI_RDI_RBX,
+            moved: &[],
+        },
         write_back: Function {
             offset: 0x50F_75C0,
             start: &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04],
@@ -194,6 +235,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     },
     heap_events: heap::HEAP_EVENTS_1_0_2_1,
     write_combined: combined::WRITE_COMBINED_1_0_2_1,
+    structure_memory: structures::STRUCTURE_MEMORY_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -206,13 +248,17 @@ pub fn hooks(blake3: &str) -> Option<&'static Hooks> {
 impl StreamPager {
     /// The functions Ravana replaces, in the order it replaces them, each
     /// with its name for the log.
-    pub fn functions(&self) -> [(&'static str, Function); 5] {
+    pub fn functions(&self) -> [(&'static str, Function); 9] {
         [
             ("init", self.init),
             ("map", self.map),
             ("unmap", self.unmap),
             ("span", self.span),
             ("read-back", self.read_back),
+            ("block", self.alloc_block),
+            ("block release", self.free_block),
+            ("busy pages", self.pages_busy),
+            ("page command", self.page_command),
         ]
     }
 
@@ -341,6 +387,26 @@ mod tests {
         assert_eq!(
             writes.verify(base, |address, _| address != release),
             Some(writes.release.offset)
+        );
+    }
+
+    /// The structure memory's two functions lie in the code with a start a
+    /// jump fits in, nothing in it moved, and its check names the first
+    /// whose start differs.
+    #[test]
+    fn the_structure_memory_functions_lie_in_the_code() {
+        let memory = &HOOKS_1_0_2_1.structure_memory;
+        for (_, function) in memory.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let base = 0x1_4000_0000;
+        assert_eq!(memory.verify(base, |_, _| true), None);
+        let given_back = base + memory.given_back.offset;
+        assert_eq!(
+            memory.verify(base, |address, _| address != given_back),
+            Some(memory.given_back.offset)
         );
     }
 

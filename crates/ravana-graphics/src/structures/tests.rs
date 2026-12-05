@@ -1,0 +1,362 @@
+//! Host ray-tracing structures: ranges cut and joined, instances given
+//! host structures, the formats the host builds from, structures ended by
+//! others over their bytes, and, on the card, levels built, updated,
+//! copied and refused, built from the console's packed indices and
+//! quantised positions, and ended as the title gives their memory back.
+
+use std::collections::BTreeMap;
+use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+};
+
+use super::slabs::{give_range, scratch_size, take_range};
+use super::{
+    ALLOW_UPDATE, BOOK, COUNTS, Inputs, Job, NAMELESS, Refusal, Triangles, UNPACKED_INDICES,
+    UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made, bottom_of, given_back, overlapping,
+    record_copy, record_jobs, rewrite, shape_of,
+};
+use crate::list::host::HostList;
+use crate::memory::factory::{Kind, make};
+
+/// Ranges are cut from the first free range that takes them, and given
+/// back joined to the free ranges they touch, so a buffer cut whole and
+/// given back in any order is one free range again.
+#[test]
+fn ranges_are_cut_first_fit_and_joined() {
+    let mut ranges = BTreeMap::from([(0, 4096)]);
+    assert_eq!(take_range(&mut ranges, 1024), Some(0));
+    assert_eq!(take_range(&mut ranges, 2048), Some(1024));
+    assert_eq!(take_range(&mut ranges, 2048), None);
+    assert_eq!(take_range(&mut ranges, 1024), Some(3072));
+    assert!(ranges.is_empty());
+    give_range(&mut ranges, 1024, 2048);
+    assert_eq!(take_range(&mut ranges, 512), Some(1024));
+    give_range(&mut ranges, 3072, 1024);
+    give_range(&mut ranges, 0, 1024);
+    give_range(&mut ranges, 1024, 512);
+    assert_eq!(ranges, BTreeMap::from([(0, 4096)]));
+}
+
+/// Scratch comes in powers of two from 1 MiB.
+#[test]
+fn scratch_comes_in_powers_of_two() {
+    assert_eq!(scratch_size(1), 1 << 20);
+    assert_eq!(scratch_size((1 << 20) + 1), 2 << 20);
+    assert_eq!(scratch_size(5 << 20), 8 << 20);
+}
+
+/// An instance naming a host structure is given its card address, its
+/// mask kept; one naming none is given no structure and a mask of 0; of
+/// the flags only the host's four stay.
+#[test]
+fn instances_name_host_structures() {
+    let mut instance = [0_u8; 64];
+    instance[48..52].copy_from_slice(&0xFF00_0007_u32.to_le_bytes());
+    instance[52..56].copy_from_slice(&0xC500_0003_u32.to_le_bytes());
+    instance[56..].copy_from_slice(&0x1234_5600_u64.to_le_bytes());
+    assert_eq!(bottom_of(&instance), 0x1234_5600);
+    let mut named = instance;
+    rewrite(&mut named, Some(0xABCD_0000));
+    assert_eq!(bottom_of(&named), 0xABCD_0000);
+    assert_eq!(named[51], 0xFF);
+    assert_eq!(named[55], 0x05);
+    assert_eq!(named[..55], instance[..55]);
+    let mut nameless = instance;
+    rewrite(&mut nameless, None);
+    assert_eq!(bottom_of(&nameless), 0);
+    assert_eq!(nameless[51], 0);
+    assert_eq!(nameless[48..51], instance[48..51]);
+}
+
+/// The host builds from 16 and 32-bit indices or none, and from the
+/// position formats of DXR 1.1 with their components' bytes; the
+/// console's packed indices as 16-bit ones and its quantised positions of
+/// 8 bytes once unpacked; other formats are refused.
+#[test]
+fn formats_the_host_builds_from() {
+    let triangles = |index_format, vertex_format| Triangles {
+        index_format,
+        vertex_format,
+        ..Triangles::default()
+    };
+    let read = |index_format, vertex_format| {
+        shape_of(&triangles(index_format, vertex_format)).map(|shape| {
+            let sizes = (shape.index_format.0, shape.index_bytes);
+            (
+                sizes,
+                (shape.component, shape.vertex_bytes),
+                (shape.packed, shape.quantised),
+            )
+        })
+    };
+    assert_eq!(read(57, 6), Ok(((57, 2), (4, 12), (false, false))));
+    assert_eq!(read(42, 10), Ok(((42, 4), (2, 8), (false, false))));
+    assert_eq!(read(0, 24), Ok(((0, 0), (4, 4), (false, false))));
+    assert_eq!(read(0, 49), Ok(((0, 0), (1, 2), (false, false))));
+    assert_eq!(read(53, 6), Ok(((57, 2), (4, 12), (true, false))));
+    assert_eq!(read(57, 16), Ok(((57, 2), (4, 8), (false, true))));
+    assert_eq!(read(41, 6), Err(Refusal::Format));
+    assert_eq!(read(57, 2), Err(Refusal::Format));
+}
+
+/// A structure whose bytes meet another's ends it: the one before it that
+/// reaches into it and those starting inside it; those beside it, and the
+/// one at its own address, stay.
+#[test]
+fn structures_over_others_end_them() {
+    let book = BTreeMap::from([
+        (0x1000_u64, 0x100_u64),
+        (0x1100, 0x200),
+        (0x1300, 0x100),
+        (0x1400, 0x100),
+        (0x2000, 0x1000),
+    ]);
+    let span = |value: &u64| *value;
+    let none = Vec::<u64>::new();
+    assert_eq!(overlapping(&book, span, (0x1100, 0x200)), none);
+    assert_eq!(overlapping(&book, span, (0x1080, 0x100)), [0x1000, 0x1100]);
+    assert_eq!(overlapping(&book, span, (0x1200, 0x180)), [0x1100, 0x1300]);
+    assert_eq!(overlapping(&book, span, (0x2800, 0x10)), [0x2000]);
+    assert_eq!(overlapping(&book, span, (0x1500, 0xB00)), none);
+}
+
+/// One triangle of three vertices of 32-bit floats, indexed by 16-bit
+/// indices, in the test's own memory `vertices` and `indices`.
+fn triangle(vertices: &[f32], indices: &[u16]) -> Triangles {
+    Triangles {
+        flags: 1,
+        index_format: 57,
+        vertex_format: 6,
+        indices: 3,
+        vertices: 3,
+        index_buffer: u64::try_from(indices.as_ptr().expose_provenance()).unwrap(),
+        vertex_buffer: u64::try_from(vertices.as_ptr().expose_provenance()).unwrap(),
+        stride: 12,
+        ..Triangles::default()
+    }
+}
+
+/// An instance of the bottom level at title address `bottom`, with the
+/// identity transform and every mask bit.
+fn instance(bottom: u64) -> [u8; 64] {
+    let mut instance = [0_u8; 64];
+    for at in [0, 20, 40] {
+        instance[at..at + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+    }
+    instance[51] = 0xFF;
+    instance[56..].copy_from_slice(&bottom.to_le_bytes());
+    instance
+}
+
+/// A job of 4096 bytes at `destination` with the console's `flags`,
+/// from `source`, of `inputs`.
+fn job(destination: u64, flags: u32, source: u64, inputs: Inputs) -> Job {
+    Job {
+        destination,
+        span: 4096,
+        flags,
+        source,
+        inputs: Ok(inputs),
+    }
+}
+
+/// The sizes the card gives the structures at title addresses `built`,
+/// asked at the end of `list`, which is run and let go.
+fn sizes_on_the_card(host: &crate::host::Host, mut list: HostList, built: &[u64]) -> Vec<u64> {
+    let gpus: Vec<u64> = built
+        .iter()
+        .map(|&address| at(address).unwrap().0)
+        .collect();
+    let sizes = make(host, Kind::Shared, 256).unwrap();
+    let asked = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+        DestBuffer: sizes.gpu,
+        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
+    };
+    let newest = list.newest().cloned().unwrap();
+    unsafe { newest.EmitRaytracingAccelerationStructurePostbuildInfo(&raw const asked, &gpus) };
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    list.recycle();
+    let written = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::with_exposed_provenance::<u64>(sizes.cpu),
+            built.len(),
+        )
+    };
+    written.to_vec()
+}
+
+/// On the card: a top level and the bottom level it names, asked in that
+/// order, are built bottom first, the top level holding the bottom level's
+/// range and an instance naming nothing counted; an update in place keeps
+/// the bottom level's range, a copy clones it into another, and the card
+/// gives each a size within its range. A structure refused takes out what
+/// stood at its address.
+#[test]
+fn structures_are_built_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let (bottom, top, copied) = (0x7E00_0000_0000_u64, 0x7E00_0010_0000, 0x7E00_0020_0000);
+    let nameless = COUNTS[NAMELESS].load(Ordering::Relaxed);
+    let updates = COUNTS[UPDATES].load(Ordering::Relaxed);
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [
+        job(
+            top,
+            0,
+            0,
+            Inputs::Top(vec![instance(bottom), instance(0x7D00_0000)]),
+        ),
+        job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles])),
+    ];
+    record_jobs(host, &mut list, &jobs, false);
+    let (bottom_gpu, bottom_top) = at(bottom).unwrap();
+    assert!(!bottom_top && at(top).unwrap().1);
+    {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let holds = &book.get(&top).unwrap().holds;
+        let named: Vec<u64> = holds.iter().map(|range| range.gpu()).collect();
+        assert_eq!(named, [bottom_gpu]);
+    }
+    assert_eq!(COUNTS[NAMELESS].load(Ordering::Relaxed), nameless + 1);
+    let update = job(
+        bottom,
+        ALLOW_UPDATE | UPDATE,
+        bottom,
+        Inputs::Bottom(vec![triangles]),
+    );
+    record_jobs(host, &mut list, &[update], false);
+    assert_eq!(at(bottom).unwrap().0, bottom_gpu);
+    assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
+    record_copy(host, &mut list, copied, bottom);
+    let (copy_gpu, copy_top) = at(copied).unwrap();
+    assert!(!copy_top && copy_gpu != bottom_gpu);
+    let built = [bottom, top, copied];
+    let sizes = sizes_on_the_card(host, list, &built);
+    let lengths = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        built.map(|address| book.get(&address).unwrap().range.len())
+    };
+    for (size, len) in sizes.iter().zip(lengths) {
+        assert!(*size > 0 && *size <= len, "{sizes:?} {lengths:?}");
+    }
+    let mut list = HostList::fresh(host).unwrap();
+    let refused = Job {
+        inputs: Err(Refusal::PackedIndices),
+        ..job(copied, 0, 0, Inputs::Bottom(Vec::new()))
+    };
+    record_jobs(host, &mut list, &[refused], false);
+    assert_eq!(at(copied), None);
+}
+
+/// On the card: a bottom level of the console's packed indices and
+/// quantised positions is built from what the passes unpack, each counted.
+#[test]
+fn packed_geometries_are_built_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let packed: [u32; 11] = [
+        1,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        (1 << 7) | (2 << 14),
+        2 | (1 << 7) | (3 << 14),
+        1 << 16,
+        2 | (3 << 16),
+    ];
+    let floats = [0.0_f32, 0.0, 0.0].map(f32::to_bits);
+    let scale = [1.0_f32, 1.0, 1.0].map(f32::to_bits);
+    let mut quantised = floats.to_vec();
+    quantised.extend([2, scale[0], scale[1], scale[2], 0]);
+    quantised.extend([0, 0, 1 << 8, 0, 0, 1, 1 << 8, 1]);
+    let address = |words: &[u32]| u64::try_from(words.as_ptr().expose_provenance()).unwrap();
+    let triangles = Triangles {
+        flags: 1,
+        index_format: 53,
+        vertex_format: 16,
+        indices: 6,
+        vertices: 4,
+        index_buffer: address(&packed),
+        vertex_buffer: address(&quantised) + 32,
+        stride: 8,
+        ..Triangles::default()
+    };
+    let destination = 0x7E00_0030_0000_u64;
+    let indices = COUNTS[UNPACKED_INDICES].load(Ordering::Relaxed);
+    let positions = COUNTS[UNPACKED_POSITIONS].load(Ordering::Relaxed);
+    let mut list = HostList::fresh(host).unwrap();
+    let built = job(destination, 0, 0, Inputs::Bottom(vec![triangles]));
+    record_jobs(host, &mut list, &[built], false);
+    assert!(at(destination).is_some());
+    assert_eq!(
+        COUNTS[UNPACKED_INDICES].load(Ordering::Relaxed),
+        indices + 1
+    );
+    assert_eq!(
+        COUNTS[UNPACKED_POSITIONS].load(Ordering::Relaxed),
+        positions + 1
+    );
+    let sizes = sizes_on_the_card(host, list, &[destination]);
+    assert!(sizes[0] > 0, "{sizes:?}");
+}
+
+/// On the card: a structure ends when the title gives its memory back,
+/// and every structure in a block of structure memory when the block goes
+/// back; one elsewhere stays.
+#[test]
+fn structures_end_with_their_memory() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let block = 0x7E00_0040_0000_u64;
+    let (first, second, apart) = (block + 0x1000, block + 0x3000, block + 0x10_0000);
+    block_made(block, 0x8000);
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [first, second, apart].map(|at| job(at, 0, 0, Inputs::Bottom(vec![triangles])));
+    record_jobs(host, &mut list, &jobs, false);
+    assert!(
+        [first, second, apart]
+            .iter()
+            .all(|&address| at(address).is_some())
+    );
+    given_back(apart);
+    assert_eq!(at(apart), None);
+    assert!(at(first).is_some() && at(second).is_some());
+    given_back(block);
+    assert_eq!((at(first), at(second)), (None, None));
+}

@@ -1,10 +1,14 @@
 //! `xboxbvhbuilder.dll`, the console's builder of ray-tracing structures,
-//! served in its place where ray tracing runs off, spec 15 3.3.2: nothing
-//! is built and nothing recorded. A prebuild tells a size for the
-//! structure's shape, the sizes a build is asked for go into the game's
-//! memory at once, and copies, rehydrates and checks do nothing.
+//! served in its place, spec 15 3.3.2. A prebuild tells a size for the
+//! structure's shape and the sizes a build is asked for go into the game's
+//! memory at once. With host structures on (graphics' `structures`), each
+//! build, batched build, rehydrate on a list and copy is read at its call
+//! and recorded on the game's list as a host structure in its place;
+//! otherwise nothing is built or recorded. A rehydrate on the processor
+//! and the checks do nothing.
 
 pub mod answers;
+pub mod jobs;
 pub mod layout;
 
 #[cfg(test)]
@@ -13,6 +17,7 @@ mod tests;
 use std::ffi::c_void;
 
 use layout::{Batched, Build, Inputs, Postbuild, Prebuild};
+use ravana_graphics::structures;
 
 /// The game's builder object, in bytes.
 const OBJECT: usize = 24;
@@ -145,7 +150,8 @@ unsafe extern "system" fn prebuild(
     unsafe { out.write_unaligned(told) };
 }
 
-/// A build: nothing recorded, the sizes it is asked for answered at once.
+/// A build: the sizes it is asked for answered at once, and with host
+/// structures on, the structure recorded on `list`.
 ///
 /// # Safety
 ///
@@ -153,7 +159,7 @@ unsafe extern "system" fn prebuild(
 /// descriptions, as the game passes them; either may be null.
 unsafe extern "system" fn build(
     _this: *mut u8,
-    _list: *mut c_void,
+    list: *mut c_void,
     build: *const Build,
     count: u32,
     postbuild: *const Postbuild,
@@ -163,9 +169,14 @@ unsafe extern "system" fn build(
     };
     let asked = unsafe { items(postbuild, count) };
     unsafe { answers::answer(&build.inputs, asked) };
+    if structures::on() {
+        let job = unsafe { jobs::job(build, false) };
+        structures::build(list.expose_provenance(), vec![job], false);
+    }
 }
 
-/// A batch of builds, each as [`build`].
+/// A batch of builds, each as [`build`], the structures recorded on `list`
+/// together.
 ///
 /// # Safety
 ///
@@ -173,11 +184,12 @@ unsafe extern "system" fn build(
 /// or is null.
 unsafe extern "system" fn build_batched(
     _this: *mut u8,
-    _list: *mut c_void,
+    list: *mut c_void,
     count: u32,
     elements: *const Batched,
 ) {
-    for element in unsafe { items(elements, count) } {
+    let elements = unsafe { items(elements, count) };
+    for element in elements {
         let Ok(at) = usize::try_from(element.postbuild) else {
             continue;
         };
@@ -189,29 +201,72 @@ unsafe extern "system" fn build_batched(
         };
         unsafe { answers::answer(&element.build.inputs, asked) };
     }
+    if structures::on() {
+        let read = elements
+            .iter()
+            .filter(|element| element.build.destination != 0)
+            .map(|element| unsafe { jobs::job(&element.build, false) })
+            .collect();
+        structures::build(list.expose_provenance(), read, false);
+    }
 }
 
-/// A copy of a structure: nothing to copy.
-extern "system" fn copy(_this: *mut u8, _list: *mut c_void, _to: u64, _from: u64, _mode: u32) {}
+/// A copy of a structure: with host structures on, the source's recorded
+/// on `list` as a clone at `to`, for a compaction too.
+extern "system" fn copy(_this: *mut u8, list: *mut c_void, to: u64, from: u64, _mode: u32) {
+    if structures::on() {
+        structures::copy(list.expose_provenance(), to, from);
+    }
+}
 
-/// Batched rehydrates from packed sources: nothing to build.
-extern "system" fn rehydrate_from(
+/// With host structures on, the `count` rehydrates at `builds` recorded on
+/// `list` as full builds of their descriptions.
+///
+/// # Safety
+///
+/// `builds` points at `count` build descriptions, as the game passes them,
+/// or is null.
+unsafe fn rehydrated(list: *mut c_void, count: u32, builds: *const Build) {
+    if !structures::on() {
+        return;
+    }
+    let read = unsafe { items(builds, count) }
+        .iter()
+        .filter(|build| build.destination != 0)
+        .map(|build| unsafe { jobs::job(build, true) })
+        .collect();
+    structures::build(list.expose_provenance(), read, true);
+}
+
+/// Batched rehydrates from packed sources, which the host does not read:
+/// as [`rehydrated`].
+///
+/// # Safety
+///
+/// As [`rehydrated`].
+unsafe extern "system" fn rehydrate_from(
     _this: *mut u8,
-    _list: *mut c_void,
-    _count: u32,
-    _builds: *const Build,
+    list: *mut c_void,
+    count: u32,
+    builds: *const Build,
     _sources: *const u64,
 ) -> i32 {
+    unsafe { rehydrated(list, count, builds) };
     S_OK
 }
 
-/// Batched rehydrates: nothing to build.
-extern "system" fn rehydrate(
+/// Batched rehydrates: as [`rehydrated`].
+///
+/// # Safety
+///
+/// As [`rehydrated`].
+unsafe extern "system" fn rehydrate(
     _this: *mut u8,
-    _list: *mut c_void,
-    _count: u32,
-    _builds: *const Build,
+    list: *mut c_void,
+    count: u32,
+    builds: *const Build,
 ) -> i32 {
+    unsafe { rehydrated(list, count, builds) };
     S_OK
 }
 

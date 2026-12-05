@@ -62,6 +62,7 @@ fn the_heap_is_fed_at_announcements() {
     let length = u64::try_from(size).unwrap();
     assert!(ravana_sys::safe::write(memory, &vec![0x11; size]));
     ravana_watch::notices::reserved(memory, size, (HEAP_FLAGS, 0x04));
+    super::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
     hooked();
     let copy = crate::memory::table::find(host, base + 0x1000, 0x100).unwrap();
     assert!(copy.is_fed() && made() && holds(base, length));
