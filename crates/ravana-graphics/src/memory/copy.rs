@@ -1049,6 +1049,13 @@ impl Copy {
             .map(|buffer| buffer.gpu)
     }
 
+    /// The processor address of the PC side's byte at offset `from`; none
+    /// without a PC mapping.
+    pub fn pc_at(&self, from: u64) -> Option<usize> {
+        let offset = usize::try_from(from).ok()?;
+        (self.buffer.cpu != 0).then(|| self.buffer.cpu + offset)
+    }
+
     /// Puts the PC side's bytes from offset `from` to `to` into `out` in
     /// place of what it held; nothing without a PC mapping.
     pub fn hold_into(&self, from: u64, to: u64, out: &mut Vec<u8>) {
