@@ -73,8 +73,15 @@ impl Account {
     /// Whether anything more fits with `kept` bytes kept aside: under the
     /// line, or no line known.
     pub fn has_room_keeping(&self, kept: u64) -> bool {
+        self.has_room_crediting(kept, 0)
+    }
+
+    /// Whether anything more fits with `kept` bytes kept aside and
+    /// `credit` bytes of its use free for copies all the same: under the
+    /// line, or no line known.
+    pub fn has_room_crediting(&self, kept: u64, credit: u64) -> bool {
         let line = self.line();
-        line == 0 || self.in_use().saturating_add(kept) < line
+        line == 0 || self.in_use().saturating_sub(credit).saturating_add(kept) < line
     }
 
     /// Takes `bytes` for a copy when they fit under the line, or with no
@@ -86,8 +93,19 @@ impl Account {
     /// Takes `bytes` for a copy when they fit under the line with `kept`
     /// bytes kept aside, or with no line known: whether they were taken.
     pub fn take_keeping(&self, bytes: u64, kept: u64) -> bool {
+        self.take_crediting(bytes, kept, 0)
+    }
+
+    /// Takes `bytes` for a copy when they fit under the line with `kept`
+    /// bytes kept aside and `credit` bytes of its use free for copies all
+    /// the same, or with no line known: whether they were taken.
+    pub fn take_crediting(&self, bytes: u64, kept: u64, credit: u64) -> bool {
         let line = self.line();
-        let used = self.used.load(Ordering::Relaxed).saturating_add(kept);
+        let used = self
+            .used
+            .load(Ordering::Relaxed)
+            .saturating_sub(credit)
+            .saturating_add(kept);
         self.since
             .try_update(Ordering::AcqRel, Ordering::Relaxed, |since| {
                 let after = since.saturating_add(bytes);
@@ -466,15 +484,15 @@ pub fn limited_ram() -> bool {
 /// Takes `bytes` of the card's memory for a copy of a game-filled texture,
 /// which may wait, spec 07 3.13's room check: always while such copies
 /// stand under the floor; else when they fit under the line with the room
-/// kept for buffer copies and render targets not made yet, or no line is
-/// known, and the card's use stays 256 MiB under its budget. Whether they
-/// were taken.
+/// kept for buffer copies and render targets not made yet, what lies free
+/// in the pool's card blocks counted as room, or no line is known, and the
+/// card's use stays 256 MiB under its budget. Whether they were taken.
 pub fn take_card(bytes: u64) -> bool {
     if under_floor() {
         CARD.count(bytes);
         return true;
     }
-    if !CARD.take_keeping(bytes, kept()) {
+    if !CARD.take_crediting(bytes, kept(), super::pool::card_room()) {
         return false;
     }
     if near_budget() {
@@ -529,10 +547,11 @@ static GONE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Whether the card has room for more copies of the title's textures, spec
 /// 07 3.13's room check: such copies under the floor; else its use, with
 /// what copies took since the last sweep and the room kept for buffer
-/// copies and render targets not made yet, under the line, and 256 MiB
-/// under its budget; yes until a sweep has read it.
+/// copies and render targets not made yet, less what lies free in the
+/// pool's card blocks, under the line, and 256 MiB under its budget; yes
+/// until a sweep has read it.
 pub fn has_room() -> bool {
-    under_floor() || (CARD.has_room_keeping(kept()) && !near_budget())
+    under_floor() || (CARD.has_room_crediting(kept(), super::pool::card_room()) && !near_budget())
 }
 
 /// Whether a card using `used` bytes of `budget` has room for more

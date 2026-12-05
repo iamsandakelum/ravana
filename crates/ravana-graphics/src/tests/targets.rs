@@ -678,6 +678,22 @@ fn room_for_targets_follows_the_render_size() {
     assert_eq!(scaled_for_targets(3_072 * mib, None), 3_072 * mib);
 }
 
+/// Spec 07 3.13's room with what lies free in the pool's card blocks
+/// counted, as the reference counts it: a card at 6,300 MiB of a 6,410 MiB
+/// line with 300 MiB kept has no room, and has it with 256 MiB free in its
+/// blocks; a copy of 64 MiB is taken with that credit and not without.
+#[test]
+fn free_space_in_blocks_counts_as_room() {
+    use crate::resource::room::Account;
+    let mib = 1_u64 << 20;
+    let account = Account::new();
+    account.read(6_300 * mib, 6_410 * mib);
+    assert!(!account.has_room_keeping(300 * mib));
+    assert!(account.has_room_crediting(300 * mib, 256 * mib));
+    assert!(!account.take_keeping(64 * mib, 300 * mib));
+    assert!(account.take_crediting(64 * mib, 300 * mib, 256 * mib));
+}
+
 /// Spec 07 3.14's sweep terms on an 8 GiB card: ten minutes and no cap
 /// well under the line, five seconds down to five steps under it near the
 /// line, a second and a half above it, five seconds and no cap without a

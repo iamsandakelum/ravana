@@ -459,6 +459,19 @@ pub fn card_figures() -> (usize, u64, u64, u64) {
     lock(&CARD).figures()
 }
 
+/// The bytes of the card's blocks no texture holds and no piece rests in:
+/// the card's memory in use that new copies take first, as the reference
+/// counts it. Resting pieces are not counted, as they are free only once
+/// each has rested.
+pub fn card_room() -> u64 {
+    let pool = lock(&CARD);
+    let blocks = u64::try_from(pool.blocks.iter().flatten().count()).unwrap_or(u64::MAX);
+    blocks
+        .saturating_mul(pool.block_size())
+        .saturating_sub(pool.held)
+        .saturating_sub(pool.resting_bytes)
+}
+
 /// Whether `texture` was cut from a block of the card's memory: placed in
 /// a heap of the card's own, not the PC's, and not an allocation of its
 /// own, on which the host refuses an aliasing barrier.
