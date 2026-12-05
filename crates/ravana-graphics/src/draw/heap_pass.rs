@@ -590,8 +590,12 @@ fn speak_backlogs(_frames: u64, long: bool) {
     );
 }
 
-/// Forgets the state of `heap`, as the title lets it go.
+/// Forgets the state of the view heap `heap`, as the title lets it go, so
+/// a heap made later at its start begins with none of its slots' notes.
 pub fn forget_heap(heap: &DescriptorHeap) {
+    if heap.kind() != VIEWS {
+        return;
+    }
     STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

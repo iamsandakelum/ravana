@@ -210,8 +210,10 @@ impl DescriptorHeap {
 }
 
 impl Drop for DescriptorHeap {
-    /// Takes it out of the registry and gives its own memory back.
+    /// Forgets its pass state, before its memory can hold another heap,
+    /// takes it out of the registry and gives its own memory back.
     fn drop(&mut self) {
+        crate::draw::heap_pass::forget_heap(self);
         if self.visible {
             let object = Object::<Self>::address_of(self);
             REGISTRY
