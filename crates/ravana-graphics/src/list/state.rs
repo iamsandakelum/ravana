@@ -254,6 +254,7 @@ pub unsafe fn start_with(state: &mut DrawState, pipeline: *mut c_void) {
 /// `this` is a live list; `pipeline` is null or a live pipeline.
 pub unsafe extern "system" fn set_pipeline(this: *mut c_void, pipeline: *mut c_void) {
     unsafe { tell_first_bind(pipeline) };
+    unsafe { crate::list::thin::pipeline_set(this, pipeline) };
     let address = pipeline.expose_provenance();
     unsafe {
         binding(this, move |state| {
