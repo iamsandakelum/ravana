@@ -14,7 +14,9 @@
 //! no list refreshes the heap or declares its shaders' writes there, and
 //! the write log is not asked of it. Ravana's own writes into title memory
 //! there go up as an announcement does. Without the hooks, all in, the
-//! heap is not fed; `RAVANA_HEAP_FEED=0` keeps it unfed whatever they say.
+//! heap is not fed, nor without `RAVANA_HEAP_FEED=1`: off by default since
+//! combined-22's card was removed at 172 s with the feed on, 0x887a0001,
+//! an invalid call, no list in the removal records and no page fault.
 //!
 //! The feed's lock holds what the feed holds; upload memory is made with
 //! no lock held, as every submission takes the lock, and a range waiting
@@ -31,8 +33,22 @@ use super::copy_queue::{self, Up};
 use super::factory::{self, Kind};
 use crate::host::Host;
 
-/// Whether the heap may be fed: `RAVANA_HEAP_FEED`, on unless 0.
-static HEAP_FEED: Flag = Flag::new("RAVANA_HEAP_FEED", Rule::OnUnlessZero);
+/// Whether the heap may be fed: `RAVANA_HEAP_FEED`, on only with 1.
+static HEAP_FEED: Flag = Flag::new("RAVANA_HEAP_FEED", Rule::OnlyIfOne);
+
+/// Whether the tests feed the heap whatever the switch says.
+#[cfg(test)]
+pub(crate) static TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the switch lets the heap be fed: [`HEAP_FEED`], or a test that
+/// turned the feed on.
+fn switched_on() -> bool {
+    #[cfg(test)]
+    if TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    HEAP_FEED.on()
+}
 
 /// The XMem flags of the title's reservations that make up its graphics
 /// heap: its transient pool and frame heaps, with the pools and record
@@ -154,11 +170,11 @@ fn count(at: usize, amount: u64) {
     COUNTS[at].fetch_add(amount, Ordering::Relaxed);
 }
 
-/// Whether the heap may be fed at all, `RAVANA_HEAP_FEED`: with 0 the
-/// title-side hooks are not even put in, and the game's heap is copied as
-/// the rest of its memory.
+/// Whether the heap may be fed at all, `RAVANA_HEAP_FEED`: unless it is
+/// 1 the title-side hooks are not even put in, and the game's heap is
+/// copied as the rest of its memory.
 pub fn wanted() -> bool {
-    HEAP_FEED.on()
+    switched_on()
 }
 
 /// The title-side hooks are all in: announcements will come.
@@ -169,7 +185,7 @@ pub fn hooked() {
 /// Whether the heap is fed, or is to be once a title buffer in it is
 /// asked for.
 pub fn on() -> bool {
-    HEAP_FEED.on() && HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
+    switched_on() && HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
 }
 
 /// The title's graphics heap as runs of title addresses `[start, end)`,
@@ -195,8 +211,8 @@ pub fn feeding(start: u64, length: u64) -> bool {
     if made() {
         return true;
     }
-    if !HEAP_FEED.on() {
-        refused(start, length, "RAVANA_HEAP_FEED is 0");
+    if !switched_on() {
+        refused(start, length, "RAVANA_HEAP_FEED is not 1");
         return false;
     }
     if !HOOKED.load(Ordering::Relaxed) {
