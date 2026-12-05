@@ -54,6 +54,12 @@ pub struct StreamPager {
     pub read_back: Function,
     /// The functions the read-back calls.
     pub read_back_calls: ReadBackCalls,
+    /// `write_back(map)`, which every place function of the streaming
+    /// stores ends with, on the resource's map once the resource is built:
+    /// while the windows are one it writes back every cache line of the
+    /// map's card chunks, for the console's card to see what its processor
+    /// wrote, and otherwise does nothing.
+    pub write_back: Function,
     /// The pager's lock.
     pub lock: usize,
     /// The functions that take and give the lock, each given its address.
@@ -167,6 +173,11 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
             new16: 0x4F9_7130,
             plain_size: 0x97_9820,
         },
+        write_back: Function {
+            offset: 0x50F_75C0,
+            start: &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04],
+            moved: &[3],
+        },
         lock: 0x71B_FAD8,
         take_lock: 0x4B40,
         give_lock: 0x4D9_DAB0,
@@ -244,7 +255,11 @@ mod tests {
     #[test]
     fn functions_and_globals_lie_where_they_belong() {
         let pager = &HOOKS_1_0_2_1.stream_pager;
-        for (_, function) in pager.functions() {
+        for (_, function) in pager
+            .functions()
+            .into_iter()
+            .chain([("write-back", pager.write_back)])
+        {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));
             assert!(

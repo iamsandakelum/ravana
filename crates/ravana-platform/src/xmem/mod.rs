@@ -5,7 +5,8 @@
 //! allocator, through the game's own hooks when it has them; the budget
 //! the console gives it; physical pages as pagefile sections whose views
 //! the game maps where it likes; copies of those mappings for the GPU;
-//! and DirectStorage's writes into pages by number. Every mapping change
+//! DirectStorage's writes into pages by number; and the arena that takes
+//! the place of the game's streaming pager. Every mapping change
 //! holds the write watch's mapping lock, so no reader of game memory in
 //! place sees a page go from under it.
 
@@ -19,6 +20,7 @@ pub mod costs;
 pub mod groups;
 pub mod low;
 pub mod map;
+pub mod pager;
 pub mod pages;
 pub mod refused;
 pub mod views;
