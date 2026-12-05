@@ -25,6 +25,15 @@ const DEVICE_BASE: u32 = 0x0001_0000;
 /// Bytes committed at a time as the heap fills.
 const COMMIT_STEP: usize = 2 << 20;
 
+/// Where the region lies: past the game's address window, between 4 GiB
+/// and 2^37, which it would take room from, and within 40 bits.
+const PLACEMENT: Placement = Placement {
+    lowest: 1 << 37,
+    highest: (1 << 40) - 1,
+    alignment: COMMIT_STEP,
+    top_down: false,
+};
+
 /// The smallest piece the heap hands out or keeps free.
 const GRAIN: usize = 16;
 
@@ -75,11 +84,7 @@ fn region(heap: &mut Heap) -> Option<usize> {
     if base != 0 {
         return Some(base);
     }
-    let placement = Placement {
-        alignment: COMMIT_STEP,
-        ..Placement::ANYWHERE
-    };
-    match vm::allocate(None, REGION, MEM_RESERVE, PAGE_NOACCESS, placement) {
+    match vm::allocate(None, REGION, MEM_RESERVE, PAGE_NOACCESS, PLACEMENT) {
         Ok(base) => {
             heap.free.insert(0, REGION);
             BASE.store(base, Ordering::Release);
@@ -275,7 +280,9 @@ pub(crate) extern "system" fn is_valid(address: *const c_void, alignment: u32) -
 
 #[cfg(test)]
 mod tests {
-    use super::{DEVICE_BASE, device, give_back, host, host_in_block, take};
+    use std::sync::atomic::Ordering;
+
+    use super::{BASE, DEVICE_BASE, device, give_back, host, host_in_block, take};
 
     /// Blocks are zeroed, aligned and reachable both ways, and hold only
     /// their own bytes; a freed block's space is handed out again.
@@ -298,5 +305,6 @@ mod tests {
         assert_eq!(unsafe { again.read() }, 0);
         give_back(again.addr());
         assert_eq!(host(0, 1), None);
+        assert!((1 << 37..1 << 40).contains(&BASE.load(Ordering::Acquire)));
     }
 }
