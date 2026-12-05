@@ -27,6 +27,7 @@ mod rays;
 mod removal;
 mod resource;
 mod ring;
+mod root_views;
 mod rounds;
 mod samplers;
 mod standin;

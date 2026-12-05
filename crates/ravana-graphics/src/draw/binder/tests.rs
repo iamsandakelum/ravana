@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::{Bind, Fresh, Heaps, Inputs, Recorder, Table, bind_stage, prepare_draw, table_of};
-use crate::draw::buffers::Copies;
+use crate::draw::buffers::{Copies, Held};
 use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::words::{BoundHeap, HostWords};
 use crate::list::state::{DrawState, Root};
@@ -148,7 +148,7 @@ impl Heaps for Slots {
 }
 
 /// One copy of title memory from `0x1000` to `0x9000` at card address
-/// `0x7000_0000`.
+/// `0x7000_0000`, in a buffer of 1 MiB.
 struct One;
 
 impl Copies for Slots {
@@ -156,7 +156,7 @@ impl Copies for Slots {
         One.find(address, length)
     }
 
-    fn locate(&mut self, address: u64) -> Option<(u64, u64)> {
+    fn locate(&mut self, address: u64) -> Option<Held> {
         One.locate(address)
     }
 
@@ -167,13 +167,15 @@ impl Copies for Slots {
 
 impl Copies for One {
     fn find(&mut self, address: u64, _length: u64) -> Option<(u64, u64)> {
-        self.locate(address)
+        self.locate(address).map(|held| (held.gpu, held.rest))
     }
 
-    fn locate(&mut self, address: u64) -> Option<(u64, u64)> {
-        (0x1000..0x9000)
-            .contains(&address)
-            .then(|| (0x7000_0000 + address - 0x1000, 0x9000 - address))
+    fn locate(&mut self, address: u64) -> Option<Held> {
+        (0x1000..0x9000).contains(&address).then(|| Held {
+            gpu: 0x7000_0000 + address - 0x1000,
+            rest: 0x9000 - address,
+            room: 0x10_0000 - (address - 0x1000),
+        })
     }
 
     fn fill(&mut self, _address: u64, _length: u64) -> Option<u64> {
@@ -407,15 +409,17 @@ fn binds_a_stage() {
     ));
 }
 
-/// Direct, root views bind as root views where a copy holds them and read
-/// zeros where none does; a root unordered view naming no memory drops the
-/// call, and so does a table without a free slot.
+/// Direct, root views bind as root views where a copy holds them, and a
+/// constant one no copy holds binds the title's bytes filled; a root
+/// shader-resource or unordered view with no copy behind it drops the
+/// call, as nothing bounds what it reads, and so does a table without a
+/// free slot.
 #[test]
 fn binds_direct_views_and_drops_without_slots() {
-    let stage = stage(
-        Vec::new(),
-        vec![view(3, 2, true), view(4, 3, true)],
-        Vec::new(),
+    let reads = stage(
+        vec![view(4, 1, false)],
+        vec![view(3, 2, true)],
+        vec![view(2, 3, true)],
     );
     let roots = roots();
     let direct = Inputs {
@@ -426,52 +430,55 @@ fn binds_direct_views_and_drops_without_slots() {
     let mut heaps = Slots::default();
     let mut kept = Kept::default();
     assert!(bind_stage(
-        &stage,
+        &reads,
         &direct,
         [None, None],
         (&mut heaps, &Zero),
         &mut kept
     ));
+    let view_at = |parameter, kind, gpu| {
+        (
+            true,
+            Bind::View {
+                parameter,
+                kind,
+                gpu,
+            },
+        )
+    };
     assert_eq!(
         kept.0[1..],
         [
-            (
-                true,
-                Bind::View {
-                    parameter: 2,
-                    kind: ViewKind::Srv,
-                    gpu: 0x7000_2010
-                }
-            ),
-            (
-                true,
-                Bind::View {
-                    parameter: 3,
-                    kind: ViewKind::Srv,
-                    gpu: ZEROS
-                }
-            )
+            view_at(1, ViewKind::Cbv, 0x5000_0000),
+            view_at(2, ViewKind::Srv, 0x7000_2010),
+            view_at(3, ViewKind::Uav, 0x7000_1000),
         ]
     );
-    let writes_nowhere = self::stage(Vec::new(), Vec::new(), vec![view(9, 4, true)]);
-    assert!(!bind_stage(
-        &writes_nowhere,
-        &direct,
-        [None, None],
-        (&mut heaps, &Zero),
-        &mut Kept::default()
-    ));
+    let reads_nowhere = stage(
+        Vec::new(),
+        vec![view(3, 2, true), view(4, 3, true)],
+        Vec::new(),
+    );
+    let writes_nowhere = stage(Vec::new(), Vec::new(), vec![view(9, 4, true)]);
+    for dropped in [&reads_nowhere, &writes_nowhere] {
+        assert!(!bind_stage(
+            dropped,
+            &direct,
+            [None, None],
+            (&mut heaps, &Zero),
+            &mut Kept::default()
+        ));
+    }
     let tabled = Inputs {
         direct: false,
         ..direct
     };
-    let mut kept = Kept::default();
     assert!(!bind_stage(
-        &stage,
+        &reads_nowhere,
         &tabled,
         [None, None],
         (&mut heaps, &Zero),
-        &mut kept
+        &mut Kept::default()
     ));
 }
 
