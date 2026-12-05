@@ -36,6 +36,25 @@ fn title_heap(kind: u32, count: u32) -> *mut c_void {
     out
 }
 
+/// A shader-visible view heap of `count` slots placed in memory at `at`,
+/// 32 bytes a slot.
+fn placed_heap(count: u32, at: u64) -> *mut c_void {
+    ravana_sys::probe::install();
+    let description = [u64::from(count) << 32, 1, at, u64::from(count) * 32];
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12DescriptorHeap::IID;
+    let made = unsafe {
+        create(
+            std::ptr::null_mut(),
+            description.as_ptr().cast(),
+            &raw const id,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
 /// A shader-resource view of a placed 2D texture of 64 by 32 texels at
 /// `address`, one level of eight-bit RGBA.
 fn placed(address: u64) -> TitleView {
@@ -132,6 +151,25 @@ fn queues_texture_slots() {
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
     assert_eq!(unsafe { release::<DescriptorHeap>(samplers) }, 0);
+}
+
+/// A view heap the title lets go takes its slots' notes with it: a heap
+/// placed later at its start has none of them queued.
+#[test]
+fn heaps_let_go_forget_their_slots() {
+    let mut memory = vec![0_u64; 16 * 4];
+    let at = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let first = placed_heap(16, at);
+    let heap = unsafe { Object::<DescriptorHeap>::state(first) };
+    slot_made(heap, 3, Some(&placed(0x3_0000_0000)), false);
+    assert!(queued(heap, 3));
+    assert_eq!(unsafe { release::<DescriptorHeap>(first) }, 0);
+    let second = placed_heap(16, at);
+    let heap = unsafe { Object::<DescriptorHeap>::state(second) };
+    assert!(!queued(heap, 3));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(second) }, 0);
+    drop(memory);
 }
 
 /// Spec 06 3.20 with no room: slots are held back 4,000 frames over the
