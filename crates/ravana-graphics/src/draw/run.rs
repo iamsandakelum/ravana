@@ -1083,7 +1083,8 @@ pub unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32
 /// `DispatchX(x, y, z, flags)`: counted in threads when `flags` carries
 /// the console's bit for it and `RAVANA_THREAD_DIMENSIONS` is not `0`,
 /// folded past 65,535 groups along X where its program takes the word,
-/// numbered and noted for the report of a lost device.
+/// else as wide along X as the card runs, numbered and noted for the
+/// report of a lost device.
 ///
 /// # Safety
 ///
@@ -1101,7 +1102,8 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
         } else {
             [x, y, z]
         };
-        let (run, word) = fold::direct(asked, fold::word_place(made).is_some());
+        let widest = crate::host::made().map_or(fold::ROW, super::clamp::run_widest);
+        let (run, word) = fold::direct(asked, fold::word_place(made).is_some(), widest);
         (asked, run, word)
     };
     let record = move |pc: &mut HostList,

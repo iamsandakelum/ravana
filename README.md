@@ -569,7 +569,7 @@ setting in `ravana.toml` that does the same thing.
 |---|---|---|---|
 | `RAVANA_PIPELINE_WORKERS` | 1 to 64 | two thirds of the logical processors, 2 to 16, or three quarters, 2 to 8, with 32 GiB of memory or less | How many background threads build pipelines, besides two for passes over the whole screen. Lower it if building makes the game stutter |
 | `RAVANA_SCREEN_WAIT_MS` | milliseconds | 10000 | How long a frame waits in all for passes over the whole screen whose pipelines are still building, as the game may draw such a pass only once. |
-| `RAVANA_COMPUTE_WAIT_MS` | milliseconds | 3000 | How long a frame's dispatches wait in all for pipelines still building, as the game may run a compute pass only once; `0` never waits. |
+| `RAVANA_COMPUTE_WAIT_MS` | milliseconds | unset: dispatches share the 500 ms of `RAVANA_PIPELINE_WAIT_MS` | Gives a frame's dispatches a wait of their own for pipelines still building, as the game may run a compute pass only once; `0` never waits. |
 
 **Stability and reports**
 
@@ -753,6 +753,8 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_PLACED_NORMAL` | `0` | on | Views of placed memory are cleared of stray bytes, so views of one buffer ring at many offsets count as one. `0` keeps them as given, and the view table grows without end |
 | `RAVANA_HEAP_SYNC_ASIDE` | `0` | on | The views the game copies into its placed descriptor heaps are made on a thread of their own while a submission is prepared. `0` makes them on the submitting thread |
 | `RAVANA_HEAP_SYNC_EARLY` | milliseconds; `0` turns it off | 4 | While submissions come, that thread also makes what the game copied in after this long idle, so a submission's own turn finds less |
+| `RAVANA_KEEP_VIEWS` | `0` | on | A descriptor the game rewrites with a texture view that cannot be made yet goes on showing what it showed until the new view is made, as the console's card would still read the texture there. `0` shows nothing in the meantime |
+| `RAVANA_KEEP_SHOWN` | `0`, `1`, `2` | `1` | How alike the new view must be for the old one to stay: `1` a view of the same texture, of one of the same description placed elsewhere, or of the same format and shape in another size, as the game streams a texture with more or fewer levels; `2` any view of the same dimension; `0` only the same texture |
 
 **Textures**
 
@@ -771,8 +773,6 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_TABLED_REREAD` | `1` | off | Takes a slot out of the texture backlog at every table read in a frame, not just the first, for slots the game writes again between draws |
 | `RAVANA_HEAP_SPREAD` | `0` | on | The pass over buffers shaders pick by index looks at a sixteenth of them each frame, and at any new ones. `0` looks at all of them every frame |
 | `RAVANA_DEPTH_TWINS` | `0` | on | Depth textures that shaders also write get a colour twin for those writes; one with a stencil plane gets one for each plane, the stencil copied through a buffer, a 32-bit float depth plane copied and a 24-bit one drawn back from its twin when the list closes. Only the list that wrote a twin gives it back. `0` makes none |
-| `RAVANA_KEEP_VIEWS` | `0` | on | A slot the game rewrites with a texture that has no copy yet goes on showing the texture it showed until the new one is made. `0` shows nothing meanwhile |
-| `RAVANA_KEEP_SHOWN` | `0`, `1`, `2` | `1` | Which old texture such a slot keeps: `1` one of the same kind elsewhere or in another size, `2` any of the same dimension, `0` only the same texture |
 | `RAVANA_TEXTURE_GUARD` | `0` | on | Textures whose guarded memory saw no write are still checked for changes every 8 frames, as the game also writes them through other views of their pages. `0` checks them only when a write was seen |
 | `RAVANA_TEXTURE_HOT` | `0` | on | Such textures are checked at every use for 64 frames from their first, and again after a change was found the guards missed. `0` keeps to every 8 frames |
 | `RAVANA_TEXTURES_IN_PC` | `0` | on | While the card is full, copies of textures that are only read may be made in system memory and brought to the card later. `0` keeps every copy on the card |
@@ -795,7 +795,7 @@ Ravana works out from the light the visible surfaces send out.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_THREAD_DIMENSIONS` | `0` | on | A dispatch the game counts in threads is turned into thread groups by the program's group size. `0` takes the counts as groups |
-| `RAVANA_INDIRECT_WIDE` | `0` | on, on AMD and NVIDIA cards | The check that bounds indirect draw arguments runs up to 1,048,576 thread groups in one dispatch, as the game's tile passes ask for more than 65,535. `0` holds it to 65,535, as on other cards, where a pass whose shader reads its thread group's number is folded into rows of groups the card takes instead, so no tile is left undone |
+| `RAVANA_INDIRECT_WIDE` | `0` | on, on AMD and NVIDIA cards | The check that bounds indirect draw arguments runs up to 1,048,576 thread groups in one dispatch, as the game's tile passes ask for more than 65,535, and a direct dispatch that is not folded runs as wide. `0` holds it to 65,535, as on other cards, where a pass whose shader reads its thread group's number is folded into rows of groups the card takes instead, so no tile is left undone |
 | `RAVANA_CLAMP_TOGETHER` | `0` | on | The check that bounds indirect draw arguments takes the game's executions of one record together, in one pass from the first until anything may have written what they read (the game waiting after a dispatch, by a barrier, a pipeline sync or an indirect draw, a draw whose program stores, or a copy or clear of the game's), where `0` checks each alone, a pass and two waits on the card for every execution. A line a second tells how the executions were checked |
 | `RAVANA_CLAMP_PAST_DISPATCHES` | `0` | on | The checks' shared pass stays open past the game's dispatches until it waits for them, by a barrier, a pipeline sync or an indirect draw, as what a dispatch writes is not there for later commands before such a wait; `0` closes the pass at every dispatch, many more passes, each a wait on the card |
 | `RAVANA_CLAMP_PASS_CALLS` | `1` | off | The checks' shared pass closes on every call of the game's that records, its barriers and the state it sets among them, as it did before it closed on the game's copies and clears alone: many more passes, each a wait on the card, to set beside the default |

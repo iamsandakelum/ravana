@@ -65,12 +65,13 @@ pub fn word_place(made: &HostPipeline) -> Option<(u32, u32)> {
         .map(|index| (parameter, index))
 }
 
-/// The groups a direct dispatch of `asked` groups runs, at most 65,535
-/// along each axis, and the word its program takes: folded into rows where
-/// the program `takes` the word, X passes 65,535 and the rows fit along Y,
-/// the word the groups asked for along X; else each axis cut at 65,535,
-/// and 0.
-pub fn direct(asked: [u32; 3], takes: bool) -> ([u32; 3], u32) {
+/// The groups a direct dispatch of `asked` groups runs and the word its
+/// program takes: folded into rows where the program `takes` the word, X
+/// passes 65,535 and the rows fit along Y, the word the groups asked for
+/// along X; else 0, X kept as asked up to `widest`, the widest dispatch the
+/// card runs, as the spec passes a dispatch's groups through, and each
+/// other axis, and X past `widest`, cut at 65,535.
+pub fn direct(asked: [u32; 3], takes: bool, widest: u32) -> ([u32; 3], u32) {
     let [x, y, z] = asked;
     if takes && x > ROW && z <= ROW {
         let (rows, length) = rows(x);
@@ -78,7 +79,9 @@ pub fn direct(asked: [u32; 3], takes: bool) -> ([u32; 3], u32) {
             return ([length, height, z], x);
         }
     }
-    (cut_groups(asked).0, 0)
+    let [cut_x, cut_y, cut_z] = cut_groups(asked).0;
+    let x = if x <= widest { x } else { cut_x };
+    ([x, cut_y, cut_z], 0)
 }
 
 /// The command signature of `made`'s folded dispatches, setting the word
