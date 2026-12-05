@@ -217,7 +217,7 @@ impl LineWork for LineJob {
     fn is_met(condition: &Stand) -> bool {
         match condition {
             Stand::Fence(fence, value) => fence.value() >= *value,
-            Stand::Memory(wait) => wait.met(),
+            Stand::Memory(wait) => wait.met_or_ahead(),
         }
     }
 
@@ -247,7 +247,7 @@ impl LineWork for LineJob {
             Work::Signal { fence: held, value } => unsafe { fence::set(held.at(), value) },
             Work::Map(mapping) => mapping.map(),
             Work::Present(given) => {
-                crate::list::flights::drain();
+                crate::list::flights::settle_for_present();
                 super::show(&given);
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }

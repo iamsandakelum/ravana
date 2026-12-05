@@ -3,16 +3,17 @@
 //! made again after a failure. Each present plans its picture, resizes the
 //! swap chain to the window's client area and the picture's format when
 //! either changed, records the picture into the back buffer on a list it
-//! runs and waits for, and shows it as the variable refresh setting
-//! chooses (spec 15 3.8.4): by default waiting for the refresh where the
-//! display refreshes a whole number of times a frame, going out at once
-//! within the display's variable refresh range otherwise, the display
-//! looked at now and then. A minimised window is
+//! runs and waits for, or at flights' stage 3 sends without a wait from a
+//! ring of lists kept until the card is past them, and shows it as the
+//! variable refresh setting chooses (spec 15 3.8.4): by default waiting
+//! for the refresh where the display refreshes a whole number of times a
+//! frame, going out at once within the display's variable refresh range
+//! otherwise, the display looked at now and then. A minimised window is
 //! shown nothing until it is restored, and on a first start frames are
-//! held while the pipelines it asks for are made. Ravana's logo is drawn over the start screen's picture while
-//! it shows, and the frames asked for are kept. The frame meter counts
-//! each present the title makes, shown or not, and the launcher's live
-//! panel is told of it.
+//! held while the pipelines it asks for are made. Ravana's logo is drawn
+//! over the start screen's picture while it shows, and the frames asked
+//! for are kept. The frame meter counts each present the title makes,
+//! shown or not, and the launcher's live panel is told of it.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -64,6 +65,9 @@ const BUFFERS: u32 = 2;
 /// Presents between refreshes refused in a row after which none is asked
 /// for again.
 const REFUSALS: u32 = 3;
+
+/// The most present lists sent without a wait, spec 03 3.9 stage 3.
+const AHEAD: usize = 3;
 
 /// Whether presents may ask to go out between refreshes.
 static TEARING: Flag = Flag::new("RAVANA_TEARING", Rule::OnUnlessZero);
@@ -121,6 +125,45 @@ pub struct InterfacePlane {
     pub view: Option<u32>,
 }
 
+/// A present list sent without a wait, spec 03 3.9 stage 3, kept with
+/// what it draws until the card is past it.
+#[derive(Debug)]
+struct Ahead {
+    /// Its allocator.
+    allocator: ID3D12CommandAllocator,
+    /// The list.
+    list: ID3D12GraphicsCommandList,
+    /// The submit fence's value behind it when it was last sent; 0 before.
+    value: u64,
+    /// The copies it draws.
+    kept: Vec<Arc<PcTexture>>,
+}
+
+impl Ahead {
+    /// A slot of the ring on `host`, its list closed.
+    ///
+    /// # Errors
+    ///
+    /// The call that refused.
+    fn new(host: &Host) -> Result<Self, GraphicsError> {
+        let allocator: ID3D12CommandAllocator = check("CreateCommandAllocator", unsafe {
+            host.device()
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        })?;
+        let list: ID3D12GraphicsCommandList = check("CreateCommandList", unsafe {
+            host.device()
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        })?;
+        check("Close", unsafe { list.Close() })?;
+        Ok(Self {
+            allocator,
+            list,
+            value: 0,
+            kept: Vec::new(),
+        })
+    }
+}
+
 /// The swap chain and what drawing into it takes.
 #[derive(Debug)]
 struct Presenter {
@@ -138,10 +181,12 @@ struct Presenter {
     views: ID3D12DescriptorHeap,
     /// The distance between two views.
     step: usize,
-    /// The allocator of the present list.
+    /// The allocator of the present list waited for.
     allocator: ID3D12CommandAllocator,
-    /// The present list.
+    /// The present list waited for.
     list: ID3D12GraphicsCommandList,
+    /// The ring of present lists sent without a wait.
+    ahead: Vec<Ahead>,
     /// Whether frames may go out between refreshes.
     tearing: Tearing,
     /// How frames go to the display, once chosen.
@@ -267,6 +312,7 @@ impl Presenter {
             step,
             allocator,
             list,
+            ahead: Vec::new(),
             tearing,
             choice: None,
             refresh: Refresh::default(),
@@ -338,8 +384,15 @@ impl Presenter {
         Ok(())
     }
 
-    /// Shows `picture` by `planned` on `host`; whether it was shown.
-    fn show(&mut self, host: &Host, planned: &Plan, picture: &Picture) -> bool {
+    /// Shows `picture` by `planned` on `host`, keeping `kept`, the copies it
+    /// draws, until the card is past it; whether it was shown.
+    fn show(
+        &mut self,
+        host: &Host,
+        planned: &Plan,
+        picture: &Picture,
+        kept: Vec<Arc<PcTexture>>,
+    ) -> bool {
         self.see(true);
         if planned.resize
             && let Err(error) = self.resize(host, planned.screen, planned.format)
@@ -353,12 +406,18 @@ impl Presenter {
         };
         self.presents += 1;
         self.before_logo(index, picture.frame);
+        let number = picture.frame.unwrap_or(self.presents);
+        let ahead = self.ahead_slot(host, number);
+        let (allocator, list) = match ahead.and_then(|at| self.ahead.get(at)) {
+            Some(slot) => (slot.allocator.clone(), slot.list.clone()),
+            None => (self.allocator.clone(), self.list.clone()),
+        };
+        let slot = ahead.map_or(0, |at| at + 1);
         let target = Target {
             resource: &back,
             view: self.view(index),
         };
-        if unsafe { self.allocator.Reset() }.is_err()
-            || unsafe { self.list.Reset(&self.allocator, None) }.is_err()
+        if unsafe { allocator.Reset() }.is_err() || unsafe { list.Reset(&allocator, None) }.is_err()
         {
             return false;
         }
@@ -374,47 +433,50 @@ impl Presenter {
         ) {
             (Path::Composed, Some(format), Some(interface), Some(composer)) => {
                 draw::record_composed(
-                    &self.list,
+                    &list,
                     planned,
                     [(&picture.shown, format), interface],
                     target,
-                    composer,
+                    (composer, slot),
                 );
             }
             (Path::Scaled, Some(format), _, Some(composer)) => draw::record_scaled(
-                &self.list,
+                &list,
                 planned,
                 (&picture.shown, format),
                 target,
-                composer,
+                (composer, slot),
             ),
             _ => {
-                if !draw::record(&self.list, planned, &picture.shown, target) {
-                    let _ = unsafe { self.list.Close() };
+                if !draw::record(&list, planned, &picture.shown, target) {
+                    let _ = unsafe { list.Close() };
                     return false;
                 }
             }
         }
-        self.record_logo(index, &back, planned.place);
-        let number = picture.frame.unwrap_or(self.presents);
+        self.record_logo(&list, index, &back, planned.place);
         let copies = if capture::wanted(number) {
-            let mut copies = self.record_copies(host, picture, planned.path, &back);
-            copies.extend(capture::targets::record(host.device(), &self.list, number));
+            let mut copies = self.record_copies(host, &list, picture, planned.path, &back);
+            copies.extend(capture::targets::record(host.device(), &list, number));
             copies
         } else {
             Vec::new()
         };
-        draw::finish(&self.list, target);
-        if unsafe { self.list.Close() }.is_err() {
+        draw::finish(&list, target);
+        if unsafe { list.Close() }.is_err() {
             return false;
         }
-        let Ok(list) = self.list.cast() else {
+        let Ok(command) = list.cast() else {
             return false;
         };
-        if host.run_now(&[Some(list)]).is_err() {
-            return false;
+        if let Some(at) = ahead {
+            self.send_ahead(host, at, command, kept);
+        } else {
+            if host.run_now(&[Some(command)]).is_err() {
+                return false;
+            }
+            capture::keep(number, copies);
         }
-        capture::keep(number, copies);
         self.choose_pacing(host);
         if !self.hold.keeps(hold::waiting(), Instant::now()) {
             self.present();
@@ -423,13 +485,58 @@ impl Presenter {
         true
     }
 
-    /// Records into the present list copies of what the frame shows, to
+    /// The slot of the ring whose list frame `number`'s present is sent on
+    /// without a wait, spec 03 3.9 stage 3: one the card is past, its
+    /// copies let go, else a new one while the ring holds fewer than
+    /// [`AHEAD`]. None below stage 3, while the logo shows, for a frame
+    /// kept, and while every slot is still on the card: such a present's
+    /// list is waited for.
+    fn ahead_slot(&mut self, host: &Host, number: u64) -> Option<usize> {
+        if crate::list::flights::stage() < 3 || self.splash.is_some() || capture::wanted(number) {
+            return None;
+        }
+        let finished = host.finished();
+        if let Some(free) = self.ahead.iter().position(|slot| slot.value <= finished) {
+            if let Some(slot) = self.ahead.get_mut(free) {
+                slot.kept.clear();
+            }
+            return Some(free);
+        }
+        if self.ahead.len() >= AHEAD {
+            return None;
+        }
+        let made = Ahead::new(host).ok()?;
+        self.ahead.push(made);
+        Some(self.ahead.len() - 1)
+    }
+
+    /// Sends `command`, the list of slot `at`, to the card without a wait,
+    /// the submit fence signalled behind it, the slot keeping `kept` until
+    /// the card is past it; a slot whose signal is refused is never used
+    /// again.
+    fn send_ahead(
+        &mut self,
+        host: &Host,
+        at: usize,
+        command: windows::Win32::Graphics::Direct3D12::ID3D12CommandList,
+        kept: Vec<Arc<PcTexture>>,
+    ) {
+        host.queue_lists(&[Some(command)]);
+        let value = host.signal_next().unwrap_or(u64::MAX);
+        if let Some(slot) = self.ahead.get_mut(at) {
+            slot.value = value;
+            slot.kept = kept;
+        }
+    }
+
+    /// Records into `list` copies of what the frame shows, to
     /// keep: the base as it is and the back buffer `back` as the screen
     /// shows it, or the back buffer alone when two planes were drawn
     /// together along `path`; the back buffer is a copy destination then.
     fn record_copies(
         &self,
         host: &Host,
+        list: &ID3D12GraphicsCommandList,
         picture: &Picture,
         path: Path,
         back: &ID3D12Resource,
@@ -438,12 +545,12 @@ impl Presenter {
         let base = if alone {
             let format = picture.view.unwrap_or(picture.format);
             let shown = (&picture.shown.resource, picture.shown.state);
-            Copy::record(host.device(), &self.list, shown, format, false)
+            Copy::record(host.device(), list, shown, format, false)
         } else {
             None
         };
         let screen = (back, D3D12_RESOURCE_STATE_COPY_DEST);
-        let seen = Copy::record(host.device(), &self.list, screen, self.format, alone);
+        let seen = Copy::record(host.device(), list, screen, self.format, alone);
         base.into_iter().chain(seen).collect()
     }
 
@@ -469,14 +576,20 @@ impl Presenter {
         }
     }
 
-    /// Records the logo over the picture drawn into `back`, buffer `index`,
-    /// at `place`, while it lasts: the buffer drawable for it, then a copy
-    /// destination again.
+    /// Records into `list` the logo over the picture drawn into `back`,
+    /// buffer `index`, at `place`, while it lasts: the buffer drawable for
+    /// it, then a copy destination again.
     #[expect(
         clippy::cast_precision_loss,
         reason = "window sizes are far below 2^24"
     )]
-    fn record_logo(&mut self, index: u32, back: &ID3D12Resource, place: Place) {
+    fn record_logo(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        index: u32,
+        back: &ID3D12Resource,
+        place: Place,
+    ) {
         let Some(splash) = self.splash.as_mut() else {
             return;
         };
@@ -495,9 +608,9 @@ impl Presenter {
         let buffer = (usize::try_from(index).unwrap_or(0), back, self.format);
         let into = draw::transition(back, copied, drawn);
         let back_again = draw::transition(back, drawn, copied);
-        unsafe { self.list.ResourceBarrier(&[into]) };
-        splash.record(&self.list, buffer, &viewport, self.presents);
-        unsafe { self.list.ResourceBarrier(&[back_again]) };
+        unsafe { list.ResourceBarrier(&[into]) };
+        splash.record(list, buffer, &viewport, self.presents);
+        unsafe { list.ResourceBarrier(&[back_again]) };
     }
 
     /// Chooses how frames go to the display containing the window, drawn
@@ -597,6 +710,19 @@ pub fn chain() -> Option<(u32, u32, u32)> {
         .map(|made| (made.size.0, made.size.1, made.format))
 }
 
+/// The submit fence's values behind the present lists of the ring, in
+/// slot order.
+#[cfg(test)]
+pub(super) fn ahead_values() -> Vec<u64> {
+    PRESENTER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map_or_else(Vec::new, |made| {
+            made.ahead.iter().map(|slot| slot.value).collect()
+        })
+}
+
 /// Whether the logo's look last found the start screen in the swap
 /// chain's buffers, once it read a verdict and while the logo lasts.
 #[cfg(test)]
@@ -614,6 +740,12 @@ pub(super) fn logo_found() -> Option<bool> {
 /// present makes the presenter; one that cannot be made is tried again at
 /// the next. A minimised window is shown nothing.
 pub fn show(picture: &Picture) -> bool {
+    show_keeping(picture, Vec::new())
+}
+
+/// Shows `picture` as [`show`] does, keeping `kept`, the copies it draws,
+/// until the card is past it.
+fn show_keeping(picture: &Picture, kept: Vec<Arc<PcTexture>>) -> bool {
     let Some(host) = crate::host::host() else {
         return false;
     };
@@ -675,7 +807,7 @@ pub fn show(picture: &Picture) -> bool {
         resize: planned.resize && (made.size, made.format) != (planned.screen, planned.format),
         ..planned
     };
-    made.show(host, &fresh, picture)
+    made.show(host, &fresh, picture, kept)
 }
 
 /// The PC copy of the title's texture at `address`, as a present shows
@@ -706,14 +838,14 @@ fn plane(address: usize) -> Option<(Arc<PcTexture>, Shown, u32, Option<u32>)> {
 /// Shows the title's present `present`, as platform's `PresentX` hook gives
 /// it (spec 04 3.11.1), counting it in the frame meter first, shown or not:
 /// its base's PC copy, with its interface plane's when it has one, each
-/// read in the state its tracking gives and left in it, the present's list
-/// waited for before the copies are let go. A base without a PC copy shows
+/// read in the state its tracking gives and left in it, the copies kept
+/// until the card is past the present's list. A base without a PC copy shows
 /// nothing, said the first time with what the title gave: the frame, the
 /// base's width, height and format and whether an interface plane came
 /// with it.
 pub fn show_present(present: &Present) -> bool {
     meter::count(Instant::now(), WINDOW.load(Ordering::Acquire));
-    let Some((_base, shown, format, view)) = present.base.and_then(plane) else {
+    let Some((base, shown, format, view)) = present.base.and_then(plane) else {
         if !NO_COPY_SAID.swap(true, Ordering::Relaxed) {
             let base = present
                 .base
@@ -737,11 +869,14 @@ pub fn show_present(present: &Present) -> bool {
             shown: shown.clone(),
             view: *view,
         });
-    show(&Picture {
+    let picture = Picture {
         shown,
         format,
         view,
         overlay,
         frame: Some(present.frame),
-    })
+    };
+    let mut kept = vec![base];
+    kept.extend(interface.map(|(copy, ..)| copy));
+    show_keeping(&picture, kept)
 }

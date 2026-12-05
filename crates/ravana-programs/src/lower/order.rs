@@ -12,7 +12,8 @@
 //! take a fence instead of a meeting: host waves leave such loops at
 //! different rounds and would meet at different barriers. Where accesses
 //! sit in blocks not every lane runs, the halves meet around the regions
-//! of such blocks instead, when no region both reads and writes.
+//! of such blocks instead, when no region both reads and writes; an atomic
+//! counts as both, or in the last resort as a write alone.
 
 use crate::front::ir::{Op, Program, Site};
 use crate::hash::FastSet;
@@ -41,6 +42,23 @@ pub(super) struct LdsOrder {
     /// The atomics in loops no plain read or write leads into or stands
     /// in, which take a fence instead of a meeting.
     pub(super) looped: FastSet<Site>,
+}
+
+/// What a program whose halves meet around a region holding LDS atomics
+/// in the last resort may give a lane otherwise than the console: the
+/// atomics count as writes alone, so the halves do not meet between them
+/// and the region's writes.
+pub(super) const ATOMICS_AS_WRITES: &str =
+    "LDS atomics of a region not every lane runs met around as writes alone";
+
+/// How a meeting plan counts an LDS atomic in a region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Atomics {
+    /// As a read and a write, as it gives back what it found.
+    Both,
+    /// As a write alone, so a region of atomics and plain writes is met
+    /// around.
+    Writes,
 }
 
 /// Where the halves meet around the regions of blocks not every lane
@@ -208,13 +226,14 @@ pub(super) fn lds_order(program: &Program, exits: &[LaneExit]) -> LdsOrder {
 /// `unordered`, its blocks leaving by `exits`: before the exit of a block
 /// every lane runs into such a region, and at the start of one entered from
 /// such a region; blocks not every lane runs that an edge joins form one
-/// region. None when a region both reads and writes, as the halves cannot
-/// meet inside it.
+/// region. An atomic counts as `atomics` says. None when a region both
+/// reads and writes, as the halves cannot meet inside it.
 pub(super) fn meeting_plan(
     program: &Program,
     exits: &[LaneExit],
     every: &[bool],
     unordered: &FastSet<Site>,
+    atomics: Atomics,
 ) -> Option<MeetingPlan> {
     let count = program.blocks.len();
     let inside = |block: usize| block < count && !every.get(block).copied().unwrap_or(false);
@@ -244,7 +263,11 @@ pub(super) fn meeting_plan(
             if unordered.contains(&Site { block, op: place }) {
                 continue;
             }
-            reads[region] |= kind != Access::Write;
+            reads[region] |= match kind {
+                Access::Read => true,
+                Access::Write => false,
+                Access::Atomic => atomics == Atomics::Both,
+            };
             writes[region] |= kind != Access::Read;
         }
     }

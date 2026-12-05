@@ -104,9 +104,7 @@ impl Attempt<'_> {
             Meaning::ThreadId(component) => {
                 Form::Number(self.system(Operation::ThreadIdInGroup, Some(component)))
             }
-            Meaning::GroupId(component) => {
-                Form::Number(self.system(Operation::GroupId, Some(component)))
-            }
+            Meaning::GroupId(component) => Form::Number(self.group_id(component)),
             Meaning::WaveIndex => {
                 let flat = if self.console_lanes {
                     self.console_number()
@@ -138,7 +136,7 @@ impl Attempt<'_> {
 
     /// The thread id operation `operation`, of `component` when it takes
     /// one, in the entry block.
-    fn system(&mut self, operation: Operation, component: Option<u8>) -> dxil::Value {
+    pub(super) fn system(&mut self, operation: Operation, component: Option<u8>) -> dxil::Value {
         let int = self.out.types.int;
         let parameters: &[_] = if component.is_some() { &[int] } else { &[] };
         let function = self.out.module.operation(operation, int, int, parameters);

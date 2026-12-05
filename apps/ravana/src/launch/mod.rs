@@ -4,10 +4,13 @@
 //! top, the settings in the middle with what the one chosen does, the keys
 //! at the foot. Enter starts the game at once with the settings shown:
 //! those of the last start, or the ones chosen for this PC the first time.
-//! Each change is written to `ravana.toml` as it is made. The saves page
-//! backs the game's saves up and brings backups back; the log page lists
-//! the logs of the game's last starts with their warnings and errors, and
-//! opens them.
+//! Each change is written to `ravana.toml` as it is made. Under the
+//! settings, a row for each download `ravana get` fetches says whether its
+//! files are here; Enter on one that is not fetches it on `ravana get`'s
+//! panel, which gives the console back to the screen once it ends, the
+//! news saying what was kept or why nothing was. The saves page backs the
+//! game's saves up and brings backups back; the log page lists the logs of
+//! the game's last starts with their warnings and errors, and opens them.
 //!
 //! In a shell or a script that shares its console, on a console that cannot
 //! show it, or with input from elsewhere, the game starts at once, as
@@ -33,6 +36,7 @@ use ravana_sys::console::Stream;
 use ravana_sys::keys::{Key, Keys};
 use ravana_title::{dump, identity};
 
+use crate::get::Extra;
 use crate::pc::Pc;
 use logs::Logs;
 use model::{Here, Row};
@@ -47,6 +51,10 @@ const BACKUPS_SHOWN: usize = 5;
 /// What the screen says of a setting this build cannot honour yet when
 /// asked to change it.
 const KEPT: &str = "Not in this build yet: the setting stays as ravana.toml holds it.";
+
+/// The work of fetching a download into Ravana's extras as the screen asks
+/// it: what was kept, in words, or why nothing was.
+type Fetch = fn(&Config, Extra) -> Result<String>;
 
 /// The page the screen shows; Tab goes round them in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +135,9 @@ pub(crate) struct Screen {
     pub(crate) shelf: Shelf,
     /// The logs of the game's last starts, read when the log page opens.
     pub(crate) logs: Logs,
+    /// The downloads whose files are here, read as the screen opens and
+    /// after each fetch.
+    pub(crate) kept: Vec<Extra>,
     /// The page shown.
     pub(crate) page: Page,
     /// The setting chosen on the settings page.
@@ -153,6 +164,16 @@ impl Screen {
         Here {
             pc: &self.pc,
             known: self.build.known(),
+            kept: &self.kept,
+        }
+    }
+
+    /// The download Enter fetches on the settings page: the one chosen,
+    /// when its files are not here.
+    pub(crate) fn fetches(&self) -> Option<Extra> {
+        match Row::ALL.get(self.row) {
+            Some(&Row::Get(extra)) if !self.kept.contains(&extra) => Some(extra),
+            _ => None,
         }
     }
 
@@ -226,6 +247,8 @@ impl Screen {
 enum Next {
     /// Stay on the screen.
     Stay,
+    /// Fetch a download, then come back.
+    Fetch(Extra),
     /// Start the game.
     Play,
     /// Leave without starting it.
@@ -295,9 +318,9 @@ fn start(config: &Config) -> Result<ExitCode> {
     )
 }
 
-/// The screen for `config`, the game found and its saves read, its first
-/// setting this build honours chosen; and where the game's build comes
-/// once read.
+/// The screen for `config`, the game found, its saves and the downloads
+/// here read, its first setting this build honours chosen; and where the
+/// game's build comes once read.
 fn open(config: &Config) -> (Screen, Receiver<Build>) {
     let found = find_game(config);
     let switch = std::env::var_os("RAVANA_SAVES");
@@ -319,6 +342,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         build,
         shelf,
         logs: Logs::default(),
+        kept: crate::get::kept(config),
         page: Page::Settings,
         row: first_row(),
         action: 0,
@@ -378,7 +402,9 @@ fn read_build(executable: PathBuf) -> Receiver<Build> {
 /// Draws `screen` on `surface` whenever it changes, and answers the keys
 /// read from `keys`, until one starts the game or leaves; the build comes
 /// on `build` once read, and the logs' counts as they are made. The frame
-/// is erased before the answer is given.
+/// is erased before the answer is given. A download asked for is fetched
+/// where the frame was, on its own panel, and the screen is drawn there
+/// again once it ends, the keys pressed meanwhile thrown away.
 fn show(screen: &mut Screen, keys: &Keys, surface: &Surface, build: &Receiver<Build>) -> Next {
     let mut redraw = Redraw::default();
     let mut drawn: Vec<String> = Vec::new();
@@ -414,6 +440,13 @@ fn show(screen: &mut Screen, keys: &Keys, surface: &Surface, build: &Receiver<Bu
         }
         match answer(screen, key) {
             Next::Stay => {}
+            Next::Fetch(extra) => {
+                let _ = console.write_all(redraw.clear(columns).as_bytes());
+                fetched(screen, extra, crate::get::fetch);
+                while keys.next(Duration::ZERO).is_some() {}
+                let _ = console.write_all(b"\x1b[?25l");
+                drawn.clear();
+            }
             next => {
                 let _ = console.write_all(redraw.clear(columns).as_bytes());
                 break next;
@@ -422,6 +455,17 @@ fn show(screen: &mut Screen, keys: &Keys, surface: &Surface, build: &Receiver<Bu
     };
     let _ = console.write_all(b"\x1b[?25h");
     next
+}
+
+/// Fetches `extra` with `fetch`, as Enter on its row asks, and reads again
+/// which downloads are here; the news says what was kept, or why the
+/// download stopped.
+fn fetched(screen: &mut Screen, extra: Extra, fetch: Fetch) {
+    screen.news = Some(match fetch(&screen.config, extra) {
+        Ok(kept) => (Tone::Done, format!("{} is ready: {kept}.", extra.name())),
+        Err(error) => (Tone::Failed, format!("Not fetched: {error:#}")),
+    });
+    screen.kept = crate::get::kept(&screen.config);
 }
 
 /// Does what `key` asks on the page shown.
@@ -467,14 +511,15 @@ fn turn(screen: &mut Screen, page: Page) {
     }
 }
 
-/// Does what `key` asks on the settings page.
+/// Does what `key` asks on the settings page: Enter fetches the download
+/// chosen when its files are not here, and starts the game otherwise.
 fn settings_key(screen: &mut Screen, key: Key) -> Next {
     if let Some(row) = moved(screen.row, Row::ALL.len() - 1, key) {
         screen.row = row;
         return Next::Stay;
     }
     match key {
-        Key::Enter => return Next::Play,
+        Key::Enter => return screen.fetches().map_or(Next::Play, Next::Fetch),
         Key::Escape | Key::Char('q' | 'Q') => return Next::Quit,
         Key::Left | Key::Right => change(screen, key == Key::Left),
         Key::Char('s' | 'S') | Key::Tab => turn(screen, Page::Saves),
@@ -510,6 +555,7 @@ fn change(screen: &mut Screen, back: bool) {
     let here = Here {
         pc: &screen.pc,
         known: screen.build.known(),
+        kept: &screen.kept,
     };
     let changes = model::step(row, &mut screen.config, here, back);
     screen.write(&changes, before);
@@ -670,6 +716,7 @@ fn launched(program: &str, path: &Path) -> Option<(Tone, String)> {
 pub(crate) mod tests {
     use std::path::Path;
 
+    use ravana_core::Config;
     use ravana_core::display::DisplayMode;
     use ravana_core::graphics::{DlssMode, Upscaling};
     use ravana_core::panel::Tone;
@@ -680,9 +727,11 @@ pub(crate) mod tests {
     use super::model::tests::{config, laptop};
     use super::saves::{Places, Shelf};
     use super::{
-        Build, Game, KEPT, Next, Opening, Page, Row, Screen, answer, first_row, moved, wanted,
+        Build, Game, KEPT, Next, Opening, Page, Row, Screen, answer, fetched, first_row, moved,
+        wanted,
     };
     use crate::cli::{Cli, parse_from};
+    use crate::get::Extra;
 
     /// A screen on the laptop this was tested on, its settings at their
     /// defaults with Ravana's home at `home`, the game found and its build
@@ -704,6 +753,7 @@ pub(crate) mod tests {
                 ..Shelf::default()
             },
             logs: Logs::default(),
+            kept: Vec::new(),
             page: Page::Settings,
             row: first_row(),
             action: 0,
@@ -724,6 +774,72 @@ pub(crate) mod tests {
     /// The command line `args`, parsed as Ravana parses its own.
     fn line(args: &[&str]) -> Cli {
         parse_from(args.iter().map(std::ffi::OsString::from)).unwrap()
+    }
+
+    /// A fetch that downloads nothing: it puts `extra`'s files where a
+    /// download whose checks passed leaves them, and says what it kept.
+    fn placed(config: &Config, extra: Extra) -> anyhow::Result<String> {
+        crate::get::tests::place(config, extra)?;
+        Ok(String::from("8 files kept, each signed by NVIDIA"))
+    }
+
+    /// A fetch that downloads nothing and fails as a server's refusal
+    /// stops one.
+    fn refused(_: &Config, _: Extra) -> anyhow::Result<String> {
+        Err(anyhow::anyhow!("the server answered 503 to a part request")
+            .context("reading the release archive"))
+    }
+
+    /// Enter on a download whose files are not here asks for it, and the
+    /// fetch, faked so nothing is downloaded, leaves its row ready and the
+    /// news saying what was kept; Enter there then plays. A fetch that
+    /// fails keeps its row as it was and the news says why. The arrows
+    /// change nothing on a download's row, say nothing, and no setting is
+    /// written.
+    #[test]
+    fn enter_fetches_a_download() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        screen.row = Row::ALL.len() - 3;
+        assert_eq!(Row::ALL[screen.row], Row::Get(Extra::Dlss));
+        for key in [Key::Left, Key::Right] {
+            assert_eq!(answer(&mut screen, key), Next::Stay);
+            assert_eq!(screen.news, None);
+        }
+        assert_eq!(answer(&mut screen, Key::Enter), Next::Fetch(Extra::Dlss));
+        fetched(&mut screen, Extra::Dlss, placed);
+        assert_eq!(screen.kept, [Extra::Dlss]);
+        assert_eq!(
+            screen.news,
+            Some((
+                Tone::Done,
+                String::from("DLSS is ready: 8 files kept, each signed by NVIDIA.")
+            ))
+        );
+        assert!(
+            home.path()
+                .join(r"data\redist\nvidia-streamline-v2.14.16\nvngx_dlss.dll")
+                .is_file()
+        );
+        assert_eq!(screen.fetches(), None);
+        assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
+        answer(&mut screen, Key::Down);
+        assert_eq!(answer(&mut screen, Key::Enter), Next::Fetch(Extra::Fsr));
+        fetched(&mut screen, Extra::Fsr, refused);
+        assert_eq!(screen.kept, [Extra::Dlss]);
+        assert_eq!(
+            screen.news,
+            Some((
+                Tone::Failed,
+                String::from(
+                    "Not fetched: reading the release archive: the server answered 503 to a part request"
+                )
+            ))
+        );
+        assert_eq!(screen.fetches(), Some(Extra::Fsr));
+        screen.row = first_row();
+        assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
+        assert!(!home.path().join("ravana.toml").exists());
     }
 
     /// A double click, `ravana` alone on a console of its own, shows the

@@ -108,6 +108,7 @@ pub fn translate_ranked(
                 options,
                 digest: container.digest,
                 accc_only: container.part(Tag::DXIL).is_none(),
+                modes: LowerModes::default(),
             };
             let (result, rung) = ladder.run(&prepared);
             (result.map_err(Into::into), Some(rung))

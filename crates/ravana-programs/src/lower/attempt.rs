@@ -282,6 +282,9 @@ pub(super) struct Attempt<'a> {
     /// The instructions inside a pixel program's primitive-ordered
     /// sections; none in another program or one without a section.
     pub(super) ordered: BTreeSet<Site>,
+    /// The console's group id worked out of a folded dispatch, once a read
+    /// of the group's id asks.
+    pub(super) folded: Option<super::fold::Folded>,
 }
 
 /// The values a program of `stage` reads as lane masks its host wave's
@@ -382,6 +385,7 @@ impl<'a> Attempt<'a> {
             per_vertex: per_vertex_rows(&prepared.io),
             coherent: Vec::new(),
             choices: Vec::new(),
+            folded: None,
             ordered: if native.stage == Stage::Ps {
                 super::ordered::ordered_section(ir)
             } else {
@@ -460,7 +464,8 @@ impl<'a> Attempt<'a> {
     /// Lowers every block: a block for each reachable block, the counters
     /// of the loops, the input registers in the entry block, every block in
     /// reverse postorder, then the joins; at a dispatch counted in threads
-    /// the entry block leaves the program for a thread past the count.
+    /// the entry block leaves the program for a thread past the count, and
+    /// at a folded dispatch for a group past the groups asked for.
     ///
     /// # Errors
     ///
@@ -492,7 +497,13 @@ impl<'a> Attempt<'a> {
             None => (None, None),
         };
         let first = start.or(body);
-        match (self.counted_runs(), first) {
+        let runs = match (self.counted_runs(), self.fold_runs()) {
+            (Some(counted), Some(folded)) => {
+                Some(self.out.module.binary(entry, Binary::And, counted, folded))
+            }
+            (counted, folded) => counted.or(folded),
+        };
+        match (runs, first) {
             (Some(runs), Some(first)) => {
                 let leave = self.out.module.block();
                 self.out.module.ret(leave);
@@ -967,6 +978,8 @@ fn waves(
             shares,
             unordered: &order.unordered,
             pairs: input.modes.pairs,
+            last_resort: input.modes.last_resort,
+            bounded: input.modes.bounded,
         };
         halves = decide(out, &weighed, needs)?;
         if halves.is_some() {

@@ -281,6 +281,97 @@ fn image_loads_of_arrays_halves_and_levels() {
     });
 }
 
+/// Channel `channel` of texel (x, y) of level `level` of the texture of
+/// three levels: x + 8y + 64 level plus a quarter a channel.
+fn leveled(x: u32, y: u32, level: u32, channel: u32) -> f32 {
+    f32::from(u16::try_from(x + SIDE * y + SIDE * SIDE * level).unwrap())
+        + f32::from(u8::try_from(channel).unwrap()) * 0.25
+}
+
+/// The texels of the three levels of an 8x8 texture of four floats, by
+/// [`leveled`].
+fn three_levels() -> Vec<Vec<u8>> {
+    (0..3)
+        .map(|level| {
+            let side = SIDE >> level;
+            (0..side)
+                .flat_map(|y| (0..side).map(move |x| (x, y)))
+                .flat_map(|(x, y)| (0..4).map(move |index| leveled(x, y, level, index)))
+                .flat_map(|value| value.to_bits().to_le_bytes())
+                .collect()
+        })
+        .collect()
+}
+
+/// A texture of three levels through one descriptor, as the console's
+/// level chains read one: a load without a level reads the view's first
+/// level, and a load at a level operand of 1 or 2 reads that level, each
+/// lane at its texel shifted down by the level, never a neighbouring one.
+#[test]
+fn image_loads_reach_each_level() {
+    let levels = three_levels();
+    let views = [HeapView {
+        slot: TABLE,
+        writable: false,
+        held: Held::Levels(
+            TexelFormat::Rgba32Float,
+            [SIDE, SIDE, 1],
+            TextureView::Single,
+            &levels,
+        ),
+    }];
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let shifted = |level: u32| {
+        vec![
+            vop2("v_lshrrev_b32", AT, int(level), AT),
+            vop2("v_lshrrev_b32", AT + 1, int(level), AT + 1),
+            vop1("v_mov_b32", AT + 2, int(level)),
+        ]
+    };
+    let body = [
+        loaded(1),
+        coordinates(),
+        image("image_load", [STORED, AT, 0], [FLAT, 0xF], (false, false)).to_vec(),
+        coordinates(),
+        shifted(1),
+        image(
+            "image_load_mip",
+            [STORED + 4, AT, 0],
+            [FLAT, 0xF],
+            (false, false),
+        )
+        .to_vec(),
+        coordinates(),
+        shifted(2),
+        image(
+            "image_load_mip",
+            [THIRD, AT, 0],
+            [FLAT, 0xF],
+            (false, false),
+        )
+        .to_vec(),
+    ]
+    .concat();
+    check(&body, &entries, &views, |lane| {
+        let (x, y) = (lane & 7, lane >> 3);
+        let at = |level: u32, index: u32| leveled(x >> level, y >> level, level, index).to_bits();
+        [
+            at(0, 0),
+            at(0, 1),
+            at(0, 2),
+            at(0, 3),
+            at(1, 0),
+            at(1, 1),
+            at(1, 2),
+            at(1, 3),
+            at(2, 0),
+            at(2, 1),
+            at(2, 2),
+            at(2, 3),
+        ]
+    });
+}
+
 /// Stores of four float channels and of four halves at a lane's texel of
 /// a texture for writing, each read back.
 #[test]

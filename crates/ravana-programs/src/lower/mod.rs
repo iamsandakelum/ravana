@@ -49,6 +49,9 @@ mod float_tests;
 mod flow;
 #[cfg(test)]
 mod flow_tests;
+mod fold;
+#[cfg(test)]
+mod fold_tests;
 mod format;
 #[cfg(test)]
 mod format_tests;
@@ -56,6 +59,9 @@ mod global;
 #[cfg(test)]
 mod global_tests;
 mod group;
+mod group_setup;
+#[cfg(test)]
+mod group_setup_tests;
 mod half;
 #[cfg(test)]
 mod half_tests;
@@ -75,12 +81,16 @@ mod joined;
 #[cfg(test)]
 mod joined_tests;
 mod lanes;
+#[cfg(test)]
+mod last_resort_tests;
 mod lds;
 #[cfg(test)]
 mod lds_tests;
 pub(crate) mod local;
 mod mesh;
 mod minima;
+#[cfg(test)]
+mod minima_tests;
 mod operand;
 pub mod options;
 mod order;
@@ -147,7 +157,14 @@ use crate::prepare::Prepared;
 
 /// Every form the lowering names as one some lane may see differ from the
 /// console's, so a kept translation can name its forms again.
-pub const INEXACT: &[&str] = &[cross::MESH_FIRST_LANE];
+pub const INEXACT: &[&str] = &[
+    cross::MESH_FIRST_LANE,
+    ballot::MESH_ALIKE_TEST,
+    shuffle::FETCH_ELSEWHERE,
+    order::ATOMICS_AS_WRITES,
+    section::SECTION_LEFT,
+    flow::PARTED_SCC,
+];
 
 /// Why a program fails when a join it declared missing is found missing
 /// again.

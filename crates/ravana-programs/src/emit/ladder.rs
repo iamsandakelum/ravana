@@ -9,7 +9,10 @@
 //! Every emission also tries the program with its loops' branches taken by
 //! each host wave, which wins where it lowers. A compute program refused
 //! for a lane mask read as data is widened around the blocks that needed
-//! every lane.
+//! every lane. A program every form refuses climbs the ladder again in the
+//! last resort's forms, each named inexact where it is used, then once more
+//! with them and its regions bounded where their lanes join, and is taken
+//! from the first climb that lowers it.
 
 use std::collections::BTreeSet;
 
@@ -167,6 +170,7 @@ impl Emitted {
 }
 
 /// The ladder of one container's program.
+#[derive(Clone, Copy)]
 pub(crate) struct Ladder<'a> {
     /// The native program.
     pub(crate) native: &'a native::Program,
@@ -178,6 +182,9 @@ pub(crate) struct Ladder<'a> {
     pub(crate) digest: [u8; 16],
     /// Whether the container holds its program in an `ACCC` part only.
     pub(crate) accc_only: bool,
+    /// The modes every emission starts from: the default, or the last
+    /// resort's.
+    pub(crate) modes: LowerModes,
 }
 
 impl Ladder<'_> {
@@ -268,11 +275,37 @@ impl Ladder<'_> {
         prepare_form(self.native, program?, &BTreeSet::new(), &BTreeSet::new()).ok()
     }
 
-    /// The ladder over `prepared`, the program as built: its first
-    /// emission, and where that is stuck the other forms in turn; the
-    /// result and the rung that gave it.
+    /// The ladder over `prepared`, the program as built, on its forms in
+    /// turn; where every one refuses it, again in the last resort's forms,
+    /// then with them and bounded regions, the first program they lower
+    /// taken. The result and the rung that gave it; the first climb's
+    /// refusal where none lowers it.
     pub(crate) fn run(&self, prepared: &Prepared) -> (Result<HostProgram, Refusal>, Rung) {
-        let first = self.emit(prepared, LowerModes::default());
+        let (result, rung) = self.pass(prepared);
+        if result.is_ok() || self.modes.last_resort {
+            return (result, rung);
+        }
+        for bounded in [false, true] {
+            let last = Self {
+                modes: LowerModes {
+                    last_resort: true,
+                    bounded,
+                    ..self.modes
+                },
+                ..*self
+            };
+            if let (Ok(program), last_rung) = last.pass(prepared) {
+                return (Ok(program), last_rung);
+            }
+        }
+        (result, rung)
+    }
+
+    /// One climb of the ladder over `prepared`, the program as built, in
+    /// the modes it starts from: its first emission, and where that is
+    /// stuck the other forms in turn; the result and the rung that gave it.
+    fn pass(&self, prepared: &Prepared) -> (Result<HostProgram, Refusal>, Rung) {
+        let first = self.emit(prepared, self.modes);
         let rung = if first.loop_wide {
             Rung::LoopWide
         } else {
@@ -328,7 +361,7 @@ impl Ladder<'_> {
         };
         match prepare_form(self.native, form, &BTreeSet::new(), &BTreeSet::new()) {
             Ok(readied) => {
-                let emitted = self.emit(&readied, LowerModes::default());
+                let emitted = self.emit(&readied, self.modes);
                 (self.wave_sized(emitted.outcome), Rung::Threaded)
             }
             Err(error) => (
@@ -352,7 +385,7 @@ impl Ladder<'_> {
         let skips = self.readied(without_skips(&prepared.program, false).0);
         for (form, rung) in [(&early, Rung::EarlyOuts), (&skips, Rung::Skips)] {
             if let Some(form) = form
-                && let Some(found) = usable(self.emit(form, LowerModes::default()), rung)
+                && let Some(found) = usable(self.emit(form, self.modes), rung)
             {
                 return Some(found);
             }
@@ -362,7 +395,7 @@ impl Ladder<'_> {
         let local = ladder.local != WaveLocal::Off && !exact_only;
         let local_modes = LowerModes {
             local: true,
-            ..LowerModes::default()
+            ..self.modes
         };
         let forms = [early.as_ref(), skips.as_ref(), Some(prepared)];
         if local {
@@ -379,7 +412,7 @@ impl Ladder<'_> {
             .then(|| self.readied(without_skips(&prepared.program, true).0))
             .flatten();
         if let Some(deep) = &deep
-            && let Some(found) = usable(self.emit(deep, LowerModes::default()), Rung::DeepSkips)
+            && let Some(found) = usable(self.emit(deep, self.modes), Rung::DeepSkips)
         {
             return Some(found);
         }
@@ -428,7 +461,7 @@ impl Ladder<'_> {
             let any = LowerModes {
                 local: true,
                 local_any: true,
-                ..LowerModes::default()
+                ..self.modes
             };
             for form in forms.iter().flatten() {
                 if let Some(found) = usable(self.emit(form, any), Rung::AnyMask) {
@@ -500,7 +533,7 @@ impl Ladder<'_> {
         let pairs = halves && group > WIDE;
         let modes = LowerModes {
             pairs,
-            ..LowerModes::default()
+            ..self.modes
         };
         let mut wide = BTreeSet::new();
         loop {
@@ -524,6 +557,7 @@ impl Ladder<'_> {
             let variant = Variant {
                 group: false,
                 pairs,
+                bounded: self.modes.bounded,
             };
             let around: Vec<usize> = Regions::of(&prepared.program, &prepared.lanes, variant)
                 .map_or_default(|regions| regions.around(&emitted.needs, &prepared.lanes))

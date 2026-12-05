@@ -21,16 +21,16 @@ game's own code on your PC.
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
 <img alt="Keyboard and mouse in menus" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus-2EA043?style=flat-square">
 <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-2EA043?style=flat-square">
-<img alt="G-Sync and VRR" src="https://img.shields.io/badge/G--Sync%20%2F%20VRR-supported-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="G-SYNC, FreeSync and VRR" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
 <img alt="Hybrid processors, performance and efficiency cores" src="https://img.shields.io/badge/hybrid%20CPUs-P%20%2B%20E%20cores-2EA043?style=flat-square">
 
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
 <img alt="Key prompts that show your keys, in progress" src="https://img.shields.io/badge/key%20prompts-in%20progress-D29922?style=flat-square">
-<img alt="DLSS 4 (310.9) Super Resolution and DLAA, planned" src="https://img.shields.io/badge/DLSS%204-Super%20Resolution%20%C2%B7%20DLAA-6E7681?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="DLSS Frame Generation 2x to 6x, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-6E7681?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA, planned" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-6E7681?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="DLSS Frame Generation 2x to 6x or dynamic, 3x and up on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97%20%C2%B7%20dynamic-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="FSR 3.1, planned" src="https://img.shields.io/badge/FSR%203.1-planned-6E7681?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD FSR upscaling and frame generation, planned" src="https://img.shields.io/badge/AMD%20FSR-planned-6E7681?style=flat-square&logo=amd&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
 <a href="#what-you-need">What you need</a> ·
@@ -163,7 +163,7 @@ being comfortably playable:
 | **Memory (RAM)** | 24 GB | 32 GB | 32 GB |
 | **Page file** | Room for the game's commit, about 15 GB to the start screen; a system-managed page file gives this | System-managed, on an SSD | System-managed, 67.6 GiB commit limit |
 | **Storage** | 209 GB for your dump, plus about 4 GB for Ravana's caches and room on the system drive for the graphics driver's shader cache | An NVMe SSD for both | NVMe SSD |
-| **Display** | Any display the graphics card drives | A refresh rate that is a multiple of 30 (60, 90, 120 or 240 Hz), which needs nothing set; at other rates, G-SYNC or G-SYNC Compatible, so 30 frames per second never judder | The laptop's own 2560x1600 display at 240 Hz, with G-SYNC: 8 refreshes a frame, nothing to set |
+| **Display** | Any display the graphics card drives | A refresh rate that is a multiple of the frame rate (at 30: 60, 90, 120, 180, 240, 360 or 480 Hz), which needs nothing set; at other rates, variable refresh (G-SYNC, G-SYNC Compatible, FreeSync or Adaptive Sync) whose range reaches at least twice its lowest rate (such as 48 to 100 Hz), so each of the game's 30 frames a second can be shown twice | The laptop's own 2560x1600 display at 240 Hz: 8 refreshes a frame at 30, nothing to set |
 | **Gaming laptops** | Plugged in | Plugged in, with a MUX switch or Advanced Optimus, so the NVIDIA card drives the display directly | Advanced Optimus: frames go straight to the display |
 | **The game** | Your own dump of the supported Xbox Series build, version 1.0.2.1, with the BCPack tables imported once (`ravana get bcpack`) | The same | Version 1.0.2.1, tables imported |
 
@@ -189,11 +189,18 @@ being comfortably playable:
   keeps that as quick as the console's own drive. Leave room on the system
   drive for the graphics driver's shader cache too: it keeps the pipelines
   Ravana builds, and that takes several GB.
-- **Display.** At 60, 90, 120 or 240 Hz every frame of the game's 30 shows for
-  the same time, with nothing to set. At other rates (100, 144 or 165 Hz),
-  turn on G-SYNC, or G-SYNC Compatible for a FreeSync display, in the NVIDIA
-  Control Panel; where it will not allow that, set the display to 60 or
-  120 Hz.
+- **Display.** At a multiple of the frame rate (at 30: 60, 90, 120, 180, 240,
+  360 or 480 Hz) every frame shows for the same time, with nothing to set. At
+  other rates (100, 144 or 165 Hz), turn on variable refresh: G-SYNC in the
+  NVIDIA app (*System* > *Displays*), or in the NVIDIA Control Panel on
+  drivers older than 610; FreeSync in AMD Software; Adaptive Sync over
+  DisplayPort on Intel. An NVIDIA card runs a FreeSync display as G-SYNC
+  Compatible over DisplayPort, or over HDMI on an RTX 30 or newer where the
+  display has HDMI 2.1 variable refresh; FreeSync over HDMI works only with
+  AMD cards. Thirty frames a second is below most displays' lowest variable
+  rate, often 48 Hz, so each frame is shown twice or more, and the range should
+  reach at least twice that lowest rate. Where none of this is possible, set
+  the display to a multiple of the frame rate.
 - **Output size.** Like a Series X plugged into your display, the game makes
   its picture at 2160p, 1440p or 1080p, whichever the display takes, shown
   pixel for pixel with black bars where the display's shape differs.
@@ -201,8 +208,10 @@ being comfortably playable:
   `--console series-s`, the game makes the Series S's own 1080p picture on
   every display, and `output` is not used.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
-  With a MUX switch or Advanced Optimus, Ravana's full screen lets the NVIDIA
-  card drive the display itself, which is faster and smoother.
+  With a MUX switch set to the NVIDIA card, or Advanced Optimus, which moves
+  the display to the NVIDIA card for games its driver recognises, plugged in
+  and with no external display, the NVIDIA card drives the display itself,
+  which is faster and smoother and lets G-SYNC work.
 
 </details>
 
@@ -317,7 +326,11 @@ there. The launch screen shows your graphics card, display, game and saves, then
 every setting with what it comes to on your PC. Enter starts the game with the
 settings shown, your last start's or the ones chosen for your PC the first time;
 Esc closes, S opens the saves page and L the log page. Each change is saved to
-`ravana.toml` as you make it. `ravana run` starts the game at once:
+`ravana.toml` as you make it. Under the settings, the rows get DLSS, get FSR
+and get D3D12 say whether each [optional extra](#optional-extras) is here, and
+which release; Enter on one that is not fetches it, on the same panel and with
+the same checks as `ravana get`, and the launch screen comes back saying what
+was kept, or why nothing was. `ravana run` starts the game at once:
 
 ```powershell
 .\ravana.exe                                       # the launch screen
@@ -675,9 +688,11 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_WIDE_SPIN` | microseconds | 0 | How long a helper thread, and a thread waiting for the helpers, stays awake looking for work before it sleeps |
 | `RAVANA_PASSES_HOT` | microseconds; `0` for never | 1 | Each submission wakes the helper threads as its preparing begins, and an idle helper stays awake this long after its last work while it lasts |
 | `RAVANA_LAND_ECHO` | `0` | on | What shaders wrote, once put into the game's memory, is not sent up to the card again: a refresh compares the pages it landed in and takes only those the game changed too. `0` takes and sends them like any other written page |
-| `RAVANA_LATE_WAIT` | `1`, `2` | off: each submission waited for | `1` sends the game's submissions to the card without a wait for each; a thread of their own brings back what their shaders wrote as the card finishes them, the game's fence signals given meanwhile are set behind them, a present first waits until they have all landed, and a submission reaching memory they may write until those that may write it have. `2` also puts the game's newer bytes in memory they may write into the copies under their writes rather than waiting, where it can. Off while it settles |
+| `RAVANA_LATE_WAIT` | `1`, `2`, `3` | off: each submission waited for | `1` sends the game's submissions to the card without a wait for each; a thread of their own brings back what their shaders wrote as the card finishes them, the game's fence signals given meanwhile are set behind them, a present first waits until they have all landed, and a submission reaching memory they may write until those that may write it have. `2` also puts the game's newer bytes in memory they may write into the copies under their writes rather than waiting, where it can. `3` also lets a present go without waiting for them: its picture goes to the card behind them and is shown as the card reaches it, and once a second a submission waits for them so that idle copies can go. Off while it settles |
 | `RAVANA_LATE_WAIT_LISTS` | `128` | `256` | With `RAVANA_LATE_WAIT`, the most of Ravana's lists that may be on the card at once; a submission sent past it waits until enough have landed. At least 1 |
 | `RAVANA_RELAY_COPY` | `0` | on, with `RAVANA_LATE_WAIT` | What shaders wrote is fetched for the game's memory on a copy queue of its own, as soon as the submissions that wrote it are done, rather than behind every submission sent since on the queue that draws. `0` fetches on the queue that draws |
+| `RAVANA_COMPARE_STORES` | `0` | on, with `RAVANA_LATE_WAIT` | The card's look at what a submission's shaders changed also keeps what it found, so the next submission's look finds only what that one changed and nothing is brought back twice. `0` looks without keeping, as before |
+| `RAVANA_MET_BY_FLIGHTS` | `0` | on, with `RAVANA_LATE_WAIT` | A queue's wait for a value in memory that a submission still on the card will write counts as met, so the work behind it goes to the card behind that submission rather than waiting for it to come back. `0` waits until the value is in memory |
 | `RAVANA_SEND_CHANGED` | any value but `0` | off | Every copy with a card buffer takes and sends up only the dwords the game changed, as copies that shaders store into by address always do. Off, the others send up whole the pages the game wrote |
 | `RAVANA_COPIES_IN_PLACE` | `0` | on | The game's buffer copies run on the card at their place in its command lists, so a copy of what a shader wrote earlier in the same submission takes what the shader wrote, and draws before and after it read the bytes as they stand there. `0` does every buffer copy on the processor before the submission's lists run, as before |
 | `RAVANA_SCRATCH_POOL` | `0` | on | Command lists share their scratch memory through up to 128 MiB of spare chunks, given back when a list is reset. `0` lets each list keep its own, which takes more memory |
@@ -843,6 +858,7 @@ shader again.
 | `RAVANA_GROUP_SYNC` | `0`, `1` | every barrier waits | How far barriers wait for the whole thread group: `0` they only fence, `1` they wait only where every lane runs them |
 | `RAVANA_LDS_LOOP_ATOMICS` | `0` | on | Group-memory atomics in a loop take a fence where the two halves of a console wave would otherwise meet. `0` leaves it out |
 | `RAVANA_FIRSTLANE_OWN` | `1` | off | A first-lane read where not every lane of a 64-lane console wave runs takes the PC wave's own first lane, rather than being refused |
+| `RAVANA_LDS_FIRST_THREAD` | `0` | on | The constants a thread group's first thread alone stores to its shared memory, for the other threads to start from, are stored even where that thread's lane has already left, so the group starts from them rather than from what an earlier group left there. `0` stores them only where the lane still runs, as the console does |
 | `RAVANA_WAVE_LOCAL` | `0`, `idiom` | on | Whether a 64-lane program may run as two 32-lane waves that never meet: `idiom` only where that is proven exact, `0` never |
 | `RAVANA_WAVE_WIDE` | `scenes`, `1`, `0`, any other value | `scenes` | Which programs stuck otherwise take their branches as a whole console wave, exact but slower, as every such branch costs the card a meeting of its two waves: `scenes` the scene kernels, `1` every one, `0` none, any other value only programs that read a lane mask as data; the others run in local waves |
 | `RAVANA_WAVE_DEEP_SKIPS` | `0` | on | Tries a program without its skips, scalars followed, before taking branches as a whole wave. `0` leaves that form out |
@@ -1026,15 +1042,16 @@ a file with a mistake is not applied, and the keys stay as they were.
 
 ## Optional extras
 
-Ravana fetches each download only when you ask, straight from the company that
-makes it. Nothing uses them yet: they are ready for the DLSS and FSR options
-that are planned. The BCPack tables are different: the game needs them, and
-you import them from a file you have.
+Ravana fetches each download only when you ask, with `ravana get` or from its
+row on the launch screen, straight from the company that makes it. Nothing uses
+them yet: they are ready for the DLSS and FSR options that are planned. The
+BCPack tables are different: the game needs them, and you import them from a
+file you have.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
-| `ravana get dlss` | NVIDIA DLSS upscaling and frame generation, for RTX cards | NVIDIA's GitHub (Streamline v2.14.16) | ~67 MB | NVIDIA's signature on every file |
-| `ravana get fsr` | AMD FSR 3.1 upscaling and frame generation, for any card | AMD's GitHub (FidelityFX SDK v2.4.0) | ~83 MB | AMD's signature on every file, and known SHA-256 hashes for two of the three |
+| `ravana get dlss` | NVIDIA DLSS upscaling and DLAA, for any RTX card, and frame generation: 2x on RTX 40, up to 6x or dynamic on RTX 50 | NVIDIA's GitHub (Streamline v2.14.16) | ~67 MB | NVIDIA's signature on every file |
+| `ravana get fsr` | AMD FSR upscaling and frame generation for any card: AMD's ML upscaling on Radeon RX 6000 and newer (ML frame generation on RX 9000 with Windows 11), FSR 3.1 on other cards | AMD's GitHub (FSR SDK v2.4.0) | ~83 MB | AMD's signature on every file, and known SHA-256 hashes for two of the three |
 | `ravana get d3d12` | Microsoft's newer Direct3D 12 runtime, only for older Windows builds | nuget.org (Agility SDK 1.614.1) | ~3 MB | Known SHA-256 hashes and Microsoft's signature |
 | `ravana get bcpack <file>` | Microsoft's BCPack decoder tables, which the game's streamed textures need | A file you already have; nothing is downloaded | 76 KB | Its known SHA-256 hash |
 
@@ -1060,14 +1077,10 @@ the one it knows. `ravana doctor` tells you whether the tables are in place.
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-```text
-> ravana get dlss
-NVIDIA DLSS through Streamline v2.14.16, from NVIDIA's GitHub:
-  sl.interposer.dll                                  612 KB  signed by NVIDIA
-  …
-  nvngx_dlss.dll                                   56.2 MB  signed by NVIDIA
-  in %LOCALAPPDATA%\Ravana\data\redist\nvidia-streamline-v2.14.16
-```
+`ravana get dlss` shows a panel in the same look while it downloads, with a row
+for each of NVIDIA's eight files, its size and NVIDIA's signature, such as
+`sl.interposer.dll` at 637.6 KiB and `nvngx_dlss.dll` at 56.2 MiB; the eight
+come to 66.5 MiB.
 
 Downloads go into `%LOCALAPPDATA%\Ravana\data\redist`, the BCPack tables into
 `data` itself. Each maker's licence is saved beside its files. A file that fails
@@ -1155,11 +1168,15 @@ by default.
 <details>
 <summary><b>What about ray tracing?</b></summary>
 
-The game ray traces some of its lighting with its own shaders, and the
-console's ray-tracing instructions are translated like the rest of its code.
-Whether to run the game's ray tracing in full, or switch to its own
-non-ray-traced lighting where that can be done without visual glitches, will
-be decided from side-by-side comparisons with the console.
+The game traces its bounced light, reflections and shadows itself: its own
+shader code walks the scene, and on the console the ray-tracing hardware tests
+each box and triangle. A `ray_tracing` setting in `[graphics]` will pick how
+Ravana runs it: `software`, the default, the game's own tracing with those
+tests worked out on the shader cores too, the console's picture but slow;
+`hardware`, the same rays through DirectX Raytracing 1.1 on the card's
+ray-tracing hardware, for cards with DXR 1.1, which every GeForce RTX card
+has; or `off`, nothing traced, with Ravana's estimate of the light that
+reaches shaded places (`dark_areas` sets how much).
 </details>
 
 <details>
@@ -1200,7 +1217,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *does not hold the game* | The folder you named has no `MicrosoftGame.Config`, lacks the program it names, or holds another title | Name the folder that holds the game's `MicrosoftGame.Config`; the message says which place named it |
 | The game stops at the story's loading screen, and the panel says `no sound device` | Windows has no playback device, and the game's sound code waits for one for ever | Plug in or turn on any output in Windows' *Sound* settings (a virtual one will do), then start again |
 | Every start builds pipelines again | The graphics driver keeps a limited cache and drops the oldest | In the NVIDIA Control Panel set *Shader Cache Size* to *Unlimited* (*Manage 3D settings*), then run `ravana warm` once |
-| The picture tears | Your display runs at a rate that is not a multiple of 30 Hz, so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to 60 or 120 Hz (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or, for a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). |
+| The picture tears | Your display runs at a rate that is not a multiple of the frame rate, so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to a multiple of the frame rate, such as 60 or 120 Hz at 30 (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or turn on variable refresh. On an NVIDIA card, turn on G-SYNC in the NVIDIA app (*System* > *Displays*; for a display NVIDIA has not validated, turn it on for that display), or in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*) on drivers older than 610, and if the game's program settings set *Monitor Technology* to *Fixed Refresh*, set it to *G-SYNC Compatible*; a FreeSync display needs DisplayPort, or HDMI on an RTX 30 or newer where the display has HDMI 2.1 variable refresh, as FreeSync over HDMI works only with AMD cards. On AMD turn on FreeSync in AMD Software, on Intel Adaptive Sync over DisplayPort. Windows' *Advanced display* page (*Display information*) says whether the driver offers variable refresh for the display. |
 
 For a bug report, send the newest log from `%LOCALAPPDATA%\Ravana\logs`. If
 the report asks for more detail, set `RAVANA_LOG` as it says before running;
@@ -1256,12 +1273,12 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Clear, coloured log with a start-up banner, in the window when run from a script
 - [x] Live progress panel for long work: a bar, counts, speed and time left for every stage
 - [x] Single-file build (`cargo xtask dist`)
-- [x] Optional downloads with signature and hash checks (`ravana get`)
+- [x] Optional downloads with signature and hash checks (`ravana get`, or their rows on the launch screen)
 - [ ] Every screen of `ravana.exe` in the live panel's look
   - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get`, `ravana census`, `ravana shaders` and the error screens
   - [x] The warm-up panel, and the run's log view: nothing above the panel, <kbd>L</kbd> switches to every line above a compact panel and back, and a line that repeats shows once with its count
   - [ ] The help (in progress)
-- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, your saves and your logs
+- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the optional downloads, your saves and your logs
 
 **What comes after**
 - [ ] The start screen in full

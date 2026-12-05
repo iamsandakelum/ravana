@@ -249,6 +249,104 @@ impl crate::list::flights::Lands for Nothing {
     fn land(self: Box<Self>, _host: &crate::host::Host) {}
 }
 
+/// A flight's landing that writes nothing, saying it writes the values it
+/// holds.
+struct Writes(Vec<crate::list::host::Deferred>);
+
+impl crate::list::flights::Lands for Writes {
+    /// No plan.
+    fn plan(&mut self) -> Option<crate::memory::back::Plan> {
+        None
+    }
+
+    /// Nothing to land.
+    fn land(self: Box<Self>, _host: &crate::host::Host) {}
+
+    /// What it says it writes.
+    fn values(&self) -> Vec<crate::list::host::Deferred> {
+        self.0.clone()
+    }
+}
+
+/// On the card, spec 03 3.9 with flights on: while a flight that writes 5
+/// at an address is held on the card behind a fence the test signals, a
+/// wait there for 5 counts as met by it, though memory holds 0, and a wait
+/// for 6 does not; once it has landed nothing in the air meets either.
+#[test]
+fn waits_met_by_a_flight_in_the_air() {
+    use crate::list::flights;
+    use crate::list::host::Deferred;
+    use crate::list::wait::ValueWait;
+    use crate::queue::values::Written;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let word: &'static mut u64 = Box::leak(Box::new(0));
+    let address = std::ptr::from_mut(word).expose_provenance();
+    let wait = |reference: u64| ValueWait {
+        address: address as u64,
+        compare: 3,
+        reference,
+        wide: true,
+    };
+    let blocker: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+    let value = host.signal_next().unwrap();
+    flights::force(true);
+    let writes = vec![Deferred {
+        address,
+        bytes: 8,
+        written: Written::Plain(5),
+    }];
+    flights::fly(value, &[], 1, Box::new(Writes(writes)));
+    let in_the_air = (
+        wait(5).met_or_ahead(),
+        wait(6).met_or_ahead(),
+        wait(5).met(),
+    );
+    unsafe { blocker.Signal(1) }.unwrap();
+    flights::drain();
+    let landed = (flights::meets(&wait(5)), flights::meets(&wait(6)));
+    flights::force(false);
+    assert_eq!(in_the_air, (true, false, false));
+    assert_eq!(landed, (Some(false), Some(false)));
+}
+
+/// On the card, spec 03 3.9 point 1 at stage 3: with a flight held on
+/// the card behind a fence the test signals, a present's wait returns at
+/// once and leaves it in the air, where at stage 2 the present would wait
+/// for it; once the fence is signalled it lands.
+#[test]
+fn presents_wait_for_no_flight_at_stage_three() {
+    use crate::list::flights;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let blocker: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+    let value = host.signal_next().unwrap();
+    flights::force_stage(3);
+    flights::fly(value, &[], 1, Box::new(Nothing));
+    let waited = flights::settle_for_present();
+    let flying = !flights::idle();
+    unsafe { blocker.Signal(1) }.unwrap();
+    flights::drain();
+    flights::force(false);
+    assert!(!waited, "the present waited for nothing");
+    assert!(flying, "the flight stayed in the air");
+    assert!(flights::idle());
+}
+
 /// On the card, spec 03 3.9 with flights on: mappings over memory a flight
 /// in the air may write wait until it has landed, as its writes are for
 /// the pages mapped there before; held on the card behind a fence the test

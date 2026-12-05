@@ -343,6 +343,11 @@ impl HostList {
         self.deferred.push(write);
     }
 
+    /// The writes deferred until the list has run, in order.
+    pub fn deferred(&self) -> &[Deferred] {
+        &self.deferred
+    }
+
     /// Keeps `heap`, which its commands bind, while the list may run, spec
     /// 05 3.26.2; once for each heap.
     pub fn keep_heap(&mut self, heap: &Arc<PcHeap>) {
@@ -522,7 +527,7 @@ impl HostList {
     /// wrote last is given what they hold, a 24-bit depth plane by the
     /// pass, which sets the list's heaps and pipeline and so waits for the
     /// close, and is left readable by shaders.
-    fn twins_to_depth(&mut self) {
+    fn planes_given_back(&mut self) {
         let mut written = Vec::new();
         for used in &mut self.twins {
             let back = used.behind[0] == Some(true);
@@ -842,7 +847,7 @@ impl HostList {
     ///
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
-        self.twins_to_depth();
+        self.planes_given_back();
         self.left_open = (0, 0);
         self.indirect.close(&self.list);
         self.open = false;
