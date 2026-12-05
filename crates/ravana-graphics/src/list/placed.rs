@@ -57,10 +57,14 @@ enum Count {
     Written,
     /// Left to the processor at submission.
     Left,
+    /// Left to the processor as no copy holds the destination yet.
+    Uncopied,
+    /// Of those, the ones out of memory shaders write.
+    UncopiedWritten,
 }
 
 /// The counts of [`Count`], since the last line.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Whether the line is said each meter second.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -76,13 +80,15 @@ fn count(count: Count, value: u64) {
 /// Tells, a frame over the second's `frames`, the title's buffer copies:
 /// those done on the card at their place in the lists, their kilobytes,
 /// those out of a copy shaders write, and those left to the processor at
-/// submission; nothing in a second without any.
+/// submission, with those of them into memory no copy holds yet and, of
+/// these, the ones out of memory shaders write; nothing in a second
+/// without any.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's copies and bytes are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
-    let [placed, bytes, written, left] = COUNTS
+    let [placed, bytes, written, left, uncopied, uncopied_written] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     if placed + left == 0 {
@@ -96,6 +102,8 @@ fn speak(frames: u64, _long: bool) {
         kib = format_args!("{:.1}", per(bytes) / 1_024.0),
         out_of_shader_writes = format_args!("{:.1}", per(written)),
         on_the_processor = format_args!("{:.1}", per(left)),
+        into_uncopied = format_args!("{:.1}", per(uncopied)),
+        uncopied_out_of_shader_writes = format_args!("{:.1}", per(uncopied_written)),
         "the title's buffer copies, a frame"
     );
 }
