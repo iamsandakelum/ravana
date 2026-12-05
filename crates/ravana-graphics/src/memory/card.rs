@@ -446,6 +446,17 @@ pub fn from_pc_side(list: &HostList, copy: &Copy, runs: &[(u64, u64)]) {
 /// copies sent, with their runs, and the list, kept until the card has run
 /// it.
 pub fn send(host: &Host) -> (Vec<Ranges>, Option<HostList>) {
+    send_then(host, |_, _, _| {})
+}
+
+/// [`send`], with `then` recorded on the send's list behind the sends
+/// before it goes to the queue, given the copies sent with their runs and
+/// the state each card side is left in, in their order: the send and what
+/// follows it reach the queue in one call.
+pub fn send_then(
+    host: &Host,
+    then: impl FnOnce(&HostList, &[Ranges], &[u32]),
+) -> (Vec<Ranges>, Option<HostList>) {
     let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(PoisonError::into_inner));
     if touched.is_empty() {
         return (Vec::new(), None);
@@ -469,14 +480,15 @@ pub fn send(host: &Host) -> (Vec<Ranges>, Option<HostList>) {
         list.recycle();
         return (sent, None);
     }
-    match super::own::take(host, &sent) {
-        Some(own) => own.record(&mut list, &sent),
-        None => {
-            for (copy, runs) in &sent {
-                from_pc_side(&list, copy, runs);
-            }
+    let states = if let Some(own) = super::own::take(host, &sent) {
+        own.record(&mut list, &sent)
+    } else {
+        for (copy, runs) in &sent {
+            from_pc_side(&list, copy, runs);
         }
-    }
+        vec![super::own::COPY_DEST; sent.len()]
+    };
+    then(&list, &sent, &states);
     if let Err(error) = list.close() {
         crate::failure::fail(&format!(
             "the copies sent to the card were refused: {error}"
