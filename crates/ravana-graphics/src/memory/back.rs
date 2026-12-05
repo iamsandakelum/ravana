@@ -331,6 +331,11 @@ impl Plan {
         self.snapshots.len()
     }
 
+    /// The lists put on the queue around the submission's so far.
+    pub fn lists(&self) -> usize {
+        self.ahead.len()
+    }
+
     /// Each copy declared written, by serial, with each title range
     /// declared of it.
     pub fn writes_through(&self) -> Vec<crate::list::flights::Through> {
@@ -363,6 +368,73 @@ fn queue_on_card(host: &Host, record: impl FnOnce(&HostList)) -> Option<HostList
     host.queue_lists(&[list.command_list()]);
     Some(list)
 }
+
+/// The runs of pieces the copies `whole` hash anew whole: every piece of
+/// each.
+fn whole_runs(whole: &[Arc<Copy>]) -> Vec<Ranges> {
+    whole
+        .iter()
+        .map(|copy| {
+            let (start, length) = copy.range();
+            (Arc::clone(copy), vec![(0, pieces::count(start, length))])
+        })
+        .collect()
+}
+
+/// Records on `list` the store passes that hash anew the runs of pieces
+/// of `rehash`, each copy's card side and hashes in states their uses
+/// take.
+fn record_rehash(kit: &compare::Kit, list: &HostList, rehash: &[Ranges]) {
+    for (copy, runs) in rehash {
+        let (Some(card), Some(hashes)) = (copy.card(), copy.hash_buffer_made()) else {
+            continue;
+        };
+        for &run in runs {
+            let addresses = (card.card.gpu, hashes, hashes);
+            unsafe { compare::record(kit, list.list(), pass(copy, 0, run, 0), addresses) };
+        }
+    }
+}
+
+/// Records on the send's `list`, behind its sends, the hashing anew of the
+/// copies `sent` with hashes over the pieces their runs touch, and of
+/// those of `whole` over every piece, as the spec's list of sends does:
+/// each sent card side to be hashed first moved from the state its send
+/// left it in, in `states`, to a shader read's, which a list holding both
+/// needs where the card sides start common.
+fn rehash_behind_send(
+    kit: &compare::Kit,
+    list: &HostList,
+    (sent, states): (&[Ranges], &[u32]),
+    whole: &[Arc<Copy>],
+) {
+    let mut rehash = whole_runs(whole);
+    for ((copy, runs), &state) in sent.iter().zip(states) {
+        let Some(card) = copy.card() else {
+            continue;
+        };
+        if copy.hash_buffer_made().is_none() {
+            continue;
+        }
+        if state != 0 {
+            crate::resource::copies::transition(
+                list.list(),
+                &card.card.resource,
+                state,
+                SHADER_READ,
+            );
+        }
+        if !whole.iter().any(|known| Arc::ptr_eq(known, copy)) {
+            let (start, length) = copy.range();
+            rehash.push((Arc::clone(copy), pieces::piece_runs(start, length, runs)));
+        }
+    }
+    record_rehash(kit, list, &rehash);
+}
+
+/// The state a card side a store pass reads is in: a shader read's
+/// outside pixel shaders.
+const SHADER_READ: u32 = 0x40;
 
 /// Bytes a title copy done on the card at its place in a submission's
 /// lists put into title memory as the submission was prepared: the
@@ -476,39 +548,34 @@ pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
     }
     costs::add_part(Part::Rehash, hashing.elapsed());
     let sending = Instant::now();
-    let (sent, sends) = super::card::send(host);
-    let mut ahead: Vec<HostList> = sends.into_iter().collect();
-    costs::add(Cost::Copies, sending.elapsed(), 0);
-    costs::add_part(Part::Send, sending.elapsed());
-    let rehashing = Instant::now();
-    let mut rehash: Vec<Ranges> = Vec::new();
-    for (copy, runs) in sent {
-        if copy.hash_buffer_made().is_some() && !whole.iter().any(|known| Arc::ptr_eq(known, &copy))
-        {
-            let (start, length) = copy.range();
-            rehash.push((Arc::clone(&copy), pieces::piece_runs(start, length, &runs)));
+    let kit = compare::kit(host);
+    let mut rehashed = false;
+    let mut rehash_took = Duration::ZERO;
+    let (_, sends) = super::card::send_then(host, |list, sent, states| {
+        let rehashing = Instant::now();
+        if let Some(kit) = kit {
+            rehash_behind_send(kit, list, (sent, states), &whole);
+            rehashed = true;
         }
-    }
-    for copy in whole {
-        let (start, length) = copy.range();
-        rehash.push((copy, vec![(0, pieces::count(start, length))]));
-    }
-    if let Some(kit) = compare::kit(host)
-        && !rehash.is_empty()
+        rehash_took = rehashing.elapsed();
+    });
+    let mut ahead: Vec<HostList> = sends.into_iter().collect();
+    costs::add(
+        Cost::Copies,
+        sending.elapsed().saturating_sub(rehash_took),
+        0,
+    );
+    costs::add_part(Part::Send, sending.elapsed().saturating_sub(rehash_took));
+    let rehashing = Instant::now();
+    if let Some(kit) = kit
+        && !rehashed
+        && !whole.is_empty()
     {
         ahead.extend(queue_on_card(host, |list| {
-            for (copy, runs) in &rehash {
-                let (Some(card), Some(hashes)) = (copy.card(), copy.hash_buffer_made()) else {
-                    continue;
-                };
-                for &run in runs {
-                    let addresses = (card.card.gpu, hashes, hashes);
-                    unsafe { compare::record(kit, list.list(), pass(copy, 0, run, 0), addresses) };
-                }
-            }
+            record_rehash(kit, list, &whole_runs(&whole));
         }));
     }
-    costs::add_part(Part::Rehash, rehashing.elapsed());
+    costs::add_part(Part::Rehash, rehashing.elapsed() + rehash_took);
     let mut plan = Plan {
         ahead,
         exact: exact_ranges(&declared),

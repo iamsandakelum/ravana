@@ -69,11 +69,12 @@ const GROUP: u32 = 64;
 /// The most pairs one dispatch stores: 65,535 groups.
 const MOST_PAIRS: u32 = GROUP * 65_535;
 
-/// The copy-dest state.
-const COPY_DEST: u32 = 0x400;
+/// The copy-dest state, a card side's after a send copied to it.
+pub const COPY_DEST: u32 = 0x400;
 
-/// The unordered-access state.
-const UNORDERED_ACCESS: u32 = 0x8;
+/// The unordered-access state, a card side's after the pairs' program
+/// stored to it.
+pub const UNORDERED_ACCESS: u32 = 0x8;
 
 /// Send memory given back, kept for later sends.
 static SPARE: Mutex<Vec<Buffer>> = Mutex::new(Vec::new());
@@ -491,16 +492,21 @@ impl Own {
     /// with pairs, the pairs' program, a side copied to first moved to
     /// unordered access; a side whose PC side could not be read is copied
     /// from it as the list runs. The list holds the memory until it is
-    /// reset, when it is kept for later sends.
-    pub fn record(self, list: &mut HostList, sending: &[Ranges]) {
+    /// reset, when it is kept for later sends. The state each side of
+    /// `sending` is left in, in its order: copy dest, unordered access, or
+    /// 0 for one the list did not touch.
+    pub fn record(self, list: &mut HostList, sending: &[Ranges]) -> Vec<u32> {
         let mut stored = Vec::new();
+        let mut states = Vec::with_capacity(sending.len());
         for (((copy, runs), placed), &failed) in sending.iter().zip(&self.placed).zip(&self.failed)
         {
             let Some(card) = copy.card() else {
+                states.push(0);
                 continue;
             };
             if failed {
                 super::card::from_pc_side(list, copy, runs);
+                states.push(if runs.is_empty() { 0 } else { COPY_DEST });
                 continue;
             }
             for &(offset, at, bytes) in &placed.runs {
@@ -514,6 +520,7 @@ impl Own {
                     );
                 }
             }
+            let mut state = if placed.runs.is_empty() { 0 } else { COPY_DEST };
             if placed.pairs.1 > 0 {
                 if !placed.runs.is_empty() {
                     crate::resource::copies::transition(
@@ -524,7 +531,9 @@ impl Own {
                     );
                 }
                 stored.push((card.card.gpu, placed.pairs));
+                state = UNORDERED_ACCESS;
             }
+            states.push(state);
         }
         if let Some((root, pipeline)) = self.program
             && !stored.is_empty()
@@ -549,6 +558,7 @@ impl Own {
             }
         }
         list.hold_until_reset(self.memory, give_back);
+        states
     }
 }
 

@@ -774,7 +774,8 @@ fn the_host_device_hashes_pieces_as_the_processor_does() {
 }
 
 /// Spec 01 3.11 and 3.12 for copies with card sides, on the card: a
-/// declared range is hashed before the lists; a "shader" write to the
+/// declared range is hashed before the lists, on the same list as the
+/// send ahead of them, one queue call for both; a "shader" write to the
 /// card side and a title write beside it in the same piece meet after the
 /// lists, the compare queued behind them flags the piece, which is fetched,
 /// and title memory takes the card's bytes where the card changed them and
@@ -804,6 +805,7 @@ fn the_host_device_writes_back_what_shaders_wrote() {
     let declared = crate::memory::back::declared(&copy, start + offset, 128 << 10);
     let mut plan = crate::memory::back::before(host, declared.into_iter().collect());
     assert!(copy.hash_buffer_made().is_some());
+    assert_eq!(plan.lists(), 1);
     let Some(upload) = make(host, Kind::Upload, 16) else {
         panic!("no upload buffer");
     };
