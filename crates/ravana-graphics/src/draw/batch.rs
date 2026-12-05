@@ -61,6 +61,11 @@ static UNMADE_SAID: AtomicBool = AtomicBool::new(false);
 /// unless 0.
 pub static TOGETHER: Flag = Flag::new("RAVANA_CLAMP_TOGETHER", Rule::OnUnlessZero);
 
+/// Whether a pass closes on every call of the title that records, as it did
+/// before it closed on the title's copies and clears alone:
+/// `RAVANA_CLAMP_PASS_CALLS`, only if 1.
+pub static ON_CALLS: Flag = Flag::new("RAVANA_CLAMP_PASS_CALLS", Rule::OnlyIfOne);
+
 /// The pass's pipeline and root signature.
 #[derive(Debug)]
 pub struct BatchClamp {

@@ -9,6 +9,7 @@
 
 pub mod caption;
 pub mod capture;
+pub mod card_clock;
 pub mod composer;
 pub mod costs;
 pub mod display;

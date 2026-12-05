@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
+
 use super::flights::Why;
 use super::host::{HostList, Noted, Step};
 use super::object::List;
@@ -74,7 +76,9 @@ impl Run {
     /// sends are taken, what the copies the card does at their place put
     /// into title memory goes to what their copies are compared with after
     /// the lists, and the round is waited for before the lists run, each
-    /// behind its lead-in; what shaders wrote is brought back after them;
+    /// behind its lead-in, with the card clock's stamps in front of them
+    /// and behind their compare when `RAVANA_CARD_STAMPS` is 1; what
+    /// shaders wrote is brought back after them;
     /// then each does the writes it deferred, gives its upload memory back
     /// and goes to the pool, and the slots of copies grown copies replaced
     /// are made again once those are filled, rounds kept off meanwhile.
@@ -187,8 +191,7 @@ impl Run {
             plan: Some(plan),
         };
         let running = Instant::now();
-        host.queue_lists(&lists);
-        landing.queue_compare(host);
+        queue_stamped(host, &mut lists, &mut landing);
         if flying {
             landing.fly(host);
             return;
@@ -375,6 +378,21 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
             let start = copy.range().0;
             (start + from, start + to)
         })
+}
+
+/// Puts a submission's `lists` on `host`'s queue and then the compare of
+/// `landing`, with the card clock's pair in front of the lists and behind the
+/// compare when `RAVANA_CARD_STAMPS` asks for it.
+fn queue_stamped(host: &Host, lists: &mut Vec<Option<ID3D12CommandList>>, landing: &mut Landing) {
+    let stamps = crate::output::card_clock::pair(host);
+    if let Some([front, _]) = &stamps {
+        lists.insert(0, Some(front.clone()));
+    }
+    host.queue_lists(lists);
+    landing.queue_compare(host);
+    if let Some([_, back]) = stamps {
+        host.queue_lists(&[Some(back)]);
+    }
 }
 
 /// The title memory the shaders of `list` are declared to write.
