@@ -6,7 +6,7 @@
 use crate::bytes::{read_u16, read_u32};
 use crate::{LoaderError, LoaderResult};
 
-/// The group the icon is filed under, which the runtimes load for the
+/// The group the icon is filed under, which the runtime loads for the
 /// game's window.
 pub const ICON_GROUP: u16 = 1;
 
