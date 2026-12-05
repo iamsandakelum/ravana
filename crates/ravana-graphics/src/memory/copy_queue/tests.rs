@@ -1,0 +1,83 @@
+//! The copy queue of bytes sent up: copies cut into runs that write no
+//! byte twice, copies whose bytes later ones write left out, and lists put
+//! on the host's queue behind what was sent.
+
+use super::{Up, runs, send};
+use crate::memory::arena::{Arenas, Want};
+use crate::memory::factory::{Kind, make};
+
+/// A copy all of whose bytes later copies of the send write is left out;
+/// one that shares a byte with an earlier copy of its run begins the next
+/// run; copies to other buffers, or apart in one, share a run.
+#[test]
+fn runs_write_each_byte_once() {
+    assert_eq!(runs(&[]), Vec::<Vec<usize>>::new());
+    assert_eq!(
+        runs(&[(1, 0, 16), (1, 16, 16), (2, 0, 16)]),
+        [vec![0, 1, 2]]
+    );
+    assert_eq!(runs(&[(1, 0, 16), (1, 0, 16)]), [vec![1]]);
+    assert_eq!(
+        runs(&[(1, 0, 32), (1, 8, 8), (1, 0, 8)]),
+        [vec![0], vec![1, 2]]
+    );
+    assert_eq!(runs(&[(1, 8, 8), (1, 0, 32)]), [vec![1]]);
+    assert_eq!(
+        runs(&[(1, 0, 16), (2, 0, 16), (1, 8, 16), (2, 16, 4)]),
+        [vec![0, 1], vec![2, 3]]
+    );
+}
+
+/// On the card: bytes cut from an arena and sent up into a buffer of the
+/// card's own, the later of two sends writing over part of the earlier,
+/// are there for a list put on the host's queue after them, which waits for
+/// the copy queue, and the copy queue's fence passes the second send.
+#[test]
+fn lists_go_behind_what_was_sent_up() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let target = make(host, Kind::Unordered, 4096).unwrap();
+    let mut arenas = Arenas::new();
+    let mut made = Some(
+        Want {
+            length: 256,
+            own: false,
+        }
+        .make(host)
+        .unwrap(),
+    );
+    let first = arenas.cut_from(256, &mut made, 0).unwrap();
+    first.fill(&[0x21; 256]);
+    let up = |piece: &crate::memory::arena::Piece, at: u64, length: u64| Up {
+        to: target.resource.clone(),
+        at,
+        from: piece.buffer.resource.clone(),
+        offset: piece.offset,
+        length,
+    };
+    let sent = send(host, &[up(&first, 0, 256)], Vec::new()).unwrap();
+    let second = arenas.cut(64, 0).unwrap();
+    second.fill(&[0x43; 64]);
+    let later = send(host, &[up(&second, 128, 64)], Vec::new()).unwrap();
+    assert_eq!(later, sent + 1);
+    let back = make(host, Kind::ReadBack, 256).unwrap();
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&back.resource, 0, &target.resource, 0, 256);
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+    let read = unsafe {
+        std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), 256)
+    };
+    assert!(read[..128].iter().all(|&byte| byte == 0x21), "{read:?}");
+    assert!(read[128..192].iter().all(|&byte| byte == 0x43), "{read:?}");
+    assert!(read[192..].iter().all(|&byte| byte == 0x21), "{read:?}");
+    assert!(super::finished() >= later);
+}

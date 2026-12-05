@@ -372,9 +372,15 @@ fn narrow_rows_are_staged() {
     drop(title);
 }
 
-/// Records on `list` a read-back of the first 64 by 16 texels of the
-/// first level of `copy` into `back`, the copy wanted in copy-source.
-fn copy_out(list: &mut HostList, copy: &Arc<PcTexture>, back: &ID3D12Resource) {
+/// Records on `list` a read-back of the first `width` by `height` texels,
+/// four bytes each, of the first level of `copy` into `back`, the copy
+/// wanted in copy-source.
+fn copy_out(
+    list: &mut HostList,
+    copy: &Arc<PcTexture>,
+    back: &ID3D12Resource,
+    (width, height): (u32, u32),
+) {
     list.want(copy, 0x800);
     let target = D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(back.clone())),
@@ -384,10 +390,10 @@ fn copy_out(list: &mut HostList, copy: &Arc<PcTexture>, back: &ID3D12Resource) {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                     Format: DXGI_FORMAT(28),
-                    Width: 64,
-                    Height: 16,
+                    Width: width,
+                    Height: height,
                     Depth: 1,
-                    RowPitch: 256,
+                    RowPitch: width * 4,
                 },
             },
         },
@@ -403,8 +409,8 @@ fn copy_out(list: &mut HostList, copy: &Arc<PcTexture>, back: &ID3D12Resource) {
         left: 0,
         top: 0,
         front: 0,
-        right: 64,
-        bottom: 16,
+        right: width,
+        bottom: height,
         back: 1,
     };
     unsafe {
@@ -431,7 +437,7 @@ fn upload_round(host: &Host, resource: usize) -> (Vec<u8>, u32, u32) {
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert_eq!(list.uploads().len(), 1);
     let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
-    copy_out(&mut list, &copy, &back.resource);
+    copy_out(&mut list, &copy, &back.resource, (64, 16));
     assert!(list.close().is_ok());
     let run = Run {
         sides: vec![Side {
@@ -459,7 +465,7 @@ fn pass_round(host: &Host, resource: usize) -> Option<(Vec<u8>, u32)> {
     }
     let back = make(host, Kind::ReadBack, 256 * 16).unwrap();
     let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
-    copy_out(&mut list, &copy, &back.resource);
+    copy_out(&mut list, &copy, &back.resource, (64, 16));
     assert!(list.close().is_ok());
     Run {
         sides: vec![Side {
@@ -613,7 +619,7 @@ fn a_submission_uploads_a_texture_once() {
         let mut list = HostList::fresh(host).unwrap();
         assert!(unsafe { ask_upload(&mut list, resource) });
         let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
-        copy_out(&mut list, &copy, &back.resource);
+        copy_out(&mut list, &copy, &back.resource, (64, 16));
         assert!(list.close().is_ok());
         sides.push(Side {
             host: list,
@@ -703,7 +709,7 @@ fn first_uploads_go_ahead_of_the_lists() {
     assert_eq!((copy.uploads(), copy.state()), (1, 0));
     let back = make(host, Kind::ReadBack, 256 * 16).unwrap();
     let mut list = HostList::fresh(host).unwrap();
-    copy_out(&mut list, &copy, &back.resource);
+    copy_out(&mut list, &copy, &back.resource, (64, 16));
     assert!(list.close().is_ok());
     let run = Run {
         sides: vec![Side {
@@ -719,6 +725,83 @@ fn first_uploads_go_ahead_of_the_lists() {
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
     assert_eq!(unsafe { release(out) }, 0);
     drop(title);
+}
+
+/// On the card, the reference's upload ahead recording its staging buffer
+/// whatever it read: a texture of 64 KiB whose memory holds only its first
+/// page, all zero, stages nothing, so its upload ahead records zeros; the
+/// copy reads back zeros, is not taken as filled, and its next asking reads
+/// title memory again.
+#[test]
+fn uploads_ahead_that_stage_nothing_record_zeros() {
+    use ravana_sys::vm::{self, Placement};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_watch::fault::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 256,
+        height: 64,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let base = vm::allocate(None, 64 << 10, 0x2000, 0x04, Placement::ANYWHERE).unwrap();
+    vm::allocate(Some(base), 4 << 10, 0x1000, 0x04, Placement::ANYWHERE).unwrap();
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    crate::descriptor::standin::set_on(true);
+    let mut asking = HostList::fresh(host).unwrap();
+    let asked = unsafe { crate::resource::copies::ask_upload_ahead(&mut asking, resource) };
+    let went = asking.uploads().is_empty();
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    crate::resource::ahead::wait_for(&copy);
+    crate::descriptor::standin::set_on(false);
+    asking.recycle();
+    assert!(asked && went);
+    assert!(!copy.filled());
+    let back = make(host, Kind::ReadBack, 1024 * 64).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    copy_out(&mut list, &copy, &back.resource, (256, 64));
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    run.run(host);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    assert!(
+        unsafe { std::slice::from_raw_parts(read, 1024 * 64) }
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    drop(copy);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    unsafe { vm::free(base, 0, 0x8000) }.unwrap();
 }
 
 /// On the card, spec 07 3.8's check made by the pass over textures picked
