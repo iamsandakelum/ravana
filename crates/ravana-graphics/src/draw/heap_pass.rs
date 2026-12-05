@@ -450,6 +450,20 @@ static STATES: LazyLock<Mutex<HashMap<usize, Arc<HeapState>>>> =
 /// Whether the backlogs' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
+/// The slots the texture passes made, the uploads they asked and those
+/// uploads' bytes, since the backlogs' line last spoke.
+static PASSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts a slot a texture pass made, which asked an upload of `bytes`
+/// when they are not 0.
+fn count_made(bytes: u64) {
+    PASSED[0].fetch_add(1, Ordering::Relaxed);
+    if bytes != 0 {
+        PASSED[1].fetch_add(1, Ordering::Relaxed);
+        PASSED[2].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 /// The state of the title view heap `heap`, made at its first asking, the
 /// backlogs' line given to the meter with the first; none for a sampler
 /// heap.
@@ -471,11 +485,20 @@ pub fn state_of(heap: &DescriptorHeap) -> Option<Arc<HeapState>> {
 /// hold together: the slots queued, those due and how many frames the
 /// oldest not uploaded has waited since its write, those waiting for their
 /// memory, those uploaded in part and those uploaded whole and waiting to
-/// be looked at again; nothing while they hold none.
+/// be looked at again; with the slots the texture passes made since the
+/// line before, the uploads they asked and those uploads' MiB; nothing
+/// while the backlogs hold none and the passes made none.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "MiB told to a tenth, far below 2^52"
+)]
 fn speak_backlogs(_frames: u64, long: bool) {
     if !long {
         return;
     }
+    let [made, asked, bytes] = PASSED
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
     let frame = crate::frames_begun();
     let states: Vec<Arc<HeapState>> = STATES
         .lock()
@@ -497,7 +520,7 @@ fn speak_backlogs(_frames: u64, long: bool) {
         all.fingerprinted += census.fingerprinted;
         all.oldest = all.oldest.max(census.oldest);
     }
-    if all.entries == 0 {
+    if all.entries == 0 && made == 0 {
         return;
     }
     tracing::info!(
@@ -508,6 +531,9 @@ fn speak_backlogs(_frames: u64, long: bool) {
         waiting_for_memory = all.waiting,
         in_part = all.partly,
         whole = all.fingerprinted,
+        made,
+        asked,
+        asked_mib = format_args!("{:.1}", bytes as f64 / f64::from(1_u32 << 20)),
         "textures picked by index waiting for the texture pass"
     );
 }
@@ -1114,6 +1140,7 @@ pub unsafe fn texture_pass(
         };
         served.bytes += bytes;
         SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        count_made(bytes);
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }
     state
