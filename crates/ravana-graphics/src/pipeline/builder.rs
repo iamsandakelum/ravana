@@ -157,7 +157,7 @@ pub fn rest(frame: u64, why: &str) {
     let mut builder = BUILDER.lock().unwrap_or_else(PoisonError::into_inner);
     builder.rests_until = frame + 2;
     if RESTS.fetch_add(1, Ordering::Relaxed) < RESTS_TOLD {
-        tracing::warn!(target: "pipelines", why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
+        tracing::warn!(target: "pipelines", why, "the ray-tracing structure builder sits out two frames, as its stages run together or not at all");
     }
 }
 

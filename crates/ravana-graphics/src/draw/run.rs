@@ -625,7 +625,7 @@ unsafe fn run(
         if builds {
             builder::rest(
                 crate::frames_begun(),
-                "one of its dispatches could not be bound",
+                "a dispatch of it found nothing to bind",
             );
         }
         dropped();
@@ -991,7 +991,7 @@ unsafe fn run_indirect(
         if builds {
             builder::rest(
                 crate::frames_begun(),
-                "one of its indirect executions could not be bound",
+                "an indirect execution of it found nothing to bind",
             );
         }
         dropped();
