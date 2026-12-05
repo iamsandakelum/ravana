@@ -321,6 +321,7 @@ fn preparing_comes_out_in_parts() {
     parts[Part::Sweep as usize] = 3_000;
     parts[Part::Refresh as usize] = 1_500;
     parts[Part::RoundWait as usize] = 6_000;
+    parts[Part::FlightWaits as usize] = 750;
     let taken = Taken {
         micros: [12_000, 0, 0, 0, 0, 0, 0],
         parts,
@@ -332,6 +333,7 @@ fn preparing_comes_out_in_parts() {
     expected[Part::Sweep as usize] = 1.0;
     expected[Part::Refresh as usize] = 0.5;
     expected[Part::RoundWait as usize] = 2.0;
+    expected[Part::FlightWaits as usize] = 0.25;
     assert_eq!(figures.parts, expected);
     assert_eq!(
         (
@@ -339,7 +341,7 @@ fn preparing_comes_out_in_parts() {
             figures.part(Part::RoundWait),
             figures.unparted()
         ),
-        (4.0, 2.0, 0.5)
+        (4.0, 2.0, 0.25)
     );
     taken.fill(&mut figures, 0);
     assert_eq!(figures.parts, [0.0; costs::PARTS]);

@@ -369,7 +369,7 @@ impl Run {
             drop(calm);
         }
         let refreshes = self.refreshes();
-        let crossed = super::flights::settle(Why::Read, || {
+        let crossed = wait_for_flights(Why::Read, || {
             super::flights::refreshes_meet_card_copies(&refreshes)
         });
         let reach = self.reach();
@@ -381,7 +381,7 @@ impl Run {
             return (false, Some(steps));
         }
         super::flights::count_read_waits(&reach);
-        let waited = super::flights::settle(Why::Read, || super::flights::touches(&ranges));
+        let waited = wait_for_flights(Why::Read, || super::flights::touches(&ranges));
         (waited || crossed, None)
     }
 
@@ -494,11 +494,18 @@ fn sweep(host: &Host, flying: bool) {
     match sweep_turn(flying, idle, super::flights::stage(), due) {
         Turn::Not => return,
         Turn::Landed => {
-            super::flights::drain_for(Why::Sweep);
+            wait_for_flights(Why::Sweep, || true);
         }
         Turn::Now => {}
     }
     costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
+}
+
+/// Waits for flights in the air to land for `why` until `still` says no
+/// more, as [`super::flights::settle`] does, the time counted as
+/// preparing's flight waits; whether it waited.
+fn wait_for_flights(why: Why, still: impl Fn() -> bool) -> bool {
+    costs::timed(Part::FlightWaits, || super::flights::settle(why, still))
 }
 
 /// What a submission does for the sweep.
@@ -541,7 +548,7 @@ const UNDER_BUDGET: usize = 4096;
 /// Whether it waited, as what landed meanwhile is title memory written.
 fn under_flights(lists: &[&HostList]) -> bool {
     if super::flights::stage() < 2 {
-        return super::flights::settle(Why::Stale, || stale_under_flights(lists));
+        return wait_for_flights(Why::Stale, || stale_under_flights(lists));
     }
     let mut spans = super::pending::Pending::default();
     for step in lists.iter().flat_map(|list| list.steps()) {
@@ -558,7 +565,7 @@ fn under_flights(lists: &[&HostList]) -> bool {
         .filter(|(copy, from, to)| copy.merge_under_writes(*from, *to, &mut budget).is_some())
         .collect();
     !waiting.is_empty()
-        && super::flights::settle(Why::Stale, || {
+        && wait_for_flights(Why::Stale, || {
             waiting
                 .iter()
                 .any(|(copy, from, to)| copy.pending_overlaps(*from, *to))

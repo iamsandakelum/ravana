@@ -66,10 +66,13 @@ pub enum Part {
     LeadIns,
     /// Slots made again for textures that came in or stood in.
     Remakes,
+    /// Waits for flights in the air to land: for what a submission reads,
+    /// for stale bytes under their writes, and for the sweep.
+    FlightWaits,
 }
 
 /// The parts counted.
-pub const PARTS: usize = 11;
+pub const PARTS: usize = 12;
 
 /// Microseconds counted of each kind since the last take.
 static MICROS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
