@@ -25,9 +25,12 @@ use crate::host::Host;
 /// lands; 0, the default while they settle, waits for each submission.
 static LATE_WAIT: Number = Number::new("RAVANA_LATE_WAIT");
 
-/// Tests' word on whether submissions fly: 0 as the switch says, 1 no, 2
-/// yes.
-static FORCED: AtomicU8 = AtomicU8::new(0);
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, on whether submissions
+    /// fly: 0 as the switch says, 1 no, 2 yes.
+    static FORCED: Cell<u8> = const { Cell::new(0) };
+}
 
 /// What lands a flight once the card has run it.
 pub type Land = Box<dyn FnOnce(&Host) + Send>;
@@ -93,17 +96,20 @@ fn line() -> MutexGuard<'static, Line> {
 /// Whether submissions fly.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    match FORCED.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => *ON.get_or_init(|| LATE_WAIT.or(0) > 0),
+    #[cfg(test)]
+    match FORCED.get() {
+        1 => return false,
+        2 => return true,
+        _ => {}
     }
+    *ON.get_or_init(|| LATE_WAIT.or(0) > 0)
 }
 
-/// Has submissions fly or not in tests, whatever the switch says.
+/// Has the submissions of the calling test's thread fly or not, whatever
+/// the switch says; other threads' go as it says.
 #[cfg(test)]
 pub fn force(flying: bool) {
-    FORCED.store(if flying { 2 } else { 1 }, Ordering::Relaxed);
+    FORCED.set(if flying { 2 } else { 1 });
 }
 
 /// `ranges` joined into `into`, which stays sorted and joined.

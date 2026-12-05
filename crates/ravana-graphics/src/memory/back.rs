@@ -132,12 +132,18 @@ fn speak(_frames: u64, _long: bool) {
 /// range as offsets of it.
 pub type Declared = (Arc<Copy>, u64, u64);
 
-/// The buffers the compare and the fetch use.
+/// The most pairs of results buffers kept for compares to come.
+const SPARE_RESULTS: usize = 8;
+
+/// The buffers the compares and the fetch use.
 #[derive(Debug, Default)]
 struct Area {
-    /// The results on the card and their read-back twin.
-    results: Option<(Buffer, Buffer)>,
-    /// Where fetched pieces come down.
+    /// Pairs of results buffers, the card's and its read-back twin, kept
+    /// for compares to come; a submission's compare holds a pair of its
+    /// own until its results are read, as with flights the next one's may
+    /// run before.
+    spare: Vec<(Buffer, Buffer)>,
+    /// Where fetched pieces come down; only the landing reads it.
     fetch: Option<Buffer>,
 }
 
@@ -163,10 +169,11 @@ pub fn left_total() -> u64 {
     LEFT_ON_CARD_TOTAL.load(Ordering::Relaxed)
 }
 
-/// `[address, address + length)` of `copy` declared written by shaders,
-/// kept pending in the copy until the submission that runs them is done
-/// with it; none for a range outside the copy, and none for a copy whose
-/// shaders' writes stay on the card, its bytes counted as left there.
+/// `[address, address + length)` of `copy` declared written by shaders, as
+/// offsets; none for a range outside the copy, and none for a copy whose
+/// shaders' writes stay on the card, its bytes counted as left there. The
+/// copy keeps it pending only once the submission that runs it declares
+/// it, after its refreshes (`before`).
 pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared> {
     if left_on_card(copy) {
         let (start, size) = copy.range();
@@ -177,9 +184,12 @@ pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared>
         LEFT_ON_CARD_TOTAL.fetch_add(bytes, Ordering::Relaxed);
         return None;
     }
-    copy.declare(address, length)
+    copy.cut(address, length)
         .map(|(from, to)| (Arc::clone(copy), from, to))
 }
+
+/// Submissions that declared writes so far, numbering them.
+static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 
 /// What a submission's lists must have compared after them: the declared
 /// ranges, each copy's joined.
@@ -199,6 +209,9 @@ pub struct Plan {
     passes: Vec<(Arc<Copy>, (u64, u64), u64)>,
     /// The result words the passes fill.
     words: u64,
+    /// The pair of results buffers the compare fills, held until its
+    /// results are read after the lists.
+    results: Option<(Buffer, Buffer)>,
 }
 
 impl Plan {
@@ -274,6 +287,10 @@ fn pass(copy: &Copy, mode: u32, (first, count): (u64, u64), result: u64) -> Pass
 pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
+    }
+    let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    for (copy, from, to) in &declared {
+        copy.declare((*from, *to), submission);
     }
     let hashing = Instant::now();
     let mut whole = Vec::new();
@@ -363,13 +380,8 @@ pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
 
 /// The results buffers and the fetch buffer of at least `fetch` bytes,
 /// made or grown as asked.
-fn area(host: &Host, fetch: u64) -> Option<(Buffer, Buffer, Buffer)> {
+fn fetch_area(host: &Host, fetch: u64) -> Option<Buffer> {
     let mut area = AREA.lock().unwrap_or_else(PoisonError::into_inner);
-    if area.results.is_none() {
-        let card = factory::make(host, Kind::Unordered, RESULTS)?;
-        let back = factory::make(host, Kind::ReadBack, RESULTS)?;
-        area.results = Some((card, back));
-    }
     if area.fetch.as_ref().is_none_or(|buffer| buffer.size < fetch) {
         area.fetch = Some(factory::make(
             host,
@@ -377,8 +389,32 @@ fn area(host: &Host, fetch: u64) -> Option<(Buffer, Buffer, Buffer)> {
             fetch.next_multiple_of(FETCH_STEP),
         )?);
     }
-    let (card, back) = area.results.clone()?;
-    Some((card, back, area.fetch.clone()?))
+    area.fetch.clone()
+}
+
+/// A pair of results buffers for a compare, the card's and its read-back
+/// twin: one kept, or made; none when they cannot be made.
+fn results_pair(host: &Host) -> Option<(Buffer, Buffer)> {
+    let kept = AREA
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .spare
+        .pop();
+    if kept.is_some() {
+        return kept;
+    }
+    Some((
+        factory::make(host, Kind::Unordered, RESULTS)?,
+        factory::make(host, Kind::ReadBack, RESULTS)?,
+    ))
+}
+
+/// Keeps `pair` for a compare to come, at most [`SPARE_RESULTS`] kept.
+fn keep_results_pair(pair: (Buffer, Buffer)) {
+    let mut area = AREA.lock().unwrap_or_else(PoisonError::into_inner);
+    if area.spare.len() < SPARE_RESULTS {
+        area.spare.push(pair);
+    }
 }
 
 /// Puts on the queue, right after a submission's lists, the compare on
@@ -405,7 +441,7 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
             words += run.1;
         }
     }
-    let Some((results, back, _)) = area(host, FETCH_STEP) else {
+    let Some((results, back)) = results_pair(host) else {
         return;
     };
     let compared = queue_on_card(host, |list| {
@@ -418,6 +454,7 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
         }
     });
     let Some(compared) = compared else {
+        keep_results_pair((results, back));
         return;
     };
     plan.ahead.push(compared);
@@ -427,6 +464,7 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
     }));
     plan.passes = passes;
     plan.words = words;
+    plan.results = Some((results, back));
 }
 
 /// After a submission's lists, the card having run them: the lists put on
@@ -442,6 +480,7 @@ pub fn after(host: &Host, plan: Plan) {
         ahead,
         passes,
         words,
+        results,
     } = plan;
     for list in ahead {
         list.recycle();
@@ -450,16 +489,24 @@ pub fn after(host: &Host, plan: Plan) {
         merge_snapshot(&copy, from, &before);
         give_back_snapshot(before);
     }
-    if declared.is_empty() || passes.is_empty() {
-        return;
+    if let Some((card_results, back)) = results {
+        if !passes.is_empty() {
+            compared(host, &passes, words, &back);
+        }
+        keep_results_pair((card_results, back));
     }
-    let Some((_, back, _)) = area(host, FETCH_STEP) else {
-        return;
-    };
-    let jobs = passes;
+    for (copy, ranges) in &declared {
+        copy.done(ranges);
+    }
+}
+
+/// Reads what the compare queued after the lists left in `back` for
+/// `passes`, `words` result words, and fetches and merges the pieces whose
+/// hashes changed.
+fn compared(host: &Host, passes: &[(Arc<Copy>, (u64, u64), u64)], words: u64, back: &Buffer) {
     let flags = std::ptr::with_exposed_provenance::<u32>(back.cpu);
     let mut flagged: Vec<(Arc<Copy>, u64)> = Vec::new();
-    for (copy, (first, count), word) in &jobs {
+    for (copy, (first, count), word) in passes {
         for index in 0..*count {
             let at = usize::try_from(word + index).unwrap_or(usize::MAX);
             let word = flags.wrapping_add(at);
@@ -471,9 +518,6 @@ pub fn after(host: &Host, plan: Plan) {
     CARD_PIECES.fetch_add(words, Ordering::Relaxed);
     FETCHED.fetch_add(flagged.len() as u64, Ordering::Relaxed);
     fetch_and_merge(host, &flagged);
-    for (copy, ranges) in &declared {
-        copy.done(ranges);
-    }
 }
 
 /// Merges into title memory what shaders changed in the range of `copy`
@@ -525,7 +569,7 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)]) {
     let bytes: u64 = spans.iter().map(|(from, to)| to - from).sum();
     costs::add(Cost::CopyBack, Duration::ZERO, bytes);
     FETCHED_BYTES.fetch_add(bytes, Ordering::Relaxed);
-    let Some((_, _, fetch)) = area(host, bytes) else {
+    let Some(fetch) = fetch_area(host, bytes) else {
         return;
     };
     let mut places = Vec::with_capacity(spans.len());

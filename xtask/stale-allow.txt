@@ -42,7 +42,6 @@ dead crates/ravana-input HOLD
 dead crates/ravana-input KEYS_PER_ACTION
 dead crates/ravana-input LALT
 dead crates/ravana-input LCTRL
-dead crates/ravana-input LEFT
 dead crates/ravana-input LEFT_SHOULDER
 dead crates/ravana-input LEFT_STICK
 dead crates/ravana-input LSHIFT
