@@ -690,6 +690,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_WIDE_THREADS` | 1 to 32 | three eighths of the logical processors, 2 to 8 | How many helper threads Ravana keeps for the work it spreads, such as bringing copies up to date |
 | `RAVANA_WIDE_SPIN` | microseconds | 0 | How long a helper thread, and a thread waiting for the helpers, stays awake looking for work before it sleeps |
 | `RAVANA_PASSES_HOT` | microseconds; `0` for never | 1 | Each submission wakes the helper threads as its preparing begins, and an idle helper stays awake this long after its last work while it lasts |
+| `RAVANA_LAND_ECHO` | `0` | on | What shaders wrote, once put into the game's memory, is not sent up to the card again: a refresh compares the pages it landed in and takes only those the game changed too. `0` takes and sends them like any other written page |
 | `RAVANA_SEND_CHANGED` | any value but `0` | off | Every copy with a card buffer takes and sends up only the dwords the game changed, as copies that shaders store into by address always do. Off, the others send up whole the pages the game wrote |
 | `RAVANA_SCRATCH_POOL` | `0` | on | Command lists share their scratch memory through up to 128 MiB of spare chunks, given back when a list is reset. `0` lets each list keep its own, which takes more memory |
 | `RAVANA_SCRATCH_WB` | `0` | on | Scratch memory lies in write-back memory, written through the processor's cache. `0` uses the upload heap |
