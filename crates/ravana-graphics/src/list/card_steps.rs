@@ -73,6 +73,10 @@ static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Why submissions were refused since the last line, and how often.
 static REFUSALS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 
+/// Steps whose bytes were taken piece by piece from several copies since
+/// the last line.
+static PIECEWISE: AtomicU64 = AtomicU64::new(0);
+
 /// Whether the line speaks each meter second.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
@@ -303,6 +307,105 @@ fn lay_out(places: &mut [Place], gap: u64) -> (Vec<Span>, u64) {
     (spans, end)
 }
 
+/// A piece of title memory a step reads: the copy holding it, and its
+/// first byte and its end.
+type Piece = (Arc<Copy>, u64, u64);
+
+/// A step taken piece by piece: its place among the ops, its first title
+/// address, and each piece, by its copy's place among those read, with
+/// its first byte and its end.
+type Pieced = (usize, u64, Vec<(usize, u64, u64)>);
+
+/// Where a title copy done on the card puts its `length` bytes, at title
+/// address `to`, for side `side`: the copy holding them that `holders`
+/// gives, reached and noted as written on the card, the pages it reaches
+/// checked against `readable`.
+///
+/// # Errors
+///
+/// Why it cannot be done on the card: no one copy holds its bytes,
+/// another copy of them is brought up by the submission, or not all of
+/// them can be reached.
+fn destination(
+    holders: &mut Holders<'_>,
+    sides: &[Side],
+    (to, length, side): (u64, u64, usize),
+    readable: &mut HashSet<u64>,
+) -> Result<To, &'static str> {
+    let end = to + length;
+    let target = holders.holder((to, end))?;
+    if brought_up_elsewhere(sides, &target, (to, end)) {
+        return Err("another copy of what a title copy on the card writes is brought up");
+    }
+    if !all_readable(to, end, readable) {
+        return Err("not all of what a title copy on the card writes can be reached");
+    }
+    holders.reached(Arc::clone(&target), side, (to, end));
+    holders.own.push((Arc::clone(&target), to, end));
+    Ok(To::Copy(target, to))
+}
+
+/// The copy a step reading `length` bytes of title memory from `from`
+/// for side `side` takes them from, by its place among those `holders`
+/// reached: the first of the copies holding its pieces, each reached, the
+/// step noted in `pieced` as op `op` when it takes several.
+///
+/// # Errors
+///
+/// Why no copies hold its bytes, as [`Holders::pieces`] says.
+fn source_of(
+    host: &Host,
+    holders: &mut Holders<'_>,
+    (from, length, side): (u64, u64, usize),
+    (op, pieced): (usize, &mut Vec<Pieced>),
+) -> Result<usize, &'static str> {
+    let found = holders.pieces(host, (from, from + length))?;
+    let reached: Vec<(usize, u64, u64)> = found
+        .into_iter()
+        .map(|(copy, low, high)| (holders.reached(copy, side, (low, high)), low, high))
+        .collect();
+    let source = reached.first().map_or(0, |&(copy, ..)| copy);
+    if reached.len() > 1 {
+        pieced.push((op, from, reached));
+    }
+    Ok(source)
+}
+
+/// Lays out in the buffer, past `end`, the bytes of each step `pieced`
+/// gives: a place of its own on 256 bytes for the step among `places`,
+/// which its op of `ops` takes, and a copy into it of each piece from its
+/// copy among `spans`, as far into the place as the piece lies into the
+/// step's bytes; `end` moved past them.
+fn place_pieced(
+    pieced: Vec<Pieced>,
+    ops: &mut [Op],
+    places: &mut Vec<Place>,
+    (spans, end): (&mut Vec<Span>, &mut u64),
+) {
+    for (op, from, pieces) in pieced {
+        let Some(op) = ops.get_mut(op) else {
+            continue;
+        };
+        let at = end.next_multiple_of(256);
+        *end = at + op.length;
+        places.push(Place {
+            copy: pieces.first().map_or(0, |&(copy, ..)| copy),
+            from,
+            length: op.length,
+            level: op.level,
+            at,
+        });
+        op.place = places.len() - 1;
+        spans.extend(pieces.into_iter().map(|(copy, low, high)| Span {
+            copy,
+            from: low,
+            length: high - low,
+            level: op.level,
+            at: at + (low - from),
+        }));
+    }
+}
+
 /// Why a submission is refused when a part of it of `kind` that the plan
 /// does not see reaches what flights write: none for the steps it sees.
 const fn reached_why(kind: Reached) -> Option<&'static str> {
@@ -441,6 +544,7 @@ fn take_steps(
     let mut holders = Holders::new(writers);
     let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
     let mut places: Vec<Place> = Vec::new();
+    let mut pieced: Vec<Pieced> = Vec::new();
     let mut readable = HashSet::new();
     for &(index, level) in &chosen {
         let item = items[index];
@@ -453,48 +557,49 @@ fn take_steps(
         if length == 0 {
             return Err("nothing to read");
         }
-        let source = holders.holder((from, from + length))?;
         if !all_readable(from, from + length, &mut readable) {
             return Err("not all of what a step on the card reads can be read");
         }
-        let source = holders.reached(source, seen[index].side, (from, from + length));
+        let source = source_of(
+            host,
+            &mut holders,
+            (from, length, seen[index].side),
+            (ops.len(), &mut pieced),
+        )?;
         let to = match to {
-            Some(to) => {
-                let end = to + length;
-                let target = holders.holder((to, end))?;
-                if brought_up_elsewhere(sides, &target, (to, end)) {
-                    return Err(
-                        "another copy of what a title copy on the card writes is brought up",
-                    );
-                }
-                if !all_readable(to, end, &mut readable) {
-                    return Err("not all of what a title copy on the card writes can be reached");
-                }
-                holders.reached(Arc::clone(&target), seen[index].side, (to, end));
-                holders.own.push((Arc::clone(&target), to, end));
-                To::Copy(target, to)
-            }
+            Some(to) => destination(
+                &mut holders,
+                sides,
+                (to, length, seen[index].side),
+                &mut readable,
+            )?,
             None => To::Slots,
         };
-        places.push(Place {
-            copy: source,
-            from,
-            length,
-            level,
-            at: 0,
-        });
+        let place = if pieced.last().is_some_and(|&(op, ..)| op == ops.len()) {
+            usize::MAX
+        } else {
+            places.push(Place {
+                copy: source,
+                from,
+                length,
+                level,
+                at: 0,
+            });
+            places.len() - 1
+        };
         ops.push(Op {
             seen: seen[index],
             length,
             level,
-            place: places.len() - 1,
+            place,
             to,
         });
     }
     if late_reads_written(reach, &ops) {
         return Err("a texture uploaded or a snapshot reads what a title copy on the card writes");
     }
-    let (spans, end) = lay_out(&mut places, JOIN);
+    let (mut spans, mut end) = lay_out(&mut places, JOIN);
+    place_pieced(pieced, &mut ops, &mut places, (&mut spans, &mut end));
     if end > BETWEEN {
         return Err("more than a submission's buffer holds");
     }
@@ -699,6 +804,72 @@ impl<'a> Holders<'a> {
         }
     }
 
+    /// The copies holding title memory `[from, to)` once the flights and
+    /// the copies on the card before have run, piece by piece where no one
+    /// copy holds it all, as `host`'s copies stand: the one copy
+    /// [`Holders::holder`] gives for all of it, else each run the flights
+    /// write through the copy they write it through and each run between
+    /// through a copy holding it, made where none is, as nothing writes
+    /// those bytes but the title. A fill over neighbouring buffer objects,
+    /// some of which the flights write, is so taken on the card piece by
+    /// piece, where it waited for the flights.
+    ///
+    /// # Errors
+    ///
+    /// Why none do: a value behind a flight is written there, the flights
+    /// write a byte through two copies, a title copy on the card reaches
+    /// it, or no copy holds a piece.
+    fn pieces(&self, host: &Host, (from, to): (u64, u64)) -> Result<Vec<Piece>, &'static str> {
+        let refused = match self.holder((from, to)) {
+            Ok(copy) => return Ok(vec![(copy, from, to)]),
+            Err(why) => why,
+        };
+        let piecewise = refused == "no copy holds all of it"
+            || refused == "flights write it through two copies";
+        if !piecewise
+            || self
+                .own
+                .iter()
+                .any(|(_, low, high)| *low < to && from < *high)
+        {
+            return Err(refused);
+        }
+        let holds = |copy: &Copy, low: u64, high: u64| {
+            let (start, length) = copy.range();
+            start <= low && high <= start + length
+        };
+        let between = |low: u64, high: u64| {
+            crate::memory::table::find(host, low, high - low)
+                .filter(|copy| holds(copy, low, high))
+                .ok_or_else(|| unheld((low, high), None, "a piece between the flights' runs"))
+        };
+        let mut pieces = Vec::new();
+        let mut at = from;
+        for (serial, low, high) in self.flights.runs(from, to)? {
+            if at < low {
+                pieces.push((between(at, low)?, at, low));
+            }
+            let copy = self
+                .flights
+                .copy(serial)
+                .ok_or("the copy the flights write it through is not known")?;
+            if !holds(copy, low, high) {
+                return Err(unheld(
+                    (low, high),
+                    Some(copy),
+                    "the flights write the piece",
+                ));
+            }
+            pieces.push((Arc::clone(copy), low, high));
+            at = high;
+        }
+        if at < to {
+            pieces.push((between(at, to)?, at, to));
+        }
+        PIECEWISE.fetch_add(1, Ordering::Relaxed);
+        Ok(pieces)
+    }
+
     /// Notes `copy` reached over `[from, to)` by a step of `side`, its range
     /// grown to take it in: its place among those reached.
     fn reached(&mut self, copy: Arc<Copy>, side: usize, (from, to): (u64, u64)) -> usize {
@@ -880,6 +1051,7 @@ fn speak(frames: u64, _long: bool) {
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let reasons = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(PoisonError::into_inner));
+    let pieced = PIECEWISE.swap(0, Ordering::Relaxed);
     if done + refused == 0 {
         return;
     }
@@ -889,7 +1061,7 @@ fn speak(frames: u64, _long: bool) {
         .map(|&(why, count)| format!("{} {why}", per(count)))
         .collect::<Vec<String>>()
         .join("; ");
-    tracing::info!(target: "host", fills = per(fills), title_copies = per(copies), kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), buffer_copies = per(spans), submissions = per(done), refused = per(refused), reasons, "steps done on the card per frame (RAVANA_CARD_STEPS)");
+    tracing::info!(target: "host", fills = per(fills), title_copies = per(copies), kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), buffer_copies = per(spans), submissions = per(done), refused = per(refused), piecewise = per(pieced), reasons, "steps done on the card per frame (RAVANA_CARD_STEPS)");
 }
 
 /// `count` a frame of `frames` frames.
