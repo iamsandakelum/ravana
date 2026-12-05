@@ -260,6 +260,59 @@ fn refusal_rule() -> (bool, usize) {
     }
 }
 
+/// Makes slot `slot` of the title heap on its PC heap, `heaps`, for a
+/// draw, a pass's slot with room: outside a bake under the stand-in rule
+/// until the submission of the list numbered `list` has run. False, the
+/// pass to stop, when the PC's free commit does not admit a pass, or once
+/// an upload buffer was refused as the slot was made.
+fn make_admitted(
+    host: &Host,
+    (pc, title): (&PcHeap, &DescriptorHeap),
+    slot: u32,
+    baking: bool,
+    list: u64,
+) -> bool {
+    if !crate::resource::room::admit_texture_pass(baking) {
+        return false;
+    }
+    if baking {
+        rebuild_slot(host, pc, title, slot, true);
+    } else {
+        standin::after(Until::List(list), false, || {
+            rebuild_slot(host, pc, title, slot, true);
+        });
+    }
+    !crate::resource::room::uploads_refused()
+}
+
+/// Asks `list` for the upload of the title texture at `resource`, at once
+/// for a bake and ahead otherwise, a texture whose upload is on its way
+/// ahead showing its stand-in until it is there: the bytes asked, none
+/// when it was not asked.
+///
+/// # Safety
+///
+/// `resource` is a live object.
+unsafe fn ask_upload(list: &mut HostList, resource: usize, baking: bool) -> u64 {
+    let ask = if baking {
+        copies::ask_upload_now
+    } else {
+        copies::ask_upload_ahead
+    };
+    let bytes = if unsafe { ask(list, resource) } {
+        texture_bytes(resource)
+    } else {
+        0
+    };
+    if !baking
+        && let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Peek) }
+        && crate::resource::ahead::on_way(&copy)
+    {
+        standin::ahead(&copy);
+    }
+    bytes
+}
+
 /// Counts the time since a pass `began` among the frame's passes, unless
 /// it ran for a bake, `baking`.
 fn count_time(began: Instant, baking: bool) {
@@ -889,37 +942,13 @@ pub unsafe fn texture_pass(
             }
             continue;
         }
-        if !crate::resource::room::admit_texture_pass(baking) {
+        if !make_admitted(host, (&pc, title), slot.slot, baking, list.number()) {
             served.complete = false;
             break;
         }
-        if baking {
-            rebuild_slot(host, &pc, title, slot.slot, true);
-        } else {
-            standin::after(Until::List(list.number()), false, || {
-                rebuild_slot(host, &pc, title, slot.slot, true);
-            });
-        }
-        if crate::resource::room::uploads_refused() {
-            served.complete = false;
-            break;
-        }
-        let ask = if baking {
-            copies::ask_upload_now
-        } else {
-            copies::ask_upload_ahead
-        };
-        if unsafe { ask(list, resource) } {
-            let bytes = texture_bytes(resource);
-            served.bytes += bytes;
-            SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        }
-        if !baking
-            && let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Peek) }
-            && crate::resource::ahead::on_way(&copy)
-        {
-            standin::ahead(&copy);
-        }
+        let bytes = unsafe { ask_upload(list, resource, baking) };
+        served.bytes += bytes;
+        SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }
     state
