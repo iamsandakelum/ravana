@@ -1155,3 +1155,35 @@ fn partly_readable_zeros_are_not_uploaded() {
     assert_eq!(unsafe { release(out) }, 0);
     unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }.unwrap();
 }
+
+/// On the card, the texture pool: the copy of a texture the title fills
+/// is cut from a block, the piece held, and gives its piece back to rest
+/// once its last reference goes; the copy of a render target keeps an
+/// allocation of its own.
+#[test]
+fn filled_copies_are_cut_from_blocks() {
+    use crate::resource::pool::{card_figures, pooled};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    if crate::host::host().is_none() {
+        return;
+    }
+    let (filled_memory, filled) = placed_square(0);
+    let (target_memory, target) = placed_square(RENDER_TARGET);
+    let (copy, _) = unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.unwrap();
+    let (target_copy, _) = unsafe { copy_of(target.expose_provenance(), Ask::Make) }.unwrap();
+    assert!(pooled(copy.texture()));
+    assert!(!pooled(target_copy.texture()));
+    let (blocks, _, held, resting) = card_figures();
+    assert!(blocks > 0 && held > 0);
+    drop((copy, target_copy));
+    for made in [filled, target] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { release(made) }, 0);
+    }
+    let (_, _, held_after, resting_after) = card_figures();
+    assert!(held_after < held && resting_after > resting);
+    drop((filled_memory, target_memory));
+}

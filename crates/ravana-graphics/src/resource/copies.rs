@@ -1271,12 +1271,15 @@ fn waits_for_room(bytes: u64) -> Unmade {
 
 /// A host texture for the title texture of `description`, made from its
 /// creation `state` with `clear` where the copy renders or holds depth:
-/// placed where [`place`] says for its bytes, committed in the PC's
-/// memory when that is the place and the host takes it there, else in
-/// the card's own memory, made resident and mapped before it is named.
-/// [`Unmade::Waits`] when neither memory has room; [`Unmade::Refused`],
-/// warned of with the host's error, when the host refuses, and the run
-/// ended when it refused for a lost device.
+/// placed where [`place`] says for its bytes; a copy the title fills, of
+/// one sample, with no clear value and in no pipe or bank mode, cut from a
+/// block of the pool, `super::pool`, in the card's free space before the
+/// PC's memory when that is the place; any other, or one no block takes,
+/// committed in the PC's memory when that is the place and the host takes
+/// it there, else in the card's own memory, made resident and mapped
+/// before it is named. [`Unmade::Waits`] when neither memory has room;
+/// [`Unmade::Refused`], warned of with the host's error, when the host
+/// refuses, and the run ended when it refused for a lost device.
 fn make_texture(
     host: &Host,
     description: &ResourceDescription,
@@ -1321,6 +1324,11 @@ fn make_texture(
     let Some(in_pc) = placed else {
         return Err(waits_for_room(bytes));
     };
+    if poolable(description, flags, clear_value.is_some())
+        && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc)
+    {
+        return Ok(made);
+    }
     let committed = |in_pc: bool| {
         let properties = heap_for(in_pc);
         let mut made: Option<ID3D12Resource> = None;
@@ -1366,6 +1374,48 @@ fn make_texture(
         return Err(Unmade::Refused);
     }
     Ok(Made {
+        texture,
+        format,
+        initial,
+        bytes,
+        in_pc,
+    })
+}
+
+/// Whether the copy of a texture of `description` with host `flags` may be
+/// cut from a block of the pool: one the title fills, with no clear value
+/// (`cleared`), of one sample and laid out in no pipe or bank mode.
+fn poolable(description: &ResourceDescription, flags: u32, cleared: bool) -> bool {
+    flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) == 0
+        && !cleared
+        && description.samples <= 1
+        && layout(description).is_some_and(|texture| !texture.swizzle.xor())
+}
+
+/// A host texture of `shape` in its host `format`, made in the state
+/// `initial` and taking `bytes`, cut from a block of the pool on `host`:
+/// with `in_pc`, in a block of the PC's memory, unless the card had no
+/// room for it rather than this thread asking for the PC's memory, when
+/// free space of the card's blocks is taken first; else in a block of the
+/// card's; none where no block takes it.
+fn from_pool(
+    host: &Host,
+    shape: &D3D12_RESOURCE_DESC,
+    (format, initial, bytes): (u32, u32, u64),
+    in_pc: bool,
+) -> Option<Made> {
+    let state = D3D12_RESOURCE_STATES(initial.cast_signed());
+    let (texture, in_pc) = if in_pc {
+        let holes = (!PC_MODE.with(std::cell::Cell::get))
+            .then(|| super::pool::texture_in_holes(host, shape, state))
+            .flatten();
+        holes.map(|texture| (texture, false)).or_else(|| {
+            super::pool::texture_pc(host, shape, state).map(|texture| (texture, true))
+        })?
+    } else {
+        (super::pool::texture(host, shape, state)?, false)
+    };
+    Some(Made {
         texture,
         format,
         initial,
