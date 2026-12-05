@@ -1292,6 +1292,59 @@ fn writes_left_on_the_card_survive_refreshes() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
+/// On the card, spec 01 3.7 for a root unordered view with values of our
+/// own: a program that stores through one declares the copy holding its
+/// address written from there to the copy's end, which its submission
+/// keeps pending until it lands, as it does the view's own refresh; in a
+/// copy whose writes stay on the card, write-combined and of 2 MiB,
+/// nothing is declared and the bytes are counted as left there.
+#[test]
+fn root_unordered_views_declare_the_rest_of_their_copy() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 256_usize << 10;
+    let title = vec![0_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_007B_usize;
+    register(start, length as u64, object);
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    crate::draw::run::declare_root(host, &mut list, start + 0x1000);
+    let declared: Vec<(u64, u64)> = list
+        .declared()
+        .iter()
+        .map(|(_, from, to)| (*from, *to))
+        .collect();
+    list.recycle();
+    unregister(start, object);
+    drop(title);
+    assert_eq!(declared, [(0x1000, length as u64)]);
+    let combined = 2_usize << 20;
+    let held = vec![0_u8; combined];
+    let at = held.as_ptr().expose_provenance();
+    ravana_watch::notices::write_combined(at, combined);
+    let object = 0x5150_007C_usize;
+    register(at as u64, combined as u64, object);
+    let left = crate::memory::table::find(host, at as u64, 64)
+        .is_some_and(|copy| copy.card().is_some() && copy.combined());
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    let before = crate::memory::back::left_total();
+    crate::draw::run::declare_root(host, &mut list, at as u64 + 0x100);
+    let nothing = list.declared().is_empty();
+    let counted = crate::memory::back::left_total() - before;
+    list.recycle();
+    unregister(at as u64, object);
+    ravana_watch::notices::freed(at, combined);
+    drop(held);
+    if left {
+        assert!(nothing);
+        assert_eq!(counted, combined as u64 - 0x100);
+    }
+}
+
 /// On the card, spec 01 3.13 with values of our own: a landing in flight
 /// takes a byte the card changed for a shader write, but not where the PC
 /// side holds game bytes that have not gone up yet, nor those of a send

@@ -192,6 +192,12 @@ pub trait Heaps: Copies {
     /// it is not on 16 bytes: the handle of its slot; none when no slot is
     /// free.
     fn one_view(&mut self, address: Option<u64>, writes: bool) -> Option<u64>;
+    /// Declares the copy holding title `address` written by the shaders of
+    /// the list from `address` to its end, as a root unordered view of a
+    /// program that stores reaches all of it: brought back into title
+    /// memory once the list's submission has run and kept from refreshes
+    /// meanwhile, spec 01 3.7; nothing where no copy holds it.
+    fn declare(&mut self, address: u64);
     /// Readies the PC slot of the descriptor at dword `dword` of the table
     /// starting at title handle `handle` for a draw to read, by a stage
     /// that `stores` to buffers or not.
@@ -323,18 +329,22 @@ pub fn table_of(
 /// constant view the title set none for, or that no copy or fill holds,
 /// reads 64 KiB of zeros, all a constant view can read. Nothing bounds
 /// what a root shader-resource or unordered view reads, so one with no
-/// copy behind it drops the call, said once. False when no slot is free
-/// for its table, there are no zeros, or the call is dropped.
+/// copy behind it drops the call, said once. A root unordered view bound
+/// over a copy, tabled on 16 bytes or direct, of a stage that `stores` is
+/// declared written from its address to the copy's end. False when no
+/// slot is free for its table, there are no zeros, or the call is
+/// dropped.
 fn bind_view(
     view: &RootView,
     kind: ViewKind,
-    inputs: &Inputs<'_>,
+    (inputs, stores): (&Inputs<'_>, bool),
     (heaps, recorder): (&mut dyn Heaps, &mut dyn Recorder),
 ) -> bool {
     let address = match root(inputs.roots, view.slot) {
         Root::View(address) => Some(*address),
         _ => None,
     };
+    let declares = stores && kind == ViewKind::Uav;
     if view.tabled && !inputs.direct {
         let Some(gpu) = heaps.one_view(address, kind == ViewKind::Uav) else {
             return false;
@@ -346,6 +356,9 @@ fn bind_view(
                 gpu,
             },
         );
+        if let Some(address) = address.filter(|&address| declares && address.is_multiple_of(16)) {
+            heaps.declare(address);
+        }
         return true;
     }
     let found = address
@@ -373,6 +386,9 @@ fn bind_view(
             gpu,
         },
     );
+    if let Some(address) = address.filter(|_| declares && found.is_some()) {
+        heaps.declare(address);
+    }
     true
 }
 
@@ -674,7 +690,8 @@ pub fn bind_stage(
                 (&mut *heaps, &mut *recorder),
             )
         } else {
-            bind_view(view, kind, inputs, (&mut *heaps, &mut *recorder))
+            let stores = stage.translation.stores.any;
+            bind_view(view, kind, (inputs, stores), (&mut *heaps, &mut *recorder))
         };
         if !set {
             return false;

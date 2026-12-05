@@ -72,6 +72,11 @@ use crate::pipeline::root::{self, ViewKind};
 /// Counts a dispatch flagged as counted in threads as groups at `0`.
 static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnUnlessZero);
 
+/// Whether what shaders store through root unordered views is declared
+/// written over the rest of the copy, brought back and kept from
+/// refreshes: `RAVANA_ROOT_UAV_WRITES`, on unless 0.
+static ROOT_UAV_WRITES: Flag = Flag::new("RAVANA_ROOT_UAV_WRITES", Rule::OnUnlessZero);
+
 /// Calls recorded on the card.
 static RAN: AtomicU64 = AtomicU64::new(0);
 
@@ -110,6 +115,24 @@ const MOST_CONSTANT: u32 = 65_536;
 /// The descriptors a table made afresh holds at most for all of them to
 /// count as read through it.
 const TABLED_WHOLE: u32 = 64;
+
+/// Declares the copy holding title `address` on `host` written by the
+/// shaders of `list` from `address` to its end, spec 01 3.7, as a root
+/// unordered view of a program that stores reaches all of it; nothing
+/// where no copy holds it. The range is declared after the view's own
+/// refresh, as `HostList::find` asked it when the view was bound.
+pub(crate) fn declare_root(host: &Host, list: &mut HostList, address: u64) {
+    let Some(copy) = table::find(host, address, 1) else {
+        return;
+    };
+    let (start, bytes) = copy.range();
+    if let Some(rest) = (start + bytes)
+        .checked_sub(address)
+        .filter(|&rest| rest > 0)
+    {
+        list.declare_written(&copy, address, rest);
+    }
+}
 
 /// Calls recorded on the card and calls dropped so far.
 pub fn counts() -> (u64, u64) {
@@ -391,6 +414,12 @@ impl Heaps for CardHeaps<'_> {
             }
         }
         Some(pc.gpu(slot))
+    }
+
+    fn declare(&mut self, address: u64) {
+        if ROOT_UAV_WRITES.on() {
+            declare_root(self.host, self.list, address);
+        }
     }
 
     fn ready(&mut self, handle: u64, dword: u32, stores: bool) {
