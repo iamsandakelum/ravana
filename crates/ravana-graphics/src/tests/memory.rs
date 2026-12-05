@@ -862,3 +862,75 @@ fn long_runs_are_taken_in_parts() {
     unregister(base, object);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
+
+/// Spec 01 3.9's take of changes only, with values of our own: the
+/// dwords of title memory that hold a changed byte go whole, cut to the
+/// slices, neighbours joined; the same bytes give no runs.
+#[test]
+fn changed_dwords_go_whole() {
+    use crate::memory::copy::changed_dwords;
+    let held = vec![0_u8; 40];
+    let mut title = held.clone();
+    for at in [1, 13, 14, 39] {
+        title[at] = 9;
+    }
+    let mut runs = Vec::new();
+    changed_dwords(0x7002, &title, &held, &mut runs);
+    assert_eq!(runs, [(0, 2), (10, 18), (38, 40)]);
+    changed_dwords(0x7000, &held, &held, &mut runs);
+    assert_eq!(runs, [] as [(usize, usize); 0]);
+}
+
+/// On the card, spec 01 3.6 and 3.9: a two-sided copy that keeps stores
+/// takes its first run whole, as both sides began as zeros together, and
+/// after the game writes eight bytes takes only the three dwords holding
+/// them, marked for its card side, where the page they lie in went up
+/// whole.
+#[test]
+fn kept_stores_take_changed_dwords() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 128 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1A_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0042_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if copy.card().is_some() {
+        let pattern: Vec<u8> = (0..size)
+            .map(|index| u8::try_from(index % 251).unwrap_or(0))
+            .collect();
+        assert!(ravana_sys::safe::write(memory, &pattern));
+        copy.keep_stores();
+        let range = [(memory, memory + size)];
+        let refreshed = |copy: &crate::memory::copy::Copy| {
+            ravana_watch::ask::submission(&range);
+            let taken = copy.refresh(base, length);
+            ravana_watch::ask::end_standing();
+            taken
+        };
+        assert_eq!(refreshed(&copy), length);
+        assert_eq!(copy.take_changes(), [(0, length)]);
+        assert!(ravana_sys::safe::write(memory + 70_002, &[0xEE; 8]));
+        assert!(refreshed(&copy) > 0);
+        assert_eq!(copy.take_changes(), [(70_000, 70_012)]);
+        let at = std::ptr::with_exposed_provenance::<u8>(copy.buffer().cpu + 70_002);
+        assert_eq!(unsafe { std::slice::from_raw_parts(at, 8) }, [0xEE; 8]);
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
