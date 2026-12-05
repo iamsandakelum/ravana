@@ -7,6 +7,7 @@
 //! among what it fetches, which that flight's landing then finds merged.
 //! `RAVANA_RELAY_COPY=0` keeps fetches on the queue that draws.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -45,6 +46,10 @@ struct Kit {
 /// The kit once made, and whether it was refused, which is not asked
 /// again.
 static KIT: Mutex<(Option<Kit>, bool)> = Mutex::new((None, false));
+
+/// Whether the kit was made, 1, or refused, 2, read without the kit's lock,
+/// which a fetch holds while it waits; 0 before it was asked for.
+static MADE: AtomicU8 = AtomicU8::new(0);
 
 impl Kit {
     /// The kit, made on `host`'s device.
@@ -112,6 +117,44 @@ impl Kit {
     }
 }
 
+/// Makes the kit in `kit` on `host` the first time, said; a refusal is
+/// said and never asked again.
+fn made(kit: &mut (Option<Kit>, bool), host: &Host) {
+    if kit.0.is_some() || kit.1 {
+        return;
+    }
+    match Kit::make(host) {
+        Ok(made) => {
+            tracing::info!(target: "d3d12", "the landing fetches what shaders wrote on a copy queue of its own (RAVANA_RELAY_COPY)");
+            kit.0 = Some(made);
+            MADE.store(1, Ordering::Release);
+        }
+        Err(error) => {
+            tracing::warn!(target: "d3d12", %error, "no copy queue for the landing's fetches: they go on the queue that draws");
+            kit.1 = true;
+            MADE.store(2, Ordering::Release);
+        }
+    }
+}
+
+/// Whether the landing's fetches go on the copy queue of their own:
+/// `RAVANA_RELAY_COPY` on and the queue made, the first time it is asked;
+/// once decided, asked without the kit's lock.
+pub fn own_queue(host: &Host) -> bool {
+    if !RELAY_COPY.on() {
+        return false;
+    }
+    match MADE.load(Ordering::Acquire) {
+        1 => true,
+        2 => false,
+        _ => {
+            let mut kit = KIT.lock().unwrap_or_else(PoisonError::into_inner);
+            made(&mut kit, host);
+            kit.0.is_some()
+        }
+    }
+}
+
 /// Records `record` on the copy queue's list and runs it there, waiting:
 /// whether it ran. Nothing runs, and false is given, with
 /// `RAVANA_RELAY_COPY=0` or when no copy queue can be made, said once.
@@ -120,18 +163,7 @@ pub fn run(host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool
         return false;
     }
     let mut kit = KIT.lock().unwrap_or_else(PoisonError::into_inner);
-    if kit.0.is_none() && !kit.1 {
-        match Kit::make(host) {
-            Ok(made) => {
-                tracing::info!(target: "d3d12", "the landing fetches what shaders wrote on a copy queue of its own (RAVANA_RELAY_COPY)");
-                kit.0 = Some(made);
-            }
-            Err(error) => {
-                tracing::warn!(target: "d3d12", %error, "no copy queue for the landing's fetches: they go on the queue that draws");
-                kit.1 = true;
-            }
-        }
-    }
+    made(&mut kit, host);
     let Some(made) = kit.0.as_mut() else {
         return false;
     };

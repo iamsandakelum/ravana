@@ -292,7 +292,7 @@ pub struct OneView {
 /// A scratch slot of a table a list made afresh that shows a stand-in:
 /// made again from its title slot at the list's submission once a lead-in
 /// has filled the copy it stands in for.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Standing {
     /// The PC heap holding the scratch slot.
     pub pc: Arc<PcHeap>,
@@ -348,6 +348,37 @@ fn speak_copies(frames: u64, _long: bool) {
     }
     let per = |count: u64| format!("{:.0}", count as f64 / frames.max(1) as f64);
     tracing::info!(target: "host", copies = per(copies), going_on = per(going_on), joined = JOIN_COPIES.on(), "title copies recorded per frame (RAVANA_JOIN_COPIES)");
+}
+
+/// Makes again on `host` each of `standing`, scratch slots of tables made
+/// afresh that showed a stand-in, for a copy a lead-in has filled since,
+/// from the record its title slot holds now, as the console's card reads
+/// the record as the list runs, unless that is a constant view by now,
+/// which only the table's own making places; the slots made again.
+pub fn remake(host: &Host, standing: &[Standing]) -> usize {
+    let mut made = 0;
+    for standing in standing {
+        let filled = standing
+            .copy
+            .upgrade()
+            .is_some_and(|copy| crate::resource::copies::shown_yet(&copy));
+        let constant = standing
+            .heap
+            .handle(standing.title_slot)
+            .is_none_or(|handle| unsafe { crate::descriptor::pc::constant_view(handle) }.is_some());
+        if filled && !constant {
+            crate::descriptor::pc::make_slot_at(
+                host,
+                &standing.pc,
+                standing.heap,
+                standing.title_slot,
+                standing.pc_slot,
+                true,
+            );
+            made += 1;
+        }
+    }
+    made
 }
 
 impl HostList {
@@ -938,38 +969,10 @@ impl HostList {
         self.standing.push(standing);
     }
 
-    /// Makes again on `host`, before the list runs, each scratch slot of
-    /// its tables made afresh that showed a stand-in for a copy a lead-in
-    /// has filled since, from the record its title slot holds now, as the
-    /// console's card reads the record as the list runs, unless that is a
-    /// constant view by now, which only the table's own making places; the
-    /// slots made again.
-    pub fn remake_standing(&self, host: &Host) -> usize {
-        let mut made = 0;
-        for standing in &self.standing {
-            let filled = standing
-                .copy
-                .upgrade()
-                .is_some_and(|copy| crate::resource::copies::shown_yet(&copy));
-            let constant = standing
-                .heap
-                .handle(standing.title_slot)
-                .is_none_or(|handle| {
-                    unsafe { crate::descriptor::pc::constant_view(handle) }.is_some()
-                });
-            if filled && !constant {
-                crate::descriptor::pc::make_slot_at(
-                    host,
-                    &standing.pc,
-                    standing.heap,
-                    standing.title_slot,
-                    standing.pc_slot,
-                    true,
-                );
-                made += 1;
-            }
-        }
-        made
+    /// The scratch slots of its tables made afresh that showed a stand-in,
+    /// made again before the list runs by [`remake`].
+    pub fn standing(&self) -> &[Standing] {
+        &self.standing
     }
 
     /// Adds `placed`, a title copy recorded on the card at this place, to

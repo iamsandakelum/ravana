@@ -791,7 +791,8 @@ fn record(
 
 /// Points the slots of each fill of `ops`, laid out at `places`, at its
 /// bytes in `between`, and notes its fill done on the card, which its
-/// side's processor leaves.
+/// side's processor leaves; for a submission sent apart the views are
+/// collected for the sender to write, `RAVANA_OFF_LINE`.
 fn point_slots(
     host: &Host,
     sides: &mut [Side],
@@ -810,14 +811,17 @@ fn point_slots(
         };
         let host_list = &mut side.host;
         for &(slot, size) in host_list.slots_of(op.seen.into).unwrap_or_default() {
+            #[cfg(test)]
+            pointed.push((slot, at, size));
+            if super::send::collect_view(slot, between.gpu + at, size) {
+                continue;
+            }
             let description = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: between.gpu + at,
                 SizeInBytes: size,
             };
             let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slot };
             unsafe { device.CreateConstantBufferView(Some(&raw const description), handle) };
-            #[cfg(test)]
-            pointed.push((slot, at, size));
         }
         host_list.fill_on_card(op.seen.into);
     }

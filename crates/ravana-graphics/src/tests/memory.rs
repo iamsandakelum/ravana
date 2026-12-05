@@ -1849,6 +1849,7 @@ fn flights_wait_only_for_those_they_reach() {
         unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     let mut runs = runs.into_iter();
     runs.next().unwrap().run(host);
+    crate::list::send::wait_sent();
     unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
     let unblock = Unblock(blocker);
     runs.next().unwrap().run(host);
@@ -1916,6 +1917,7 @@ fn writes_to_card_sides_do_not_wait_for_flights() {
         flights::force(true);
         let blocker: ID3D12Fence =
             unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        crate::list::send::wait_sent();
         unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
         let unblock = Unblock(blocker.clone());
         let (told, heard) = std::sync::mpsc::channel::<()>();
@@ -2010,6 +2012,7 @@ fn fills_flights_write_are_done_on_the_card() {
         let slot = unsafe { slots.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let blocker: ID3D12Fence =
             unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        crate::list::send::wait_sent();
         unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
         let unblock = Unblock(blocker.clone());
         let (told, heard) = std::sync::mpsc::channel::<()>();
@@ -2108,6 +2111,7 @@ fn title_copies_flights_reach_are_done_on_the_card() {
         let slot = unsafe { slots.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let blocker: ID3D12Fence =
             unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        crate::list::send::wait_sent();
         unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
         let unblock = Unblock(blocker.clone());
         let (told, heard) = std::sync::mpsc::channel::<()>();
@@ -2251,6 +2255,7 @@ fn a_batch_of_flights_fetches_once() {
     let offset = 1_u64 << 20;
     let blocker: ID3D12Fence =
         unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    crate::list::send::wait_sent();
     unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
     let unblock = Unblock(blocker);
     flights::hold_relay(true);
@@ -2493,6 +2498,7 @@ fn signals_behind_flights_wait_for_them() {
     assert_eq!(made, crate::object::S_OK);
     let blocker: ID3D12Fence =
         unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    crate::list::send::wait_sent();
     unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
     let unblock = Unblock(blocker);
     let mut list = HostList::fresh(host).unwrap();
@@ -2803,4 +2809,50 @@ fn what_joins_the_submission_before() {
     drop(title);
     assert_eq!(joins, [false, false, true, false]);
     assert_eq!(met, [true, false, false, true]);
+}
+
+/// On the card, spec 03 3.11 with flights on for this thread: two
+/// submissions writing the same 64 bytes of title memory, each prepared on
+/// this thread and sent apart by the sender in the order published; once
+/// landed the title holds the second's bytes, and the sender signalled
+/// both.
+#[test]
+fn submissions_sent_apart_keep_their_order() {
+    use crate::descriptor::heap::DescriptorHeap;
+    use crate::list::{flights, send};
+    use crate::object::Object;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    if !send::on(host) {
+        flights::force(false);
+        return;
+    }
+    let mut memory = vec![0x33_u8; 64 << 10];
+    let base = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0083_usize;
+    register(base, 64 << 10, object);
+    let views = super::levels::view_heap(4);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let before = send::sent();
+    let (first, written_first) = writing_run(host, state, 0, base + 24, 3);
+    let (second, written_second) = writing_run(host, state, 0, base + 24, 9);
+    first.run(host);
+    second.run(host);
+    flights::drain();
+    flights::force(false);
+    let sent = send::sent() - before;
+    assert!(sent >= 2, "the sender signalled {sent} submissions");
+    assert_ne!(written_first.values, written_second.values);
+    assert_eq!(&memory[24..88], &written_second.values[..]);
+    assert_eq!((memory[23], memory[88]), (0x33, 0x33));
+    drop((written_first, written_second));
+    unregister(base, object);
+    super::levels::release(views);
+    drop(memory);
 }

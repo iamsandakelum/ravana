@@ -19,7 +19,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
 
 use super::flights::{Reached, Why};
-use super::host::{HostList, Noted, Step};
+use super::host::{HostList, Noted, Standing, Step};
 use super::object::List;
 use super::pending::Phase;
 use super::upload::{self, Blocks};
@@ -225,6 +225,7 @@ impl Run {
     fn run_in_turn(mut self, host: &Host, early: Option<Ticket>, parts: &[usize]) {
         let started = Instant::now();
         let flying = super::flights::on();
+        let apart = flying && super::send::begin(host);
         let begun = flying
             .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
         let (drained, mut steps) = if flying {
@@ -267,40 +268,35 @@ impl Run {
         for side in &self.sides {
             crate::draw::clamped::budget(side.host.submitting());
         }
-        let mut leads = Vec::new();
-        let mut lists = Vec::new();
-        let mut cuts = Vec::new();
-        let mut firsts = Vec::new();
-        costs::timed(Part::LeadIns, || {
-            let placed: Vec<(usize, &HostList)> = self
-                .order
-                .iter()
-                .enumerate()
-                .filter_map(|(position, &index)| Some((position, &self.sides.get(index)?.host)))
-                .collect();
-            let running: Vec<&HostList> = placed.iter().map(|&(_, side)| side).collect();
-            let staged = stage_once(host, copies::carried(), &running);
-            for (&(position, side), staged) in placed.iter().zip(staged) {
-                if parts.contains(&position) {
-                    cuts.push(lists.len());
-                }
-                if let Some(lead) = lead_in(host, side, staged, &mut firsts) {
-                    lists.push(lead.command_list());
-                    leads.push(lead);
-                }
-                lists.push(side.command_list());
-            }
-        });
-        costs::timed(Part::RoundWait, || round.wait());
-        costs::timed(Part::Remakes, || {
-            crate::descriptor::waits::release();
-            crate::descriptor::standin::swap(host);
-            let fresh = self
+        let LeadIns {
+            leads,
+            mut lists,
+            cuts,
+            firsts,
+        } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts));
+        if apart {
+            let standing: Vec<Standing> = self
                 .sides
                 .iter()
-                .map(|side| side.host.remake_standing(host))
-                .sum();
-            crate::descriptor::standin::remade(fresh);
+                .flat_map(|side| side.host.standing().iter().cloned())
+                .collect();
+            costs::add(Cost::Preparing, started.elapsed(), 0);
+            drop(awake);
+            let mut landing = Landing {
+                sides: self.sides,
+                order: self.order,
+                leads,
+                firsts,
+                plan: Some(plan),
+                steps,
+            };
+            queue_stamped(host, &mut lists, &cuts, &mut landing);
+            landing.publish(host, round, standing);
+            return;
+        }
+        costs::timed(Part::RoundWait, || round.wait());
+        costs::timed(Part::Remakes, || {
+            remake_slots(host, self.sides.iter().map(|side| side.host.standing()));
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         drop(awake);
@@ -323,6 +319,33 @@ impl Run {
         }
         costs::add(Cost::Card, running.elapsed(), 0);
         landing.land(host);
+    }
+
+    /// Its lists' lead-ins on `host`, each submission's uploads staged once,
+    /// and the lists in the order they run, each behind its lead-in, a part
+    /// of submissions prepared together beginning at each place of `order`
+    /// in `parts`.
+    fn lead_ins(&self, host: &Host, parts: &[usize]) -> LeadIns {
+        let mut made = LeadIns::default();
+        let placed: Vec<(usize, &HostList)> = self
+            .order
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &index)| Some((position, &self.sides.get(index)?.host)))
+            .collect();
+        let running: Vec<&HostList> = placed.iter().map(|&(_, side)| side).collect();
+        let staged = stage_once(host, copies::carried(), &running);
+        for (&(position, side), staged) in placed.iter().zip(staged) {
+            if parts.contains(&position) {
+                made.cuts.push(made.lists.len());
+            }
+            if let Some(lead) = lead_in(host, side, staged, &mut made.firsts) {
+                made.lists.push(lead.command_list());
+                made.leads.push(lead);
+            }
+            made.lists.push(side.command_list());
+        }
+        made
     }
 
     /// Its lists in the order they run, a list named twice twice.
@@ -644,6 +667,30 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
     })
 }
 
+/// Makes again on `host`, before a submission's lists run, the slots that
+/// waited for textures copied since, those showing stand-ins whose copies
+/// are filled now, and each of `standing`, the scratch slots of its
+/// tables made afresh that showed a stand-in, counted.
+pub(super) fn remake_slots<'a>(host: &Host, standing: impl Iterator<Item = &'a [Standing]>) {
+    crate::descriptor::waits::release();
+    crate::descriptor::standin::swap(host);
+    let fresh = standing.map(|slots| super::host::remake(host, slots)).sum();
+    crate::descriptor::standin::remade(fresh);
+}
+
+/// A submission's lead-ins and lists as [`Run::lead_ins`] makes them.
+#[derive(Default)]
+struct LeadIns {
+    /// The lead-in lists.
+    leads: Vec<HostList>,
+    /// The lists in the order they run, each behind its lead-in.
+    lists: Vec<Option<ID3D12CommandList>>,
+    /// Where each part after the first begins among `lists`.
+    cuts: Vec<usize>,
+    /// The copies whose first upload a lead-in recorded.
+    firsts: Vec<Arc<PcTexture>>,
+}
+
 /// What a submission does once the card has run its lists, spec 03 3.10's
 /// landing: its PC lists with the order they ran in, the lead-ins recorded
 /// ahead of them, the texture copies whose first upload those carry, and
@@ -704,6 +751,21 @@ impl super::flights::Lands for Landing {
 }
 
 impl Landing {
+    /// Publishes the submission collected on this thread to be sent apart,
+    /// spec 03 3.11: what it collected, the slots of its tables made afresh
+    /// that showed a stand-in, `standing`, and its record round, `round`,
+    /// go to the sender with the value of the submit fence taken for it;
+    /// then its flight goes into the line behind that value, so the next
+    /// submission finds it in the air.
+    fn publish(self, host: &Host, round: Ticket, standing: Vec<Standing>) {
+        let collected = super::send::finish();
+        let written = self.written();
+        let lists = self.leads.len() + self.order.len();
+        let value =
+            host.publish(|value| super::send::Sending::new(value, round, standing, collected));
+        super::flights::fly(value, &written, lists, Box::new(self));
+    }
+
     /// Sends the submission, its lists on the queue, into the flights'
     /// line behind the next value of the host's fence, landed by the relay
     /// once the card has run it, the slots of grown copies left due for
