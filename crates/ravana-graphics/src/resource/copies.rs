@@ -30,8 +30,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_MEMORY_POOL_L0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION,
-    D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
 };
@@ -2113,6 +2113,36 @@ fn footprints_of(
         })
         .collect::<Option<Vec<_>>>()?;
     (total != u64::MAX).then_some((footprints, placed, total))
+}
+
+/// Records into `list` zeros over every subresource of `copy`, which is
+/// in copy-dest: a staging buffer at the host's footprints filled with
+/// zeros, held by the list until it has run, copied in level by level and
+/// slice by slice. Nothing when the host gives no staging memory.
+pub fn record_zeros(list: &mut HostList, copy: &PcTexture) {
+    let Some(host) = crate::host::made() else {
+        return;
+    };
+    let shape = unsafe { copy.texture().GetDesc() };
+    let slices = if shape.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(shape.DepthOrArraySize)
+    };
+    let count = u32::from(shape.MipLevels) * slices;
+    let Some((_, placed, total)) = footprints_of(host, copy.texture(), count) else {
+        return;
+    };
+    let Some(buffer) = factory::upload(host, total) else {
+        return;
+    };
+    let Ok(length) = usize::try_from(total) else {
+        return;
+    };
+    let zeros = std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu);
+    unsafe { std::ptr::write_bytes(zeros, 0, length) };
+    record_upload(list.list(), copy.texture(), &buffer.resource, &placed);
+    list.hold_pooled(buffer);
 }
 
 /// Records into `list` the copies of every subresource from `staging` at
