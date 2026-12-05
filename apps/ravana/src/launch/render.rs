@@ -757,9 +757,9 @@ mod tests {
 │ saves     none yet: the game makes them as it plays                          │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │   preset              as the console                   not in this build yet │
-│   upscaling           the game's own                   not in this build yet │
+│ » upscaling         < the game's own >                                       │
 │   frame generation    off                              not in this build yet │
-│ » frame rate        < 30 a second >                           as the console │
+│   frame rate          30 a second                             as the console │
 │   display             fullscreen                                             │
 │   output              auto                        2560x1440 for this display │
 │   textures            auto                             not in this build yet │
@@ -772,8 +772,8 @@ mod tests {
 │   get FSR             not here                Enter fetches it (about 83 MB) │
 │   get D3D12           not here                 Enter fetches it (about 3 MB) │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ How often the game makes a frame; it was made for 30. Faster rates, up to    │
-│ 120 and unlimited, are untested and can change how it plays.                 │
+│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the   │
+│ output's size; the game's own upscaler is the one the console uses.          │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · S saves · L log · R reset   arrows choose and change │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -792,7 +792,7 @@ mod tests {
 │ saves     none yet: the game makes them as it plays                          │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │   preset              as the console                   not in this build yet │
-│   upscaling           the game's own                   not in this build yet │
+│   upscaling           the game's own                                         │
 │   frame generation    off                              not in this build yet │
 │   frame rate          30 a second                             as the console │
 │   display             fullscreen                                             │
@@ -917,7 +917,7 @@ mod tests {
             lines[23..42].iter().all(|line| *line == empty),
             "{lines:#?}"
         );
-        starts(43, "│ How often the game makes a frame");
+        starts(43, "│ DLSS draws the scene smaller");
         starts(45, "│ Enter play · Esc quit");
         ends(45, " arrows choose and change │");
         ends(47, " Made with ♥ in Sri Lanka │");
@@ -1086,7 +1086,12 @@ mod tests {
         let pages = [
             (
                 &screen,
-                ["graphics  ", "Faster rates", "pipelines", "< 30 a second >"],
+                [
+                    "graphics  ",
+                    "NVIDIA's model",
+                    "pipelines",
+                    "< the game's own >",
+                ],
                 "Enter play",
             ),
             (

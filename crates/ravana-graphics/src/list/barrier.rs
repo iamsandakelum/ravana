@@ -203,12 +203,23 @@ fn record(host: &HostList, plan: Plan) {
 }
 
 /// A wait for every unordered access on the PC list of the list at
-/// `this`, as a title call; nothing without a PC list.
+/// `this`, as a title call; nothing without a PC list; written down with
+/// `RAVANA_THIN`.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 unsafe fn wait_for_every_access(this: *mut c_void) {
+    let waited = |this| unsafe { wait_now(this) };
+    unsafe { super::thin::write(this, waited) };
+}
+
+/// [`wait_for_every_access`] applied on the list at `this`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn wait_now(this: *mut c_void) {
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     if let Some(host) = fields.host.as_mut() {
@@ -226,7 +237,8 @@ unsafe fn wait_for_every_access(this: *mut c_void) {
 }
 
 /// `ResourceBarrier(count, barriers)`: 0, the console's actions; with a
-/// PC list, the barriers as [`plan`] has them, in one call.
+/// PC list, the barriers as [`plan`] has them, in one call, copied at the
+/// call and written down with `RAVANA_THIN`.
 ///
 /// # Safety
 ///
@@ -240,22 +252,33 @@ pub unsafe extern "system" fn resource_barrier(
     if barriers.is_null() {
         return 0;
     }
+    let length = usize::try_from(count).unwrap_or(0);
+    let given = unsafe { std::slice::from_raw_parts(barriers, length) };
+    let placed = |this, given: &[TitleBarrier]| unsafe { barriers_now(this, given) };
+    unsafe { super::thin::write_copied(this, given, placed) };
+    0
+}
+
+/// [`resource_barrier`] applied on the list at `this` with the barriers it
+/// was given, copied at the call.
+///
+/// # Safety
+///
+/// `this` is a live list; every resource `given` names is 0 or live.
+unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier]) {
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     let Some(host) = fields.host.as_mut() else {
-        return 0;
+        return;
     };
     host.title_call();
     host.indirect.waited();
     host.targets.waited();
-    let length = usize::try_from(count).unwrap_or(0);
-    let given = unsafe { std::slice::from_raw_parts(barriers, length) };
     let mut plan = plan(given, |resource| unsafe { named(resource) });
     if plan.texture && unsafe { move_copies(host, given) } {
         plan.every_access = true;
     }
     record(host, plan);
-    0
 }
 
 /// Moves on `host` the copies of the textures `barriers` transition to

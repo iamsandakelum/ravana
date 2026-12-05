@@ -8,3 +8,4 @@ pub mod identity;
 pub mod manifest;
 pub mod output;
 pub mod sites;
+pub mod upscaler;

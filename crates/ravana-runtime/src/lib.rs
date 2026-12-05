@@ -25,6 +25,7 @@ mod notices;
 mod output;
 mod stacks;
 mod stubs;
+mod upscaler;
 mod watchdog;
 
 #[cfg(test)]
@@ -305,6 +306,7 @@ fn bootstrap() -> Result<u32, String> {
     let console = console();
     ravana_platform::xmem::budget::set_console(console);
     ravana_graphics::set_console(console);
+    ravana_graphics::upscale::start(&home, ravana_graphics::effective::asked().1);
     ravana_graphics::effective::start();
     let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
     let image = LoadedImage::new(module.0.addr());
@@ -348,6 +350,7 @@ fn bootstrap() -> Result<u32, String> {
     ravana_input::install(image.base_address(), BUILD.get());
     ravana_prompts::install(image.base_address(), BUILD.get());
     output::apply(image, console);
+    upscaler::apply(image, console);
     changes::write_sites(image);
     changes::frame_rate(image);
     watchdog::quiet(image);

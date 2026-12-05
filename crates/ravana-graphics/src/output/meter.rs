@@ -373,6 +373,7 @@ pub fn speak(second: &Second, window: usize) {
         "preparing per frame, the submitting thread"
     );
     crate::list::pending::tell_counts(second.presents);
+    crate::upscale::line(second.presents);
     let speakers = SPEAKERS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

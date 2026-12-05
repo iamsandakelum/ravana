@@ -133,7 +133,7 @@ impl Row {
                 "Builds the pipelines earlier play needed before the game starts, so play does not stall while the driver builds them."
             }
             Self::Get(Extra::Dlss) => {
-                "NVIDIA DLSS for any RTX card, frame generation for RTX 40 and 50 cards, from NVIDIA's GitHub and checked by NVIDIA's signature. Nothing uses it yet."
+                "NVIDIA DLSS for any RTX card, frame generation for RTX 40 and 50 cards, from NVIDIA's GitHub and checked by NVIDIA's signature. DLSS upscaling uses it."
             }
             Self::Get(Extra::Fsr) => {
                 "AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's signature. Nothing uses it yet."
@@ -144,17 +144,17 @@ impl Row {
         }
     }
 
-    /// Whether a start honours the setting: the runtime has no DLSS yet,
-    /// so neither its settings nor the presets built on them count, and it
-    /// does not take the textures' setting yet; dark areas get the share
-    /// of the light estimate asked for, and pipelines are built before
-    /// play from the book of those the game made.
-    /// A download's row fetches in this build, whether or not anything uses
-    /// its files yet.
+    /// Whether a start honours the setting: the runtime takes DLSS
+    /// upscaling, but neither frame generation nor the presets built on it
+    /// count yet, nor the textures' setting; dark areas get the share of
+    /// the light estimate asked for, and pipelines are built before play
+    /// from the book of those the game made. A download's row fetches in
+    /// this build.
     pub(crate) const fn honoured(self) -> bool {
         match self {
-            Self::Preset | Self::Upscaling | Self::FrameGeneration | Self::Textures => false,
-            Self::FrameRate
+            Self::Preset | Self::FrameGeneration | Self::Textures => false,
+            Self::Upscaling
+            | Self::FrameRate
             | Self::Display
             | Self::Output
             | Self::CardMemory
@@ -289,13 +289,48 @@ fn frames_words(frames: FrameGeneration) -> String {
 }
 
 /// How `row` reads with `config` where `here` says: what this build cannot
-/// honour yet reads so in place of its note.
+/// honour yet reads so in place of its note, FSR upscaling among it.
 pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
     let mut shown = value(row, config, here);
-    if !row.honoured() {
+    let fsr = row == Row::Upscaling && matches!(config.graphics.upscaling, Upscaling::Fsr(_));
+    if !row.honoured() || fsr {
         NOT_YET.clone_into(&mut shown.note);
     }
     shown
+}
+
+/// The upscaling this build offers: the game's own and DLSS's modes.
+fn upscaling_choices() -> Vec<Upscaling> {
+    Upscaling::ALL
+        .into_iter()
+        .filter(|upscaling| !matches!(upscaling, Upscaling::Fsr(_)))
+        .collect()
+}
+
+/// How `upscaling` reads with `config` where `here` says: DLSS's mode with
+/// the size the game then draws its scene at for the output, or that its
+/// files are not here yet.
+fn upscaling_shown(upscaling: Upscaling, config: &Config, here: Here<'_>) -> Shown {
+    let words = upscaling_words(upscaling);
+    let Upscaling::Dlss(mode) = upscaling else {
+        return Shown::new(words, "");
+    };
+    if !here.kept.contains(&Extra::Dlss) {
+        return Shown::new(words, "needs its files: get DLSS below");
+    }
+    if config.console == Console::SeriesS {
+        return Shown::new(words, "at the Series S's own sizes");
+    }
+    if mode == DlssMode::Dlaa {
+        return Shown::new(words, "at the output's size");
+    }
+    let output = config.output.resolve(here.pc.display).size();
+    match output.and_then(|output| upscaling.render_size(output).map(|render| (render, output))) {
+        Some(((width, height), (wide, high))) => {
+            Shown::new(words, format!("draws {width}x{height} for {wide}x{high}"))
+        }
+        None => Shown::new(words, ""),
+    }
 }
 
 /// How `row`'s value reads with `config` where `here` says, and what it
@@ -308,7 +343,7 @@ fn value(row: Row, config: &Config, here: Here<'_>) -> Shown {
             Some(preset) => Shown::new(preset.name(), ""),
             None => Shown::new("custom", "the settings below"),
         },
-        Row::Upscaling => Shown::new(upscaling_words(graphics.upscaling), ""),
+        Row::Upscaling => upscaling_shown(graphics.upscaling, config, here),
         Row::FrameGeneration => Shown::new(frames_words(graphics.frame_generation), ""),
         Row::FrameRate => rate_shown(config.frame_rate, here.pc.refresh),
         Row::Display => match config.display {
@@ -465,7 +500,10 @@ pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) ->
     }
     let graphics = &mut config.graphics;
     let moved = match row {
-        Row::Preset | Row::Upscaling | Row::FrameGeneration | Row::Get(_) => false,
+        Row::Preset | Row::FrameGeneration | Row::Get(_) => false,
+        Row::Upscaling => stepped(&upscaling_choices(), graphics.upscaling, back)
+            .map(|next| graphics.upscaling = next)
+            .is_some(),
         Row::FrameRate => stepped(&FrameRate::ALL, config.frame_rate, back)
             .map(|next| config.frame_rate = next)
             .is_some(),
@@ -520,7 +558,8 @@ pub(crate) fn reset(config: &mut Config) -> Vec<Change> {
     let rows: Vec<Row> = Row::ALL.into_iter().filter(|row| row.honoured()).collect();
     for &row in &rows {
         match row {
-            Row::Preset | Row::Upscaling | Row::FrameGeneration | Row::Get(_) => {}
+            Row::Preset | Row::FrameGeneration | Row::Get(_) => {}
+            Row::Upscaling => config.graphics.upscaling = Upscaling::default(),
             Row::FrameRate => config.frame_rate = FrameRate::default(),
             Row::Display => config.display = DisplayMode::default(),
             Row::Output => config.output = Output::default(),
@@ -692,7 +731,7 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 7);
+        assert_eq!(reset(&mut config).len(), 8);
     }
 
     /// The presets read back from the three settings they set; any other
@@ -762,10 +801,11 @@ pub(crate) mod tests {
     }
 
     /// What the runtime does not take yet reads so and never changes:
-    /// DLSS, frame generation and textures; the frame rate, the dark areas'
-    /// light and pipelines built before play are honoured, and a borderless
-    /// window, which this build's fullscreen already is, is shown as stored
-    /// but not offered.
+    /// frame generation and textures; DLSS upscaling, the frame rate, the
+    /// dark areas' light and pipelines built before play are honoured, DLSS
+    /// saying when its files are not here, and a borderless window, which
+    /// this build's fullscreen already is, is shown as stored but not
+    /// offered.
     #[test]
     fn honours_what_the_runtime_takes() {
         let pc = laptop();
@@ -777,8 +817,19 @@ pub(crate) mod tests {
         let upscaling = shown(Row::Upscaling, &config, at);
         assert_eq!(
             (upscaling.value.as_str(), upscaling.note.as_str()),
-            ("DLSS Quality", NOT_YET)
+            ("DLSS Quality", "needs its files: get DLSS below")
         );
+        let fetched = Here {
+            kept: &[Extra::Dlss],
+            ..at
+        };
+        assert_eq!(
+            shown(Row::Upscaling, &config, fetched).note,
+            "draws 1706x960 for 2560x1440"
+        );
+        let mut fsr = config.clone();
+        fsr.graphics.upscaling = Upscaling::Fsr(FsrMode::Quality);
+        assert_eq!(shown(Row::Upscaling, &fsr, at).note, NOT_YET);
         let frames = shown(Row::FrameGeneration, &config, at);
         assert_eq!(frames.value, "DLSS 4x");
         assert_eq!(frames.note, NOT_YET);
@@ -793,7 +844,7 @@ pub(crate) mod tests {
             ("built before play", "")
         );
         let before = config.clone();
-        for row in [Row::Upscaling, Row::FrameGeneration, Row::Textures] {
+        for row in [Row::FrameGeneration, Row::Textures] {
             assert_eq!(step(row, &mut config, at, false), NONE, "{row:?}");
         }
         assert_eq!(config, before);
@@ -937,6 +988,7 @@ pub(crate) mod tests {
     fn reset_keeps_what_this_build_lacks() {
         let mut config = config(PathBuf::from("home"));
         config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
+        config.graphics.frame_generation = FrameGeneration::Dlss4x;
         config.graphics.texture_detail = TextureDetail::All;
         config.graphics.dark_areas = Some(1.2);
         config.frame_rate = FrameRate::Sixty;
@@ -944,12 +996,10 @@ pub(crate) mod tests {
         config.warm = false;
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 7);
+        assert_eq!(cleared.len(), 8);
         assert_eq!(config.graphics.dark_areas, None);
-        assert_eq!(
-            config.graphics.upscaling,
-            Upscaling::Dlss(DlssMode::Quality)
-        );
+        assert_eq!(config.graphics.upscaling, Upscaling::Game);
+        assert_eq!(config.graphics.frame_generation, FrameGeneration::Dlss4x);
         assert_eq!(config.frame_rate, FrameRate::Thirty);
         assert_eq!(config.graphics.texture_detail, TextureDetail::All);
         assert_eq!(config.console, Console::SeriesX);
@@ -963,10 +1013,14 @@ pub(crate) mod tests {
     fn toml_writes_round_trip() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("ravana.toml");
-        std::fs::write(&file, "# mine\n[graphics]\nupscaling = \"dlss-quality\"\n").unwrap();
+        std::fs::write(
+            &file,
+            "# mine\n[graphics]\nframe_generation = \"dlss-4x\"\n",
+        )
+        .unwrap();
         let pc = laptop();
         let mut config = config(folder.path().to_path_buf());
-        config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
+        config.graphics.frame_generation = FrameGeneration::Dlss4x;
         let steps = [
             (Row::Display, false),
             (Row::Output, false),
@@ -1001,7 +1055,7 @@ pub(crate) mod tests {
         let cleared = reset(&mut config);
         ravana_core::settings::save(&file, &cleared, None).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("upscaling = \"dlss-quality\""), "{text}");
+        assert!(text.contains("frame_generation = \"dlss-4x\""), "{text}");
         assert!(!text.contains("frame_rate"), "{text}");
         assert!(!text.contains("vram_limit"), "{text}");
     }

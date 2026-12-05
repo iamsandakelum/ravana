@@ -88,6 +88,7 @@ pub unsafe extern "system" fn resolve(
     buffer: *mut c_void,
     offset: u64,
 ) {
+    unsafe { super::thin::settle(this) };
     if buffer.is_null() {
         return;
     }

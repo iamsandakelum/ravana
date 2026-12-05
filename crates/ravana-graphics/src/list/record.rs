@@ -117,19 +117,40 @@ unsafe fn given<'a, T>(items: *const T, count: u32) -> &'a [T] {
 }
 
 /// Runs `set` with the PC list of the list at `this` and what the list
-/// set, as a title call; nothing without a PC list.
+/// set, as a title call; nothing without a PC list; written down with
+/// `RAVANA_THIN`, what it reads taken at the call.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
-unsafe fn with_host(this: *mut c_void, set: impl FnOnce(&HostList, &mut Recorded)) {
-    let list = unsafe { Object::<List>::state(this) };
-    let mut fields = list.lock();
-    let ListState { host, recorded, .. } = &mut *fields;
-    if let Some(host) = host.as_mut() {
-        host.title_call();
-        set(host, recorded);
-    }
+unsafe fn with_host(
+    this: *mut c_void,
+    set: impl FnOnce(&HostList, &mut Recorded) + Send + 'static,
+) {
+    unsafe { with_host_given::<u32>(this, &[], move |host, recorded, _| set(host, recorded)) };
+}
+
+/// As [`with_host`], for a call that reads `given` too, the title's items,
+/// copied at the call with `RAVANA_THIN`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn with_host_given<T: Clone + Send + 'static>(
+    this: *mut c_void,
+    given: &[T],
+    set: impl FnOnce(&HostList, &mut Recorded, &[T]) + Send + 'static,
+) {
+    let applied = move |this: *mut c_void, given: &[T]| {
+        let list = unsafe { Object::<List>::state(this) };
+        let mut fields = list.lock();
+        let ListState { host, recorded, .. } = &mut *fields;
+        if let Some(host) = host.as_mut() {
+            host.title_call();
+            set(host, recorded, given);
+        }
+    };
+    unsafe { crate::list::thin::write_copied(this, given, applied) };
 }
 
 /// Sets `topology` on `host` as the PC draws it, saying once for each
@@ -224,7 +245,7 @@ pub fn replay(host: &HostList, recorded: &Recorded) {
 /// `this` is a live list.
 pub unsafe extern "system" fn set_topology(this: *mut c_void, topology: u32) {
     unsafe {
-        with_host(this, |host, recorded| {
+        with_host(this, move |host, recorded| {
             recorded.topology = Some(topology);
             apply_topology(host, topology);
         });
@@ -243,7 +264,7 @@ pub unsafe extern "system" fn set_viewports(
 ) {
     let viewports = unsafe { given(viewports, count) };
     unsafe {
-        with_host(this, |host, recorded| {
+        with_host_given(this, viewports, |host, recorded, viewports| {
             recorded.viewports.clear();
             recorded.viewports.extend_from_slice(viewports);
             apply_viewports(host, viewports);
@@ -259,7 +280,7 @@ pub unsafe extern "system" fn set_viewports(
 pub unsafe extern "system" fn set_scissors(this: *mut c_void, count: u32, rectangles: *const RECT) {
     let scissors = unsafe { given(rectangles, count) };
     unsafe {
-        with_host(this, |host, recorded| {
+        with_host_given(this, scissors, |host, recorded, scissors| {
             recorded.scissors.clear();
             recorded.scissors.extend_from_slice(scissors);
             apply_scissors(host, scissors);
@@ -279,7 +300,7 @@ pub unsafe extern "system" fn set_blend_factor(this: *mut c_void, factor: *const
         Blend::Factor(unsafe { factor.read_unaligned() })
     };
     unsafe {
-        with_host(this, |host, recorded| {
+        with_host(this, move |host, recorded| {
             recorded.blend = Some(blend);
             apply_blend(host, blend);
         });
@@ -293,7 +314,7 @@ pub unsafe extern "system" fn set_blend_factor(this: *mut c_void, factor: *const
 /// `this` is a live list.
 pub unsafe extern "system" fn set_stencil_reference(this: *mut c_void, reference: u32) {
     unsafe {
-        with_host(this, |host, recorded| {
+        with_host(this, move |host, recorded| {
             recorded.stencil = Some(reference);
             apply_stencil(host, reference);
         });
@@ -307,7 +328,7 @@ pub unsafe extern "system" fn set_stencil_reference(this: *mut c_void, reference
 /// `this` is a live list.
 pub unsafe extern "system" fn set_depth_bounds(this: *mut c_void, least: f32, most: f32) {
     unsafe {
-        with_host(this, |host, recorded| {
+        with_host(this, move |host, recorded| {
             recorded.depth_bounds = Some((least, most));
             apply_depth_bounds(host, (least, most));
         });
@@ -326,17 +347,35 @@ static CLEAR_SAID: AtomicBool = AtomicBool::new(false);
 /// `this` is a live list; `heaps` is null or `count` pointers, each null
 /// or a live descriptor heap.
 pub unsafe extern "system" fn set_heaps(this: *mut c_void, count: u32, heaps: *const *mut c_void) {
+    let given: Vec<usize> = if heaps.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(heaps, usize::try_from(count).unwrap_or(0)) }
+            .iter()
+            .map(|heap| heap.expose_provenance())
+            .collect()
+    };
+    let bound = move |this| unsafe { set_heaps_now(this, &given) };
+    unsafe { crate::list::thin::write(this, bound) };
+}
+
+/// [`set_heaps`] applied on the list at `this` with the heaps it was given,
+/// by address.
+///
+/// # Safety
+///
+/// `this` is a live list; each of `given` is 0 or a live descriptor heap.
+unsafe fn set_heaps_now(this: *mut c_void, given: &[usize]) {
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     if fields.host.is_none() {
         return;
     }
     fields.heaps = [0; 2];
-    if heaps.is_null() {
-        return;
-    }
-    let given = unsafe { std::slice::from_raw_parts(heaps, usize::try_from(count).unwrap_or(0)) };
-    for &heap in given.iter().filter(|heap| !heap.is_null()) {
+    let heaps = given
+        .iter()
+        .map(|&heap| std::ptr::with_exposed_provenance_mut::<c_void>(heap));
+    for heap in heaps.filter(|heap| !heap.is_null()) {
         let kind = unsafe { Object::<crate::descriptor::heap::DescriptorHeap>::state(heap) }.kind();
         if let Some(slot) = fields
             .heaps
@@ -364,6 +403,7 @@ unsafe fn clear(
     state: Option<u32>,
     record: impl FnOnce(&HostList, D3D12_CPU_DESCRIPTOR_HANDLE),
 ) {
+    unsafe { crate::list::thin::settle(this) };
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     let Some(pc) = fields.host.as_mut() else {
