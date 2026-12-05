@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Number, Rule};
 
-use super::backlog::{Backlog, Due, Print, Shadow, Verdict, serve};
+use super::backlog::{Backlog, Census, Due, Print, Shadow, Verdict, serve};
 use super::footprints::{Footprints, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
 use super::{away, notices};
@@ -385,17 +385,69 @@ impl HeapState {
 static STATES: LazyLock<Mutex<HashMap<usize, Arc<HeapState>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The state of the title view heap `heap`, made at its first asking;
-/// none for a sampler heap.
+/// Whether the backlogs' line was given to the meter.
+static TELLING: AtomicBool = AtomicBool::new(false);
+
+/// The state of the title view heap `heap`, made at its first asking, the
+/// backlogs' line given to the meter with the first; none for a sampler
+/// heap.
 pub fn state_of(heap: &DescriptorHeap) -> Option<Arc<HeapState>> {
     if heap.kind() != VIEWS {
         return None;
     }
     let mut states = STATES.lock().unwrap_or_else(PoisonError::into_inner);
-    let state = states
-        .entry(heap.start())
-        .or_insert_with(|| Arc::new(HeapState::new(heap.count())));
+    let state = states.entry(heap.start()).or_insert_with(|| {
+        if !TELLING.swap(true, Ordering::Relaxed) {
+            crate::output::meter::add_speaker(speak_backlogs);
+        }
+        Arc::new(HeapState::new(heap.count()))
+    });
     Some(Arc::clone(state))
+}
+
+/// Tells, on the meter's longer lines, what the view heaps' pick backlogs
+/// hold together: the slots queued, those due and how many frames the
+/// oldest not uploaded has waited since its write, those waiting for their
+/// memory, those uploaded in part and those uploaded whole and waiting to
+/// be looked at again; nothing while they hold none.
+fn speak_backlogs(_frames: u64, long: bool) {
+    if !long {
+        return;
+    }
+    let frame = crate::frames_begun();
+    let states: Vec<Arc<HeapState>> = STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    let mut all = Census::default();
+    for state in states {
+        let census = state
+            .backlog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .census(frame);
+        all.entries += census.entries;
+        all.due += census.due;
+        all.waiting += census.waiting;
+        all.partly += census.partly;
+        all.fingerprinted += census.fingerprinted;
+        all.oldest = all.oldest.max(census.oldest);
+    }
+    if all.entries == 0 {
+        return;
+    }
+    tracing::info!(
+        target: "d3d12",
+        slots = all.entries,
+        due = all.due,
+        oldest_frames = all.oldest,
+        waiting_for_memory = all.waiting,
+        in_part = all.partly,
+        whole = all.fingerprinted,
+        "textures picked by index waiting for the texture pass"
+    );
 }
 
 /// Forgets the state of `heap`, as the title lets it go.
