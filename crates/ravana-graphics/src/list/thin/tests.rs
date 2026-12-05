@@ -329,3 +329,13 @@ fn a_bake_bind_waits_for_every_list_before_it() {
     }
     assert_eq!(unsafe { release::<Pipeline>(pipeline) }, 0);
 }
+
+/// A thread times one list call in sixteen: of its first 32, the 16th and
+/// the 32nd.
+#[test]
+fn one_call_in_sixteen_is_timed() {
+    let timed = std::thread::spawn(|| (1..=32).filter(|_| super::timed_now()).count())
+        .join()
+        .unwrap();
+    assert_eq!(timed, 2);
+}

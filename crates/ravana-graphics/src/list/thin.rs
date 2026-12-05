@@ -19,11 +19,12 @@
 //! only when the lists recorded before it are applied before it. Off by
 //! default until a run has measured it.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Number, Rule};
@@ -73,6 +74,19 @@ const SPARE_WORDS: usize = 16 * CHUNK_WORDS;
 /// binds of a bake's pipeline from which a list was applied at its calls,
 /// and the microseconds the title waited before them.
 static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// One call in this many on each of the game's threads is timed, its time
+/// standing for all of them.
+const TIMED_ONE_IN: u64 = 16;
+
+/// Since the calls' last line: the game's list calls and the microseconds
+/// its threads spent inside them, both from the calls timed.
+static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// The list calls this thread made, for the one in sixteen it times.
+    static MADE: Cell<u64> = const { Cell::new(0) };
+}
 
 /// The streams of lists made while the switch was on, for a bake's bind to
 /// wait on; some are gone.
@@ -516,6 +530,21 @@ fn speak(frames: u64, _long: bool) {
     tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN)");
 }
 
+/// The calls' line each meter second, per frame: the game's list calls and
+/// the milliseconds its threads spent inside them, from the calls timed,
+/// one in sixteen, with the switch or without.
+fn speak_calls(frames: u64, _long: bool) {
+    let [calls, micros] = CALLS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if calls == 0 {
+        return;
+    }
+    let per = |count: u64| format!("{:.0}", per_frame(count, frames));
+    let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
+    tracing::info!(target: "host", calls = per(calls), inside_ms = millis(micros), written_down = THIN.on(), "the game's list calls a frame and its threads' time inside them, one in 16 timed");
+}
+
 /// `count` a frame of `frames` frames.
 #[expect(
     clippy::cast_precision_loss,
@@ -574,13 +603,46 @@ pub unsafe fn write_submitted(this: *mut c_void, call: impl FnOnce(*mut c_void) 
     unsafe { written(this, call, true) };
 }
 
+/// Whether this thread times the list call it makes now: one in sixteen.
+fn timed_now() -> bool {
+    MADE.with(|made| {
+        let count = made.get().wrapping_add(1);
+        made.set(count);
+        count % TIMED_ONE_IN == 0
+    })
+}
+
 /// [`write()`], the call the last of a submitted recording when
-/// `submitted`.
+/// `submitted`; one call in sixteen on each thread timed, for the calls'
+/// line.
 ///
 /// # Safety
 ///
 /// As [`write()`].
 unsafe fn written(
+    this: *mut c_void,
+    call: impl FnOnce(*mut c_void) + Send + 'static,
+    submitted: bool,
+) {
+    static SPEAKING: Once = Once::new();
+    if !timed_now() {
+        unsafe { written_now(this, call, submitted) };
+        return;
+    }
+    SPEAKING.call_once(|| crate::output::meter::add_speaker(speak_calls));
+    let began = Instant::now();
+    unsafe { written_now(this, call, submitted) };
+    CALLS[0].fetch_add(TIMED_ONE_IN, Ordering::Relaxed);
+    CALLS[1].fetch_add(micros_since(began) * TIMED_ONE_IN, Ordering::Relaxed);
+}
+
+/// [`written`] itself: at once without the switch or while the list is
+/// applied at its calls, else written down.
+///
+/// # Safety
+///
+/// As [`write()`].
+unsafe fn written_now(
     this: *mut c_void,
     call: impl FnOnce(*mut c_void) + Send + 'static,
     submitted: bool,
