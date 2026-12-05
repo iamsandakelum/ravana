@@ -145,7 +145,7 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     if proxied {
         tracing::info!(target: "d3d12", "the swap chain is Streamline's proxy: DLSS Frame Generation runs on its presents");
     } else {
-        tracing::warn!(target: "d3d12", error = error.map(ToString::to_string).unwrap_or_default(), "DLSS Frame Generation stays off: the swap chain could not be made through Streamline's proxy");
+        tracing::warn!(target: "d3d12", error = error.map_or_else(String::new, ToString::to_string), "DLSS Frame Generation stays off: the swap chain could not be made through Streamline's proxy");
     }
 }
 
@@ -367,8 +367,8 @@ unsafe extern "C" fn present_failed(error: *const i32) {
 /// marker and the next frame's first, and what the generation tells of the
 /// frames it presented and its status, the frames it is asked to generate
 /// raised later where it makes more than it said at first.
-pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else {
+pub(crate) fn present_ends(presenting: Option<&Presenting>) {
+    let Some(&Presenting { token, frame }) = presenting else {
         return;
     };
     let (Some(library), Some(generation)) = (library::library(), library::generation()) else {

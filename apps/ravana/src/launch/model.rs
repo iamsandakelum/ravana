@@ -1077,7 +1077,7 @@ pub(crate) mod tests {
         let cleared = reset(&mut config);
         ravana_core::settings::save(&file, &cleared, None).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("frame_generation = \"dlss-4x\""), "{text}");
+        assert!(!text.contains("frame_generation"), "{text}");
         assert!(!text.contains("frame_rate"), "{text}");
         assert!(!text.contains("vram_limit"), "{text}");
     }

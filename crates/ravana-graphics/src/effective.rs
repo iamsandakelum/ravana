@@ -126,13 +126,8 @@ const fn frames(
     generation: Result<(), &'static str>,
 ) -> Outcome<FrameGeneration> {
     match (asked, generation) {
-        (FrameGeneration::Off, _) => Outcome::as_asked(asked),
-        (FrameGeneration::Fsr2x, _) => Outcome::instead(asked, FrameGeneration::Off, NOT_BUILT),
-        (_, Err(why)) => Outcome::instead(asked, FrameGeneration::Off, why),
-        (FrameGeneration::DlssDynamic, Ok(())) => {
-            Outcome::instead(asked, FrameGeneration::Dlss2x, DYNAMIC_NOT_BUILT)
-        }
-        (
+        (FrameGeneration::Off, _)
+        | (
             FrameGeneration::Dlss2x
             | FrameGeneration::Dlss3x
             | FrameGeneration::Dlss4x
@@ -140,6 +135,11 @@ const fn frames(
             | FrameGeneration::Dlss6x,
             Ok(()),
         ) => Outcome::as_asked(asked),
+        (FrameGeneration::Fsr2x, _) => Outcome::instead(asked, FrameGeneration::Off, NOT_BUILT),
+        (FrameGeneration::DlssDynamic, Ok(())) => {
+            Outcome::instead(asked, FrameGeneration::Dlss2x, DYNAMIC_NOT_BUILT)
+        }
+        (_, Err(why)) => Outcome::instead(asked, FrameGeneration::Off, why),
     }
 }
 
