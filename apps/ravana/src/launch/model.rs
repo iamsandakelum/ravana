@@ -4,7 +4,10 @@
 //! honours, and the lines of `ravana.toml` a change writes. A
 //! value at its default takes its key out of the file, so the file only
 //! ever holds what was chosen. A setting this build cannot honour yet is
-//! shown as the file holds it, and is never changed or cleared here.
+//! shown as the file holds it, and is never changed or cleared here. Under
+//! the settings come the downloads `ravana get` fetches, each reading ready
+//! with its release once its files are here, and what Enter fetches when
+//! they are not; they write nothing to the file.
 
 use ravana_core::display::{DisplayMode, FrameRate};
 use ravana_core::graphics::{
@@ -14,6 +17,7 @@ use ravana_core::graphics::{
 use ravana_core::settings::{Change, quoted};
 use ravana_core::{Config, Console, Output};
 
+use crate::get::Extra;
 use crate::pc::Pc;
 
 /// What a setting this build cannot honour yet reads, in place of what it
@@ -52,11 +56,14 @@ pub(crate) enum Row {
     Console,
     /// Whether pipelines are built before the game starts.
     Warm,
+    /// A download's files: whether they are here, fetched on Enter when
+    /// they are not.
+    Get(Extra),
 }
 
 impl Row {
     /// Every row, top to bottom.
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Preset,
         Self::Upscaling,
         Self::FrameGeneration,
@@ -68,6 +75,9 @@ impl Row {
         Self::DarkAreas,
         Self::Console,
         Self::Warm,
+        Self::Get(Extra::Dlss),
+        Self::Get(Extra::Fsr),
+        Self::Get(Extra::D3d12),
     ];
 
     /// The row's name on the screen.
@@ -84,6 +94,9 @@ impl Row {
             Self::DarkAreas => "dark areas",
             Self::Console => "console",
             Self::Warm => "pipelines",
+            Self::Get(Extra::Dlss) => "get DLSS",
+            Self::Get(Extra::Fsr) => "get FSR",
+            Self::Get(Extra::D3d12) => "get D3D12",
         }
     }
 
@@ -123,6 +136,15 @@ impl Row {
             Self::Warm => {
                 "Builds the pipelines earlier play needed before the game starts, so play does not stall while the driver builds them."
             }
+            Self::Get(Extra::Dlss) => {
+                "NVIDIA's DLSS upscaling and frame generation for RTX cards, from NVIDIA's GitHub and checked by NVIDIA's signature. Nothing uses it yet."
+            }
+            Self::Get(Extra::Fsr) => {
+                "AMD's FSR 3.1 upscaling and frame generation for any card, from AMD's GitHub and checked by AMD's signature and known hashes. Nothing uses it yet."
+            }
+            Self::Get(Extra::D3d12) => {
+                "Microsoft's newer Direct3D 12 runtime, from nuget.org and checked by known hashes and Microsoft's signature. Windows 11 has a current one already."
+            }
         }
     }
 
@@ -130,7 +152,8 @@ impl Row {
     /// so neither its settings nor the presets built on them count, and it
     /// takes neither the textures' setting nor the dark areas' light yet;
     /// it builds pipelines before play from its book of those the game
-    /// made.
+    /// made. A download's row fetches in this build, whether or not anything
+    /// uses its files yet.
     pub(crate) const fn honoured(self) -> bool {
         match self {
             Self::Preset
@@ -143,7 +166,8 @@ impl Row {
             | Self::Output
             | Self::CardMemory
             | Self::Console
-            | Self::Warm => true,
+            | Self::Warm
+            | Self::Get(_) => true,
         }
     }
 }
@@ -227,6 +251,8 @@ pub(crate) struct Here<'a> {
     /// Whether Ravana knows the game's build; taken as known until it is
     /// read.
     pub(crate) known: bool,
+    /// The downloads whose files are here.
+    pub(crate) kept: &'a [Extra],
 }
 
 /// A value as the screen shows it, and a quiet note on the right.
@@ -333,6 +359,16 @@ fn value(row: Row, config: &Config, here: Here<'_>) -> Shown {
                 Shown::new("built while playing", "play can stall")
             }
         }
+        Row::Get(extra) => {
+            if here.kept.contains(&extra) {
+                Shown::new("ready", extra.release())
+            } else {
+                Shown::new(
+                    "not here",
+                    format!("Enter fetches it (about {} MB)", extra.megabytes()),
+                )
+            }
+        }
     }
 }
 
@@ -409,14 +445,14 @@ fn stepped<T: Copy + PartialEq>(choices: &[T], now: T, back: bool) -> Option<T> 
 
 /// Moves `row` of `config` one value on, or back when `back`, where `here`
 /// says; the changes to write, empty when the value stayed, as it does for
-/// a setting this build cannot honour yet.
+/// a setting this build cannot honour yet and for a download.
 pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) -> Vec<Change> {
     if !row.honoured() {
         return Vec::new();
     }
     let graphics = &mut config.graphics;
     let moved = match row {
-        Row::Preset | Row::Upscaling | Row::FrameGeneration => false,
+        Row::Preset | Row::Upscaling | Row::FrameGeneration | Row::Get(_) => false,
         Row::FrameRate => stepped(&FrameRate::ALL, config.frame_rate, back)
             .map(|next| config.frame_rate = next)
             .is_some(),
@@ -471,7 +507,7 @@ pub(crate) fn reset(config: &mut Config) -> Vec<Change> {
     let rows: Vec<Row> = Row::ALL.into_iter().filter(|row| row.honoured()).collect();
     for &row in &rows {
         match row {
-            Row::Preset | Row::Upscaling | Row::FrameGeneration => {}
+            Row::Preset | Row::Upscaling | Row::FrameGeneration | Row::Get(_) => {}
             Row::FrameRate => config.frame_rate = FrameRate::default(),
             Row::Display => config.display = DisplayMode::default(),
             Row::Output => config.output = Output::default(),
@@ -488,12 +524,12 @@ pub(crate) fn reset(config: &mut Config) -> Vec<Change> {
 }
 
 /// The change that stores `row`'s value in `config`: its key taken out at
-/// the default, set otherwise. Neither a preset nor a setting the runtime
-/// does not take yet stores anything here.
+/// the default, set otherwise. A preset, a setting the runtime does not
+/// take yet and a download store nothing here.
 fn writes(row: Row, config: &Config) -> Vec<Change> {
     let graphics = &config.graphics;
     let change = match row {
-        Row::Preset | Row::Upscaling | Row::FrameGeneration => return Vec::new(),
+        Row::Preset | Row::Upscaling | Row::FrameGeneration | Row::Get(_) => return Vec::new(),
         Row::FrameRate => match config.frame_rate {
             FrameRate::Thirty => Change::clear("game", "frame_rate"),
             rate => Change::set("game", "frame_rate", rate.toml()),
@@ -547,6 +583,7 @@ pub(crate) mod tests {
     use ravana_core::{Config, ConfigOverrides, Console, Output};
 
     use super::{Here, NOT_YET, Preset, Row, reset, shown, step, value};
+    use crate::get::Extra;
     use crate::pc::Pc;
 
     /// No change to write.
@@ -580,9 +617,60 @@ pub(crate) mod tests {
         }
     }
 
-    /// `pc` with the build known.
+    /// `pc` with the build known and no download here.
     fn here(pc: &Pc) -> Here<'_> {
-        Here { pc, known: true }
+        Here {
+            pc,
+            known: true,
+            kept: &[],
+        }
+    }
+
+    /// A download reads ready with its release once its files are here,
+    /// and otherwise what Enter fetches and about how much; the arrows
+    /// change nothing on its row, reset passes it by, and it is listed
+    /// under the settings in the order `ravana get` names them.
+    #[test]
+    fn downloads_read_what_is_here() {
+        let pc = laptop();
+        let mut config = config(PathBuf::from("home"));
+        let kept = [Extra::Fsr];
+        let at = Here {
+            kept: &kept,
+            ..here(&pc)
+        };
+        let read = |row| {
+            let read = shown(row, &config, at);
+            (read.value, read.note)
+        };
+        assert_eq!(
+            read(Row::Get(Extra::Dlss)),
+            (
+                String::from("not here"),
+                String::from("Enter fetches it (about 67 MB)")
+            )
+        );
+        assert_eq!(
+            read(Row::Get(Extra::Fsr)),
+            (String::from("ready"), String::from("FidelityFX SDK v2.4.0"))
+        );
+        assert_eq!(
+            read(Row::Get(Extra::D3d12)).1,
+            "Enter fetches it (about 3 MB)"
+        );
+        assert_eq!(
+            Row::ALL[11..],
+            Extra::ALL.map(Row::Get),
+            "the downloads come last"
+        );
+        let before = config.clone();
+        for row in Extra::ALL.map(Row::Get) {
+            assert!(row.honoured());
+            assert_eq!(step(row, &mut config, at, false), NONE, "{row:?}");
+            assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
+        }
+        assert_eq!(config, before);
+        assert_eq!(reset(&mut config).len(), 6);
     }
 
     /// The presets read back from the three settings they set; any other

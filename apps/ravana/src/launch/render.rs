@@ -1,13 +1,14 @@
 //! The launch screen drawn as Ravana's other views are, with the sheet
 //! kit: the title with the game's build and the console, a header of the
-//! card, the display, the game and its saves, then the settings, the saves
-//! page or the log page, what the row chosen does, and the keys, each a
-//! section of the frame. Text wraps rather than being cut and every line is
-//! as wide as the frame, which is as wide as the console allows; a console
-//! too narrow for the frame gets the compact form, and a low one loses the
-//! frame's credits, then the header, then what the row does, before the
-//! rest. The frame takes the console's height too: the page's list grows
-//! by empty rows, so that the keys and the credits sit on its last rows.
+//! card, the display, the game and its saves, then the settings and the
+//! downloads under them, the saves page or the log page, what the row
+//! chosen does, and the keys, each a section of the frame. Text wraps
+//! rather than being cut and every line is as wide as the frame, which is
+//! as wide as the console allows; a console too narrow for the frame gets
+//! the compact form, and a low one loses the frame's credits, then the
+//! header, then what the row does, before the rest. The frame takes the
+//! console's height too: the page's list grows by empty rows, so that the
+//! keys and the credits sit on its last rows.
 
 use std::time::SystemTime;
 
@@ -102,13 +103,14 @@ pub(crate) fn render(
 }
 
 /// The screen as a sheet of `parts`, its text `inner` columns wide, the
-/// page's list, its last block, grown by `spare` empty rows.
+/// page's list, its last block that holds any row, grown by `spare` empty
+/// rows.
 fn sheet(screen: &Screen, parts: Parts, inner: usize, spare: usize) -> Sheet {
     let (words, header, mut blocks) = match screen.page {
         Page::Settings => (
             "ready to play",
             settings_header(screen),
-            vec![setting_rows(screen, parts)],
+            setting_blocks(screen, parts),
         ),
         Page::Saves => (
             "saves",
@@ -132,6 +134,7 @@ fn sheet(screen: &Screen, parts: Parts, inner: usize, spare: usize) -> Sheet {
             },
         ),
     };
+    blocks.retain(|rows| !rows.is_empty());
     if let Some(list) = blocks.last_mut() {
         list.extend(std::iter::repeat_n(Row::text(Vec::new()), spare));
     }
@@ -225,43 +228,55 @@ fn settings_header(screen: &Screen) -> Vec<(&'static str, Vec<Piece>)> {
     ]
 }
 
-/// The settings, or the one chosen alone for [`Parts::Least`]: a mark when
-/// chosen, the name, the value between marks that say it changes when
-/// chosen, and what it comes to quietly on the right; what this build
-/// cannot honour yet is quiet and has no marks.
-fn setting_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
+/// The settings, then the downloads in a block of their own; for
+/// [`Parts::Least`], the row chosen alone in its block and the other block
+/// empty.
+fn setting_blocks(screen: &Screen, parts: Parts) -> Vec<Vec<Row>> {
     let here = screen.here();
-    Setting::ALL
-        .iter()
-        .enumerate()
-        .filter(|&(index, _)| parts != Parts::Least || index == screen.row)
-        .map(|(index, &row)| {
-            let chosen = index == screen.row;
-            let honoured = row.honoured();
-            let shown = model::shown(row, &screen.config, here);
-            let name = format!("{:<NAME$}", row.label());
-            let mut text = vec![if chosen {
-                piece(Tone::Accent, "» ")
-            } else {
-                piece(Tone::Plain, "  ")
-            }];
-            match (chosen, honoured) {
-                (true, true) => {
-                    text.push(piece(Tone::Bold, name));
-                    text.push(piece(Tone::Accent, format!("< {} >", shown.value)));
-                }
-                (false, true) => {
-                    text.push(piece(Tone::Plain, name));
-                    text.push(piece(Tone::Plain, format!("  {}", shown.value)));
-                }
-                (_, false) => {
-                    text.push(piece(Tone::Quiet, name));
-                    text.push(piece(Tone::Quiet, format!("  {}", shown.value)));
-                }
-            }
-            Row::line(text, &shown.note)
-        })
-        .collect()
+    let mut blocks = vec![Vec::new(), Vec::new()];
+    for (index, &row) in Setting::ALL.iter().enumerate() {
+        let chosen = index == screen.row;
+        if parts == Parts::Least && !chosen {
+            continue;
+        }
+        let shown = model::shown(row, &screen.config, here);
+        let block = usize::from(matches!(row, Setting::Get(_)));
+        blocks[block].push(setting_row(row, chosen, &shown));
+    }
+    blocks
+}
+
+/// The row of `row`, which reads as `shown`: a mark when `chosen`, the
+/// name, the value, and what it comes to quietly on the right. A chosen
+/// setting's value sits between marks that say the arrows change it; a
+/// chosen download's is bold, as Enter acts on it and the arrows do not;
+/// what this build cannot honour yet is quiet and has no marks.
+fn setting_row(row: Setting, chosen: bool, shown: &model::Shown) -> Row {
+    let name = format!("{:<NAME$}", row.label());
+    let mut text = vec![if chosen {
+        piece(Tone::Accent, "» ")
+    } else {
+        piece(Tone::Plain, "  ")
+    }];
+    match (chosen, row.honoured(), matches!(row, Setting::Get(_))) {
+        (true, true, false) => {
+            text.push(piece(Tone::Bold, name));
+            text.push(piece(Tone::Accent, format!("< {} >", shown.value)));
+        }
+        (true, true, true) => {
+            text.push(piece(Tone::Bold, name));
+            text.push(piece(Tone::Bold, format!("  {}", shown.value)));
+        }
+        (false, true, _) => {
+            text.push(piece(Tone::Plain, name));
+            text.push(piece(Tone::Plain, format!("  {}", shown.value)));
+        }
+        (_, false, _) => {
+            text.push(piece(Tone::Quiet, name));
+            text.push(piece(Tone::Quiet, format!("  {}", shown.value)));
+        }
+    }
+    Row::line(text, &shown.note)
 }
 
 /// What the row chosen does, or the news when there is any, each line of
@@ -343,7 +358,9 @@ fn abouts(screen: &Screen) -> (String, Vec<String>) {
 }
 
 /// The keys at the foot: those that do the most first, and how to move
-/// quietly on the right.
+/// quietly on the right. On the settings page Enter fetches the download
+/// chosen when its files are not here, and the arrows change no
+/// download.
 fn keys(screen: &Screen) -> Row {
     let key = |name: &str, does: &str, last: bool| {
         [
@@ -361,14 +378,25 @@ fn keys(screen: &Screen) -> Row {
     match screen.page {
         Page::Settings => Row::line(
             [
-                key("Enter", "play", false),
+                key(
+                    "Enter",
+                    if screen.fetches().is_some() {
+                        "fetch"
+                    } else {
+                        "play"
+                    },
+                    false,
+                ),
                 key("Esc", "quit", false),
                 key("S", "saves", false),
                 key("L", "log", false),
                 key("R", "reset", true),
             ]
             .concat(),
-            "arrows choose and change",
+            match Setting::ALL.get(screen.row) {
+                Some(Setting::Get(_)) => "arrows choose",
+                _ => "arrows choose and change",
+            },
         ),
         Page::Saves => Row::line(
             [key("Enter", "do", false), key("Esc", "back", true)].concat(),
@@ -622,6 +650,7 @@ mod tests {
     use ravana_sys::clock::Local;
 
     use super::{Parts, abouts, day_words, log_words, render};
+    use crate::get::Extra;
     use crate::guard::widths;
     use crate::launch::logs::{Count, Log, Logs};
     use crate::launch::tests::screen;
@@ -739,6 +768,10 @@ mod tests {
 │   console             Xbox Series X                                          │
 │   pipelines           built before play                                      │
 ├──────────────────────────────────────────────────────────────────────────────┤
+│   get DLSS            not here                Enter fetches it (about 67 MB) │
+│   get FSR             not here                Enter fetches it (about 83 MB) │
+│   get D3D12           not here                 Enter fetches it (about 3 MB) │
+├──────────────────────────────────────────────────────────────────────────────┤
 │ How often the game makes a frame. It was made for 30; faster rates are       │
 │ untested and can change how it plays.                                        │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -747,29 +780,121 @@ mod tests {
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 ╰──────────────────────────────────────────────────────────────────────────────╯";
 
+    /// The settings page of [`DRAWN`] with DLSS fetched and the row that
+    /// fetches FSR chosen: what FSR is, and Enter fetching it.
+    const FETCHING: &str = "\
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · ready to play                         1.0.2.1 · Xbox Series X │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · 8 GB · driver 591.44          │
+│ display   2560x1600 · 240 Hz                                                 │
+│ game      D:\\Games\\MyDump                                                    │
+│ saves     none yet: the game makes them as it plays                          │
+├──────────────────────────────────────────────────────────────────────────────┤
+│   preset              recommended                      not in this build yet │
+│   upscaling           auto                             not in this build yet │
+│   frame generation    off                              not in this build yet │
+│   frame rate          30 a second                             as the console │
+│   display             fullscreen                                             │
+│   output              auto                        2560x1440 for this display │
+│   textures            auto                             not in this build yet │
+│   card memory         auto                                 8 GB on this card │
+│   dark areas          0.8                              not in this build yet │
+│   console             Xbox Series X                                          │
+│   pipelines           built before play                                      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│   get DLSS            ready                              Streamline v2.14.16 │
+│ » get FSR             not here                Enter fetches it (about 83 MB) │
+│   get D3D12           not here                 Enter fetches it (about 3 MB) │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ AMD's FSR 3.1 upscaling and frame generation for any card, from AMD's GitHub │
+│ and checked by AMD's signature and known hashes. Nothing uses it yet.        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Enter fetch · Esc quit · S saves · L log · R reset             arrows choose │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+╰──────────────────────────────────────────────────────────────────────────────╯";
+
+    /// `screen` with DLSS fetched and the row that fetches `chosen` chosen.
+    fn fetching(mut screen: Screen, chosen: Extra) -> Screen {
+        screen.kept = vec![Extra::Dlss];
+        screen.row = super::Setting::ALL
+            .iter()
+            .position(|row| *row == super::Setting::Get(chosen))
+            .unwrap();
+        screen
+    }
+
     /// The settings page is drawn whole on a console just tall enough for
     /// it: the header, every setting with what it comes to, what this build
-    /// lacks quiet, the one chosen marked, what it does, the keys and the
-    /// credits. On a taller console empty rows follow the settings, as many
-    /// as it has rows more, and the rest is as it was.
+    /// lacks quiet, the one chosen marked, the downloads under them with
+    /// what Enter fetches, what the setting chosen does, the keys and the
+    /// credits. On a taller console empty rows follow the downloads, as
+    /// many as it has rows more, and the rest is as it was.
     #[test]
     fn draws_the_settings_page() {
-        let lines = render(&screen(), 81, 28, &PLAIN);
+        let lines = render(&screen(), 81, 32, &PLAIN);
         assert_eq!(lines.join("\n"), DRAWN);
         let drawn: Vec<&str> = DRAWN.lines().collect();
-        let tall = render(&screen(), 81, 40, &PLAIN);
-        assert_eq!(tall.len(), 39);
-        assert_eq!(tall[..19], drawn[..19]);
+        let tall = render(&screen(), 81, 44, &PLAIN);
+        assert_eq!(tall.len(), 43);
+        assert_eq!(tall[..23], drawn[..23]);
         let empty = format!("│{}│", " ".repeat(78));
-        assert!(tall[19..31].iter().all(|line| *line == empty), "{tall:#?}");
-        assert_eq!(tall[31..], drawn[19..]);
+        assert!(tall[23..35].iter().all(|line| *line == empty), "{tall:#?}");
+        assert_eq!(tall[35..], drawn[23..]);
+    }
+
+    /// With a download's row chosen the page is drawn as [`FETCHING`] has
+    /// it at 80 columns: the download fetched reads ready with its
+    /// release, the one chosen is marked without the marks of a value the
+    /// arrows change, what it is replaces what the setting does, and the
+    /// keys say Enter fetches it and the arrows only choose. On a fetched
+    /// download's row Enter plays again; and once a fetch ends, its news
+    /// takes the place of what the row does.
+    #[test]
+    fn draws_the_downloads() {
+        let chosen = fetching(screen(), Extra::Fsr);
+        assert_eq!(render(&chosen, 81, 32, &PLAIN).join("\n"), FETCHING);
+        let ready = fetching(screen(), Extra::Dlss);
+        let text = render(&ready, 81, 32, &PLAIN).join("\n");
+        assert!(
+            text.contains(
+                "│ » get DLSS            ready                              Streamline v2.14.16 │"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "│ Enter play · Esc quit · S saves · L log · R reset              arrows choose │"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("│ NVIDIA's DLSS upscaling and frame generation"),
+            "{text}"
+        );
+        let mut told = chosen;
+        told.news = Some((
+            ravana_core::panel::Tone::Done,
+            String::from(
+                "DLSS is ready: 8 files kept, each signed by NVIDIA; NVIDIA's licences are saved beside them.",
+            ),
+        ));
+        let lines = render(&told, 81, 32, &PLAIN);
+        assert_eq!(lines.len(), 31, "{lines:#?}");
+        assert!(
+            lines[24].starts_with("│ DLSS is ready: 8 files kept, each signed by NVIDIA;"),
+            "{lines:#?}"
+        );
+        assert!(lines[25].contains("saved beside them."), "{lines:#?}");
     }
 
     /// On a console 160 columns wide and 50 rows high the settings page is
     /// as wide and as tall as the console allows: every line 159 columns,
     /// 49 of them, what each setting comes to and the keys' hint on the
-    /// frame's right edge, the settings followed by empty rows, and the
-    /// keys and the credits on the console's last rows.
+    /// frame's right edge, the settings followed by the downloads and those
+    /// by empty rows, and the keys and the credits on the console's last
+    /// rows.
     #[test]
     fn fills_a_wide_tall_console() {
         let lines = render(&screen(), 160, 50, &PLAIN);
@@ -782,15 +907,50 @@ mod tests {
         ends(1, " 1.0.2.1 · Xbox Series X │");
         ends(13, " 2560x1440 for this display │");
         starts(18, "│   pipelines ");
+        starts(19, "├");
+        starts(20, "│   get DLSS            not here ");
+        ends(22, " Enter fetches it (about 3 MB) │");
         let empty = format!("│{}│", " ".repeat(157));
         assert!(
-            lines[19..42].iter().all(|line| *line == empty),
+            lines[23..42].iter().all(|line| *line == empty),
             "{lines:#?}"
         );
         starts(43, "│ How often the game makes a frame");
         starts(45, "│ Enter play · Esc quit");
         ends(45, " arrows choose and change │");
         ends(47, " Made with ♥ in Sri Lanka │");
+        starts(48, "╰");
+    }
+
+    /// On a console as wide and tall with a download's row chosen, its
+    /// release or what Enter fetches sits on the frame's right edge, what
+    /// it is takes one line, and the keys say Enter fetches it, the arrows'
+    /// hint on the right edge too.
+    #[test]
+    fn draws_the_downloads_wide() {
+        let lines = render(&fetching(screen(), Extra::D3d12), 160, 50, &PLAIN);
+        assert_eq!(lines.len(), 49);
+        for line in &lines {
+            assert_eq!(visible_width(line), 159, "{line}");
+        }
+        let starts = |at: usize, text: &str| assert!(lines[at].starts_with(text), "{}", lines[at]);
+        let ends = |at: usize, text: &str| assert!(lines[at].ends_with(text), "{}", lines[at]);
+        starts(20, "│   get DLSS            ready ");
+        ends(20, " Streamline v2.14.16 │");
+        ends(21, " Enter fetches it (about 83 MB) │");
+        starts(22, "│ » get D3D12           not here ");
+        ends(22, " Enter fetches it (about 3 MB) │");
+        starts(
+            43,
+            "│ Microsoft's newer Direct3D 12 runtime, from nuget.org",
+        );
+        assert!(
+            lines[43].contains(" Windows 11 has a current one already. "),
+            "{}",
+            lines[43]
+        );
+        starts(45, "│ Enter fetch · Esc quit · S saves · L log · R reset ");
+        ends(45, " arrows choose │");
         starts(48, "╰");
     }
 
@@ -810,8 +970,9 @@ mod tests {
     }
 
     /// Every page's lines align, read or still reading the build, the log
-    /// page empty and with each of its logs chosen; and the sources draw
-    /// only glyphs of the rounded set.
+    /// page empty and with each of its logs chosen, the settings page with
+    /// each download's row chosen, fetched or not, and with a fetch's news;
+    /// and the sources draw only glyphs of the rounded set.
     #[test]
     fn lines_align() {
         for page in [Page::Settings, Page::Saves, Page::Log] {
@@ -834,6 +995,17 @@ mod tests {
         for opening in 0..logged.openings().len() {
             logged.opening = opening;
             aligned(&logged);
+        }
+        for extra in Extra::ALL {
+            let mut chosen = fetching(screen(), extra);
+            aligned(&chosen);
+            chosen.news = Some((
+                ravana_core::panel::Tone::Failed,
+                String::from(
+                    "Not fetched: nvngx_dlss.dll is not validly signed by NVIDIA (no valid signature); not kept",
+                ),
+            ));
+            aligned(&chosen);
         }
         for source in [
             include_str!("mod.rs"),
@@ -885,22 +1057,23 @@ mod tests {
 
     /// A console too narrow for a frame gets the compact form, unframed and
     /// clear of its last column, on every page. A framed screen fills every
-    /// row of the console but its last, at every height, on the settings,
-    /// the saves and the log page: a console too low for the whole frame
-    /// loses its credits first, keeping its plain bottom edge, then the
-    /// header, then what the row does, and keeps the settings, the saves
-    /// page's actions or the logs, and the keys, then only the row chosen
-    /// and the keys, cut below the least of them; a taller console grows
-    /// the page's list by empty rows, so that the keys and the frame's end
-    /// sit on its last rows.
+    /// row of the console but its last, at every height, on the settings
+    /// page with a setting or a download chosen, the saves and the log
+    /// page: a console too low for the whole frame loses its credits first,
+    /// keeping its plain bottom edge, then the header, then what the row
+    /// does, and keeps the settings, the saves page's actions or the logs,
+    /// and the keys, then only the row chosen and the keys, cut below the
+    /// least of them; a taller console grows the page's list by empty rows,
+    /// so that the keys and the frame's end sit on its last rows.
     #[test]
     fn fits_the_console() {
         let logged = logged(screen());
         let mut saves = screen();
         saves.page = Page::Saves;
+        let fetching = fetching(screen(), Extra::Fsr);
         let screen = screen();
         for columns in 30..=64 {
-            for line in [&screen, &saves, &logged]
+            for line in [&screen, &fetching, &saves, &logged]
                 .into_iter()
                 .flat_map(|page| render(page, columns, 60, &COLOURED))
             {
@@ -913,6 +1086,16 @@ mod tests {
                 &screen,
                 ["graphics  ", "faster rates", "pipelines", "< 30 a second >"],
                 "Enter play",
+            ),
+            (
+                &fetching,
+                [
+                    "graphics  ",
+                    "Nothing uses it yet",
+                    "pipelines",
+                    "» get FSR             not here",
+                ],
+                "Enter fetch",
             ),
             (
                 &saves,

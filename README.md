@@ -317,7 +317,11 @@ there. The launch screen shows your graphics card, display, game and saves, then
 every setting with what it comes to on your PC. Enter starts the game with the
 settings shown, your last start's or the ones chosen for your PC the first time;
 Esc closes, S opens the saves page and L the log page. Each change is saved to
-`ravana.toml` as you make it. `ravana run` starts the game at once:
+`ravana.toml` as you make it. Under the settings, the rows get DLSS, get FSR
+and get D3D12 say whether each [optional extra](#optional-extras) is here, and
+which release; Enter on one that is not fetches it, on the same panel and with
+the same checks as `ravana get`, and the launch screen comes back saying what
+was kept, or why nothing was. `ravana run` starts the game at once:
 
 ```powershell
 .\ravana.exe                                       # the launch screen
@@ -1013,10 +1017,11 @@ a file with a mistake is not applied, and the keys stay as they were.
 
 ## Optional extras
 
-Ravana fetches each download only when you ask, straight from the company that
-makes it. Nothing uses them yet: they are ready for the DLSS and FSR options
-that are planned. The BCPack tables are different: the game needs them, and
-you import them from a file you have.
+Ravana fetches each download only when you ask, with `ravana get` or from its
+row on the launch screen, straight from the company that makes it. Nothing uses
+them yet: they are ready for the DLSS and FSR options that are planned. The
+BCPack tables are different: the game needs them, and you import them from a
+file you have.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
@@ -1242,12 +1247,12 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Clear, coloured log with a start-up banner, in the window when run from a script
 - [x] Live progress panel for long work: a bar, counts, speed and time left for every stage
 - [x] Single-file build (`cargo xtask dist`)
-- [x] Optional downloads with signature and hash checks (`ravana get`)
+- [x] Optional downloads with signature and hash checks (`ravana get`, or their rows on the launch screen)
 - [ ] Every screen of `ravana.exe` in the live panel's look
   - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get`, `ravana census`, `ravana shaders` and the error screens
   - [x] The warm-up panel, and the run's log view: nothing above the panel, <kbd>L</kbd> switches to every line above a compact panel and back, and a line that repeats shows once with its count
   - [ ] The help (in progress)
-- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, your saves and your logs
+- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the optional downloads, your saves and your logs
 
 **What comes after**
 - [ ] The start screen in full
