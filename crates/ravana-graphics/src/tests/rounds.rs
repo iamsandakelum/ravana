@@ -324,7 +324,7 @@ fn looks_only_at_pages_written_since() {
 }
 
 /// A round reads the written runs in pieces of 8 pages of 64 KiB at most,
-/// each within its run and cut to the mirrored slots.
+/// or 2 in fine jobs, each within its run and cut to the mirrored slots.
 #[test]
 fn reads_runs_in_pieces_of_eight_pages() {
     let page = 64_u64 << 10;
@@ -339,7 +339,12 @@ fn reads_runs_in_pieces_of_eight_pages() {
         (start + 4 * page, start + 21 * page),
     ];
     assert_eq!(
-        pieces(shape, &runs),
+        pieces(shape, &runs, 8),
         vec![(0, 2 * 2048), (4 * 2048, 12 * 2048), (12 * 2048, 20 * 2048),]
     );
+    let fine = pieces(shape, &runs, 2);
+    assert_eq!(fine.len(), 1 + 8);
+    assert_eq!(fine[0], (0, 2 * 2048));
+    assert_eq!(fine[1], (4 * 2048, 6 * 2048));
+    assert_eq!(fine[8], (18 * 2048, 20 * 2048));
 }

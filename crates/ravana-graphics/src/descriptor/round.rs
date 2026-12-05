@@ -24,6 +24,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use ravana_core::switches::{Flag, Rule};
+
 use super::heap::{self, DescriptorHeap};
 use super::helpers;
 use super::pc::{self, PcHeap};
@@ -360,17 +362,30 @@ fn changed_against(first: u32, keys: &[u64], last: &mut [u64]) -> Vec<(u32, u64)
     changed
 }
 
-/// The 64 KiB pages a thread reads and keys at a time.
-const READ_PAGES: u64 = 8;
+/// Whether rounds read and make their records in fine jobs, the spec's
+/// `RAVANA_SYNC_FINE`: on unless 0, so a round of a dozen pages and a few
+/// hundred slots spreads over the round's threads.
+static SYNC_FINE: Flag = Flag::new("RAVANA_SYNC_FINE", Rule::OnUnlessZero);
+
+/// The 64 KiB pages a thread reads and keys at a time: 2 in fine jobs,
+/// else 8.
+fn read_pages() -> u64 {
+    if SYNC_FINE.on() { 2 } else { 8 }
+}
+
+/// The slots a thread makes at a time: 64 in fine jobs, else 256.
+fn make_batch() -> usize {
+    if SYNC_FINE.on() { 64 } else { 256 }
+}
 
 /// The pieces a round reads of the written runs `runs` of `shape`: slot
-/// ranges of 8 pages at most, each within its run.
-pub fn pieces(shape: Shape, runs: &[(u64, u64)]) -> Vec<(u32, u32)> {
+/// ranges of `pages` 64 KiB pages at most, each within its run.
+pub fn pieces(shape: Shape, runs: &[(u64, u64)], pages: u64) -> Vec<(u32, u32)> {
     let mut pieces = Vec::new();
     for &(from, to) in runs {
         let mut at = from;
         while at < to {
-            let end = ((at / NOTE_PAGE + READ_PAGES) * NOTE_PAGE).min(to);
+            let end = ((at / NOTE_PAGE + pages) * NOTE_PAGE).min(to);
             let (first, last) = shape.slots((at, end));
             if first < last {
                 pieces.push((first, last));
@@ -418,13 +433,11 @@ const fn waits_for_a_draw(key: u64) -> bool {
     matches!(key >> 62, 1 | 2)
 }
 
-/// The slots a thread makes at a time.
-const MAKE_BATCH: usize = 256;
-
 /// Makes `slots` of `title` again on `card`, on `host`, not for a draw,
-/// in batches of 256 over the threads kept for rounds and this one.
+/// in batches of [`make_batch`] over the threads kept for rounds and this
+/// one.
 fn make_all(host: &Host, title: &DescriptorHeap, card: &PcHeap, slots: &[u32]) {
-    let batches: Vec<&[u32]> = slots.chunks(MAKE_BATCH).collect();
+    let batches: Vec<&[u32]> = slots.chunks(make_batch()).collect();
     helpers::each(batches.len(), &|batch| {
         for &slot in batches.get(batch).copied().unwrap_or_default() {
             pc::rebuild_slot(host, card, title, slot, false);
@@ -476,7 +489,7 @@ fn round_of(host: &Host, title: &DescriptorHeap, card: &PcHeap, frame: u64) -> b
     for &(from, to) in &runs {
         tell(Told::Pages, (to - from).div_ceil(NOTE_PAGE));
     }
-    let pieces = pieces(shape, &runs);
+    let pieces = pieces(shape, &runs, read_pages());
     let read = read_all(shape, &pieces);
     let mut changed = Vec::new();
     {
