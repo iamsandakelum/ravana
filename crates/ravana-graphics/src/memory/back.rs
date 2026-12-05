@@ -65,6 +65,14 @@ static FETCHED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// second and in all.
 static FETCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Since the last line: blocks landed in through Ravana's own views, and
+/// those the copy that alone landed there was noted up to date with.
+static LANDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Pieces landed through own views and at the game's address, at the last
+/// line, for its differences.
+static LANDINGS_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether what shaders write into write-combined memory stays on the
 /// card, spec 01 3.11: `RAVANA_WC_NO_BACK`, on unless 0.
 static WC_NO_BACK: Flag = Flag::new("RAVANA_WC_NO_BACK", Rule::OnUnlessZero);
@@ -190,6 +198,13 @@ fn speak(_frames: u64, _long: bool) {
     let lists = take(&FETCHES[0]);
     if pieces > 0 {
         tracing::info!(target: "d3d12", pieces, fetched, fetch_lists = lists, fetched_mb = format_args!("{:.1}", megabytes(bytes)), "pieces compared on the card");
+    }
+    let (own, direct) = ravana_watch::merge::counts();
+    let own_pieces = own.saturating_sub(LANDINGS_SEEN[0].swap(own, Ordering::Relaxed));
+    let direct_pieces = direct.saturating_sub(LANDINGS_SEEN[1].swap(direct, Ordering::Relaxed));
+    let (beside, held) = (take(&LANDED[0]), take(&LANDED[1]));
+    if own_pieces + direct_pieces > 0 {
+        tracing::info!(target: "d3d12", own_view = own_pieces, at_the_title = direct_pieces, blocks_beside = beside, blocks_held = held, "pieces landed through Ravana's own views and at the title's address, and blocks landed beside the guards, held by the copy that landed them");
     }
 }
 
@@ -821,7 +836,10 @@ fn merge_snapshot(copy: &Copy, from: u64, before: &[u8], flying: bool) {
 /// Brings the `flagged` parts of pieces, (copy, from, to) offsets, down
 /// from their card sides and merges each into its copy and title memory,
 /// by spec 01 3.13's rules for a fetch behind send `flying` when flights
-/// are on.
+/// are on; what went in through Ravana's own views of the game's pages is
+/// noted in the log together once all are in, and a copy that alone
+/// landed in a block is noted up to date with it, as the spec's landing
+/// leaves it.
 fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Option<u64>) {
     if flagged.is_empty() {
         return;
@@ -854,6 +872,7 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Optio
     for count in &FETCHES {
         count.fetch_add(1, Ordering::Relaxed);
     }
+    let mut landings = ravana_watch::merge::Landings::default();
     for ((copy, ..), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
         let length = usize::try_from(to - from).unwrap_or(0);
         let start = fetch.cpu + usize::try_from(place).unwrap_or(0);
@@ -861,8 +880,29 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Optio
             std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(start), length)
         };
         match flying {
-            Some(behind) => copy.merge_in_flight(from, fetched, behind),
-            None => copy.merge(from, fetched),
+            Some(behind) => copy.merge_in_flight(from, fetched, behind, &mut landings),
+            None => copy.merge(from, fetched, &mut landings),
+        }
+    }
+    hold_landed(flagged, &mut landings);
+}
+
+/// Notes in the log what `landings` put in through Ravana's own views, and
+/// notes each copy of `flagged` that alone landed in a block up to date
+/// with it, counted for the line.
+fn hold_landed(flagged: &[(Arc<Copy>, u64, u64)], landings: &mut ravana_watch::merge::Landings) {
+    let noted = landings.flush(crate::queue::presents());
+    LANDED[0].fetch_add(noted.blocks.len() as u64, Ordering::Relaxed);
+    for (block, before, alone) in noted.blocks {
+        let Some(serial) = alone else {
+            continue;
+        };
+        let held = flagged
+            .iter()
+            .find(|(copy, ..)| copy.serial() == serial)
+            .is_some_and(|(copy, ..)| copy.held_after_landing(block, before, noted.stamp));
+        if held {
+            LANDED[1].fetch_add(1, Ordering::Relaxed);
         }
     }
 }

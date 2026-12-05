@@ -1212,7 +1212,11 @@ fn landings_are_not_sent_again() {
         let _ = copy.take_changes();
         let mut fetched = vec![3_u8; 4096];
         fetched[368..384].fill(7);
-        copy.merge(69_632, &fetched);
+        copy.merge(
+            69_632,
+            &fetched,
+            &mut ravana_watch::merge::Landings::default(),
+        );
         let _ = copy.take_changes();
         assert_eq!(refreshed(&copy), 4096);
         assert_eq!(copy.take_changes(), []);
@@ -1513,7 +1517,8 @@ fn landings_in_flight_leave_out_bytes_not_sent() {
         let mut fetched = vec![3_u8; 8192];
         fetched[100..116].fill(7);
         let behind = crate::memory::card::sends();
-        copy.merge_in_flight(65_536, &fetched, behind);
+        let mut landings = ravana_watch::merge::Landings::default();
+        copy.merge_in_flight(65_536, &fetched, behind, &mut landings);
         assert_eq!(title(65_636, 16), [7; 16]);
         assert_eq!(title(71_632, 16), [5; 16]);
         assert_eq!(copy.held(65_636, 65_652), [7; 16]);
@@ -1526,13 +1531,13 @@ fn landings_in_flight_leave_out_bytes_not_sent() {
         assert_eq!(crate::memory::card::sends(), behind + 1);
         assert!(ravana_sys::safe::write(memory + 65_700, &[8; 4]));
         fetched[100..116].fill(9);
-        copy.merge_in_flight(65_536, &fetched, behind);
+        copy.merge_in_flight(65_536, &fetched, behind, &mut landings);
         assert_eq!(title(65_636, 16), [9; 16]);
         assert_eq!(title(65_700, 4), [8; 4]);
         assert_eq!(title(71_632, 16), [5; 16]);
         fetched[6096..6112].fill(5);
         fetched[6000..6004].fill(6);
-        copy.merge_in_flight(65_536, &fetched, behind + 1);
+        copy.merge_in_flight(65_536, &fetched, behind + 1, &mut landings);
         assert_eq!(title(71_536, 4), [6; 4]);
         assert_eq!(title(71_632, 16), [5; 16]);
         assert_eq!(copy.take_changes(), []);

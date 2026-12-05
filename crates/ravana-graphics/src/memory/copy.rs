@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, Weak};
 
 use ravana_core::switches::{Flag, Rule};
+use ravana_watch::merge::Landings;
 
 use super::card::CardSide;
 use super::factory::Buffer;
@@ -32,6 +33,9 @@ static ECHO_SKIP: Flag = Flag::new("RAVANA_LAND_ECHO", Rule::OnUnlessZero);
 /// Since the last counts line: bytes of landed pages found as the landing
 /// left them, and bytes of landed pages the game changed too.
 static ECHOES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a landing that could not reach some of title memory was said.
+static MISSED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// What the landing-echo takes counted since the last call, the counts
 /// starting again: bytes left as the landing left them, then bytes taken.
@@ -1138,11 +1142,12 @@ impl Copy {
     /// sent yet, or sent later, the card's older bytes are not taken for
     /// shader writes and those runs are left out; elsewhere each byte the
     /// card changed goes into the PC side and title memory, every other
-    /// byte of both left to the refresh. The PC side is read before the
+    /// byte of both left to the refresh, landed as [`Copy::land`] lands
+    /// them, its notes joining `landings`. The PC side is read before the
     /// runs left out are asked, as a refresh marks its runs before it
     /// writes them. Nothing goes back up: the card holds these bytes or a
     /// later flight's.
-    pub fn merge_in_flight(&self, from: u64, fetched: &[u8], behind: u64) {
+    pub fn merge_in_flight(&self, from: u64, fetched: &[u8], behind: u64, landings: &mut Landings) {
         let (Ok(offset), true, Some(card)) = (
             usize::try_from(from),
             self.buffer.cpu != 0,
@@ -1160,7 +1165,7 @@ impl Copy {
         let last = (0..fetched.len()).rev().find(changed).unwrap_or(first);
         let stretch = first..last + 1;
         let low = from + first as u64;
-        let mut taken: Vec<bool> = stretch.clone().map(|index| changed(&index)).collect();
+        let mut taken = vec![true; stretch.len()];
         for (left, right) in card.left_out(low, from + stretch.end as u64, behind) {
             let (Ok(left), Ok(right)) = (usize::try_from(left - low), usize::try_from(right - low))
             else {
@@ -1168,36 +1173,27 @@ impl Copy {
             };
             taken[left..right].fill(false);
         }
-        if !taken.contains(&true) {
-            return;
-        }
-        let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
-        let mut title = vec![0_u8; stretch.len()];
-        if read_landing(title_at, &mut title) {
-            let merged: Vec<u8> = stretch
-                .clone()
-                .zip(&title)
-                .zip(&taken)
-                .map(|((index, &old), &card)| if card { fetched[index] } else { old })
-                .collect();
-            if put_runs(title_at, &merged, &title) {
-                self.note_landed(low, from + stretch.end as u64);
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for (index, _) in stretch.clone().zip(&taken).filter(|&(_, &card)| card) {
+            match parts.last_mut() {
+                Some((_, end)) if *end == index => *end = index + 1,
+                _ => parts.push((index, index + 1)),
             }
         }
-        for (index, _) in stretch.zip(&taken).filter(|&(_, &card)| card) {
-            held[index] = fetched[index];
+        if !parts.is_empty() {
+            self.land(from, fetched, held, &parts, landings);
         }
     }
 
     /// Merges `fetched`, the card side's bytes from offset `from`, into the
     /// copy and title memory: within the first and last byte the card
     /// changed, a byte the card changed is the card's and every other the
-    /// title's in title memory, the runs differing from it put there; the
-    /// PC side takes the card's bytes, which the card holds already, so
-    /// nothing goes back up, spec 03 3.10, and the title's newer bytes
-    /// come with the refresh as any of its writes do. Title memory away is
-    /// read again once a change of mapping under way has ended.
-    pub fn merge(&self, from: u64, fetched: &[u8]) {
+    /// title's in title memory; the PC side takes the card's bytes, which
+    /// the card holds already, so nothing goes back up, spec 03 3.10, and
+    /// the title's newer bytes come with the refresh as any of its writes
+    /// do. Landed as [`Copy::land`] lands them, its notes joining
+    /// `landings`.
+    pub fn merge(&self, from: u64, fetched: &[u8], landings: &mut Landings) {
         let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
             return;
         };
@@ -1208,28 +1204,73 @@ impl Copy {
             return;
         };
         let last = (0..fetched.len()).rev().find(changed).unwrap_or(first);
-        let stretch = first..last + 1;
-        let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
-        let mut title = vec![0_u8; stretch.len()];
-        if read_landing(title_at, &mut title) {
-            let merged: Vec<u8> = stretch
-                .clone()
-                .zip(&title)
-                .map(|(index, &old)| {
-                    if fetched[index] == held[index] {
-                        old
-                    } else {
-                        fetched[index]
-                    }
-                })
-                .collect();
-            if put_runs(title_at, &merged, &title) {
-                self.note_landed(from + first as u64, from + stretch.end as u64);
-            }
+        self.land(from, fetched, held, &[(first, last + 1)], landings);
+    }
+
+    /// Lands `parts` of `fetched`, the card side's bytes from offset `from`
+    /// within one 64 KiB block of title memory, into title memory and into
+    /// `held`, the PC side over the same bytes, as the spec's landing
+    /// does: a byte the card changed goes in, as whole dwords read just
+    /// before they are stored so the title's writes beside them stay, and
+    /// `held` takes the card's bytes even where title memory cannot be
+    /// reached. Through Ravana's own view of the game's pages where there
+    /// is one, the guards left as they are and the write noted in the log
+    /// with the rest of `landings` once the job is done; else at the
+    /// game's address, its guards opened first and the write noted while a
+    /// submission query stands. The pages put in are noted landed for the
+    /// echo take.
+    fn land(
+        &self,
+        from: u64,
+        fetched: &[u8],
+        held: &mut [u8],
+        parts: &[(usize, usize)],
+        landings: &mut Landings,
+    ) {
+        let (Some(&(low, _)), Some(&(_, high))) = (parts.first(), parts.last()) else {
+            return;
+        };
+        let title = usize::try_from(self.start + from).unwrap_or(0);
+        let frame = crate::queue::presents();
+        let landed = ravana_watch::merge::land(
+            title,
+            fetched,
+            held,
+            parts,
+            true,
+            self.serial,
+            frame,
+            landings,
+        );
+        if landed.missing > 0 && !MISSED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", address = format_args!("{title:#x}"), pages = landed.missing, "what shaders wrote could not be put into title memory");
         }
-        for index in stretch {
-            held[index] = fetched[index];
+        if landed.bytes == 0 {
+            return;
         }
+        if !landed.own_view {
+            ravana_watch::ask::our_writes(title + low, high - low);
+        }
+        self.note_landed(from + low as u64, from + high as u64);
+    }
+
+    /// Notes that a landing beside the guards in 64 KiB block `block`,
+    /// noted in the log under `now`, left the copy holding the block, when
+    /// the copy alone landed there: its note of the block is raised to
+    /// `now` if it took the block at or after `before`, the block's stamp
+    /// before the landing, and the block is quiet, as the spec notes such
+    /// a copy up to date; whether it was.
+    pub fn held_after_landing(&self, block: u64, before: u64, now: u64) -> bool {
+        let Some(index) = block
+            .checked_sub(self.start / PAGE)
+            .and_then(|index| usize::try_from(index).ok())
+        else {
+            return false;
+        };
+        let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        notes.taken.get_mut(index).is_some_and(|note| {
+            ravana_watch::guards::up_to_date_after_landing(block, before, now, note)
+        })
     }
 
     /// The buffer shaders bind: the card side's when there is one, else the
