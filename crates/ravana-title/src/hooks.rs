@@ -8,7 +8,7 @@ use crate::identity;
 mod combined;
 mod heap;
 
-pub use combined::WriteCombinedWrites;
+pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 
 /// A function of the game's that Ravana's code takes the place of.
