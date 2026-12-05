@@ -154,6 +154,13 @@ fn count(at: usize, amount: u64) {
     COUNTS[at].fetch_add(amount, Ordering::Relaxed);
 }
 
+/// Whether the heap may be fed at all, `RAVANA_HEAP_FEED`: with 0 the
+/// title-side hooks are not even put in, and the game's heap is copied as
+/// the rest of its memory.
+pub fn wanted() -> bool {
+    HEAP_FEED.on()
+}
+
 /// The title-side hooks are all in: announcements will come.
 pub fn hooked() {
     HOOKED.store(true, Ordering::Relaxed);

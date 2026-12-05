@@ -8,7 +8,10 @@
 //! it is. All or none: every function's start is checked before the first
 //! is written over. The write-back of placed chunks' cache lines, which the
 //! game runs while its windows are one, as they now are, does nothing: the
-//! card reads copies. `RAVANA_STREAM_ARENA=0` leaves the game its own pager.
+//! card reads copies. `RAVANA_STREAM_ARENA=1` turns it on; off by default
+//! until the game's code that reads the pager's pool and copy queue past
+//! the five replaced functions is served too, as with it on combined-21's
+//! game read a null pointer at +0x523885b in its load and stopped.
 
 use std::sync::OnceLock;
 
@@ -17,8 +20,9 @@ use ravana_platform::xmem::pager;
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::ReadBackCalls;
 
-/// `RAVANA_STREAM_ARENA`: `0` leaves the game's streaming pager its own.
-static ARENA: Flag = Flag::new("RAVANA_STREAM_ARENA", Rule::OnUnlessZero);
+/// `RAVANA_STREAM_ARENA`: `1` puts the arena in the place of the game's
+/// streaming pager; anything else leaves the game its own.
+static ARENA: Flag = Flag::new("RAVANA_STREAM_ARENA", Rule::OnlyIfOne);
 
 /// Where the replacements find the game's globals and functions, as
 /// addresses.
@@ -249,7 +253,7 @@ unsafe extern "system" fn read_back(item: *mut u8) -> u64 {
 /// leave the pager half replaced.
 pub(crate) fn install(base: usize, build: Option<&str>) -> Result<(), String> {
     if !ARENA.on() {
-        tracing::info!(target: "xmem", "the game's streaming pager stays its own (RAVANA_STREAM_ARENA=0)");
+        tracing::info!(target: "xmem", "the game's streaming pager stays its own (RAVANA_STREAM_ARENA=1 puts the arena in its place)");
         return Ok(());
     }
     let Some(hooks) = build.and_then(ravana_title::hooks::hooks) else {

@@ -81,3 +81,65 @@ fn copies_take_final_ranges_once_a_generation() {
         ]
     );
 }
+
+/// The title's calls over write-combined memory: a write lock seen open
+/// makes the locked part of its buffer final at its unlock, its last
+/// opener's, and a later write lock ends it; a read lock, a texture, a
+/// buffer on memory it did not allocate, or an unlock whose lock was not
+/// seen makes nothing final; the release of its memory and a fresh
+/// allocation over it end what is final there.
+#[test]
+fn locks_and_unlocks_make_buffers_final() {
+    use super::{Buffer, Lock, buffer_released, created, locked, released, unlocking};
+    let base = BASE + 0x20_0000;
+    ravana_watch::notices::write_combined(base, 0x10_0000);
+    let class = Class::WriteCombined;
+    let buffer = Buffer {
+        flags: 4,
+        memory: base,
+        length: 0x1000,
+    };
+    let lock = |mode, buffer: Buffer| Lock {
+        pointer: buffer.memory,
+        size: 0x1000,
+        mode,
+        buffer: Some(buffer),
+    };
+    locked(lock(2, buffer));
+    unlocking(lock(2, buffer));
+    assert!(in_class(class, base) && in_class(class, base + 0xFFF));
+    locked(lock(1, buffer));
+    assert!(in_class(class, base));
+    locked(lock(2, buffer));
+    assert!(!in_class(class, base));
+    unlocking(lock(2, buffer));
+    released(base, 0);
+    assert!(!in_class(class, base));
+    let other = Buffer {
+        memory: base + 0x2000,
+        ..buffer
+    };
+    unlocking(lock(2, other));
+    assert!(!in_class(class, other.memory));
+    for unfit in [
+        Buffer {
+            flags: 4 | 0x980,
+            ..other
+        },
+        Buffer { flags: 0, ..other },
+        Buffer { flags: 6, ..other },
+    ] {
+        locked(lock(2, unfit));
+        unlocking(lock(2, unfit));
+        assert!(!in_class(class, other.memory));
+    }
+    locked(lock(2, other));
+    unlocking(lock(2, other));
+    assert!(in_class(class, other.memory));
+    created(other);
+    assert!(!in_class(class, other.memory));
+    locked(lock(2, other));
+    unlocking(lock(2, other));
+    buffer_released(Buffer { flags: 0, ..other });
+    assert!(!in_class(class, other.memory));
+}
