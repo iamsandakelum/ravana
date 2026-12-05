@@ -624,6 +624,52 @@ fn read_plain(source: usize, out: &mut [u8]) -> bool {
     whole
 }
 
+/// The 64 KiB blocks of a range of title memory that a read as
+/// [`read_whole`]'s cannot read whole, by why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unread {
+    /// The blocks the range touches.
+    pub blocks: u32,
+    /// Those with no book view where the plain read fails.
+    pub without_book: u32,
+    /// Those whose book views' pages cannot be read whole.
+    pub in_book: u32,
+}
+
+/// The 64 KiB blocks, on 64 KiB boundaries, of title memory `[source,
+/// source + length)` that a read as [`read_whole`]'s cannot read whole:
+/// read again block by block, a block counted once, by its book views
+/// first, for what is told of uploads left out.
+pub fn unread_blocks(source: usize, length: usize) -> Unread {
+    const BLOCK: usize = 64 << 10;
+    let end = source.saturating_add(length);
+    let mut unread = Unread::default();
+    let mut scratch = vec![0_u8; BLOCK];
+    let mut runs = Vec::new();
+    let mut at = source;
+    while at < end {
+        let next = (at / BLOCK + 1).saturating_mul(BLOCK).min(end);
+        runs.clear();
+        ravana_watch::hooks::book_runs(at, next - at, &mut runs);
+        let (mut book, mut plain) = (true, true);
+        let mut done = at;
+        for &(start, stop) in &runs {
+            plain &= read_plain(done, &mut scratch[..start - done]);
+            book &= read_pages(start, &mut scratch[..stop - start]);
+            done = stop;
+        }
+        plain &= read_plain(done, &mut scratch[..next - done]);
+        unread.blocks += 1;
+        if !book {
+            unread.in_book += 1;
+        } else if !plain {
+            unread.without_book += 1;
+        }
+        at = next;
+    }
+    unread
+}
+
 /// Reads title memory at `at` into `into` for a landing, never faulting,
 /// spec 02 3.4: memory away while a change of mapping is under way is read
 /// again once the change has ended, as the runtime maps pages anew there;

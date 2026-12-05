@@ -19,6 +19,7 @@ pub mod release;
 pub mod room;
 pub mod sizes;
 pub mod targets;
+pub mod unread;
 
 /// `D3D12_HEAP_TYPE_DEFAULT`.
 const DEFAULT: i32 = 1;
