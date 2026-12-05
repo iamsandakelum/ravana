@@ -156,6 +156,7 @@ pub(crate) fn compiled() -> Option<windows::Win32::Graphics::Direct3D::ID3DBlob>
     let name = CString::new("compare").ok()?;
     let mut code: *mut c_void = std::ptr::null_mut();
     let mut errors: *mut c_void = std::ptr::null_mut();
+    let turn = ravana_d3d::compiling();
     let result = unsafe {
         compile(
             SOURCE.as_ptr().cast(),
@@ -171,6 +172,7 @@ pub(crate) fn compiled() -> Option<windows::Win32::Graphics::Direct3D::ID3DBlob>
             &raw mut errors,
         )
     };
+    drop(turn);
     if !errors.is_null() {
         drop(unsafe { windows::Win32::Graphics::Direct3D::ID3DBlob::from_raw(errors) });
     }

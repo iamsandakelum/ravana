@@ -4,6 +4,7 @@
 
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D::Fxc::{
@@ -378,8 +379,17 @@ pub(crate) fn serialize_root_signature(
     }
 }
 
+/// The system compiler's turn, which every call of it takes first.
+static COMPILING: Mutex<()> = Mutex::new(());
+
+/// The system compiler's turn: the compiler faults now and then when two
+/// threads compile at once, so a caller of it holds this meanwhile.
+pub fn compiling() -> MutexGuard<'static, ()> {
+    COMPILING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Compiles HLSL with the system compiler, allowing tables of views over
-/// a whole heap.
+/// a whole heap, in the compiler's turn.
 ///
 /// # Errors
 ///
@@ -389,6 +399,7 @@ pub fn compile_hlsl(source: &str, entry: &str, target: &str) -> D3dResult<Vec<u8
     let target = CString::new(target).map_err(|_| D3dError::Range("target"))?;
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
+    let turn = compiling();
     let result = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
@@ -404,6 +415,7 @@ pub fn compile_hlsl(source: &str, entry: &str, target: &str) -> D3dResult<Vec<u8
             Some(&raw mut errors),
         )
     };
+    drop(turn);
     let messages = errors.as_ref().map_or_else(Vec::new, blob_bytes);
     match (result, code) {
         (Ok(()), Some(blob)) => Ok(blob_bytes(&blob)),
