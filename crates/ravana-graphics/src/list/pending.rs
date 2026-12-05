@@ -70,7 +70,7 @@ pub fn tell_counts(frames: u64) {
     let [flushes, spans, known, spread] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    let [parts, compared, unchanged, taken, runs] = memory::copy::take_counts();
+    let [parts, compared, unchanged, taken, runs] = memory::copy::changes_tally();
     if flushes == 0 {
         return;
     }

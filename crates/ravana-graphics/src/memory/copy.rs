@@ -32,7 +32,7 @@ static TAKES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// What the takes counted since the last call, the counts starting again:
 /// parts, then bytes compared, unchanged and taken, then runs.
-pub fn take_counts() -> [u64; 5] {
+pub fn changes_tally() -> [u64; 5] {
     TAKES
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
