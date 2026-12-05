@@ -74,6 +74,13 @@ pub fn count(why: Why) {
     }
 }
 
+/// The calls `why` dropped so far.
+pub fn dropped(why: Why) -> u64 {
+    COUNTS
+        .get(why.index())
+        .map_or(0, |counted| counted.load(Ordering::Relaxed))
+}
+
 /// The calls each why dropped so far, in the order of [`Why`].
 pub fn totals() -> [u64; WHYS] {
     std::array::from_fn(|index| COUNTS[index].load(Ordering::Relaxed))
