@@ -22,6 +22,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use ravana_core::graphics::Upscaling;
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::core::Interface;
 
 /// Why DLSS does not run when its start was never asked for.
 pub const NOT_ASKED: &str = "Streamline was not started";
@@ -68,6 +70,24 @@ pub(crate) fn device_made(device: &windows::Win32::Graphics::Direct3D12::ID3D12D
     if started().is_ok() {
         library::device_made(device);
     }
+}
+
+/// The swap chain to present `chain`'s frames through: while DLSS runs,
+/// Streamline's proxy of it, so its common plugin sees every present,
+/// frees what DLSS let go of and keeps its memory budget; else, or where
+/// Streamline will not make the proxy, said, `chain` itself.
+pub(crate) fn presenting(chain: &IDXGISwapChain3) -> IDXGISwapChain3 {
+    let Some(library) = library::library().filter(|_| library::dlss().is_some()) else {
+        return chain.clone();
+    };
+    let mut raw = chain.as_raw();
+    let code = unsafe { (library.upgrade)(&raw mut raw) };
+    if code != 0 || raw.is_null() || raw == chain.as_raw() {
+        tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline does not see the presents: it made no proxy of the swap chain");
+        return chain.clone();
+    }
+    tracing::info!(target: "d3d12", "presents go through Streamline's proxy of the swap chain, so DLSS's retired memory is freed");
+    unsafe { IDXGISwapChain3::from_raw(raw) }
 }
 
 /// Shuts Streamline down at the game's end, before its devices go.
