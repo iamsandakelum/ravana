@@ -947,6 +947,7 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
                 record: None,
             },
         );
+        crate::output::capture::targets::op(pc.number(), || format!("  groups {x}x{y}x{z}"));
         unsafe { pc.list().Dispatch(x, y, z) };
         true
     };
