@@ -249,6 +249,15 @@ pub fn upload(host: &Host, size: u64) -> Option<Buffer> {
     make_for_lists(host, Kind::Upload, bucket)
 }
 
+/// Lets go of every upload buffer the pool keeps, as the sweep does while
+/// the PC is short of memory: the bytes let go.
+pub fn trim_uploads() -> u64 {
+    let kept = std::mem::take(&mut *POOL.lock().unwrap_or_else(PoisonError::into_inner));
+    let freed: u64 = kept.iter().flatten().map(|buffer| buffer.size).sum();
+    POOLED.fetch_sub(freed, Ordering::Relaxed);
+    freed
+}
+
 /// Gives the upload buffer `buffer`, its list done with it, back to the
 /// pool when it is of a bucket's size and the pool stays within 256 MiB;
 /// else it goes.

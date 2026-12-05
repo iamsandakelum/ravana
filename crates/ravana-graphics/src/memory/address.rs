@@ -301,7 +301,7 @@ fn open(state: &mut State, host: &Host, list: &mut HostList, address: u64) {
             let from = (page * PAGE).max(start);
             let to = ((page + 1) * PAGE).min(end);
             list.refresh(&copy, from, to - from);
-            super::back::declare(&copy, from, to - from);
+            list.declare_written(&copy, from, to - from);
         }
         page += 1;
     }
