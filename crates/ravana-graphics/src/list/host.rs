@@ -227,6 +227,9 @@ pub struct HostList {
     /// The ranges declared since the last title copy, by copy serial and
     /// offsets.
     declaring: HashSet<(u64, u64, u64)>,
+    /// The buffer objects it read while a write lock on them was open, once
+    /// each, whose bytes go up ahead of its submission.
+    open_uses: Vec<Arc<memory::uploaded::Object>>,
     /// The title textures it reads whose uploads are decided at
     /// submission, one for each copy.
     uploads: Vec<Upload>,
@@ -375,6 +378,7 @@ impl HostList {
             refreshing: HashMap::new(),
             declared: Vec::new(),
             declaring: HashSet::new(),
+            open_uses: Vec::new(),
             uploads: Vec::new(),
             kept: Vec::new(),
             pooled: Vec::new(),
@@ -745,6 +749,16 @@ impl HostList {
     /// which the title's statements feed.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
+            if let Some(object) = copy.object()
+                && object.lock_open()
+                && !self
+                    .open_uses
+                    .iter()
+                    .any(|known| Arc::ptr_eq(known, &object))
+            {
+                memory::uploaded::used_open();
+                self.open_uses.push(object);
+            }
             return;
         }
         let end = address.saturating_add(length);
@@ -770,6 +784,9 @@ impl HostList {
     /// where what shaders write stays.
     pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
+            if let Some(object) = copy.object() {
+                object.leave(memory::uploaded::Leave::ShaderWrites);
+            }
             return;
         }
         let Some(declared) = memory::back::declared(copy, address, length) else {
@@ -786,6 +803,11 @@ impl HostList {
     /// The ranges its commands' shaders write.
     pub fn declared(&self) -> &[memory::back::Declared] {
         &self.declared
+    }
+
+    /// The buffer objects it read while a write lock on them was open.
+    pub fn open_uses(&self) -> &[Arc<memory::uploaded::Object>] {
+        &self.open_uses
     }
 
     /// The card address of title `address` in the copy of title memory
@@ -1094,6 +1116,7 @@ impl HostList {
         self.refreshing.clear();
         self.declared.clear();
         self.declaring.clear();
+        self.open_uses.clear();
         self.uploads.clear();
         self.kept.clear();
         self.fills = FillUses::default();

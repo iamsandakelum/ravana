@@ -7,15 +7,17 @@
 
 use std::sync::{PoisonError, RwLock};
 
-/// A reservation: its first byte, the byte past its end and its flags.
-type Reservation = (usize, usize, u64);
+/// A reservation: its first byte, the byte past its end, its flags and
+/// the protection the game asked for.
+type Reservation = (usize, usize, u64, u32);
 
 /// The reservations, in the order they were made.
 static RESERVATIONS: RwLock<Vec<Reservation>> = RwLock::new(Vec::new());
 
-/// Notes the reservation `[at, at + len)` made with `flags`; an empty one
-/// is left out, and one already noted takes the flags.
-pub(crate) fn add(at: usize, len: usize, flags: u64) {
+/// Notes the reservation `[at, at + len)` made with `flags` and the
+/// protection `protect`; an empty one is left out, and one already noted
+/// takes them.
+pub(crate) fn add(at: usize, len: usize, (flags, protect): (u64, u32)) {
     if len == 0 {
         return;
     }
@@ -23,10 +25,10 @@ pub(crate) fn add(at: usize, len: usize, flags: u64) {
     let mut reservations = RESERVATIONS.write().unwrap_or_else(PoisonError::into_inner);
     match reservations
         .iter_mut()
-        .find(|&&mut (start, stop, _)| start == at && stop == end)
+        .find(|&&mut (start, stop, ..)| start == at && stop == end)
     {
-        Some(known) => known.2 = flags,
-        None => reservations.push((at, end, flags)),
+        Some(known) => (known.2, known.3) = (flags, protect),
+        None => reservations.push((at, end, flags, protect)),
     }
 }
 
@@ -38,7 +40,7 @@ pub(crate) fn forget(at: usize, len: usize) {
     RESERVATIONS
         .write()
         .unwrap_or_else(PoisonError::into_inner)
-        .retain(|&(start, stop, _)| {
+        .retain(|&(start, stop, ..)| {
             if len == 0 {
                 start != at
             } else {
@@ -54,8 +56,8 @@ pub fn with_flags(flags: u64) -> Vec<(usize, usize)> {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .filter(|&&(_, _, asked)| asked == flags)
-        .map(|&(start, stop, _)| (start, stop))
+        .filter(|&&(_, _, asked, _)| asked == flags)
+        .map(|&(start, stop, ..)| (start, stop))
         .collect();
     found.sort_unstable();
     let mut runs: Vec<(usize, usize)> = Vec::with_capacity(found.len());
@@ -68,9 +70,22 @@ pub fn with_flags(flags: u64) -> Vec<(usize, usize)> {
     runs
 }
 
+/// The flags and the protection of the smallest reservation holding all of
+/// `[at, at + len)`, when one does.
+pub fn holding(at: usize, len: usize) -> Option<(u64, u32)> {
+    let end = at.saturating_add(len.max(1));
+    RESERVATIONS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|&&(start, stop, ..)| start <= at && end <= stop)
+        .min_by_key(|&&(start, stop, ..)| stop - start)
+        .map(|&(_, _, flags, protect)| (flags, protect))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::with_flags;
+    use super::{holding, with_flags};
     use crate::notices::{freed, reserved};
 
     /// Reservations are found by their flags alone, those that touch
@@ -82,11 +97,13 @@ mod tests {
         let flags = 0x5A0;
         let base = 0x7C_0000_0000;
         let size = 1 << 20;
-        reserved(base, size, flags);
-        reserved(base + size, size, flags);
-        reserved(base + 4 * size, size, flags);
-        reserved(base + 2 * size, size, flags + 1);
-        reserved(base + 6 * size, 0, flags);
+        reserved(base, size, (flags, 4));
+        reserved(base + size, size, (flags, 4));
+        reserved(base + 4 * size, size, (flags, 4));
+        reserved(base + 2 * size, size, (flags + 1, 0x2404));
+        reserved(base + 6 * size, 0, (flags, 4));
+        assert_eq!(holding(base + 2 * size + 8, 16), Some((flags + 1, 0x2404)));
+        assert_eq!(holding(base + 2 * size - 8, 16), None);
         assert_eq!(
             with_flags(flags),
             [(base, base + 2 * size), (base + 4 * size, base + 5 * size)]

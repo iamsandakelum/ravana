@@ -105,11 +105,11 @@ pub fn write_combined(at: usize, len: usize) {
     crate::combined::add(at, len);
 }
 
-/// The game reserved `[at, at + len)` with the XMem flags `flags`, or
-/// split it off a placeholder of its own so: noted for what the flags say
-/// the range is for.
-pub fn reserved(at: usize, len: usize, flags: u64) {
-    crate::reservations::add(at, len, flags);
+/// The game reserved `[at, at + len)` with the XMem flags and the
+/// protection of `asked`, or split it off a placeholder of its own so:
+/// noted for what they say the range is for.
+pub fn reserved(at: usize, len: usize, asked: (u64, u32)) {
+    crate::reservations::add(at, len, asked);
 }
 
 /// The platform allocated or committed `[at, at + len)` for the game: the

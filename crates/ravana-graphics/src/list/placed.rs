@@ -160,6 +160,7 @@ impl Placed {
         ravana_watch::ask::our_writes(to, bytes);
         memory::feed::layer_wrote(to, bytes);
         memory::finals::written(to, bytes, false);
+        memory::uploaded::our_write(to, bytes);
         let mut there = vec![0_u8; bytes];
         (written && ravana_sys::safe::read(to, &mut there) && there == read).then_some(read)
     }
@@ -172,6 +173,7 @@ pub fn copy(list: &mut HostList, to: u64, from: u64, length: u64) {
     if length == 0 {
         return;
     }
+    memory::uploaded::destination(to, length);
     if !place(list, to, from, length) {
         count(Count::Left, 1);
         list.defer_copy(to, from, length);

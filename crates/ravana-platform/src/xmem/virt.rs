@@ -197,7 +197,7 @@ fn told(at: usize, size: usize, protect: u32, flags: u64) {
     if protect & WRITE_COMBINED != 0 {
         notices::write_combined(at, size);
     }
-    notices::reserved(at, size, flags);
+    notices::reserved(at, size, (flags, protect));
 }
 
 /// `XMemVirtualAlloc(base, size, kind, flags, protect)`.
