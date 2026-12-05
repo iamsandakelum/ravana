@@ -63,6 +63,9 @@ const COPY_DEST: u32 = 0x400;
 /// `D3D12_RESOURCE_STATE_COPY_SOURCE`.
 const COPY_SOURCE: u32 = 0x800;
 
+/// The common state, which a buffer is promoted out of on its next use.
+const COMMON: u32 = 0;
+
 /// Buffers given back by submissions that landed.
 static POOL: Mutex<Vec<Buffer>> = Mutex::new(Vec::new());
 
@@ -924,11 +927,11 @@ fn buffer(host: &Host) -> Option<Buffer> {
     kept.or_else(|| factory::make(host, Kind::Unordered, BETWEEN))
 }
 
-/// The states the buffers a list of steps touches are in, by resource,
-/// none for one not touched yet, which takes its first state as it is
-/// used.
+/// The states the buffers a list of steps touches are in, each with the
+/// buffer, none for one not touched yet, which takes its first state as it
+/// is used.
 #[derive(Debug, Default)]
-struct States(Vec<(usize, u32)>);
+struct States(Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>);
 
 impl States {
     /// Moves `resource` to `state` in `list` when it is in another one
@@ -939,14 +942,31 @@ impl States {
         resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
     ) {
-        let key = resource.as_raw().addr();
-        match self.0.iter_mut().find(|(known, _)| *known == key) {
+        match self
+            .0
+            .iter_mut()
+            .find(|(known, _)| known.as_raw() == resource.as_raw())
+        {
             Some((_, now)) if *now != state => {
                 crate::resource::copies::transition(list, resource, *now, state);
                 *now = state;
             }
             Some(_) => {}
-            None => self.0.push((key, state)),
+            None => self.0.push((resource.clone(), state)),
+        }
+    }
+
+    /// Moves every buffer touched back to the common state at the end of
+    /// `list`: the lists it goes in front of, in the same call to the
+    /// queue, then take each in whatever state they use it in, where a
+    /// buffer promoted on its first use would keep that state to the end
+    /// of the call and a shader reading what a copy wrote would find it a
+    /// copy's destination still.
+    fn to_common(&self, list: &ID3D12GraphicsCommandList) {
+        for (resource, state) in &self.0 {
+            if *state != COMMON {
+                crate::resource::copies::transition(list, resource, *state, COMMON);
+            }
         }
     }
 }
@@ -1004,6 +1024,7 @@ fn record(
             }
         }
     }
+    states.to_common(commands);
     if list.close().is_err() {
         list.recycle();
         return None;
