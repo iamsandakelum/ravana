@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
 
-use super::flights::Why;
+use super::flights::{Reached, Why};
 use super::host::{HostList, Noted, Step};
 use super::object::List;
 use super::pending::Phase;
@@ -233,7 +233,11 @@ impl Run {
             drop(calm);
         }
         let reach = self.reach();
-        super::flights::settle(Why::Read, || super::flights::touches(&reach))
+        let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
+        if super::flights::touches(&ranges) {
+            super::flights::note_read(&reach);
+        }
+        super::flights::settle(Why::Read, || super::flights::touches(&ranges))
     }
 
     /// The title memory its lists read or write at submission, or whose
@@ -246,29 +250,35 @@ impl Run {
     /// the submission's question to the write log instead; so are writes
     /// declared into copies with a card side, whose compare on the card
     /// flags only what changed since the compare before it, however many
-    /// flights write the same bytes.
-    fn reach(&self) -> Vec<(u64, u64)> {
+    /// flights write the same bytes. Each range comes with the kind of step
+    /// that reaches it, for the read waits' counts.
+    fn reach(&self) -> Vec<(Reached, (u64, u64))> {
         let mut out = Vec::new();
         for side in &self.sides {
             for step in side.host.steps() {
                 match step {
                     Step::Refresh { .. } => {}
                     Step::Copy { to, from, length } => {
-                        out.push((*to, to + length));
-                        out.push((*from, from + length));
+                        out.push((Reached::Copy, (*to, to + length)));
+                        out.push((Reached::Copy, (*from, from + length)));
                     }
                     Step::Placed(placed) => {
-                        out.push((placed.to, placed.to + placed.length));
-                        out.push((placed.from, placed.from + placed.length));
+                        out.push((Reached::Placed, (placed.to, placed.to + placed.length)));
+                        out.push((Reached::Placed, (placed.from, placed.from + placed.length)));
                     }
-                    Step::Fill { from, length, .. } => out.push((*from, from + length)),
+                    Step::Fill { from, length, .. } => {
+                        out.push((Reached::Fill, (*from, from + length)));
+                    }
                     Step::Expand(expansion) => {
                         let bytes = expansion.rectangles * 3 * expansion.stride;
-                        out.push((expansion.from, expansion.from + bytes as u64));
+                        out.push((
+                            Reached::Expand,
+                            (expansion.from, expansion.from + bytes as u64),
+                        ));
                     }
                 }
             }
-            out.extend(snapshotted_by(&side.host));
+            out.extend(snapshotted_by(&side.host).map(|range| (Reached::Snapshot, range)));
         }
         out
     }
