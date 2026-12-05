@@ -771,7 +771,11 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     }
     drop(gate);
     for stale in crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw) {
-        null_slot(host, pc, stale);
+        let key = pc.built_key(stale);
+        let shown = heap
+            .handle(stale)
+            .and_then(|handle| unsafe { view_at(handle) });
+        null_slot(host, pc, stale, shown.as_ref(), key);
     }
 }
 
@@ -793,16 +797,21 @@ pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> b
     });
 }
 
-/// Makes slot `slot` of `pc` the null of a texture view, its record and
-/// what it held let go, as a slot the heap pass found stale is made,
-/// spec 05 3.18, under the slot's gate.
-pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32) {
+/// Makes slot `slot` of `pc` the null of the kind of `view`, the view its
+/// title slot holds, its record and what it held let go, as a slot the
+/// heap pass found stale or away is made, spec 05 3.18, under the slot's
+/// gate: nothing when the slot was made since from another record than
+/// the one whose built key `key` was when it was found so.
+pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32, view: Option<&TitleView>, key: u64) {
     let device = host.device();
     let Some(staging) = staging_slot(device, pc.kind) else {
         return;
     };
-    null_texture_view(device, staging);
+    null_of(device, staging, view);
     let _gate = pc.gate(slot);
+    if pc.built_key(slot) != key {
+        return;
+    }
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(slot), staging, pc.kind) };
     if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
         built.store(0, Ordering::Release);
@@ -1858,4 +1867,30 @@ fn undescribed(title: &ResourceDescription, format: u32, unordered: bool) -> Opt
 fn sampler_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, words: &[u32; 13]) {
     let description: D3D12_SAMPLER_DESC = unsafe { std::mem::transmute(*words) };
     unsafe { device.CreateSampler(&raw const description, at) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::{make_heap, null_slot};
+    use crate::descriptor::VIEWS;
+
+    /// A slot found stale or away is made null only while its built key is
+    /// still the one it had then: one made since from another record keeps
+    /// its key, and the one found lets it go.
+    #[test]
+    fn nulls_only_the_record_found() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(pc) = make_heap(host, VIEWS, 4) else {
+            return;
+        };
+        pc.built[1].store(7, Ordering::Release);
+        null_slot(host, &pc, 1, None, 9);
+        assert_eq!(pc.built_key(1), 7);
+        null_slot(host, &pc, 1, None, 7);
+        assert_eq!(pc.built_key(1), 0);
+    }
 }
