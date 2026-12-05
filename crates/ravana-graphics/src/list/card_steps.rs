@@ -4,14 +4,15 @@
 //! done by a list of the submission's own, in front of its lists and
 //! behind the flights, where the submission waited for the flights to land
 //! to do them on the processor. The list copies the bytes they read out
-//! of the card side of the copy that holds them into a buffer of its own,
-//! level by level, then from there into the card side of each copy's
-//! destination, and the table slots that read each fill are pointed at its
-//! bytes there. The card sides hold what the processor would have read
-//! after the wait: every flight writing those bytes writes them through
-//! the same copy and runs ahead on the queue, and the title's own bytes
-//! reach them through refreshes the submission asks for, merged under the
-//! flights' writes as any refresh is. A copy's destination is declared
+//! of the buffer shaders bind of the copy that holds them, its card side
+//! or its PC buffer, into a buffer of its own, level by level, then from
+//! there into that buffer of each copy's destination, and the table slots
+//! that read each fill are pointed at its bytes there. Those buffers hold
+//! what the processor would have read after the wait: every flight writing
+//! those bytes writes them through the same copy, the one taken, and runs
+//! ahead on the queue, and the title's own bytes reach them through
+//! refreshes the submission asks for, merged under the flights' writes as
+//! any refresh is. A copy's destination is declared
 //! written, as a shader's write is, so the landing puts it into title
 //! memory and later submissions reading it wait for it or take it on the
 //! card too. A submission is refused, and waits as before, when a texture
@@ -224,8 +225,8 @@ struct Read {
     to: u64,
 }
 
-/// A range of a copy's card side steps read, of a level, and where it goes
-/// in the buffer.
+/// A range of the buffer shaders bind of a copy steps read, of a level,
+/// and where it goes in the buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Place {
     /// The copy, by its place among those read.
@@ -240,8 +241,8 @@ struct Place {
     at: u64,
 }
 
-/// One copy into the buffer: of copy `copy`'s card side, title memory
-/// `[from, from + length)` to offset `at`, at level `level`.
+/// One copy into the buffer: of the buffer shaders bind of copy `copy`,
+/// title memory `[from, from + length)` to offset `at`, at level `level`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Span {
     /// The copy, by its place among those read.
@@ -608,19 +609,20 @@ impl<'a> Holders<'a> {
         }
     }
 
-    /// The copy whose card side holds title memory `[from, to)` once the
-    /// flights and the copies on the card before have run: the one they
-    /// write it through, else one reached, else the one found for it.
+    /// The copy whose buffer shaders bind holds title memory `[from, to)`
+    /// once the flights and the copies on the card before have run: the
+    /// one they write it through, as the spec's holder takes it, else one
+    /// reached, else the one found for it, its card side or its PC buffer.
     ///
     /// # Errors
     ///
     /// Why none does: two copies write it, a value behind a flight does,
-    /// or no copy with a card side holds all of it.
+    /// or no copy holds all of it.
     fn holder(&self, (from, to): (u64, u64)) -> Result<Arc<Copy>, &'static str> {
         let through = self.flights.holder(from, to)?;
         let holds = |copy: &Copy| {
             let (start, length) = copy.range();
-            copy.card().is_some() && start <= from && to <= start + length
+            start <= from && to <= start + length
         };
         let mut mine = self
             .own
@@ -636,23 +638,25 @@ impl<'a> Holders<'a> {
             }
             return holds(first)
                 .then(|| Arc::clone(first))
-                .ok_or("no copy with a card side holds all of it");
+                .ok_or("no copy holds all of it");
         }
-        let fits =
-            |copy: &Copy| through.map_or_else(|| holds(copy), |serial| copy.serial() == serial);
-        let copy = self
-            .reads
+        if let Some(serial) = through {
+            let copy = self
+                .flights
+                .copy(serial)
+                .ok_or("the copy the flights write it through is not known")?;
+            return holds(copy)
+                .then(|| Arc::clone(copy))
+                .ok_or("no copy holds all of it");
+        }
+        self.reads
             .iter()
             .map(|read| &read.copy)
-            .find(|copy| fits(copy))
+            .find(|copy| holds(copy))
             .cloned()
             .or_else(|| crate::memory::table::existing(from, to - from))
             .filter(|copy| holds(copy))
-            .ok_or("no copy with a card side holds all of it")?;
-        match through {
-            Some(serial) if serial != copy.serial() => Err("flights write it through another copy"),
-            _ => Ok(copy),
-        }
+            .ok_or("no copy holds all of it")
     }
 
     /// Notes `copy` reached over `[from, to)` by a step of `side`, its range
@@ -730,10 +734,10 @@ impl States {
 }
 
 /// The list doing `ops` level by level behind every unordered write
-/// before it: of each level, `spans` of `reads`' card sides copied into
-/// `between` first, then each title copy's bytes, at its place of
-/// `places`, copied on into its destination's card side; closed, or none
-/// when no list could be had or it was refused.
+/// before it: of each level, `spans` of the buffers shaders bind of
+/// `reads` copied into `between` first, then each title copy's bytes, at
+/// its place of `places`, copied on into that buffer of its destination;
+/// closed, or none when no list could be had or it was refused.
 fn record(
     host: &Host,
     between: &Buffer,
@@ -749,14 +753,14 @@ fn record(
         states.to(commands, &between.resource, COPY_DEST);
         for span in spans.iter().filter(|span| span.level == level) {
             let copy = &reads.get(span.copy)?.copy;
-            let card = copy.card()?;
-            states.to(commands, &card.card.resource, COPY_SOURCE);
+            let source = copy.shader_buffer();
+            states.to(commands, &source.resource, COPY_SOURCE);
             let offset = span.from - copy.range().0;
             unsafe {
                 commands.CopyBufferRegion(
                     &between.resource,
                     span.at,
-                    &card.card.resource,
+                    &source.resource,
                     offset,
                     span.length,
                 );
@@ -767,13 +771,13 @@ fn record(
             let To::Copy(target, to) = &op.to else {
                 continue;
             };
-            let card = target.card()?;
-            states.to(commands, &card.card.resource, COPY_DEST);
+            let destination = target.shader_buffer();
+            states.to(commands, &destination.resource, COPY_DEST);
             let at = places.get(op.place)?.at;
             let offset = to - target.range().0;
             unsafe {
                 commands.CopyBufferRegion(
-                    &card.card.resource,
+                    &destination.resource,
                     offset,
                     &between.resource,
                     at,

@@ -1602,11 +1602,13 @@ fn landings_in_flight_leave_the_copy_alone() {
 
 /// On the card, spec 01 3.14 with values of our own: game bytes written
 /// into a range a flight may be writing go into the PC side and are
-/// marked for the card side, a dword run taken from the budget, while
-/// those outside it are left to the refresh; the page merged whole is
-/// noted taken, so the range is no longer stale. With no runs left in the
-/// budget the merge asks for the wait and merges nothing, and a copy with
-/// no card side always asks for it.
+/// marked for the card side, while those outside it are left to the
+/// refresh; the page merged whole is noted taken, so the range is no
+/// longer stale. A short dword run, which a send stores as pairs of one
+/// dispatch, is not taken from the budget, as the spec sends these bytes
+/// by whole words; a run past 256 bytes is, and with no runs left the
+/// merge asks for the wait and merges nothing. A copy with no card side
+/// always asks for it.
 #[test]
 fn game_bytes_merge_under_flights_writes() {
     use crate::memory::copy::Unmerged;
@@ -1647,7 +1649,8 @@ fn game_bytes_merge_under_flights_writes() {
             copy.merge_under_writes(base, base + length, &mut budget),
             None
         );
-        assert_eq!(budget, 4095);
+        let pairs = crate::memory::own::pairs_on();
+        assert_eq!(budget, if pairs { 4096 } else { 4095 });
         assert_eq!(copy.held(70_000, 70_016), [5; 16]);
         assert_eq!(copy.held(10_000, 10_004), [3; 4]);
         assert_eq!(copy.take_changes(), [(70_000, 70_016)]);
@@ -1656,7 +1659,7 @@ fn game_bytes_merge_under_flights_writes() {
         drop(reading);
         assert!(!stale, "the merged page is still stale");
         ravana_watch::ask::end_standing();
-        assert!(ravana_sys::safe::write(memory + 80_000, &[7; 4]));
+        assert!(ravana_sys::safe::write(memory + 80_000, &[7; 512]));
         ravana_watch::ask::submission(&range);
         let mut spent = 0;
         let refused = copy.merge_under_writes(base, base + length, &mut spent);
@@ -2169,6 +2172,108 @@ fn title_copies_flights_reach_are_done_on_the_card() {
     }
     drop(copy);
     unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, spec 03's steps on the card take the copy the flights write
+/// through, as the spec's holder does: a fill of bytes a flight still held
+/// on the card behind a fence writes through the copy of an outer buffer
+/// object, where the copy of an inner object is the one found for those
+/// bytes, is copied on the card out of the outer copy behind the flight,
+/// and its submission does not wait. Should it wait, a watchdog signals the
+/// fence after five seconds, so the test fails rather than hangs.
+#[test]
+fn steps_take_the_copy_flights_write_through() {
+    use crate::list::host::HostList;
+    use crate::list::{card_steps, flights};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_FENCE_FLAG_NONE,
+        ID3D12DescriptorHeap, ID3D12Fence,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1D_8000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    assert!(ravana_sys::safe::write(memory, &vec![0x5A; size]));
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let (offset, place, inner_length) = (64_u64 << 10, 0x300_u64, 64_u64 << 10);
+    let (outer_object, inner_object) = (0x5150_00A0_usize, 0x5150_00A1_usize);
+    register(base, length, outer_object);
+    let outer = crate::memory::table::find(host, base, length).unwrap();
+    register(base + offset, inner_length, inner_object);
+    let inner = crate::memory::table::find(host, base + offset, inner_length).unwrap();
+    assert_ne!(outer.serial(), inner.serial());
+    if let (Some(card), Some(_)) = (outer.card(), inner.card()) {
+        flights::force_stage(2);
+        card_steps::force(Some(2));
+        outer.refresh(base, length);
+        inner.refresh(base + offset, inner_length);
+        let description = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        let slots: ID3D12DescriptorHeap =
+            unsafe { host.device().CreateDescriptorHeap(&raw const description) }.unwrap();
+        let slot = unsafe { slots.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let blocker: ID3D12Fence =
+            unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        crate::list::send::wait_sent();
+        unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+        let unblock = Unblock(blocker.clone());
+        let (told, heard) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if heard.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = unsafe { blocker.Signal(1) };
+            }
+        });
+        let mut list = HostList::fresh(host).unwrap();
+        list.declare_written(&outer, base + offset, inner_length);
+        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        submit_alone(host, list);
+        let started = Instant::now();
+        let mut list = HostList::fresh(host).unwrap();
+        let filled = list.fill_for_slot(host, (base + offset + place, 256), (slot, 256));
+        submit_alone(host, list);
+        let took = started.elapsed();
+        let flying = !flights::idle();
+        let made = card_steps::last();
+        let _ = told.send(());
+        let _ = watchdog.join();
+        drop(unblock);
+        flights::drain();
+        card_steps::force(None);
+        flights::force(false);
+        assert!(filled.is_some(), "no scratch for the fill");
+        assert!(
+            took < Duration::from_secs(2),
+            "the fill's submission waited {took:?} for the flight"
+        );
+        assert!(flying, "the flight had landed before the fill's submission");
+        let (between, pointed) = made.expect("the fill was not done on the card");
+        assert_eq!(pointed.len(), 1);
+        let read = read_back(host, &between.resource, pointed[0].1, 256);
+        assert_eq!(read[..16], [0x3C; 16]);
+        assert!(read[16..].iter().all(|&byte| byte == 0x5A), "{read:?}");
+        drop((upload, slots));
+    }
+    drop((outer, inner));
+    unregister(base + offset, inner_object);
+    unregister(base, outer_object);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
