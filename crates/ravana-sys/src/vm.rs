@@ -419,7 +419,7 @@ pub fn map_view(section: HANDLE, address: usize, offset: u64, size: usize) -> Sy
 /// # Errors
 ///
 /// Returns an error when Windows refuses the view.
-pub fn map_read_write(
+pub(crate) fn map_read_write(
     section: HANDLE,
     offset: u64,
     size: usize,
