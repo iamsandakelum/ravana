@@ -122,6 +122,7 @@ pub fn tell_counts(frames: u64) {
     let [unwatched, whole, held, fresh] = memory::copy::taken_tally();
     let [asking, taking, alone, looks] = memory::copy::time_tally();
     let [asked_spans, asked_pages] = memory::copy::asked_tally();
+    let learnt = memory::copy::learnt_tally();
     let [filter, question, guards] = PHASES
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
@@ -132,7 +133,7 @@ pub fn tell_counts(frames: u64) {
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let megabytes =
         |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
-    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), question_alone_ms = millis(alone), looks_ms = millis(looks), asked_spans = per(asked_spans), asked_pages = per(asked_pages), "refreshes per frame, beside their part");
+    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), question_alone_ms = millis(alone), looks_ms = millis(looks), asked_spans = per(asked_spans), asked_pages = per(asked_pages), learnt_views = per(learnt), "refreshes per frame, beside their part");
 }
 
 /// Tells, for a meter second of `frames` frames, what the submissions'

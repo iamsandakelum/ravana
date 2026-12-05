@@ -73,6 +73,16 @@ static TIMES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// 64 KiB pages they planned.
 static ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Since the last counts line: copies that learnt at a refresh that views
+/// show their memory, made thinking otherwise.
+static LEARNT_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+/// The copies that learnt at a refresh that views show their memory, the
+/// count starting again.
+pub fn learnt_tally() -> u64 {
+    LEARNT_VIEWS.swap(0, Ordering::Relaxed)
+}
+
 /// What the refreshes' times hold, the counts starting again: microseconds
 /// asking and planning, taking, the question alone and the looks whether
 /// nothing is new.
@@ -478,8 +488,9 @@ pub struct Copy {
     /// processor writes and the card reads, never the other way.
     combined: bool,
     /// Whether views of sections show its memory, which the guards watch
-    /// and the kernel's write watch refuses, as decided when it was made.
-    on_views: bool,
+    /// and the kernel's write watch refuses: decided when it was made, and
+    /// learnt at a refresh that finds the guards holding its range.
+    on_views: AtomicBool,
     /// Whether its card side takes only the dwords title memory changed:
     /// shaders store into it where nothing declares, spec 01 3.6.
     changes_only: AtomicBool,
@@ -709,13 +720,13 @@ impl Copy {
                 usize::try_from(start).unwrap_or(usize::MAX),
                 usize::try_from(length).unwrap_or(usize::MAX),
             ),
-            on_views: !matches!(
+            on_views: AtomicBool::new(!matches!(
                 ravana_watch::views::coverage(
                     usize::try_from(start).unwrap_or(usize::MAX),
                     usize::try_from(length).unwrap_or(0),
                 ),
                 ravana_watch::views::Coverage::None
-            ),
+            )),
             changes_only: AtomicBool::new(false),
             left: AtomicBool::new(false),
             touched: AtomicBool::new(false),
@@ -1676,6 +1687,7 @@ impl Copy {
             ASKED[0].fetch_add(1, Ordering::Relaxed);
             ASKED[1].fetch_add(to.div_ceil(PAGE) - from / PAGE, Ordering::Relaxed);
             if let Some(now) = asked {
+                self.learn_views(from, to);
                 let (runs, again) = {
                     let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
                     let bounds = (self.start, self.start + self.length);
@@ -1748,10 +1760,28 @@ impl Copy {
         !self.unwatched.load(Ordering::Relaxed)
     }
 
-    /// Whether views of sections show its memory, the guards' to watch,
-    /// as decided when it was made.
-    pub const fn on_views(&self) -> bool {
-        self.on_views
+    /// Whether views of sections show its memory, the guards' to watch:
+    /// as decided when it was made, or as learnt since at a refresh.
+    pub fn on_views(&self) -> bool {
+        self.on_views.load(Ordering::Relaxed)
+    }
+
+    /// Learns, after a question about `[from, to)` the write log answered,
+    /// that the guards hold its range, as the spec's refresh does: from then
+    /// on the submission's batch question to the kernel leaves it out, and
+    /// the guard batch takes it, where each refresh guarded it on the spot
+    /// and the kernel refused the batch it was asked in. Counted the first
+    /// time.
+    fn learn_views(&self, from: u64, to: u64) {
+        if self.on_views() {
+            return;
+        }
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+            return;
+        };
+        if ravana_watch::guards::guarded(from, to) && !self.on_views.swap(true, Ordering::Relaxed) {
+            LEARNT_VIEWS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Whether the write log, held by `reading`, knows that nothing was
