@@ -245,8 +245,8 @@ pub struct PcHeap {
     /// Its scratch slots.
     ring: Mutex<Ring>,
     /// A view heap's stride table, spec 05 3.14.7 and 3.27: a dword per
-    /// slot in upload memory shaders read; none for samplers or when the
-    /// host gave no memory.
+    /// slot in upload memory shaders read, as many as [`stride_bytes`]
+    /// gives; none for samplers or when the host gave no memory.
     strides: Option<Buffer>,
     /// What each slot's view keeps alive while the slot names it, spec 05
     /// 2.8, in shards by slot.
@@ -513,7 +513,7 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         built,
         ring: Mutex::new(Ring::new(sizing.scratch)),
         strides: if views {
-            factory::make(host, Kind::Upload, u64::from(sizing.slots) * 4)
+            factory::make(host, Kind::Upload, stride_bytes(sizing.slots))
         } else {
             None
         },
@@ -522,6 +522,15 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
             .collect(),
         gates: (0..HELD_SHARDS).map(|_| Mutex::new(())).collect(),
     })
+}
+
+/// The bytes of the stride table of a view heap of `slots` slots: a word
+/// for every slot, and for every index the translated programs may read
+/// through the table, which they clamp below 2^21 whatever the heap, so
+/// a read past a capped heap's slots stays inside the table rather than
+/// past its end, where the card's root views check nothing.
+pub(crate) fn stride_bytes(slots: u32) -> u64 {
+    u64::from(slots.max(ravana_programs::emit::binding::STRIDES_DWORDS)) * 4
 }
 
 /// The integer formats of buffer views shaders read with their bits as
