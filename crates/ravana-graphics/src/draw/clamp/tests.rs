@@ -75,7 +75,7 @@ fn ran(host: &Host, list: &mut HostList) {
 /// copied, the records past the count written empty over what the scratch
 /// held, and the count written after the last record there may be. Each
 /// clamp tells its trail at its mark's place, the mark cut to the trail's
-/// 4,096 places, the mark, the title's count, the count kept, the most
+/// 65,536 places, the mark, the title's count, the count kept, the most
 /// records and the first record as asked and as kept, and nothing else.
 #[test]
 fn clamps_dispatches_by_their_count() {
@@ -106,14 +106,14 @@ fn clamps_dispatches_by_their_count() {
                 offset: 64,
                 count: Some((count.gpu, 0)),
                 ahead: false,
-                trail: Some((trail.gpu, 4097 + u32::try_from(mark).unwrap())),
+                trail: Some((trail.gpu, 65_537 + u32::try_from(mark).unwrap())),
             };
             assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         }
         ran(&host, &mut list);
         let told = words(&trail, 48);
-        assert_eq!(told[16..26], [4097, 3, 3, 4096, 3, 2, 1, 3, 2, 1]);
-        assert_eq!(told[32..42], [4098, 2, 2, 4096, 3, 2, 1, 3, 2, 1]);
+        assert_eq!(told[16..26], [65_537, 3, 3, 4096, 3, 2, 1, 3, 2, 1]);
+        assert_eq!(told[32..42], [65_538, 2, 2, 4096, 3, 2, 1, 3, 2, 1]);
         assert!(told[..16].iter().all(|&word| word == u32::MAX));
         let made = words(&first, 24);
         assert_eq!(made[..6], [3, 2, 1, 7, 8, 9]);
