@@ -54,6 +54,11 @@ pub const READ_ONLY: u32 = 1 << 31;
 /// The first page given a place: pages below 4 GiB never are.
 const LOWEST_PAGE: u64 = 0x1_0000;
 
+/// The directory's last page, never given a place: programs read pages
+/// past the directory there, so its entry stays empty and they read
+/// zeros.
+const LAST_PAGE: u64 = ENTRIES - 1;
+
 /// What a program prepared from a root view reads: 64 KiB.
 const READ_REACH: u64 = 64 << 10;
 
@@ -233,10 +238,11 @@ fn number(state: &mut State, copy: &Arc<Copy>) -> Option<u32> {
 /// Gives page `page` a place, spec 02 3.7.3 at its plainest: the copy of
 /// the buffer object holding it, or else the window around it, numbered,
 /// with read-only entries written for every whole page of the copy that
-/// has none. The copy; none below 4 GiB, past the directory, for memory
-/// that is not committed, or once every number is taken.
+/// has none. The copy; none below 4 GiB, at the directory's last page or
+/// past it, for memory that is not title memory, or once every number is
+/// taken.
 fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
-    if !(LOWEST_PAGE..ENTRIES).contains(&page) {
+    if !(LOWEST_PAGE..LAST_PAGE).contains(&page) {
         return None;
     }
     let known = entry(state, page) & !READ_ONLY;
@@ -247,7 +253,7 @@ fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
             .cloned();
     }
     let address = page * PAGE;
-    if !ravana_sys::vm::readable(usize::try_from(address).ok()?, usize::try_from(PAGE).ok()?) {
+    if !title_memory(usize::try_from(address).ok()?, usize::try_from(PAGE).ok()?) {
         return None;
     }
     let copy = super::table::find(host, address, PAGE)?;
@@ -259,7 +265,7 @@ fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
     let (start, length) = copy.range();
     let first = start.div_ceil(PAGE);
     let end = (start + length) / PAGE;
-    for whole in first.max(LOWEST_PAGE)..end.min(ENTRIES) {
+    for whole in first.max(LOWEST_PAGE)..end.min(LAST_PAGE) {
         if entry(state, whole) == 0 {
             let offset = u32::try_from(whole * PAGE - start).unwrap_or(0);
             write_entry(state, whole, value, offset);
@@ -273,6 +279,15 @@ fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
         write_entry(state, page, value, offset);
     }
     Some(copy)
+}
+
+/// Whether `[at, at + len)` is committed title memory the write log
+/// watches: a pointer a program reads by address, or a constant taken for
+/// one, may name anything, and only the title's own memory is given a
+/// place; Ravana's memory and the rest read as zeros.
+fn title_memory(at: usize, len: usize) -> bool {
+    ravana_sys::vm::readable(at, len)
+        && ravana_watch::ask::query(at, at.saturating_add(len), true, &mut Vec::new()).is_some()
 }
 
 /// The bit `copy`'s entries carry: none for a window or a title buffer's
@@ -328,7 +343,7 @@ fn unlock(state: &State, copy: &Copy) {
         return;
     };
     let (from, length) = copy.range();
-    for whole in from.div_ceil(PAGE).max(LOWEST_PAGE)..((from + length) / PAGE).min(ENTRIES) {
+    for whole in from.div_ceil(PAGE).max(LOWEST_PAGE)..((from + length) / PAGE).min(LAST_PAGE) {
         if entry(state, whole) & !READ_ONLY == number + 1 {
             let offset = u32::try_from(whole * PAGE - from).unwrap_or(0);
             write_entry(state, whole, number + 1, offset);
@@ -573,7 +588,27 @@ pub fn entry_at(page: u64) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::to_place;
+    use super::{title_memory, to_place};
+
+    /// Only committed memory the write log watches is title memory: a
+    /// write-watched page is, the same page committed without the watch is
+    /// not, nor is memory only reserved.
+    #[test]
+    fn title_memory_is_watched_and_committed() {
+        let page = 64 << 10;
+        let make = |kind: u32| {
+            ravana_sys::vm::allocate(None, page, kind, 0x04, ravana_sys::vm::Placement::ANYWHERE)
+                .unwrap()
+        };
+        let watched = make(0x20_3000);
+        let plain = make(0x3000);
+        let reserved = make(0x2000);
+        let found = [watched, plain, reserved].map(|at| title_memory(at, page));
+        for at in [watched, plain, reserved] {
+            unsafe { ravana_sys::vm::free(at, 0, 0x8000) }.unwrap();
+        }
+        assert_eq!(found, [true, false, false]);
+    }
 
     /// Spec 02 3.7.6's bounds on faults, with pages of our own: of 300
     /// pages none placed, 128 go on in a frame; with 2,000 placed before
