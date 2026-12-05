@@ -275,6 +275,11 @@ fn note_many(copies: &[(u64, u64, u64)]) -> bool {
     true
 }
 
+/// The line test's source lookup: nothing shown anywhere.
+fn no_sources(_from: u64, bytes: u64, out: &mut Vec<u64>) {
+    out.extend((0..bytes.div_ceil(0x1_0000)).map(|_| 0));
+}
+
 /// Whether the line test's mappers were given `destination`.
 fn mapped(destination: u64) -> bool {
     MAPPED
@@ -299,6 +304,7 @@ fn map_for(queue: *mut c_void, destination: u64) {
     let mappers = Mappers {
         one: note_one,
         many: note_many,
+        sources: no_sources,
     };
     let pool = 0x0003_0000_0000;
     let result = unsafe { pages::copy_on(queue, Some(&mappers), 1, &raw const batch, pool, 1) };
