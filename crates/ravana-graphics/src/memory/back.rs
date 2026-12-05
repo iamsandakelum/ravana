@@ -12,7 +12,12 @@
 //! each is merged: bytes the card changed are the card's, every other
 //! byte the title's, the PC side takes them all, the runs that differ from
 //! title memory are put there, and the stretch goes up again with the
-//! next send.
+//! next send. With flights a landing's fetched pieces are cut where 64 KiB
+//! blocks of title memory end, put in order of their blocks, those of one
+//! block in the order given, and merged in jobs of about 256 KiB that end
+//! where a block ends, on the relay and its landing helpers, as the spec
+//! lands, `RAVANA_LAND`; a block is one job's alone, so the pieces two
+//! copies hold of the same title memory still go in in order.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -29,6 +34,29 @@ use super::pieces;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::output::costs::{self, Cost, Part};
+
+/// Whether a landing's fetched pieces are merged in jobs on the landing
+/// helpers: `RAVANA_LAND`, on unless 0.
+static LAND: Flag = Flag::new("RAVANA_LAND", Rule::OnUnlessZero);
+
+/// The unit pieces are landed in: 64 KiB of title memory, a block of the
+/// guards.
+const LAND_BLOCK: u64 = 64 << 10;
+
+/// About this many bytes to a landing job.
+const LAND_JOB: u64 = 256 << 10;
+
+/// Landing jobs since the meter last spoke.
+static LAND_JOBS: AtomicU64 = AtomicU64::new(0);
+
+/// A part of a fetched piece to land: its place among the flagged
+/// pieces, its first byte and its end as offsets in its copy, and where
+/// its bytes lie in the fetch.
+pub type LandPart = (usize, u64, u64, u64);
+
+/// A fetched piece as a landing orders it: its copy's first title
+/// address, and its first byte and its end as offsets in the copy.
+pub type Spot = (u64, u64, u64);
 
 /// The bytes of the results area: one word per piece compared.
 const RESULTS: u64 = 1 << 20;
@@ -207,8 +235,9 @@ fn speak(_frames: u64, _long: bool) {
     }
     let (pieces, fetched, bytes) = (take(&CARD_PIECES), take(&FETCHED), take(&FETCHED_BYTES));
     let lists = take(&FETCHES[0]);
+    let jobs = take(&LAND_JOBS);
     if pieces > 0 {
-        tracing::info!(target: "d3d12", pieces, fetched, fetch_lists = lists, fetched_mb = format_args!("{:.1}", megabytes(bytes)), "pieces compared on the card");
+        tracing::info!(target: "d3d12", pieces, fetched, fetch_lists = lists, fetched_mb = format_args!("{:.1}", megabytes(bytes)), land_jobs = jobs, "pieces compared on the card");
     }
     let (own, direct) = ravana_watch::merge::counts();
     let own_pieces = own.saturating_sub(LANDINGS_SEEN[0].swap(own, Ordering::Relaxed));
@@ -1110,6 +1139,10 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Optio
     for count in &FETCHES {
         count.fetch_add(1, Ordering::Relaxed);
     }
+    if LAND.on() {
+        land_in_jobs(flagged, &places, fetch.cpu, flying);
+        return;
+    }
     let mut landings = ravana_watch::merge::Landings::default();
     for ((copy, ..), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
         let length = usize::try_from(to - from).unwrap_or(0);
@@ -1117,6 +1150,117 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Optio
         let fetched = unsafe {
             std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(start), length)
         };
+        match flying {
+            Some(behind) => copy.merge_in_flight(from, fetched, behind, &mut landings),
+            None => copy.merge(from, fetched, &mut landings),
+        }
+    }
+    hold_landed(flagged, &mut landings);
+}
+
+/// Merges `flagged`, fetched at `places` of the fetch memory at `cpu`, in
+/// landing jobs on the relay and its helpers, by spec 01 3.13's rules for
+/// a fetch behind send `flying` when flights are on, and returns once all
+/// are in.
+fn land_in_jobs(
+    flagged: &[(Arc<Copy>, u64, u64)],
+    places: &[u64],
+    cpu: usize,
+    flying: Option<u64>,
+) {
+    let spots: Vec<Spot> = flagged
+        .iter()
+        .map(|(copy, from, to)| (copy.range().0, *from, *to))
+        .collect();
+    let parts = landing_order(&spots, places);
+    let jobs = landing_jobs(&spots, &parts);
+    LAND_JOBS.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+    if jobs.len() < 2 {
+        land_parts(flagged, &parts, cpu, flying);
+        return;
+    }
+    let shared = Arc::new((flagged.to_vec(), parts));
+    let work = jobs
+        .into_iter()
+        .map(|range| {
+            let shared = Arc::clone(&shared);
+            Box::new(move || {
+                let (flagged, parts) = &*shared;
+                if let Some(parts) = parts.get(range) {
+                    land_parts(flagged, parts, cpu, flying);
+                }
+            }) as super::wide::Job
+        })
+        .collect();
+    super::wide::run_landing(work);
+}
+
+/// The parts of the pieces `spots`, fetched at `places`, cut where 64 KiB
+/// blocks of title memory end, in landing order: by the block each lies
+/// in, those of one block in the order given.
+pub fn landing_order(spots: &[Spot], places: &[u64]) -> Vec<LandPart> {
+    let mut parts = Vec::new();
+    for (index, (&(start, from, to), &place)) in spots.iter().zip(places).enumerate() {
+        let mut at = from;
+        while at < to {
+            let end = (((start + at) / LAND_BLOCK + 1) * LAND_BLOCK - start).min(to);
+            parts.push((index, at, end, place + (at - from)));
+            at = end;
+        }
+    }
+    parts.sort_by_key(|&(index, at, ..)| block_of(spots, index, at));
+    parts
+}
+
+/// The 64 KiB block of title memory offset `at` of piece `index` of
+/// `spots` lies in.
+fn block_of(spots: &[Spot], index: usize, at: u64) -> u64 {
+    spots
+        .get(index)
+        .map_or(0, |&(start, ..)| (start + at) / LAND_BLOCK)
+}
+
+/// `parts` of the pieces `spots` in landing order as jobs: runs of about
+/// 256 KiB that end where a block ends.
+pub fn landing_jobs(spots: &[Spot], parts: &[LandPart]) -> Vec<std::ops::Range<usize>> {
+    let mut jobs = Vec::new();
+    let (mut first, mut bytes) = (0, 0_u64);
+    let mut last_block = None;
+    for (index, &(piece, from, to, _)) in parts.iter().enumerate() {
+        let block = block_of(spots, piece, from);
+        if bytes >= LAND_JOB && last_block != Some(block) {
+            jobs.push(first..index);
+            (first, bytes) = (index, 0);
+        }
+        bytes += to - from;
+        last_block = Some(block);
+    }
+    if first < parts.len() {
+        jobs.push(first..parts.len());
+    }
+    jobs
+}
+
+/// Lands `parts` of `flagged`, fetched into the memory at `cpu`, one job
+/// of a landing: each merged by spec 01 3.13's rules for a fetch behind
+/// send `flying` when flights are on, what went in through Ravana's own
+/// views noted at the job's end.
+fn land_parts(
+    flagged: &[(Arc<Copy>, u64, u64)],
+    parts: &[LandPart],
+    cpu: usize,
+    flying: Option<u64>,
+) {
+    let mut landings = ravana_watch::merge::Landings::default();
+    for &(index, from, to, place) in parts {
+        let Some((copy, ..)) = flagged.get(index) else {
+            continue;
+        };
+        let (Ok(length), Ok(place)) = (usize::try_from(to - from), usize::try_from(place)) else {
+            continue;
+        };
+        let start = std::ptr::with_exposed_provenance::<u8>(cpu + place);
+        let fetched = unsafe { std::slice::from_raw_parts(start, length) };
         match flying {
             Some(behind) => copy.merge_in_flight(from, fetched, behind, &mut landings),
             None => copy.merge(from, fetched, &mut landings),

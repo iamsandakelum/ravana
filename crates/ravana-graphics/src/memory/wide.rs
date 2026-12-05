@@ -5,7 +5,10 @@
 //! take them, and the giving thread takes jobs as well until none is
 //! left, then waits for the last to end; fewer than two run at once on
 //! the giving thread. While a submission is prepared, hot mode keeps idle
-//! helpers awake a little while after their last job.
+//! helpers awake a little while after their last job. The relay lands
+//! flights on helpers of its own, as the spec keeps threads for landing,
+//! so a landing never queues behind a submission's work nor it behind a
+//! landing.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -19,6 +22,11 @@ use ravana_core::switches::Number;
 /// How many helpers to keep: `RAVANA_WIDE_THREADS`, 1 to 32, else three
 /// eighths of the logical processors, 2 to 8.
 static THREADS: Number = Number::new("RAVANA_WIDE_THREADS");
+
+/// How many threads land flights, the relay's own counted:
+/// `RAVANA_LAND_THREADS`, 1 to 16, else a quarter of the logical
+/// processors, 1 to 4.
+static LAND_THREADS: Number = Number::new("RAVANA_LAND_THREADS");
 
 /// Microseconds a helper looks for jobs awake before it sleeps, and the
 /// giving thread for the last job's end: `RAVANA_WIDE_SPIN`, 0 by default.
@@ -64,12 +72,29 @@ struct Helpers {
 /// The helpers, started at the first use.
 static HELPERS: OnceLock<Helpers> = OnceLock::new();
 
+/// The helpers landing flights beside the relay, started at the first
+/// use.
+static LANDERS: OnceLock<Helpers> = OnceLock::new();
+
 /// How many helpers to keep.
 fn count() -> usize {
     helpers_for(
         THREADS.get(),
         std::thread::available_parallelism().ok().map(usize::from),
     )
+}
+
+/// How many threads `asked` for land flights, or without it on a PC of
+/// `processors` logical processors, `None` where Windows does not say: a
+/// quarter of them, 1 to 4, the relay's own counted.
+pub fn landers_for(asked: Option<i64>, processors: Option<usize>) -> usize {
+    asked
+        .and_then(|asked| usize::try_from(asked.clamp(1, 16)).ok())
+        .unwrap_or_else(|| {
+            processors
+                .map_or(2, |processors| processors / 4)
+                .clamp(1, 4)
+        })
 }
 
 /// How many helpers `asked` for gives, 1 to 32, or without it a PC of
@@ -177,8 +202,24 @@ fn wait_awake(most: u64, ready: impl Fn() -> bool) {
 
 /// The helpers, made and started at the first call.
 fn helpers() -> &'static Helpers {
+    started(&HELPERS, count(), "ravana-helper")
+}
+
+/// The landing helpers, made and started at the first call: one fewer
+/// than the threads that land, as the relay lands too.
+fn landers() -> &'static Helpers {
+    let threads = landers_for(
+        LAND_THREADS.get(),
+        std::thread::available_parallelism().ok().map(usize::from),
+    );
+    started(&LANDERS, threads - 1, "ravana-land")
+}
+
+/// The helpers `kept` holds, made with `count` threads named after
+/// `name` and started at the first call.
+fn started(kept: &'static OnceLock<Helpers>, count: usize, name: &str) -> &'static Helpers {
     let mut fresh = false;
-    let helpers = HELPERS.get_or_init(|| {
+    let helpers = kept.get_or_init(|| {
         fresh = true;
         Helpers {
             queue: Mutex::new(VecDeque::new()),
@@ -187,18 +228,14 @@ fn helpers() -> &'static Helpers {
             holders: AtomicUsize::new(0),
             busy: AtomicU64::new(0),
             epoch: Instant::now(),
-            count: count(),
+            count,
         }
     });
     if fresh {
         for index in 0..helpers.count {
             let started = std::thread::Builder::new()
-                .name(format!("ravana-helper-{index}"))
-                .spawn(move || {
-                    if let Some(helpers) = HELPERS.get() {
-                        helpers.serve();
-                    }
-                });
+                .name(format!("{name}-{index}"))
+                .spawn(move || helpers.serve());
             if let Err(error) = started {
                 tracing::warn!(target: "d3d12", %error, "a helper thread could not be started");
             }
@@ -225,13 +262,24 @@ impl Drop for Done {
 /// Runs `jobs` on the helpers and this thread, spec 01 3.20, and returns
 /// once every one has ended.
 pub fn run(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    run_on(helpers(), jobs);
+}
+
+/// Runs `jobs` of a landing on the landing helpers and this thread, the
+/// relay's, and returns once every one has ended.
+pub fn run_landing(jobs: Vec<Job>) {
+    run_on(landers(), jobs);
+}
+
+/// Runs `jobs` on `helpers` and this thread, and returns once every one
+/// has ended.
+fn run_on(helpers: &'static Helpers, jobs: Vec<Job>) {
+    if jobs.len() < 2 || helpers.count == 0 {
         for job in jobs {
             job();
         }
         return;
     }
-    let helpers = helpers();
     let countdown = Arc::new((Mutex::new(jobs.len()), Condvar::new()));
     let wake = (jobs.len() - 1).min(helpers.count);
     {
@@ -335,7 +383,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{Job, each, helpers_for, hot, in_chunks, run};
+    use super::{Job, each, helpers_for, hot, in_chunks, landers_for, run, run_landing};
 
     /// Spec 01 case 20 with counts of our own: every job runs once, and
     /// the runner returns only once all have.
@@ -391,5 +439,37 @@ mod tests {
         assert_eq!(helpers_for(None, Some(12)), 4);
         assert_eq!(helpers_for(None, Some(3)), 2);
         assert_eq!(helpers_for(None, None), 4);
+    }
+
+    /// The threads that land, the relay's own counted: as asked, 1 to 16;
+    /// else a quarter of the logical processors, 1 to 4, and 2 where
+    /// Windows does not say.
+    #[test]
+    fn landers_by_processors() {
+        assert_eq!(landers_for(Some(0), Some(32)), 1);
+        assert_eq!(landers_for(Some(40), None), 16);
+        assert_eq!(landers_for(None, Some(32)), 4);
+        assert_eq!(landers_for(None, Some(8)), 2);
+        assert_eq!(landers_for(None, Some(2)), 1);
+        assert_eq!(landers_for(None, None), 2);
+    }
+
+    /// A landing's jobs each run once on the landing helpers and the
+    /// giving thread, and the runner returns only once all have.
+    #[test]
+    fn every_landing_job_runs_once() {
+        for count in [0_usize, 1, 5, 64] {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let jobs = (0..count)
+                .map(|_| {
+                    let ran = Arc::clone(&ran);
+                    Box::new(move || {
+                        ran.fetch_add(1, Ordering::Relaxed);
+                    }) as Job
+                })
+                .collect();
+            run_landing(jobs);
+            assert_eq!(ran.load(Ordering::Relaxed), count);
+        }
     }
 }
