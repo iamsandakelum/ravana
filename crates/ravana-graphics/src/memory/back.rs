@@ -76,6 +76,33 @@ static WC_NO_BACK_MIN_KB: Number = Number::new("RAVANA_WC_NO_BACK_MIN_KB");
 /// The least size of such a copy when the switch is unset.
 const WC_NO_BACK_LEAST: u64 = 1 << 20;
 
+/// Whether a copy whose shaders' writes stay on the card keeps stores from
+/// then on: `RAVANA_WC_KEEP_STORES=1`; off, its refreshes take whole runs.
+static WC_KEEP_STORES: Flag = Flag::new("RAVANA_WC_KEEP_STORES", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, that copies whose writes
+    /// stay on the card keep stores, whatever the switch says.
+    static KEEP_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Has copies whose writes stay on the card keep stores for the calling
+/// test's thread, whatever the switch says; false goes back to it.
+#[cfg(test)]
+pub fn force_keep_stores(on: bool) {
+    KEEP_FORCED.set(on);
+}
+
+/// Whether copies whose shaders' writes stay on the card keep stores.
+fn keeps_left_stores() -> bool {
+    #[cfg(test)]
+    if KEEP_FORCED.get() {
+        return true;
+    }
+    WC_KEEP_STORES.on()
+}
+
 /// Bytes declared written in write-combined memory and left on the card
 /// since the last line.
 static LEFT_ON_CARD: AtomicU64 = AtomicU64::new(0);
@@ -177,13 +204,20 @@ pub fn left_total() -> u64 {
 
 /// `[address, address + length)` of `copy` declared written by shaders, as
 /// offsets; none for a range outside the copy, and none for a copy whose
-/// shaders' writes stay on the card, its bytes counted as left there. The
-/// copy keeps it pending only once the submission that runs it declares
-/// it, after its refreshes (`before`). Either way the copy is noted as one
-/// shaders write.
+/// shaders' writes stay on the card, its bytes counted as left there. With
+/// `RAVANA_WC_KEEP_STORES=1` such a copy keeps stores from then on: what
+/// its shaders wrote is in its card side alone, title memory and the PC
+/// side holding older bytes, so a refresh may send up only the dwords
+/// title memory changed, where a whole run taken from title memory put
+/// those older bytes over the shaders'. The copy keeps it pending only
+/// once the submission that runs it declares it, after its refreshes
+/// (`before`). Either way the copy is noted as one shaders write.
 pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared> {
     copy.note_written();
     if left_on_card(copy) {
+        if keeps_left_stores() {
+            copy.keep_left();
+        }
         let (start, size) = copy.range();
         let from = address.max(start);
         let to = address.saturating_add(length).min(start + size);

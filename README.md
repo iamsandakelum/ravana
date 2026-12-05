@@ -466,7 +466,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p"
 display = "fullscreen"            # or "windowed"
-frame_rate = 30                   # or 40, 60, "unlimited"
+frame_rate = 30                   # or 40, 60, 90, 120, "unlimited"
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
@@ -541,7 +541,7 @@ setting in `ravana.toml` that does the same thing.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_WINDOWED` | `1` | off: full screen | Starts the game in a window fitted to the screen at the game's shape; <kbd>Alt</kbd>+<kbd>Enter</kbd> still switches. The launcher sets it for `display = "windowed"` in `[game]` |
-| `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. The launcher sets it from the file |
+| `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. With `frame_rate = "unlimited"` frames take the variable refresh where the display has one in use, and otherwise go out at once and tear, so nothing holds them to the refresh; `off` still waits for each refresh. The launcher sets it from the file |
 | `RAVANA_VRR_DRIVER` | `0` | on | `0` leaves the driver unasked whether variable refresh is on for a display, NVIDIA's through its driver interface, so that the measure of the display's refreshes alone judges it |
 | `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: not at all, the game's own wholly on the shader cores, node tests too, or on the card's ray-tracing hardware, through DXR 1.1. The launcher sets it from the file, and the runtime takes it as each way lands |
 | `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else `game` | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file, and the runtime takes it once DLSS and FSR run |
@@ -607,7 +607,7 @@ setting in `ravana.toml` that does the same thing.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `RAVANA_FRAME_INTERVAL_MS` | milliseconds, 0 to 1000, fractions allowed | the game's own; `frame_rate` in `[game]` sets 25 for 40, 16.667 for 60 and 0 for `"unlimited"` | The time between frames, the game's own frame-rate reads changed to match. The game measures time itself, so a shorter interval raises the frame rate without speeding the game up; `0` waits for nothing |
+| `RAVANA_FRAME_INTERVAL_MS` | milliseconds, 0 to 1000, fractions allowed | the game's own; `frame_rate` in `[game]` sets 25 for 40, 16.667 for 60, 11.111 for 90, 8.333 for 120 and 0 for `"unlimited"` | The time between frames, the game's own frame-rate reads changed to match. The game measures time itself, so a shorter interval raises the frame rate without speeding the game up; `0` waits for nothing |
 | `RAVANA_FRAME_INTERVAL_US` | microseconds, 1000 to 1000000 | unset | The same interval in microseconds, used only when `RAVANA_FRAME_INTERVAL_MS` is unset. It paces frames but leaves the game's frame-rate reads alone |
 | `RAVANA_TITLE_FPS` | a rate, 0 to 1000, or `off` | 1000 divided by the interval | The rate the game's frame-rate reads are given under `RAVANA_FRAME_INTERVAL_MS`; `off` leaves them alone |
 | `RAVANA_LATE_WAITS` | `1` | off | A frame wait whose tick has already passed sleeps to the next tick instead of ending at once. For strict pacing tests |
@@ -763,6 +763,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_FULL_CARD_PASS` | `0` | on | While there is no room for more texture copies, the texture pass holds back the textures it turns away, until there is room or for 16 to 256 frames, fewer the longer since its last run, and stops after 1,024 of them. `0` leaves them due and stops after 256 |
 | `RAVANA_UPLOAD_STAGE_MB` | MiB, 1 or more | by the card memory texture copies are kept under: 96 up to 6 GiB, 192 up to 12 GiB or when unknown, 256 under 20 GiB, 384 from 20 GiB; 128 at most with 32 GiB of memory or less | How much texture data one window, a frame or 33 ms at most, stages for upload while the game presents frames. Its first upload always goes; the rest wait for the next submission. While no frames come, everything due is staged at once |
 | `RAVANA_WC_NO_BACK` | `0` | on | `0` brings back what shaders write into write-combined memory, which the game's processor writes and its card reads and never the other way; by default those writes stay on the card |
+| `RAVANA_WC_KEEP_STORES` | `1` | off | Copies of the game's write-combined memory whose shader writes stay on the card send up only the bytes the game changed, so a refresh no longer puts older bytes over what shaders wrote there |
 | `RAVANA_WC_NO_BACK_MIN_KB` | KiB | 1024 | The least size of a copy of write-combined memory whose shaders' writes stay on the card |
 | `RAVANA_EXACT_POOL_MB` | MiB, `0` for none | 320, or 256 with limited RAM | The most memory kept for reuse by the pool of exact copies of buffer views; the sweep trims it, and drains it while the PC is short of memory. `0` keeps no pool |
 | `RAVANA_UPLOAD_STAGE_MS` | milliseconds, 1 or more | 8 | How long staging texture uploads may take in one window |
