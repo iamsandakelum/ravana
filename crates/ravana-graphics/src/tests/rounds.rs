@@ -18,6 +18,7 @@ use crate::draw::backlog::{Backlog, Shadow};
 use crate::draw::heap_pass;
 use crate::draw::stamps::{Stamps, Switches};
 use crate::object::{Object, S_OK};
+use crate::resource::copies::{Ask, copy_of};
 
 /// A heap of `kind` with `count` slots and `flags`, at the placement
 /// address and size when they are given: the result and the heap.
@@ -221,12 +222,14 @@ fn waits_four_frames_for_a_draw() {
     assert_eq!(seen.take_waited(40), Vec::<u32>::new());
 }
 
-/// On the card: of two view records the title copies as bytes into a
-/// placed view heap, the one in a slot no table read is made by the round
-/// and the one in a slot a draw read through a table is left to the draw;
-/// a new record copied over a made slot a draw reads through a table is
-/// left too, the slot showing what it was made from until the draw makes
-/// it from the new record.
+/// On the card, with the textures' copies made as a draw's first use makes
+/// them: of two view records the title copies as bytes into a placed view
+/// heap, the one in a slot no table read is made by the round and the one
+/// in a slot a draw read through a table is left to the draw; a new record
+/// copied over a made slot a draw reads through a table is left too, the
+/// slot showing what it was made from until the draw makes it from the new
+/// record. Each slot is stamped before its record is copied, so a round
+/// run aside in between finds it a table's too.
 #[test]
 fn rounds_leave_draws_tables() {
     let _turn = super::host::CARD
@@ -266,20 +269,25 @@ fn rounds_leave_draws_tables() {
             32,
         );
     };
+    let copies: Vec<_> = textures
+        .iter()
+        .filter_map(|&(_, texture)| unsafe { copy_of(texture.expose_provenance(), Ask::Make) })
+        .collect();
+    assert_eq!(copies.len(), 2);
     copy(sources[0], 5);
     round(host);
     assert_eq!(card.built_key(5), keys[0]);
-    copy(sources[0], 6);
     heap_pass::table_slot(title, 6, true);
+    copy(sources[0], 6);
     round(host);
     assert!(!card.shows(6));
-    copy(sources[1], 5);
     heap_pass::table_slot(title, 5, true);
+    copy(sources[1], 5);
     round(host);
     assert_eq!(card.built_key(5), keys[0]);
     rebuild_slot(host, &card, title, 5, true);
     assert_eq!(card.built_key(5), keys[1]);
-    drop(card);
+    drop((card, copies));
     assert_eq!((release(scratch), release(placed)), (0, 0));
     for (texture_memory, texture) in textures {
         assert_eq!(release(texture), 0);
