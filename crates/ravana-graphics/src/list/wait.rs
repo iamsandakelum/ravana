@@ -44,6 +44,41 @@ pub const fn compares(value: u64, compare: u32, reference: u64) -> bool {
 }
 
 impl ValueWait {
+    /// Whether the writes `values`, done in order once their lists have
+    /// run, leave the wait's place holding a value that meets it, as the
+    /// last of them over the place decides: true when it writes the place
+    /// exactly, at least as wide, a value that meets the wait; false when
+    /// it writes anything else there; none when none writes there.
+    pub fn left_by(&self, values: &[crate::list::host::Deferred]) -> Option<bool> {
+        let width = if self.wide { 8 } else { 4 };
+        let place = (self.address, self.address.saturating_add(width));
+        let span = |write: &crate::list::host::Deferred| {
+            let from = u64::try_from(write.address).unwrap_or(u64::MAX);
+            (
+                from,
+                from.saturating_add(u64::try_from(write.bytes).unwrap_or(0)),
+            )
+        };
+        let last = values.iter().rev().find(|write| {
+            let (from, to) = span(write);
+            from < place.1 && place.0 < to
+        })?;
+        let (from, to) = span(last);
+        let low = |value: u64| {
+            if self.wide {
+                value
+            } else {
+                value & u64::from(u32::MAX)
+            }
+        };
+        let exact = from == place.0 && to >= place.1;
+        Some(matches!(
+            last.written,
+            crate::queue::values::Written::Plain(value)
+                if exact && compares(low(value), self.compare, low(self.reference))
+        ))
+    }
+
     /// Whether memory meets the wait now, or the flights in the air will
     /// once they have landed, spec 03 3.9: a queue standing at it then goes
     /// on, its work going to the card behind the flight that meets it.
@@ -77,3 +112,6 @@ impl ValueWait {
         value.is_none_or(|value| compares(value, self.compare, reference))
     }
 }
+
+#[cfg(test)]
+mod tests;

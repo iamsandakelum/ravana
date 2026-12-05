@@ -2615,3 +2615,192 @@ fn ranges_stay_pending_while_declared() {
     unregister(start, object);
     drop(title);
 }
+
+/// What a submission [`writing_run`] makes holds until it has landed: the
+/// exact copy it writes, its upload buffer and the bytes it writes.
+struct Writing {
+    /// The exact copy.
+    _exact: std::sync::Arc<crate::memory::copy::Copy>,
+    /// The upload buffer the bytes come from.
+    _upload: crate::memory::factory::Buffer,
+    /// The bytes.
+    values: Vec<u8>,
+}
+
+/// A submission on `host` of one list writing 64 bytes made from `seed` at
+/// `address` of title memory, through the exact copy an unordered view
+/// placed in slot `slot` of `heap` shows there, with what it holds.
+fn writing_run(
+    host: &crate::host::Host,
+    heap: &crate::descriptor::heap::DescriptorHeap,
+    slot: u32,
+    address: u64,
+    seed: u8,
+) -> (crate::list::handoff::Run, Writing) {
+    use crate::descriptor::pc::{buffer_source, readable};
+    use crate::descriptor::write::placed_unordered;
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use crate::memory::factory::{self, Kind};
+    let words: [u32; 10] = [2, 1, 0, 0, 4, 0, 0, 0, 0, 0];
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    resource[4] = 64;
+    let mut view = [0_u32; 16];
+    view[..10].copy_from_slice(&words);
+    view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(address >> 32).unwrap();
+    let at = heap.handle(slot).unwrap();
+    unsafe {
+        placed_unordered(
+            std::ptr::null_mut(),
+            &raw const resource,
+            &raw const view,
+            at,
+        );
+    }
+    let mut list = HostList::fresh(host).unwrap();
+    readable(host, &mut list, heap, slot, true);
+    let (exact, _) = buffer_source(host, address, 64, &words, true).unwrap();
+    let upload = factory::make(host, Kind::Upload, 256).unwrap();
+    let values: Vec<u8> = (0..64_u8)
+        .map(|at| at.wrapping_mul(5).wrapping_add(seed))
+        .collect();
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { into.copy_from_nonoverlapping(values.as_ptr(), 64) };
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&exact.buffer().resource, 0, &upload.resource, 0, 64);
+    }
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    let writing = Writing {
+        _exact: exact,
+        _upload: upload,
+        values,
+    };
+    (run, writing)
+}
+
+/// On the card, spec 03's joined parts with flights on for this thread:
+/// two submissions writing the same 64 bytes of title memory through one
+/// exact copy, the second joined behind the first and beginning second in
+/// the order, run as one in two calls; once landed the title holds the
+/// second's bytes, as its writes ran after the first's.
+#[test]
+fn joined_parts_run_in_their_order() {
+    use crate::descriptor::heap::DescriptorHeap;
+    use crate::list::flights;
+    use crate::object::Object;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    let mut memory = vec![0x33_u8; 64 << 10];
+    let base = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0081_usize;
+    register(base, 64 << 10, object);
+    let views = super::levels::view_heap(4);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let (mut first, written_first) = writing_run(host, state, 0, base + 24, 7);
+    let (second, written_second) = writing_run(host, state, 0, base + 24, 11);
+    let begins = first.join(second);
+    first.run_parts(host, &[begins]);
+    flights::drain();
+    flights::force(false);
+    assert_eq!(begins, 1);
+    assert_ne!(written_first.values, written_second.values);
+    assert_eq!(&memory[24..88], &written_second.values[..]);
+    assert_eq!((memory[23], memory[88]), (0x33, 0x33));
+    drop((written_first, written_second));
+    unregister(base, object);
+    super::levels::release(views);
+    drop(memory);
+}
+
+/// On the card, spec 03's joined parts with values of our own: a
+/// submission joins the one before it unless what it reads at submission
+/// is declared written by that one's shaders or written by a value behind
+/// its lists, or it does a title copy on the processor; a wait between
+/// them is met behind the first by the last value its lists write over
+/// its place, never where its shaders write, and elsewhere as memory
+/// holds.
+#[test]
+fn what_joins_the_submission_before() {
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::{Deferred, HostList};
+    use crate::list::wait::ValueWait;
+    use crate::queue::values::Written;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let title = vec![0_u8; 64 << 10];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0082_usize;
+    register(start, 64 << 10, object);
+    let copy = crate::memory::table::find(host, start, 64 << 10).unwrap();
+    let alone = |list: HostList| Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    let mut ahead = HostList::fresh(host).unwrap();
+    ahead.declare_written(&copy, start + 0x1000, 0x100);
+    ahead.defer(Deferred {
+        address: usize::try_from(start + 0x2000).unwrap(),
+        bytes: 8,
+        written: Written::Plain(5),
+    });
+    assert!(ahead.close().is_ok());
+    let ahead = alone(ahead);
+    let reading = |from: u64| {
+        let mut list = HostList::fresh(host).unwrap();
+        assert!(list.fill(host, from, 64).is_some());
+        assert!(list.close().is_ok());
+        alone(list)
+    };
+    let mut copying = HostList::fresh(host).unwrap();
+    copying.defer_copy(start + 0x5000, start + 0x6000, 64);
+    assert!(copying.close().is_ok());
+    let nexts = [
+        reading(start + 0x1040),
+        reading(start + 0x2000),
+        reading(start + 0x4000),
+        alone(copying),
+    ];
+    let joins = nexts.map(|next| ahead.joins(&next));
+    let equal = |address: u64, reference: u64| ValueWait {
+        address,
+        compare: 3,
+        reference,
+        wide: true,
+    };
+    let waits = [
+        equal(start + 0x2000, 5),
+        equal(start + 0x2000, 6),
+        equal(start + 0x1000, 0),
+        equal(start + 0x3000, 0),
+    ];
+    let met = waits.map(|wait| ahead.meets_behind(&wait));
+    drop((ahead, copy));
+    unregister(start, object);
+    drop(title);
+    assert_eq!(joins, [false, false, true, false]);
+    assert_eq!(met, [true, false, false, true]);
+}
