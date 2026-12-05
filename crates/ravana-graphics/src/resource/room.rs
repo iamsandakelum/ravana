@@ -15,7 +15,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use ravana_core::switches::Number;
+use ravana_core::console::Console;
+use ravana_core::switches::{Flag, Number, Rule};
 
 use super::copies;
 use crate::host::Host;
@@ -66,21 +67,47 @@ impl Account {
 
     /// Whether anything more fits: under the line, or no line known.
     pub fn has_room(&self) -> bool {
+        self.has_room_keeping(0)
+    }
+
+    /// Whether anything more fits with `kept` bytes kept aside: under the
+    /// line, or no line known.
+    pub fn has_room_keeping(&self, kept: u64) -> bool {
         let line = self.line();
-        line == 0 || self.in_use() < line
+        line == 0 || self.in_use().saturating_add(kept) < line
     }
 
     /// Takes `bytes` for a copy when they fit under the line, or with no
     /// line known: whether they were taken.
     pub fn take(&self, bytes: u64) -> bool {
+        self.take_keeping(bytes, 0)
+    }
+
+    /// Takes `bytes` for a copy when they fit under the line with `kept`
+    /// bytes kept aside, or with no line known: whether they were taken.
+    pub fn take_keeping(&self, bytes: u64, kept: u64) -> bool {
         let line = self.line();
-        let used = self.used.load(Ordering::Relaxed);
+        let used = self.used.load(Ordering::Relaxed).saturating_add(kept);
         self.since
             .try_update(Ordering::AcqRel, Ordering::Relaxed, |since| {
                 let after = since.saturating_add(bytes);
                 (line == 0 || used.saturating_add(after) <= line).then_some(after)
             })
             .is_ok()
+    }
+
+    /// Gives back `bytes` taken since the last reading.
+    pub fn give_back(&self, bytes: u64) {
+        let _ = self
+            .since
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |since| {
+                Some(since.saturating_sub(bytes))
+            });
+    }
+
+    /// The bytes copies took since the last reading.
+    pub fn taken_since(&self) -> u64 {
+        self.since.load(Ordering::Relaxed)
     }
 
     /// Counts `bytes` a copy took that is made whatever the room.
@@ -98,13 +125,178 @@ static PC: Account = Account::new();
 /// Whether the PC was short of memory at the last sweep.
 static SHORT: AtomicBool = AtomicBool::new(false);
 
+/// The most room kept for render targets, in MiB:
+/// `RAVANA_CARD_ROOM_FOR_TARGETS_MB`, at most 8,192, 0 for none; else
+/// 3,072 for a Series X and 1,536 for a Series S.
+static ROOM_FOR_TARGETS: Number = Number::new("RAVANA_CARD_ROOM_FOR_TARGETS_MB");
+
+/// Milliseconds render targets stand still before their room is given
+/// up: `RAVANA_CARD_ROOM_FOR_TARGETS_SETTLE_MS`, 20,000; 0 keeps it for
+/// the run.
+static TARGETS_SETTLE: Number = Number::new("RAVANA_CARD_ROOM_FOR_TARGETS_SETTLE_MS");
+
+/// Whether a card whose use comes within 256 MiB of its budget has no room
+/// for copies of game-filled textures, whatever its line:
+/// `RAVANA_ROOM_REAL`, on unless 0.
+static ROOM_REAL: Flag = Flag::new("RAVANA_ROOM_REAL", Rule::OnUnlessZero);
+
+/// How near its budget the card's use may come while it has room.
+const NEAR_BUDGET: u64 = 256 << 20;
+
+/// What render targets must grow or fall by to count: 64 MiB.
+const TARGETS_STEP: u64 = 64 << 20;
+
+/// The most of the floor of game-filled copies: 2 GiB.
+const MOST_FLOOR: u64 = 2 << 30;
+
+/// The card's budget at the last sweep; 0 for none known.
+static BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of copies of game-filled textures on the card at the last
+/// sweep.
+static FILLED: AtomicU64 = AtomicU64::new(0);
+
+/// The room kept at the last sweep for buffer copies not made yet, then
+/// for render targets.
+static ROOM_KEPT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The render targets' record: their bytes as recorded, and when they last
+/// grew a step, in milliseconds.
+static TARGETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Times the card's use was found near its budget with room under its
+/// line.
+static NEAR: AtomicU64 = AtomicU64::new(0);
+
 /// Takes in what a sweep read: the card's use and line, the use and line
 /// of the PC's memory the card reads (lines of 0 for none known), and
-/// whether the PC is short of memory.
+/// whether the PC is short of memory. The card's budget, its game-filled
+/// copies and the room kept are forgotten until [`keep`] gives them.
 pub fn read(card: (u64, u64), pc: (u64, u64), short: bool) {
     CARD.read(card.0, card.1);
     PC.read(pc.0, pc.1);
     SHORT.store(short, Ordering::Relaxed);
+    BUDGET.store(0, Ordering::Relaxed);
+    FILLED.store(0, Ordering::Relaxed);
+    for kept in &ROOM_KEPT {
+        kept.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Takes in, after a reading, the card's `budget`, the bytes of copies of
+/// game-filled textures on it, `filled`, and the room kept for buffer
+/// copies and for render targets not made yet, spec 07 3.13.
+pub fn keep(budget: u64, filled: u64, buffers: u64, targets: u64) {
+    BUDGET.store(budget, Ordering::Relaxed);
+    FILLED.store(filled, Ordering::Relaxed);
+    ROOM_KEPT[0].store(buffers, Ordering::Relaxed);
+    ROOM_KEPT[1].store(targets, Ordering::Relaxed);
+}
+
+/// The room kept for buffer copies and render targets not made yet, as
+/// the last sweep found it.
+fn kept() -> u64 {
+    ROOM_KEPT[0]
+        .load(Ordering::Relaxed)
+        .saturating_add(ROOM_KEPT[1].load(Ordering::Relaxed))
+}
+
+/// The floor under which copies of game-filled textures have room on a
+/// card of `budget` bytes whatever its use, spec 07 3.13: a quarter of the
+/// budget, at most 2 GiB; none with no budget known.
+pub const fn floor(budget: u64) -> u64 {
+    let quarter = budget / 4;
+    if quarter < MOST_FLOOR {
+        quarter
+    } else {
+        MOST_FLOOR
+    }
+}
+
+/// The render targets' record after a reading of `targets` bytes at `now`
+/// milliseconds, from `record` bytes that last grew at `grew`, spec 07
+/// 3.13: growth of a step records them and starts the clock again; a fall
+/// of a step lowers the record alone, so that growing back counts.
+pub const fn targets_after(record: u64, grew: u64, targets: u64, now: u64) -> (u64, u64) {
+    let grown = targets >= record.saturating_add(TARGETS_STEP);
+    let fallen = targets.saturating_add(TARGETS_STEP) <= record;
+    match (grown, fallen) {
+        (true, _) => (targets, now),
+        (false, true) => (targets, grew),
+        (false, false) => (record, grew),
+    }
+}
+
+/// The room kept of `most` bytes for render targets holding `targets`
+/// bytes that have not grown for `still` milliseconds, spec 07 3.13: what
+/// they do not hold yet; none once they hold half of it and have stood
+/// still for `settle` milliseconds, which 0 never reaches.
+pub const fn targets_kept(most: u64, targets: u64, still: u64, settle: u64) -> u64 {
+    if settle != 0 && still >= settle && targets >= most / 2 {
+        0
+    } else {
+        most.saturating_sub(targets)
+    }
+}
+
+/// The most room kept for render targets, in bytes.
+fn most_for_targets() -> u64 {
+    let profile = match crate::console() {
+        Console::SeriesX => 3_072,
+        Console::SeriesS => 1_536,
+    };
+    let mib = ROOM_FOR_TARGETS
+        .get()
+        .map_or(profile, |asked| asked.clamp(0, 8_192));
+    u64::try_from(mib).unwrap_or(0) << 20
+}
+
+/// The room to keep for render targets of `targets` bytes at `now`
+/// milliseconds, their record moved on.
+fn targets_room(targets: u64, now: u64) -> u64 {
+    let (record, grew) = targets_after(
+        TARGETS[0].load(Ordering::Relaxed),
+        TARGETS[1].load(Ordering::Relaxed),
+        targets,
+        now,
+    );
+    TARGETS[0].store(record, Ordering::Relaxed);
+    TARGETS[1].store(grew, Ordering::Relaxed);
+    let settle = u64::try_from(TARGETS_SETTLE.or(20_000)).unwrap_or(0);
+    targets_kept(
+        most_for_targets(),
+        targets,
+        now.saturating_sub(grew),
+        settle,
+    )
+}
+
+/// Whether the copies of game-filled textures on the card, with what
+/// copies took since, stand under the floor of its known budget.
+fn under_floor() -> bool {
+    let budget = BUDGET.load(Ordering::Relaxed);
+    budget != 0
+        && FILLED
+            .load(Ordering::Relaxed)
+            .saturating_add(CARD.taken_since())
+            < floor(budget)
+}
+
+/// Whether the card's use, with what copies took since, comes within 256
+/// MiB of its known budget, counted and told the first time and every
+/// 20,000th: then no room with `RAVANA_ROOM_REAL`.
+fn near_budget() -> bool {
+    let budget = BUDGET.load(Ordering::Relaxed);
+    let in_use = CARD.in_use();
+    if budget == 0 || in_use.saturating_add(NEAR_BUDGET) <= budget {
+        return false;
+    }
+    let times = NEAR.fetch_add(1, Ordering::Relaxed) + 1;
+    let refused = ROOM_REAL.on();
+    if times == 1 || times.is_multiple_of(20_000) {
+        tracing::info!(target: "d3d12", times, in_use_mib = in_use >> 20, budget_mib = budget >> 20, refused, "the card's use is near its budget with room under its line");
+    }
+    refused
 }
 
 /// Whether the PC was short of memory at the last sweep.
@@ -145,10 +337,25 @@ pub fn limited_ram() -> bool {
     }
 }
 
-/// Takes `bytes` of the card's memory for a copy that may wait: whether
-/// they fit under its line, or no line is known.
+/// Takes `bytes` of the card's memory for a copy of a game-filled texture,
+/// which may wait, spec 07 3.13's room check: always while such copies
+/// stand under the floor; else when they fit under the line with the room
+/// kept for buffer copies and render targets not made yet, or no line is
+/// known, and the card's use stays 256 MiB under its budget. Whether they
+/// were taken.
 pub fn take_card(bytes: u64) -> bool {
-    CARD.take(bytes)
+    if under_floor() {
+        CARD.count(bytes);
+        return true;
+    }
+    if !CARD.take_keeping(bytes, kept()) {
+        return false;
+    }
+    if near_budget() {
+        CARD.give_back(bytes);
+        return false;
+    }
+    true
 }
 
 /// Counts `bytes` of the card's memory a copy took that is made whatever
@@ -193,11 +400,13 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 /// Copies let go so far, and their bytes.
 static GONE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// Whether the card has room for more copies of the title's textures: its
-/// use, with what copies took since the last sweep, under the line; yes
-/// until a sweep has read it.
+/// Whether the card has room for more copies of the title's textures, spec
+/// 07 3.13's room check: such copies under the floor; else its use, with
+/// what copies took since the last sweep and the room kept for buffer
+/// copies and render targets not made yet, under the line, and 256 MiB
+/// under its budget; yes until a sweep has read it.
 pub fn has_room() -> bool {
-    CARD.has_room()
+    under_floor() || (CARD.has_room_keeping(kept()) && !near_budget())
 }
 
 /// Whether a card using `used` bytes of `budget` has room for more
@@ -321,6 +530,15 @@ fn read_figures(
         )
     });
     read(card, pc, now_short);
+    if let Some(memory) = memory.filter(|memory| memory.budget != 0) {
+        let textures = copies::totals();
+        keep(
+            memory.budget,
+            textures.filled,
+            crate::memory::card::room_kept(Some(memory.budget)),
+            targets_room(textures.written, now_ms()),
+        );
+    }
     now_short
 }
 
@@ -353,7 +571,7 @@ fn tell(now: u64, short: bool) {
     let pooled = crate::memory::exact::pooled();
     let (sides, window_sides, _, _) = crate::memory::card::totals();
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_set_mib = mib(process.private_working_set), shared_set_mib = mib(process.working_set.saturating_sub(process.private_working_set)), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), waiting_textures = textures.waiting, buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_set_mib = mib(process.private_working_set), shared_set_mib = mib(process.working_set.saturating_sub(process.private_working_set)), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), waiting_textures = textures.waiting, buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
 }
 
 /// Sweeps the copies as a submission starts, at most once a second: the
@@ -381,7 +599,11 @@ pub fn sweep(host: &Host) {
     let short = read_figures(memory, status);
     let frame = crate::queue::presents();
     let (idle, cap) = memory.map_or((5_000, None), |memory| {
-        terms(memory.used, memory.budget, ROOM_PERCENT.get())
+        terms(
+            memory.used.saturating_add(kept()),
+            memory.budget,
+            ROOM_PERCENT.get(),
+        )
     });
     let idle = if short { idle.min(SHORT_IDLE_MS) } else { idle };
     let (count, bytes) = sweep_with(now, frame, idle, cap);
@@ -391,7 +613,11 @@ pub fn sweep(host: &Host) {
         tracing::info!(target: "d3d12", count, mib = bytes >> 20, idle_ms = idle, total, used_mib = memory.map_or(0, |memory| memory.used >> 20), budget_mib = memory.map_or(0, |memory| memory.budget >> 20), "idle copies of the title's textures let go");
     }
     let room = memory.map_or(0, |memory| {
-        back_room(memory.used, memory.budget, ROOM_PERCENT.get())
+        back_room(
+            memory.used.saturating_add(kept()),
+            memory.budget,
+            ROOM_PERCENT.get(),
+        )
     });
     if room > 0 {
         let before = now.saturating_sub(BACK_IDLE_MS);

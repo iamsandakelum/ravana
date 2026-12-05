@@ -489,6 +489,11 @@ pub struct Totals {
     pub pc: (u64, u64),
     /// Copies held back for want of room so far.
     pub waiting: u64,
+    /// The bytes of copies of game-filled textures on the card.
+    pub filled: u64,
+    /// The bytes on the card of copies the card writes, render targets,
+    /// depth and unordered textures, with their colour twins.
+    pub written: u64,
 }
 
 /// The live copies' totals, the copies that went forgotten on the way.
@@ -507,6 +512,15 @@ pub fn totals() -> Totals {
         };
         side.0 += 1;
         side.1 += copy.bytes;
+        if copy.in_pc {
+            continue;
+        }
+        if copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) == 0 {
+            totals.filled += copy.bytes;
+        } else {
+            totals.written += copy.bytes;
+        }
+        totals.written += copy.twin.as_ref().map_or(0, |twin| twin.bytes);
     }
     totals
 }
