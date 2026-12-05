@@ -685,7 +685,7 @@ fn null_raw_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 /// Makes at `at` the plain sampler: point filtering, clamped, no
-/// comparison, one level.
+/// comparison, every level.
 fn plain_sampler(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let description = D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -697,7 +697,7 @@ fn plain_sampler(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         BorderColor: [0.0; 4],
         MinLOD: 0.0,
-        MaxLOD: 0.0,
+        MaxLOD: f32::MAX,
     };
     unsafe { device.CreateSampler(&raw const description, at) };
 }
@@ -1642,16 +1642,27 @@ pub fn buffer_source(
     Some((exact, placed))
 }
 
+/// The bytes a constant view of `size` views on the card: at most 64 KiB,
+/// rounded up to 256, none for none.
+pub const fn constant_bytes(size: u32) -> u32 {
+    let bytes = if size < MOST_CONSTANT {
+        size
+    } else {
+        MOST_CONSTANT
+    };
+    bytes.next_multiple_of(256)
+}
+
 /// A constant view of `size` bytes at title `address`, spec 05 3.14.2:
-/// the copy holding them, its card address a multiple of 256, at most 64
-/// KiB rounded up to 256 bytes.
+/// the copy holding them, its card address a multiple of 256, as many
+/// bytes as [`constant_bytes`] says.
 fn make_constant_view(
     host: &Host,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     address: u64,
     size: u32,
 ) -> Option<Shows> {
-    let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
+    let bytes = constant_bytes(size);
     let copy = crate::memory::table::find(host, address, u64::from(size.max(1)))?;
     let gpu = copy.gpu_at(address)?;
     if !gpu.is_multiple_of(256) {

@@ -271,8 +271,8 @@ pub fn subresource(description: &ResourceDescription, index: u32) -> Option<Foot
 /// `GetCopyableFootprints(description, first, count, base, layouts, rows,
 /// row sizes, total)`, device slot 38: each subresource from `first`
 /// placed at the running end rounded up to 512, from `base`; one it does
-/// not have writes its fields as unknown, the total is then unknown, and
-/// one warning says so.
+/// not have, or every one with no description, writes its fields as
+/// unknown, the total is then unknown, and one warning says so.
 ///
 /// # Safety
 ///
@@ -289,15 +289,14 @@ pub unsafe extern "system" fn copyable_footprints(
     row_sizes: *mut u64,
     total: *mut u64,
 ) {
-    if description.is_null() {
-        return;
-    }
-    let description = unsafe { description.read_unaligned() };
+    let description = (!description.is_null()).then(|| unsafe { description.read_unaligned() });
     let mut end = base;
-    let mut known = true;
+    let mut known = description.is_some();
     for slot in 0..usize::try_from(count).unwrap_or(0) {
         let index = first.saturating_add(u32::try_from(slot).unwrap_or(u32::MAX));
-        let found = subresource(&description, index);
+        let found = description
+            .as_ref()
+            .and_then(|description| subresource(description, index));
         known &= found.is_some();
         let (placed, row_count, row_size) = place(&mut end, found);
         if !layouts.is_null() {
@@ -314,7 +313,8 @@ pub unsafe extern "system" fn copyable_footprints(
         }
     }
     if !known {
-        tracing::warn!(target: "d3d12", format = description.format, first, count, "copyable footprints asked of subresources the resource does not have");
+        let format = description.map(|description| description.format);
+        tracing::warn!(target: "d3d12", ?format, first, count, "copyable footprints asked of subresources the resource does not have");
     }
     if !total.is_null() {
         let value = if known { end - base } else { u64::MAX };
