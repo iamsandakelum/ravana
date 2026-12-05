@@ -45,6 +45,9 @@ type Span = (Arc<Copy>, u64, u64);
 /// whose copies knew nothing was new, and those spread over the helpers.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Since the last counts line: the bytes exact copies over the spans took.
+static EXACT_TAKEN: AtomicU64 = AtomicU64::new(0);
+
 /// What [`COUNTS`] holds now, left as it is.
 #[cfg(test)]
 pub(crate) fn counts() -> [u64; 4] {
@@ -65,20 +68,25 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 /// the spans they brought up, those whose copies knew nothing was new,
 /// those spread over the helpers, the parts of long takes, and of takes of
 /// changes only the megabytes compared, found unchanged and taken, with
-/// their runs.
+/// their runs; the megabytes of landed pages left and taken; the
+/// refreshes of memory not watched and what they took whole, the stale
+/// runs of pages held before and never held, and, among all of those, what
+/// exact copies took.
 pub fn tell_counts(frames: u64) {
     let [flushes, spans, known, spread] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let [parts, compared, unchanged, taken, runs] = memory::copy::changes_tally();
     let [echoed, landed_taken] = memory::copy::echo_tally();
+    let [unwatched, whole, held, fresh] = memory::copy::taken_tally();
+    let exact = EXACT_TAKEN.swap(0, Ordering::Relaxed);
     if flushes == 0 {
         return;
     }
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let megabytes =
         |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
-    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), "refreshes per frame, beside their part");
+    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), exact_mb = megabytes(exact), "refreshes per frame, beside their part");
 }
 
 /// A submission's refreshes not done yet: one span per copy.
@@ -146,7 +154,7 @@ impl Pending {
             COUNTS[2].fetch_add(known.len() as u64, Ordering::Relaxed);
             taken += known
                 .into_iter()
-                .map(|(from, to)| memory::exact::refresh_within(from, to))
+                .map(|(from, to)| exact_within(from, to))
                 .sum::<u64>();
         }
         let batch = self.spans.len() > 1 && !ravana_watch::standing();
@@ -224,7 +232,7 @@ fn spread(spans: Vec<Span>, light: bool) -> u64 {
                 .zip(known)
                 .map(|((copy, from, to), quiet)| {
                     if quiet {
-                        memory::exact::refresh_within(*from, *to)
+                        exact_within(*from, *to)
                     } else {
                         refresh(copy, *from, *to)
                     }
@@ -251,7 +259,15 @@ fn spread(spans: Vec<Span>, light: bool) -> u64 {
 /// Brings `[from, to)` of `copy` up to date, and the exact copies over it:
 /// the bytes taken.
 fn refresh(copy: &Copy, from: u64, to: u64) -> u64 {
-    copy.refresh(from, to - from) + memory::exact::refresh_within(from, to)
+    copy.refresh(from, to - from) + exact_within(from, to)
+}
+
+/// Brings the exact copies over title memory `[from, to)` up to date,
+/// counted for the counts line: the bytes taken.
+fn exact_within(from: u64, to: u64) -> u64 {
+    let taken = memory::exact::refresh_within(from, to);
+    EXACT_TAKEN.fetch_add(taken, Ordering::Relaxed);
+    taken
 }
 
 /// Does at submission what `lists` asked of title memory, in their order,
