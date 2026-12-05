@@ -204,14 +204,17 @@ pub(crate) fn thread_report(id: u32, frames: &mut [u64; FRAMES]) -> Option<Strin
     ))
 }
 
-/// Logs every other thread's stack.
+/// Logs every other thread's stack, each line kept however many threads
+/// there are.
 fn report() {
     let ids = threads();
-    tracing::info!(target: "stacks", threads = ids.len(), "every other thread's stack");
-    let mut frames = [0_u64; FRAMES];
-    for id in ids {
-        if let Some(line) = thread_report(id, &mut frames) {
-            tracing::info!(target: "stacks", "{line}");
+    ravana_core::logging::keeping_all(|| {
+        tracing::info!(target: "stacks", threads = ids.len(), "every other thread's stack");
+        let mut frames = [0_u64; FRAMES];
+        for id in ids {
+            if let Some(line) = thread_report(id, &mut frames) {
+                tracing::info!(target: "stacks", "{line}");
+            }
         }
-    }
+    });
 }
