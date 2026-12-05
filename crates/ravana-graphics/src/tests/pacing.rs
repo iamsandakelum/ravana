@@ -24,6 +24,81 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32) -> (i32, u64) {
     (result, token)
 }
 
+/// Each rate of the frame-rate ladder end to end, from the interval the
+/// launcher gives the game to how its frames go to the 240 Hz panel this
+/// build is tuned on, whose variable refresh runs from 48 to 240: the
+/// clock's interval, the rate frames are shown at and the choice, 30 being
+/// the game's own 33,333 us. 120 lands on every second refresh, 90 and
+/// unlimited go out at once at a variable refresh, and 30, 40 and 60 stay
+/// whole refreshes; where the display has no variable refresh, 90 waits
+/// for the refresh and unlimited goes out at once, tearing, held to
+/// nothing.
+#[test]
+fn the_frame_rate_ladder_on_the_panel() {
+    use ravana_core::display::{FrameRate, Vrr};
+    use ravana_core::refresh::{Choice, Screen, choose};
+    let panel = Screen {
+        refresh: 240,
+        range: Some((48, 240)),
+        possible: true,
+    };
+    let fixed = Screen {
+        range: None,
+        ..panel
+    };
+    let expected = [
+        (
+            FrameRate::Thirty,
+            33_333_000,
+            Choice::Whole(8),
+            Choice::Whole(8),
+        ),
+        (
+            FrameRate::Forty,
+            25_000_000,
+            Choice::Whole(6),
+            Choice::Whole(6),
+        ),
+        (
+            FrameRate::Sixty,
+            16_667_000,
+            Choice::Whole(4),
+            Choice::Whole(4),
+        ),
+        (
+            FrameRate::Ninety,
+            11_111_000,
+            Choice::Variable(1),
+            Choice::Uneven,
+        ),
+        (
+            FrameRate::HundredTwenty,
+            8_333_000,
+            Choice::Whole(2),
+            Choice::Whole(2),
+        ),
+        (FrameRate::Unlimited, 0, Choice::Variable(1), Choice::Free),
+    ];
+    for (rate, nanos, on_panel, without) in expected {
+        let interval = rate
+            .interval_ms()
+            .map_or(
+                Some(Duration::from_micros(33_333)),
+                crate::pacing::interval_asked,
+            )
+            .unwrap();
+        assert_eq!(interval.as_nanos(), nanos, "{rate}");
+        let shown = (!interval.is_zero()).then(|| 1.0 / interval.as_secs_f64());
+        assert_eq!(choose(Vrr::Auto, shown, panel), on_panel, "{rate}");
+        assert_eq!(choose(Vrr::Auto, shown, fixed), without, "{rate}");
+    }
+    assert_eq!(Choice::Whole(2).sync_interval(), 1);
+    assert!(Choice::Variable(1).tears());
+    assert_eq!(Choice::Variable(1).sync_interval(), 0);
+    assert!(Choice::Free.tears());
+    assert_eq!(Choice::Free.sync_interval(), 0);
+}
+
 /// On an interval of 8 ms, three frame-origin waits take two intervals at
 /// the least and give rising tokens; after a frame slower than two
 /// intervals the next wait ends at once; a vertical-blank wait that cannot

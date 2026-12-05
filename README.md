@@ -466,7 +466,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p"
 display = "fullscreen"            # or "windowed"
-frame_rate = 30                   # or 40, 60, "unlimited"
+frame_rate = 30                   # or 40, 60, 90, 120, "unlimited"
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
@@ -541,7 +541,7 @@ setting in `ravana.toml` that does the same thing.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_WINDOWED` | `1` | off: full screen | Starts the game in a window fitted to the screen at the game's shape; <kbd>Alt</kbd>+<kbd>Enter</kbd> still switches. The launcher sets it for `display = "windowed"` in `[game]` |
-| `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. The launcher sets it from the file |
+| `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. With `frame_rate = "unlimited"` frames take the variable refresh where the display has one in use, and otherwise go out at once and tear, so nothing holds them to the refresh; `off` still waits for each refresh. The launcher sets it from the file |
 | `RAVANA_VRR_DRIVER` | `0` | on | `0` leaves the driver unasked whether variable refresh is on for a display, NVIDIA's through its driver interface, so that the measure of the display's refreshes alone judges it |
 | `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: not at all, the game's own wholly on the shader cores, node tests too, or on the card's ray-tracing hardware, through DXR 1.1. The launcher sets it from the file, and the runtime takes it as each way lands |
 | `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else `game` | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file, and the runtime takes it once DLSS and FSR run |
@@ -607,7 +607,7 @@ setting in `ravana.toml` that does the same thing.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `RAVANA_FRAME_INTERVAL_MS` | milliseconds, 0 to 1000, fractions allowed | the game's own; `frame_rate` in `[game]` sets 25 for 40, 16.667 for 60 and 0 for `"unlimited"` | The time between frames, the game's own frame-rate reads changed to match. The game measures time itself, so a shorter interval raises the frame rate without speeding the game up; `0` waits for nothing |
+| `RAVANA_FRAME_INTERVAL_MS` | milliseconds, 0 to 1000, fractions allowed | the game's own; `frame_rate` in `[game]` sets 25 for 40, 16.667 for 60, 11.111 for 90, 8.333 for 120 and 0 for `"unlimited"` | The time between frames, the game's own frame-rate reads changed to match. The game measures time itself, so a shorter interval raises the frame rate without speeding the game up; `0` waits for nothing |
 | `RAVANA_FRAME_INTERVAL_US` | microseconds, 1000 to 1000000 | unset | The same interval in microseconds, used only when `RAVANA_FRAME_INTERVAL_MS` is unset. It paces frames but leaves the game's frame-rate reads alone |
 | `RAVANA_TITLE_FPS` | a rate, 0 to 1000, or `off` | 1000 divided by the interval | The rate the game's frame-rate reads are given under `RAVANA_FRAME_INTERVAL_MS`; `off` leaves them alone |
 | `RAVANA_LATE_WAITS` | `1` | off | A frame wait whose tick has already passed sleeps to the next tick instead of ending at once. For strict pacing tests |

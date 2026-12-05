@@ -67,7 +67,12 @@ pub enum FrameRate {
     Forty,
     /// 60 a second.
     Sixty,
-    /// As many as the PC makes.
+    /// 90 a second.
+    Ninety,
+    /// 120 a second.
+    HundredTwenty,
+    /// As many as the PC makes, nothing of Ravana's or the game's own
+    /// holding them back.
     Unlimited,
 }
 
@@ -95,7 +100,14 @@ impl TryFrom<RateText> for FrameRate {
 
 impl FrameRate {
     /// Every rate, in the order they are offered.
-    pub const ALL: [Self; 4] = [Self::Thirty, Self::Forty, Self::Sixty, Self::Unlimited];
+    pub const ALL: [Self; 6] = [
+        Self::Thirty,
+        Self::Forty,
+        Self::Sixty,
+        Self::Ninety,
+        Self::HundredTwenty,
+        Self::Unlimited,
+    ];
 
     /// The name used in `ravana.toml`.
     pub const fn key(self) -> &'static str {
@@ -103,7 +115,21 @@ impl FrameRate {
             Self::Thirty => "30",
             Self::Forty => "40",
             Self::Sixty => "60",
+            Self::Ninety => "90",
+            Self::HundredTwenty => "120",
             Self::Unlimited => "unlimited",
+        }
+    }
+
+    /// Frames a second; none for unlimited.
+    pub const fn per_second(self) -> Option<u32> {
+        match self {
+            Self::Thirty => Some(30),
+            Self::Forty => Some(40),
+            Self::Sixty => Some(60),
+            Self::Ninety => Some(90),
+            Self::HundredTwenty => Some(120),
+            Self::Unlimited => None,
         }
     }
 
@@ -122,6 +148,8 @@ impl FrameRate {
             Self::Thirty => None,
             Self::Forty => Some("25"),
             Self::Sixty => Some("16.667"),
+            Self::Ninety => Some("11.111"),
+            Self::HundredTwenty => Some("8.333"),
             Self::Unlimited => Some("0"),
         }
     }
@@ -135,7 +163,9 @@ impl FromStr for FrameRate {
         Self::ALL
             .into_iter()
             .find(|rate| rate.key().eq_ignore_ascii_case(text.trim()))
-            .ok_or_else(|| format!("unknown frame rate `{text}`: use 30, 40, 60 or unlimited"))
+            .ok_or_else(|| {
+                format!("unknown frame rate `{text}`: use 30, 40, 60, 90, 120 or unlimited")
+            })
     }
 }
 
@@ -236,7 +266,37 @@ mod tests {
         assert_eq!(read.display, Some(DisplayMode::Borderless));
         assert_eq!(read.frame_rate, Some(FrameRate::Sixty));
         assert!(toml::from_str::<Both>("frame_rate = 45").is_err());
+        assert!(toml::from_str::<Both>("frame_rate = 144").is_err());
         assert!(toml::from_str::<Both>("display = \"tiny\"").is_err());
+        let refused = "75".parse::<FrameRate>().unwrap_err();
+        assert!(
+            refused.contains("30, 40, 60, 90, 120 or unlimited"),
+            "{refused}"
+        );
+    }
+
+    /// The ladder runs 30, 40, 60, 90, 120 and unlimited, in that order,
+    /// with 30, the console's, the default; 90 and 120 read from numbers
+    /// and from text alike.
+    #[test]
+    fn the_ladder() {
+        let keys: Vec<&str> = FrameRate::ALL.iter().map(|rate| rate.key()).collect();
+        assert_eq!(keys, ["30", "40", "60", "90", "120", "unlimited"]);
+        let rates: Vec<Option<u32>> = FrameRate::ALL
+            .iter()
+            .map(|rate| rate.per_second())
+            .collect();
+        assert_eq!(
+            rates,
+            [Some(30), Some(40), Some(60), Some(90), Some(120), None]
+        );
+        assert_eq!(FrameRate::default(), FrameRate::Thirty);
+        let read: Both = toml::from_str("frame_rate = 120").unwrap();
+        assert_eq!(read.frame_rate, Some(FrameRate::HundredTwenty));
+        let read: Both = toml::from_str("frame_rate = \"90\"").unwrap();
+        assert_eq!(read.frame_rate, Some(FrameRate::Ninety));
+        assert_eq!(FrameRate::HundredTwenty.toml(), "120");
+        assert_eq!(FrameRate::Unlimited.toml(), "\"unlimited\"");
     }
 
     /// The variable refresh setting reads back from its keys, trimmed and
@@ -252,11 +312,25 @@ mod tests {
         assert!(refused.contains("auto, on or off"), "{refused}");
     }
 
-    /// The game keeps its own pace at 30; other rates name an interval.
+    /// The game keeps its own pace at 30; other rates name an interval, a
+    /// thousand milliseconds over the rate to three places, and unlimited
+    /// none at all.
     #[test]
     fn paces() {
-        assert_eq!(FrameRate::Thirty.interval_ms(), None);
-        assert_eq!(FrameRate::Sixty.interval_ms(), Some("16.667"));
-        assert_eq!(FrameRate::Unlimited.interval_ms(), Some("0"));
+        let intervals: Vec<Option<&str>> = FrameRate::ALL
+            .iter()
+            .map(|rate| rate.interval_ms())
+            .collect();
+        assert_eq!(
+            intervals,
+            [
+                None,
+                Some("25"),
+                Some("16.667"),
+                Some("11.111"),
+                Some("8.333"),
+                Some("0")
+            ]
+        );
     }
 }

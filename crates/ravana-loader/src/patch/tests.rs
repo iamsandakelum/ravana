@@ -181,6 +181,44 @@ fn the_titles_arithmetic() {
     assert_eq!(interval_us(0, 120), 8_333);
 }
 
+/// The frame-rate ladder's intervals as the launcher writes them: 40, 60,
+/// 90 and 120 give the title those rates, the frame times it works out
+/// from them and its intervals on a 60 Hz and a 120 Hz output, one 60 Hz
+/// refresh above 60 on the 60 Hz output it is offered, which Ravana's
+/// clock keeps the asked interval over; unlimited gives it 0, its own no
+/// limit, with a frame time of a millisecond and a shortest simulation
+/// step of a thousandth of a second, so it runs as fast as it can at the
+/// right speed. Each site's bytes for those rates follow.
+#[test]
+fn the_ladders_rates() {
+    let ladder: [(&str, u32, u32, u32, u32, u32); 5] = [
+        ("25", 40, 25_000, 16_667, 25_000, 40),
+        ("16.667", 60, 16_666, 16_667, 16_667, 60),
+        ("11.111", 90, 11_111, 16_667, 8_333, 90),
+        ("8.333", 120, 8_333, 16_667, 8_333, 120),
+        ("0", 0, 1_000, 16_667, 8_333, 1_000),
+    ];
+    for (text, title, frame, at_60, at_120, simulation) in ladder {
+        let asked = interval(text).unwrap();
+        assert_eq!(rate::rate(asked, None), Some(title), "{text}");
+        assert_eq!(frame_us(title), frame, "{text}");
+        assert_eq!(interval_us(title, 60), at_60, "{text}");
+        assert_eq!(interval_us(title, 120), at_120, "{text}");
+        let load = title.to_le_bytes();
+        let step = simulation.to_le_bytes();
+        assert_eq!(
+            replacement(SiteKind::SettingLoad, title),
+            [0xB8, load[0], load[1], load[2], load[3], 0x90],
+            "{text}"
+        );
+        assert_eq!(
+            replacement(SiteKind::SimulationRate, title),
+            [0xB8, step[0], step[1], step[2], step[3], 0xEB, 0x0D],
+            "{text}"
+        );
+    }
+}
+
 /// Case 8.3.8: a setting load becomes `mov eax, rate` and a `nop`; the
 /// simulation rate's read `mov eax, rate` and `jmp +13`, carrying 1000 for
 /// 0; every site of the title's table is at least as long as its

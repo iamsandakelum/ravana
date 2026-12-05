@@ -597,6 +597,58 @@ pub(crate) mod tests {
         assert_eq!(kept.len(), given.len() - 1);
     }
 
+    /// Each rate of the frame-rate ladder from `ravana.toml` to the game's
+    /// own frame-rate reads: 30 gives the game no interval and keeps its
+    /// own pace, the start's variables as they were; 40, 60, 90 and 120
+    /// give the intervals whose rates the title's reads then take; and
+    /// unlimited gives 0, the title's own no limit. No rate gives the game
+    /// a rate of its own beside the interval.
+    #[test]
+    fn tells_the_game_the_frame_rate() {
+        use ravana_core::display::FrameRate;
+        let folder = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            let file = folder.path().join("ravana.toml");
+            std::fs::write(&file, text).unwrap();
+            ravana_core::Config::load(&ravana_core::ConfigOverrides {
+                config_file: Some(file),
+                home: Some(folder.path().to_path_buf()),
+                ..ravana_core::ConfigOverrides::default()
+            })
+            .unwrap()
+        };
+        let interval = |given: &[(&str, String)]| {
+            given
+                .iter()
+                .find(|(variable, _)| *variable == "RAVANA_FRAME_INTERVAL_MS")
+                .map(|(_, value)| value.clone())
+        };
+        let rates: Vec<Option<u32>> = FrameRate::ALL
+            .iter()
+            .map(|rate| {
+                let given =
+                    settings_environment(&read(&format!("[game]\nframe_rate = {}\n", rate.toml())));
+                assert!(
+                    given
+                        .iter()
+                        .all(|(variable, _)| *variable != "RAVANA_TITLE_FPS")
+                );
+                interval(&given).and_then(|text| {
+                    let asked = ravana_loader::patch::rate::interval(&text)?;
+                    ravana_loader::patch::rate::rate(asked, None)
+                })
+            })
+            .collect();
+        assert_eq!(
+            rates,
+            [None, Some(40), Some(60), Some(90), Some(120), Some(0)]
+        );
+        assert_eq!(
+            settings_environment(&read("")),
+            settings_environment(&read("[game]\nframe_rate = 30\n"))
+        );
+    }
+
     /// The fill light for dark areas takes `[graphics] dark_areas`, 0.8
     /// when it is not set and off at 0, with the haze held under 1.5 times
     /// the light around and reflections given the whole estimate either
