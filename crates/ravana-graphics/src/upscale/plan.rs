@@ -75,6 +75,14 @@ const SHARES: [(u32, u32, u32); 6] = [
     (abi::MODE_ULTRA_PERFORMANCE, 1, 3),
 ];
 
+/// The share of the output's area NVIDIA publishes for `mode` to render,
+/// as a numerator and denominator: each side's share squared; none for a
+/// mode it does not know.
+pub fn area_share(mode: u32) -> Option<(u64, u64)> {
+    let &(_, times, over) = SHARES.iter().find(|share| share.0 == mode)?;
+    Some((u64::from(times * times), u64::from(over * over)))
+}
+
 /// The render size NVIDIA publishes for `mode` at `output`, each side
 /// its share of the output rounded up.
 pub fn published_size(mode: u32, output: [u32; 2]) -> Option<[u32; 2]> {

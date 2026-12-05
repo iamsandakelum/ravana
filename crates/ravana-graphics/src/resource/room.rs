@@ -239,16 +239,35 @@ pub const fn targets_kept(most: u64, targets: u64, still: u64, settle: u64) -> u
     }
 }
 
-/// The most room kept for render targets, in bytes.
+/// The most room kept for render targets, in bytes: as asked, or the
+/// console's profile scaled by the share of the output's area DLSS
+/// renders, when it runs, as the profile was measured for targets made at
+/// the output's size.
 fn most_for_targets() -> u64 {
     let profile = match crate::console() {
         Console::SeriesX => 3_072,
         Console::SeriesS => 1_536,
     };
-    let mib = ROOM_FOR_TARGETS
-        .get()
-        .map_or(profile, |asked| asked.clamp(0, 8_192));
-    u64::try_from(mib).unwrap_or(0) << 20
+    if let Some(asked) = ROOM_FOR_TARGETS.get() {
+        return u64::try_from(asked.clamp(0, 8_192)).unwrap_or(0) << 20;
+    }
+    let share = match crate::effective::effective().upscaling.runs {
+        ravana_core::graphics::Upscaling::Dlss(mode) => {
+            crate::upscale::plan::area_share(crate::upscale::plan::dlss_value(mode))
+        }
+        _ => None,
+    };
+    scaled_for_targets(profile << 20, share)
+}
+
+/// `profile` bytes kept for render targets made at the output's size,
+/// scaled by the `share` of the output's area they are made at, as a
+/// numerator and denominator; all of it with none.
+pub const fn scaled_for_targets(profile: u64, share: Option<(u64, u64)>) -> u64 {
+    match share {
+        Some((times, over)) if over > 0 && times < over => profile / over * times,
+        _ => profile,
+    }
 }
 
 /// The room to keep for render targets of `targets` bytes at `now`

@@ -652,6 +652,32 @@ fn room_kept_for_buffers_and_targets() {
     assert_eq!(kept_for(2 * gib, 300 * mib, 124 * mib), 600 * mib);
 }
 
+/// Spec 07 3.13's room for render targets under DLSS, with combined-12's
+/// figures: the 3,072 MiB profile scaled by Balanced's sides of 58 % keeps
+/// 1,033 MiB, so render targets holding 516 MiB leave 517 MiB kept and a
+/// card at 3,900 MiB of a 6,410 MiB line has room, where the whole
+/// profile kept 2,556 MiB and left none; DLAA and no DLSS keep the whole.
+#[test]
+fn room_for_targets_follows_the_render_size() {
+    use crate::resource::room::{Account, scaled_for_targets, targets_kept};
+    use crate::upscale::abi::{MODE_BALANCED, MODE_DLAA};
+    use crate::upscale::plan::area_share;
+    let mib = 1_u64 << 20;
+    let most = scaled_for_targets(3_072 * mib, area_share(MODE_BALANCED));
+    assert_eq!(most >> 20, 1_033);
+    let kept = targets_kept(most, 516 * mib, 0, 20_000);
+    assert_eq!(kept >> 20, 517);
+    let account = Account::new();
+    account.read(3_900 * mib, 6_410 * mib);
+    assert!(account.has_room_keeping(kept));
+    assert!(!account.has_room_keeping(targets_kept(3_072 * mib, 516 * mib, 0, 20_000)));
+    assert_eq!(
+        scaled_for_targets(3_072 * mib, area_share(MODE_DLAA)),
+        3_072 * mib
+    );
+    assert_eq!(scaled_for_targets(3_072 * mib, None), 3_072 * mib);
+}
+
 /// Spec 07 3.14's sweep terms on an 8 GiB card: ten minutes and no cap
 /// well under the line, five seconds down to five steps under it near the
 /// line, a second and a half above it, five seconds and no cap without a
