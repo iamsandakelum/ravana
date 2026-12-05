@@ -524,6 +524,42 @@ fn title_reads_pass_over_stack_guard_pages() {
     unsafe { vm::free(base, 0, 0x8000) }.unwrap();
 }
 
+/// The 64 KiB blocks of title memory a read cannot read whole, as told of
+/// uploads left out: of four blocks with the second and fourth reserved
+/// only, those two, with no book view there; a range starting inside the
+/// first counts each block it touches once.
+#[test]
+fn unread_blocks_of_reserved_memory() {
+    use crate::memory::copy::{Unread, unread_blocks};
+    use ravana_sys::vm::{self, Placement};
+    const BLOCK: usize = 64 << 10;
+    ravana_watch::fault::install();
+    let base = vm::allocate(None, 4 * BLOCK, 0x2000, 0x04, Placement::ANYWHERE).unwrap();
+    for block in [0, 2] {
+        vm::allocate(
+            Some(base + block * BLOCK),
+            BLOCK,
+            0x1000,
+            0x04,
+            Placement::ANYWHERE,
+        )
+        .unwrap();
+    }
+    let whole = Unread {
+        blocks: 4,
+        without_book: 2,
+        in_book: 0,
+    };
+    assert_eq!(unread_blocks(base, 4 * BLOCK), whole);
+    let inside = Unread {
+        blocks: 3,
+        without_book: 1,
+        in_book: 0,
+    };
+    assert_eq!(unread_blocks(base + BLOCK / 2, 2 * BLOCK), inside);
+    unsafe { vm::free(base, 0, 0x8000) }.unwrap();
+}
+
 /// Spec 01 3.18's idle time for windows by the PC's free memory, with
 /// figures of our own: five minutes with 16 GiB free, ten seconds with 8,
 /// five with 3, two with 1.
