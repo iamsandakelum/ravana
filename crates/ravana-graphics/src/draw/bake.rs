@@ -503,9 +503,11 @@ pub unsafe fn early_pass(host: &Host, list: &mut HostList, view_heap: usize, ear
     served
 }
 
-/// Serves the texture events waiting, in their order, on `list` of `host`
-/// for `milliseconds` at most, ahead of a pass.
+/// Sends again the uploads ahead that landed with their copies unfilled,
+/// then serves the texture events waiting, in their order, on `list` of
+/// `host` for `milliseconds` at most, ahead of a pass.
 fn drain_events(host: &Host, list: &mut HostList, milliseconds: u32) {
+    crate::resource::ahead::retry();
     let until = Instant::now() + std::time::Duration::from_millis(u64::from(milliseconds));
     crate::resource::events::drain(host, list, Some(until), false);
 }

@@ -694,3 +694,73 @@ fn copies_start_at_the_level_the_heaps_view() {
     release(views);
     drop(title);
 }
+
+/// On the card, with levels by views: a texture placed in title memory
+/// that every slot of a view heap views from its third level has its copy
+/// made from there even after another view asked for its first level;
+/// and a copy holding every level, older than a second, is made again
+/// from the third level once the slots view no lower one, the whole one
+/// kept beside it for the views that show it until then.
+#[test]
+fn copies_follow_the_levels_the_heaps_view() {
+    use crate::descriptor::view::TitleView;
+    use crate::draw::heap_pass::{forget_heap, slot_made};
+    use crate::resource::copies::{replaced_of, want_level};
+    use crate::resource::placed::placed_texture;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    if crate::host::host().is_none() {
+        release(views);
+        return;
+    }
+    let description = texture(256, 256, 9, 28, 9, 0);
+    let size = usize::try_from(layout(&description).unwrap().size).unwrap();
+    let apart = (size as u64).next_multiple_of(64 << 10);
+    let title = vec![0_u8; 2 * size + (192 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10) as u64;
+    let mut resource = [0_u32; 14];
+    resource[..12].copy_from_slice(&[3, 0, 0, 0, 256, 0, 256, 1 | 9 << 16, 28, 1, 0, 0x109]);
+    let viewing = |at: u64, first: u32| {
+        let mut view = [0_u32; 16];
+        view[..6].copy_from_slice(&[28, 4, 0x1688, 0, first, u32::MAX]);
+        view[10] = u32::try_from(at & 0xFFFF_FFFF).unwrap();
+        view[11] = u32::try_from(at >> 32).unwrap();
+        TitleView::Placed {
+            unordered: false,
+            resource,
+            view,
+        }
+    };
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    forget_heap(heap);
+    slot_made(heap, 0, Some(&viewing(base, 2)), false);
+    let object = placed_texture(base, &resource).unwrap();
+    assert!(unsafe { want_level(object, 0) }.is_none());
+    let (copy, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
+    assert_eq!(copy.base(), 2);
+    drop(copy);
+    let at = base + apart;
+    forget_heap(heap);
+    slot_made(heap, 1, Some(&viewing(at, 0)), false);
+    let object = placed_texture(at, &resource).unwrap();
+    let (whole, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
+    assert_eq!(whole.base(), 0);
+    std::thread::sleep(Duration::from_millis(1100));
+    forget_heap(heap);
+    slot_made(heap, 2, Some(&viewing(at, 2)), false);
+    let taken = unsafe { want_level(object, 2) }.unwrap();
+    assert!(Arc::ptr_eq(&taken, &whole));
+    assert!(unsafe { replaced_of(object) }.is_some_and(|kept| Arc::ptr_eq(&kept, &whole)));
+    let (held, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
+    assert_eq!(held.base(), 2);
+    drop((held, taken, whole));
+    forget_heap(heap);
+    release(views);
+    drop(title);
+}

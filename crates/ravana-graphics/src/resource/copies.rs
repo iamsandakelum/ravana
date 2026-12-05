@@ -461,6 +461,9 @@ pub struct PcSide {
     /// The copy taken out of the slot last for one with more levels, kept
     /// for the views that show it until that one is filled.
     replaced: Mutex<Option<Arc<PcTexture>>>,
+    /// The frame a view above its copy's first level last looked whether
+    /// the slots of the view heaps show the levels below.
+    looked_lower: AtomicU64,
 }
 
 impl Default for PcSide {
@@ -475,6 +478,7 @@ impl Default for PcSide {
             fits: AtomicU8::new(0),
             last_base: AtomicU64::new(0),
             replaced: Mutex::new(None),
+            looked_lower: AtomicU64::new(0),
         }
     }
 }
@@ -802,9 +806,16 @@ fn base_and_start(state: &Resource, side: &PcSide) -> (u32, super::levels::Start
         return (0, unfit);
     }
     let viewed = crate::draw::heap_pass::first_viewed(state.address()).unwrap_or(u32::MAX);
-    let wanted = side.wanted.load(Ordering::Acquire);
+    let mut wanted = side.wanted.load(Ordering::Acquire);
     match (wanted, viewed) {
         (u32::MAX, u32::MAX) => return (0, Start::Unknown),
+        (0, _) if viewed != u32::MAX && viewed > 0 => {
+            super::levels::note_wanted_below(state.address(), state.description(), viewed);
+            if !BY_VIEWS.on() {
+                return (0, Start::Wanted);
+            }
+            wanted = viewed;
+        }
         (0, _) => return (0, Start::Wanted),
         (_, 0) => return (0, Start::Viewed),
         _ => {}
@@ -821,10 +832,12 @@ fn base_and_start(state: &Resource, side: &PcSide) -> (u32, super::levels::Start
 /// first level asked is kept for its making; a copy starting above the
 /// level views from `first` need is taken out of the texture's slot, so
 /// the next use makes one with the levels asked, and kept beside it for
-/// the views that show it until that one is filled; but never one the
-/// card wrote, as the spec uploads no title memory over the card's writes
-/// once a texture has any, and the copy made in its place would be filled
-/// from title memory. The copy taken out; none otherwise.
+/// the views that show it until that one is filled, as is one holding
+/// levels below every level asked and viewed with levels by views on;
+/// but never one the card wrote, as the spec uploads no title memory over
+/// the card's writes once a texture has any, and the copy made in its
+/// place would be filled from title memory. The copy taken out; none
+/// otherwise.
 ///
 /// # Safety
 ///
@@ -846,16 +859,57 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
         side.wanted.fetch_min(first, Ordering::AcqRel);
         return None;
     };
-    if copy.base == 0 || copy.base <= side.base_for(state.description(), first) || copy.is_written()
-    {
+    if copy.is_written() {
         return None;
     }
+    let needed = side.base_for(state.description(), first);
+    let first = if copy.base > needed {
+        first
+    } else {
+        shrunk(state, side, copy, needed)?
+    };
     let (old, _) = slot.take()?;
     side.wanted.store(first, Ordering::Release);
     side.grown.store(true, Ordering::Release);
     *side.replaced.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&old));
     drop(slot);
     Some(old)
+}
+
+/// Whether copies follow the levels the slots of the view heaps show:
+/// a copy is made from the lowest level they view where a view asked for
+/// level 0 of a texture they all view above it, and a copy holding levels
+/// below every level asked and viewed for a second is made again from
+/// there, as the reference holds exactly the levels its views show:
+/// `RAVANA_LEVELS_BY_VIEWS`, on unless 0.
+static BY_VIEWS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_LEVELS_BY_VIEWS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// The frames between two looks of one texture at whether the slots of
+/// the view heaps show the levels below its copy's first.
+const LOWER_LOOKS: u64 = 64;
+
+/// The lowest level the copy `copy` of the texture `state` with `side`
+/// should hold from when a view asks for levels from base `needed`, above
+/// the copy's own: that of the lowest level the slots of the view heaps
+/// show, when it too lies above the copy's base, the copy is older than a
+/// second and the texture was not looked at in the last 64 frames; none
+/// otherwise, or with levels by views off.
+fn shrunk(state: &Resource, side: &PcSide, copy: &PcTexture, needed: u32) -> Option<u32> {
+    if !BY_VIEWS.on() || copy.base >= needed || copy.fresh() {
+        return None;
+    }
+    let frame = crate::queue::presents();
+    let last = side.looked_lower.load(Ordering::Acquire);
+    if last != 0 && frame < last + LOWER_LOOKS {
+        return None;
+    }
+    side.looked_lower.store(frame.max(1), Ordering::Release);
+    let viewed = crate::draw::heap_pass::first_viewed(state.address())?;
+    let lowest = viewed.min(super::levels::MOST_FIRST);
+    (side.base_for(state.description(), lowest) > copy.base).then_some(lowest)
 }
 
 /// The copy taken out last of the slot of the live title texture at

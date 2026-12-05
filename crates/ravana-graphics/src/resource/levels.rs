@@ -120,6 +120,24 @@ pub fn note_start(start: Start) {
     STARTED[start as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Copies made whole as a view asked for level 0 of a texture every slot
+/// of a view heap views from a level above it.
+static WANTED_BELOW_VIEWED: AtomicU64 = AtomicU64::new(0);
+
+/// The first copies so made told one by one.
+const BELOW_TOLD: u64 = 16;
+
+/// Notes a copy of the placed texture at `address` described as
+/// `description` made whole as a view asked for its level 0 while every
+/// slot of a view heap views it from level `viewed`: counted, the first
+/// 16 told.
+pub fn note_wanted_below(address: u64, description: &ResourceDescription, viewed: u32) {
+    let seen = WANTED_BELOW_VIEWED.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= BELOW_TOLD {
+        tracing::info!(target: "d3d12", seen, address = format_args!("{address:#x}"), format = description.format, width = description.width, height = description.height, levels = description.mips, viewed, "a copy made whole as a view asked for level 0 of a texture the heaps view from above it");
+    }
+}
+
 /// Counts a view the title wrote of a placed texture of `levels` levels,
 /// of view dimension `dimension` from level `first`; textures of one level
 /// are left out.
@@ -148,9 +166,10 @@ pub fn view_bucket(dimension: u32, first: u32) -> usize {
 }
 
 /// Tells, on the meter's longer lines, the census of held levels: copies
-/// made by why they start where they do, and the title's views of placed
-/// textures with levels by their first level; nothing before either was
-/// counted.
+/// made by why they start where they do, those made whole while every
+/// slot viewed the texture above level 0, and those whose stand-ins were
+/// let show them still unfilled, and the title's views of placed textures
+/// with levels by their first level; nothing before either was counted.
 fn speak(_frames: u64, long: bool) {
     if !long {
         return;
@@ -172,6 +191,8 @@ fn speak(_frames: u64, long: bool) {
         viewed_first = started[Start::Viewed as usize],
         rounded_down = started[Start::Rounded as usize],
         held = started[Start::Held as usize],
+        wanted_below_viewed = WANTED_BELOW_VIEWED.load(Ordering::Relaxed),
+        stand_ins_released_unfilled = super::ahead::released_unfilled(),
         "copies of the title's textures made since the start, by why they start at the level they do"
     );
     tracing::info!(
