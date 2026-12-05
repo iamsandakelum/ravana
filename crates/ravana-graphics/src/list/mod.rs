@@ -6,6 +6,7 @@
 
 pub mod barrier;
 pub mod copy;
+pub mod flights;
 pub mod handoff;
 pub mod host;
 pub mod methods;
