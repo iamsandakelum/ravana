@@ -73,6 +73,13 @@ pub trait Lands: Send {
     fn through(&self) -> Vec<Through> {
         Vec::new()
     }
+
+    /// The title copies done on the card in front of its lists, by the
+    /// destination copy's serial, with each title range; none unless it
+    /// says.
+    fn copied(&self) -> Vec<Through> {
+        Vec::new()
+    }
 }
 
 /// A copy a flight's shaders are declared to write, by serial, and a
@@ -96,6 +103,8 @@ struct Flown {
     values: Vec<Deferred>,
     /// The copies its shaders write through.
     through: Vec<Through>,
+    /// The title copies done on the card in front of its lists.
+    copied: Vec<Through>,
 }
 
 /// One thing in the landing line, in the order it came.
@@ -124,6 +133,8 @@ struct Line {
     in_hand: Vec<Deferred>,
     /// The copies the flights being landed write through.
     in_hand_through: Vec<Through>,
+    /// The title copies done on the card of the flights being landed.
+    in_hand_copied: Vec<Through>,
 }
 
 /// The line.
@@ -135,6 +146,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landings: 0,
     in_hand: Vec::new(),
     in_hand_through: Vec::new(),
+    in_hand_copied: Vec::new(),
 });
 
 /// Why the line is waited for, spec 03 3.9's drain points, each counted a
@@ -365,6 +377,7 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     start();
     let values = land.values();
     let through = land.through();
+    let copied = land.copied();
     {
         let mut line = line();
         join(&mut line.written, written);
@@ -376,6 +389,7 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
             lists: lists.max(1),
             values,
             through,
+            copied,
         }));
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -615,6 +629,30 @@ impl Writers {
     }
 }
 
+/// Whether a refresh of `refreshes`, each copy by serial with the title
+/// range it brings up, would take the title's bytes where a title copy
+/// done on the card by a flight in the air or being landed writes through
+/// another copy: title memory holds that copy's bytes only once the flight
+/// has landed, where the processor's copy had put them there at once.
+pub fn copied_read(refreshes: &[Through]) -> bool {
+    if refreshes.is_empty() {
+        return false;
+    }
+    let line = line();
+    let queued = line.items.iter().flat_map(|item| match item {
+        Item::Flight(flown) => flown.copied.as_slice(),
+        Item::Signal(..) => &[],
+    });
+    line.in_hand_copied
+        .iter()
+        .chain(queued)
+        .any(|&(serial, (low, high))| {
+            refreshes
+                .iter()
+                .any(|&(other, (from, to))| other != serial && from < high && low < to)
+        })
+}
+
 /// What the flights in the line and those being landed write, at once.
 pub fn writers() -> Writers {
     let line = line();
@@ -759,6 +797,14 @@ fn relay() {
                     })
                     .copied()
                     .collect();
+                line.in_hand_copied = taken
+                    .iter()
+                    .flat_map(|item| match item {
+                        Item::Flight(flown) => flown.copied.as_slice(),
+                        Item::Signal(..) => &[],
+                    })
+                    .copied()
+                    .collect();
                 break Ok(taken);
             }
         };
@@ -834,6 +880,7 @@ fn land(host: &Host, mut items: Vec<Item>) {
         line.landings = line.landings.wrapping_add(1);
         line.in_hand.clear();
         line.in_hand_through.clear();
+        line.in_hand_copied.clear();
         let mut written = Vec::new();
         let mut lists = 0;
         for item in &line.items {
@@ -969,6 +1016,7 @@ mod tests {
                         lists: 1,
                         values: Vec::new(),
                         through: Vec::new(),
+                        copied: Vec::new(),
                     })
                 } else {
                     Item::Signal(0, value)

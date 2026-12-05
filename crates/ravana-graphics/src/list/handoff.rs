@@ -120,7 +120,7 @@ impl Run {
         let flying = super::flights::on();
         let begun = flying
             .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
-        let (drained, steps) = if flying {
+        let (drained, mut steps) = if flying {
             self.clear_the_way(host)
         } else {
             (false, None)
@@ -143,11 +143,14 @@ impl Run {
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         drop(calm);
         let round = self.round_for(host, early);
-        let declared = self
+        let mut declared: Vec<crate::memory::back::Declared> = self
             .sides
             .iter()
             .flat_map(|side| side.host.declared().iter().cloned())
             .collect();
+        if let Some(steps) = steps.as_mut() {
+            declared.extend(steps.take_declared());
+        }
         let mut plan = crate::memory::back::before(host, declared);
         if let Some(steps) = &steps {
             steps.queue(host);
@@ -246,17 +249,33 @@ impl Run {
             crate::resource::levels::settle(host);
             drop(calm);
         }
+        let refreshes = self.refreshes();
+        let copied_read =
+            super::flights::settle(Why::Read, || super::flights::copied_read(&refreshes));
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
         if !super::flights::touches(&ranges) {
-            return (false, None);
+            return (copied_read, None);
         }
-        if let Some(steps) = super::card_steps::take(host, &mut self.sides, &reach) {
+        if let Some(steps) = super::card_steps::take(host, &mut self.sides, &self.order, &reach) {
             return (false, Some(steps));
         }
         super::flights::count_read_waits(&reach);
         let waited = super::flights::settle(Why::Read, || super::flights::touches(&ranges));
-        (waited, None)
+        (waited || copied_read, None)
+    }
+
+    /// What its refresh steps bring up: each copy, by serial, with the
+    /// title range.
+    fn refreshes(&self) -> Vec<super::flights::Through> {
+        self.sides
+            .iter()
+            .flat_map(|side| side.host.steps())
+            .filter_map(|step| match step {
+                Step::Refresh { copy, from, to } => Some((copy.serial(), (*from, *to))),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The title memory its lists read or write at submission, or whose
@@ -527,6 +546,14 @@ impl super::flights::Lands for Landing {
             .as_ref()
             .map_or_else(Vec::new, crate::memory::back::Plan::writes_through)
     }
+
+    /// The title copies done on the card in front of its lists, by the
+    /// destination copy's serial, with each range.
+    fn copied(&self) -> Vec<super::flights::Through> {
+        self.steps
+            .as_ref()
+            .map_or_else(Vec::new, |steps| steps.copied().to_vec())
+    }
 }
 
 impl Landing {
@@ -557,11 +584,17 @@ impl Landing {
         }
     }
 
-    /// The title memory its lists' shaders are declared to write.
+    /// The title memory its lists' shaders, and the title copies done on
+    /// the card in front of them, are declared to write.
     fn written(&self) -> Vec<(u64, u64)> {
+        let copied = self
+            .steps
+            .iter()
+            .flat_map(|steps| steps.copied().iter().map(|&(_, range)| range));
         self.sides
             .iter()
             .flat_map(|side| written_by(&side.host))
+            .chain(copied)
             .collect()
     }
 
