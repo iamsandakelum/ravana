@@ -3,9 +3,9 @@
 //! its own memory as bytes, with no call, so the card side never hears of
 //! them. Before each submission's lists run, a round asks the write log
 //! which pages of every such heap with a card side were written since the
-//! round before, and compares each slot's record on them with the one it
-//! held when last looked at; only a record that changed is looked at
-//! further. A record that went is made null where its slot shows one. A
+//! round before, reads them in pieces of 8 pages over up to six threads,
+//! and compares each slot's record on them with the one it held when last
+//! looked at; only a record that changed is looked at further. A record that went is made null where its slot shows one. A
 //! new record is made again on the card, over up to six threads, except
 //! where draws make it: a slot a draw read through a table within 8 frames
 //! is left to the draws (spec 05 3.16), as the title builds each draw's
@@ -20,10 +20,12 @@
 //! and the time spent asking, comparing and making.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::heap::{self, DescriptorHeap};
+use super::helpers;
 use super::pc::{self, PcHeap};
 use super::record::VIEW_TAG;
 use crate::draw::heap_pass;
@@ -210,11 +212,24 @@ impl Seen {
     /// with the new record's key, 0 for none; the last seen ones become
     /// these, made room for on first use.
     pub fn changed(&mut self, shape: Shape, first: u32, bytes: &[u8]) -> Vec<(u32, u64)> {
-        let count = usize::try_from(shape.count).unwrap_or(0);
+        self.fit(shape.count);
+        changed_records(shape, first, bytes, &mut self.last)
+    }
+
+    /// As [`Seen::changed`] for the records' keys `keys`, those of the
+    /// slots from `first` on, of a heap of `count` mirrored slots.
+    pub fn changed_keys(&mut self, count: u32, first: u32, keys: &[u64]) -> Vec<(u32, u64)> {
+        self.fit(count);
+        changed_against(first, keys, &mut self.last)
+    }
+
+    /// Makes room for the last seen records of `count` mirrored slots,
+    /// first use.
+    fn fit(&mut self, count: u32) {
+        let count = usize::try_from(count).unwrap_or(0);
         if self.last.len() < count {
             self.last.resize(count, 0);
         }
-        changed_records(shape, first, bytes, &mut self.last)
     }
 
     /// Puts `slots`, found in `frame`, to wait for a draw.
@@ -316,22 +331,78 @@ pub fn changed_records(
     bytes: &[u8],
     last: &mut [u64],
 ) -> Vec<(u32, u64)> {
+    changed_against(first, &keys_of(shape, bytes), last)
+}
+
+/// The keys of the records in `bytes`, slot by slot of `shape`.
+fn keys_of(shape: Shape, bytes: &[u8]) -> Vec<u64> {
     let step = usize::try_from(shape.step).unwrap_or(0).max(12);
+    bytes.chunks_exact(step).map(key_of).collect()
+}
+
+/// The slots from `first` whose record's key in `keys` is not the one
+/// `last` holds for it, with the new key; `last` takes the new keys. A
+/// slot past `last` is passed by.
+fn changed_against(first: u32, keys: &[u64], last: &mut [u64]) -> Vec<(u32, u64)> {
     let mut changed = Vec::new();
-    for (slot, words) in (first..).zip(bytes.chunks_exact(step)) {
+    for (slot, &key) in (first..).zip(keys) {
         let Some(seen) = usize::try_from(slot)
             .ok()
             .and_then(|slot| last.get_mut(slot))
         else {
             break;
         };
-        let key = key_of(words);
         if key != *seen {
             *seen = key;
             changed.push((slot, key));
         }
     }
     changed
+}
+
+/// The 64 KiB pages a thread reads and keys at a time.
+const READ_PAGES: u64 = 8;
+
+/// The pieces a round reads of the written runs `runs` of `shape`: slot
+/// ranges of 8 pages at most, each within its run.
+pub fn pieces(shape: Shape, runs: &[(u64, u64)]) -> Vec<(u32, u32)> {
+    let mut pieces = Vec::new();
+    for &(from, to) in runs {
+        let mut at = from;
+        while at < to {
+            let end = ((at / NOTE_PAGE + READ_PAGES) * NOTE_PAGE).min(to);
+            let (first, last) = shape.slots((at, end));
+            if first < last {
+                pieces.push((first, last));
+            }
+            at = end;
+        }
+    }
+    pieces
+}
+
+/// The keys of the records of slots `[first, last)` of `shape`, read from
+/// title memory; none where a page of them cannot be read.
+fn read_keys(shape: Shape, (first, last): (u32, u32)) -> Option<Vec<u64>> {
+    let at = usize::try_from(shape.start + u64::from(first) * shape.step).ok()?;
+    let length = usize::try_from(u64::from(last - first) * shape.step).ok()?;
+    let mut bytes = vec![0_u8; length];
+    ravana_sys::safe::read(at, &mut bytes).then(|| keys_of(shape, &bytes))
+}
+
+/// The keys of each of `pieces` of `shape`, in order, read over the
+/// threads kept for rounds and this one; none for a piece that cannot be
+/// read.
+fn read_all(shape: Shape, pieces: &[(u32, u32)]) -> Vec<Option<Vec<u64>>> {
+    let found: Vec<OnceLock<Vec<u64>>> = pieces.iter().map(|_| OnceLock::new()).collect();
+    helpers::each(pieces.len(), &|index| {
+        if let (Some(&piece), Some(place)) = (pieces.get(index), found.get(index))
+            && let Some(keys) = read_keys(shape, piece)
+        {
+            let _ = place.set(keys);
+        }
+    });
+    found.into_iter().map(OnceLock::into_inner).collect()
 }
 
 /// Whether a new record of `slot` is left to the draws in `frame`: a draw
@@ -347,44 +418,17 @@ const fn waits_for_a_draw(key: u64) -> bool {
     matches!(key >> 62, 1 | 2)
 }
 
-/// The threads that make a round's slots, with the round's own.
-const MAKERS: usize = 6;
-
 /// The slots a thread makes at a time.
 const MAKE_BATCH: usize = 256;
 
 /// Makes `slots` of `title` again on `card`, on `host`, not for a draw,
-/// in batches of 256 over up to six threads with this one.
+/// in batches of 256 over the threads kept for rounds and this one.
 fn make_all(host: &Host, title: &DescriptorHeap, card: &PcHeap, slots: &[u32]) {
-    let batches = slots.len().div_ceil(MAKE_BATCH);
-    let next = AtomicUsize::new(0);
-    let work = || {
-        loop {
-            let batch = next.fetch_add(1, Ordering::Relaxed);
-            let start = batch.saturating_mul(MAKE_BATCH);
-            let Some(chunk) = slots.get(start..(start + MAKE_BATCH).min(slots.len())) else {
-                break;
-            };
-            if chunk.is_empty() {
-                break;
-            }
-            for &slot in chunk {
-                pc::rebuild_slot(host, card, title, slot, false);
-            }
+    let batches: Vec<&[u32]> = slots.chunks(MAKE_BATCH).collect();
+    helpers::each(batches.len(), &|batch| {
+        for &slot in batches.get(batch).copied().unwrap_or_default() {
+            pc::rebuild_slot(host, card, title, slot, false);
         }
-    };
-    let helpers = batches.min(MAKERS).saturating_sub(1);
-    if helpers == 0 {
-        work();
-        return;
-    }
-    std::thread::scope(|scope| {
-        for _ in 0..helpers {
-            let _ = std::thread::Builder::new()
-                .name(String::from("ravana-heap-make"))
-                .spawn_scoped(scope, work);
-        }
-        work();
     });
 }
 
@@ -429,38 +473,39 @@ fn round_of(host: &Host, title: &DescriptorHeap, card: &PcHeap, frame: u64) -> b
     }
     let mut waiting = Vec::new();
     let comparing = Instant::now();
-    for run in runs {
-        let (first, last) = shape.slots(run);
-        if first >= last {
-            continue;
+    for &(from, to) in &runs {
+        tell(Told::Pages, (to - from).div_ceil(NOTE_PAGE));
+    }
+    let pieces = pieces(shape, &runs);
+    let read = read_all(shape, &pieces);
+    let mut changed = Vec::new();
+    {
+        let mut seen = title.seen();
+        for (&(first, last), keys) in pieces.iter().zip(read) {
+            let Some(keys) = keys else {
+                continue;
+            };
+            tell(Told::Looked, u64::from(last - first));
+            LOOKED.fetch_add(u64::from(last - first), Ordering::Relaxed);
+            changed.extend(seen.changed_keys(shape.count, first, &keys));
         }
-        tell(Told::Pages, (run.1 - run.0).div_ceil(NOTE_PAGE));
-        let at = shape.start + u64::from(first) * shape.step;
-        let length = usize::try_from(u64::from(last - first) * shape.step).unwrap_or(0);
-        let mut bytes = vec![0_u8; length];
-        if !ravana_sys::safe::read(usize::try_from(at).unwrap_or(0), &mut bytes) {
-            continue;
-        }
-        let changed = title.seen().changed(shape, first, &bytes);
-        tell(Told::Looked, u64::from(last - first));
-        LOOKED.fetch_add(u64::from(last - first), Ordering::Relaxed);
-        for (slot, key) in changed {
-            if state.is_some() && key != 0 {
-                if tabled(slot) {
-                    tell(Told::Left, 1);
-                    continue;
-                }
-                if waits_for_a_draw(key) {
-                    waiting.push(slot);
-                    continue;
-                }
-            }
-            if key == 0 && !card.shows(slot) {
+    }
+    for (slot, key) in changed {
+        if state.is_some() && key != 0 {
+            if tabled(slot) {
+                tell(Told::Left, 1);
                 continue;
             }
-            make.push(slot);
-            tell(Told::Made, 1);
+            if waits_for_a_draw(key) {
+                waiting.push(slot);
+                continue;
+            }
         }
+        if key == 0 && !card.shows(slot) {
+            continue;
+        }
+        make.push(slot);
+        tell(Told::Made, 1);
     }
     spend(Spent::Comparing, comparing);
     tell(

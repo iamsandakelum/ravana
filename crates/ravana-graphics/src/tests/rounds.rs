@@ -12,7 +12,9 @@ use super::method;
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::pc::rebuild_slot;
 use crate::descriptor::record::{self, VIEW_TAG};
-use crate::descriptor::round::{Seen, Shape, changed_records, left_to_draws, round, with_records};
+use crate::descriptor::round::{
+    Seen, Shape, changed_records, left_to_draws, pieces, round, with_records,
+};
 use crate::descriptor::write::{sampler, shader_resource};
 use crate::draw::backlog::{Backlog, Shadow};
 use crate::draw::heap_pass;
@@ -318,5 +320,26 @@ fn looks_only_at_pages_written_since() {
     assert_eq!(
         seen.written_since((from, to), &written, 9),
         Vec::<(u64, u64)>::new()
+    );
+}
+
+/// A round reads the written runs in pieces of 8 pages of 64 KiB at most,
+/// each within its run and cut to the mirrored slots.
+#[test]
+fn reads_runs_in_pieces_of_eight_pages() {
+    let page = 64_u64 << 10;
+    let shape = Shape {
+        start: 0x10_0000,
+        step: 32,
+        count: 20 * 2048,
+    };
+    let start = shape.start;
+    let runs = [
+        (start, start + 2 * page),
+        (start + 4 * page, start + 21 * page),
+    ];
+    assert_eq!(
+        pieces(shape, &runs),
+        vec![(0, 2 * 2048), (4 * 2048, 12 * 2048), (12 * 2048, 20 * 2048),]
     );
 }
