@@ -1,10 +1,10 @@
 //! The `[graphics]` settings of `ravana.toml`: how much of the card's
-//! memory Ravana plans for, how much texture detail lives on the card, and
-//! how much of the estimate of indirect light dark areas get while ray
-//! tracing is off. The game's process takes them as environment variables,
+//! memory Ravana plans for, how much texture detail lives on the card, how
+//! much of the estimate of indirect light dark areas get while ray tracing
+//! is off, and spec 15's three: how the game's ray tracing is made, how the
+//! picture is brought to the output's size, and the frames made between
+//! the game's own. The game's process takes them as environment variables,
 //! which a variable already set in Ravana's own environment overrides.
-//! Upscaling and frame generation are read and kept for the build that has
-//! DLSS: no runtime takes them yet.
 
 use std::fmt;
 use std::str::FromStr;
@@ -175,6 +175,78 @@ impl fmt::Display for TextureDetail {
     }
 }
 
+/// How the game's traced light, reflections and shadows are made, spec 15
+/// 3.1.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "String")]
+pub enum RayTracing {
+    /// Not traced: Ravana estimates the light that bounces into shade.
+    Off,
+    /// The game's own tracing, wholly on the shader cores: its walks, and
+    /// the node tests the console makes on its ray accelerators.
+    #[default]
+    Software,
+    /// The same rays on the card's ray-tracing hardware, through DXR 1.1.
+    Hardware,
+}
+
+impl RayTracing {
+    /// Every setting, in the order they are offered.
+    pub const ALL: [Self; 3] = [Self::Off, Self::Software, Self::Hardware];
+
+    /// The name used in `ravana.toml` and the game's environment.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Software => "software",
+            Self::Hardware => "hardware",
+        }
+    }
+}
+
+impl FromStr for RayTracing {
+    type Err = String;
+
+    /// Parses a [`RayTracing::key`], trimmed and in any case.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|setting| setting.key().eq_ignore_ascii_case(text.trim()))
+            .ok_or_else(|| {
+                format!(
+                    "unknown ray tracing `{text}`: use {}",
+                    one_of(&Self::ALL.map(Self::key))
+                )
+            })
+    }
+}
+
+/// `keys` as a sentence names them: commas between them and `or` before
+/// the last, so a refusal names every value however many there are.
+fn one_of(keys: &[&str]) -> String {
+    match keys {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+impl TryFrom<String> for RayTracing {
+    type Error = String;
+
+    /// The setting `text` names.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl fmt::Display for RayTracing {
+    /// Writes the setting's name.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.key())
+    }
+}
+
 /// How much smaller than the output DLSS draws the scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DlssMode {
@@ -203,57 +275,160 @@ impl DlssMode {
     }
 }
 
-/// How the picture is brought to the output's size.
+/// How much smaller than the output AMD's FSR draws the scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsrMode {
+    /// At the output's size, for its anti-aliasing alone.
+    Native,
+    /// One part in 1.5 of the output's size each way.
+    Quality,
+    /// One part in 1.7 of it.
+    Balanced,
+    /// Half of it.
+    Performance,
+    /// A third of it.
+    UltraPerformance,
+}
+
+impl FsrMode {
+    /// The mode's name, as AMD gives it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Native => "Native AA",
+            Self::Quality => "Quality",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+            Self::UltraPerformance => "Ultra Performance",
+        }
+    }
+}
+
+/// How the picture is brought to the output's size, spec 15 3.1.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "String")]
 pub enum Upscaling {
-    /// What suits the PC.
-    #[default]
-    Auto,
     /// The game's own upscaler, the one the console uses.
+    #[default]
     Game,
     /// NVIDIA's DLSS in a mode.
     Dlss(DlssMode),
+    /// AMD's FSR in a mode.
+    Fsr(FsrMode),
 }
 
 impl Upscaling {
     /// Every setting, in the order they are offered.
-    const ALL: [Self; 7] = [
-        Self::Auto,
+    pub const ALL: [Self; 11] = [
         Self::Game,
         Self::Dlss(DlssMode::Dlaa),
         Self::Dlss(DlssMode::Quality),
         Self::Dlss(DlssMode::Balanced),
         Self::Dlss(DlssMode::Performance),
         Self::Dlss(DlssMode::UltraPerformance),
+        Self::Fsr(FsrMode::Native),
+        Self::Fsr(FsrMode::Quality),
+        Self::Fsr(FsrMode::Balanced),
+        Self::Fsr(FsrMode::Performance),
+        Self::Fsr(FsrMode::UltraPerformance),
     ];
 
-    /// The name used in `ravana.toml`.
+    /// The name used in `ravana.toml` and the game's environment.
     pub const fn key(self) -> &'static str {
         match self {
-            Self::Auto => "auto",
             Self::Game => "game",
             Self::Dlss(DlssMode::Dlaa) => "dlaa",
             Self::Dlss(DlssMode::Quality) => "dlss-quality",
             Self::Dlss(DlssMode::Balanced) => "dlss-balanced",
             Self::Dlss(DlssMode::Performance) => "dlss-performance",
             Self::Dlss(DlssMode::UltraPerformance) => "dlss-ultra-performance",
+            Self::Fsr(FsrMode::Native) => "fsr-native",
+            Self::Fsr(FsrMode::Quality) => "fsr-quality",
+            Self::Fsr(FsrMode::Balanced) => "fsr-balanced",
+            Self::Fsr(FsrMode::Performance) => "fsr-performance",
+            Self::Fsr(FsrMode::UltraPerformance) => "fsr-ultra-performance",
         }
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the upscaler's path change and the launch screen's notes will take their sizes from here"
+    )
+)]
+impl Upscaling {
+    /// The FidelityFX quality mode the game is given for the mode, from
+    /// native anti-aliasing's 0 to ultra performance's 4, spec 15 3.6.2;
+    /// none for the game's own.
+    pub(crate) const fn quality_mode(self) -> Option<u32> {
+        match self {
+            Self::Game => None,
+            Self::Dlss(DlssMode::Dlaa) | Self::Fsr(FsrMode::Native) => Some(0),
+            Self::Dlss(DlssMode::Quality) | Self::Fsr(FsrMode::Quality) => Some(1),
+            Self::Dlss(DlssMode::Balanced) | Self::Fsr(FsrMode::Balanced) => Some(2),
+            Self::Dlss(DlssMode::Performance) | Self::Fsr(FsrMode::Performance) => Some(3),
+            Self::Dlss(DlssMode::UltraPerformance) | Self::Fsr(FsrMode::UltraPerformance) => {
+                Some(4)
+            }
+        }
+    }
+
+    /// The share of the output's size each way the scene is drawn at, as
+    /// the game holds it in a 32-bit float, spec 15 3.6.2; none for the
+    /// game's own.
+    const fn scale(self) -> Option<f32> {
+        match self {
+            Self::Game => None,
+            Self::Dlss(DlssMode::Dlaa) | Self::Fsr(FsrMode::Native) => Some(1.0),
+            Self::Dlss(DlssMode::Quality) | Self::Fsr(FsrMode::Quality) => Some(2.0 / 3.0),
+            Self::Dlss(DlssMode::Balanced) => Some(0.58),
+            Self::Fsr(FsrMode::Balanced) => Some(1.0 / 1.7),
+            Self::Dlss(DlssMode::Performance) | Self::Fsr(FsrMode::Performance) => Some(0.5),
+            Self::Dlss(DlssMode::UltraPerformance) | Self::Fsr(FsrMode::UltraPerformance) => {
+                Some(1.0 / 3.0)
+            }
+        }
+    }
+
+    /// The size the game draws its scene at for an output of `output`
+    /// pixels, spec 15 3.6.2: each side times the mode's scale in 32-bit
+    /// floats, truncated, as the game works it out; none for the game's
+    /// own. DLSS's own answer for a mode rounds instead, 1707x960 for
+    /// Quality at 2560x1440, and its context takes any size within the
+    /// range it answers.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a side times a scale of at most 1 truncates to a side no longer"
+    )]
+    pub(crate) fn render_size(self, output: (u32, u32)) -> Option<(u32, u32)> {
+        let scale = self.scale()?;
+        let side = |length: u32| {
+            let length = f32::from(u16::try_from(length).unwrap_or(u16::MAX));
+            (length * scale) as u32
+        };
+        Some((side(output.0), side(output.1)))
     }
 }
 
 impl FromStr for Upscaling {
     type Err = String;
 
-    /// Parses an [`Upscaling::key`].
+    /// Parses an [`Upscaling::key`], trimmed and in any case; `auto`, the
+    /// default of the files written before the game's own was, reads as
+    /// the game's own.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.trim().eq_ignore_ascii_case("auto") {
+            return Ok(Self::Game);
+        }
         Self::ALL
             .into_iter()
             .find(|setting| setting.key().eq_ignore_ascii_case(text.trim()))
             .ok_or_else(|| {
                 format!(
-                    "unknown upscaling `{text}`: use auto, game, dlaa, dlss-quality, \
-                     dlss-balanced, dlss-performance or dlss-ultra-performance"
+                    "unknown upscaling `{text}`: use {}",
+                    one_of(&Self::ALL.map(Self::key))
                 )
             })
     }
@@ -275,29 +450,51 @@ impl fmt::Display for Upscaling {
     }
 }
 
-/// How many frames DLSS shows for each frame the game draws.
+/// Whose frame generation makes frames between the game's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    /// NVIDIA's DLSS frame generation.
+    Dlss,
+    /// AMD's FSR frame generation.
+    Fsr,
+}
+
+/// Frames made between the game's own, spec 15 3.1.1: none, or a kind and
+/// how many frames are shown for each the game draws. DLSS shows two on
+/// RTX 40 and 50 cards, three to six and a number of its own choosing
+/// only on RTX 50, each capped by what the card answers; FSR shows two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "FramesText")]
 pub enum FrameGeneration {
     /// None made: every frame shown is one the game drew.
     #[default]
     Off,
-    /// Two shown for each drawn.
-    Double,
-    /// Three shown for each drawn.
-    Triple,
-    /// Four shown for each drawn.
-    Quadruple,
+    /// DLSS shows two for each drawn.
+    Dlss2x,
+    /// DLSS shows three for each drawn.
+    Dlss3x,
+    /// DLSS shows four for each drawn.
+    Dlss4x,
+    /// DLSS shows five for each drawn.
+    Dlss5x,
+    /// DLSS shows six for each drawn.
+    Dlss6x,
+    /// DLSS chooses how many to show for each drawn, up to six, as the
+    /// display's refresh calls for.
+    DlssDynamic,
+    /// FSR shows two for each drawn.
+    Fsr2x,
 }
 
-/// A frame generation setting as `ravana.toml` writes it: `"off"`, or the
-/// frames shown for each drawn, as a number or as text.
+/// A frame generation setting as `ravana.toml` writes it: a key, or, as
+/// files did before the kinds, the frames shown for each drawn as a number
+/// or as text.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum FramesText {
     /// Frames shown for each drawn.
     Number(u32),
-    /// `"off"`, or a number written as text.
+    /// A key, or a number written as text.
     Text(String),
 }
 
@@ -315,29 +512,89 @@ impl TryFrom<FramesText> for FrameGeneration {
 
 impl FrameGeneration {
     /// Every setting, in the order they are offered.
-    const ALL: [Self; 4] = [Self::Off, Self::Double, Self::Triple, Self::Quadruple];
+    pub const ALL: [Self; 8] = [
+        Self::Off,
+        Self::Dlss2x,
+        Self::Dlss3x,
+        Self::Dlss4x,
+        Self::Dlss5x,
+        Self::Dlss6x,
+        Self::DlssDynamic,
+        Self::Fsr2x,
+    ];
 
-    /// The name used in `ravana.toml`: `off`, or the frames shown for each
-    /// drawn.
+    /// The name used in `ravana.toml` and the game's environment.
     pub const fn key(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Double => "2",
-            Self::Triple => "3",
-            Self::Quadruple => "4",
+            Self::Dlss2x => "dlss-2x",
+            Self::Dlss3x => "dlss-3x",
+            Self::Dlss4x => "dlss-4x",
+            Self::Dlss5x => "dlss-5x",
+            Self::Dlss6x => "dlss-6x",
+            Self::DlssDynamic => "dlss-dynamic",
+            Self::Fsr2x => "fsr-2x",
         }
+    }
+
+    /// Whose frame generation it is; none when off.
+    pub const fn kind(self) -> Option<FrameKind> {
+        match self {
+            Self::Off => None,
+            Self::Dlss2x
+            | Self::Dlss3x
+            | Self::Dlss4x
+            | Self::Dlss5x
+            | Self::Dlss6x
+            | Self::DlssDynamic => Some(FrameKind::Dlss),
+            Self::Fsr2x => Some(FrameKind::Fsr),
+        }
+    }
+
+    /// The frames shown for each the game draws: 1 when off, and the most
+    /// DLSS may show when it chooses.
+    pub const fn count(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::Dlss2x | Self::Fsr2x => 2,
+            Self::Dlss3x => 3,
+            Self::Dlss4x => 4,
+            Self::Dlss5x => 5,
+            Self::Dlss6x | Self::DlssDynamic => 6,
+        }
+    }
+
+    /// Whether DLSS chooses how many frames to show for each drawn.
+    pub const fn dynamic(self) -> bool {
+        matches!(self, Self::DlssDynamic)
     }
 }
 
 impl FromStr for FrameGeneration {
     type Err = String;
 
-    /// Parses a [`FrameGeneration::key`].
+    /// Parses a [`FrameGeneration::key`], trimmed and in any case; 2, 3 and
+    /// 4, as files wrote DLSS's counts before the kinds, read as DLSS.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|setting| setting.key().eq_ignore_ascii_case(text.trim()))
-            .ok_or_else(|| format!("unknown frame generation `{text}`: use off, 2, 3 or 4"))
+        let text = text.trim();
+        let older = match text {
+            "2" => Some(Self::Dlss2x),
+            "3" => Some(Self::Dlss3x),
+            "4" => Some(Self::Dlss4x),
+            _ => None,
+        };
+        older
+            .or_else(|| {
+                Self::ALL
+                    .into_iter()
+                    .find(|setting| setting.key().eq_ignore_ascii_case(text))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "unknown frame generation `{text}`: use {}",
+                    one_of(&Self::ALL.map(Self::key))
+                )
+            })
     }
 }
 
@@ -363,10 +620,13 @@ pub struct Graphics {
     /// Ravana's default.
     #[serde(default, deserialize_with = "dark_share")]
     pub dark_areas: Option<f32>,
+    /// How the game's traced light, reflections and shadows are made.
+    #[serde(default)]
+    pub ray_tracing: RayTracing,
     /// How the picture is brought to the output's size.
     #[serde(default)]
     pub upscaling: Upscaling,
-    /// How many frames DLSS shows for each frame the game draws.
+    /// The frames made between the game's own.
     #[serde(default)]
     pub frame_generation: FrameGeneration,
 }
@@ -389,19 +649,33 @@ fn dark_share<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<f32>
 impl Graphics {
     /// The environment variables the game's process takes for these
     /// settings, with their values: the card's memory when it is limited,
-    /// the one setting the runtime reads so far.
+    /// and spec 15's three always, so the game never falls back on a
+    /// default of its own.
     pub fn environment(&self) -> Vec<(&'static str, String)> {
-        self.vram_limit
+        let mut variables: Vec<(&'static str, String)> = self
+            .vram_limit
             .mebibytes()
             .map(|mebibytes| ("RAVANA_VRAM_BUDGET_MB", mebibytes.to_string()))
             .into_iter()
-            .collect()
+            .collect();
+        variables.extend([
+            ("RAVANA_RAY_TRACING", self.ray_tracing.key().to_owned()),
+            ("RAVANA_UPSCALING", self.upscaling.key().to_owned()),
+            (
+                "RAVANA_FRAME_GENERATION",
+                self.frame_generation.key().to_owned(),
+            ),
+        ]);
+        variables
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DlssMode, FrameGeneration, Graphics, TextureDetail, Upscaling, VramLimit};
+    use super::{
+        DlssMode, FrameGeneration, FrameKind, FsrMode, Graphics, RayTracing, TextureDetail,
+        Upscaling, VramLimit,
+    };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
     #[test]
@@ -449,49 +723,223 @@ mod tests {
         assert!(read("sharpness = 1").is_err());
     }
 
-    /// Upscaling and frame generation read back from their keys, frames as
-    /// numbers or text, and refuse what they do not know.
+    /// Case 1 of spec 15 and the keys: `upscaling = "auto"`, the default of
+    /// files written before, reads as the game's own, now the default, which
+    /// the game's process is told as `game`; every setting reads back from
+    /// its key, in any case and with spaces around it, and what is not one
+    /// refuses the file with the values named.
     #[test]
-    fn reads_upscaling_and_frames() {
+    fn upscaling_keys_parse() {
         let read = |text: &str| toml::from_str::<Graphics>(text);
-        let graphics = read("upscaling = \"dlss-balanced\"\nframe_generation = \"4\"\n").unwrap();
-        assert_eq!(graphics.upscaling, Upscaling::Dlss(DlssMode::Balanced));
-        assert_eq!(graphics.frame_generation, FrameGeneration::Quadruple);
+        let graphics = read("upscaling = \"auto\"\n").unwrap();
+        assert_eq!(graphics.upscaling, Upscaling::Game);
+        assert!(
+            graphics
+                .environment()
+                .contains(&("RAVANA_UPSCALING", String::from("game")))
+        );
+        assert_eq!(Graphics::default().upscaling, Upscaling::Game);
         assert_eq!(
-            read("frame_generation = 2").unwrap().frame_generation,
-            FrameGeneration::Double
+            read("upscaling = \" DLAA \"").unwrap().upscaling,
+            Upscaling::Dlss(DlssMode::Dlaa)
         );
         assert_eq!(
-            read("upscaling = \"DLAA\"").unwrap().upscaling,
-            Upscaling::Dlss(DlssMode::Dlaa)
+            read("upscaling = \"fsr-balanced\"").unwrap().upscaling,
+            Upscaling::Fsr(FsrMode::Balanced)
         );
         for setting in Upscaling::ALL {
             assert_eq!(setting.key().parse::<Upscaling>(), Ok(setting));
         }
+        let refused = read("upscaling = \"fsr\"").unwrap_err().to_string();
+        for setting in Upscaling::ALL {
+            assert!(refused.contains(setting.key()), "{refused}");
+        }
+        assert_eq!(DlssMode::UltraPerformance.name(), "Ultra Performance");
+        assert_eq!(FsrMode::Native.name(), "Native AA");
+    }
+
+    /// Case 2 of spec 15: `frame_generation = 3`, as files wrote DLSS's
+    /// counts before the kinds, reads as `dlss-3x`, and `"FSR-2x"` as
+    /// `fsr-2x`; 5, `"fsr-3x"` and `"dlss"` refuse the file with the values
+    /// named. Each setting has its kind and count.
+    #[test]
+    fn reads_frame_generation() {
+        let read = |text: &str| toml::from_str::<Graphics>(text);
+        assert_eq!(
+            read("frame_generation = 3").unwrap().frame_generation,
+            FrameGeneration::Dlss3x
+        );
+        assert_eq!(
+            read("frame_generation = \"2\"").unwrap().frame_generation,
+            FrameGeneration::Dlss2x
+        );
+        assert_eq!(
+            read("frame_generation = \"FSR-2x\"")
+                .unwrap()
+                .frame_generation,
+            FrameGeneration::Fsr2x
+        );
+        for refused in ["5", "\"fsr-3x\"", "\"dlss\""] {
+            let error = read(&format!("frame_generation = {refused}"))
+                .unwrap_err()
+                .to_string();
+            for setting in FrameGeneration::ALL {
+                assert!(error.contains(setting.key()), "{error}");
+            }
+        }
         for setting in FrameGeneration::ALL {
             assert_eq!(setting.key().parse::<FrameGeneration>(), Ok(setting));
         }
-        assert_eq!(DlssMode::UltraPerformance.name(), "Ultra Performance");
-        assert!(read("upscaling = \"fsr\"").is_err());
-        assert!(read("frame_generation = 5").is_err());
-        assert_eq!(Graphics::default().upscaling, Upscaling::Auto);
+        assert_eq!(
+            (FrameGeneration::Off.kind(), FrameGeneration::Off.count()),
+            (None, 1)
+        );
+        assert_eq!(
+            (
+                FrameGeneration::Dlss4x.kind(),
+                FrameGeneration::Dlss4x.count()
+            ),
+            (Some(FrameKind::Dlss), 4)
+        );
+        assert_eq!(
+            (
+                FrameGeneration::Fsr2x.kind(),
+                FrameGeneration::Fsr2x.count()
+            ),
+            (Some(FrameKind::Fsr), 2)
+        );
+        assert_eq!(
+            read("frame_generation = \"DLSS-6x\"")
+                .unwrap()
+                .frame_generation,
+            FrameGeneration::Dlss6x
+        );
+        let dynamic = read("frame_generation = \"dlss-dynamic\"")
+            .unwrap()
+            .frame_generation;
+        assert!(dynamic.dynamic() && !FrameGeneration::Dlss5x.dynamic());
+        assert_eq!(
+            (
+                dynamic.kind(),
+                dynamic.count(),
+                FrameGeneration::Dlss5x.count()
+            ),
+            (Some(FrameKind::Dlss), 6, 5)
+        );
+        assert_eq!(Graphics::default().frame_generation, FrameGeneration::Off);
     }
 
-    /// The game's process is told the card's memory when it is limited,
-    /// and nothing of the settings the runtime does not read.
+    /// Case 3 of spec 15: `ray_tracing = " Hardware "` reads as hardware and
+    /// `"on"` refuses the file; the default, as the game runs today, is
+    /// software.
+    #[test]
+    fn reads_ray_tracing() {
+        let read = |text: &str| toml::from_str::<Graphics>(text);
+        assert_eq!(
+            read("ray_tracing = \" Hardware \"").unwrap().ray_tracing,
+            RayTracing::Hardware
+        );
+        let refused = read("ray_tracing = \"on\"").unwrap_err().to_string();
+        assert!(refused.contains("off, software or hardware"), "{refused}");
+        for setting in RayTracing::ALL {
+            assert_eq!(setting.key().parse::<RayTracing>(), Ok(setting));
+        }
+        assert_eq!(Graphics::default().ray_tracing, RayTracing::Software);
+    }
+
+    /// Case 8's sizes of spec 15: the scene the game draws for each mode at
+    /// 2560x1440, and FSR Balanced at 1920x1080, each side times the
+    /// mode's scale in 32-bit floats, truncated; the game's own draws no
+    /// size of Ravana's.
+    #[test]
+    fn render_sizes() {
+        let at = (2560, 1440);
+        let sizes: Vec<Option<(u32, u32)>> = Upscaling::ALL
+            .iter()
+            .map(|setting| setting.render_size(at))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                None,
+                Some((2560, 1440)),
+                Some((1706, 960)),
+                Some((1484, 835)),
+                Some((1280, 720)),
+                Some((853, 480)),
+                Some((2560, 1440)),
+                Some((1706, 960)),
+                Some((1505, 847)),
+                Some((1280, 720)),
+                Some((853, 480)),
+            ]
+        );
+        assert_eq!(
+            Upscaling::Fsr(FsrMode::Balanced).render_size((1920, 1080)),
+            Some((1129, 635))
+        );
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Balanced).render_size((3840, 2160)),
+            Some((2227, 1252))
+        );
+    }
+
+    /// Spec 15 3.6.2's quality modes: DLAA and FSR's native anti-aliasing
+    /// are 0, each smaller mode one more up to ultra performance's 4, and
+    /// the game's own is given none.
+    #[test]
+    fn quality_modes() {
+        let modes: Vec<Option<u32>> = Upscaling::ALL
+            .iter()
+            .map(|setting| setting.quality_mode())
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                None,
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+            ]
+        );
+    }
+
+    /// The game's process is told the card's memory when it is limited, and
+    /// the ray tracing, upscaling and frame generation asked, their defaults
+    /// too.
     #[test]
     fn tells_the_game() {
         let graphics = Graphics {
             vram_limit: VramLimit::Gigabytes(6),
             texture_detail: TextureDetail::All,
             dark_areas: Some(0.0),
+            ray_tracing: RayTracing::Hardware,
             upscaling: Upscaling::Dlss(DlssMode::Quality),
-            frame_generation: FrameGeneration::Double,
+            frame_generation: FrameGeneration::Dlss2x,
         };
         assert_eq!(
             graphics.environment(),
-            vec![("RAVANA_VRAM_BUDGET_MB", String::from("6144"))]
+            vec![
+                ("RAVANA_VRAM_BUDGET_MB", String::from("6144")),
+                ("RAVANA_RAY_TRACING", String::from("hardware")),
+                ("RAVANA_UPSCALING", String::from("dlss-quality")),
+                ("RAVANA_FRAME_GENERATION", String::from("dlss-2x")),
+            ]
         );
-        assert_eq!(Graphics::default().environment(), Vec::new());
+        assert_eq!(
+            Graphics::default().environment(),
+            vec![
+                ("RAVANA_RAY_TRACING", String::from("software")),
+                ("RAVANA_UPSCALING", String::from("game")),
+                ("RAVANA_FRAME_GENERATION", String::from("off")),
+            ]
+        );
     }
 }

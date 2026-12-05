@@ -10,6 +10,7 @@ pub mod logging;
 pub mod output;
 pub mod panel;
 pub mod progress;
+pub mod refresh;
 pub mod relay;
 pub mod settings;
 pub mod sheet;

@@ -1305,9 +1305,19 @@ fn slow_of(text: &str) -> HashMap<String, (u32, u32)> {
     slow
 }
 
+/// The variables a warm's process takes for `config`'s `[graphics]`
+/// settings, spec 15 3.1.1: the game's own, by the game's rule, those that
+/// Ravana's own environment, as `set` says of each, does not set, so that
+/// the warm builds what the game runs.
+fn warm_environment(config: &Config, set: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
+    crate::run::unset(config.graphics.environment(), set)
+}
+
 /// A process of the image building `records`, or telling the keys of the
 /// book's records when there are none, told where Ravana's home, its
-/// settings file and the game are.
+/// settings file and the game are, and given the `[graphics]` settings'
+/// variables, [`warm_environment`], where Ravana's own environment does not
+/// set them, so that it builds what the game will run.
 ///
 /// # Errors
 ///
@@ -1333,6 +1343,9 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
         .env("RAVANA_HOME", &shared.config.home)
         .env("RAVANA_GAME_DIR", &shared.game.game_dir)
         .env("RAVANA_CONSOLE", shared.config.console.key())
+        .envs(warm_environment(shared.config, |variable| {
+            std::env::var_os(variable).is_some()
+        }))
         .env_remove("RAVANA_LOG_FILE")
         .env_remove(ravana_core::relay::ENV)
         .stdin(Stdio::null())
@@ -1715,9 +1728,34 @@ pub(crate) mod tests {
     use super::{
         BOOK_EARLY, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK, Face, Order, Outcome,
         SLOW_FILE, Slot, Tally, book_bytes, book_records, book_source, crashed, fits,
-        nothing_sheet, runs, slow_of, tally_rows,
+        nothing_sheet, runs, slow_of, tally_rows, warm_environment,
     };
     use crate::guard::WIDEST;
+
+    /// Case 77 of spec 15, the environment's part: a warm's process takes
+    /// the `[graphics]` settings' variables as the game does, ray tracing
+    /// asked as hardware giving `RAVANA_RAY_TRACING=hardware`, and a
+    /// `RAVANA_RAY_TRACING` already set in Ravana's own environment wins.
+    #[test]
+    fn warms_take_the_graphics_settings() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ravana.toml");
+        std::fs::write(&file, "[graphics]\nray_tracing = \"hardware\"\n").unwrap();
+        let config = ravana_core::Config::load(&ravana_core::ConfigOverrides {
+            config_file: Some(file),
+            home: Some(folder.path().to_path_buf()),
+            ..ravana_core::ConfigOverrides::default()
+        })
+        .unwrap();
+        let given = warm_environment(&config, |_| false);
+        assert!(given.contains(&("RAVANA_RAY_TRACING", String::from("hardware"))));
+        assert!(given.contains(&("RAVANA_FRAME_GENERATION", String::from("off"))));
+        let kept = warm_environment(&config, |variable| variable == "RAVANA_RAY_TRACING");
+        assert!(
+            kept.iter()
+                .all(|(variable, _)| *variable != "RAVANA_RAY_TRACING")
+        );
+    }
 
     /// Records fall into runs in their order, none longer than a process
     /// takes.

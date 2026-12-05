@@ -18,10 +18,10 @@ pub mod formats;
 pub mod hold;
 mod logo;
 pub mod meter;
-pub mod pacing;
 pub mod plan;
 pub mod present;
 pub mod route;
+pub mod vrr;
 
 /// Tells the logo on the start screen that the title took a press of A,
 /// which leaves that screen.
@@ -37,3 +37,6 @@ mod draw_tests;
 
 #[cfg(test)]
 mod present_tests;
+
+#[cfg(test)]
+mod display_check;

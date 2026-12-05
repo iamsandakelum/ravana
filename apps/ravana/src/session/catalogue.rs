@@ -17,10 +17,24 @@ pub(crate) enum Meaning {
     Adapter,
     /// The graphics device is ready.
     DeviceReady,
+    /// The upscaler asked for could not run, and the game's own upscales.
+    UpscalingRefused,
+    /// What upscales, as asked.
+    Upscaling,
+    /// The frame generation asked for runs off.
+    FramesOff,
     /// The route frames take to the display.
     Route,
     /// The card refused frames shown between refreshes.
     VrrRefused,
+    /// Frames wait for whole refreshes: no variable refresh is needed.
+    VrrNotNeeded,
+    /// The variable refresh paces frames.
+    VrrOn,
+    /// Frames wait for an uneven number of refreshes.
+    VrrOff,
+    /// The display's variable refresh is off in the card's own settings.
+    VrrNotInUse,
     /// The game set its frame interval.
     FrameInterval,
     /// The game's first frame.
@@ -59,7 +73,7 @@ pub(crate) enum Match {
 /// The events of note: target, the message or the text it starts or ends
 /// with past its filled-in part, how it matches, and what it means; the
 /// first that matches counts.
-pub(crate) const KEYS: [(&str, &str, Match, Meaning); 17] = [
+pub(crate) const KEYS: [(&str, &str, Match, Meaning); 24] = [
     (
         "imports",
         "the executable's imports are bound",
@@ -84,12 +98,39 @@ pub(crate) const KEYS: [(&str, &str, Match, Meaning); 17] = [
         Match::Whole,
         Meaning::DeviceReady,
     ),
-    ("host", "presented through: ", Match::Start, Meaning::Route),
     (
-        "host",
-        "the card refused a frame going out between refreshes; frames wait for the refresh from now on",
-        Match::Whole,
+        "d3d12",
+        "upscaling: refused",
+        Match::Start,
+        Meaning::UpscalingRefused,
+    ),
+    ("d3d12", "upscaling: ", Match::Start, Meaning::Upscaling),
+    (
+        "d3d12",
+        "frame generation: runs off",
+        Match::Start,
+        Meaning::FramesOff,
+    ),
+    ("d3d12", "presented through: ", Match::Start, Meaning::Route),
+    (
+        "d3d12",
+        "vrr: tearing refused; ",
+        Match::Start,
         Meaning::VrrRefused,
+    ),
+    (
+        "d3d12",
+        "vrr: not needed; ",
+        Match::Start,
+        Meaning::VrrNotNeeded,
+    ),
+    ("d3d12", "vrr: on (range ", Match::Start, Meaning::VrrOn),
+    ("d3d12", "vrr: off; ", Match::Start, Meaning::VrrOff),
+    (
+        "d3d12",
+        "vrr: not in use; ",
+        Match::Start,
+        Meaning::VrrNotInUse,
     ),
     (
         "pace",
@@ -175,7 +216,7 @@ pub(crate) const fn row(meaning: Meaning) -> Option<(Mark, &'static str)> {
         Meaning::BootstrapFailed => (Mark::Failed, "Ravana could not start the game"),
         Meaning::VrrRefused => (
             Mark::Warning,
-            "the card refused variable refresh: frames wait for each refresh",
+            "presents between refreshes refused: frames wait for each refresh",
         ),
         Meaning::FirstFrame => (Mark::Done, "the game's first frame is on screen"),
         Meaning::SignedIn => (Mark::Done, "signed in, offline"),
@@ -191,6 +232,13 @@ pub(crate) const fn row(meaning: Meaning) -> Option<(Mark, &'static str)> {
         Meaning::Bound
         | Meaning::Adapter
         | Meaning::DeviceReady
+        | Meaning::UpscalingRefused
+        | Meaning::Upscaling
+        | Meaning::FramesOff
+        | Meaning::VrrNotNeeded
+        | Meaning::VrrOn
+        | Meaning::VrrOff
+        | Meaning::VrrNotInUse
         | Meaning::Route
         | Meaning::FrameInterval
         | Meaning::Hidden
@@ -282,7 +330,7 @@ mod tests {
     #[test]
     fn matches_messages() {
         assert_eq!(
-            meaning(&event("host", Level::INFO, "presented through: composed")),
+            meaning(&event("d3d12", Level::INFO, "presented through: composed")),
             Some(Meaning::Route)
         );
         assert_eq!(
@@ -337,6 +385,99 @@ mod tests {
             )),
             Some(Meaning::Ended)
         );
+    }
+
+    /// Spec 15's lines under `d3d12` take their own rows: the start lines,
+    /// the variable refresh lines and the route, which no longer counts
+    /// under `host`.
+    #[test]
+    fn matches_the_spec_15_lines() {
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "vrr: not in use; built-in panel has variable refresh but it is off: turn on G-SYNC"
+            )),
+            Some(Meaning::VrrNotInUse)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::INFO,
+                "vrr: not needed; 8 refreshes a frame at 240 Hz and 30 frames a second"
+            )),
+            Some(Meaning::VrrNotNeeded)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::INFO,
+                "vrr: on (range 48 to 100 Hz); 30 frames a second, each shown twice"
+            )),
+            Some(Meaning::VrrOn)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "vrr: off; built-in panel has no variable refresh"
+            )),
+            Some(Meaning::VrrOff)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "vrr: tearing refused; DXGI refused 3 presents between refreshes in a row, so frames wait for each refresh from now on"
+            )),
+            Some(Meaning::VrrRefused)
+        );
+        assert_eq!(
+            meaning(&event("host", Level::INFO, "presented through: composed")),
+            None
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "upscaling: refused; asked dlss-quality: not in this build yet"
+            )),
+            Some(Meaning::UpscalingRefused)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::INFO,
+                "upscaling: the game's own upscaler, as the console"
+            )),
+            Some(Meaning::Upscaling)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "frame generation: runs off; asked dlss-2x: not in this build yet"
+            )),
+            Some(Meaning::FramesOff)
+        );
+    }
+
+    /// Case 79 of spec 15: no key stands behind an earlier one that takes
+    /// its messages, so a key that begins with another, under the same
+    /// target, comes before it.
+    #[test]
+    fn longer_keys_come_first() {
+        for (place, &(target, key, _, _)) in KEYS.iter().enumerate() {
+            for &(before, earlier, how, _) in &KEYS[..place] {
+                let takes = before == target
+                    && match how {
+                        Match::Whole => key == earlier,
+                        Match::Start => key.starts_with(earlier),
+                        Match::End => key.ends_with(earlier),
+                    };
+                assert!(!takes, "`{earlier}` takes the messages of `{key}`");
+            }
+        }
     }
 
     /// Every row the catalogue adds fits the feed at 80 columns.
