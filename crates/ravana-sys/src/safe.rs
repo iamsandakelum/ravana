@@ -110,6 +110,37 @@ core::arch::global_asm!(
     "    vzeroupper",
     "    mov rax, r9",
     "    ret",
+    ".globl ravana_safe_keys",
+    ".globl ravana_safe_keys_end",
+    ".globl ravana_safe_keys_out",
+    ".p2align 4",
+    "ravana_safe_keys:",
+    "    test r8, r8",
+    "    jz 3f",
+    "1:",
+    "    mov eax, dword ptr [rcx]",
+    "    cmp eax, r9d",
+    "    jne 2f",
+    "    mov eax, dword ptr [rcx + 8]",
+    "    shl rax, 32",
+    "    mov r10d, dword ptr [rcx + 4]",
+    "    or rax, r10",
+    "    jmp 4f",
+    "2:",
+    "    xor eax, eax",
+    "4:",
+    "    mov qword ptr [rdx], rax",
+    "    add rcx, 32",
+    "    add rdx, 8",
+    "    dec r8",
+    "    jnz 1b",
+    "3:",
+    "    xor eax, eax",
+    "    ret",
+    "ravana_safe_keys_end:",
+    "ravana_safe_keys_out:",
+    "    mov rax, r8",
+    "    ret",
 );
 
 unsafe extern "C" {
@@ -142,6 +173,14 @@ unsafe extern "C" {
     fn ravana_safe_merge_blocks_end();
     /// Where a fault in [`ravana_safe_merge_blocks`] resumes.
     fn ravana_safe_merge_blocks_out();
+    /// The keys of `count` 32-byte records from `records` into `keys` (see
+    /// [`record_keys`]): returns the records left, the faulting one
+    /// included, 0 when all were read.
+    fn ravana_safe_keys(records: usize, keys: usize, count: usize, tag: u32) -> u64;
+    /// The end of [`ravana_safe_keys`]'s faulting range.
+    fn ravana_safe_keys_end();
+    /// Where a fault in [`ravana_safe_keys`] resumes.
+    fn ravana_safe_keys_out();
 }
 
 /// Whether the processor runs the AVX2 forms; asked once.
@@ -170,7 +209,7 @@ pub struct Routine {
 }
 
 /// Every routine that touches memory that may vanish.
-fn routines() -> [Routine; 3] {
+fn routines() -> [Routine; 4] {
     [
         Routine {
             start: ravana_safe_copy as *const () as usize,
@@ -186,6 +225,11 @@ fn routines() -> [Routine; 3] {
             start: ravana_safe_merge_blocks as *const () as usize,
             end: ravana_safe_merge_blocks_end as *const () as usize,
             failed: ravana_safe_merge_blocks_out as *const () as usize,
+        },
+        Routine {
+            start: ravana_safe_keys as *const () as usize,
+            end: ravana_safe_keys_end as *const () as usize,
+            failed: ravana_safe_keys_out as *const () as usize,
         },
     ]
 }
@@ -256,6 +300,18 @@ pub fn copy(dst: usize, src: usize, len: usize) -> bool {
 /// Fills `out` from `src`: false when a page could not be read.
 pub fn read(src: usize, out: &mut [u8]) -> bool {
     copy(out.as_mut_ptr().addr(), src, out.len())
+}
+
+/// The keys of the 32-byte records from `records`, one for each of
+/// `keys`, read where they lie, each once: a record whose first dword is
+/// `tag` gives its third dword above its second, any other 0. The records
+/// read: all of them, or those before a page that could not be read.
+pub fn record_keys(records: usize, tag: u32, keys: &mut [u64]) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let left = unsafe { ravana_safe_keys(records, keys.as_mut_ptr().addr(), keys.len(), tag) };
+    keys.len() - usize::try_from(left).unwrap_or(keys.len()).min(keys.len())
 }
 
 /// Copies `bytes` to `dst`: false when a page could not be written. The

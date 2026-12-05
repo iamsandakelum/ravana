@@ -846,15 +846,17 @@ impl Landing {
 }
 
 /// Whether `upload` may wait for a later submission once the staging
-/// window is spent: only the first upload of a texture other than a video
-/// plane, whose views show a stand-in meanwhile. A copy that was given a
-/// picture before still holds it, so an upload of it that waits leaves an
-/// older picture on screen, a whole ring of frames old for a video's
-/// buffers; and a video plane shows its frame or none. Neither waits, as
-/// spec 07 3.8 has it: a ring of video buffers never shows an older
-/// picture.
+/// window is spent: only the texture pass's first upload of a texture
+/// other than a video plane, whose views show a stand-in meanwhile. A
+/// draw's or a title copy's own upload never waits, as the spec records
+/// it in the list's prelude: the draw reads the texture in that very
+/// submission. A copy that was given a picture before still holds it, so
+/// an upload of it that waits leaves an older picture on screen, a whole
+/// ring of frames old for a video's buffers; and a video plane shows its
+/// frame or none. Neither waits, as spec 07 3.8 has it: a ring of video
+/// buffers never shows an older picture.
 pub fn may_wait(upload: &copies::Upload) -> bool {
-    !upload.now && !upload.copy.filled() && !upload.description.is_plane()
+    !upload.now && !upload.kept && !upload.copy.filled() && !upload.description.is_plane()
 }
 
 /// What a submission's lead-ins upload, spec 07 3.8, staged once ahead of

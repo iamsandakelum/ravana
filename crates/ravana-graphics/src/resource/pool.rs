@@ -1,0 +1,656 @@
+//! Memory for the copies of textures the title fills, cut from blocks
+//! made once. A copy made on its own took a committed allocation, its
+//! residency and a wait for the card's mappings, some hundreds of
+//! microseconds each, so a texture pass made a few dozen a frame where a
+//! scene asks thousands as it loads; one cut from a block made resident
+//! before takes a placed resource alone. Blocks are 64 MiB in the card's
+//! memory (`RAVANA_TEXTURE_BLOCK_MB`, a power of two from 8 to 256) and
+//! 16 MiB in the PC's; a copy of more than half a block keeps an
+//! allocation of its own, as does one the card renders, holds depth in or
+//! writes, one of many samples or with a clear value, and one laid out in
+//! a pipe or bank mode. A piece is the tightest free range of the first
+//! block with one for it at its alignment; it comes back when the last
+//! reference to its texture goes, an object the texture holds telling so,
+//! and is used again 2.5 seconds later, when nothing the card was told
+//! before is still running. Each sweep lets go of the empty blocks past
+//! those kept: 64 while the card uses under 85 % of its budget, else 2,
+//! and in the PC's memory at most 8, 1 while the PC is short. A copy the
+//! card has no room for takes free space in the card's blocks before the
+//! PC's memory. `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of
+//! its own again. The meter's longer line tells the blocks and what lies
+//! in them.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use ravana_core::switches::{Flag, Number, Rule};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_HEAP_DESC,
+    D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES,
+    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+};
+use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+use super::room::now_ms;
+use crate::host::Host;
+use crate::residency;
+
+/// Whether copies are cut from blocks: `RAVANA_TEXTURE_POOL`, on unless 0.
+static POOL: Flag = Flag::new("RAVANA_TEXTURE_POOL", Rule::OnUnlessZero);
+
+/// The MiB of a block in the card's memory, when set to a power of two
+/// from 8 to 256: `RAVANA_TEXTURE_BLOCK_MB`.
+static BLOCK_MB: Number = Number::new("RAVANA_TEXTURE_BLOCK_MB");
+
+/// The bytes of a block in the card's memory unless set otherwise.
+const BLOCK: u64 = 64 << 20;
+
+/// The bytes of a block in the PC's memory.
+const PC_BLOCK: u64 = 16 << 20;
+
+/// The empty blocks the card's pool keeps while its use is near its budget.
+const SPARE: usize = 2;
+
+/// The empty blocks it keeps while the card uses under 85 % of its budget.
+const SPARE_KEPT: usize = 64;
+
+/// The most empty blocks the PC's pool keeps.
+const PC_KEPT: usize = 8;
+
+/// The milliseconds a piece given back rests before it is used again.
+const REST_MS: u64 = 2_500;
+
+/// The milliseconds a pool waits to make a block after the host refused
+/// one.
+const RETRY_MS: u64 = 500;
+
+/// The empty blocks the card's pool keeps now.
+static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+
+/// The empty blocks the PC's pool keeps now.
+static PC_SPARES: AtomicUsize = AtomicUsize::new(PC_KEPT);
+
+/// The private data under which a pooled texture holds its [`Reclaim`].
+const KEY: GUID = GUID::from_u128(0x2a6f_93c1_5d0e_4b7a_9c31_e84d_06b2_f5a7);
+
+/// Whether the pools' line was given to the meter.
+static TELLING: AtomicBool = AtomicBool::new(false);
+
+/// Blocks made, and pieces the host refused a placed texture in.
+static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The free ranges of a block, by start, no two touching, and their bytes.
+#[derive(Debug)]
+struct Ranges {
+    /// Each free range's length by its start.
+    free: BTreeMap<u64, u64>,
+    /// The bytes free.
+    bytes: u64,
+}
+
+impl Ranges {
+    /// The ranges of a block of `size` bytes, all free.
+    fn new(size: u64) -> Self {
+        Self {
+            free: BTreeMap::from([(0, size)]),
+            bytes: size,
+        }
+    }
+
+    /// The tightest place for `len` bytes at a multiple of `align`: the
+    /// free range with the least left after it, the lowest on a tie, an
+    /// exact fit ending the look; the range's start and length, and the
+    /// place.
+    fn place(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &self.free {
+            let at = start.next_multiple_of(align);
+            if at + len > start + size {
+                continue;
+            }
+            let left = start + size - at - len;
+            if left == 0 {
+                return Some((start, size, at));
+            }
+            if best.is_none_or(|(least, ..)| left < least) {
+                best = Some((left, start, size, at));
+            }
+        }
+        best.map(|(_, start, size, at)| (start, size, at))
+    }
+
+    /// Takes the tightest place for `len` bytes at a multiple of `align`:
+    /// its start.
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let (start, size, at) = self.place(len, align)?;
+        self.bytes -= len;
+        self.free.remove(&start);
+        if at > start {
+            self.free.insert(start, at - start);
+        }
+        if at + len < start + size {
+            self.free.insert(at + len, start + size - at - len);
+        }
+        Some(at)
+    }
+
+    /// Gives back the `len` bytes at `start`, joined to the free ranges
+    /// they touch.
+    fn give(&mut self, start: u64, len: u64) {
+        self.bytes += len;
+        let (mut start, mut len) = (start, len);
+        if let Some((&before, &size)) = self.free.range(..start).next_back()
+            && before + size == start
+        {
+            self.free.remove(&before);
+            (start, len) = (before, len + size);
+        }
+        if let Some(size) = self.free.remove(&(start + len)) {
+            len += size;
+        }
+        self.free.insert(start, len);
+    }
+
+    /// Whether the whole block of `size` bytes is free.
+    fn whole(&self, size: u64) -> bool {
+        self.free.get(&0) == Some(&size)
+    }
+}
+
+/// A part of a block: the block's place in its pool, its start and bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Piece {
+    /// The block's place.
+    block: usize,
+    /// Its first byte in the block.
+    start: u64,
+    /// Its bytes.
+    len: u64,
+}
+
+/// A block and its free ranges.
+#[derive(Debug)]
+struct Block {
+    /// Its memory.
+    heap: ID3D12Heap,
+    /// What lies free in it.
+    free: Ranges,
+}
+
+/// The blocks of one memory and the pieces resting before they are used
+/// again.
+#[derive(Debug)]
+struct Pool {
+    /// The blocks; none where one was let go, its place used again.
+    blocks: Vec<Option<Block>>,
+    /// The pieces given back, each with when it may be used again.
+    resting: VecDeque<(u64, Piece)>,
+    /// The bytes of the pieces resting.
+    resting_bytes: u64,
+    /// The bytes of the pieces textures hold.
+    held: u64,
+    /// The bytes of a block; 0 for the card's, as `RAVANA_TEXTURE_BLOCK_MB`
+    /// says.
+    size: u64,
+    /// When the next block may be made after the host refused one.
+    retry_at: u64,
+}
+
+impl Pool {
+    /// An empty pool of blocks of `size` bytes, 0 for the card's.
+    const fn new(size: u64) -> Self {
+        Self {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            resting_bytes: 0,
+            held: 0,
+            size,
+            retry_at: 0,
+        }
+    }
+
+    /// The bytes of its blocks.
+    fn block_size(&self) -> u64 {
+        if self.size != 0 {
+            return self.size;
+        }
+        u64::try_from(BLOCK_MB.get().unwrap_or(0))
+            .ok()
+            .filter(|mb| mb.is_power_of_two() && (8..=256).contains(mb))
+            .map_or(BLOCK, |mb| mb << 20)
+    }
+
+    /// A piece of `len` bytes at a multiple of `align` and the block it
+    /// lies in, at `now`, keeping `kept` empty blocks: from the first block
+    /// with a place for it, else from one `make` makes; none for nothing
+    /// or more than half a block, or no block with a place and none made.
+    fn take(
+        &mut self,
+        (len, align): (u64, u64),
+        (now, kept): (u64, usize),
+        make: impl FnOnce() -> Option<ID3D12Heap>,
+    ) -> Option<(Piece, ID3D12Heap)> {
+        let size = self.block_size();
+        if len == 0 || len > size / 2 {
+            return None;
+        }
+        self.reclaim(now, kept, false);
+        let found = self.blocks.iter_mut().enumerate().find_map(|(at, block)| {
+            let block = block.as_mut()?;
+            Some((at, block.free.take(len, align)?))
+        });
+        let (at, start) = if let Some(found) = found {
+            found
+        } else {
+            if now < self.retry_at {
+                return None;
+            }
+            let Some(heap) = make() else {
+                self.retry_at = now + RETRY_MS;
+                return None;
+            };
+            let at = self.add(heap, size);
+            (
+                at,
+                self.blocks.get_mut(at)?.as_mut()?.free.take(len, align)?,
+            )
+        };
+        let heap = self.blocks.get(at)?.as_ref()?.heap.clone();
+        self.held += len;
+        Some((
+            Piece {
+                block: at,
+                start,
+                len,
+            },
+            heap,
+        ))
+    }
+
+    /// Adds a block of `size` bytes over `heap`, in the first place free:
+    /// its place.
+    fn add(&mut self, heap: ID3D12Heap, size: u64) -> usize {
+        let block = Some(Block {
+            heap,
+            free: Ranges::new(size),
+        });
+        if let Some(at) = self.blocks.iter().position(Option::is_none) {
+            self.blocks[at] = block;
+            return at;
+        }
+        self.blocks.push(block);
+        self.blocks.len() - 1
+    }
+
+    /// Takes `piece` back at `now`, to rest before it is used again.
+    fn give(&mut self, piece: Piece, now: u64) {
+        self.held = self.held.saturating_sub(piece.len);
+        self.resting_bytes += piece.len;
+        self.resting.push_back((now + REST_MS, piece));
+    }
+
+    /// Frees the pieces that rested long enough by `now`, and lets go of
+    /// the empty blocks past `kept` when one became empty or on a `sweep`.
+    fn reclaim(&mut self, now: u64, kept: usize, sweep: bool) {
+        let size = self.block_size();
+        let mut emptied = false;
+        while let Some(&(ready, piece)) = self.resting.front()
+            && ready <= now
+        {
+            self.resting.pop_front();
+            self.resting_bytes = self.resting_bytes.saturating_sub(piece.len);
+            if let Some(block) = self.blocks.get_mut(piece.block).and_then(Option::as_mut) {
+                block.free.give(piece.start, piece.len);
+                emptied |= block.free.whole(size);
+            }
+        }
+        if !(emptied || sweep) {
+            return;
+        }
+        let mut empty = 0;
+        for block in &mut self.blocks {
+            if block.as_ref().is_some_and(|block| block.free.whole(size)) {
+                empty += 1;
+                if empty > kept {
+                    *block = None;
+                }
+            }
+        }
+    }
+
+    /// The blocks it has, the bytes they lie free in them, and the bytes
+    /// of the pieces textures hold and of those resting.
+    fn figures(&self) -> (usize, u64, u64, u64) {
+        let live = self.blocks.iter().flatten();
+        let blocks = live.clone().count();
+        let free = live.map(|block| block.free.bytes).sum();
+        (blocks, free, self.held, self.resting_bytes)
+    }
+}
+
+/// The card's pool.
+static CARD: Mutex<Pool> = Mutex::new(Pool::new(0));
+
+/// The PC's pool.
+static PC: Mutex<Pool> = Mutex::new(Pool::new(PC_BLOCK));
+
+/// `pool`, locked.
+fn lock(pool: &'static Mutex<Pool>) -> MutexGuard<'static, Pool> {
+    pool.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The methods of `IUnknown`, in their order.
+#[repr(C)]
+#[derive(Debug)]
+struct Methods {
+    /// `QueryInterface`.
+    query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    /// `AddRef`.
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    /// `Release`.
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+/// The methods every [`Reclaim`] has.
+static METHODS: Methods = Methods {
+    query,
+    add_ref,
+    release,
+};
+
+/// An object a pooled texture holds, which gives the texture's piece back
+/// to its pool when the last reference to the texture, and so to it, goes.
+#[repr(C)]
+#[derive(Debug)]
+struct Reclaim {
+    /// Its methods.
+    methods: &'static Methods,
+    /// The references to it.
+    references: AtomicU32,
+    /// The piece it gives back.
+    piece: Piece,
+    /// Whether the piece lies in the PC's memory.
+    in_pc: bool,
+}
+
+/// `QueryInterface` of a [`Reclaim`]: itself as `IUnknown`, nothing else.
+///
+/// # Safety
+///
+/// `this` is a live [`Reclaim`]; `iid` and `out` are null or valid.
+unsafe extern "system" fn query(
+    this: *mut c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    const E_POINTER: HRESULT = HRESULT(0x8000_4003_u32.cast_signed());
+    const E_NOINTERFACE: HRESULT = HRESULT(0x8000_4002_u32.cast_signed());
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let asks_unknown = unsafe { iid.as_ref() }.is_some_and(|iid| *iid == IUnknown::IID);
+    if asks_unknown {
+        unsafe { add_ref(this) };
+        unsafe { out.write(this) };
+        return HRESULT(0);
+    }
+    unsafe { out.write(std::ptr::null_mut()) };
+    E_NOINTERFACE
+}
+
+/// `AddRef` of a [`Reclaim`].
+///
+/// # Safety
+///
+/// `this` is a live [`Reclaim`].
+unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+    let reclaim = unsafe { &*this.cast::<Reclaim>() };
+    reclaim.references.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// `Release` of a [`Reclaim`]: at the last, the piece back to its pool,
+/// and the object freed.
+///
+/// # Safety
+///
+/// `this` is a live [`Reclaim`] made by [`hold_piece`].
+unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    let reclaim = unsafe { &*this.cast::<Reclaim>() };
+    let left = reclaim.references.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        let gone = unsafe { Box::from_raw(this.cast::<Reclaim>()) };
+        let pool = if gone.in_pc { &PC } else { &CARD };
+        lock(pool).give(gone.piece, now_ms());
+    }
+    left
+}
+
+/// Makes `texture` give `piece`, of the PC's pool when `in_pc`, back when
+/// the last reference to it goes. A texture that would not hold the
+/// object keeps its piece for good.
+fn hold_piece(texture: &ID3D12Resource, piece: Piece, in_pc: bool) {
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &METHODS,
+        references: AtomicU32::new(1),
+        piece,
+        in_pc,
+    }));
+    let object = unsafe { IUnknown::from_raw(made.cast()) };
+    if unsafe { texture.SetPrivateDataInterface(&KEY, &object) }.is_err() {
+        std::mem::forget(object);
+    }
+}
+
+/// Whether `texture` was cut from a block.
+pub fn pooled(texture: &ID3D12Resource) -> bool {
+    let mut size = 0_u32;
+    unsafe { texture.GetPrivateData(&KEY, &raw mut size, None) }.is_ok()
+}
+
+/// The card pool's blocks, the bytes lying free in them, and the bytes of
+/// the pieces textures hold and of those resting before reuse.
+pub fn card_figures() -> (usize, u64, u64, u64) {
+    lock(&CARD).figures()
+}
+
+/// Whether copies are cut from blocks.
+pub fn on() -> bool {
+    POOL.on()
+}
+
+/// The heap properties of a block, in the PC's memory when `in_pc`, which
+/// the card reads over the bus and no processor maps.
+fn properties(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
+    if in_pc {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
+    }
+}
+
+/// A block of `size` bytes on `host`, in the PC's memory when `in_pc`, for
+/// textures only, made resident with the card's mappings waited for; none,
+/// warned of at powers of two, when the host refuses it.
+fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
+    let device = host.device();
+    let description = D3D12_HEAP_DESC {
+        SizeInBytes: size,
+        Properties: properties(in_pc),
+        Alignment: 0,
+        Flags: residency::heap_flags(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    let created = unsafe { device.CreateHeap(&raw const description, &raw mut heap) };
+    let heap = created.ok().and(heap);
+    let ready = heap.as_ref().is_some_and(|heap| {
+        heap.cast::<ID3D12Pageable>()
+            .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok())
+            && host.mapped().wait(device).is_ok()
+    });
+    if !ready {
+        crate::failure::if_lost(|| format!("making a block of {} MiB for textures", size >> 20));
+        tracing::warn!(target: "d3d12", mib = size >> 20, in_pc, "no block of memory for copies of the title's textures");
+        return None;
+    }
+    let made = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if made.is_power_of_two() {
+        tracing::info!(target: "d3d12", made, mib = size >> 20, in_pc, "blocks of memory made for copies of the title's textures");
+    }
+    if !TELLING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    heap
+}
+
+/// A texture of `shape` in `state`, cut from a block of `pool`, in the
+/// PC's memory when `in_pc`, on `host`; a block made for it when none has
+/// a place and `grow`. None when copies are not cut from blocks, the
+/// texture takes more than half a block, no block has a place and none is
+/// made, or the host refuses the placed texture, said at powers of two.
+fn texture_in(
+    host: &Host,
+    (pool, in_pc, grow): (&'static Mutex<Pool>, bool, bool),
+    shape: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    if !POOL.on() {
+        return None;
+    }
+    let device = host.device();
+    let shape = D3D12_RESOURCE_DESC {
+        Alignment: 0,
+        ..*shape
+    };
+    let info = unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) };
+    if info.SizeInBytes == u64::MAX {
+        return None;
+    }
+    let now = now_ms();
+    let kept = if in_pc { &PC_SPARES } else { &SPARES }.load(Ordering::Relaxed);
+    let size = lock(pool).block_size();
+    let (piece, heap) = lock(pool).take(
+        (info.SizeInBytes, info.Alignment.max(1)),
+        (now, kept),
+        || grow.then(|| make_block(host, size, in_pc)).flatten(),
+    )?;
+    let mut made: Option<ID3D12Resource> = None;
+    let created = unsafe {
+        device.CreatePlacedResource(
+            &heap,
+            piece.start,
+            &raw const shape,
+            state,
+            None,
+            &raw mut made,
+        )
+    };
+    if let (Ok(()), Some(texture)) = (created, &made) {
+        hold_piece(texture, piece, in_pc);
+        return made;
+    }
+    lock(pool).give(piece, now);
+    let refused = COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if refused.is_power_of_two() {
+        tracing::warn!(target: "d3d12", refused, bytes = info.SizeInBytes, width = shape.Width, height = shape.Height, format = shape.Format.0, in_pc, "a copy of a title texture could not be placed in a block");
+    }
+    None
+}
+
+/// A texture of `shape` in `state` cut from a block of the card's memory
+/// on `host`, a block made when none has a place; none where copies are
+/// not cut from blocks, the texture takes more than half a block, no block
+/// is made, or the host refuses the placed texture.
+pub fn texture(
+    host: &Host,
+    shape: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    texture_in(host, (&CARD, false, true), shape, state)
+}
+
+/// The same in free space of the card's blocks made already, none made
+/// for it, so the card's memory in use does not grow: for a copy the card
+/// has no room for, before the PC's memory.
+pub fn texture_in_holes(
+    host: &Host,
+    shape: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    texture_in(host, (&CARD, false, false), shape, state)
+}
+
+/// The same cut from a block of the PC's memory, which the card reads
+/// over the bus.
+pub fn texture_pc(
+    host: &Host,
+    shape: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    texture_in(host, (&PC, true, true), shape, state)
+}
+
+/// Sets the empty blocks each pool keeps from the card's `use` and
+/// `budget`, when read, and whether the PC is `short` of memory, and frees
+/// the rested pieces and lets go of the empty blocks past those kept, as a
+/// sweep does once a second; a pool another thread holds is left for the
+/// next.
+pub fn sweep(card: Option<(u64, u64)>, short: bool) {
+    let (kept, pc_kept) = kept_for(card, short);
+    SPARES.store(kept, Ordering::Relaxed);
+    PC_SPARES.store(pc_kept, Ordering::Relaxed);
+    let now = now_ms();
+    if let Ok(mut pool) = CARD.try_lock() {
+        pool.reclaim(now, kept, true);
+    }
+    if let Ok(mut pool) = PC.try_lock() {
+        pool.reclaim(now, pc_kept, true);
+    }
+}
+
+/// The empty blocks the card's pool and the PC's keep, by the card's use
+/// and budget when read and whether the PC is `short` of memory: the
+/// card 64 while it uses under 85 % of its budget, else 2; the PC as many
+/// up to 8, 1 while short.
+fn kept_for(card: Option<(u64, u64)>, short: bool) -> (usize, usize) {
+    let kept = match card {
+        Some((used, budget)) if u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        _ => SPARE,
+    };
+    (kept, if short { 1 } else { PC_KEPT.min(kept) })
+}
+
+/// Tells, on the meter's longer lines, each pool's blocks and the MiB its
+/// textures hold, lying free in its blocks and resting before reuse.
+fn speak(_frames: u64, long: bool) {
+    if !long {
+        return;
+    }
+    let (blocks, free, held, resting) = lock(&CARD).figures();
+    let (pc_blocks, pc_free, pc_held, pc_resting) = lock(&PC).figures();
+    tracing::info!(
+        target: "d3d12",
+        blocks,
+        held_mib = held >> 20,
+        free_mib = free >> 20,
+        resting_mib = resting >> 20,
+        pc_blocks,
+        pc_held_mib = pc_held >> 20,
+        pc_free_mib = pc_free >> 20,
+        pc_resting_mib = pc_resting >> 20,
+        "blocks of memory the copies of the title's textures are cut from"
+    );
+}
+
+#[cfg(test)]
+mod tests;

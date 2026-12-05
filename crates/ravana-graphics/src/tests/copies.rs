@@ -356,6 +356,7 @@ fn narrow_rows_are_staged() {
         address: base as u64,
         description,
         now: false,
+        kept: false,
     };
     let staged = staged(host, &upload).unwrap();
     assert_eq!(staged.placed[0].Footprint.RowPitch, 256);
@@ -969,7 +970,8 @@ fn carried_uploads_run_next() {
 
 /// On the card: asks of one copy's upload in a list merge into one, staged
 /// in its own submission whatever the window has spent once any ask says
-/// so; and an upload given up for good, here for a texture without a
+/// so; a draw's own ask is never left to wait, the texture pass's first
+/// one may; and an upload given up for good, here for a texture without a
 /// console layout, notes its copy as uploaded, so views show it as it is
 /// once a submission has finished rather than a stand-in for ever.
 #[test]
@@ -987,6 +989,11 @@ fn urgent_and_given_up_uploads() {
     let mut list = HostList::fresh(host).unwrap();
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert!(!list.uploads()[0].now);
+    assert!(list.uploads()[0].kept && !crate::list::handoff::may_wait(&list.uploads()[0]));
+    let mut passed = list.uploads()[0].clone();
+    passed.kept = false;
+    assert!(crate::list::handoff::may_wait(&passed));
+    drop(passed);
     assert!(unsafe { ask_upload_now(&mut list, resource) });
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert_eq!(list.uploads().len(), 1);
@@ -1092,4 +1099,98 @@ fn texture_digests_tell_changes() {
     }
     assert_ne!(digest_of(&bytes[..100_002]), first);
     assert_ne!(digest_of(&[0; 64]), digest_of(&[0; 65]));
+}
+
+/// On the card, spec 07 3.8 over memory partly readable: a texture of
+/// 64 by 64 texels whose memory has only its first page committed, all
+/// zeros, is not staged and its copy stays unfilled, so it stays due;
+/// once the memory is whole and holds bytes, it is staged.
+#[test]
+fn partly_readable_zeros_are_not_uploaded() {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 64,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let size = usize::try_from(formats::layout(&description).unwrap().size).unwrap();
+    assert!(size > 4096);
+    let reserved = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!reserved.is_null());
+    assert!(!unsafe { VirtualAlloc(Some(reserved), 4096, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            reserved.addr() as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, out.expose_provenance()) });
+    let upload = list.uploads()[0].clone();
+    drop(list);
+    assert!(staged(host, &upload).is_none());
+    assert!(!upload.copy.filled());
+    let whole = unsafe { VirtualAlloc(Some(reserved), size, MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!whole.is_null());
+    unsafe { whole.cast::<u8>().write_bytes(7, size) };
+    assert!(staged(host, &upload).is_some());
+    drop(upload);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }.unwrap();
+}
+
+/// On the card, the texture pool: the copy of a texture the title fills
+/// is cut from a block, the piece held, and gives its piece back to rest
+/// once its last reference goes; the copy of a render target keeps an
+/// allocation of its own.
+#[test]
+fn filled_copies_are_cut_from_blocks() {
+    use crate::resource::pool::{card_figures, pooled};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    if crate::host::host().is_none() {
+        return;
+    }
+    let (filled_memory, filled) = placed_square(0);
+    let (target_memory, target) = placed_square(RENDER_TARGET);
+    let (copy, _) = unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.unwrap();
+    let (target_copy, _) = unsafe { copy_of(target.expose_provenance(), Ask::Make) }.unwrap();
+    assert!(pooled(copy.texture()));
+    assert!(!pooled(target_copy.texture()));
+    let (blocks, _, held, resting) = card_figures();
+    assert!(blocks > 0 && held > 0);
+    drop((copy, target_copy));
+    for made in [filled, target] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { release(made) }, 0);
+    }
+    let (_, _, held_after, resting_after) = card_figures();
+    assert!(held_after < held && resting_after > resting);
+    drop((filled_memory, target_memory));
 }
