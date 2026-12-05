@@ -2007,14 +2007,21 @@ pub fn stage_bytes(line: u64, limited: bool) -> u64 {
     mib << 20
 }
 
+/// Whether the bytes uploads may stage in a window are set by hand.
+pub fn window_set() -> bool {
+    STAGE_MB.get().is_some()
+}
+
+/// The bytes uploads may stage in a window now, by the card's line and
+/// the PC's memory.
+pub fn window_bytes() -> u64 {
+    stage_bytes(super::room::accounts()[0].1, super::room::limited_ram())
+}
+
 /// The bytes and microseconds uploads may stage in a window.
 fn stage_budget() -> (u64, u64) {
-    let line = super::room::accounts()[0].1;
     let millis = STAGE_MS.get().unwrap_or(8).max(1);
-    (
-        stage_bytes(line, super::room::limited_ram()),
-        u64::try_from(millis).unwrap_or(8) * 1_000,
-    )
+    (window_bytes(), u64::try_from(millis).unwrap_or(8) * 1_000)
 }
 
 /// Whether another upload may be staged now: always while the title
