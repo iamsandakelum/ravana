@@ -531,6 +531,13 @@ fn known_view(first: u64) -> bool {
     book.read_only.contains(first) || book.absent.contains(first)
 }
 
+/// Whether any block of `[start, end)` is read-only by the guards, asked
+/// without a lock: memory views show, which the guards watch.
+pub fn guarded(start: usize, end: usize) -> bool {
+    let (first, last) = blocks_of(start, end);
+    READ_ONLY.any_set(first, last)
+}
+
 /// Guards `[start, end)`: its blocks written since they were last taken,
 /// or `None` when the range is not view memory. The caller holds the
 /// range against other queries.

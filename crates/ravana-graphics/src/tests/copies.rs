@@ -356,6 +356,7 @@ fn narrow_rows_are_staged() {
         address: base as u64,
         description,
         now: false,
+        kept: false,
     };
     let staged = staged(host, &upload).unwrap();
     assert_eq!(staged.placed[0].Footprint.RowPitch, 256);
@@ -969,7 +970,8 @@ fn carried_uploads_run_next() {
 
 /// On the card: asks of one copy's upload in a list merge into one, staged
 /// in its own submission whatever the window has spent once any ask says
-/// so; and an upload given up for good, here for a texture without a
+/// so; a draw's own ask is never left to wait, the texture pass's first
+/// one may; and an upload given up for good, here for a texture without a
 /// console layout, notes its copy as uploaded, so views show it as it is
 /// once a submission has finished rather than a stand-in for ever.
 #[test]
@@ -987,6 +989,11 @@ fn urgent_and_given_up_uploads() {
     let mut list = HostList::fresh(host).unwrap();
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert!(!list.uploads()[0].now);
+    assert!(list.uploads()[0].kept && !crate::list::handoff::may_wait(&list.uploads()[0]));
+    let mut passed = list.uploads()[0].clone();
+    passed.kept = false;
+    assert!(crate::list::handoff::may_wait(&passed));
+    drop(passed);
     assert!(unsafe { ask_upload_now(&mut list, resource) });
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert_eq!(list.uploads().len(), 1);

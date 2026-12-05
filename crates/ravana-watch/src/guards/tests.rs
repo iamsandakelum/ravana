@@ -706,6 +706,23 @@ fn looks_by_words_agree_with_looks_by_blocks() {
         .store(light, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The lock-free guard query finds a range guarded when any of its blocks
+/// is read-only by the guards, and not otherwise, far from any memory a
+/// test maps.
+#[test]
+fn ranges_with_read_only_blocks_are_guarded() {
+    let base = 1_600_000_000_u64;
+    let at = |block: u64| usize::try_from(block << 16).unwrap();
+    READ_ONLY.set(base + 3);
+    let found = [
+        super::guarded(at(base), at(base + 3)),
+        super::guarded(at(base), at(base + 4)),
+        super::guarded(at(base + 3) + 100, at(base + 3) + 200),
+    ];
+    READ_ONLY.clear(base + 3);
+    assert_eq!(found, [false, true, true]);
+}
+
 /// Case 8.9.72: bits go at every view: queried alternately both views
 /// become quiet; a write through one view's second block leaves the first
 /// blocks quiet at both and the second blocks quiet at neither, and both

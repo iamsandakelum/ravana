@@ -1,4 +1,4 @@
-use super::{Merged, copy, differ, install, merge_with, read, routine_at, write};
+use super::{Merged, copy, differ, install, merge_with, read, record_keys, routine_at, write};
 use crate::vm::{self, Placement};
 
 /// Reserve and commit.
@@ -134,6 +134,36 @@ fn guard_pages_fail_copies_and_stay_guarded() {
 }
 
 /// Only the routines' own instructions are theirs.
+/// Records read where they lie give their keys: a tagged record its
+/// third dword above its second, another 0; records before a page that
+/// cannot be read are read and the count stops there.
+#[test]
+fn reads_record_keys_in_place() {
+    assert!(install());
+    let pages = Pages::new(2);
+    let record = |tag: u32, low: u32, high: u32| {
+        let mut bytes = [0_u8; 32];
+        bytes[..4].copy_from_slice(&tag.to_le_bytes());
+        bytes[4..8].copy_from_slice(&low.to_le_bytes());
+        bytes[8..12].copy_from_slice(&high.to_le_bytes());
+        bytes
+    };
+    let tag = 0x7676_3A52;
+    pages.fill(0, &record(tag, 5, 7));
+    pages.fill(32, &record(1, 5, 7));
+    pages.fill(64, &record(tag, 0xFFFF_FFFF, 1));
+    let mut keys = [9_u64; 3];
+    assert_eq!(record_keys(pages.base, tag, &mut keys), 3);
+    assert_eq!(keys, [7 << 32 | 5, 0, 1 << 32 | 0xFFFF_FFFF]);
+    pages.fill(PAGE - 32, &record(tag, 2, 3));
+    unsafe { vm::protect(pages.base + PAGE, PAGE, 0x01) }.unwrap();
+    let mut keys = [9_u64; 4];
+    assert_eq!(record_keys(pages.base + PAGE - 64, tag, &mut keys), 2);
+    assert_eq!(keys[1], 3 << 32 | 2);
+    unsafe { vm::protect(pages.base + PAGE, PAGE, READ_WRITE) }.unwrap();
+    assert_eq!(record_keys(pages.base, tag, &mut []), 0);
+}
+
 #[test]
 fn routines_know_their_ranges() {
     let start = super::ravana_safe_copy as *const () as usize;

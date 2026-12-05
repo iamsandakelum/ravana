@@ -21,7 +21,7 @@ use crate::descriptor::write::shader_resource;
 use crate::list::handoff::{Run, Side, may_wait};
 use crate::list::host::HostList;
 use crate::object::{Object, S_OK};
-use crate::resource::copies::{Look, Unwatched, ask_upload, ask_upload_now};
+use crate::resource::copies::{Look, Unwatched, Upload, ask_upload, ask_upload_now};
 use crate::resource::formats::{self, ResourceDescription};
 use crate::resource::objects::create_at;
 
@@ -140,10 +140,10 @@ fn videos_change_unread() {
     assert_eq!((0..64).filter(|&frame| turn(frame, 0x7_0000)).count(), 8);
 }
 
-/// On the card: the first upload of a tiled texture may wait for the
-/// staging window, and the first of a video plane may not, nor one asked
-/// to go now. Once a submission has given the copies their pictures, a
-/// later upload of either may not wait.
+/// On the card: a draw's first upload of a tiled texture never waits for
+/// the staging window, the texture pass's may, and the first of a video
+/// plane may not, nor one asked to go now. Once a submission has given the
+/// copies their pictures, a later upload of either may not wait.
 #[test]
 fn uploads_never_leave_an_older_picture() {
     let _turn = super::host::CARD
@@ -160,8 +160,13 @@ fn uploads_never_leave_an_older_picture() {
     assert!(unsafe { ask_upload(&mut asking, plane.expose_provenance()) });
     let first = asking.uploads().to_vec();
     assert_eq!(first.len(), 2);
-    assert!(may_wait(&first[0]));
-    assert!(!may_wait(&first[1]));
+    assert!(!may_wait(&first[0]) && !may_wait(&first[1]));
+    let passed = |upload: &Upload| Upload {
+        kept: false,
+        ..upload.clone()
+    };
+    assert!(may_wait(&passed(&first[0])));
+    assert!(!may_wait(&passed(&first[1])));
     let mut now = HostList::fresh(host).unwrap();
     assert!(unsafe { ask_upload_now(&mut now, square.expose_provenance()) });
     assert!(!may_wait(&now.uploads()[0]));
