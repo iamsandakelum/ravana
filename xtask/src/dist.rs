@@ -2,7 +2,7 @@
 //! `ravana.exe` with it built in, so a player gets a single program and
 //! nothing beside it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::TaskResult;
@@ -16,7 +16,9 @@ const RUNTIME_FILE: &str = "ravana_runtime.dll";
 /// The variable that hands the runtime library to `ravana.exe`'s build.
 const RUNTIME_VARIABLE: &str = "RAVANA_EMBED_RUNTIME";
 
-/// Builds `target/dist/ravana.exe` with the runtime library inside it.
+/// Builds `ravana.exe` with the runtime library inside it, in the `dist`
+/// folder of the build's target folder: `CARGO_TARGET_DIR` when set, else
+/// `target` under `root`.
 ///
 /// # Errors
 ///
@@ -27,7 +29,8 @@ pub(crate) fn run(root: &Path) -> TaskResult {
         &["build", "--profile", "dist", "-p", RUNTIME_PACKAGE],
         &[],
     )?;
-    let library = root.join("target").join("dist").join(RUNTIME_FILE);
+    let built = target(root).join("dist");
+    let library = built.join(RUNTIME_FILE);
     if !library.is_file() {
         return Err(format!("{} was not built", library.display()));
     }
@@ -45,7 +48,7 @@ pub(crate) fn run(root: &Path) -> TaskResult {
         ],
         &embedded,
     )?;
-    let program = root.join("target").join("dist").join("ravana.exe");
+    let program = built.join("ravana.exe");
     let size = std::fs::metadata(&program)
         .map_err(|error| format!("{}: {error}", program.display()))?
         .len();
@@ -55,6 +58,12 @@ pub(crate) fn run(root: &Path) -> TaskResult {
         f64::from(u32::try_from(size).unwrap_or(u32::MAX)) / 1_048_576.0
     );
     Ok(())
+}
+
+/// The build's target folder: `CARGO_TARGET_DIR` when set, as cargo itself
+/// reads it, else `target` under `root`.
+fn target(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
 }
 
 /// Runs cargo with `args` in `root`, with the variables of `embedded` set.
