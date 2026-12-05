@@ -166,6 +166,23 @@ impl Host {
         }
         let _turn = self.turn();
         unsafe { self.queue.ExecuteCommandLists(lists) };
+        self.sent(lists, "a submission");
+    }
+
+    /// After `lists` went on the queue as `what`: noted for the report of
+    /// a loss, what the debug layer kept moved into the log, and a device
+    /// found lost now reported with the lists named, as the runtime
+    /// removes a device at once over a list it refuses.
+    fn sent(&self, lists: &[Option<ID3D12CommandList>], what: &str) {
+        failure::note_sent(lists.len());
+        let _ = crate::removal::layer_messages(&self.device);
+        if self.removed().is_some() {
+            failure::fail(&format!(
+                "{what} of {} lists: {}",
+                lists.len(),
+                crate::removal::names_of(lists)
+            ));
+        }
     }
 
     /// The submission lock, once every submission published to be sent
@@ -279,6 +296,7 @@ impl Host {
         *submitted += 1;
         let value = *submitted;
         unsafe { self.queue.ExecuteCommandLists(lists) };
+        self.sent(lists, "a host submission");
         check("Signal", unsafe {
             self.queue.Signal(&self.submit_fence, value)
         })?;
@@ -295,7 +313,11 @@ impl Host {
             tracing::warn!(target: "d3d12", lists = lists.len(), ms = took.as_millis(), "a host submission took the card long");
         }
         if self.removed().is_some() {
-            failure::fail(&format!("a host submission of {} lists", lists.len()));
+            failure::fail(&format!(
+                "a host submission of {} lists, waited for: {}",
+                lists.len(),
+                crate::removal::names_of(lists)
+            ));
         }
         Ok(())
     }
@@ -318,7 +340,8 @@ impl Host {
     pub fn on(adapter: Option<&IDXGIAdapter1>) -> Result<Self, GraphicsError> {
         failure::note_timeout_policy();
         let kept = crate::removal::turn_on();
-        tracing::info!(target: "d3d12", kept, "the device's removal records");
+        let debug_layer = crate::removal::turn_on_layer();
+        tracing::info!(target: "d3d12", kept, debug_layer, "the device's removal records");
         let chosen = adapter.and_then(|adapter| match device_on(Some(adapter)) {
             Ok(device) => Some(device),
             Err(error) => {

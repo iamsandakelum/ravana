@@ -516,6 +516,10 @@ impl DlssSizes {
 /// An `sl::FrameToken`, which only the library reads.
 pub type Token = c_void;
 
+/// `sl::Result::eWarnOutOfVRAM`: the feature ran and recorded its work, and
+/// the card's memory was found over its budget after.
+pub const WARN_OUT_OF_VRAM: i32 = 39;
+
 /// The name `sl_result.h` gives the `sl::Result` `code`.
 pub const fn result(code: i32) -> &'static str {
     match code {

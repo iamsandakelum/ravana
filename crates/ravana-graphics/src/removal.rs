@@ -3,30 +3,45 @@
 //! for a page the card faulted on the objects that held it or had just
 //! let it go, so a lost device can be told by list, operation and object.
 //! They are turned on before the device is made, unless `RAVANA_DRED=0`;
-//! the queue, the lists and the card copies of the title's memory and
+//! the queues, the lists and the card copies of the title's memory and
 //! textures are named for them, and a failure that finds the device lost
-//! reads them once into its report. Indirect executions and dispatches
-//! are marked in their lists, and the report tells a stopped operation by
-//! the note of the last marked one before it, found by counting the
-//! markers the records keep in its list, `draw::trail`, with what the
-//! clamp of the last indirect execution the card ran let run.
+//! reads them once into its report: every list the records hold with the
+//! operations it reached, the operations around where one stopped, and
+//! the faulting page with the objects there and the copies of title
+//! memory nearest it. Indirect executions and dispatches are marked in
+//! their lists, and the report tells a stopped operation by the note of
+//! the last marked one before it, found by counting the markers the
+//! records keep in its list, `draw::trail`, with what the clamp of the
+//! last indirect execution the card ran let run. `RAVANA_D3D12_DEBUG=1`
+//! turns the debug layer on too, which checks every call at a great cost
+//! of speed: what it refuses goes into the log after each submission, and
+//! the first error into the report, so a device the runtime removed over
+//! a call it refused, which the records cannot tell, names the call.
 
 use ravana_core::switches::{Flag, Rule};
+use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_AUTO_BREADCRUMB_NODE1, D3D12_DRED_ALLOCATION_NODE1, D3D12_DRED_DEVICE_STATE,
     D3D12_DRED_DEVICE_STATE_FAULT, D3D12_DRED_DEVICE_STATE_HUNG, D3D12_DRED_DEVICE_STATE_PAGEFAULT,
-    D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12_DRED_PAGE_FAULT_OUTPUT1, D3D12GetDebugInterface,
+    D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12_DRED_PAGE_FAULT_OUTPUT1, D3D12_MESSAGE,
+    D3D12_MESSAGE_SEVERITY_ERROR, D3D12GetDebugInterface, ID3D12CommandList, ID3D12Debug,
     ID3D12Device, ID3D12DeviceRemovedExtendedData1, ID3D12DeviceRemovedExtendedData2,
     ID3D12DeviceRemovedExtendedDataSettings, ID3D12DeviceRemovedExtendedDataSettings1,
-    ID3D12Object,
+    ID3D12InfoQueue, ID3D12Object,
 };
 use windows::core::{Interface, PCWSTR};
 
 /// Whether the records are kept: `RAVANA_DRED`, on unless 0.
 static KEPT: Flag = Flag::new("RAVANA_DRED", Rule::OnUnlessZero);
 
+/// Whether the debug layer checks every call: `RAVANA_D3D12_DEBUG=1`.
+static DEBUG_LAYER: Flag = Flag::new("RAVANA_D3D12_DEBUG", Rule::OnlyIfOne);
+
 /// Operations shown on each side of the one a list stopped at.
 const AROUND: usize = 4;
+
+/// Lists a report names with the operations each reached, at most.
+const LISTED: usize = 16;
 
 /// What a PC list's name for the records says before its number.
 pub const LIST_NAME: &str = "host list ";
@@ -118,6 +133,68 @@ pub fn turn_on() -> bool {
     true
 }
 
+/// Turns the debug layer on for the devices made after, when
+/// `RAVANA_D3D12_DEBUG=1` asks for it: whether it is on, warned of when
+/// the system has no layer.
+pub fn turn_on_layer() -> bool {
+    if !DEBUG_LAYER.on() {
+        return false;
+    }
+    let mut debug: Option<ID3D12Debug> = None;
+    let made = unsafe { D3D12GetDebugInterface(&raw mut debug) };
+    let Some(debug) = debug.filter(|_| made.is_ok()) else {
+        tracing::warn!(target: "d3d12", "RAVANA_D3D12_DEBUG asks for the debug layer, which this system lacks: Windows' optional graphics tools hold it");
+        return false;
+    };
+    unsafe { debug.EnableDebugLayer() };
+    true
+}
+
+/// Moves what the debug layer kept of `device` into the log, a warning
+/// each, and gives the first error or corruption among it; none without
+/// the layer.
+pub fn layer_messages(device: &ID3D12Device) -> Option<String> {
+    if !DEBUG_LAYER.on() {
+        return None;
+    }
+    let queue = device.cast::<ID3D12InfoQueue>().ok()?;
+    let mut first = None;
+    for index in 0..unsafe { queue.GetNumStoredMessages() } {
+        let Some((severity, id, text)) = message(&queue, index) else {
+            continue;
+        };
+        tracing::warn!(target: "d3d12", id, severity, "the debug layer: {text}");
+        if severity <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first.is_none() {
+            first = Some(text);
+        }
+    }
+    unsafe { queue.ClearStoredMessages() };
+    first
+}
+
+/// The debug layer's message `index` in `queue`: its severity, number and
+/// text.
+fn message(queue: &ID3D12InfoQueue, index: u64) -> Option<(i32, i32, String)> {
+    let mut size = 0_usize;
+    unsafe { queue.GetMessage(index, None, &raw mut size) }.ok()?;
+    if size == 0 {
+        return None;
+    }
+    let mut held = vec![0_u64; size.div_ceil(8)];
+    let message = held.as_mut_ptr().cast::<D3D12_MESSAGE>();
+    unsafe { queue.GetMessage(index, Some(message), &raw mut size) }.ok()?;
+    let message = unsafe { &*message };
+    if message.pDescription.is_null() {
+        return None;
+    }
+    let bytes =
+        unsafe { std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength) };
+    let text = String::from_utf8_lossy(bytes)
+        .trim_end_matches('\0')
+        .to_owned();
+    Some((message.Severity.0, message.ID.0, text))
+}
+
 /// Names `object` in the records by `text`, made only when they are
 /// kept.
 pub fn name(object: &ID3D12Object, text: impl FnOnce() -> String) {
@@ -128,16 +205,46 @@ pub fn name(object: &ID3D12Object, text: impl FnOnce() -> String) {
     let _ = unsafe { object.SetName(PCWSTR(wide.as_ptr())) };
 }
 
+/// The name `object` was given for the records; none when it has none.
+pub fn name_of(object: &ID3D12Object) -> Option<String> {
+    let key = WKPDID_D3DDebugObjectNameW;
+    let mut size = 0_u32;
+    unsafe { object.GetPrivateData(&raw const key, &raw mut size, None) }.ok()?;
+    let mut wide = vec![0_u16; usize::try_from(size).ok()?.div_ceil(2)];
+    let at = Some(wide.as_mut_ptr().cast());
+    unsafe { object.GetPrivateData(&raw const key, &raw mut size, at) }.ok()?;
+    let text = String::from_utf16_lossy(&wide);
+    let text = text.trim_end_matches('\0');
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The names of `lists` as the records know them, in order, "a list
+/// without a name" for one that has none.
+pub fn names_of(lists: &[Option<ID3D12CommandList>]) -> String {
+    lists
+        .iter()
+        .map(|list| {
+            list.as_ref()
+                .and_then(|list| name_of(list))
+                .unwrap_or_else(|| String::from("a list without a name"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// What the records of the lost `device` say, a line each: the state the
 /// runtime gives it; each list the card began and did not finish, with
 /// the operations around where it stopped, or the first it had not begun
-/// when none stopped part way; the count of each; the page it faulted
-/// on, with the objects there and those let go there just before; and
-/// the last indirect execution the card clamped. Empty when the records
-/// are off.
+/// when none stopped part way; the count of each and every list held with
+/// the operations it reached; the page it faulted on, with the objects
+/// there, those let go there just before and the copies of title memory
+/// nearest it, or that the records hold no fault; and the last indirect
+/// execution the card clamped. A line saying the records were off when
+/// they are.
 pub fn report(device: &ID3D12Device) -> Vec<String> {
     let mut lines = Vec::new();
     if !KEPT.on() {
+        lines.push(String::from("the removal records were off (RAVANA_DRED=0)"));
         return lines;
     }
     if let Ok(records) = device.cast::<ID3D12DeviceRemovedExtendedData2>() {
@@ -154,8 +261,17 @@ pub fn report(device: &ID3D12Device) -> Vec<String> {
         Ok(output) => lines.extend(unsafe { lists(output.pHeadAutoBreadcrumbNode) }),
         Err(error) => lines.push(format!("no records of lists: {error}")),
     }
-    if let Ok(output) = unsafe { records.GetPageFaultAllocationOutput1() } {
-        lines.extend(unsafe { page(&output) });
+    match unsafe { records.GetPageFaultAllocationOutput1() } {
+        Ok(output) => {
+            let fault = unsafe { page(&output) };
+            if fault.is_empty() {
+                lines.push(String::from("the records hold no page fault"));
+            } else {
+                lines.extend(fault);
+                lines.extend(crate::memory::table::near(output.PageFaultVA));
+            }
+        }
+        Err(error) => lines.push(format!("no record of a page fault: {error}")),
     }
     lines.extend(crate::draw::trail::last_clamped());
     lines
@@ -175,7 +291,9 @@ fn state(state: D3D12_DRED_DEVICE_STATE) -> &'static str {
 
 /// The lines for the lists from `head` on: those the card stopped part
 /// way through, or the first it had not begun when none stopped, then the
-/// counts of the finished, stopped and waiting ones.
+/// counts of the finished, stopped and waiting ones, and when there are
+/// any, every list with the operations it reached of its own, the first
+/// sixteen by name.
 ///
 /// # Safety
 ///
@@ -187,11 +305,17 @@ pub unsafe fn lists(head: *const D3D12_AUTO_BREADCRUMB_NODE1) -> Vec<String> {
     let mut node = head;
     let (mut finished, mut stopped, mut waiting) = (0_usize, 0_usize, 0_usize);
     let mut first_waiting = None;
+    let mut reached_by = Vec::new();
     while let Some(entry) = unsafe { node.as_ref() } {
         let count = entry.BreadcrumbCount;
         let reached = unsafe { entry.pLastBreadcrumbValue.as_ref() }
             .copied()
             .unwrap_or(0);
+        if reached_by.len() < LISTED {
+            let named =
+                text(entry.pCommandListDebugNameW).unwrap_or_else(|| String::from("a list"));
+            reached_by.push(format!("{named} {reached}/{count}"));
+        }
         if reached >= count {
             finished += 1;
         } else if reached == 0 {
@@ -213,6 +337,18 @@ pub unsafe fn lists(head: *const D3D12_AUTO_BREADCRUMB_NODE1) -> Vec<String> {
     lines.push(format!(
         "lists in the records: {finished} finished, {stopped} stopped part way, {waiting} not begun"
     ));
+    let all = finished + stopped + waiting;
+    if all > 0 {
+        let more = if all > reached_by.len() {
+            format!(" and {} more", all - reached_by.len())
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "each list with the operations it reached of its own: {}{more}",
+            reached_by.join(", ")
+        ));
+    }
     lines
 }
 

@@ -66,12 +66,14 @@ impl Kit {
         let queue: ID3D12CommandQueue = check("CreateCommandQueue", unsafe {
             device.CreateCommandQueue(&raw const description)
         })?;
+        crate::removal::name(&queue, || String::from("the landing's copy queue"));
         let allocator: ID3D12CommandAllocator = check("CreateCommandAllocator", unsafe {
             device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
         })?;
         let list: ID3D12GraphicsCommandList = check("CreateCommandList", unsafe {
             device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
         })?;
+        crate::removal::name(&list, || String::from("the landing's fetch list"));
         check("Close", unsafe { list.Close() })?;
         let fence: ID3D12Fence = check("CreateFence", unsafe {
             device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
@@ -103,6 +105,7 @@ impl Kit {
         check("Close", unsafe { self.list.Close() })?;
         let list: ID3D12CommandList = check("a list's base interface", self.list.cast())?;
         unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
+        crate::failure::if_lost(|| String::from("a fetch on the landing's copy queue"));
         self.value += 1;
         check("Signal", unsafe {
             self.queue.Signal(&self.fence, self.value)

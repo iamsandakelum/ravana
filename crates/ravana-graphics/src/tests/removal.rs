@@ -1,17 +1,22 @@
 //! The device's removal records as a failure's report reads them, from
-//! records made up here, a marked operation told by its note, and the
-//! names lists carry for them on the card.
+//! records made up here, a marked operation told by its note, the copies
+//! of title memory nearest a faulting address, what was sent and landed,
+//! and the names lists carry for them on the card, read back.
 
 use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_AUTO_BREADCRUMB_NODE1, D3D12_AUTO_BREADCRUMB_OP, D3D12_DRED_ALLOCATION_NODE1,
-    D3D12_DRED_ALLOCATION_TYPE, D3D12_DRED_BREADCRUMB_CONTEXT, D3D12_DRED_PAGE_FAULT_OUTPUT1,
+    D3D12_AUTO_BREADCRUMB_NODE1, D3D12_AUTO_BREADCRUMB_OP, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_DRED_ALLOCATION_NODE1, D3D12_DRED_ALLOCATION_TYPE, D3D12_DRED_BREADCRUMB_CONTEXT,
+    D3D12_DRED_PAGE_FAULT_OUTPUT1, ID3D12CommandAllocator, ID3D12CommandList,
+    ID3D12GraphicsCommandList,
 };
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 
 use crate::draw::trail::{self, Note, What};
+use crate::failure::sent_text;
 use crate::list::host::HostList;
-use crate::removal::{lists, page};
+use crate::memory::table::nearest;
+use crate::removal::{lists, names_of, page};
 
 /// `text` as a wide string with its end.
 fn wide(text: &str) -> Vec<u16> {
@@ -58,6 +63,7 @@ fn stopped_lists_are_named() {
         [
             "host list 7 on the host queue stopped at operation 2 of 5: ResourceBarrier, SetPipelineState1, [Dispatch], ResourceBarrier, DrawInstanced, within a shadow pass",
             "lists in the records: 1 finished, 1 stopped part way, 0 not begun",
+            "each list with the operations it reached of its own: host list 7 2/5, a list 2/2",
         ]
     );
 }
@@ -110,6 +116,9 @@ fn marked_operations_are_told() {
     let ops =
         "ResourceBarrier, SetMarker, Dispatch, ResourceBarrier, [ExecuteIndirect], ResourceBarrier";
     let counts = String::from("lists in the records: 0 finished, 1 stopped part way, 0 not begun");
+    let reached = format!(
+        "each list with the operations it reached of its own: host list {list_number} 8/10"
+    );
     assert_eq!(
         unsafe { lists(&raw const with_text) },
         [
@@ -117,6 +126,7 @@ fn marked_operations_are_told() {
                 "host list {list_number} on the host queue stopped at operation 8 of 10: {ops}, within {told}; the last marked operation before it: {told}"
             ),
             counts.clone(),
+            reached.clone(),
         ]
     );
     let without_text = D3D12_AUTO_BREADCRUMB_NODE1 {
@@ -131,6 +141,7 @@ fn marked_operations_are_told() {
                 "host list {list_number} on the host queue stopped at operation 8 of 10: {ops}; the last marked operation before it: {told}"
             ),
             counts.clone(),
+            reached.clone(),
         ]
     );
     trail::forget(list_number);
@@ -141,6 +152,7 @@ fn marked_operations_are_told() {
                 "host list {list_number} on the host queue stopped at operation 8 of 10: {ops}"
             ),
             counts,
+            reached,
         ]
     );
 }
@@ -163,6 +175,7 @@ fn lists_not_begun_are_shown_when_none_stopped() {
         [
             "a list on a queue had not begun, or failed at operation 0 of 3: [CopyTextureRegion], ResourceBarrier, Dispatch",
             "lists in the records: 0 finished, 0 stopped part way, 1 not begun",
+            "each list with the operations it reached of its own: a list 0/3",
         ]
     );
     assert_eq!(
@@ -245,4 +258,106 @@ fn lists_carry_names_for_the_records() {
         text.trim_end_matches('\0').starts_with("host list "),
         "{text}"
     );
+}
+
+/// More lists than a report names give the first sixteen with the
+/// operations each reached, and the count of the rest.
+#[test]
+fn many_lists_are_counted_past_those_named() {
+    let history = [6].map(D3D12_AUTO_BREADCRUMB_OP);
+    let all = 1_u32;
+    let mut nodes = vec![
+        D3D12_AUTO_BREADCRUMB_NODE1 {
+            BreadcrumbCount: 1,
+            pLastBreadcrumbValue: &raw const all,
+            pCommandHistory: history.as_ptr(),
+            ..Default::default()
+        };
+        20
+    ];
+    for at in 1..nodes.len() {
+        let next = &raw const nodes[at];
+        nodes[at - 1].pNext = next;
+    }
+    let told = unsafe { lists(nodes.as_ptr()) };
+    let named = vec!["a list 1/1"; 16].join(", ");
+    assert_eq!(
+        told,
+        [
+            String::from("lists in the records: 20 finished, 0 stopped part way, 0 not begun"),
+            format!("each list with the operations it reached of its own: {named} and 4 more"),
+        ]
+    );
+}
+
+/// A faulting address is told against the copies of title memory: the
+/// side starting nearest at or below it, inside it or past its end, and
+/// the one nearest above it; with none below, that is said.
+#[test]
+fn faults_are_told_against_the_nearest_copies() {
+    let sides = [
+        (0x1000_0000, 0x1_0000, 0x5_0000_0000, 0x1_0000, "PC side"),
+        (0x2000_0000, 0x2_0000, 0x5_0001_0000, 0x2_0000, "card side"),
+    ];
+    assert_eq!(
+        nearest(&sides, 0x1000_8000),
+        [
+            "the copy of title memory nearest at or below it: the PC side of 0x500000000+0x10000 at card address 0x10000000, 0x8000 in, inside it",
+            "the copy nearest above it: the card side of 0x500010000+0x20000 at card address 0x20000000, 0xfff8000 on, of 2 sides in all",
+        ]
+    );
+    assert_eq!(
+        nearest(&sides, 0x2004_0000),
+        [
+            "the copy of title memory nearest at or below it: the card side of 0x500010000+0x20000 at card address 0x20000000, 0x40000 in, past its end"
+        ]
+    );
+    assert_eq!(
+        nearest(&sides, 0x100),
+        [
+            "no copy of title memory lies at or below it",
+            "the copy nearest above it: the PC side of 0x500000000+0x10000 at card address 0x10000000, 0xfffff00 on, of 2 sides in all",
+        ]
+    );
+}
+
+/// What was sent and landed is told with the time since the last
+/// submission and its lists, or that none was sent.
+#[test]
+fn sending_is_told() {
+    assert_eq!(
+        sent_text(1204, (3, Some(2.25)), 1190),
+        "when the loss was found: 1204 submissions sent to the card's queues, the last 2.2 ms before, of 3 lists; 1190 flights landed"
+    );
+    assert_eq!(
+        sent_text(0, (0, None), 0),
+        "when the loss was found: 0 submissions sent to the card's queues, none sent yet; 0 flights landed"
+    );
+}
+
+/// On the card, the names lists were given for the records are read back
+/// for a report, and a list given none is said to have none.
+#[test]
+fn list_names_are_read_back() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let made = HostList::make(host).unwrap();
+    let device = host.device();
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let plain: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+            .unwrap();
+    unsafe { plain.Close() }.unwrap();
+    let lists: [Option<ID3D12CommandList>; 2] = [
+        Some(made.list().cast().unwrap()),
+        Some(plain.cast().unwrap()),
+    ];
+    let names = names_of(&lists);
+    assert!(names.starts_with("host list "), "{names}");
+    assert!(names.ends_with(", a list without a name"), "{names}");
 }

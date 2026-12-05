@@ -238,6 +238,14 @@ fn the_plain_scale_takes_typed_formats() {
     assert_eq!(super::scale::typed(40, false), None);
 }
 
+/// The library's warning that the card is over its budget is its own
+/// result, told apart from every refusal.
+#[test]
+fn the_budget_warning_is_named() {
+    assert_eq!(abi::result(abi::WARN_OUT_OF_VRAM), "eWarnOutOfVRAM");
+    assert!((0..abi::WARN_OUT_OF_VRAM).all(|code| abi::result(code) != "eWarnOutOfVRAM"));
+}
+
 /// The import names DLSS wraps are the FidelityFX loader's five; any other
 /// name keeps its own.
 #[test]

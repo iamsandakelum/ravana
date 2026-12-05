@@ -323,6 +323,13 @@ impl Pool {
                 }
             }
         }
+        if empty > kept {
+            crate::failure::note(format!(
+                "{} empty blocks of {} MiB for textures let go",
+                empty - kept,
+                size >> 20
+            ));
+        }
     }
 
     /// The blocks it has, the bytes they lie free in them, and the bytes
@@ -550,6 +557,19 @@ fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
         return None;
     }
     let made = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let memory = if in_pc { "PC's" } else { "card's" };
+    if let Some(heap) = &heap {
+        crate::removal::name(heap, || {
+            format!(
+                "Ravana's block {made} of {} MiB for textures in the {memory} memory",
+                size >> 20
+            )
+        });
+    }
+    crate::failure::note(format!(
+        "block {made} of {} MiB made for textures in the {memory} memory",
+        size >> 20
+    ));
     if made.is_power_of_two() {
         tracing::info!(target: "d3d12", made, mib = size >> 20, in_pc, "blocks of memory made for copies of the title's textures");
     }

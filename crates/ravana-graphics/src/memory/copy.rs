@@ -945,7 +945,11 @@ impl Copy {
     /// memory holds otherwise within the 4 KiB parts `mask` gives of the
     /// 64 KiB page `page`, cut to title memory `[low, high)`: whether any
     /// changed; none, nothing merged, when they make more runs than
-    /// `budget` has left, which they are taken from otherwise.
+    /// `budget` has left, which they are taken from otherwise. Runs a send
+    /// takes as pairs of offset and word, which one dispatch stores, are
+    /// not counted, as the spec sends the bytes under flights' writes by
+    /// whole words: by runs, nearly every float's changed bytes were a copy
+    /// of their own, and a submission past the budget waited.
     fn merge_page(
         &self,
         card: &CardSide,
@@ -968,6 +972,7 @@ impl Copy {
         }
         let mut found: Vec<Differing> = Vec::new();
         let mut count = 0;
+        let pairs = super::own::pairs_on();
         for (from, to) in spans {
             let (Ok(offset), Ok(bytes), Ok(source)) = (
                 usize::try_from(from - self.start),
@@ -982,7 +987,13 @@ impl Copy {
             let held = unsafe { std::slice::from_raw_parts(place, bytes) };
             let mut runs = Vec::new();
             changed_dwords(from, &title, held, &mut runs);
-            count += runs.len();
+            let base = from - self.start;
+            count += runs
+                .iter()
+                .filter(|&&(start, end)| {
+                    !(pairs && super::own::short(base + start as u64, (end - start) as u64))
+                })
+                .count();
             if !runs.is_empty() {
                 found.push((from, title, runs));
             }

@@ -583,6 +583,7 @@ setting in `ravana.toml` that does the same thing.
 |---|---|---|---|
 | `RAVANA_TITLE_WATCHDOG` | `1` | off | Leaves the game's own hang watchdog alone, so the game ends itself after any 30-second stall, a long pipeline build included. Ravana otherwise tells it to quit, on the supported build |
 | `RAVANA_DRED` | `0` | on | Keeps Direct3D 12's removal records, so a lost graphics device is logged with whether it hung or faulted, how far each list got and the page it faulted on. Set it before reproducing a device-removed crash for a report |
+| `RAVANA_D3D12_DEBUG` | `1` | off | Turns on Direct3D 12's debug layer, from Windows' optional Graphics Tools, which checks every call: what it refuses is logged after each submission, and the first error goes into the crash report, naming the call when the device was removed over one. Runs far slower |
 | `RAVANA_STACKS` | seconds after the start, comma-separated | off | Logs every thread's stack at that time, every thread's line kept, named by module and offset as crash reports are, to see where a game that stopped moving waits |
 | `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. |
 | `RAVANA_CAPTURE_EVERY` | a number of frames | `0`: none | Also saves every n-th frame. Shows when a black or frozen picture starts |
@@ -782,6 +783,8 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_TEXTURE_CATCHUP` | `1` | off | With 1,024 or more textures waiting, a frame's texture passes take three times their time and bytes while the card has room and the PC is not short of memory |
 | `RAVANA_FRAME_TEXTURES_MS` | milliseconds a frame; `0` turns it off | 16 | Time a frame may spend bringing up those textures again where its first shader picking buffers by index binds, within the frame's staging bytes (`RAVANA_UPLOAD_STAGE_MB`) less what its earlier passes asked |
 | `RAVANA_TEXTURE_PASSES_MS` | milliseconds a frame; `0` for none | 8 | Time those two passes take together in a frame, twice that on a card of more than 12 GiB with room while the PC is not short of memory; the textures left wait for the next frame. `0` gives each its own time |
+| `RAVANA_TEXTURE_POOL` | `0` | on | Copies of the game's own textures are cut from blocks of 64 MiB on the card and 16 MiB in the PC instead of each being made on its own; `0` makes each its own |
+| `RAVANA_TEXTURE_BLOCK_MB` | a power of two from 8 to 256 | 64 | The size of the card's blocks those copies are cut from |
 | `RAVANA_BAKE_TEXTURES_MS` | milliseconds a frame; `0` turns it off | 1500 | Time a frame may spend bringing up the textures read by the draws that bake characters' skin and decorations while the game loads. With `0`, a source not yet on the card bakes as nothing for the rest of the run |
 | `RAVANA_BAKE_EXACT` | `0` | on | After a frame's first draw, the texture pass ahead of a bake runs only when there is texture news. `0` runs it ahead of every bake draw, which is slower |
 | `RAVANA_UNORDERED_NOW_KB` | KiB; `0` turns it off | 1024 | A texture only shaders write, up to this size, gets its card copy as soon as a view of it is written rather than at a draw |

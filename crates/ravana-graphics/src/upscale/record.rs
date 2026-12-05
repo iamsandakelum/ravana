@@ -109,16 +109,39 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Plain scales run in DLSS's place since the last line.
 static SCALED: AtomicU64 = AtomicU64::new(0);
 
+/// Upscalings DLSS recorded with the card's memory over its budget since the
+/// last line.
+static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Why an upscaling was not recorded, and whether DLSS had set its own state
+/// on the PC list by then, which the list's must then replace.
+#[derive(Debug, Clone, Copy)]
+struct Failure {
+    /// The reason, said in the log.
+    why: &'static str,
+    /// Whether `slEvaluateFeature` ran on the list.
+    touched: bool,
+}
+
+impl From<&'static str> for Failure {
+    fn from(why: &'static str) -> Self {
+        Self {
+            why,
+            touched: false,
+        }
+    }
+}
+
 /// The reasons said so far, each once.
 static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// Whether the published sizes had to choose a mode, said once.
 static PUBLISHED_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Upscalings recorded, failed and scaled plainly since the last time
-/// asked.
-pub fn counts_since() -> [u64; 3] {
-    [&TAKEN, &FAILED, &SCALED].map(|count| count.swap(0, Ordering::Relaxed))
+/// Upscalings recorded, failed, scaled plainly and recorded over the card's
+/// budget since the last time asked.
+pub fn counts_since() -> [u64; 4] {
+    [&TAKEN, &FAILED, &SCALED, &OVER_BUDGET].map(|count| count.swap(0, Ordering::Relaxed))
 }
 
 /// Says `why` the game's own upscaling ran, once for each reason.
@@ -270,8 +293,8 @@ unsafe fn record_at(this: *mut std::ffi::c_void, work: impl FnOnce(&Host, &mut H
 /// DLSS in place of the game's upscaling `request`, recorded at that place
 /// of its list, with `RAVANA_THIN` once the list's calls before it are, a
 /// failure to record said and counted then, the output keeping what it
-/// had; [`Outcome::Refused`] with the reason when the list does not take
-/// it.
+/// had and the list's own state set again once DLSS touched it;
+/// [`Outcome::Refused`] with the reason when the list does not take it.
 pub fn take(request: &Request) -> Outcome {
     if library::dlss().is_none() {
         return Outcome::Refused("DLSS is not ready on the device");
@@ -285,10 +308,14 @@ pub fn take(request: &Request) -> Outcome {
             TAKEN.fetch_add(1, Ordering::Relaxed);
             true
         }
-        Err(why) => {
+        Err(failure) => {
             FAILED.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: "d3d12", "DLSS did not record an upscaling: {why}; the output keeps what it had");
-            false
+            tracing::warn!(
+                target: "d3d12",
+                "DLSS did not record an upscaling: {}; the output keeps what it had",
+                failure.why
+            );
+            failure.touched
         }
     });
     if placed {
@@ -366,9 +393,9 @@ type Readied = [Option<(Arc<PcTexture>, u32)>; 7];
 /// readied in the order colour, depth, motion vectors, exposure, reactive
 /// mask, output, then the mode, options, constants and tags, and the
 /// evaluation.
-fn evaluate(list: &mut HostList, request: &Request) -> Result<(), &'static str> {
+fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
     let (Some(library), Some(dlss)) = (library::library(), library::dlss()) else {
-        return Err("Streamline is not ready");
+        return Err("Streamline is not ready".into());
     };
     let mut textures: Readied = Default::default();
     for index in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
@@ -398,7 +425,7 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), &'static str> 
     let mut token: *mut abi::Token = std::ptr::null_mut();
     let code = unsafe { (library.new_token)(&raw mut token, &raw const frame) };
     if code != 0 || token.is_null() {
-        return Err("Streamline gave no frame token");
+        return Err("Streamline gave no frame token".into());
     }
     let constants = view.constants(
         plan::multipliers(JITTER.get()),
@@ -407,7 +434,7 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), &'static str> 
     let code = unsafe { (library.set_constants)(&raw const constants, token, &raw const viewport) };
     if code != 0 {
         tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the frame's constants");
-        return Err("Streamline refused the frame's constants");
+        return Err("Streamline refused the frame's constants".into());
     }
     run_tagged(library, list, token, &viewport, &textures, &view)?;
     if asked.count == 1 || changed {
@@ -461,7 +488,9 @@ fn set_options(
 }
 
 /// Tags `textures` for frame `token` on `viewport`, each with the extent
-/// `view` gives it, and evaluates DLSS into `list`.
+/// `view` gives it, and evaluates DLSS into `list`: recorded too when the
+/// library finds the card over its budget after, which it says with its
+/// own result.
 fn run_tagged(
     library: &library::Library,
     list: &HostList,
@@ -469,7 +498,7 @@ fn run_tagged(
     viewport: &abi::Viewport,
     textures: &Readied,
     view: &View,
-) -> Result<(), &'static str> {
+) -> Result<(), Failure> {
     let parts = [
         (COLOUR, abi::COLOUR_IN_BUFFER, view.render),
         (DEPTH, abi::DEPTH_BUFFER, view.render),
@@ -513,11 +542,20 @@ fn run_tagged(
             list.list().as_raw(),
         )
     };
-    if code != 0 {
-        tracing::warn!(target: "d3d12", result = abi::result(code), "DLSS refused to evaluate");
-        return Err("DLSS refused to evaluate");
+    match code {
+        0 => Ok(()),
+        abi::WARN_OUT_OF_VRAM => {
+            OVER_BUDGET.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        _ => {
+            tracing::warn!(target: "d3d12", result = abi::result(code), "DLSS refused to evaluate");
+            Err(Failure {
+                why: "DLSS refused to evaluate",
+                touched: true,
+            })
+        }
     }
-    Ok(())
 }
 
 /// A plain scale of `request`'s colour over its output in DLSS's place,
