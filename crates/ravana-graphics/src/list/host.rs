@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -203,6 +203,10 @@ pub struct HostList {
     standing: Vec<Standing>,
     /// What it does with each depth copy with twins it uses.
     twins: Vec<TwinUse>,
+    /// The scratch slots of one-view tables its root views were bound
+    /// through, by the view each shows, with the resource the view names,
+    /// kept while the list may run.
+    one_views: HashMap<OneView, (u32, Option<ID3D12Resource>)>,
     /// The targets it bound last, which its draws take back to the states
     /// they render in.
     pub targets: crate::draw::targets::TargetStates,
@@ -229,6 +233,25 @@ struct TwinUse {
     /// A 24-bit depth plane's twin holds what the plane lacks although
     /// the list gave the stencil back since: the pass waits for its close.
     late: bool,
+}
+
+/// The view a one-view table shows: the PC heap, the title address bound,
+/// whether it is unordered, and the resource, first element and elements
+/// of the raw view made over the address's copy, none for a null view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OneView {
+    /// The PC heap holding the slot.
+    pub heap: usize,
+    /// The title address bound, 0 for none.
+    pub address: u64,
+    /// Whether the view is unordered.
+    pub writes: bool,
+    /// The resource the view names, 0 for none.
+    pub resource: usize,
+    /// The view's first element.
+    pub first: u64,
+    /// The view's elements.
+    pub elements: u32,
 }
 
 /// A scratch slot of a table a list made afresh that shows a stand-in:
@@ -304,6 +327,7 @@ impl HostList {
             pooled: Vec::new(),
             standing: Vec::new(),
             twins: Vec::new(),
+            one_views: HashMap::new(),
             targets: crate::draw::targets::TargetStates::default(),
         })
     }
@@ -601,6 +625,18 @@ impl HostList {
         Some(first)
     }
 
+    /// The scratch slot of a one-view table this list made showing `view`,
+    /// to bind again, as the spec keeps one slot per address a list binds.
+    pub fn one_view(&self, view: &OneView) -> Option<u32> {
+        self.one_views.get(view).map(|&(slot, _)| slot)
+    }
+
+    /// Notes scratch slot `slot` as showing `view` over `resource` for this
+    /// list's later binds, the resource kept while the list may run.
+    pub fn keep_one_view(&mut self, view: OneView, slot: u32, resource: Option<ID3D12Resource>) {
+        self.one_views.insert(view, (slot, resource));
+    }
+
     /// Asks for `[address, address + length)` of the copy of title memory
     /// `copy` to be brought up to date at submission, before the list
     /// runs, spec 03 3.13: what one copy is asked for between two title
@@ -894,6 +930,7 @@ impl HostList {
         self.kept.clear();
         self.standing.clear();
         self.twins.clear();
+        self.one_views.clear();
         self.targets = crate::draw::targets::TargetStates::default();
         self.give_back_pooled();
         self.give_back_slots();

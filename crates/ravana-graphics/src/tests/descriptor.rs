@@ -779,7 +779,7 @@ fn ranges_poured() {
 }
 
 /// Spec 05 3.11.2's sizes with numbers of our own: a capped card keeps
-/// 393,216 scratch slots and mirrors what is left below its null slot,
+/// 262,144 scratch slots and mirrors what is left below its null slot,
 /// cutting a larger title heap; an uncapped card with twins keeps up to
 /// 2^20 past the title's slots in a heap of 2^22; an asked scratch is held
 /// between 262,144 and half the views; without a card all is mirrored.
@@ -788,12 +788,12 @@ fn view_heaps_are_sized() {
     let capped = view_sizing(900_000, Some(999_999), false, None);
     assert_eq!(
         (capped.slots, capped.scratch, capped.mirrored, capped.cut),
-        (1_000_000, 393_216, 606_783, true)
+        (1_000_000, 262_144, 737_855, true)
     );
     let small = view_sizing(40_000, Some(999_999), false, None);
     assert_eq!(
         (small.scratch, small.mirrored, small.cut),
-        (393_216, 40_000, false)
+        (262_144, 40_000, false)
     );
     let twins = view_sizing(700_000, Some(2_097_151), true, None);
     assert_eq!(

@@ -439,3 +439,47 @@ fn draw_state_binding() {
     state.bind_index_buffer(None);
     assert_eq!(state.index_buffer, [0; 4]);
 }
+
+/// On WARP or the card, as the spec keeps one slot per address a list
+/// binds: a one-view table a list made is found again for the same view,
+/// not for another address, kind or copy range, and no longer once the
+/// list is reset.
+#[test]
+fn one_view_tables_are_found_again() {
+    use crate::list::host::{HostList, OneView};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let view = OneView {
+        heap: 0x1000,
+        address: 0x7770_0000,
+        writes: false,
+        resource: 0x2000,
+        first: 4,
+        elements: 64,
+    };
+    let mut list = HostList::fresh(host).unwrap();
+    list.keep_one_view(view, 17, None);
+    assert_eq!(list.one_view(&view), Some(17));
+    for other in [
+        OneView {
+            address: 0x7770_0010,
+            ..view
+        },
+        OneView {
+            writes: true,
+            ..view
+        },
+        OneView {
+            elements: 60,
+            ..view
+        },
+    ] {
+        assert_eq!(list.one_view(&other), None);
+    }
+    assert!(list.reset().is_ok());
+    assert_eq!(list.one_view(&view), None);
+}

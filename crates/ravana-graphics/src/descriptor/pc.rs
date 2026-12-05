@@ -55,8 +55,10 @@ const UNCAPPED: u32 = 1_000_000;
 /// The least scratch a view heap keeps.
 const LEAST_SCRATCH: u32 = 262_144;
 
-/// The scratch a capped card's view heap keeps unless asked otherwise.
-const CAPPED_SCRATCH: u32 = 393_216;
+/// The scratch a capped card's view heap keeps unless asked otherwise:
+/// the least, as the spec's heap keeps 262,144 dynamic slots and mirrors
+/// the rest of the card's limit.
+const CAPPED_SCRATCH: u32 = LEAST_SCRATCH;
 
 /// The most scratch an uncapped card's view heap keeps unless asked
 /// otherwise.
@@ -96,7 +98,7 @@ pub struct Sizing {
 /// The layout of a PC view heap for a title heap of `count` slots, with
 /// the null slot at `null` (none without a card), twins or not, and
 /// `asked` scratch slots if `RAVANA_DYNAMIC_SLOTS` gives some: a capped
-/// card keeps 393,216 scratch slots unless asked, between 262,144 and half
+/// card keeps 262,144 scratch slots unless asked, between 262,144 and half
 /// its views, and mirrors what is left below its null slot; an uncapped
 /// one keeps what the title leaves up to 2^20, at least 262,144; twins
 /// make the heap 2^22 slots.
