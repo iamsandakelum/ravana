@@ -203,6 +203,9 @@ pub struct HostList {
     standing: Vec<Standing>,
     /// What it does with each depth copy with twins it uses.
     twins: Vec<TwinUse>,
+    /// The targets it bound last, which its draws take back to the states
+    /// they render in.
+    pub targets: crate::draw::targets::TargetStates,
 }
 
 /// What a list does with a depth copy that has twins, spec 03 3.6 and
@@ -301,6 +304,7 @@ impl HostList {
             pooled: Vec::new(),
             standing: Vec::new(),
             twins: Vec::new(),
+            targets: crate::draw::targets::TargetStates::default(),
         })
     }
 
@@ -890,6 +894,7 @@ impl HostList {
         self.kept.clear();
         self.standing.clear();
         self.twins.clear();
+        self.targets = crate::draw::targets::TargetStates::default();
         self.give_back_pooled();
         self.give_back_slots();
         self.worked = false;

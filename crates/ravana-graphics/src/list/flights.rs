@@ -185,16 +185,20 @@ pub enum Reached {
     Expand,
     /// A snapshot of what shaders are declared to write.
     Snapshot,
+    /// A title texture a lead-in uploads, the submission's own or one
+    /// carried from a submission before.
+    Upload,
 }
 
 impl Reached {
     /// Every kind, in the order the counts line says them.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Copy,
         Self::Placed,
         Self::Fill,
         Self::Expand,
         Self::Snapshot,
+        Self::Upload,
     ];
 
     /// The kind's word in the counts line.
@@ -205,13 +209,14 @@ impl Reached {
             Self::Fill => "fills",
             Self::Expand => "expansions",
             Self::Snapshot => "snapshots",
+            Self::Upload => "uploads",
         }
     }
 }
 
 /// Since the last counts line, by [`Reached`]: read waits that kind's
 /// steps had a part in.
-static READ_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static READ_BY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Told when something joins the line.
 static MOVED: Condvar = Condvar::new();
@@ -457,7 +462,7 @@ pub fn touches(ranges: &[(u64, u64)]) -> bool {
 /// Counts, for a read wait about to begin, each kind of `reach`, a
 /// submission's steps with the title memory each reaches, that touches
 /// what the flights may write; nothing when none does.
-pub fn note_read(reach: &[(Reached, (u64, u64))]) {
+pub fn count_read_waits(reach: &[(Reached, (u64, u64))]) {
     let touching = touching_in(&line().written, reach);
     for (count, touches) in READ_BY.iter().zip(touching) {
         if touches {
@@ -468,7 +473,7 @@ pub fn note_read(reach: &[(Reached, (u64, u64))]) {
 
 /// For each kind of [`Reached`], in its order, whether some range of
 /// `reach` of that kind touches `written`, sorted and joined.
-fn touching_in(written: &[(u64, u64)], reach: &[(Reached, (u64, u64))]) -> [bool; 5] {
+fn touching_in(written: &[(u64, u64)], reach: &[(Reached, (u64, u64))]) -> [bool; 6] {
     Reached::ALL.map(|kind| {
         reach
             .iter()
@@ -937,9 +942,9 @@ mod tests {
     }
 
     /// Spec 03 3.9 point 2's read waits by kind, with values of our own: a
-    /// fill and a snapshot touching what flights write count, a copy beside
-    /// it and a placed copy only meeting its end do not, nor does any kind
-    /// with nothing reached.
+    /// fill, a snapshot and an upload touching what flights write count, a
+    /// copy beside it and a placed copy only meeting its end do not, nor
+    /// does any kind with nothing reached.
     #[test]
     fn read_waits_by_kind() {
         let written = [(0x1000, 0x2000)];
@@ -948,12 +953,13 @@ mod tests {
             (Reached::Fill, (0x1F00, 0x2100)),
             (Reached::Placed, (0x2000, 0x2100)),
             (Reached::Snapshot, (0x0800, 0x1001)),
+            (Reached::Upload, (0x1800, 0x1900)),
         ];
         assert_eq!(
             touching_in(&written, &reach),
-            [false, false, true, false, true]
+            [false, false, true, false, true, true]
         );
-        assert_eq!(touching_in(&written, &[]), [false; 5]);
+        assert_eq!(touching_in(&written, &[]), [false; 6]);
     }
 
     /// The line's written memory with values of our own: ranges join where

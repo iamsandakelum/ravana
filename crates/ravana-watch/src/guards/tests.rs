@@ -277,7 +277,10 @@ fn blocks_guarded_before_the_notice_open() {
 }
 
 /// Case 8.9.56: blocks of a reserved section partly committed are all
-/// reported the first time, then only those committed and written since.
+/// reported the first time; then a block wholly uncommitted is absent and
+/// left out, one whose first page is uncommitted but which holds a
+/// committed page cannot be guarded and is reported at every asking, and
+/// a committed block only once written since.
 #[test]
 fn partly_committed_view_blocks() {
     let _serial = serial();
@@ -288,9 +291,10 @@ fn partly_committed_view_blocks() {
     ravana_sys::vm::allocate(Some(start), BLOCK, COMMIT, 0x04, HIGH).unwrap();
     ravana_sys::vm::allocate(Some(start + BLOCK + 0x5000), 0x1000, COMMIT, 0x04, HIGH).unwrap();
     assert_eq!(reported(start, end).unwrap(), blocks(start, end));
-    assert_eq!(reported(start, end).unwrap(), Vec::<u64>::new());
+    let partly = block_of(start) + 1;
+    assert_eq!(reported(start, end).unwrap(), vec![partly]);
     poke(start + 9, 1);
-    assert_eq!(reported(start, end).unwrap(), vec![block_of(start)]);
+    assert_eq!(reported(start, end).unwrap(), vec![block_of(start), partly]);
 }
 
 /// Cases 8.9.57 and 58: a range starting in an unmapped block is view

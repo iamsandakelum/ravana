@@ -89,7 +89,6 @@ pub fn memory_written(at: usize, len: usize, pages: bool) {
         }
     }
     hooks::tell(Told::PagesWritten, at, len);
-    hooks::tell(Told::Changed, at, len);
 }
 
 /// Writes told so far, and read-only blocks found under page writes.

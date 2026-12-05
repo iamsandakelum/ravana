@@ -538,6 +538,10 @@ impl HostWords for StageWords<'_> {
     fn dispatch_threads(&self) -> u32 {
         self.host.dispatch_threads()
     }
+
+    fn dispatch_fold(&self) -> u32 {
+        self.host.dispatch_fold()
+    }
 }
 
 /// What a bind asks of: descriptor heaps with the PC copies, and host
@@ -547,8 +551,10 @@ pub type Sources<'a> = (&'a mut dyn Heaps, &'a dyn HostWords);
 /// Binds `pipeline` for a draw or dispatch from `inputs`, asking
 /// `sources`, recording through `recorder`: both descriptor heaps first,
 /// as every root signature lets programs index them directly and they
-/// must be set before it; false when the call must be dropped, said once
-/// when the heaps cannot be had.
+/// must be set before it, then each stage's table of rasterizer-ordered
+/// views at the view heap's start, as its programs index that table by
+/// heap slot; false when the call must be dropped, said once when the
+/// heaps cannot be had.
 pub fn bind(
     pipeline: &HostPipeline,
     inputs: &Inputs<'_>,
@@ -566,6 +572,10 @@ pub fn bind(
     recorder.heaps(&pc);
     recorder.root_signature(inputs.compute, &pipeline.root);
     recorder.pipeline(&pipeline.pipeline);
+    let views = unsafe { pc[0].GetGPUDescriptorHandleForHeapStart() }.ptr;
+    for table in ordered_tables(&pipeline.stages, views) {
+        recorder.bind(inputs.compute, table);
+    }
     let bound = inputs
         .title_heaps
         .map(|title| (title != 0).then(|| heaps.bound(title)).flatten());
@@ -573,6 +583,20 @@ pub fn bind(
         .stages
         .iter()
         .all(|stage| bind_stage(stage, inputs, bound, (&mut *heaps, host), recorder))
+}
+
+/// The binds of each of `stages`' tables of rasterizer-ordered views at
+/// the view heap's start `views`, as their programs index such a table by
+/// heap slot; none for a stage without one.
+fn ordered_tables(stages: &[StageBinding], views: u64) -> Vec<Bind> {
+    stages
+        .iter()
+        .filter_map(|stage| stage.roots.ordered)
+        .map(|parameter| Bind::Table {
+            parameter,
+            gpu: views,
+        })
+        .collect()
 }
 
 /// Makes the tables of `stage` for a draw from `inputs`, the bound heaps

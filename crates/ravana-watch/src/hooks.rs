@@ -122,6 +122,16 @@ pub(crate) fn book_view_in(at: usize, len: usize) -> bool {
     })
 }
 
+/// Whether book views show all of `[at, at + len)` in one run.
+pub(crate) fn book_view_covers(at: usize, len: usize) -> bool {
+    BOOKS.get().is_some_and(|books| {
+        let mut runs = Vec::new();
+        (books.runs)(at, len, &mut runs);
+        runs.iter()
+            .any(|&(start, end)| start <= at && at.saturating_add(len) <= end)
+    })
+}
+
 /// Tells the listener, when one is registered.
 pub(crate) fn tell(what: Told, at: usize, len: usize) {
     if let Some(listener) = LISTENER.get() {

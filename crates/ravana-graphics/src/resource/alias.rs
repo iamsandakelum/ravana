@@ -40,8 +40,9 @@ const COPY_DEST: u32 = 0x400;
 /// The flags of a texture the card renders to or writes.
 const WRITTEN: u32 = RENDER_TARGET | DEPTH_STENCIL | UNORDERED;
 
-/// The writers of textures by their title address: resources the card
-/// renders to or writes.
+/// The writers of textures by their title address: textures the card
+/// renders to, holds depth in or writes, noted as the title makes them and
+/// let go as it frees them.
 static WRITERS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The buffers alias copies go through, by the placed copy's serial.
@@ -52,13 +53,23 @@ static BUFFERS: LazyLock<Mutex<HashMap<u64, Buffer>>> =
 static UNLIKE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Notes the texture at `resource`, of `description` at `address`, as one
-/// the card writes, when its flags say so.
+/// the card writes, when its flags say the title does not fill it, as the
+/// title makes it, spec 07 3.7.
 pub fn note_writer(resource: usize, address: u64, description: &ResourceDescription) {
-    if description.flags & (RENDER_TARGET | UNORDERED) != 0 && description.dimension != BUFFER {
+    if description.flags & WRITTEN != 0 && description.dimension != BUFFER {
         WRITERS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(address, resource);
+    }
+}
+
+/// Lets the texture at `resource` go as the writer at `address` while the
+/// title frees it, when that is still the writer noted there.
+pub fn forget_writer(resource: usize, address: u64) {
+    let mut writers = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if writers.get(&address) == Some(&resource) {
+        writers.remove(&address);
     }
 }
 
@@ -236,14 +247,15 @@ fn buffer_for(host: &Host, serial: u64, total: u64) -> Option<Buffer> {
 
 /// Fills the copy of the placed texture at `object`, placed at `address`,
 /// from its writer's copy on `list` when it is the writer's alias, spec
-/// 07 3.7: the writer moved to copy-source and its parts copied whole
-/// into the buffer, the buffer into the placed copy, which the list
-/// leaves in copy-dest, and the writer put back where the list had it
-/// when that rendered or was written; once in a list while the writer
-/// stays in copy-source. Whether it was filled so: false for no writer,
-/// two textures not alike part for part, a placed copy holding only some
-/// levels, or no copy or buffer, and the caller uploads from title memory
-/// instead.
+/// 07 3.7: every level of the placed texture wanted first, so a copy made
+/// holding only some levels gives way to one holding them all; the writer
+/// moved to copy-source and its parts copied whole into the buffer, the
+/// buffer into the placed copy, which the list leaves in copy-dest, and
+/// the writer put back where the list had it when that rendered or was
+/// written; once in a list while the writer stays in copy-source. Whether
+/// it was filled so: false for no writer, two textures not alike part for
+/// part, a placed copy still holding only some levels, or no copy or
+/// buffer, and the caller uploads from title memory instead.
 ///
 /// # Safety
 ///
@@ -255,6 +267,7 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
     let Some(writer) = writer_of(address, &description) else {
         return false;
     };
+    unsafe { copies::want_level(object, 0) };
     let Some((placed, _)) = (unsafe { copies::copy_of(object, Ask::Make) }) else {
         return false;
     };

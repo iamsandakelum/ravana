@@ -211,11 +211,11 @@ mod tests {
     #[test]
     fn numbers_host_words() {
         let codes: Vec<u32> = HostWord::ALL.iter().map(|word| word.code()).collect();
-        assert_eq!(codes, (0x100..=0x108).collect::<Vec<_>>());
+        assert_eq!(codes, (0x100..=0x109).collect::<Vec<_>>());
         for word in HostWord::ALL {
             assert_eq!(HostWord::of(word.code()), Some(word));
         }
-        assert_eq!(HostWord::of(0x109), None);
+        assert_eq!(HostWord::of(0x10A), None);
         assert_eq!(HostWord::of(0xFF), None);
     }
 
