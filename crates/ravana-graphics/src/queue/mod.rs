@@ -528,6 +528,7 @@ unsafe extern "system" fn present_x(
     parameters: *const c_void,
 ) -> i32 {
     fallback::release(WAIT_FORCE.on());
+    crate::list::flights::drain();
     LAST_PRESENT_MS.store(crate::resource::room::now_ms(), Ordering::Relaxed);
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {

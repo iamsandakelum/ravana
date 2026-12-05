@@ -454,6 +454,11 @@ pub fn back_room(used: u64, budget: u64, percent: Option<i64>) -> u64 {
         .min(BACK_PER_SWEEP)
 }
 
+/// Whether a sweep is due: a second since the last.
+pub fn sweep_due() -> bool {
+    now_ms() >= LAST.load(Ordering::Relaxed) + EVERY_MS
+}
+
 /// Milliseconds since the first time anything here asked.
 pub fn now_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();

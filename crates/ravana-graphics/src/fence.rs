@@ -107,14 +107,28 @@ pub unsafe fn value(this: *const c_void) -> u64 {
     unsafe { state(this) }.value.load(Ordering::Acquire)
 }
 
-/// Sets the fence at `this` to `value`: every event waiting for a value it
-/// reaches is set and forgotten, then everyone waiting on its address is
-/// woken.
+/// A queue's signal of the fence at `this` to `value`: behind the flights
+/// in the air when there are any, spec 03 3.9, else set now as
+/// [`set_now`] sets it.
 ///
 /// # Safety
 ///
 /// `this` is a live fence.
 pub unsafe fn set(this: *const c_void, value: u64) {
+    if crate::list::flights::behind(this, value) {
+        return;
+    }
+    unsafe { set_now(this, value) };
+}
+
+/// Sets the fence at `this` to `value` now: every event waiting for a value
+/// it reaches is set and forgotten, then everyone waiting on its address is
+/// woken.
+///
+/// # Safety
+///
+/// `this` is a live fence.
+pub unsafe fn set_now(this: *const c_void, value: u64) {
     let fence = unsafe { state(this) };
     let mut waiting = fence.waiting.lock().unwrap_or_else(PoisonError::into_inner);
     fence.value.store(value, Ordering::Release);
@@ -203,7 +217,7 @@ unsafe fn block(fence: &Fence, value: u64) -> i32 {
 ///
 /// `this` is a live fence.
 unsafe extern "system" fn signal(this: *mut c_void, value: u64) -> i32 {
-    unsafe { set(this, value) };
+    unsafe { set_now(this, value) };
     fallback::release(false);
     S_OK
 }

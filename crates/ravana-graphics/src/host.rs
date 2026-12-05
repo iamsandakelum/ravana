@@ -168,6 +168,38 @@ impl Host {
         unsafe { self.queue.ExecuteCommandLists(lists) };
     }
 
+    /// Signals the submit fence with the next value behind what is on the
+    /// queue, under the submission lock, and does not wait: the value.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Call`] when the queue refuses the signal.
+    pub fn signal_next(&self) -> Result<u64, GraphicsError> {
+        let mut submitted = self
+            .submitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *submitted += 1;
+        let value = *submitted;
+        check("Signal", unsafe {
+            self.queue.Signal(&self.submit_fence, value)
+        })?;
+        Ok(value)
+    }
+
+    /// Waits on `event` until the card has finished the submission the
+    /// submit fence's `value` stands for; whether it could wait.
+    pub(crate) fn wait_for(&self, value: u64, event: &Event) -> bool {
+        if self.finished() >= value {
+            return true;
+        }
+        if unsafe { self.submit_fence.SetEventOnCompletion(value, event.0) }.is_err() {
+            return false;
+        }
+        let _ = unsafe { WaitForSingleObject(event.0, INFINITE) };
+        true
+    }
+
     /// The last submission the card finished, by the submit fence's value.
     pub fn finished(&self) -> u64 {
         unsafe { self.submit_fence.GetCompletedValue() }
