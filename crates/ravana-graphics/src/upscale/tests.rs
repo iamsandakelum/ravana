@@ -476,3 +476,57 @@ fn run_and_wait(
     }
     assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
 }
+
+/// Work of Ravana's at a place of a game's list keeps that place among the
+/// list's calls: a draw, the work, then a draw are applied in that order,
+/// written down with `RAVANA_THIN`, behind a call held until all three are
+/// written, as at once without it.
+#[test]
+fn work_keeps_its_place_in_the_list() {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+    use windows::core::Interface;
+
+    use crate::draw::run::draw_instanced;
+    use crate::list::host::HostList;
+    use crate::list::object::{List, make_list};
+    use crate::object::{Object, S_OK, release};
+
+    if crate::host::host().is_none() {
+        return;
+    }
+    let mut list = std::ptr::null_mut();
+    let id = ID3D12GraphicsCommandList::IID;
+    assert_eq!(
+        unsafe { make_list(0, false, &raw const id, &raw mut list) },
+        S_OK
+    );
+    let calls = |list: *mut c_void| {
+        let fields = unsafe { Object::<List>::state(list) }.lock();
+        fields.host.as_ref().map_or(0, HostList::title_calls)
+    };
+    let before = calls(list);
+    let seen = Arc::new(AtomicU64::new(0));
+    let noted = Arc::clone(&seen);
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    if crate::list::thin::THIN.on() {
+        let hold = move |_| {
+            let _ = gate.recv();
+        };
+        unsafe { crate::list::thin::write(list, hold) };
+    }
+    unsafe { draw_instanced(list, 3, 1, 0, 0) };
+    let placed = super::record::at_place(list.expose_provenance(), move |_, host| {
+        noted.store(host.title_calls(), Ordering::Release);
+        false
+    });
+    unsafe { draw_instanced(list, 3, 1, 0, 0) };
+    let _ = open.send(());
+    unsafe { crate::list::thin::settle(list) };
+    assert!(placed);
+    assert_eq!(seen.load(Ordering::Acquire), before + 2);
+    assert_eq!(calls(list), before + 3);
+    assert_eq!(unsafe { release::<List>(list) }, 0);
+}
