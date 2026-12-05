@@ -372,6 +372,7 @@ pub fn speak(second: &Second, window: usize) {
         other_ms = format_args!("{:.1}", figures.unparted()),
         "preparing per frame, the submitting thread"
     );
+    crate::list::pending::tell_counts(second.presents);
     let speakers = SPEAKERS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
