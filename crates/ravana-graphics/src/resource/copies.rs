@@ -690,7 +690,6 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         if made.is_power_of_two() {
             tracing::info!(target: "d3d12", made, "PC copies of the title's textures made");
         }
-        super::alias::note_writer(resource, state.address(), state.description());
         let copy = Arc::new(copy);
         for twin in copy.twin.iter().chain(&copy.plane) {
             let _ = twin.of.set(Arc::downgrade(&copy));
@@ -1434,6 +1433,9 @@ const ALL_SUBRESOURCES: u32 = u32::MAX;
 /// Whether a texture without a console layout was said to stay empty.
 static NO_LAYOUT_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether a texture in a pipe or bank mode was said to stay as made.
+static XOR_SAID: AtomicBool = AtomicBool::new(false);
+
 /// A title texture's upload a PC list asked for, decided at submission:
 /// the copy, where the texture lies in title memory, the title's
 /// description of it, and whether it goes in its submission whatever the
@@ -1646,9 +1648,12 @@ impl Unwatched {
 /// [`Unwatched`] says. A copy holding the levels from its base on reads
 /// and watches only the bytes those levels lie in, spec 07 3.5, as the
 /// rest is other textures' memory. None as well where the upload is given
-/// up for good, for a texture without a console layout (said once) or a
-/// detile that fails, the copy noted as uploaded so that views show it as
-/// it is; and when the host gives no staging memory.
+/// up for good, for a texture without a console layout (said once), one
+/// in a pipe or bank mode, whose addresses follow the console's pipes and
+/// which the title lays out only for targets the host renders, spec 07
+/// 3.4 (said once), or a detile that fails, the copy noted as uploaded so
+/// that views show it as it is; and when the host gives no staging
+/// memory.
 pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
     let description = &upload.description;
@@ -1659,12 +1664,15 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         copy.note_uploaded(1);
         return None;
     };
+    if texture.swizzle.xor() {
+        if !XOR_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", layout = format_args!("{:#x}", description.layout), width = description.width, height = description.height, format = description.format, "the contents of textures in a pipe or bank mode are not uploaded");
+        }
+        copy.note_uploaded(1);
+        return None;
+    }
     let base = copy.base();
-    let held = match texture.planes.first() {
-        Some(plane) if base > 0 => plane.offset + plane.layout.bytes_from(base),
-        _ => texture.size,
-    };
-    let size = usize::try_from(held.min(texture.size)).ok()?;
+    let size = usize::try_from(held_bytes(&texture, base)).ok()?;
     let from = usize::try_from(upload.address).ok()?;
     let (stamp, watched) = due(copy, from, from.checked_add(size)?)?;
     let frame = crate::queue::presenting().then(crate::queue::presents);
@@ -1725,6 +1733,36 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         stamp,
         digest,
     })
+}
+
+/// The bytes from a texture's start that a copy holding the levels of
+/// `texture` from `base` on reads, spec 07 3.5: all of them from level 0,
+/// else to the end of its first plane's levels from `base`.
+fn held_bytes(texture: &Texture, base: u32) -> u64 {
+    let held = match texture.planes.first() {
+        Some(plane) if base > 0 => plane.offset + plane.layout.bytes_from(base),
+        _ => texture.size,
+    };
+    held.min(texture.size)
+}
+
+/// The title memory `upload` reads: from the texture's start, the bytes
+/// the levels its copy holds take; none without a console layout.
+pub fn upload_span(upload: &Upload) -> Option<(u64, u64)> {
+    let texture = layout(&upload.description)?;
+    let held = held_bytes(&texture, upload.copy.base());
+    Some((upload.address, upload.address.saturating_add(held)))
+}
+
+/// The title memory the uploads left for a later submission read, as
+/// [`upload_span`] gives it, without taking them.
+pub fn carried_spans() -> Vec<(u64, u64)> {
+    CARRIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(upload_span)
+        .collect()
 }
 
 /// Records into `list` the upload `staged` into `copy`: the copy moved

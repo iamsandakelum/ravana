@@ -258,7 +258,9 @@ impl Book {
     }
 
     /// Asks Windows again whether `block`'s region is committed, and
-    /// remembers the answer for the region.
+    /// remembers the answer for the region's whole blocks from `block` on:
+    /// a block whose region ends uncommitted inside it holds committed
+    /// pages, whose writes are reported.
     fn refresh_uncommitted(&mut self, block: u64) {
         if let Some((&start, _)) = self
             .uncommitted
@@ -272,13 +274,10 @@ impl Book {
             && region.state != MEM_COMMIT
         {
             let first = block_of(region.base).max(block);
-            let last = block_of(
-                region
-                    .base
-                    .saturating_add(region.size)
-                    .saturating_add(BLOCK - 1),
-            );
-            self.uncommitted.insert(first, last.max(block + 1));
+            let last = block_of(region.base.saturating_add(region.size));
+            if last > first {
+                self.uncommitted.insert(first, last);
+            }
         }
     }
 
@@ -564,8 +563,9 @@ fn in_gap() {
     tests::in_gap();
 }
 
-/// Which of `blocks`, absent and not held, came back (their region is
-/// committed now), each with whether it is view memory now.
+/// Which of `blocks`, absent and not held, came back (no longer wholly
+/// uncommitted: committed at their start, or partly committed now), each
+/// with whether it is view memory now.
 fn came_back(blocks: &[u64]) -> Vec<(u64, bool)> {
     let mut back = Vec::new();
     let mut uncommitted_until = 0;
@@ -577,6 +577,9 @@ fn came_back(blocks: &[u64]) -> Vec<(u64, bool)> {
         match ravana_sys::vm::query(address) {
             Ok(region) if region.state != MEM_COMMIT => {
                 uncommitted_until = block_of(region.base.saturating_add(region.size));
+                if uncommitted_until <= block {
+                    back.push((block, is_view_memory(address, address + BLOCK)));
+                }
             }
             Ok(_) => back.push((block, is_view_memory(address, address + BLOCK))),
             Err(_) => {}
@@ -586,10 +589,10 @@ fn came_back(blocks: &[u64]) -> Vec<(u64, bool)> {
 }
 
 /// Makes blocks `[from, to)` read-only: one call for the whole run when
-/// it can, else block by block; blocks a book view shows are noted with no
-/// protection change; blocks that cannot be protected are let go, and
-/// noted absent (and held, in a placeholder) when not committed. Then the
-/// other views of the run's pages are covered.
+/// it can, else block by block; blocks a book view shows whole are noted
+/// with no protection change; blocks that cannot be protected are let go,
+/// and noted absent (and held, in a placeholder) when wholly uncommitted.
+/// Then the other views of the run's pages are covered.
 fn protect(book: &mut Book, from: u64, to: u64) {
     READ_ONLY.set_range(from, to);
     let start = address_of(from);
@@ -611,7 +614,7 @@ fn protect(book: &mut Book, from: u64, to: u64) {
     let known_holes = settings::get().known_holes();
     for block in from..to {
         let address = address_of(block);
-        if hooks::book_view_in(address, BLOCK) {
+        if hooks::book_view_covers(address, BLOCK) {
             book.read_only.insert(block);
             book.clean.insert(block);
             BOOKED.fetch_add(1, Ordering::Relaxed);
@@ -698,7 +701,7 @@ fn make_other_read_only(book: &mut Book, block: u64) -> bool {
         return false;
     }
     let address = address_of(block);
-    if hooks::book_view_in(address, BLOCK) {
+    if hooks::book_view_covers(address, BLOCK) {
         READ_ONLY.set(block);
         book.read_only.insert(block);
         BOOKED.fetch_add(1, Ordering::Relaxed);

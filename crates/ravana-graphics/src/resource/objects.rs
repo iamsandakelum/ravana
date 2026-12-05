@@ -269,16 +269,19 @@ impl Resource {
 }
 
 impl Drop for Resource {
-    /// Lets the views naming it go and a buffer's entry in the copies'
-    /// table, then gives its memory back: a committed block to the title's
-    /// allocator with the same attributes, a placed resource's reference to
-    /// its heap.
+    /// Lets the views naming it go, a buffer's entry in the copies' table
+    /// and a texture's place among the writers alias copies read from, then
+    /// gives its memory back: a committed block to the title's allocator
+    /// with the same attributes, a placed resource's reference to its heap.
     fn drop(&mut self) {
         let object = Object::<Self>::address_of(self);
         crate::descriptor::table::released(object);
         crate::descriptor::waits::forget(object);
         if let Some((address, _)) = self.buffer_memory() {
             crate::memory::table::unregister(address, object);
+        }
+        if !self.is_buffer() {
+            super::alias::forget_writer(object, self.address());
         }
         match self.backing {
             Backing::Committed {
@@ -432,7 +435,8 @@ pub unsafe extern "system" fn create_heap(
 }
 
 /// A new resource handed to the title as `iid`, a buffer registered with
-/// the copies of title memory.
+/// the copies of title memory and a texture the card writes noted as the
+/// writer at its address for alias copies.
 ///
 /// # Safety
 ///
@@ -443,6 +447,11 @@ unsafe fn make(resource: Resource, iid: *const GUID, out: *mut *mut c_void) -> i
     if let Some((address, width)) = state.buffer_memory() {
         crate::memory::table::register(address, width, made.expose_provenance());
     }
+    super::alias::note_writer(
+        made.expose_provenance(),
+        state.address(),
+        state.description(),
+    );
     unsafe { object::give::<Resource>(made, iid, out) }
 }
 

@@ -60,19 +60,20 @@ fn slots_are_due_once() {
     assert_eq!(merged, [due(3, 9, true), due(7, 10, false)]);
 }
 
-/// Ranges mapped anew or about to go make the slots in them due the next
-/// frame, one a table made lately left out; a write behind the guards is
-/// kept for bakes and makes its slot due in the frame a bake takes it;
-/// other notices and memory outside every span are left out.
+/// Ranges changed with no descriptor written, mapped anew or about to go
+/// make the slots in them due the next frame, one a table made lately
+/// left out; a write behind the guards is kept for bakes and makes its
+/// slot due in the frame a bake takes it; other notices and memory
+/// outside every span are left out.
 #[test]
 fn notices_make_slots_due() {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let footprints = footprints();
     let stamps = Stamps::new(16);
     let _ = take(&footprints, &stamps, 0, true);
-    tell(Told::Remapped, AT + 0x100, 0x100);
+    tell(Told::Changed, AT + 0x100, 0x100);
     tell(Told::Unmapping, AT + SPAN * 4, 0x1000);
-    tell(Told::Changed, AT + SPAN * 4, 0x1000);
+    tell(Told::Moved, AT + SPAN * 4, 0x1000);
     tell(Told::PagesWritten, AT + 0x200, 0x10);
     tell(Told::Remapped, 0x10, 0x10);
     let due = take(&footprints, &stamps, 100, false);
