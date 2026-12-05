@@ -60,11 +60,11 @@ fn submit(host: &Host, upload: usize) {
     .run(host);
 }
 
-/// A shader view of a texture whose copy is made for a draw before its
-/// first upload has run shows the stand-in, the very descriptor a 2D view
-/// of the stand-in makes; the submission carrying the upload fills the
-/// copy, and the next submission makes the slot again over the copy. A
-/// view of integers takes no stand-in.
+/// A shader view of a texture whose copy is made for a draw before a
+/// lead-in records its first upload shows the stand-in, the very
+/// descriptor a 2D view of the stand-in makes; the submission whose
+/// lead-in records the upload makes the slot again over the copy before
+/// its list runs. A view of integers takes no stand-in.
 #[test]
 fn slots_stand_in_until_filled() {
     let _turn = super::host::CARD
@@ -108,8 +108,6 @@ fn slots_stand_in_until_filled() {
     assert_eq!(slot_bytes(&card, 4, size), stand_in);
     submit(host, texture.expose_provenance());
     assert_ne!(copy.uploaded_in(), 0);
-    assert_eq!(slot_bytes(&card, 4, size), stand_in);
-    submit(host, 0);
     assert_ne!(slot_bytes(&card, 4, size), stand_in);
     drop(copy);
     assert_eq!((release(views), release(texture)), (0, 0));
