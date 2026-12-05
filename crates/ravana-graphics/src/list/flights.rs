@@ -1,15 +1,16 @@
-//! Flights, spec 03 3.9 and 3.10: with `RAVANA_LATE_WAIT` at 1, a
-//! submission goes to the card without a wait and joins the landing line,
-//! and a thread of its own, the relay, lands what is in the line as the
-//! card finishes it, in the order it came: what shaders wrote brought
-//! back, the lists' deferred writes done, the lists recycled. A queue's
-//! fence signal given while anything is in the line goes into it behind
-//! the flights and is set once they have landed. Whoever is about to read
-//! or write title memory the flights may write waits until the flights
-//! that may write it have landed, and below stage 3 a present until the
-//! whole line has, each wait counted by its reason; the relay never waits
-//! so, and never prepares a submission: what queues hold once values have
-//! landed is released by a helper thread.
+//! Flights, spec 03 3.9 and 3.10: by default, at stage 3, and at any
+//! stage `RAVANA_LATE_WAIT` gives above 0, a submission goes to the card
+//! without a wait and joins the landing line, and a thread of its own, the
+//! relay, lands what is in the line as the card finishes it, in the order
+//! it came: what shaders wrote brought back, the lists' deferred writes
+//! done, the lists recycled. A queue's fence signal given while anything
+//! is in the line goes into it behind the flights and is set once they
+//! have landed. Whoever is about to read or write title memory the flights
+//! may write waits until the flights that may write it have landed, and
+//! below stage 3 a present until the whole line has, each wait counted by
+//! its reason; the relay never waits so, and never prepares a submission:
+//! what queues hold once values have landed is released by a helper
+//! thread.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -27,10 +28,17 @@ use crate::queue::values::Written;
 
 /// The stage of flights, spec 03 3.9: `RAVANA_LATE_WAIT`, 1 for flights
 /// the relay lands, 2 for flights with the game's bytes merged under their
-/// writes rather than waited for, 3 for those with presents that wait for
-/// none; 0, the default while they settle, or any other value waits for
-/// each submission.
+/// writes rather than waited for, 3, the default, for those with presents
+/// that wait for none; 0 or any other value waits for each submission.
 static LATE_WAIT: Number = Number::new("RAVANA_LATE_WAIT");
+
+/// The stage when `RAVANA_LATE_WAIT` is unset, as the spec runs it.
+const RUN_STAGE: u8 = 3;
+
+/// The stage when the switch is unset here: [`RUN_STAGE`], but none for
+/// the crate's own tests, which look at memory once a submission returns
+/// unless one asks for flights.
+const UNSET: u8 = if cfg!(test) { 0 } else { RUN_STAGE };
 
 /// The most PC lists in the air before a submission sent waits for some
 /// to land, spec 03 3.7: `RAVANA_LATE_WAIT_LISTS`, 256 unless set, at
@@ -311,17 +319,18 @@ pub fn stage() -> u8 {
     if let Some(forced) = FORCED.get().checked_sub(1) {
         return forced;
     }
-    *STAGE.get_or_init(|| stage_of(LATE_WAIT.get()))
+    *STAGE.get_or_init(|| stage_of(LATE_WAIT.get(), UNSET))
 }
 
 /// The stage `RAVANA_LATE_WAIT` gives as `asked`: 1, 2 and 3 as they are;
-/// unset, 0 and any other value none.
-pub(crate) const fn stage_of(asked: Option<i64>) -> u8 {
+/// `unset` when it is unset; 0 and any other value none.
+pub(crate) const fn stage_of(asked: Option<i64>, unset: u8) -> u8 {
     match asked {
+        None => unset,
         Some(1) => 1,
         Some(2) => 2,
         Some(3) => 3,
-        _ => 0,
+        Some(_) => 0,
     }
 }
 
@@ -982,7 +991,10 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::{Item, Lands, Reached, Writers, join, landable, met_in, stage_of, touching_in};
+    use super::{
+        Item, Lands, RUN_STAGE, Reached, UNSET, Writers, join, landable, met_in, stage_of,
+        touching_in,
+    };
     use crate::host::Host;
     use crate::list::handoff::{Turn, sweep_turn};
     use crate::list::host::Deferred;
@@ -1044,14 +1056,16 @@ mod tests {
     }
 
     /// Spec 03 3.9's stages from `RAVANA_LATE_WAIT`: 1, 2 and 3 as they
-    /// are; unset, 0, 4 and -1 none.
+    /// are, unset stage 3 as the spec runs it, 0, 4 and -1 none; the
+    /// crate's own tests take none when it is unset.
     #[test]
     fn stages_from_the_switch() {
         let stages: Vec<u8> = [Some(1), Some(2), Some(3), None, Some(0), Some(4), Some(-1)]
             .into_iter()
-            .map(stage_of)
+            .map(|asked| stage_of(asked, RUN_STAGE))
             .collect();
-        assert_eq!(stages, [1, 2, 3, 0, 0, 0, 0]);
+        assert_eq!(stages, [1, 2, 3, 3, 0, 0, 0]);
+        assert_eq!(stage_of(None, UNSET), 0);
     }
 
     /// Spec 03 3.9's sweep: submissions waited for, or none in the air,
