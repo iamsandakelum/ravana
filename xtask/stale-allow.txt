@@ -100,7 +100,6 @@ dead crates/ravana-prompts turning
 dead crates/ravana-prompts twips
 dead crates/ravana-sys STUB_BYTES
 dead crates/ravana-sys call_stub
-dead crates/ravana-sys detour
 dead crates/ravana-sys has_panel
 dead crates/ravana-sys leave_interrupts
 dead crates/ravana-sys map_read_only
@@ -109,4 +108,3 @@ dead crates/ravana-sys read_string
 dead crates/ravana-sys read_strings
 dead crates/ravana-sys rel32
 dead crates/ravana-sys stub
-dead crates/ravana-title KNOWN_BUILDS
