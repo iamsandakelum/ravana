@@ -11,6 +11,7 @@ pub mod copy;
 pub mod fit;
 pub mod heap;
 pub mod helpers;
+pub mod kin;
 pub mod pc;
 pub mod record;
 pub mod round;
