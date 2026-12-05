@@ -235,7 +235,7 @@ fn rounds_leave_draws_tables() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let (texture_memory, texture) = title_texture(&pattern(23));
+    let textures = [title_texture(&pattern(23)), title_texture(&pattern(24))];
     let (made, scratch) = heap(0, 4, 0, (0, 0));
     assert_eq!(made, S_OK);
     let scratch_heap = unsafe { Object::<DescriptorHeap>::state(scratch) };
@@ -243,8 +243,8 @@ fn rounds_leave_draws_tables() {
         scratch_heap.handle(0).unwrap(),
         scratch_heap.handle(1).unwrap(),
     ];
-    for source in sources {
-        unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), source) };
+    for (source, (_, texture)) in sources.into_iter().zip(&textures) {
+        unsafe { shader_resource(std::ptr::null_mut(), *texture, std::ptr::null(), source) };
     }
     let keys = sources.map(|source| {
         let (i, g) = unsafe { record::read(source, VIEW_TAG) }.unwrap();
@@ -280,9 +280,10 @@ fn rounds_leave_draws_tables() {
     rebuild_slot(host, &card, title, 5, true);
     assert_eq!(card.built_key(5), keys[1]);
     drop(card);
-    assert_eq!(
-        (release(scratch), release(placed), release(texture)),
-        (0, 0, 0)
-    );
-    drop((memory, texture_memory));
+    assert_eq!((release(scratch), release(placed)), (0, 0));
+    for (texture_memory, texture) in textures {
+        assert_eq!(release(texture), 0);
+        drop(texture_memory);
+    }
+    drop(memory);
 }
