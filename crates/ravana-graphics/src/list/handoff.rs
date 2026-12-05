@@ -93,20 +93,20 @@ impl Run {
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
         costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
         let refreshing = Instant::now();
-        costs::timed(Part::WatchAsk, || {
-            let mut ranges = Vec::new();
-            for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-                side.host.refresh_ranges(&mut ranges);
-            }
-            ravana_watch::ask::more(&ranges);
-            ravana_watch::guards::guard_batch(&ranges);
-        });
         let lists: Vec<&HostList> = self
             .order
             .iter()
             .filter_map(|&index| self.sides.get(index))
             .map(|side| &side.host)
             .collect();
+        costs::timed(Part::WatchAsk, || {
+            ravana_watch::ask::more(&super::pending::asked(&lists));
+            let mut ranges = Vec::new();
+            for list in &lists {
+                list.refresh_ranges(&mut ranges);
+            }
+            ravana_watch::guards::guard_batch(&ranges);
+        });
         let (refreshed, copied) = super::pending::prepare(&lists);
         let brought = refreshed + copied;
         costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
