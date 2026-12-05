@@ -822,7 +822,7 @@ fn run_alone(host: &crate::host::Host, mut list: HostList) {
 /// On the card, spec 07 3.7: a placed texture in the shared-exponent
 /// format at the address of a texture of 32-bit unsigned words the card
 /// writes is filled from the writer's copy when a list reads it, word for
-/// word, and left in copy-dest.
+/// word, left in copy-dest and counted filled, so views show it.
 #[test]
 fn alias_copies_fill_placed_textures() {
     use crate::resource::placed::placed_texture;
@@ -875,6 +875,7 @@ fn alias_copies_fill_placed_textures() {
     assert!(unsafe { crate::resource::alias::fill(host, &mut list, object, address) });
     let (placed, _) = unsafe { copy_of(object, Ask::Peek) }.unwrap();
     assert_eq!(list.state_of(&placed), Some(0x400));
+    assert!(placed.filled());
     list.hold(staging);
     run_alone(host, list);
     let back = make(host, Kind::ReadBack, 256 * 64).unwrap();

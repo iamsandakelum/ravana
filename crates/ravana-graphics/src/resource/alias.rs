@@ -6,7 +6,8 @@
 //! exactly its address, is filled from the writer's copy when a list reads
 //! it: the writer's texels copied whole into a buffer at the writer's
 //! footprints and from the buffer into the placed texture's copy at its
-//! own, the two alike in every part's offset, size and pitch.
+//! own, the two alike in every part's offset, size and pitch, and the copy
+//! counted filled, as an upload fills one, so views show it at once.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -250,9 +251,10 @@ fn buffer_for(host: &Host, serial: u64, total: u64) -> Option<Buffer> {
 /// 07 3.7: every level of the placed texture wanted first, so a copy made
 /// holding only some levels gives way to one holding them all; the writer
 /// moved to copy-source and its parts copied whole into the buffer, the
-/// buffer into the placed copy, which the list leaves in copy-dest, and
-/// the writer put back where the list had it when that rendered or was
-/// written; once in a list while the writer stays in copy-source. Whether
+/// buffer into the placed copy, which the list leaves in copy-dest and
+/// which counts as filled from then on, and the writer put back where the
+/// list had it when that rendered or was written; once in a list while the
+/// writer stays in copy-source. Whether
 /// it was filled so: false for no writer, two textures not alike part for
 /// part, a placed copy still holding only some levels, or no copy or
 /// buffer, and the caller uploads from title memory instead.
@@ -317,5 +319,6 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
         list.want(&writer, before);
     }
     list.hold(buffer);
+    copies::note_filled_on_card(&placed);
     true
 }
