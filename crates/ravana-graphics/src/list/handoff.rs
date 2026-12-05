@@ -99,6 +99,7 @@ impl Run {
                 side.host.refresh_ranges(&mut ranges);
             }
             ravana_watch::ask::more(&ranges);
+            ravana_watch::guards::guard_batch(&ranges);
         });
         let lists: Vec<&HostList> = self
             .order
