@@ -1,6 +1,9 @@
 //! A kept frame's pixels as 8-bit red, green and blue, read from the
 //! formats the title's pictures and the swap chain's buffers come in, and
-//! the PNG file they are written as.
+//! the PNG file they are written as, and the raw values of textures in
+//! single-channel and depth formats as text.
+
+use std::fmt::Write as _;
 
 use super::Frame;
 
@@ -314,6 +317,89 @@ pub(super) fn scaled(frame: &Frame) -> Option<Vec<u8>> {
             })
             .collect(),
     )
+}
+
+/// The texels a texture may have for its raw values to be written texel
+/// by texel as well as tallied.
+const FEW_TEXELS: usize = 4096;
+
+/// The distinct raw values a tally names at most, the commonest first.
+const MOST_TALLIED: usize = 32;
+
+/// The bytes of one texel of `format` whose first channel is read raw: an
+/// 8-bit, 16-bit or 32-bit single channel, a 24-bit depth with its
+/// stencil, or a 32-bit depth with its; none for any other format.
+const fn raw_bytes(format: u32) -> Option<usize> {
+    match format {
+        60..=65 => Some(1),
+        53..=59 => Some(2),
+        39..=47 => Some(4),
+        19..=22 => Some(8),
+        _ => None,
+    }
+}
+
+/// The raw first channel of the texel `bytes` of `format`: an integer as
+/// it is stored, a 24-bit depth without its stencil, a 32-bit float by its
+/// bits.
+fn raw_value(format: u32, bytes: &[u8]) -> u32 {
+    match bytes {
+        [one] => u32::from(*one),
+        [low, high] => u32::from(u16::from_le_bytes([*low, *high])),
+        [a, b, c, d, ..] if (44..=47).contains(&format) => {
+            u32::from_le_bytes([*a, *b, *c, *d]) & 0x00FF_FFFF
+        }
+        [a, b, c, d, ..] => u32::from_le_bytes([*a, *b, *c, *d]),
+        [] | [_, _, _] => 0,
+    }
+}
+
+/// The raw values of `frame`'s first channel as text, where its format is
+/// one [`raw_bytes`] reads: a tally of the 32 commonest distinct values
+/// with their counts, then for a texture of 4,096 texels or fewer every
+/// texel in hexadecimal, row by row; none for another format.
+pub(super) fn raw_values(frame: &Frame) -> Option<String> {
+    let size = raw_bytes(frame.format)?;
+    let (width, height) = (
+        usize::try_from(frame.width).ok()?,
+        usize::try_from(frame.height).ok()?,
+    );
+    let rows: Vec<Vec<u32>> = (0..height)
+        .map(|row| {
+            let start = row * frame.row_bytes;
+            frame
+                .pixels
+                .get(start..start + width * size)
+                .unwrap_or_default()
+                .chunks_exact(size)
+                .map(|bytes| raw_value(frame.format, bytes))
+                .collect()
+        })
+        .collect();
+    let mut tally: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    for &value in rows.iter().flatten() {
+        *tally.entry(value).or_default() += 1;
+    }
+    let mut common: Vec<(u32, u64)> = tally.into_iter().collect();
+    common.sort_unstable_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+    let mut text = format!(
+        "format {} {}x{}, {} distinct values\n",
+        frame.format,
+        width,
+        height,
+        common.len()
+    );
+    for (value, count) in common.iter().take(MOST_TALLIED) {
+        let _ = writeln!(text, "{value:#x} {count}");
+    }
+    if width * height <= FEW_TEXELS {
+        for row in &rows {
+            let line: Vec<String> = row.iter().map(|value| format!("{value:x}")).collect();
+            text.push_str(&line.join(" "));
+            text.push('\n');
+        }
+    }
+    Some(text)
 }
 
 /// A PNG file of `width` by `height` pixels of 8-bit red, green and blue.

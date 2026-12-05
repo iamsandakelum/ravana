@@ -371,7 +371,8 @@ fn file_name(frame: &Frame) -> String {
 
 /// Hashes `frame`, checks whether it is one colour, writes its PNG to
 /// the logs folder when its format is one read here, a texture the frame
-/// drew scaled to show what it holds, and logs all three.
+/// drew scaled to show what it holds, with its raw values beside it where
+/// [`pixels::raw_values`] reads them, and logs all three.
 fn save(frame: &Frame) {
     let hash = blake3::hash(&frame.pixels).to_hex();
     let one_colour = uniform(frame);
@@ -392,6 +393,9 @@ fn save(frame: &Frame) {
                 |error| tracing::warn!(target: "host", %error, "a kept frame could not be written"),
             )
             .ok()?;
+        if drawn && let Some(raw) = pixels::raw_values(frame) {
+            let _ = std::fs::write(path.with_extension("txt"), raw);
+        }
         Some(path)
     });
     tracing::info!(
