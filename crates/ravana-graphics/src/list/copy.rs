@@ -317,7 +317,7 @@ fn pc_subresource(at: &Location, copy: &PcTexture) -> Option<u32> {
 /// whose twins this list wrote given them first; between a subresource
 /// and a placed
 /// footprint of a title buffer through the buffer's copy on the card, as
-/// [`footprint_copy`] says, a footprint the host cannot place dropped, said
+/// `footprint_copy` says, a footprint the host cannot place dropped, said
 /// once.
 ///
 /// # Safety

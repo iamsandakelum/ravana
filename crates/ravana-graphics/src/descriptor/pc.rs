@@ -33,6 +33,7 @@ use super::heap::DescriptorHeap;
 use super::record::{self, VIEW_TAG};
 use super::sampler::pc_sampler;
 use super::standin;
+use super::table;
 use super::view::TitleView;
 use super::write::view_at;
 use crate::host::Host;
@@ -730,7 +731,9 @@ fn staging_slot(
 /// thread's staging slot and copied in, or the null of its kind when the
 /// record names nothing the card can show. A texture view makes the
 /// texture's copy only `for_draw`; otherwise a texture with no copy yet
-/// shows the null until a draw asks for the slot. A slot past the mirrored
+/// shows the null until a draw asks for the slot, or goes on showing the
+/// texture it showed where [`super::kin::keeps`] says so, the slot then
+/// known to show that view. A slot past the mirrored
 /// ones is left, and one already made from the same record is left as it
 /// is, unless it showed a copy taken out for a grown one, which is made
 /// again at its next asking. The slot's gate is held from a second look at
@@ -755,7 +758,18 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     }
     levels::take_interim();
     standin::take_noted();
-    let made = make_slot_in(host, pc, heap, slot, slot, for_draw);
+    let shown = built.load(Ordering::Acquire);
+    let old = (shown != 0)
+        .then(|| {
+            let (i, g) = (
+                u32::try_from(shown & u64::from(u32::MAX)).ok()?,
+                u32::try_from(shown >> 32).ok()?,
+            );
+            table::decode(i, g)
+        })
+        .flatten();
+    let slot_now = make_slot_in(host, pc, heap, (slot, slot), for_draw, old.as_ref());
+    let made = slot_now == Slot::Made;
     let interim = levels::take_interim();
     let standing = standin::take_noted();
     let view = unsafe { view_at(handle) };
@@ -765,13 +779,22 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     {
         super::waits::note_view(view, handle);
     }
-    built.store(if made && !interim { key } else { 0 }, Ordering::Release);
+    let now = match slot_now {
+        Slot::Made if !interim => key,
+        Slot::Kept => shown,
+        _ => 0,
+    };
+    built.store(now, Ordering::Release);
     if let Some(copy) = standing {
         standin::wait(handle, copy);
     }
     drop(gate);
     for stale in crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw) {
-        null_slot(host, pc, stale);
+        let key = pc.built_key(stale);
+        let shown = heap
+            .handle(stale)
+            .and_then(|handle| unsafe { view_at(handle) });
+        null_slot(host, pc, stale, shown.as_ref(), key);
     }
 }
 
@@ -793,16 +816,21 @@ pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> b
     });
 }
 
-/// Makes slot `slot` of `pc` the null of a texture view, its record and
-/// what it held let go, as a slot the heap pass found stale is made,
-/// spec 05 3.18, under the slot's gate.
-pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32) {
+/// Makes slot `slot` of `pc` the null of the kind of `view`, the view its
+/// title slot holds, its record and what it held let go, as a slot the
+/// heap pass found stale or away is made, spec 05 3.18, under the slot's
+/// gate: nothing when the slot was made since from another record than
+/// the one whose built key `key` was when it was found so.
+pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32, view: Option<&TitleView>, key: u64) {
     let device = host.device();
     let Some(staging) = staging_slot(device, pc.kind) else {
         return;
     };
-    null_texture_view(device, staging);
+    null_of(device, staging, view);
     let _gate = pc.gate(slot);
+    if pc.built_key(slot) != key {
+        return;
+    }
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(slot), staging, pc.kind) };
     if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
         built.store(0, Ordering::Release);
@@ -826,31 +854,51 @@ pub fn make_slot_at(
     for_draw: bool,
 ) -> bool {
     let _gate = pc.gate(pc_slot);
-    make_slot_in(host, pc, heap, title_slot, pc_slot, for_draw)
+    make_slot_in(host, pc, heap, (title_slot, pc_slot), for_draw, None) == Slot::Made
 }
 
-/// [`make_slot_at`] with the gate of `pc_slot` held: the slot keeps alive
-/// the very copy its view was made over.
+/// What [`make_slot_in`] left in a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// The view of its record.
+    Made,
+    /// The null of its kind, or nothing changed for want of a record.
+    Null,
+    /// The view it showed before.
+    Kept,
+}
+
+/// [`make_slot_at`] with the gate of the PC slot held: the slot keeps
+/// alive the very copy its view was made over. A view that cannot be made
+/// yet, not `for_draw`, leaves a slot showing `before` as it is where
+/// [`super::kin::keeps`] says so, spec 05 3.12.
 fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
     heap: &DescriptorHeap,
-    title_slot: u32,
-    pc_slot: u32,
+    (title_slot, pc_slot): (u32, u32),
     for_draw: bool,
-) -> bool {
+    before: Option<&TitleView>,
+) -> Slot {
     let Some(handle) = heap.handle(title_slot) else {
-        return false;
+        return Slot::Null;
     };
     let device = host.device();
     let Some(staging) = staging_slot(device, pc.kind) else {
-        return false;
+        return Slot::Null;
     };
     let view = unsafe { view_at(handle) };
     let shows = view
         .as_ref()
         .and_then(|view| make_view(host, staging, view, for_draw));
     let made = shows.is_some();
+    if !made
+        && !for_draw
+        && let (Some(old), Some(new)) = (before, view.as_ref())
+        && super::kin::keeps(old, new)
+    {
+        return Slot::Kept;
+    }
     if !made {
         if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
             plain_sampler(device, staging);
@@ -863,7 +911,7 @@ fn make_slot_in(
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
     }
     pc.hold(pc_slot, shows.and_then(|shows| shows.held));
-    made
+    if made { Slot::Made } else { Slot::Null }
 }
 
 /// The title address and bytes of the constant view recorded at the
@@ -1858,4 +1906,30 @@ fn undescribed(title: &ResourceDescription, format: u32, unordered: bool) -> Opt
 fn sampler_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, words: &[u32; 13]) {
     let description: D3D12_SAMPLER_DESC = unsafe { std::mem::transmute(*words) };
     unsafe { device.CreateSampler(&raw const description, at) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::{make_heap, null_slot};
+    use crate::descriptor::VIEWS;
+
+    /// A slot found stale or away is made null only while its built key is
+    /// still the one it had then: one made since from another record keeps
+    /// its key, and the one found lets it go.
+    #[test]
+    fn nulls_only_the_record_found() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(pc) = make_heap(host, VIEWS, 4) else {
+            return;
+        };
+        pc.built[1].store(7, Ordering::Release);
+        null_slot(host, &pc, 1, None, 9);
+        assert_eq!(pc.built_key(1), 7);
+        null_slot(host, &pc, 1, None, 7);
+        assert_eq!(pc.built_key(1), 0);
+    }
 }

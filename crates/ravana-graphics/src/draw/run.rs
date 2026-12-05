@@ -296,16 +296,14 @@ impl CardHeaps<'_> {
     }
 
     /// The resource, byte offset and bytes of the PC copy holding title
-    /// `address` from it, all of it asked to be brought up to date at
-    /// submission: none when no copy holds it or it is not on 16 bytes, as
-    /// raw views must start there.
-    fn raw_range(&mut self, address: u64) -> Option<(ID3D12Resource, u64, u64)> {
-        if !address.is_multiple_of(16) {
-            return None;
-        }
+    /// `address` for a raw view, unordered where it `writes`, all of it
+    /// asked to be brought up to date at submission, as [`skewed`] places
+    /// them; none when no copy holds it.
+    fn raw_range(&mut self, address: u64, writes: bool) -> Option<(ID3D12Resource, u64, u64)> {
         let (gpu, rest) = self.list.find(self.host, address, 0)?;
         let buffer = table::find(self.host, address, 1)?.shader_buffer().clone();
         let offset = gpu.checked_sub(buffer.gpu)?;
+        let (offset, rest) = skewed(offset, rest, writes)?;
         Some((buffer.resource, offset, rest))
     }
 }
@@ -355,7 +353,7 @@ impl Heaps for CardHeaps<'_> {
         let slot = self.list.take_slots(&pc, 1)?;
         let at = pc.cpu(slot);
         let device = self.host.device();
-        let range = address.and_then(|address| self.raw_range(address));
+        let range = address.and_then(|address| self.raw_range(address, writes));
         let range = range.filter(|(resource, _, _)| {
             let writable = (unsafe { resource.GetDesc() }.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0;
             if writes && !writable && !UNWRITABLE_SAID.swap(true, Ordering::Relaxed) {
@@ -518,13 +516,29 @@ impl Heaps for CardHeaps<'_> {
     }
 }
 
+/// The byte offset and bytes of a raw view, which must start on 16 bytes,
+/// over the `rest` bytes of a copy from byte `offset`: an unordered view's,
+/// as `writes` says, from the 16-byte line `offset` lies in, its skew
+/// longer, which the translated program adds back through its skew word,
+/// as the spec biases its root unordered views; a shader view's as it is,
+/// none off 16 bytes, as its program reads no skew.
+fn skewed(offset: u64, rest: u64, writes: bool) -> Option<(u64, u64)> {
+    let skew = offset % 16;
+    if skew == 0 {
+        return Some((offset, rest));
+    }
+    writes.then(|| (offset - skew, rest + skew))
+}
+
 /// Host words as a draw works them out: the title address of the buffer
-/// view a table's dword lies in, in the view heap bound, the threads of a
+/// view a table's dword lies in, in the view heap bound, the bytes a root
+/// unordered view's raw view begins before its address, the threads of a
 /// dispatch counted in threads and the groups along X a folded dispatch
-/// asked for; the memory copies' base comes from the binder, the bytes a
-/// raw root view begins early are not worked out yet.
+/// asked for; the memory copies' base comes from the binder.
 #[derive(Debug, Clone, Copy)]
-struct DrawWords {
+struct DrawWords<'a> {
+    /// The host the copies are on.
+    host: &'a Host,
     /// The title view heap bound, 0 for none.
     views: usize,
     /// The threads along X of a dispatch counted in threads, 0 for all.
@@ -534,7 +548,7 @@ struct DrawWords {
     fold: u32,
 }
 
-impl HostWords for DrawWords {
+impl HostWords for DrawWords<'_> {
     fn copies_base(&self) -> u32 {
         0
     }
@@ -549,8 +563,10 @@ impl HostWords for DrawWords {
         unsafe { view_address(handle) }
     }
 
-    fn root_skew(&self, _address: u64) -> u32 {
-        0
+    fn root_skew(&self, address: u64) -> u32 {
+        table::find(self.host, address, 1)
+            .and_then(|copy| copy.gpu_at(address)?.checked_sub(copy.shader_buffer().gpu))
+            .map_or(0, |offset| u32::try_from(offset % 16).unwrap_or(0))
     }
 
     fn dispatch_threads(&self) -> u32 {
@@ -613,6 +629,7 @@ fn bind_call(
         list: pc.list().clone(),
     };
     let words = DrawWords {
+        host,
         views: heaps[0],
         threads,
         fold,
@@ -1372,4 +1389,20 @@ pub unsafe extern "system" fn execute_indirect(
     };
     let counted = unsafe { title_address(count, count_offset) };
     unsafe { run_indirect(this, (kind, stride, most), at, counted) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skewed;
+
+    /// A raw view over copy bytes on 16 bytes starts there; an unordered
+    /// one off 16 bytes starts at the 16-byte line before, longer by the
+    /// skew, and a shader one off 16 bytes has none.
+    #[test]
+    fn raw_views_start_on_16_bytes() {
+        assert_eq!(skewed(0x40, 0x100, false), Some((0x40, 0x100)));
+        assert_eq!(skewed(0x44, 0x100, true), Some((0x40, 0x104)));
+        assert_eq!(skewed(0x4F, 8, true), Some((0x40, 0x17)));
+        assert_eq!(skewed(0x44, 0x100, false), None);
+    }
 }

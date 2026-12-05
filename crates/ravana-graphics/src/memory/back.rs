@@ -286,6 +286,10 @@ pub struct Plan {
     passes: Vec<(Arc<Copy>, (u64, u64), u64)>,
     /// The result words the passes fill.
     words: u64,
+    /// The declared pieces no pass compares, of a copy without hashes or
+    /// past the results' room or with no compare at all, each fetched
+    /// whole after the lists.
+    uncompared: Vec<(Arc<Copy>, u64)>,
     /// The pair of results buffers the compare fills, held until its
     /// results are read after the lists.
     results: Option<(Buffer, Buffer)>,
@@ -566,28 +570,33 @@ fn keep_results_pair(pair: (Buffer, Buffer)) {
 /// hashes it finds for a flight unless `RAVANA_COMPARE_STORES=0`, and the
 /// copy of its results to where the processor reads them, spec 01 3.8
 /// step 13: each a list in a call of its own, not waited for, which the
-/// plan keeps with the passes; nothing when there is none to compare or no
-/// compare.
+/// plan keeps with the passes. The pieces no pass compares, of a copy
+/// whose hashes could not be had, past the results' room, or all of them
+/// when there is no compare, are fetched whole after the lists instead,
+/// as the spec's fetch takes every piece of a range not compared.
 pub fn queue_compare(host: &Host, plan: &mut Plan) {
     if plan.declared.is_empty() {
         return;
     }
-    let Some(kit) = compare::kit(host) else {
-        return;
-    };
     let mut passes: Vec<(Arc<Copy>, (u64, u64), u64)> = Vec::new();
     let mut words = 0_u64;
     for (copy, ranges) in &plan.declared {
         let (start, length) = copy.range();
+        let hashed = copy.hash_buffer_made().is_some();
         for run in pieces::piece_runs(start, length, ranges) {
-            if (words + run.1) * 4 > RESULTS {
-                break;
+            if !hashed || (words + run.1) * 4 > RESULTS {
+                plan.uncompared.extend(whole_run(copy, run));
+                continue;
             }
             passes.push((Arc::clone(copy), run, words));
             words += run.1;
         }
     }
-    let Some((results, back)) = results_pair(host) else {
+    let ready = compare::kit(host).and_then(|kit| Some((kit, results_pair(host)?)));
+    let Some((kit, (results, back))) = ready else {
+        for (copy, run, _) in &passes {
+            plan.uncompared.extend(whole_run(copy, *run));
+        }
         return;
     };
     let mode = after_mode();
@@ -602,6 +611,9 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
     });
     let Some(compared) = compared else {
         keep_results_pair((results, back));
+        for (copy, run, _) in &passes {
+            plan.uncompared.extend(whole_run(copy, *run));
+        }
         return;
     };
     plan.ahead.push(compared);
@@ -612,6 +624,14 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
     plan.passes = passes;
     plan.words = words;
     plan.results = Some((results, back));
+}
+
+/// Each piece of `run`, a first piece and a count, of `copy`.
+fn whole_run(
+    copy: &Arc<Copy>,
+    (first, count): (u64, u64),
+) -> impl Iterator<Item = (Arc<Copy>, u64)> {
+    (first..first + count).map(move |piece| (Arc::clone(copy), piece))
 }
 
 /// After a submission's lists, the card having run them: the lists put on
@@ -656,6 +676,7 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
             ahead,
             passes,
             words,
+            uncompared,
             results,
             ..
         } = plan;
@@ -670,6 +691,10 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
                 cut_to_declared(&flagged, &declared, &mut cut);
             }
             keep_results_pair((card_results, back));
+        }
+        if !uncompared.is_empty() {
+            pieces_flagged += uncompared.len() as u64;
+            cut_to_declared(&uncompared, &declared, &mut cut);
         }
         done.push(exact);
     }
