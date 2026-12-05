@@ -182,16 +182,17 @@ pub fn finish(list: &ID3D12GraphicsCommandList, target: Target<'_>) {
 }
 
 /// Records into `list` the base drawn scaled into its place by `composer`
-/// (spec 04 3.11.3 step 13.3), read in `format`: the base readable by
-/// pixel shaders, the back buffer cleared to black and drawn into, then
-/// the base back in its state and the back buffer left a copy
-/// destination. A draw that cannot be recorded leaves the frame black.
+/// (spec 04 3.11.3 step 13.3) for present slot `slot`, read in `format`:
+/// the base readable by pixel shaders, the back buffer cleared to black
+/// and drawn into, then the base back in its state and the back buffer
+/// left a copy destination. A draw that cannot be recorded leaves the
+/// frame black.
 pub fn record_scaled(
     list: &ID3D12GraphicsCommandList,
     plan: &Plan,
     (base, format): (&Shown, u32),
     target: Target<'_>,
-    composer: &mut Composer,
+    (composer, slot): (&mut Composer, usize),
 ) {
     let moves = base.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     let mut before = vec![transition(
@@ -222,24 +223,24 @@ pub fn record_scaled(
         texture: &base.resource,
         format,
     };
-    if let Err(error) = composer.record(list, 0, (read, None), target.view, plan.place) {
+    if let Err(error) = composer.record(list, slot, (read, None), target.view, plan.place) {
         tracing::warn!(target: "host", %error, "the scaled picture was not recorded; this frame stays black");
     }
     unsafe { list.ResourceBarrier(&after) };
 }
 
 /// Records into `list` the base and the interface plane over it drawn
-/// together by `composer` at the plan's place (spec 04 3.11.3 step 12),
-/// each read in its format: both readable by pixel shaders, the back
-/// buffer drawn into, cleared to black first unless the picture fills it,
-/// then both planes back in their states and the back buffer left a copy
-/// destination. The first time is said.
+/// together by `composer` at the plan's place (spec 04 3.11.3 step 12)
+/// for present slot `slot`, each read in its format: both readable by
+/// pixel shaders, the back buffer drawn into, cleared to black first
+/// unless the picture fills it, then both planes back in their states and
+/// the back buffer left a copy destination. The first time is said.
 pub fn record_composed(
     list: &ID3D12GraphicsCommandList,
     plan: &Plan,
     [(base, base_format), (interface, interface_format)]: [(&Shown, u32); 2],
     target: Target<'_>,
-    composer: &mut Composer,
+    (composer, slot): (&mut Composer, usize),
 ) {
     let mut before = vec![transition(
         target.resource,
@@ -282,7 +283,7 @@ pub fn record_composed(
             format: interface_format,
         }),
     );
-    match composer.record(list, 0, planes, target.view, place) {
+    match composer.record(list, slot, planes, target.view, place) {
         Ok(()) if !COMPOSED_SAID.swap(true, Ordering::Relaxed) => {
             tracing::info!(target: "host", "two planes are drawn together");
         }

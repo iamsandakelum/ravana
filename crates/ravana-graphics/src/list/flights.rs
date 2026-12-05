@@ -6,10 +6,10 @@
 //! fence signal given while anything is in the line goes into it behind
 //! the flights and is set once they have landed. Whoever is about to read
 //! or write title memory the flights may write waits until the flights
-//! that may write it have landed, and a present until the whole line has,
-//! each wait counted by its reason; the relay never waits so, and never
-//! prepares a submission: what queues hold once values have landed is
-//! released by a helper thread.
+//! that may write it have landed, and below stage 3 a present until the
+//! whole line has, each wait counted by its reason; the relay never waits
+//! so, and never prepares a submission: what queues hold once values have
+//! landed is released by a helper thread.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -24,8 +24,9 @@ use crate::host::Host;
 
 /// The stage of flights, spec 03 3.9: `RAVANA_LATE_WAIT`, 1 for flights
 /// the relay lands, 2 for flights with the game's bytes merged under their
-/// writes rather than waited for; 0, the default while they settle, or any
-/// other value waits for each submission.
+/// writes rather than waited for, 3 for those with presents that wait for
+/// none; 0, the default while they settle, or any other value waits for
+/// each submission.
 static LATE_WAIT: Number = Number::new("RAVANA_LATE_WAIT");
 
 /// The most PC lists in the air before a submission sent waits for some
@@ -111,17 +112,20 @@ pub enum Why {
     /// Pages are mapped anew where flights may write, as their writes are
     /// for the pages mapped there before.
     Mapping,
+    /// The sweep's turn at stage 3, as it may let go of what flights use.
+    Sweep,
 }
 
 impl Why {
     /// Every reason, in the order the counts line says them.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Synchronous,
         Self::Read,
         Self::Stale,
         Self::Fence,
         Self::Most,
         Self::Mapping,
+        Self::Sweep,
     ];
 
     /// The reason's place among the counts.
@@ -133,6 +137,7 @@ impl Why {
             Self::Fence => 3,
             Self::Most => 4,
             Self::Mapping => 5,
+            Self::Sweep => 6,
         }
     }
 
@@ -145,6 +150,7 @@ impl Why {
             Self::Fence => "fence",
             Self::Most => "most",
             Self::Mapping => "mapping",
+            Self::Sweep => "sweep",
         }
     }
 }
@@ -181,7 +187,7 @@ static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Since the last counts line, by reason: waits for the line and their
 /// microseconds.
-static WAITS: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+static WAITS: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::new(0) }; 2] }; 7];
 
 /// The line, locked.
 fn line() -> MutexGuard<'static, Line> {
@@ -195,18 +201,26 @@ pub fn on() -> bool {
 }
 
 /// The stage of flights, spec 03 3.9, read once: 0 none, 1 flights, 2
-/// flights with the game's bytes merged under their writes.
+/// flights with the game's bytes merged under their writes, 3 those with
+/// presents that wait for none.
 pub fn stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
     #[cfg(test)]
     if let Some(forced) = FORCED.get().checked_sub(1) {
         return forced;
     }
-    *STAGE.get_or_init(|| match LATE_WAIT.or(0) {
-        1 => 1,
-        2 => 2,
+    *STAGE.get_or_init(|| stage_of(LATE_WAIT.get()))
+}
+
+/// The stage `RAVANA_LATE_WAIT` gives as `asked`: 1, 2 and 3 as they are;
+/// unset, 0 and any other value none.
+pub(crate) const fn stage_of(asked: Option<i64>) -> u8 {
+    match asked {
+        Some(1) => 1,
+        Some(2) => 2,
+        Some(3) => 3,
         _ => 0,
-    })
+    }
 }
 
 /// Has the submissions of the calling test's thread fly at stage 1 or
@@ -307,6 +321,14 @@ pub fn behind(fence: *const c_void, value: u64) -> bool {
 /// it waited.
 pub fn drain() -> bool {
     drain_for(Why::Synchronous)
+}
+
+/// A present's wait for the line, spec 03 3.9 point 1: until everything
+/// in it has landed, below stage 3; at stage 3 none, the present's list
+/// going to the card behind the flights, which land as the card finishes
+/// them. Whether it waited.
+pub fn settle_for_present() -> bool {
+    stage() < 3 && drain()
 }
 
 /// Waits until everything in the line has landed, for `why`; nothing on
@@ -603,8 +625,9 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::{Item, Lands, join, landable};
+    use super::{Item, Lands, join, landable, stage_of};
     use crate::host::Host;
+    use crate::list::handoff::{Turn, sweep_turn};
 
     /// A flight's landing that does nothing, for the line's order alone.
     struct Nothing;
@@ -650,6 +673,32 @@ mod tests {
         assert_eq!(landable(&line_of(&[('W', 0), ('F', 9), ('W', 0)]), 8), 1);
         let tail = line_of(&[('F', 6), ('W', 0)]);
         assert_eq!((landable(&tail, 5), landable(&tail, 6)), (0, 2));
+    }
+
+    /// Spec 03 3.9's stages from `RAVANA_LATE_WAIT`: 1, 2 and 3 as they
+    /// are; unset, 0, 4 and -1 none.
+    #[test]
+    fn stages_from_the_switch() {
+        let stages: Vec<u8> = [Some(1), Some(2), Some(3), None, Some(0), Some(4), Some(-1)]
+            .into_iter()
+            .map(stage_of)
+            .collect();
+        assert_eq!(stages, [1, 2, 3, 0, 0, 0, 0]);
+    }
+
+    /// Spec 03 3.9's sweep: submissions waited for, or none in the air,
+    /// sweep now; below stage 3 flights in the air leave it to the
+    /// submission after a present's wait, due or not; at stage 3 the one
+    /// finding it due waits for them to land first, and one finding it not
+    /// due leaves it.
+    #[test]
+    fn the_sweeps_turn() {
+        assert_eq!(sweep_turn(false, false, 0, false), Turn::Now);
+        assert_eq!(sweep_turn(true, true, 3, false), Turn::Now);
+        assert_eq!(sweep_turn(true, false, 2, true), Turn::Not);
+        assert_eq!(sweep_turn(true, false, 1, false), Turn::Not);
+        assert_eq!(sweep_turn(true, false, 3, true), Turn::Landed);
+        assert_eq!(sweep_turn(true, false, 3, false), Turn::Not);
     }
 
     /// The line's written memory with values of our own: ranges join where

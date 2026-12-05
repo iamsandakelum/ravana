@@ -630,7 +630,8 @@ pub const fn presenting_at(presents: u64, last: u64, now: u64) -> bool {
 /// are in it; the line passes waits nothing meets itself. With the line
 /// off, what the queues hold is released first, forced past waits nothing
 /// meets unless `RAVANA_WAIT_FORCE=0`, as waits are not kept across
-/// frames, and the present goes to the output at once.
+/// frames, and the present goes to the output at once, below flights'
+/// stage 3 once they have all landed.
 ///
 /// # Safety
 ///
@@ -644,7 +645,7 @@ unsafe extern "system" fn present_x(
     let on_line = unsafe { lined(this) };
     if !on_line {
         fallback::release(WAIT_FORCE.on());
-        crate::list::flights::drain();
+        crate::list::flights::settle_for_present();
     }
     LAST_PRESENT_MS.store(crate::resource::room::now_ms(), Ordering::Relaxed);
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
