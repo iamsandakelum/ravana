@@ -591,6 +591,120 @@ fn block_sets_are_sets() {
     assert!(!set.contains_all(first + 9, first + 20));
 }
 
+/// Block sets agree with a plain set of blocks under random ranges added
+/// and taken out across words and 4 GiB pieces: the blocks of a range,
+/// the first from a place on, whether a range is whole, and the count.
+#[test]
+fn block_set_ranges_agree_with_a_plain_set() {
+    let mut set = BlockSet::new();
+    let mut model = std::collections::BTreeSet::new();
+    let mut noise: u64 = 0x0F1E_2D3C_4B5A_6978;
+    let mut next = |below: u64| {
+        noise ^= noise << 13;
+        noise ^= noise >> 7;
+        noise ^= noise << 17;
+        noise % below
+    };
+    let around = 65_536 * 5 - 3_000;
+    for _ in 0..2_000 {
+        let first = around + next(6_000);
+        let last = first + next(300);
+        match next(4) {
+            0 | 1 => {
+                set.insert_range(first, last);
+                model.extend(first..last);
+            }
+            2 => {
+                set.remove_range(first, last);
+                for block in first..last {
+                    model.remove(&block);
+                }
+            }
+            _ => {}
+        }
+        let from = around + next(6_000);
+        let to = from + next(700);
+        assert_eq!(
+            set.within(from, to).collect::<Vec<_>>(),
+            model.range(from..to).copied().collect::<Vec<_>>()
+        );
+        assert_eq!(set.first_from(from), model.range(from..).next().copied());
+        assert_eq!(
+            set.contains_all(from, to),
+            (from..to).all(|block| model.contains(&block))
+        );
+        assert_eq!(set.len(), model.len() as u64);
+    }
+}
+
+/// A guard's look and the publishing of quiet blocks go a word at a time
+/// and agree with a look block by block, over random clean, absent and
+/// held blocks and blocks written beside, being opened or written through
+/// another view, in ranges across words, far from any memory a test maps.
+#[test]
+fn looks_by_words_agree_with_looks_by_blocks() {
+    let _serial = serial();
+    let settings = crate::settings::get();
+    let light = settings
+        .light
+        .swap(true, std::sync::atomic::Ordering::Relaxed);
+    let mut book = Book::new();
+    let base = 1_500_000_000_u64;
+    let span = 640;
+    let mut noise: u64 = 0x5DEE_CE66_D1CE_4E5B;
+    let mut next = |below: u64| {
+        noise ^= noise << 13;
+        noise ^= noise >> 7;
+        noise ^= noise << 17;
+        noise % below
+    };
+    for block in base..base + span {
+        match next(8) {
+            0..=3 => {
+                book.clean.insert(block);
+            }
+            4 => {
+                book.absent.insert(block);
+            }
+            5 => {
+                book.held.insert(block);
+            }
+            _ => {}
+        }
+        for (bits, one_in) in [(&BESIDE, 5), (&OPENING, 9), (&ALIAS_WRITTEN, 11)] {
+            if next(one_in) == 0 {
+                bits.set(block);
+            }
+        }
+    }
+    let unsettled = |block: u64| OPENING.test(block) || ALIAS_WRITTEN.test(block);
+    for _ in 0..300 {
+        let first = base + next(span);
+        let last = (first + next(200)).min(base + span);
+        let by_blocks: Vec<u64> = (first..last)
+            .filter(|&block| {
+                let clean = book.clean.contains(block) && !BESIDE.test(block);
+                (!clean && !book.absent.contains(block)) || unsettled(block)
+            })
+            .collect();
+        assert_eq!(super::written_blocks(&book, first, last), by_blocks);
+    }
+    let (first, last) = (base + 37, base + span - 41);
+    super::publish_in(&book, first, last);
+    for block in base..base + span {
+        let settled = book.clean.contains(block) || book.held.contains(block);
+        let quiet =
+            (first..last).contains(&block) && settled && !unsettled(block) && !BESIDE.test(block);
+        assert_eq!(QUIET.test(block), quiet, "block {}", block - base);
+    }
+    for bits in [&BESIDE, &OPENING, &ALIAS_WRITTEN, &QUIET] {
+        bits.clear_range(base, base + span);
+    }
+    settings
+        .light
+        .store(light, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Case 8.9.72: bits go at every view: queried alternately both views
 /// become quiet; a write through one view's second block leaves the first
 /// blocks quiet at both and the second blocks quiet at neither, and both

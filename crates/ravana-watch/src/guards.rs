@@ -106,57 +106,96 @@ impl BlockSet {
         was
     }
 
-    /// Adds blocks `[first, last)`.
+    /// Adds blocks `[first, last)`, a word at a time.
     pub(crate) fn insert_range(&mut self, first: u64, last: u64) {
-        for block in first..last {
-            self.insert(block);
+        for (piece, low, high) in pieces_of(first, last) {
+            let (bits, count) = self
+                .pieces
+                .entry(piece)
+                .or_insert_with(|| (Box::new([0; PIECE_WORDS]), 0));
+            for word in low / 64..high.div_ceil(64) {
+                let mask = word_mask(word, low, high);
+                let slot = &mut bits[word_index(word)];
+                *count += (mask & !*slot).count_ones();
+                *slot |= mask;
+            }
         }
     }
 
-    /// Takes blocks `[first, last)` out.
+    /// Takes blocks `[first, last)` out, a word at a time, pieces left
+    /// empty let go.
     pub(crate) fn remove_range(&mut self, first: u64, last: u64) {
-        let blocks: Vec<u64> = self.within(first, last).collect();
-        for block in blocks {
-            self.remove(block);
+        if first >= last {
+            return;
+        }
+        let mut emptied = Vec::new();
+        for (&piece, (bits, count)) in self
+            .pieces
+            .range_mut(first / PIECE_BLOCKS..=(last - 1) / PIECE_BLOCKS)
+        {
+            let (low, high) = offsets_in(piece, first, last);
+            for word in low / 64..high.div_ceil(64) {
+                let slot = &mut bits[word_index(word)];
+                let gone = *slot & word_mask(word, low, high);
+                *count -= gone.count_ones();
+                *slot &= !gone;
+            }
+            if *count == 0 {
+                emptied.push(piece);
+            }
+        }
+        for piece in emptied {
+            self.pieces.remove(&piece);
         }
     }
 
-    /// Whether every block of `[first, last)` is in the set; true for an
-    /// empty range.
+    /// Whether every block of `[first, last)` is in the set, a word at a
+    /// time; true for an empty range.
     pub(crate) fn contains_all(&self, first: u64, last: u64) -> bool {
-        (first..last).all(|block| self.contains(block))
+        pieces_of(first, last).all(|(piece, low, high)| {
+            self.pieces.get(&piece).is_some_and(|(bits, _)| {
+                (low / 64..high.div_ceil(64)).all(|word| {
+                    let mask = word_mask(word, low, high);
+                    bits[word_index(word)] & mask == mask
+                })
+            })
+        })
     }
 
-    /// The blocks of the set in `[first, last)`, in order.
+    /// The blocks of the set in `[first, last)`, in order: only the words
+    /// over the range are read, and only their set bits visited.
     pub(crate) fn within(&self, first: u64, last: u64) -> impl Iterator<Item = u64> + '_ {
-        let pieces = if first < last {
-            Some(
-                self.pieces
-                    .range(first / PIECE_BLOCKS..=(last - 1) / PIECE_BLOCKS),
-            )
-        } else {
-            None
-        };
+        let pieces = (first < last).then(|| first / PIECE_BLOCKS..=(last - 1) / PIECE_BLOCKS);
         pieces
             .into_iter()
-            .flatten()
+            .flat_map(move |held| self.pieces.range(held))
             .flat_map(move |(&piece, (bits, _))| {
+                let (low, high) = offsets_in(piece, first, last);
                 let base = piece * PIECE_BLOCKS;
-                bits.iter().enumerate().flat_map(move |(word, &value)| {
-                    (0..64_u64)
-                        .filter(move |bit| value & (1 << bit) != 0)
-                        .map(move |bit| base + word as u64 * 64 + bit)
-                        .filter(move |&block| block >= first && block < last)
+                (low / 64..high.div_ceil(64)).flat_map(move |word| {
+                    let mut left = bits[word_index(word)] & word_mask(word, low, high);
+                    std::iter::from_fn(move || {
+                        (left != 0).then(|| {
+                            let bit = u64::from(left.trailing_zeros());
+                            left &= left - 1;
+                            base + word * 64 + bit
+                        })
+                    })
                 })
             })
     }
 
     /// The lowest block of the set at or after `block`.
     pub(crate) fn first_from(&self, block: u64) -> Option<u64> {
+        self.within(block, u64::MAX).next()
+    }
+
+    /// The bits of blocks `[64 word, 64 word + 64)`, a bit each.
+    pub(crate) fn word_of(&self, word: u64) -> u64 {
+        let words = PIECE_BLOCKS / 64;
         self.pieces
-            .range(block / PIECE_BLOCKS..)
-            .flat_map(|(&piece, _)| self.within(piece * PIECE_BLOCKS, (piece + 1) * PIECE_BLOCKS))
-            .find(|&found| found >= block)
+            .get(&(word / words))
+            .map_or(0, |(bits, _)| bits[word_index(word % words)])
     }
 
     /// How many blocks the set holds.
@@ -166,6 +205,47 @@ impl BlockSet {
             .map(|&(_, count)| u64::from(count))
             .sum()
     }
+}
+
+/// The pieces of a block set blocks `[first, last)` fall in, each with
+/// the offsets of those blocks in it, `[low, high)`.
+fn pieces_of(first: u64, last: u64) -> impl Iterator<Item = (u64, u64, u64)> {
+    let mut at = first;
+    std::iter::from_fn(move || {
+        (at < last).then(|| {
+            let piece = at / PIECE_BLOCKS;
+            let (low, high) = offsets_in(piece, at, last);
+            at = piece * PIECE_BLOCKS + high;
+            (piece, low, high)
+        })
+    })
+}
+
+/// The offsets in piece `piece` of the blocks of `[first, last)` it holds,
+/// `[low, high)`; empty when it holds none.
+fn offsets_in(piece: u64, first: u64, last: u64) -> (u64, u64) {
+    let base = piece * PIECE_BLOCKS;
+    let low = first.saturating_sub(base).min(PIECE_BLOCKS);
+    let high = last.saturating_sub(base).min(PIECE_BLOCKS);
+    (low, high.max(low))
+}
+
+/// The bits of word `word` of a piece standing for offsets `[low, high)`.
+const fn word_mask(word: u64, low: u64, high: u64) -> u64 {
+    let start = word * 64;
+    let from = low.saturating_sub(start);
+    let to = high.saturating_sub(start);
+    let to = if to > 64 { 64 } else { to };
+    if from >= to {
+        0
+    } else {
+        (u64::MAX >> (64 - (to - from))) << from
+    }
+}
+
+/// Word `word` of a piece as an index into its bits.
+fn word_index(word: u64) -> usize {
+    usize::try_from(word).unwrap_or(0)
 }
 
 /// What a write through a recently opened block left: when it was opened
@@ -500,12 +580,7 @@ pub(crate) fn guard_blocks(
             }
         }
     }
-    let written: Vec<u64> = (first..last)
-        .filter(|&block| {
-            let clean = book.clean.contains(block) && !BESIDE.test(block);
-            (!clean && !book.absent.contains(block)) || unsettled(block)
-        })
-        .collect();
+    let written = written_blocks(&book, first, last);
     let mut run: Option<(u64, u64)> = None;
     let mut index = 0;
     while let Some(&block) = written.get(index) {
@@ -534,6 +609,29 @@ pub(crate) fn guard_blocks(
     }
     book = protect_run(book, run);
     (book, written)
+}
+
+/// The blocks of `[first, last)` a guard looks at, a word at a time: those
+/// not clean, or clean and written beside their guard, unless absent, and
+/// those being opened or written through another view while opened.
+fn written_blocks(book: &Book, first: u64, last: u64) -> Vec<u64> {
+    let mut found = Vec::new();
+    for word in first / 64..last.div_ceil(64) {
+        let clean = book.clean.word_of(word) & !BESIDE.word_of(word);
+        let mut left = ((!clean & !book.absent.word_of(word)) | unsettled_in(word))
+            & word_mask(word, first, last);
+        while left != 0 {
+            found.push(word * 64 + u64::from(left.trailing_zeros()));
+            left &= left - 1;
+        }
+    }
+    found
+}
+
+/// The blocks of `[64 word, 64 word + 64)` being opened or written through
+/// another view while opened, a bit each.
+fn unsettled_in(word: u64) -> u64 {
+    OPENING.word_of(word) | ALIAS_WRITTEN.word_of(word)
 }
 
 /// Protects a run, then lets faults in by releasing the lock and taking it
@@ -789,12 +887,16 @@ fn publish_in(book: &Book, first: u64, last: u64) {
     if !settings::get().light() {
         return;
     }
-    for block in first..last {
-        if (book.clean.contains(block) || book.held.contains(block)) && !unsettled(block) {
-            QUIET.set(block);
-            if BESIDE.test(block) || unsettled(block) {
-                QUIET.clear(block);
-            }
+    for word in first / 64..last.div_ceil(64) {
+        let settled = (book.clean.word_of(word) | book.held.word_of(word)) & !unsettled_in(word);
+        let quiet = settled & word_mask(word, first, last);
+        if quiet == 0 {
+            continue;
+        }
+        QUIET.set_in_word(word, quiet);
+        let stirred = (BESIDE.word_of(word) | unsettled_in(word)) & quiet;
+        if stirred != 0 {
+            QUIET.clear_in_word(word, stirred);
         }
     }
 }
