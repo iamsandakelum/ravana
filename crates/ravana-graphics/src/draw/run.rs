@@ -572,7 +572,8 @@ fn dropped(why: Why) {
 /// draw `state` and title `heaps`: the binder's root arguments and, for a
 /// draw, its buffers, `indexed` or not, the dispatch threads word holding
 /// `threads` and the folded dispatch's `fold`, the twins its views write
-/// then noted written; false when the binder refuses the call.
+/// then noted written, and a draw's targets taken back to the states it
+/// renders in; false when the binder refuses the call.
 fn bind_call(
     host: &Host,
     pc: &mut HostList,
@@ -605,6 +606,9 @@ fn bind_call(
             return false;
         }
     }
+    if !compute {
+        pc.targets.begin();
+    }
     let mut recorder = CardRecorder {
         list: pc.list().clone(),
     };
@@ -623,6 +627,9 @@ fn bind_call(
             || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder));
     if bound {
         card.list.twins_written();
+        if !compute {
+            crate::draw::targets::take_back(card.list);
+        }
     }
     bound
 }
@@ -1227,6 +1234,9 @@ unsafe fn run_indirect(
     }
     let recording = pc.list().clone();
     let number = noted(pc, pipeline, &made, (kind, stride, most));
+    if kind != DISPATCH && most == 1 && count.is_none() {
+        pc.targets.waited();
+    }
     let job = if place.is_some() { fold::FOLDED } else { kind };
     let batched = (most == 1 && count.is_none() && super::batch::TOGETHER.on())
         .then(|| batched(host, pc, &recording, (arguments, source, job)))

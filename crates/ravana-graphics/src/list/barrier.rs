@@ -214,6 +214,7 @@ unsafe fn wait_for_every_access(this: *mut c_void) {
     if let Some(host) = fields.host.as_mut() {
         host.title_call();
         host.indirect.waited();
+        host.targets.waited();
         record(
             host,
             Plan {
@@ -246,6 +247,7 @@ pub unsafe extern "system" fn resource_barrier(
     };
     host.title_call();
     host.indirect.waited();
+    host.targets.waited();
     let length = usize::try_from(count).unwrap_or(0);
     let given = unsafe { std::slice::from_raw_parts(barriers, length) };
     let mut plan = plan(given, |resource| unsafe { named(resource) });
