@@ -6,9 +6,11 @@
 //! queries), and a submission's refreshes all at once (the submission
 //! query), begun early on a thread of its own.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::log::LOG;
 use crate::quiet::{self, READ_ONLY, address_of};
@@ -32,6 +34,97 @@ static LET_GO: Condvar = Condvar::new();
 thread_local! {
     /// The kernel's answer, grown to the largest question.
     static ANSWER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+
+    /// Whether this thread is in a submission query, for the tally.
+    static IN_SUBMISSION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What the questions to the write log did since the tally was last
+/// taken, each kind at its place in [`Tally`]'s order.
+static TALLY: [AtomicU64; TALLIES] = [const { AtomicU64::new(0) }; TALLIES];
+
+/// The longest kernel call since the tally was last taken, in nanoseconds.
+static LONGEST: AtomicU64 = AtomicU64::new(0);
+
+/// The kinds the tally counts.
+const TALLIES: usize = 16;
+
+/// A kernel call this long or longer counts as slow.
+const SLOW: Duration = Duration::from_millis(1);
+
+/// What the tally counts, at these places of [`take_tally`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tally {
+    /// Submission queries.
+    Submissions,
+    /// The ranges they were given.
+    Ranges,
+    /// Those of them that were not quiet.
+    Loud,
+    /// Kernel calls in submission queries.
+    Calls,
+    /// Those the kernel refused.
+    Refused,
+    /// The KiB they walked.
+    WalkedKib,
+    /// The 4 KiB pages they found written.
+    Found,
+    /// Their nanoseconds.
+    KernelNs,
+    /// Those of a millisecond or more.
+    Slow,
+    /// Their nanoseconds.
+    SlowNs,
+    /// Waits in submission queries for ranges another thread held.
+    HeldWaits,
+    /// Their nanoseconds.
+    HeldNs,
+    /// Nanoseconds of submission queries noting what they found in the log.
+    LogNs,
+    /// Nanoseconds of the submission queries in all.
+    SubmissionNs,
+    /// Kernel calls outside submission queries.
+    OtherCalls,
+    /// Their nanoseconds.
+    OtherNs,
+}
+
+/// Adds `amount` to the tally's `kind`.
+fn tally(kind: Tally, amount: u64) {
+    if amount != 0 {
+        TALLY[kind as usize].fetch_add(amount, Ordering::Relaxed);
+    }
+}
+
+/// The nanoseconds since `since`.
+fn nanos_since(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The tally since it was last taken, in [`Tally`]'s order, and the
+/// longest kernel call's nanoseconds; both start again from nothing.
+pub fn take_tally() -> ([u64; TALLIES], u64) {
+    (
+        TALLY
+            .each_ref()
+            .map(|count| count.swap(0, Ordering::Relaxed)),
+        LONGEST.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Runs `work` as a submission query, its kernel calls, waits and time
+/// counted as the query's; a query inside another is counted once.
+fn as_submission<T>(work: impl FnOnce() -> T) -> T {
+    if IN_SUBMISSION.get() {
+        return work();
+    }
+    IN_SUBMISSION.set(true);
+    let started = Instant::now();
+    let result = work();
+    tally(Tally::Submissions, 1);
+    tally(Tally::SubmissionNs, nanos_since(started));
+    IN_SUBMISSION.set(false);
+    result
 }
 
 /// Ranges of pages held against other questions until dropped.
@@ -78,22 +171,25 @@ fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
 /// thread holds overlaps one of them. Everything is held with
 /// `RAVANA_ASK_HOLD_ALL=1`.
 pub(crate) fn hold(ranges: Vec<(u64, u64)>) -> Hold {
-    let ranges = if settings::get()
-        .ask_hold_all
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    let ranges = if settings::get().ask_hold_all.load(Ordering::Relaxed) {
         vec![(0, u64::MAX)]
     } else {
         merged(ranges)
     };
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut waited: Option<Instant> = None;
     while held
         .iter()
         .any(|&other| ranges.iter().any(|&mine| overlap(mine, other)))
     {
+        waited.get_or_insert_with(Instant::now);
         held = LET_GO.wait(held).unwrap_or_else(PoisonError::into_inner);
     }
     held.extend_from_slice(&ranges);
+    if let Some(since) = waited.filter(|_| IN_SUBMISSION.get()) {
+        tally(Tally::HeldWaits, 1);
+        tally(Tally::HeldNs, nanos_since(since));
+    }
     Hold { ranges }
 }
 
@@ -117,7 +213,10 @@ pub(crate) fn kernel_pages(first: u64, last: u64, out: &mut Vec<(u64, u16)>) -> 
         if answer.len() < parts {
             answer.resize(parts, 0);
         }
-        let Some(count) = ravana_sys::vm::written_pages(start, size, &mut answer[..parts]) else {
+        let asked = Instant::now();
+        let written = ravana_sys::vm::written_pages(start, size, &mut answer[..parts]);
+        note_call(asked.elapsed(), size, written);
+        let Some(count) = written else {
             return false;
         };
         for &address in &answer[..count] {
@@ -130,6 +229,32 @@ pub(crate) fn kernel_pages(first: u64, last: u64, out: &mut Vec<(u64, u16)>) -> 
         }
         true
     })
+}
+
+/// Counts a kernel call of `size` bytes that took `took` and answered
+/// `written` pages: a submission query's apart from the rest.
+fn note_call(took: Duration, size: usize, written: Option<usize>) {
+    let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    if !IN_SUBMISSION.get() {
+        tally(Tally::OtherCalls, 1);
+        tally(Tally::OtherNs, nanos);
+        return;
+    }
+    tally(Tally::Calls, 1);
+    tally(Tally::KernelNs, nanos);
+    tally(
+        Tally::WalkedKib,
+        u64::try_from(size >> 10).unwrap_or(u64::MAX),
+    );
+    match written {
+        Some(count) => tally(Tally::Found, u64::try_from(count).unwrap_or(u64::MAX)),
+        None => tally(Tally::Refused, 1),
+    }
+    if took >= SLOW {
+        tally(Tally::Slow, 1);
+        tally(Tally::SlowNs, nanos);
+    }
+    LONGEST.fetch_max(nanos, Ordering::Relaxed);
 }
 
 /// What was written in `[start, end)` since tracking began: fills `out`
@@ -213,6 +338,17 @@ fn loud(ranges: &[(usize, usize)]) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// Runs `work` with the log written, its time counted as a submission
+/// query's noting when it is one.
+fn noting<T>(work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = work();
+    if IN_SUBMISSION.get() {
+        tally(Tally::LogNs, nanos_since(started));
+    }
+    result
+}
+
 /// Groups sorted page ranges: a range joins the group while it starts no
 /// more than [`GROUP_GAP`] pages past the group's end and the group would
 /// span at most [`GROUP_SPAN`] pages.
@@ -292,12 +428,14 @@ pub fn batch(ranges: &[(usize, usize)]) {
     if answered.is_empty() {
         return;
     }
-    let mut log = LOG.write();
-    let stamp = LOG.next_stamp();
-    for &(page, parts) in &found {
-        log.note(page, parts, stamp);
-    }
-    log.cover(merged(answered), stamp);
+    noting(|| {
+        let mut log = LOG.write();
+        let stamp = LOG.next_stamp();
+        for &(page, parts) in &found {
+            log.note(page, parts, stamp);
+        }
+        log.cover(merged(answered), stamp);
+    });
 }
 
 /// Ends a batch: the coverage goes, unless a submission query stands.
@@ -315,18 +453,25 @@ pub fn end_batch() {
 /// refresh, then the rest asked range by range; the answered spans stand
 /// as the coverage for the whole submission, under one new stamp.
 pub fn submission(ranges: &[(usize, usize)]) {
-    end_standing();
-    batch(ranges);
-    rest_of_submission(ranges);
+    as_submission(|| {
+        tally(
+            Tally::Ranges,
+            u64::try_from(ranges.len()).unwrap_or(u64::MAX),
+        );
+        end_standing();
+        batch(ranges);
+        rest_of_submission(ranges);
+    });
 }
 
 /// Asks the kernel about the ranges the coverage does not hold yet, and
 /// lets the query stand with them added.
 fn rest_of_submission(ranges: &[(usize, usize)]) {
     let rest: Vec<(u64, u64)> = {
+        let loud = loud(ranges);
+        tally(Tally::Loud, u64::try_from(loud.len()).unwrap_or(u64::MAX));
         let log = LOG.read();
-        loud(ranges)
-            .into_iter()
+        loud.into_iter()
             .filter(|&(first, last)| !log.covered(first, last))
             .collect()
     };
@@ -351,17 +496,19 @@ fn rest_of_submission(ranges: &[(usize, usize)]) {
             }
         }
     }
-    let mut log = LOG.write();
-    let stamp = LOG.next_stamp();
-    for &(page, parts) in &found {
-        log.note(page, parts, stamp);
-    }
-    let mut spans = log.coverage().to_vec();
-    spans.extend(just);
-    let spans = merged(spans);
-    let standing = !spans.is_empty();
-    log.cover(spans, stamp);
-    log.set_standing(standing);
+    noting(|| {
+        let mut log = LOG.write();
+        let stamp = LOG.next_stamp();
+        for &(page, parts) in &found {
+            log.note(page, parts, stamp);
+        }
+        let mut spans = log.coverage().to_vec();
+        spans.extend(just);
+        let spans = merged(spans);
+        let standing = !spans.is_empty();
+        log.cover(spans, stamp);
+        log.set_standing(standing);
+    });
 }
 
 /// Ends the standing submission query, its coverage with it.
@@ -430,9 +577,7 @@ struct Job {
 /// submission holds its lock; with `RAVANA_ASK_FIRST=0`, or when that
 /// thread cannot be had, the query runs here and now.
 pub fn begin_submission(ranges: Vec<(usize, usize)>) -> Early {
-    let first = settings::get()
-        .ask_first
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let first = settings::get().ask_first.load(Ordering::Relaxed);
     if first && let Some(sender) = ASKER.get_or_init(start_asker) {
         let (done, wait) = channel();
         let job = Job { ranges, done };
@@ -471,12 +616,14 @@ fn start_asker() -> Option<Mutex<Sender<Job>>> {
 /// coverage; the rest added to the standing query; the whole submission
 /// query when none stands. Whether anything was asked.
 pub fn more(ranges: &[(usize, usize)]) -> bool {
-    if !settings::get()
-        .ask_once
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if !settings::get().ask_once.load(Ordering::Relaxed) {
         return false;
     }
+    as_submission(|| more_of(ranges))
+}
+
+/// [`more`] once the submission query is counted.
+fn more_of(ranges: &[(usize, usize)]) -> bool {
     if LOG.standing() {
         let left = {
             let log = LOG.read();
