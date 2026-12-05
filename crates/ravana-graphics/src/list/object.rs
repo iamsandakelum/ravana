@@ -202,9 +202,10 @@ impl List {
 }
 
 impl Drop for List {
-    /// Waits until its calls written down are applied, as they name it.
+    /// Drops its calls written down and not applied yet, which will not
+    /// run, once the one being applied is done, as they name it.
     fn drop(&mut self) {
-        self.thin.settle();
+        self.thin.abandon();
     }
 }
 
@@ -249,14 +250,13 @@ pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
 }
 
 /// `Reset(allocator, pipeline)` and `ResetX(allocator, pipeline, flags)`:
-/// no allocator is invalid; otherwise, once its calls written down are
-/// applied, the list's upload memory is given
-/// back, its parts, waits and the state it set dropped, `pipeline` bound
-/// as it starts, and its PC list reset, a failure of which is fatal to
-/// the run, and given the scissor PC lists start without. The reset is counted as
-/// a title call only
-/// once done, so a PC list left open at a submission and untouched since
-/// is not reset again.
+/// no allocator is invalid; otherwise its calls written down and not
+/// applied yet are dropped, as they will not run, the list's upload memory
+/// is given back, its parts, waits and the state it set dropped,
+/// `pipeline` bound as it starts, and its PC list reset, a failure of
+/// which is fatal to the run, and given the scissor PC lists start
+/// without. The reset is counted as a title call only once done, so a PC
+/// list left open at a submission and untouched since is not reset again.
 ///
 /// # Safety
 ///
@@ -270,7 +270,7 @@ pub unsafe extern "system" fn reset(
         return E_INVALIDARG;
     }
     let list = unsafe { state::<List>(this) };
-    list.thin.settle();
+    list.thin.abandon();
     let mut fields = list.lock();
     for blocks in fields.uploads.drain(..) {
         upload::give_back(blocks);
@@ -306,6 +306,7 @@ pub unsafe extern "system" fn allocate(
     size: u64,
     alignment: u64,
 ) -> *mut c_void {
+    unsafe { super::thin::settle(this) };
     let alignment = usize::try_from(alignment).unwrap_or(0).max(LEAST_ALIGNMENT);
     if !alignment.is_power_of_two() {
         return std::ptr::null_mut();
@@ -549,6 +550,7 @@ pub unsafe extern "system" fn write_32(
     _flush: u32,
     _flags: u32,
 ) -> i32 {
+    unsafe { super::thin::settle(this) };
     unsafe { write_after(this, address, 4, Written::Plain(u64::from(value))) };
     S_OK
 }
@@ -567,6 +569,7 @@ pub unsafe extern "system" fn write_64(
     _flush: u32,
     flags: u32,
 ) -> i32 {
+    unsafe { super::thin::settle(this) };
     unsafe { write_after(this, address, 8, Written::from_flags(flags, value)) };
     S_OK
 }
@@ -651,6 +654,7 @@ pub unsafe extern "system" fn wait_32(
     compare: u32,
     reference: u64,
 ) -> i32 {
+    unsafe { super::thin::settle(this) };
     let recorded = ValueWait {
         address,
         compare,
@@ -672,6 +676,7 @@ pub unsafe extern "system" fn wait_64(
     compare: u32,
     reference: u64,
 ) -> i32 {
+    unsafe { super::thin::settle(this) };
     let recorded = ValueWait {
         address,
         compare,

@@ -115,6 +115,7 @@ pub unsafe extern "system" fn copy_buffer_region(
     source_offset: u64,
     length: u64,
 ) {
+    unsafe { super::thin::settle(this) };
     let inside = |resource: *mut c_void, offset: u64| {
         let (start, bytes) = buffer(resource)?;
         (offset.checked_add(length)? <= bytes).then(|| start + offset)
@@ -145,6 +146,7 @@ pub unsafe extern "system" fn copy_memory(
     length: u64,
     _flags: u32,
 ) {
+    unsafe { super::thin::settle(this) };
     let record = |host: &mut HostList| {
         if destination != 0 && source != 0 {
             super::placed::copy(host, destination, source, length);
@@ -243,6 +245,7 @@ pub unsafe extern "system" fn copy_resource(
     destination: *mut c_void,
     source: *mut c_void,
 ) {
+    unsafe { super::thin::settle(this) };
     let buffers = buffer(destination).zip(buffer(source));
     let record = |host: &mut HostList| {
         if let Some(((to, to_bytes), (from, from_bytes))) = buffers {
@@ -271,6 +274,7 @@ pub unsafe extern "system" fn copy_resource_x(
     source: *mut c_void,
     _flags: u32,
 ) {
+    unsafe { super::thin::settle(this) };
     unsafe { copy_resource(this, destination, source) };
 }
 
@@ -342,6 +346,7 @@ pub unsafe extern "system" fn copy_texture_region(
     source: *const Location,
     region: *const D3D12_BOX,
 ) {
+    unsafe { super::thin::settle(this) };
     let read = |at: *const Location| (!at.is_null()).then(|| unsafe { at.read_unaligned() });
     let (to_at, from_at) = (read(destination), read(source));
     let region = (!region.is_null()).then(|| unsafe { region.read_unaligned() });
@@ -526,5 +531,6 @@ pub unsafe extern "system" fn copy_texture_region_x(
     region: *const D3D12_BOX,
     _flags: u32,
 ) {
+    unsafe { super::thin::settle(this) };
     unsafe { copy_texture_region(this, destination, x, y, z, source, region) };
 }

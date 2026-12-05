@@ -1,0 +1,184 @@
+//! The known build's path through its upscaler, spec 14 3.12 and spec 15
+//! 3.6.2. On a Series X the stock game draws its scene at two thirds of
+//! the output and brings it up with its own temporal pass, never loading
+//! its upscaler; these changes make it take the FidelityFX path a Series S
+//! takes, its scene at a mode's share of the output, so that DLSS can take
+//! its upscale dispatches:
+//!
+//! - the renderer's choice becomes the FidelityFX path's, renderer 7;
+//! - the upscaler's sizing notes the mode's FidelityFX quality mode and
+//!   takes the scaled branch;
+//! - unless the mode is Quality, whose two thirds the branch loads
+//!   already, the native branch's 1.0 becomes the mode's scale and the
+//!   scaled branch loads it from there;
+//! - the temporal pass's scene scale becomes the mode's too.
+//!
+//! The stock bytes of each place are kept as their BLAKE3 hash, so none of
+//! the game's bytes are in Ravana, and every place is checked before
+//! anything is written.
+
+/// What a place must hold before anything is written.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stock {
+    /// Bytes whose BLAKE3 hash, lowercase hexadecimal, is this.
+    Hash(&'static str),
+    /// A little-endian `f32` that is one of these.
+    Scale(&'static [f32]),
+}
+
+/// A place the known build must hold as `stock` says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    /// Where, relative to the image's base.
+    pub rva: u32,
+    /// How many bytes.
+    pub length: usize,
+    /// What it must hold.
+    pub stock: Stock,
+}
+
+/// Bytes written at a place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Write {
+    /// Where, relative to the image's base.
+    pub rva: u32,
+    /// The bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// The renderer's choice: an eight-byte instruction.
+const RENDERER: u32 = 0x007E_9421;
+
+/// The upscaler's sizing: fourteen bytes from the console check on.
+const SIZING: u32 = 0x028E_F69A;
+
+/// The native branch's load of 1.0: ten bytes, its literal at +4.
+const NATIVE_LOAD: u32 = 0x028E_F6A8;
+
+/// The scaled branch's load of the upscaler's scale: eight bytes, its
+/// displacement at +4.
+const SCALED_LOAD: u32 = 0x028E_F6B2;
+
+/// The upscaler's scale, shared with other code: checked, not written.
+const UPSCALER_SCALE: u32 = 0x0615_D95C;
+
+/// The temporal pass's scene scale, an immediate of an instruction.
+const SCENE_SCALE: u32 = 0x028F_1E7E;
+
+/// The FidelityFX quality mode whose scale the scaled branch loads as it
+/// is: Quality's two thirds.
+const QUALITY: u32 = 1;
+
+/// The checks and writes that make the known build draw its scene at
+/// `scale` of the output through its upscaler, noting FidelityFX quality
+/// mode `mode`.
+pub fn changes(mode: u32, scale: f32) -> (Vec<Check>, Vec<Write>) {
+    let checks = vec![
+        Check {
+            rva: RENDERER,
+            length: 8,
+            stock: Stock::Hash("f0633abf37df17124108b1e37be64645bd4b2412b0524c2f89334f22bd948464"),
+        },
+        Check {
+            rva: SIZING,
+            length: 14,
+            stock: Stock::Hash("2ae2ac102d12ca003cb218413ef018e4dba68fc2003654a30c1743e13a820ffd"),
+        },
+        Check {
+            rva: NATIVE_LOAD,
+            length: 10,
+            stock: Stock::Hash("2579c24601d173b086a8136edf54ffd82720e6bf186f9139274bb09a45ddadf5"),
+        },
+        Check {
+            rva: SCALED_LOAD,
+            length: 8,
+            stock: Stock::Hash("e218882c95d2e16163a409d55b3451519414eb87c4d6220785dc09852d4e14f4"),
+        },
+        Check {
+            rva: UPSCALER_SCALE,
+            length: 4,
+            stock: Stock::Scale(&[2.0 / 3.0]),
+        },
+        Check {
+            rva: SCENE_SCALE,
+            length: 4,
+            stock: Stock::Scale(&[2.0 / 3.0, 1.0]),
+        },
+    ];
+    let [mode_byte, ..] = mode.to_le_bytes();
+    let mut writes = vec![
+        Write {
+            rva: RENDERER,
+            bytes: vec![0xB8, 7, 0, 0, 0, 0x90, 0x90, 0x90],
+        },
+        Write {
+            rva: SIZING,
+            bytes: vec![
+                0xB8, mode_byte, 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xEB, 0x0A,
+            ],
+        },
+    ];
+    if mode != QUALITY {
+        let literal = NATIVE_LOAD + 4;
+        let displacement = i64::from(literal) - i64::from(SCALED_LOAD + 8);
+        let displacement = i32::try_from(displacement).unwrap_or(0);
+        writes.push(Write {
+            rva: literal,
+            bytes: scale.to_le_bytes().to_vec(),
+        });
+        writes.push(Write {
+            rva: SCALED_LOAD + 4,
+            bytes: displacement.to_le_bytes().to_vec(),
+        });
+    }
+    writes.push(Write {
+        rva: SCENE_SCALE,
+        bytes: scale.to_le_bytes().to_vec(),
+    });
+    (checks, writes)
+}
+
+/// Whether `bytes` hold what `stock` asks.
+pub fn holds(bytes: &[u8], stock: &Stock) -> bool {
+    match stock {
+        Stock::Hash(hash) => blake3::hash(bytes).to_hex().as_str() == *hash,
+        Stock::Scale(scales) => <[u8; 4]>::try_from(bytes)
+            .is_ok_and(|four| scales.iter().any(|scale| scale.to_le_bytes() == four)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Stock, changes, holds};
+
+    /// Balanced writes its quality mode, its scale in place of the native
+    /// branch's 1.0 with the scaled branch reaching it, and the scene
+    /// scale; Quality leaves the branches' loads as they are.
+    #[test]
+    fn modes_write_their_numbers() {
+        let (checks, writes) = changes(2, 0.58);
+        assert_eq!(checks.len(), 6);
+        assert_eq!(writes.len(), 5);
+        assert_eq!(writes[1].bytes[1], 2);
+        assert_eq!(writes[2].rva, 0x028E_F6AC);
+        assert_eq!(writes[2].bytes, 0.58_f32.to_le_bytes());
+        assert_eq!(writes[3].rva, 0x028E_F6B6);
+        assert_eq!(writes[3].bytes, (-14_i32).to_le_bytes());
+        assert_eq!(writes[4].bytes, 0.58_f32.to_le_bytes());
+        let (_, quality) = changes(1, 2.0 / 3.0);
+        assert_eq!(quality.len(), 3);
+        assert_eq!(quality[1].bytes[1], 1);
+    }
+
+    /// A scale reads against its allowed values; a hash against the bytes'.
+    #[test]
+    fn stock_reads() {
+        let two_thirds = (2.0_f32 / 3.0).to_le_bytes();
+        assert!(holds(&two_thirds, &Stock::Scale(&[2.0 / 3.0, 1.0])));
+        assert!(!holds(&0.5_f32.to_le_bytes(), &Stock::Scale(&[2.0 / 3.0])));
+        let hash = blake3::hash(b"abc").to_hex().to_string();
+        let leaked: &'static str = Box::leak(hash.into_boxed_str());
+        assert!(holds(b"abc", &Stock::Hash(leaked)));
+        assert!(!holds(b"abd", &Stock::Hash(leaked)));
+    }
+}

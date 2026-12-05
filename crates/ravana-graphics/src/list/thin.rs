@@ -3,16 +3,17 @@
 //! calls a frame, and working each out inside the call keeps its recording
 //! threads busy while the card waits; on the console such a call only
 //! writes a few words that the card reads when the list runs. A call given
-//! to [`run`] keeps what it reads at the call, joins its list's [`Stream`]
+//! to [`write()`] keeps what it reads at the call, joins its list's [`Stream`]
 //! behind the calls before it, and a thread applies the stream in order,
-//! several lists at once. A list's close, reset and release, and a
-//! submission of it, wait until its stream is applied. In this first step
-//! a call written down is still waited for before it returns, so the title
-//! sees every call done as before while the threads and the streams are
-//! put to work. Off by default until a run has measured it.
+//! several lists at once, the call returning at once. A call that is not
+//! written down, and a list's close and a submission of it, wait until its
+//! stream is applied first, so every call meets the list as it did; a
+//! reset or a release drops what is left of it, as it will not run. Off by
+//! default until a run has measured it.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Number, Rule};
@@ -37,14 +38,19 @@ const MOST_THREADS: usize = 32;
 /// One call written down: what it does to its list, applied later.
 pub type Call = Box<dyn FnOnce() + Send>;
 
-/// A list's calls not applied yet, in order, and whether a thread is
-/// applying them now.
+/// A list's calls not applied yet, in order, whether a thread has them to
+/// apply, and whether it is inside one now.
 #[derive(Default)]
 struct Pending {
     /// The calls not applied yet.
     calls: VecDeque<Call>,
-    /// Whether a thread is applying them.
+    /// Whether a thread has them to apply.
     busy: bool,
+    /// Whether a thread is inside one of them now.
+    applying: bool,
+    /// Whether the list waits for the call being applied, its stream
+    /// abandoned.
+    abandoning: bool,
 }
 
 /// A list's stream: its calls not applied yet, and the wake of those that
@@ -53,7 +59,8 @@ struct Pending {
 pub struct Stream {
     /// The calls and whether they are being applied.
     pending: Mutex<Pending>,
-    /// Woken as the stream empties.
+    /// Woken as the stream empties, and as a call ends while the list
+    /// abandons the stream.
     applied: Condvar,
 }
 
@@ -91,21 +98,36 @@ impl Stream {
         }
     }
 
+    /// Drops the calls not applied yet, those of a recording that will not
+    /// run, and waits for the one being applied, if any.
+    pub fn abandon(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.calls.clear();
+        pending.abandoning = true;
+        while pending.applying {
+            pending = self
+                .applied
+                .wait(pending)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        pending.abandoning = false;
+    }
+
     /// Applies the calls written down, in order, until none is left.
     fn apply(&self) {
-        loop {
-            let call = {
-                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(call) = pending.calls.pop_front() {
-                    call
-                } else {
-                    pending.busy = false;
-                    self.applied.notify_all();
-                    return;
-                }
-            };
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(call) = pending.calls.pop_front() {
+            pending.applying = true;
+            drop(pending);
             call();
+            pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.applying = false;
+            if pending.abandoning {
+                self.applied.notify_all();
+            }
         }
+        pending.busy = false;
+        self.applied.notify_all();
     }
 }
 
@@ -128,9 +150,19 @@ impl Workers {
         self.came.notify_one();
     }
 
-    /// A thread's work: each stream that comes applied whole, the oldest
-    /// first.
+    /// A thread's life: placed as Ravana's helpers are, never waiting for
+    /// the submission line, then serving for ever; a panic in it ends the
+    /// run, as the streams it held would never be applied.
     fn serve(&self) {
+        ravana_watch::place_helper();
+        crate::queue::line::never_drain_here();
+        if catch_unwind(AssertUnwindSafe(|| self.serve_for_ever())).is_err() {
+            crate::failure::fail("a thread applying list calls panicked");
+        }
+    }
+
+    /// Applies each stream that comes whole, the oldest first.
+    fn serve_for_ever(&self) {
         loop {
             let stream = {
                 let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
@@ -172,21 +204,55 @@ fn workers() -> &'static Workers {
 }
 
 /// Applies `call`, a call of the list at `this` with what it read at the
-/// call: at once without the switch; with it, written down in the list's
-/// stream for a thread to apply, and waited for.
+/// call, given the list again: at once without the switch; with it,
+/// written down in the list's stream for a thread to apply after the calls
+/// before it, the call returning at once.
+///
+/// # Safety
+///
+/// `this` is a live list, alive until its stream is applied, as its
+/// release waits for that.
+pub unsafe fn write(this: *mut c_void, call: impl FnOnce(*mut c_void) + Send + 'static) {
+    if !THIN.on() {
+        call(this);
+        return;
+    }
+    let at = this.expose_provenance();
+    let list = unsafe { Object::<List>::state(this) };
+    list.stream().defer(Box::new(move || {
+        call(std::ptr::with_exposed_provenance_mut::<c_void>(at));
+    }));
+}
+
+/// As [`write()`], for a call that reads `given` too, a run of the title's:
+/// handed over in place without the switch; with it, copied at the call.
+///
+/// # Safety
+///
+/// As [`write()`].
+pub unsafe fn write_copied<T: Clone + Send + 'static>(
+    this: *mut c_void,
+    given: &[T],
+    call: impl FnOnce(*mut c_void, &[T]) + Send + 'static,
+) {
+    if !THIN.on() {
+        call(this, given);
+        return;
+    }
+    let given = given.to_vec();
+    unsafe { write(this, move |this| call(this, &given)) };
+}
+
+/// Waits until the list at `this` has applied its calls written down, for
+/// a call that is not written down, which meets the list after them.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
-pub unsafe fn run(this: *mut c_void, call: impl FnOnce() + Send + 'static) {
-    if !THIN.on() {
-        call();
-        return;
+pub unsafe fn settle(this: *mut c_void) {
+    if THIN.on() {
+        unsafe { Object::<List>::state(this) }.stream().settle();
     }
-    let list = unsafe { Object::<List>::state(this) };
-    let stream = list.stream();
-    stream.defer(Box::new(call));
-    stream.settle();
 }
 
 #[cfg(test)]

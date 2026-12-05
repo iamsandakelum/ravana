@@ -154,18 +154,36 @@ pub fn called() -> (u64, u64) {
 
 /// Runs `bind` on the draw state of the list at `this`, binding only: no
 /// title call is counted, nothing is recorded, and without a PC list
-/// nothing changes.
+/// nothing changes; written down with `RAVANA_THIN`, what it reads taken
+/// at the call.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
-unsafe fn binding(this: *mut c_void, bind: impl FnOnce(&mut DrawState)) {
-    let list = unsafe { Object::<List>::state(this) };
-    let mut fields = list.lock();
-    let ListState { host, state, .. } = &mut *fields;
-    if host.is_some() {
-        bind(state);
-    }
+unsafe fn binding(this: *mut c_void, bind: impl FnOnce(&mut DrawState) + Send + 'static) {
+    unsafe { binding_given::<u32>(this, &[], move |state, _| bind(state)) };
+}
+
+/// As [`binding`], for a bind that reads `given` too, the title's words,
+/// copied at the call with `RAVANA_THIN`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn binding_given<T: Clone + Send + 'static>(
+    this: *mut c_void,
+    given: &[T],
+    bind: impl FnOnce(&mut DrawState, &[T]) + Send + 'static,
+) {
+    let bound = move |this: *mut c_void, given: &[T]| {
+        let list = unsafe { Object::<List>::state(this) };
+        let mut fields = list.lock();
+        let ListState { host, state, .. } = &mut *fields;
+        if host.is_some() {
+            bind(state, given);
+        }
+    };
+    unsafe { crate::list::thin::write_copied(this, given, bound) };
 }
 
 /// Counts a draw when `draw`, else a dispatch, as a title call on the
@@ -232,7 +250,7 @@ pub unsafe extern "system" fn set_pipeline(this: *mut c_void, pipeline: *mut c_v
     unsafe { tell_first_bind(pipeline) };
     let address = pipeline.expose_provenance();
     unsafe {
-        binding(this, |state| {
+        binding(this, move |state| {
             if state.pipeline != address {
                 state.pipeline = address;
                 state.rebinds += 1;
@@ -249,7 +267,7 @@ pub unsafe extern "system" fn set_pipeline(this: *mut c_void, pipeline: *mut c_v
 pub unsafe extern "system" fn set_compute_table(this: *mut c_void, index: u32, first: u64) {
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     unsafe {
-        binding(this, |state| {
+        binding(this, move |state| {
             state.bind_root(true, index, Root::Table(first));
         });
     }
@@ -263,7 +281,7 @@ pub unsafe extern "system" fn set_compute_table(this: *mut c_void, index: u32, f
 pub unsafe extern "system" fn set_graphics_table(this: *mut c_void, index: u32, first: u64) {
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     unsafe {
-        binding(this, |state| {
+        binding(this, move |state| {
             state.bind_root(false, index, Root::Table(first));
         });
     }
@@ -297,7 +315,7 @@ pub unsafe extern "system" fn set_compute_constant(
         usize::try_from(offset).unwrap_or(0),
     );
     unsafe {
-        binding(this, |state| {
+        binding(this, move |state| {
             state.bind_constants(true, index, offset, &[value]);
         });
     }
@@ -319,7 +337,7 @@ pub unsafe extern "system" fn set_graphics_constant(
         usize::try_from(offset).unwrap_or(0),
     );
     unsafe {
-        binding(this, |state| {
+        binding(this, move |state| {
             state.bind_constants(false, index, offset, &[value]);
         });
     }
@@ -343,7 +361,7 @@ pub unsafe extern "system" fn set_compute_constants(
         usize::try_from(offset).unwrap_or(0),
     );
     unsafe {
-        binding(this, |state| {
+        binding_given(this, given, move |state, given| {
             state.bind_constants(true, index, offset, given);
         });
     }
@@ -367,7 +385,7 @@ pub unsafe extern "system" fn set_graphics_constants(
         usize::try_from(offset).unwrap_or(0),
     );
     unsafe {
-        binding(this, |state| {
+        binding_given(this, given, move |state, given| {
             state.bind_constants(false, index, offset, given);
         });
     }
@@ -382,7 +400,7 @@ pub unsafe extern "system" fn set_graphics_constants(
 pub unsafe extern "system" fn set_compute_view(this: *mut c_void, index: u32, address: u64) {
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     unsafe {
-        binding(this, |state| {
+        binding(this, move |state| {
             state.bind_root(true, index, Root::View(address));
         });
     }
@@ -396,7 +414,7 @@ pub unsafe extern "system" fn set_compute_view(this: *mut c_void, index: u32, ad
 pub unsafe extern "system" fn set_graphics_view(this: *mut c_void, index: u32, address: u64) {
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     unsafe {
-        binding(this, |state| {
+        binding(this, move |state| {
             state.bind_root(false, index, Root::View(address));
         });
     }
@@ -409,7 +427,7 @@ pub unsafe extern "system" fn set_graphics_view(this: *mut c_void, index: u32, a
 /// `this` is a live list; `view` is null or a view.
 pub unsafe extern "system" fn set_index_buffer(this: *mut c_void, view: *const View) {
     let given = (!view.is_null()).then(|| unsafe { view.read_unaligned() });
-    unsafe { binding(this, |state| state.bind_index_buffer(given)) };
+    unsafe { binding(this, move |state| state.bind_index_buffer(given)) };
 }
 
 /// `IASetVertexBuffers(start, count, views)`: null views clear the slots.
@@ -430,7 +448,7 @@ pub unsafe extern "system" fn set_vertex_buffers(
         })
         .collect();
     let start = usize::try_from(start).unwrap_or(VERTEX_SLOTS);
-    unsafe { binding(this, |state| state.bind_vertex_buffers(start, &given)) };
+    unsafe { binding(this, move |state| state.bind_vertex_buffers(start, &given)) };
 }
 
 /// `OMSetRenderTargets(count, handles, one range, depth)`: the handles
@@ -465,6 +483,7 @@ pub unsafe extern "system" fn set_render_targets(
     } else {
         unsafe { depth.read_unaligned() }
     };
+    unsafe { crate::list::thin::settle(this) };
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     let ListState { host, state, .. } = &mut *fields;

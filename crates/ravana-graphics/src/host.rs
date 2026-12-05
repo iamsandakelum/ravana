@@ -291,6 +291,7 @@ impl Host {
             .map_or(0, |description| description.VendorId);
         tracing::info!(target: "d3d12", least = waves.0, most = waves.1, vendor = format_args!("{vendor:#06x}"), "the card's wave lanes");
         let views = views::probe(&device);
+        crate::upscale::device_made(&device);
         let direct = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()

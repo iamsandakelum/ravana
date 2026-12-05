@@ -683,33 +683,6 @@ fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
     Some((made, builds))
 }
 
-/// Runs `call` on the list at `this` as [`run_now`] does, through the
-/// list's stream of calls written down, `RAVANA_THIN`, what it reads
-/// taken at the call.
-///
-/// # Safety
-///
-/// `this` is a live list.
-unsafe fn run(
-    this: *mut c_void,
-    call: Call,
-    (indexed, threads, fold): (
-        bool,
-        u32,
-        impl FnOnce(&HostPipeline) -> u32 + Send + 'static,
-    ),
-    record: impl FnOnce(&mut HostList, &DrawState, Option<u32>, &Arc<HostPipeline>) -> bool
-    + Send
-    + 'static,
-) {
-    let at = this.expose_provenance();
-    let apply = move || {
-        let this = std::ptr::with_exposed_provenance_mut::<c_void>(at);
-        unsafe { run_now(this, call, (indexed, threads, fold), record) };
-    };
-    unsafe { crate::list::thin::run(this, apply) };
-}
-
 /// Runs `call` on the list at `this`: the bound pipeline's host pipeline
 /// asked for, bound with the list's state, a draw's buffers bound for an
 /// `indexed` one or not, the call recorded by `record`, the dispatch
@@ -722,7 +695,7 @@ unsafe fn run(
 /// # Safety
 ///
 /// `this` is a live list.
-unsafe fn run_now(
+unsafe fn run(
     this: *mut c_void,
     call: Call,
     (indexed, threads, fold): (bool, u32, impl FnOnce(&HostPipeline) -> u32),
@@ -1039,6 +1012,21 @@ pub unsafe extern "system" fn draw_instanced(
     first_vertex: u32,
     first_instance: u32,
 ) {
+    let drawn = move |this| unsafe {
+        draw_instanced_now(this, (vertices, instances, first_vertex, first_instance));
+    };
+    unsafe { crate::list::thin::write(this, drawn) };
+}
+
+/// [`draw_instanced`] applied on the list at `this`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn draw_instanced_now(
+    this: *mut c_void,
+    (vertices, instances, first_vertex, first_instance): (u32, u32, u32, u32),
+) {
     unsafe { crate::list::state::draw(this) };
     let record = move |pc: &mut HostList,
                        state: &DrawState,
@@ -1073,6 +1061,26 @@ pub unsafe extern "system" fn draw_indexed(
     first_index: u32,
     base_vertex: i32,
     first_instance: u32,
+) {
+    let drawn = move |this| unsafe {
+        draw_indexed_now(
+            this,
+            (indices, instances, first_index),
+            (base_vertex, first_instance),
+        );
+    };
+    unsafe { crate::list::thin::write(this, drawn) };
+}
+
+/// [`draw_indexed`] applied on the list at `this`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn draw_indexed_now(
+    this: *mut c_void,
+    (indices, instances, first_index): (u32, u32, u32),
+    (base_vertex, first_instance): (i32, u32),
 ) {
     unsafe { crate::list::state::draw(this) };
     let record = move |pc: &mut HostList,
@@ -1120,6 +1128,16 @@ pub unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32
 ///
 /// `this` is a live list.
 pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
+    let dispatched = move |this| unsafe { dispatch_x_now(this, [x, y, z], flags) };
+    unsafe { crate::list::thin::write(this, dispatched) };
+}
+
+/// [`dispatch_x`] applied on the list at `this`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn dispatch_x_now(this: *mut c_void, [x, y, z]: [u32; 3], flags: u32) {
     unsafe { crate::list::state::dispatch(this) };
     let threads = counts_threads(flags, !THREAD_DIMENSIONS.on());
     let shape = move |made: &HostPipeline| {
@@ -1188,8 +1206,11 @@ unsafe fn mesh(this: *mut c_void, x: u32) {
 ///
 /// `this` is a live list.
 pub unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, _y: u32, _z: u32) {
-    unsafe { crate::list::state::draw(this) };
-    unsafe { mesh(this, x) };
+    let dispatched = move |this| {
+        unsafe { crate::list::state::draw(this) };
+        unsafe { mesh(this, x) };
+    };
+    unsafe { crate::list::thin::write(this, dispatched) };
 }
 
 /// `DispatchMeshX(x, flags, indirect arguments, payload)`: an indirect one
@@ -1205,15 +1226,18 @@ pub unsafe extern "system" fn dispatch_mesh_x(
     indirect: u64,
     _payload: u64,
 ) {
-    unsafe { crate::list::state::draw(this) };
-    if indirect != 0 {
-        if !INDIRECT_MESH_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", "indirect mesh dispatches are dropped");
+    let dispatched = move |this| {
+        unsafe { crate::list::state::draw(this) };
+        if indirect != 0 {
+            if !INDIRECT_MESH_SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "d3d12", "indirect mesh dispatches are dropped");
+            }
+            dropped(Why::IndirectMesh);
+            return;
         }
-        dropped(Why::IndirectMesh);
-        return;
-    }
-    unsafe { mesh(this, x) };
+        unsafe { mesh(this, x) };
+    };
+    unsafe { crate::list::thin::write(this, dispatched) };
 }
 
 /// The title address of the buffer `resource` at byte `offset`, none for
@@ -1414,6 +1438,31 @@ pub unsafe extern "system" fn execute_indirect(
     count: *mut c_void,
     count_offset: u64,
 ) {
+    let (command, arguments, count) = (
+        command.expose_provenance(),
+        arguments.expose_provenance(),
+        count.expose_provenance(),
+    );
+    let executed = move |this| {
+        let place = std::ptr::with_exposed_provenance_mut::<c_void>;
+        let objects = (place(command), place(arguments), place(count));
+        unsafe { execute_indirect_now(this, objects, most, (offset, count_offset)) };
+    };
+    unsafe { crate::list::thin::write(this, executed) };
+}
+
+/// [`execute_indirect`] applied on the list at `this`, of the command
+/// signature, arguments and count `objects`.
+///
+/// # Safety
+///
+/// As [`execute_indirect`].
+unsafe fn execute_indirect_now(
+    this: *mut c_void,
+    (command, arguments, count): (*mut c_void, *mut c_void, *mut c_void),
+    most: u32,
+    (offset, count_offset): (u64, u64),
+) {
     unsafe { crate::list::state::draw(this) };
     let Some((stride, kinds)) = (unsafe { crate::descriptor::signature::layout(command) }) else {
         return;
@@ -1435,12 +1484,7 @@ pub unsafe extern "system" fn execute_indirect(
         return;
     };
     let counted = unsafe { title_address(count, count_offset) };
-    let list = this.expose_provenance();
-    let apply = move || {
-        let this = std::ptr::with_exposed_provenance_mut::<c_void>(list);
-        unsafe { run_indirect(this, (kind, stride, most), at, counted) };
-    };
-    unsafe { crate::list::thin::run(this, apply) };
+    unsafe { run_indirect(this, (kind, stride, most), at, counted) };
 }
 
 #[cfg(test)]
