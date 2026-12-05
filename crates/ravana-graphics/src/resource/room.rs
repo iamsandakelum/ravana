@@ -304,6 +304,119 @@ pub fn short() -> bool {
     SHORT.load(Ordering::Relaxed)
 }
 
+/// The commit free at the last look, `u64::MAX` before the first.
+static COMMIT_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// When the next look at the free commit is due, in [`since_first`]'s
+/// milliseconds.
+static NEXT_COMMIT_LOOK: AtomicU64 = AtomicU64::new(0);
+
+/// Until when uploads are held back after the PC refused memory for an
+/// upload buffer, in [`since_first`]'s milliseconds.
+static UPLOADS_REFUSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// The milliseconds between looks at the free commit, as a texture pass
+/// may run for seconds inside one frame.
+const COMMIT_LOOK_EVERY: u64 = 32;
+
+/// How long uploads are held back after a refused upload buffer.
+const REFUSED_FOR: u64 = 500;
+
+/// The free commit under which only a bake's texture pass runs, and under
+/// which none does.
+const PASS_RESERVE: (u64, u64) = (512 << 20, 256 << 20);
+
+/// The free commit under which the PC's memory is short enough that a
+/// texture pass asks 16 MiB a frame at most.
+const CRITICAL_COMMIT: u64 = 1536 << 20;
+
+/// What a texture pass asks a frame at most while the commit is critical,
+/// and while the PC is short of memory.
+const PREFETCH_MOST: (u64, u64) = (16 << 20, 64 << 20);
+
+/// The milliseconds since the first time they were asked.
+fn since_first() -> u64 {
+    static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(Instant::now);
+    u64::try_from(first.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The commit free, looked at again once 32 ms have gone since the last
+/// look; the last look's when the figures cannot be read.
+fn commit_free() -> u64 {
+    let now = since_first();
+    let next = NEXT_COMMIT_LOOK.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT_COMMIT_LOOK
+            .compare_exchange(
+                next,
+                now + COMMIT_LOOK_EVERY,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        && let Ok(status) = ravana_sys::memory::status()
+    {
+        COMMIT_FREE.store(status.commit_available, Ordering::Relaxed);
+    }
+    COMMIT_FREE.load(Ordering::Relaxed)
+}
+
+/// Notes that the PC refused memory for an upload buffer: uploads are held
+/// back for the next half second, as commit freed by others comes back.
+pub fn upload_memory_refused() {
+    UPLOADS_REFUSED_UNTIL.fetch_max(since_first() + REFUSED_FOR, Ordering::Relaxed);
+}
+
+/// Whether uploads are held back after a refused upload buffer.
+fn uploads_refused() -> bool {
+    since_first() < UPLOADS_REFUSED_UNTIL.load(Ordering::Relaxed)
+}
+
+/// Whether a texture pass, a bake's when `bake`, may run with `commit`
+/// bytes of commit free: 512 MiB at least, 256 MiB for a bake's, so the
+/// title's own allocations and the submissions in flight keep theirs.
+pub const fn pass_reserve(commit: u64, bake: bool) -> bool {
+    commit >= if bake { PASS_RESERVE.1 } else { PASS_RESERVE.0 }
+}
+
+/// Whether a texture pass, a bake's when `bake`, may run now: no refused
+/// upload buffer in the last half second and the commit free its reserve
+/// asks.
+pub fn admit_texture_pass(bake: bool) -> bool {
+    !uploads_refused() && pass_reserve(commit_free(), bake)
+}
+
+/// What a texture pass asks a frame at most of `bytes`: 16 MiB when the
+/// commit is `critical`, 64 MiB when the PC is `short` of memory, else
+/// `bytes`. A single texture may still go past it, the rest staying due
+/// for later frames.
+pub const fn prefetch_most(bytes: u64, critical: bool, short: bool) -> u64 {
+    if critical {
+        if bytes < PREFETCH_MOST.0 {
+            bytes
+        } else {
+            PREFETCH_MOST.0
+        }
+    } else if short {
+        if bytes < PREFETCH_MOST.1 {
+            bytes
+        } else {
+            PREFETCH_MOST.1
+        }
+    } else {
+        bytes
+    }
+}
+
+/// What a texture pass asks a frame at most of `bytes` now: the commit is
+/// critical under 1.5 GiB free or within half a second of a refused upload
+/// buffer, and the PC short of memory as the last sweep found it.
+pub fn prefetch_limit(bytes: u64) -> u64 {
+    let critical = uploads_refused() || commit_free() < CRITICAL_COMMIT;
+    prefetch_most(bytes, critical, short())
+}
+
 /// Whether the PC is short of memory after a reading of `physical` bytes of
 /// free physical memory and `commit` bytes of commit left, when it `was`,
 /// spec 07 3.13: short at 3 GiB of physical memory or 4 GiB of commit and

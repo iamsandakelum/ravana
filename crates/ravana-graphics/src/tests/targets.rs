@@ -1341,3 +1341,24 @@ fn draws_take_their_targets_back() {
         assert_eq!(unsafe { release(object) }, 0);
     }
 }
+
+/// A texture pass runs with 512 MiB of commit free, a bake's with 256 MiB;
+/// what one asks a frame is held to 16 MiB while the commit is critical and
+/// 64 MiB while the PC is short of memory, and left as it is otherwise.
+#[test]
+fn commit_gates_texture_passes() {
+    use crate::resource::room::{pass_reserve, prefetch_most};
+    let mib = 1_u64 << 20;
+    for (commit, bake, runs) in [
+        (128 * mib, true, false),
+        (256 * mib, true, true),
+        (256 * mib, false, false),
+        (512 * mib, false, true),
+    ] {
+        assert_eq!(pass_reserve(commit, bake), runs, "{commit} {bake}");
+    }
+    assert_eq!(prefetch_most(512 * mib, true, true), 16 * mib);
+    assert_eq!(prefetch_most(512 * mib, false, true), 64 * mib);
+    assert_eq!(prefetch_most(512 * mib, false, false), 512 * mib);
+    assert_eq!(prefetch_most(8 * mib, true, false), 8 * mib);
+}

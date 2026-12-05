@@ -812,6 +812,14 @@ fn view_heaps_are_sized() {
     assert_eq!((none.slots, none.mirrored), (640 + 1_048_576, 640));
 }
 
+/// A stride table holds a word for every index a program may read: 2^21
+/// for a capped heap of a million slots, every slot of a larger heap.
+#[test]
+fn stride_tables_hold_every_index_read() {
+    assert_eq!(crate::descriptor::pc::stride_bytes(1_000_000), 8 << 20);
+    assert_eq!(crate::descriptor::pc::stride_bytes(4_194_304), 16 << 20);
+}
+
 /// Spec 05 3.25.1 and 3.25.2 on a ring of 64: runs come from the cursor
 /// on, never wrap round the end, a run no free stretch holds is refused
 /// and longer ones after it without a search, until slots come back.
