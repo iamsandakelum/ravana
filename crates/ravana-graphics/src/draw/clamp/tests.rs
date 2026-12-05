@@ -108,6 +108,7 @@ fn clamps_dispatches_by_their_count() {
                 count: Some((count.gpu, 0)),
                 ahead: false,
                 trail: Some((trail.gpu, 65_537 + u32::try_from(mark).unwrap())),
+                fold: false,
             };
             assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         }
@@ -132,6 +133,7 @@ fn clamps_dispatches_by_their_count() {
             count: None,
             ahead: false,
             trail: None,
+            fold: false,
         }))
         .unwrap()
             / 4;
@@ -166,6 +168,7 @@ fn saturates_the_budget() {
             count: None,
             ahead: false,
             trail: None,
+            fold: false,
         };
         assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         ran(&host, &mut list);
@@ -213,6 +216,7 @@ fn charges_in_lane_order() {
             count: None,
             ahead: false,
             trail: None,
+            fold: false,
         };
         assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         ran(&host, &mut list);
@@ -251,6 +255,7 @@ fn keeps_budget_and_scratch_per_recording() {
             count: None,
             ahead: false,
             trail: None,
+            fold: false,
         };
         let first = indirect
             .clamp_with(&host, list.list(), &clamp, &draws(&source, 2))
@@ -327,6 +332,7 @@ fn runs_wide_dispatches_whole() {
                     count: None,
                     ahead: false,
                     trail: None,
+                    fold: false,
                 };
                 indirect
                     .clamp_with(&host, list.list(), &clamp, &asked)
@@ -441,6 +447,7 @@ fn executes_from_the_scratch_alone() {
                 count: Some((counted.gpu, 0)),
                 ahead: false,
                 trail: None,
+                fold: false,
             };
             indirect
                 .clamp_with(&host, list.list(), &clamp, &asked)

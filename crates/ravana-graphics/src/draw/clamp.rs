@@ -46,7 +46,7 @@ use windows::core::Interface;
 
 use super::clamped::{self, Closed, How};
 use super::scratch::Scratch;
-use super::{batch, indirect};
+use super::{batch, fold, indirect};
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::pipeline::host_build::HostPipeline;
@@ -82,6 +82,10 @@ const AHEAD: u32 = 2;
 
 /// The flag of a clamp that writes what it let run in a trail.
 const TRAIL: u32 = 4;
+
+/// The flag of a clamp that folds dispatches past the widest the card
+/// runs, each record written with its word first.
+const FOLD: u32 = 8;
 
 /// The least scratch.
 const LEAST_SCRATCH: u64 = 64 << 10;
@@ -189,6 +193,27 @@ pub struct Records {
     /// The card address of the trail the clamp writes what it let run in
     /// and the mark it writes it under, when it has one.
     pub trail: Option<(u64, u32)>,
+    /// Whether its dispatches are folded past the widest the card runs,
+    /// each record written as the word of the groups asked for along X,
+    /// then the groups, for the command signature of folded dispatches.
+    pub fold: bool,
+}
+
+impl Records {
+    /// Whether the clamp folds them: dispatches asked to be.
+    const fn folds(&self) -> bool {
+        self.fold && self.kind == indirect::DISPATCH
+    }
+
+    /// The bytes from one record the clamp writes to the next: a folded
+    /// dispatch's 16, else the records' own stride.
+    pub const fn written_stride(&self) -> u32 {
+        if self.folds() {
+            fold::RECORD_BYTES
+        } else {
+            self.stride
+        }
+    }
 }
 
 /// A base address and an offset from it the clamp reads at: as given when
@@ -203,7 +228,7 @@ fn based(base: u64, offset: u64, bytes: u64) -> (u64, u32) {
 /// The byte in the scratch where the clamp of `records` writes the count
 /// the execution reads: after the last record there may be.
 pub fn count_place(records: &Records) -> u64 {
-    u64::from(records.stride) * u64::from(records.most)
+    u64::from(records.written_stride()) * u64::from(records.most)
 }
 
 /// Records on `list` the clamp of `records` by `clamp` into the scratch at
@@ -239,7 +264,8 @@ pub fn record(
         .map_or((source, 0), |(address, offset)| based(address, offset, 4));
     let flags = (if records.count.is_some() { COUNTED } else { 0 })
         | (if records.ahead { AHEAD } else { 0 })
-        | (if records.trail.is_some() { TRAIL } else { 0 });
+        | (if records.trail.is_some() { TRAIL } else { 0 })
+        | (if records.folds() { FOLD } else { 0 });
     let (trail, mark) = records.trail.unwrap_or((scratch, 0));
     let constants = [
         records.kind,
@@ -360,14 +386,14 @@ impl ListIndirect {
     }
 
     /// As [`ListIndirect::clamp`], with `clamp`.
-    fn clamp_with(
+    pub(crate) fn clamp_with(
         &mut self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         clamp: &Clamp,
         records: &Records,
     ) -> Option<u64> {
-        let bytes = indirect::layout(
+        indirect::layout(
             records.kind,
             records.stride,
             records.most,
@@ -375,7 +401,7 @@ impl ListIndirect {
             records.count.map(|(_, offset)| offset),
         )?;
         let budget = self.budget(host, list)?;
-        let scratch = self.scratch_for(host, list, u64::from(bytes) + 4)?;
+        let scratch = self.scratch_for(host, list, count_place(records) + 4)?;
         let recorded = record(list, clamp, records, scratch, budget);
         unsafe {
             list.ResourceBarrier(&[

@@ -7,8 +7,11 @@
 // reads the scratch alone. With a trail, the first thread writes at the
 // mark's place what the clamp let run, for a report of a lost device: the
 // mark, the title's count, the count kept, the most records, and the
-// first record's first three words as asked and as kept. WIDEST comes as
-// a define.
+// first record's first three words as asked and as kept. With FOLD, a
+// dispatch past WIDEST along X is folded into rows of equal length, as
+// many as hold it at 65,535 a row, each Y's rows one after another, and
+// every record is written as 16 bytes: the groups asked along X, 0 for one
+// not folded, then the groups the card runs. WIDEST comes as a define.
 
 #ifndef WIDEST
 #define WIDEST 65535
@@ -25,6 +28,8 @@
 #define COUNTED 1u
 #define AHEAD 2u
 #define TRAIL 4u
+#define FOLD 8u
+#define FOLDED_STRIDE 16u
 #define TRAIL_SLOTS 65536u
 #define TRAIL_BYTES 64u
 
@@ -65,11 +70,13 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     uint index = block.x * 64 + lane;
     bool active = index < effective;
     uint at = offset + index * stride;
+    bool folding = kind == 2 && (flags & FOLD) != 0;
+    uint written = folding ? FOLDED_STRIDE : stride;
     bool tells = index == 0 && (flags & TRAIL) != 0;
     uint noted = (mark & (TRAIL_SLOTS - 1u)) * TRAIL_BYTES;
     if (index == 0)
     {
-        destination.Store(records * stride, effective);
+        destination.Store(records * written, effective);
     }
     if (tells)
     {
@@ -88,6 +95,7 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     uint third = 0;
     uint cost = 0;
     uint asked = 0;
+    uint wide = 0;
     if (lane == 0)
     {
         asked_most = 0;
@@ -116,7 +124,8 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
             uint x = source.Load(at);
             uint y = min(source.Load(at + 4), MOST_SIDE);
             uint z = min(source.Load(at + 8), MOST_SIDE);
-            if (x > WIDEST)
+            bool folds = folding && x > WIDEST;
+            if (x > WIDEST && !folds)
             {
                 x = MOST_SIDE;
             }
@@ -125,11 +134,14 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
                 x = 0;
                 y = 0;
                 z = 0;
+                folds = false;
             }
-            first = x;
-            second = y;
-            third = z;
             cost = x * y * z * 64;
+            uint rows = folds ? (x + MOST_SIDE - 1u) / MOST_SIDE : 1u;
+            wide = folds ? x : 0u;
+            first = (x + rows - 1u) / rows;
+            second = y * rows;
+            third = z;
         }
         else
         {
@@ -239,9 +251,9 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     {
         if (index < records)
         {
-            for (uint empty = 0; empty < stride; empty += 4)
+            for (uint empty = 0; empty < written; empty += 4)
             {
-                destination.Store(index * stride + empty, 0);
+                destination.Store(index * written + empty, 0);
             }
         }
         return;
@@ -251,8 +263,9 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
         first = 0;
         second = 0;
         third = 0;
+        wide = 0;
     }
-    uint place = index * stride;
+    uint place = index * written;
     uint kept = kind <= 1 ? 8 : 12;
     if (tells)
     {
@@ -260,14 +273,22 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
         trail.Store(noted + 32, second);
         trail.Store(noted + 36, third);
     }
+    if (folding)
+    {
+        destination.Store(place, wide);
+        place += 4;
+    }
     destination.Store(place, first);
     destination.Store(place + 4, second);
     if (kind > 1)
     {
         destination.Store(place + 8, third);
     }
-    for (uint word = kept; word < stride; word += 4)
+    if (!folding)
     {
-        destination.Store(place + word, source.Load(at + word));
+        for (uint word = kept; word < stride; word += 4)
+        {
+            destination.Store(place + word, source.Load(at + word));
+        }
     }
 }

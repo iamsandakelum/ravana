@@ -8,8 +8,10 @@
 //! reads, its kind and how many executions read it, and its place in the
 //! destination, where those executions read it clamped. A record two
 //! executions ask for is clamped once and charged to the list's budget
-//! for both, 31 times at most, past which it takes a job of its own.
-//! `RAVANA_CLAMP_TOGETHER=0` clamps each execution alone.
+//! for both, 31 times at most, past which it takes a job of its own. A
+//! dispatch whose program takes the word of a folded dispatch is a job of
+//! its own kind, folded past the widest the card runs and written with its
+//! word first. `RAVANA_CLAMP_TOGETHER=0` clamps each execution alone.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -25,7 +27,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::clamp::{all_written, moved, widest};
-use super::indirect;
+use super::{fold, indirect};
 use crate::host::Host;
 
 /// The pass's program.
@@ -119,10 +121,15 @@ pub fn shared(host: &Host) -> Option<&'static BatchClamp> {
     .as_ref()
 }
 
-/// The words of a record of `kind` an execution reads; none for a kind
-/// not run.
+/// The words of a record of `kind` an execution reads, a folded dispatch's
+/// as a dispatch's; none for a kind not run.
 pub fn words_of(kind: u32) -> Option<u32> {
-    indirect::least_stride(kind).map(|bytes| bytes / 4)
+    let read = if kind == fold::FOLDED {
+        indirect::DISPATCH
+    } else {
+        kind
+    };
+    indirect::least_stride(read).map(|bytes| bytes / 4)
 }
 
 /// A job's first word: its copy, the record's kind and words, and the

@@ -27,6 +27,7 @@ pub mod clamped;
 pub mod dispatch;
 pub mod drops;
 pub mod fill_light;
+pub mod fold;
 pub mod footprints;
 pub mod heap_pass;
 pub mod indirect;

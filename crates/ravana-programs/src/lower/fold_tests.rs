@@ -1,7 +1,7 @@
 //! Dispatches past the card's 65,535 groups along X, folded by the host
-//! into rows along Y, on WARP and the card: every group the console asked
-//! for runs once with its own id, the groups past them leave, and a
-//! dispatch the host did not fold keeps the host's ids.
+//! into rows of equal length along Y, on WARP and the card: every group the
+//! console asked for runs once with its own id, the groups past them leave,
+//! and a dispatch the host did not fold keeps the host's ids.
 
 use super::LowerOutput;
 use super::card::{
@@ -64,21 +64,22 @@ fn fold_index(output: &LowerOutput) -> Option<usize> {
         .and_then(|word| usize::try_from(word.index).ok())
 }
 
-/// Dispatches of 100,000 and of 200,001 groups along X, folded into two and
-/// four rows of 65,535: every group asked for adds 1 once at its own x,
-/// its y read as 0, and the groups of the last row past the groups asked
-/// for add nothing.
+/// Dispatches of 100,000 and of 200,001 groups along X, folded into two
+/// rows of 50,000 and four of 50,001: every group asked for adds 1 once at
+/// its own x, its y read as 0, and the groups of the last row past the
+/// groups asked for add nothing.
 #[test]
 fn folded_dispatches_run_every_group_once() {
     let output = lowered(true);
     let fold = fold_index(&output).unwrap();
     for asked in [100_000_u32, 200_001] {
         let rows = asked.div_ceil(ROW);
+        let length = asked.div_ceil(rows);
         let mut user_data = vec![0; 16];
         user_data[fold] = asked;
-        let start = vec![0; usize::try_from(ROW * rows).unwrap()];
+        let start = vec![0; usize::try_from(length * rows).unwrap()];
         for mut gpu in gpus() {
-            let marks = rows_ran(&mut gpu, &output, &user_data, &start, (ROW, rows));
+            let marks = rows_ran(&mut gpu, &output, &user_data, &start, (length, rows));
             for (x, &mark) in (0..).zip(&marks) {
                 let expected = u32::from(x < asked);
                 assert_eq!(mark, expected, "group {x} of {asked}");

@@ -538,6 +538,10 @@ impl HostWords for StageWords<'_> {
     fn dispatch_threads(&self) -> u32 {
         self.host.dispatch_threads()
     }
+
+    fn dispatch_fold(&self) -> u32 {
+        self.host.dispatch_fold()
+    }
 }
 
 /// What a bind asks of: descriptor heaps with the PC copies, and host
