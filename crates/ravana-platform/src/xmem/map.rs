@@ -266,6 +266,22 @@ fn copy_held(
     shown && found
 }
 
+/// The pages a page-mapping copy from `[from, from + len)` would take now,
+/// one word per page appended to `out`: its section's number in the high
+/// half and its page in the low, 0 where no view shows one.
+pub fn sources(from: u64, len: u64, out: &mut Vec<u64>) {
+    let (Ok(from), Ok(len)) = (usize::try_from(from), usize::try_from(len)) else {
+        return;
+    };
+    let book = views::hold();
+    for page in 0..len.div_ceil(PAGE) {
+        let shown = views::shown_at(&book, from + page * PAGE);
+        out.push(shown.map_or(0, |slice| {
+            slice.section.id() << 32 | u64::try_from(slice.index).unwrap_or(u64::MAX)
+        }));
+    }
+}
+
 /// One page-mapping copy, the GPU's `CopyPageMappingsBatchX` with one
 /// entry: `[to, to + len)` shows what `[from, from + len)` shows; from 0
 /// unmaps it. False when a source page shows nothing or Windows refused.

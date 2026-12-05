@@ -112,6 +112,7 @@ unsafe extern "system" fn create_device(
     ravana_graphics::queue::pages::set_mappers(ravana_graphics::queue::pages::Mappers {
         one: crate::xmem::map::copy,
         many: crate::xmem::map::copy_many,
+        sources: crate::xmem::map::sources,
     });
     ravana_graphics::resource::objects::set_allocators(
         ravana_graphics::resource::objects::Allocators {
