@@ -1,7 +1,8 @@
 //! Host ray-tracing structures: ranges cut and joined, instances given
 //! host structures, the formats the host builds from, structures ended by
 //! others over their bytes, and, on the card, levels built, updated,
-//! copied and refused.
+//! copied and refused, and built from the console's packed indices and
+//! quantised positions.
 
 use std::collections::BTreeMap;
 use std::sync::PoisonError;
@@ -14,8 +15,9 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use super::slabs::{give_range, scratch_size, take_range};
 use super::{
-    ALLOW_UPDATE, BOOK, COUNTS, Inputs, Job, NAMELESS, Refusal, Triangles, UPDATE, UPDATES, at,
-    bottom_of, formats, overlapping, record_copy, record_jobs, rewrite,
+    ALLOW_UPDATE, BOOK, COUNTS, Inputs, Job, NAMELESS, Refusal, Triangles, UNPACKED_INDICES,
+    UNPACKED_POSITIONS, UPDATE, UPDATES, at, bottom_of, overlapping, record_copy, record_jobs,
+    rewrite, shape_of,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -72,8 +74,8 @@ fn instances_name_host_structures() {
 
 /// The host builds from 16 and 32-bit indices or none, and from the
 /// position formats of DXR 1.1 with their components' bytes; the
-/// console's packed indices and quantised positions, and other formats,
-/// are refused.
+/// console's packed indices as 16-bit ones and its quantised positions of
+/// 8 bytes once unpacked; other formats are refused.
 #[test]
 fn formats_the_host_builds_from() {
     let triangles = |index_format, vertex_format| Triangles {
@@ -81,26 +83,24 @@ fn formats_the_host_builds_from() {
         vertex_format,
         ..Triangles::default()
     };
-    assert_eq!(
-        formats(&triangles(57, 6)).map(|f| (f.0.0, f.1, f.2, f.3)),
-        Ok((57, 2, 4, 12))
-    );
-    assert_eq!(
-        formats(&triangles(42, 10)).map(|f| (f.1, f.2, f.3)),
-        Ok((4, 2, 8))
-    );
-    assert_eq!(
-        formats(&triangles(0, 24)).map(|f| (f.0.0, f.1, f.2, f.3)),
-        Ok((0, 0, 4, 4))
-    );
-    assert_eq!(formats(&triangles(0, 49)).map(|f| (f.2, f.3)), Ok((1, 2)));
-    assert_eq!(formats(&triangles(53, 6)), Err(Refusal::PackedIndices));
-    assert_eq!(
-        formats(&triangles(57, 16)),
-        Err(Refusal::QuantisedPositions)
-    );
-    assert_eq!(formats(&triangles(41, 6)), Err(Refusal::Format));
-    assert_eq!(formats(&triangles(57, 2)), Err(Refusal::Format));
+    let read = |index_format, vertex_format| {
+        shape_of(&triangles(index_format, vertex_format)).map(|shape| {
+            let sizes = (shape.index_format.0, shape.index_bytes);
+            (
+                sizes,
+                (shape.component, shape.vertex_bytes),
+                (shape.packed, shape.quantised),
+            )
+        })
+    };
+    assert_eq!(read(57, 6), Ok(((57, 2), (4, 12), (false, false))));
+    assert_eq!(read(42, 10), Ok(((42, 4), (2, 8), (false, false))));
+    assert_eq!(read(0, 24), Ok(((0, 0), (4, 4), (false, false))));
+    assert_eq!(read(0, 49), Ok(((0, 0), (1, 2), (false, false))));
+    assert_eq!(read(53, 6), Ok(((57, 2), (4, 12), (true, false))));
+    assert_eq!(read(57, 16), Ok(((57, 2), (4, 8), (false, true))));
+    assert_eq!(read(41, 6), Err(Refusal::Format));
+    assert_eq!(read(57, 2), Err(Refusal::Format));
 }
 
 /// A structure whose bytes meet another's ends it: the one before it that
@@ -262,4 +262,66 @@ fn structures_are_built_on_the_card() {
     };
     record_jobs(host, &mut list, &[refused], false);
     assert_eq!(at(copied), None);
+}
+
+/// On the card: a bottom level of the console's packed indices and
+/// quantised positions is built from what the passes unpack, each counted.
+#[test]
+fn packed_geometries_are_built_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let packed: [u32; 11] = [
+        1,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        (1 << 7) | (2 << 14),
+        2 | (1 << 7) | (3 << 14),
+        1 << 16,
+        2 | (3 << 16),
+    ];
+    let floats = [0.0_f32, 0.0, 0.0].map(f32::to_bits);
+    let scale = [1.0_f32, 1.0, 1.0].map(f32::to_bits);
+    let mut quantised = floats.to_vec();
+    quantised.extend([2, scale[0], scale[1], scale[2], 0]);
+    quantised.extend([0, 0, 1 << 8, 0, 0, 1, 1 << 8, 1]);
+    let address = |words: &[u32]| u64::try_from(words.as_ptr().expose_provenance()).unwrap();
+    let triangles = Triangles {
+        flags: 1,
+        index_format: 53,
+        vertex_format: 16,
+        indices: 6,
+        vertices: 4,
+        index_buffer: address(&packed),
+        vertex_buffer: address(&quantised) + 32,
+        stride: 8,
+        ..Triangles::default()
+    };
+    let destination = 0x7E00_0030_0000_u64;
+    let indices = COUNTS[UNPACKED_INDICES].load(Ordering::Relaxed);
+    let positions = COUNTS[UNPACKED_POSITIONS].load(Ordering::Relaxed);
+    let mut list = HostList::fresh(host).unwrap();
+    let built = job(destination, 0, 0, Inputs::Bottom(vec![triangles]));
+    record_jobs(host, &mut list, &[built], false);
+    assert!(at(destination).is_some());
+    assert_eq!(
+        COUNTS[UNPACKED_INDICES].load(Ordering::Relaxed),
+        indices + 1
+    );
+    assert_eq!(
+        COUNTS[UNPACKED_POSITIONS].load(Ordering::Relaxed),
+        positions + 1
+    );
+    let sizes = sizes_on_the_card(host, list, &[destination]);
+    assert!(sizes[0] > 0, "{sizes:?}");
 }

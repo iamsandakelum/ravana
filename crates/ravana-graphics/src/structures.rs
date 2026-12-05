@@ -22,9 +22,12 @@
 //! copies or reads, and a top level those of the bottom levels it names,
 //! so no range is used again while anything may still read it.
 //!
-//! Geometries of boxes, in the console's packed index format or of its
-//! quantised positions are not built yet: their structure is not, counted.
+//! A geometry in the console's packed index format or of its quantised
+//! positions is unpacked on the card first into 16-bit indices or 32-bit
+//! float positions, which its build reads (`decode`). Geometries of boxes
+//! are not built: their structure is not, counted.
 
+mod decode;
 mod slabs;
 
 #[cfg(test)]
@@ -48,9 +51,12 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, D3D12_RAYTRACING_GEOMETRY_DESC,
     D3D12_RAYTRACING_GEOMETRY_DESC_0, D3D12_RAYTRACING_GEOMETRY_FLAGS,
     D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     ID3D12Device5, ID3D12GraphicsCommandList4,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN,
+};
 
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -69,12 +75,6 @@ const UPDATE: u32 = 0x20;
 /// The build flag that lets a structure take updates.
 const ALLOW_UPDATE: u32 = 0x1;
 
-/// The console's packed index format, which the host does not take.
-const PACKED_INDICES: u32 = 53;
-
-/// The console's quantised position format, which the host does not take.
-const QUANTISED_POSITIONS: u32 = 16;
-
 /// The bytes the upload memory gives a transform or an instance.
 const PIECE: u64 = 64;
 
@@ -84,6 +84,10 @@ const INSTANCE_FLAGS: u8 = 0x0F;
 
 /// What a list keeps alive.
 type Kept = Arc<dyn std::any::Any + Send + Sync>;
+
+/// The buffer a call's geometries unpack the console's bytes into, with
+/// each unpack and the card address it writes.
+type Unpacked = (Buffer, Vec<(decode::Unpack, u64)>);
 
 /// A bottom level's triangles as the title describes them, read at the
 /// call.
@@ -129,9 +133,10 @@ pub enum Refusal {
     Empty,
     /// Descriptions the title's memory did not give.
     Unreadable,
-    /// Indices in the console's packed format.
+    /// Indices in the console's packed format, with no pass to unpack them.
     PackedIndices,
-    /// Positions in the console's quantised format.
+    /// Positions in the console's quantised format, with no pass to unpack
+    /// them.
     QuantisedPositions,
     /// An index or vertex format the host does not build from.
     Format,
@@ -196,8 +201,9 @@ struct Structure {
 static BOOK: Mutex<BTreeMap<u64, Structure>> = Mutex::new(BTreeMap::new());
 
 /// Builds, updates, rehydrates, copies, instances naming no host
-/// structure, and calls on no list of Ravana's, since the start.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// structure, calls on no list of Ravana's, and geometries whose indices
+/// and whose positions were unpacked, since the start.
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Where [`COUNTS`] counts builds.
 const BUILDS: usize = 0;
@@ -216,6 +222,12 @@ const NAMELESS: usize = 4;
 
 /// Where it counts calls on no list of Ravana's.
 const NO_LIST: usize = 5;
+
+/// Where it counts geometries whose indices were unpacked.
+const UNPACKED_INDICES: usize = 6;
+
+/// Where it counts geometries whose positions were unpacked.
+const UNPACKED_POSITIONS: usize = 7;
 
 /// Structures not built since the start, in [`REFUSALS`]' order.
 static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
@@ -326,6 +338,8 @@ struct Ready {
     instances_at: u64,
     /// A top level's bottom levels, which its instances name.
     holds: Vec<Arc<Range>>,
+    /// The console's bytes its geometries unpack first, by geometry.
+    unpacks: Vec<(usize, decode::Unpack)>,
 }
 
 impl Ready {
@@ -376,7 +390,7 @@ fn record_jobs(host: &Host, list: &mut HostList, jobs: &[Job], rehydrate: bool) 
 }
 
 /// Records `jobs`, all of one level, on `list` of `host`, rehydrates when
-/// `rehydrate`.
+/// `rehydrate`: the console's bytes unpacked first, then the builds.
 fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool) {
     let (Some(device), Some(newest)) = (crate::rays::dxr_1_1(), list.newest().cloned()) else {
         return;
@@ -394,6 +408,7 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         }
     }
     let upload = uploaded(host, &mut ready);
+    let unpacked = unpacked(host, &mut ready);
     let placed: Vec<Placed> = ready
         .iter()
         .filter_map(|(job, made)| placed(host, device, job, made, rehydrate))
@@ -406,25 +421,20 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         for one in &placed {
             refuse(one.destination, Refusal::NoMemory);
         }
+        if let Some((buffer, _)) = unpacked {
+            slabs::scratch_back(buffer);
+        }
+        if let Some(upload) = upload {
+            factory::give_back(upload);
+        }
         return;
     };
-    let list4: &ID3D12GraphicsCommandList4 = &newest;
-    let wait = [crate::list::barrier::every_access()];
-    unsafe { list4.ResourceBarrier(&wait) };
-    let mut at = 0;
-    for one in &placed {
-        let description = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-            DestAccelerationStructureData: one.range.gpu(),
-            Inputs: one.inputs,
-            SourceAccelerationStructureData: one.from.as_ref().map_or(0, |from| from.gpu()),
-            ScratchAccelerationStructureData: scratch.gpu + at,
-        };
-        unsafe { list4.BuildRaytracingAccelerationStructure(&raw const description, None) };
-        at += one.scratch;
-    }
-    unsafe { list4.ResourceBarrier(&wait) };
+    built(host, &newest, &placed, (&scratch, unpacked.as_ref()));
     drop(ready);
     list.hold_until_reset(scratch, slabs::scratch_back);
+    if let Some((buffer, _)) = unpacked {
+        list.hold_until_reset(buffer, slabs::scratch_back);
+    }
     if let Some(upload) = upload {
         list.hold_pooled(upload);
     }
@@ -439,6 +449,91 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         }
         put(one.destination, one.structure());
     }
+}
+
+/// Records on `newest`, of `host`, the builds `placed` with `scratch`:
+/// first the console's bytes `unpacked` writes, then a wait for every
+/// unordered access, the builds, and another wait.
+fn built(
+    host: &Host,
+    newest: &ID3D12GraphicsCommandList4,
+    placed: &[Placed],
+    (scratch, unpacked): (&Buffer, Option<&Unpacked>),
+) {
+    let wait = crate::list::barrier::every_access();
+    match unpacked {
+        Some((buffer, unpacks)) => {
+            decode::record(host, newest, unpacks);
+            let readable = crate::draw::clamp::moved(
+                &buffer.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+            let before = [crate::list::barrier::every_access(), readable];
+            unsafe { newest.ResourceBarrier(&before) };
+        }
+        None => unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) },
+    }
+    let mut at = 0;
+    for one in placed {
+        let description = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: one.range.gpu(),
+            Inputs: one.inputs,
+            SourceAccelerationStructureData: one.from.as_ref().map_or(0, |from| from.gpu()),
+            ScratchAccelerationStructureData: scratch.gpu + at,
+        };
+        unsafe { newest.BuildRaytracingAccelerationStructure(&raw const description, None) };
+        at += one.scratch;
+    }
+    unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
+}
+
+/// The buffer of the card's own memory `ready`'s geometries unpack the
+/// console's bytes into on `host`, each geometry reading its own from it,
+/// with each unpack and where it writes; none when none unpacks, or with
+/// the jobs that unpack refused when none could be had.
+fn unpacked(host: &Host, ready: &mut Vec<(&Job, Ready)>) -> Option<Unpacked> {
+    let bytes: u64 = ready
+        .iter()
+        .flat_map(|(_, made)| &made.unpacks)
+        .map(|(_, unpack)| unpack.bytes())
+        .sum();
+    if bytes == 0 {
+        return None;
+    }
+    let Some(buffer) = slabs::scratch(host, bytes) else {
+        ready.retain(|(job, made)| {
+            let kept = made.unpacks.is_empty();
+            if !kept {
+                refuse(job.destination, Refusal::NoMemory);
+            }
+            kept
+        });
+        return None;
+    };
+    let mut at = 0;
+    let mut unpacks = Vec::new();
+    for (_, made) in ready.iter_mut() {
+        for (place, unpack) in &made.unpacks {
+            let into = buffer.gpu + at;
+            if let Some(geometry) = made.geometries.get_mut(*place) {
+                if unpack.positions {
+                    geometry.Anonymous.Triangles.VertexBuffer.StartAddress = into;
+                } else {
+                    geometry.Anonymous.Triangles.IndexBuffer = into;
+                }
+            }
+            let counted = if unpack.positions {
+                UNPACKED_POSITIONS
+            } else {
+                UNPACKED_INDICES
+            };
+            COUNTS[counted].fetch_add(1, Ordering::Relaxed);
+            unpacks.push((*unpack, into));
+            at += unpack.bytes();
+        }
+    }
+    Some((buffer, unpacks))
 }
 
 /// The upload memory of `ready`'s transforms and instances on `host`,
@@ -603,7 +698,10 @@ fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, 
                 return Err(Refusal::Empty);
             }
             for (place, triangles) in geometries.iter().enumerate() {
-                made.geometries.push(geometry(host, list, triangles)?);
+                let (described, unpacks) = geometry(host, list, triangles)?;
+                made.geometries.push(described);
+                made.unpacks
+                    .extend(unpacks.into_iter().flatten().map(|unpack| (place, unpack)));
                 if let Some(bytes) = triangles.transform {
                     made.transforms.push((place, bytes));
                 }
@@ -685,43 +783,79 @@ pub const fn vertex_format(format: u32) -> Option<(u64, u64)> {
 
 /// The host's description of `triangles`, its vertices and indices read
 /// through their copies on the card on `list` of `host`, asked to be
-/// brought up to date at submission; its transform is set once the upload
-/// memory is cut.
+/// brought up to date at submission, with the console's bytes it unpacks
+/// first, its indices and its positions, whose addresses it is given once
+/// the buffer they are unpacked into is cut, as its transform is once the
+/// upload memory is.
 fn geometry(
     host: &Host,
     list: &mut HostList,
     triangles: &Triangles,
-) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Refusal> {
-    let (index_format, index_bytes, component, vertex_bytes) = formats(triangles)?;
-    let indices = if index_bytes == 0 {
+) -> Result<(D3D12_RAYTRACING_GEOMETRY_DESC, [Option<decode::Unpack>; 2]), Refusal> {
+    let shape = shape(host, triangles)?;
+    let indices = if shape.index_bytes == 0 {
         0
     } else {
         triangles.indices / 3 * 3
     };
-    let vertices = if index_bytes != 0 && indices == 0 {
+    let vertices = if shape.index_bytes != 0 && indices == 0 {
         0
     } else {
         triangles.vertices
     };
-    if index_bytes != 0 && indices > 0 && vertices == 0 {
+    if shape.index_bytes != 0 && indices > 0 && vertices == 0 {
         return Err(Refusal::Format);
     }
-    if vertices > 0 && !triangles.stride.is_multiple_of(component) {
+    if vertices > 0 && !triangles.stride.is_multiple_of(shape.component) {
         return Err(Refusal::Alignment);
     }
-    let vertex_gpu = if vertices == 0 {
-        0
+    let (vertex_gpu, positions) = if vertices == 0 {
+        (0, None)
+    } else if shape.quantised {
+        let head = triangles
+            .vertex_buffer
+            .checked_sub(decode::HEAD)
+            .ok_or(Refusal::Unreadable)?;
+        let len = decode::HEAD + u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
+        let at = found(host, list, head, len, 4)?;
+        let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
+        (0, Some(decode::Unpack::positions(at, vertices, stride)))
     } else {
-        let len = u64::from(vertices - 1) * triangles.stride + vertex_bytes;
-        found(host, list, triangles.vertex_buffer, len, component)?
+        let len = u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
+        let at = found(host, list, triangles.vertex_buffer, len, shape.component)?;
+        (at, None)
     };
-    let index_gpu = if indices == 0 {
-        0
+    let (index_gpu, packed) = if indices == 0 {
+        (0, None)
+    } else if shape.packed {
+        let len = decode::packed_len(triangles.index_buffer).ok_or(Refusal::Unreadable)?;
+        let at = found(host, list, triangles.index_buffer, len, 4)?;
+        (
+            0,
+            Some(decode::Unpack::indices(at, indices / 3, triangles.swap)),
+        )
     } else {
-        let len = u64::from(indices) * index_bytes;
-        found(host, list, triangles.index_buffer, len, index_bytes)?
+        let len = u64::from(indices) * shape.index_bytes;
+        let at = found(host, list, triangles.index_buffer, len, shape.index_bytes)?;
+        (at, None)
     };
-    Ok(D3D12_RAYTRACING_GEOMETRY_DESC {
+    let unpacks = [packed, positions];
+    if unpacks
+        .iter()
+        .flatten()
+        .any(|unpack| unpack.groups().is_none())
+    {
+        return Err(Refusal::Format);
+    }
+    let (vertex_format, stride) = if shape.quantised {
+        (DXGI_FORMAT_R32G32B32_FLOAT, 12)
+    } else {
+        (
+            DXGI_FORMAT(triangles.vertex_format.cast_signed()),
+            triangles.stride,
+        )
+    };
+    let described = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
         Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS((triangles.flags & 3).cast_signed()),
         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
@@ -730,36 +864,81 @@ fn geometry(
                 IndexFormat: if indices == 0 {
                     DXGI_FORMAT_UNKNOWN
                 } else {
-                    index_format
+                    shape.index_format
                 },
-                VertexFormat: DXGI_FORMAT(triangles.vertex_format.cast_signed()),
+                VertexFormat: vertex_format,
                 IndexCount: indices,
                 VertexCount: vertices,
                 IndexBuffer: index_gpu,
                 VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
                     StartAddress: vertex_gpu,
-                    StrideInBytes: triangles.stride,
+                    StrideInBytes: stride,
                 },
             },
         },
-    })
+    };
+    Ok((described, unpacks))
 }
 
-/// The host index format of `triangles` and its bytes, and the bytes of a
-/// component of its vertices and of a vertex; refused for the console's
-/// packed indices and quantised positions and for formats the host does
-/// not build from.
-fn formats(triangles: &Triangles) -> Result<(DXGI_FORMAT, u64, u64, u64), Refusal> {
-    if triangles.index_format == PACKED_INDICES {
+/// How the host reads a geometry's indices and vertices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    /// The host's index format.
+    index_format: DXGI_FORMAT,
+    /// The bytes of an index the console wrote, 0 for none.
+    index_bytes: u64,
+    /// The bytes of a component of a vertex the console wrote, which its
+    /// place and stride are multiples of.
+    component: u64,
+    /// The bytes of a vertex the console wrote.
+    vertex_bytes: u64,
+    /// Whether its indices are the console's packed ones, unpacked first.
+    packed: bool,
+    /// Whether its positions are the console's quantised ones, unpacked
+    /// first.
+    quantised: bool,
+}
+
+/// How the host reads the indices and vertices of `triangles` on `host`,
+/// as [`shape_of`] tells, refused where they are the console's packed
+/// indices or quantised positions and the passes that unpack them cannot
+/// be had.
+fn shape(host: &Host, triangles: &Triangles) -> Result<Shape, Refusal> {
+    let shape = shape_of(triangles)?;
+    if shape.packed && !decode::ready(host) {
         return Err(Refusal::PackedIndices);
     }
-    if triangles.vertex_format == QUANTISED_POSITIONS {
+    if shape.quantised && !decode::ready(host) {
         return Err(Refusal::QuantisedPositions);
     }
-    let (index, index_bytes) = index_format(triangles.index_format).ok_or(Refusal::Format)?;
-    let (component, vertex_bytes) =
-        vertex_format(triangles.vertex_format).ok_or(Refusal::Format)?;
-    Ok((index, index_bytes, component, vertex_bytes))
+    Ok(shape)
+}
+
+/// How the host reads the indices and vertices of `triangles`: 16 or
+/// 32-bit indices or none, and the position formats of DXR 1.1, as they
+/// are; the console's packed indices as 16-bit ones and its quantised
+/// positions as three floats once unpacked; other formats refused.
+fn shape_of(triangles: &Triangles) -> Result<Shape, Refusal> {
+    let packed = triangles.index_format == decode::PACKED_INDICES;
+    let quantised = triangles.vertex_format == decode::QUANTISED_POSITIONS;
+    let (index_format, index_bytes) = if packed {
+        (DXGI_FORMAT_R16_UINT, 2)
+    } else {
+        index_format(triangles.index_format).ok_or(Refusal::Format)?
+    };
+    let (component, vertex_bytes) = if quantised {
+        (4, decode::QUANTISED_BYTES)
+    } else {
+        vertex_format(triangles.vertex_format).ok_or(Refusal::Format)?
+    };
+    Ok(Shape {
+        index_format,
+        index_bytes,
+        component,
+        vertex_bytes,
+        packed,
+        quantised,
+    })
 }
 
 /// The card address of `len` bytes of title memory at `address` in the copy
@@ -895,8 +1074,9 @@ pub fn overlapping<T>(
 
 /// Tells, on the meter's longer lines, the builds, updates, rehydrates and
 /// copies recorded since the start, the instances naming no host
-/// structure, the calls on no list of Ravana's, the structures not built
-/// by why, those in the book, and the buffers they lie in.
+/// structure, the calls on no list of Ravana's, the geometries whose
+/// indices or positions were unpacked, the structures not built by why,
+/// those in the book, and the buffers they lie in.
 fn speak(_frames: u64, long: bool) {
     if !long {
         return;
@@ -915,6 +1095,8 @@ fn speak(_frames: u64, long: bool) {
         copies = counts[COPIES],
         instances_nameless = counts[NAMELESS],
         no_list = counts[NO_LIST],
+        unpacked_indices = counts[UNPACKED_INDICES],
+        unpacked_positions = counts[UNPACKED_POSITIONS],
         refused_boxes = refused[0],
         refused_empty = refused[1],
         refused_unreadable = refused[2],
