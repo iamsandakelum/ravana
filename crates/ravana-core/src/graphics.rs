@@ -729,7 +729,7 @@ mod tests {
     /// its key, in any case and with spaces around it, and what is not one
     /// refuses the file with the values named.
     #[test]
-    fn reads_upscaling() {
+    fn upscaling_keys_parse() {
         let read = |text: &str| toml::from_str::<Graphics>(text);
         let graphics = read("upscaling = \"auto\"\n").unwrap();
         assert_eq!(graphics.upscaling, Upscaling::Game);
