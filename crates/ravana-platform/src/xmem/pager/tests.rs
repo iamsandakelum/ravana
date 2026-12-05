@@ -8,6 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use ravana_sys::vm::{self, Placement};
 
 use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
+use super::budget::{CATEGORIES, from_card, lower_to};
 use super::{BREACHES, GAME, Locked, ResourceMap, Title, estimate, map_chunks, unmap_chunks};
 
 /// One test at a time: the counts are the process's.
@@ -59,6 +60,7 @@ impl Setup {
             budget: counters + 16,
             starved: counters + 24,
             peak: counters + 32,
+            categories: counters + 64,
         };
         unsafe { std::ptr::with_exposed_provenance_mut::<u64>(title.budget).write(budget) };
         Self {
@@ -267,4 +269,48 @@ fn estimates_and_runs() {
     assert_eq!(first_fit(u16::MAX, 1), None);
     assert_eq!(slot_bits(2, 3), 0b11100);
     assert_eq!(slot_bits(0, 16), u16::MAX);
+}
+
+/// The game's budgets lowered to 4428 MiB from 6236: the pool's to the ask
+/// on 64 KiB, each category's in the same ratio on 64 KiB; an ask at or
+/// above the game's, or under a page, changes nothing.
+#[test]
+fn budgets_are_lowered_in_ratio() {
+    let setup = Setup::new(1, 64 << 20);
+    let title = setup.title;
+    let mib = |count: u64| count << 20;
+    let categories = [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0].map(mib);
+    let write = |at: usize, value: u64| unsafe {
+        std::ptr::with_exposed_provenance_mut::<u64>(at).write(value);
+    };
+    write(title.budget, mib(6236));
+    for (index, &budget) in categories.iter().enumerate() {
+        write(title.categories + 8 * index, budget);
+    }
+    assert!(lower_to(&title, mib(6236)).is_none());
+    assert!(lower_to(&title, mib(7000)).is_none());
+    assert!(lower_to(&title, 0x8000).is_none());
+    assert_eq!(word(title.budget), mib(6236));
+    let lowered = lower_to(&title, mib(4428) + 0x1234).unwrap();
+    assert_eq!(word(title.budget), mib(4428));
+    assert_eq!(lowered.len(), CATEGORIES);
+    for (index, &old) in categories.iter().enumerate() {
+        let new = word(title.categories + 8 * index);
+        let ratio = u128::from(old) * u128::from(mib(4428)) / u128::from(mib(6236));
+        assert_eq!(new, u64::try_from(ratio).unwrap() & !0xFFFF);
+        assert_eq!(lowered[index], [old, new]);
+    }
+}
+
+/// A card with less memory than the console gives the pool their ratio on
+/// 64 KiB; one with as much or more keeps the game's.
+#[test]
+fn the_card_gives_its_ratio() {
+    let gib = |count: u64| count << 30;
+    assert_eq!(from_card(gib(6), gib(5), gib(10)), Some(gib(3)));
+    assert_eq!(from_card(gib(6), gib(10), gib(10)), None);
+    assert_eq!(from_card(gib(6), gib(12), gib(10)), None);
+    let budget = from_card(6236 << 20, 7270 << 20, gib(10)).unwrap();
+    assert_eq!(budget & 0xFFFF, 0);
+    assert!(budget > 4400 << 20 && budget < 4440 << 20);
 }

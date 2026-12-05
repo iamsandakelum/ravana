@@ -30,6 +30,9 @@
 //! small page is refused while the count stands at the budget. The peak is
 //! kept.
 //!
+//! The pool's budget is lowered when the card has less memory than the
+//! console the game sized it for.
+//!
 //! A storage read still writing a block or an emptied small page keeps it
 //! from the free ones until it is done, as the pager's count of a block's
 //! users does. Every hand-out comes from free space, so no two overlap;
@@ -46,6 +49,7 @@ use super::virt;
 
 mod arena;
 mod buddy;
+mod budget;
 
 #[cfg(test)]
 mod tests;
@@ -84,6 +88,8 @@ pub struct Title {
     pub starved: usize,
     /// The highest the bytes in use stood, eight bytes.
     pub peak: usize,
+    /// The ten category budgets, eight bytes each, set with the pool's.
+    pub categories: usize,
 }
 
 /// The game's lock and counters, from [`install`].
@@ -336,10 +342,14 @@ pub fn reserve(len: usize) -> Option<usize> {
 }
 
 /// The arena `[base, base + len)` was reserved in the place of the pager's
-/// windows: hand-outs come from it from now on.
+/// windows: hand-outs come from it from now on, under a pool budget lowered
+/// for the card when it has less memory than the console.
 pub fn open(base: usize, len: usize) {
     let pages = len / arena::PAGE;
     *arena() = Some(Arena::new(base, pages, GAME));
+    if let Some(title) = TITLE.get() {
+        budget::lower(title);
+    }
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         ravana_graphics::output::meter::add_speaker(speak);
     }

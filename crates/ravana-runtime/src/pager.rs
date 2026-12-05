@@ -287,6 +287,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) -> Result<(), String> {
         budget: base + sites.budget,
         starved: base + sites.starved,
         peak: base + sites.peak,
+        categories: base + sites.categories,
     });
     let hooks = [
         init as *const () as usize,
