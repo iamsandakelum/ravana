@@ -2,17 +2,19 @@
 //! the choice of 3.8.4 made with the rate frames are shown at, again
 //! whenever that rate or the display changes, and each choice said under
 //! target `d3d12` with what it comes to and, where frames judder, why.
-//! Where frames go out at once, the measure of 3.8.3 reads the swap
-//! chain's statistics from the 30th present for 90 intervals; where the
-//! display keeps its fixed refresh, its variable refresh is off in the
-//! card's own settings, frames wait for the refresh from then on, and what
-//! to turn on is said once.
+//! Where frames go out at once, the driver is asked at the 30th present
+//! whether variable refresh is on for the display, NVIDIA's through its
+//! driver interface; where none answers, the measure of 3.8.3 reads the
+//! swap chain's statistics from then on for 90 intervals. Where the driver
+//! says it is off, or the display keeps its fixed refresh, its variable
+//! refresh is off in the card's own settings, frames wait for the refresh
+//! from then on, and what to turn on is said once.
 
 use std::sync::OnceLock;
 
 use ravana_core::display::Vrr;
 use ravana_core::refresh::{self, Choice, Measured, Screen};
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, IDXGISwapChain3};
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
@@ -20,6 +22,13 @@ use super::display::Display;
 
 /// The variable refresh asked for.
 static VRR: Text = Text::new("RAVANA_VRR");
+
+/// Whether the driver is asked before the measure: `RAVANA_VRR_DRIVER`, on
+/// unless 0, which leaves the measure alone to judge.
+static VRR_DRIVER: Flag = Flag::new("RAVANA_VRR_DRIVER", Rule::OnUnlessZero);
+
+/// NVIDIA's PCI vendor id.
+const NVIDIA: u32 = 0x10DE;
 
 /// Presents at once before the measure reads statistics.
 const MEASURE_FROM: u32 = 30;
@@ -194,6 +203,15 @@ impl Refresh {
         if self.measure.presents < MEASURE_FROM {
             return None;
         }
+        if self.measure.presents == MEASURE_FROM
+            && let Some(verdict) = by_driver(driver(made.vendor, &made.device))
+        {
+            self.measure.judged = true;
+            if verdict == Measured::InUse {
+                return None;
+            }
+            return Some(self.turned_off(rate, None));
+        }
         let mut statistics = DXGI_FRAME_STATISTICS::default();
         if unsafe { chain.GetFrameStatistics(&raw mut statistics) }.is_ok() {
             self.measure
@@ -211,24 +229,57 @@ impl Refresh {
             tracing::info!(target: "d3d12", median_ms = format_args!("{middle:.2}"), "variable refresh follows the frames on {}", made.name);
             return None;
         }
+        Some(self.turned_off(rate, Some(middle)))
+    }
+
+    /// Takes the display's variable refresh as off in the card's own
+    /// settings, the measure's median `middle` in milliseconds when it
+    /// measured: what to turn on is said once, and the choice made again
+    /// without it, for frames at `rate` a second, is kept and given back.
+    fn turned_off(&mut self, rate: f64, middle: Option<f64>) -> Choice {
+        let Some(made) = self.made.as_mut() else {
+            return Choice::Uneven;
+        };
         let advice = refresh::advice(made.vendor);
-        tracing::warn!(target: "d3d12", advice = advice.short, median_ms = format_args!("{middle:.2}"), "vrr: not in use; {} has variable refresh but it is off: {}", made.name, advice.full);
+        let median = middle.map_or_else(String::new, |middle| format!("{middle:.2}"));
+        tracing::warn!(target: "d3d12", advice = advice.short, median_ms = median, "vrr: not in use; {} has variable refresh but it is off: {}", made.name, advice.full);
         self.off = true;
         let screen = Screen {
             refresh: made.refresh,
             range: made.range,
             possible: false,
         };
-        let choice = refresh::choose(self.setting, Some(rate), screen);
-        if let Some(made) = self.made.as_mut() {
-            made.choice = choice;
-        }
-        Some(choice)
+        made.choice = refresh::choose(self.setting, Some(rate), screen);
+        made.choice
+    }
+}
+
+/// What the driver of a card of PCI vendor `vendor` says of variable
+/// refresh for the display Windows names `device`: whether it is on, as
+/// NVIDIA's driver interface answers, said with all it answered; none for
+/// other makers, where it does not answer, or with `RAVANA_VRR_DRIVER` at 0.
+fn driver(vendor: u32, device: &str) -> Option<bool> {
+    if !VRR_DRIVER.on() || vendor != NVIDIA {
+        return None;
+    }
+    let answer = ravana_sys::nvapi::vrr(device)?;
+    tracing::info!(target: "d3d12", enabled = answer.enabled(), possible = answer.possible(), requested = answer.requested(), indicator = answer.indicator(), in_vrr_mode = answer.in_vrr_mode(), "NVIDIA's driver answers whether variable refresh is on for {device}");
+    Some(answer.enabled())
+}
+
+/// Spec 15 3.8.3's verdict from a driver's `answer`: on, the refresh
+/// follows the frames with no measure; off, it does not; no answer, none,
+/// and the measure judges.
+const fn by_driver(answer: Option<bool>) -> Option<Measured> {
+    match answer {
+        Some(true) => Some(Measured::InUse),
+        Some(false) => Some(Measured::NotInUse),
+        None => None,
     }
 }
 
 /// The performance counter's ticks a second.
-fn ticks_a_second() -> i64 {
+pub(super) fn ticks_a_second() -> i64 {
     let mut frequency = 0_i64;
     if unsafe { QueryPerformanceFrequency(&raw mut frequency) }.is_err() {
         return 0;
@@ -244,7 +295,7 @@ fn ticks_a_second() -> i64 {
     clippy::cast_precision_loss,
     reason = "the ticks between two refreshes and a second's ticks are far below 2^52"
 )]
-fn intervals(statistics: &[(u32, i64)], frequency: i64) -> Vec<f64> {
+pub(super) fn intervals(statistics: &[(u32, i64)], frequency: i64) -> Vec<f64> {
     if frequency <= 0 {
         return Vec::new();
     }
@@ -409,7 +460,7 @@ mod tests {
     use ravana_core::display::Vrr;
     use ravana_core::refresh::Choice;
 
-    use super::{Display, Ways, intervals, read, said};
+    use super::{Display, Measured, Ways, by_driver, intervals, read, said};
 
     /// Frames free to go out at once, straight to the display.
     const WAYS: Ways = Ways {
@@ -521,5 +572,15 @@ mod tests {
             off.message,
             "vrr: off; variable refresh is off for built-in panel in the card's own settings"
         );
+    }
+
+    /// Case 90 of spec 15: a driver answering on needs no measure, one
+    /// answering off turns variable refresh off, and no answer leaves the
+    /// measure to judge.
+    #[test]
+    fn drivers_judge_first() {
+        assert_eq!(by_driver(Some(true)), Some(Measured::InUse));
+        assert_eq!(by_driver(Some(false)), Some(Measured::NotInUse));
+        assert_eq!(by_driver(None), None);
     }
 }

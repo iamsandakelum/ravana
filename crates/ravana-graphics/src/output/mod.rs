@@ -37,3 +37,6 @@ mod draw_tests;
 
 #[cfg(test)]
 mod present_tests;
+
+#[cfg(test)]
+mod display_check;
