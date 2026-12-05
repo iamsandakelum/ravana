@@ -180,7 +180,7 @@ fn start_events() -> [Event; 6] {
         event(
             2_707,
             Level::INFO,
-            "host",
+            "d3d12",
             "presented through: direct scanout",
             &[
                 ("display", "ASUS ROG Strix G16 display"),
@@ -727,6 +727,146 @@ fn phases_move_forward() {
         at(42.0),
     );
     assert_eq!(model.phase, Phase::Closed);
+}
+
+/// Spec 15's start lines read as rows: what upscales as the line says it,
+/// and an upscaler or frame generation asked for that does not run as a
+/// warning naming whose it is and why.
+#[test]
+fn start_lines_read_as_rows() {
+    let mut model = Model::new(header(), None);
+    model.happened(Step::Started, at(0.0));
+    let why = [("kind", "AMD FSR"), ("reason", "not in this build yet")];
+    model.event(
+        &event(
+            10,
+            Level::INFO,
+            "d3d12",
+            "upscaling: the game's own upscaler, as the console",
+            &[],
+        ),
+        at(0.5),
+    );
+    model.event(
+        &event(
+            20,
+            Level::WARN,
+            "d3d12",
+            "upscaling: refused; asked fsr-quality: not in this build yet",
+            &why,
+        ),
+        at(0.5),
+    );
+    model.event(
+        &event(
+            30,
+            Level::WARN,
+            "d3d12",
+            "frame generation: runs off; asked fsr-2x: not in this build yet",
+            &why,
+        ),
+        at(0.5),
+    );
+    let rows: Vec<(Mark, &str)> = model
+        .feed
+        .rows()
+        .rev()
+        .take(3)
+        .map(|row| (row.mark, row.text.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                Mark::Warning,
+                "AMD FSR frame generation runs off: not in this build yet"
+            ),
+            (
+                Mark::Warning,
+                "AMD FSR can't run, the game's own upscales: not in this build yet"
+            ),
+            (Mark::Info, "the game's own upscaler, as the console"),
+        ]
+    );
+    assert_eq!(model.warnings, 2);
+}
+
+/// Spec 15's variable refresh lines read as rows: whole refreshes with
+/// how many, the variable refresh pacing frames, frames juddering with
+/// the frame rate's multiple to set, and with DisplayPort to use where
+/// the display's variable refresh over HDMI needs an AMD card.
+#[test]
+fn variable_refresh_reads_as_rows() {
+    let mut model = Model::new(header(), None);
+    model.happened(Step::Started, at(0.0));
+    for (ms, level, message, fields) in [
+        (
+            10,
+            Level::INFO,
+            "vrr: not needed; 8 refreshes a frame at 240 Hz and 30 frames a second",
+            [("times", "8"), ("rate", "30"), ("hdmi", "false")],
+        ),
+        (
+            20,
+            Level::INFO,
+            "vrr: on (range 48 to 100 Hz); 30 frames a second, each shown twice",
+            [("times", "2"), ("rate", "30"), ("hdmi", "false")],
+        ),
+        (
+            30,
+            Level::WARN,
+            "vrr: off; built-in panel has no variable refresh",
+            [("times", "0"), ("rate", "40"), ("hdmi", "false")],
+        ),
+        (
+            40,
+            Level::WARN,
+            "vrr: off; only AMD's cards take this display's variable refresh over HDMI",
+            [("times", "0"), ("rate", "30"), ("hdmi", "true")],
+        ),
+        (
+            50,
+            Level::WARN,
+            "vrr: not in use; built-in panel has variable refresh but it is off: turn on G-SYNC for this display",
+            [
+                ("advice", "turn on G-SYNC in the NVIDIA app"),
+                ("median_ms", "4.17"),
+                ("hdmi", "false"),
+            ],
+        ),
+    ] {
+        model.event(&event(ms, level, "d3d12", message, &fields), at(0.5));
+    }
+    let rows: Vec<(Mark, &str)> = model
+        .feed
+        .rows()
+        .rev()
+        .take(5)
+        .map(|row| (row.mark, row.text.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                Mark::Warning,
+                "variable refresh off: turn on G-SYNC in the NVIDIA app"
+            ),
+            (
+                Mark::Warning,
+                "variable refresh over HDMI needs an AMD card: use DisplayPort"
+            ),
+            (
+                Mark::Warning,
+                "frames judder: use a multiple of 40 Hz or turn on variable refresh"
+            ),
+            (Mark::Info, "variable refresh paces every frame"),
+            (
+                Mark::Info,
+                "each frame shows for 8 refreshes: nothing to set"
+            ),
+        ]
+    );
+    assert_eq!(model.warnings, 3);
 }
 
 /// Warnings the catalogue does not know are counted on one row per area,

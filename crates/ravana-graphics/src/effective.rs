@@ -1,0 +1,350 @@
+//! What runs of the ray tracing, upscaling and frame generation asked for,
+//! spec 15 3.1.6: read once from the variables the launcher gives the
+//! game, the one answer every reader takes. A value this build has no way
+//! of running runs as the build does, with the reason, and the start lines
+//! under target `d3d12` say so once.
+
+use std::fmt;
+use std::str::FromStr;
+use std::sync::OnceLock;
+
+use ravana_core::graphics::{FrameGeneration, FrameKind, RayTracing, Upscaling};
+use ravana_core::switches::Text;
+
+/// Why a value runs other than as asked while this build has no way of
+/// running it.
+pub const NOT_BUILT: &str = "not in this build yet";
+
+/// The ray tracing asked for.
+static RAY_TRACING: Text = Text::new("RAVANA_RAY_TRACING");
+
+/// The upscaling asked for.
+static UPSCALING: Text = Text::new("RAVANA_UPSCALING");
+
+/// The frame generation asked for.
+static FRAME_GENERATION: Text = Text::new("RAVANA_FRAME_GENERATION");
+
+/// What runs, once read.
+static EFFECTIVE: OnceLock<Effective> = OnceLock::new();
+
+/// A setting as asked for and as it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome<T> {
+    /// What the settings asked for.
+    pub asked: T,
+    /// What runs.
+    pub runs: T,
+    /// Why what runs is not what was asked for; none when it is.
+    pub why: Option<&'static str>,
+}
+
+impl<T: Copy> Outcome<T> {
+    /// `asked`, running as asked.
+    const fn as_asked(asked: T) -> Self {
+        Self {
+            asked,
+            runs: asked,
+            why: None,
+        }
+    }
+
+    /// `asked`, `runs` running in its place for `why`.
+    const fn instead(asked: T, runs: T, why: &'static str) -> Self {
+        Self {
+            asked,
+            runs,
+            why: Some(why),
+        }
+    }
+}
+
+/// What runs of the three settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Effective {
+    /// How the game's rays are traced.
+    pub ray_tracing: Outcome<RayTracing>,
+    /// What brings the picture to the output's size.
+    pub upscaling: Outcome<Upscaling>,
+    /// The frames made between the game's own.
+    pub frame_generation: Outcome<FrameGeneration>,
+}
+
+impl Effective {
+    /// What this build runs of `ray_tracing`, `upscaling` and
+    /// `frame_generation` asked for, one arm a setting.
+    pub const fn of(
+        ray_tracing: RayTracing,
+        upscaling: Upscaling,
+        frame_generation: FrameGeneration,
+    ) -> Self {
+        Self {
+            ray_tracing: rays(ray_tracing),
+            upscaling: upscaler(upscaling),
+            frame_generation: frames(frame_generation),
+        }
+    }
+}
+
+/// Ray tracing's arm: the game's own tracing on the shader cores, as this
+/// build has always run it, whatever mode was asked for.
+const fn rays(asked: RayTracing) -> Outcome<RayTracing> {
+    match asked {
+        RayTracing::Software => Outcome::as_asked(asked),
+        RayTracing::Off | RayTracing::Hardware => {
+            Outcome::instead(asked, RayTracing::Software, NOT_BUILT)
+        }
+    }
+}
+
+/// Upscaling's arm: the game's own upscaler, DLSS and FSR not running yet.
+const fn upscaler(asked: Upscaling) -> Outcome<Upscaling> {
+    match asked {
+        Upscaling::Game => Outcome::as_asked(asked),
+        Upscaling::Dlss(_) | Upscaling::Fsr(_) => {
+            Outcome::instead(asked, Upscaling::Game, NOT_BUILT)
+        }
+    }
+}
+
+/// Frame generation's arm: none made yet.
+const fn frames(asked: FrameGeneration) -> Outcome<FrameGeneration> {
+    match asked {
+        FrameGeneration::Off => Outcome::as_asked(asked),
+        FrameGeneration::Dlss2x
+        | FrameGeneration::Dlss3x
+        | FrameGeneration::Dlss4x
+        | FrameGeneration::Dlss5x
+        | FrameGeneration::Dlss6x
+        | FrameGeneration::DlssDynamic
+        | FrameGeneration::Fsr2x => Outcome::instead(asked, FrameGeneration::Off, NOT_BUILT),
+    }
+}
+
+/// What runs, read from the game's environment the first time it is asked
+/// for, so nothing reads the variables a second time.
+pub fn effective() -> &'static Effective {
+    EFFECTIVE.get_or_init(|| {
+        Effective::of(
+            read(RAY_TRACING.name(), RAY_TRACING.get()),
+            read(UPSCALING.name(), UPSCALING.get()),
+            read(FRAME_GENERATION.name(), FRAME_GENERATION.get()),
+        )
+    })
+}
+
+/// The setting the variable `name` holding `text` asks for: its default
+/// when unset, and when the text does not read, which is said.
+fn read<T>(name: &str, text: Option<&str>) -> T
+where
+    T: FromStr<Err = String> + Default + fmt::Display,
+{
+    let Some(text) = text else {
+        return T::default();
+    };
+    text.parse().unwrap_or_else(|why| {
+        let taken = T::default();
+        tracing::warn!(target: "d3d12", "{name} does not read, so {taken} is asked for: {why}");
+        taken
+    })
+}
+
+/// A start line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Line {
+    /// Whether it warns: what runs is not what was asked for.
+    warns: bool,
+    /// The message.
+    message: String,
+    /// Whose upscaler or frame generation was asked for, `DLSS` or `AMD FSR`,
+    /// for the run's panel; none when the line names neither.
+    kind: Option<&'static str>,
+    /// Why what runs is not what was asked for, for the run's panel.
+    reason: Option<&'static str>,
+}
+
+impl Line {
+    /// A line that tells what runs as asked.
+    fn tells(message: impl Into<String>) -> Self {
+        Self {
+            warns: false,
+            message: message.into(),
+            kind: None,
+            reason: None,
+        }
+    }
+
+    /// A line that warns with `message` that `kind`'s way runs other than
+    /// as asked for `reason`.
+    fn warns(message: String, kind: Option<&'static str>, reason: &'static str) -> Self {
+        Self {
+            warns: true,
+            message,
+            kind,
+            reason: Some(reason),
+        }
+    }
+}
+
+/// Whose upscaler `upscaling` is: none for the game's own.
+const fn upscaler_kind(upscaling: Upscaling) -> Option<&'static str> {
+    match upscaling {
+        Upscaling::Game => None,
+        Upscaling::Dlss(_) => Some("DLSS"),
+        Upscaling::Fsr(_) => Some("AMD FSR"),
+    }
+}
+
+/// Whose frame generation `frames` is: none when off.
+const fn frames_kind(frames: FrameGeneration) -> Option<&'static str> {
+    match frames.kind() {
+        None => None,
+        Some(FrameKind::Dlss) => Some("DLSS"),
+        Some(FrameKind::Fsr) => Some("AMD FSR"),
+    }
+}
+
+/// The lines `effective` gives at start, spec 15 3.1.6: upscaling's
+/// always, frame generation's when frames were asked for, and none for ray
+/// tracing while every mode runs as this build always has.
+fn lines(effective: &Effective) -> Vec<Line> {
+    let upscaling = effective.upscaling;
+    let mut lines = vec![match upscaling.why {
+        None => Line::tells("upscaling: the game's own upscaler, as the console"),
+        Some(why) => Line::warns(
+            format!("upscaling: refused; asked {}: {why}", upscaling.asked.key()),
+            upscaler_kind(upscaling.asked),
+            why,
+        ),
+    }];
+    let frames = effective.frame_generation;
+    if let Some(why) = frames.why {
+        lines.push(Line::warns(
+            format!(
+                "frame generation: runs off; asked {}: {why}",
+                frames.asked.key()
+            ),
+            frames_kind(frames.asked),
+            why,
+        ));
+    }
+    lines
+}
+
+/// Reads what runs and gives its start lines under target `d3d12`, once:
+/// the bootstrap's call, before the title's imports are bound.
+pub fn start() {
+    for line in lines(effective()) {
+        let kind = line.kind.unwrap_or_default();
+        let reason = line.reason.unwrap_or_default();
+        if line.warns {
+            tracing::warn!(target: "d3d12", kind, reason, "{}", line.message);
+        } else {
+            tracing::info!(target: "d3d12", "{}", line.message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ravana_core::graphics::{DlssMode, FrameGeneration, FsrMode, RayTracing, Upscaling};
+
+    use super::{Effective, Line, NOT_BUILT, Outcome, lines, read};
+
+    /// Case 78 of spec 15: hardware asked for before its way is built runs
+    /// as the build does, with no line; DLSS Quality runs the game's own,
+    /// refused with the reason; DLSS 2x runs off with the reason; each
+    /// line warns and names whose way was asked for.
+    #[test]
+    fn unbuilt_ways_run_as_the_build_does() {
+        let effective = Effective::of(
+            RayTracing::Hardware,
+            Upscaling::Dlss(DlssMode::Quality),
+            FrameGeneration::Dlss2x,
+        );
+        assert_eq!(
+            effective.ray_tracing,
+            Outcome {
+                asked: RayTracing::Hardware,
+                runs: RayTracing::Software,
+                why: Some(NOT_BUILT),
+            }
+        );
+        assert_eq!(effective.upscaling.runs, Upscaling::Game);
+        assert_eq!(effective.frame_generation.runs, FrameGeneration::Off);
+        assert_eq!(
+            lines(&effective),
+            [
+                Line {
+                    warns: true,
+                    message: String::from(
+                        "upscaling: refused; asked dlss-quality: not in this build yet"
+                    ),
+                    kind: Some("DLSS"),
+                    reason: Some(NOT_BUILT),
+                },
+                Line {
+                    warns: true,
+                    message: String::from(
+                        "frame generation: runs off; asked dlss-2x: not in this build yet"
+                    ),
+                    kind: Some("DLSS"),
+                    reason: Some(NOT_BUILT),
+                },
+            ]
+        );
+        let off = Effective::of(
+            RayTracing::Off,
+            Upscaling::Fsr(FsrMode::Balanced),
+            FrameGeneration::Fsr2x,
+        );
+        assert_eq!(off.ray_tracing.runs, RayTracing::Software);
+        let told = lines(&off);
+        assert_eq!(told.len(), 2);
+        assert!(told.iter().all(|line| line.kind == Some("AMD FSR")));
+    }
+
+    /// The defaults run as asked for: one line, the game's own upscaler,
+    /// told without a warning.
+    #[test]
+    fn defaults_run_as_asked() {
+        let effective = Effective::of(
+            RayTracing::default(),
+            Upscaling::default(),
+            FrameGeneration::default(),
+        );
+        assert_eq!(effective.ray_tracing.why, None);
+        assert_eq!(effective.upscaling.why, None);
+        assert_eq!(effective.frame_generation.why, None);
+        assert_eq!(
+            lines(&effective),
+            [Line {
+                warns: false,
+                message: String::from("upscaling: the game's own upscaler, as the console"),
+                kind: None,
+                reason: None,
+            }]
+        );
+    }
+
+    /// A variable reads as its setting's key; unset or unreadable, it asks
+    /// for the default.
+    #[test]
+    fn variables_read() {
+        assert_eq!(
+            read::<Upscaling>("RAVANA_UPSCALING", Some("dlss-performance")),
+            Upscaling::Dlss(DlssMode::Performance)
+        );
+        assert_eq!(
+            read::<FrameGeneration>("RAVANA_FRAME_GENERATION", Some("3")),
+            FrameGeneration::Dlss3x
+        );
+        assert_eq!(
+            read::<RayTracing>("RAVANA_RAY_TRACING", None),
+            RayTracing::Software
+        );
+        assert_eq!(
+            read::<Upscaling>("RAVANA_UPSCALING", Some("sharper")),
+            Upscaling::Game
+        );
+    }
+}

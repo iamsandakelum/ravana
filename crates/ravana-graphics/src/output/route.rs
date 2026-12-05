@@ -66,15 +66,23 @@ pub struct Route {
 }
 
 impl Route {
+    /// Whether frames went straight out of the swap chain to the display
+    /// when last looked at.
+    fn direct(&self) -> bool {
+        self.logged.as_ref().is_some_and(|(direct, _)| *direct)
+    }
+
     /// The display frames of `showing` go to, looked at again at the first
-    /// present and every `LOOK_EVERY` after; `None` until one is found.
-    pub fn screen(&mut self, showing: Showing<'_>) -> Option<&Display> {
+    /// present and every `LOOK_EVERY` after, and whether frames go
+    /// straight out to it; `None` until one is found.
+    pub fn screen(&mut self, showing: Showing<'_>) -> Option<(&Display, bool)> {
         self.since += 1;
         if self.screen.is_none() || self.since >= LOOK_EVERY {
             self.since = 0;
             self.look(showing);
         }
-        self.screen.as_ref()
+        let direct = self.direct();
+        self.screen.as_ref().map(|screen| (screen, direct))
     }
 
     /// Looks at the display `showing`'s swap chain is on, keeps it, and
@@ -99,7 +107,7 @@ impl Route {
         if !known {
             let route = if direct { "direct scanout" } else { "composed" };
             tracing::info!(
-                target: "host",
+                target: "d3d12",
                 display = screen.name,
                 device,
                 adapter = screen.adapter,

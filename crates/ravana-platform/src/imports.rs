@@ -1,11 +1,14 @@
 //! Which function a game import binds to. Ravana's own table comes first:
-//! sixteen modules in a fixed order, each serving some DLL names and
-//! listing its exports by name (an export imported by ordinal is listed
-//! as `#n`). What the table does not have may come from Windows itself,
+//! sixteen modules in a fixed order, and a seventeenth for the console's
+//! structure builder where ray tracing does not run in software, each
+//! serving some DLL names and listing its exports by name (an export
+//! imported by ordinal is listed as `#n`). What the table does not have may come from Windows itself,
 //! but only for DLLs on the pass-through list; anything else is missing,
 //! and the loader binds a stub that traps when called.
 
 use std::sync::OnceLock;
+
+use ravana_core::graphics::RayTracing;
 
 use crate::host;
 
@@ -187,21 +190,40 @@ fn none() -> Vec<(&'static str, usize)> {
     Vec::new()
 }
 
+/// The DLL names of the console's structure builder.
+const BUILDER: &[&str] = &["xboxbvhbuilder.dll"];
+
+/// The module serving the console's structure builder in place of its
+/// library where ray tracing runs as `rays` says, spec 15 3.1.3: off, or on
+/// the card's own cores; in software the game's library maps.
+fn builder(rays: RayTracing) -> Option<(&'static str, &'static [&'static str], Exports)> {
+    match rays {
+        RayTracing::Off | RayTracing::Hardware => Some(("bvh", BUILDER, crate::bvh::exports)),
+        RayTracing::Software => None,
+    }
+}
+
+/// The table's modules where ray tracing runs as `rays` says, in lookup
+/// order.
+fn modules(rays: RayTracing) -> Vec<Module> {
+    definitions()
+        .into_iter()
+        .chain(builder(rays))
+        .map(|(name, dlls, exports)| Module {
+            name,
+            dlls,
+            exports: exports(),
+        })
+        .collect()
+}
+
 /// The table, made at first use and never changed.
 static TABLE: OnceLock<Vec<Module>> = OnceLock::new();
 
-/// The modules, in lookup order.
+/// The modules, in lookup order, for the ray tracing that runs, read
+/// before the table is made.
 pub fn table() -> &'static [Module] {
-    TABLE.get_or_init(|| {
-        definitions()
-            .into_iter()
-            .map(|(name, dlls, exports)| Module {
-                name,
-                dlls,
-                exports: exports(),
-            })
-            .collect()
-    })
+    TABLE.get_or_init(|| modules(ravana_graphics::effective::effective().ray_tracing.runs))
 }
 
 /// Ravana's function for `symbol` (a name, or `#n`) of `dll`: the first
