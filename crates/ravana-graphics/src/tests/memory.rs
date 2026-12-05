@@ -1680,6 +1680,72 @@ fn game_bytes_merge_under_flights_writes() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
+/// On the card: while a landing merges into a copy, the game's bytes do
+/// not go in under shaders' writes to it, as the spec's copies keep a
+/// merging lock; the merge under writes waits for the landing to end, then
+/// merges.
+#[test]
+fn merges_under_writes_wait_for_landings() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 128 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1C_8000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0078_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if copy.card().is_some() {
+        assert!(ravana_sys::safe::write(memory, &vec![3; size]));
+        let range = [(memory, memory + size)];
+        ravana_watch::ask::submission(&range);
+        assert_eq!(copy.refresh(base, length), length);
+        ravana_watch::ask::end_standing();
+        let _ = copy.take_changes();
+        copy.declare((65_536, 131_072), u64::MAX - 9);
+        assert!(ravana_sys::safe::write(memory + 70_000, &[5; 16]));
+        ravana_watch::ask::submission(&range);
+        let landing = copy.landing_turn();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let merging = {
+            let (copy, done) = (std::sync::Arc::clone(&copy), std::sync::Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut budget = 4096;
+                let refused = copy.merge_under_writes(base, base + length, &mut budget);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                refused
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let waited = !done.load(std::sync::atomic::Ordering::SeqCst);
+        drop(landing);
+        let refused = merging.join().unwrap();
+        ravana_watch::ask::end_standing();
+        assert!(
+            waited,
+            "the merge under writes did not wait for the landing"
+        );
+        assert_eq!(refused, None);
+        assert_eq!(copy.held(70_000, 70_016), [5; 16]);
+        copy.done(&[(65_536, 131_072)]);
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
 /// On the card, spec 03 3.9 and 3.10 with flights on: a submission whose
 /// list writes into an exact copy goes to the card without a wait, a
 /// fence a queue signals after it goes behind it, and once the line has

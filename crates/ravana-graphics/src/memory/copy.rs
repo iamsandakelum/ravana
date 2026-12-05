@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError, Weak};
+use std::sync::{Mutex, PoisonError, RwLock, Weak};
 
 use ravana_core::switches::{Flag, Rule};
 use ravana_watch::merge::Landings;
@@ -506,6 +506,12 @@ pub struct Copy {
     /// Offset ranges shaders of submissions not yet written back may be
     /// writing.
     pending: Mutex<Vec<Writes>>,
+    /// Held shared while a landing merges pieces of it, each its own bytes
+    /// on several threads, and alone while the game's bytes go in under
+    /// shaders' writes, as the spec's copies keep it: neither sees the
+    /// other's half-done work on the PC side. Taken ahead of its other
+    /// locks.
+    merging: RwLock<()>,
     /// The card buffer of its pieces' hashes, made at its first declared
     /// write.
     hashes: Mutex<Option<Buffer>>,
@@ -733,6 +739,7 @@ impl Copy {
             sent: AtomicBool::new(false),
             myself,
             pending: Mutex::new(Vec::new()),
+            merging: RwLock::new(()),
             hashes: Mutex::new(None),
             landed_pages: Mutex::new(Vec::new()),
             landed_any: AtomicBool::new(false),
@@ -835,8 +842,9 @@ impl Copy {
     /// the dwords title memory holds otherwise go into the PC side and to
     /// the card side, marked first as a refresh does; a page at a time
     /// while `budget` changed runs are left, the pages merged that lie
-    /// wholly inside a range noted taken. What keeps the submission waiting
-    /// for the flights, if anything, counted.
+    /// wholly inside a range noted taken, under the merging lock alone, so
+    /// no landing merges into the copy meanwhile. What keeps the
+    /// submission waiting for the flights, if anything, counted.
     pub fn merge_under_writes(&self, from: u64, to: u64, budget: &mut usize) -> Option<Unmerged> {
         let from = from.max(self.start);
         let to = to.min(self.start + self.length);
@@ -862,6 +870,7 @@ impl Copy {
         let why = match &self.card {
             _ if self.unwatched.load(Ordering::Relaxed) => Some(Unmerged::NotWatched),
             Some(card) if self.buffer.cpu != 0 => {
+                let _alone = self.merging.write().unwrap_or_else(PoisonError::into_inner);
                 self.merge_ranges(card, &super::pieces::join_ranges(&busy), budget)
             }
             _ => Some(Unmerged::OneSided),
@@ -1165,6 +1174,13 @@ impl Copy {
         }
     }
 
+    /// The merging lock as a landing takes it, for the tests to stand in
+    /// for a landing under way.
+    #[cfg(test)]
+    pub fn landing_turn(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.merging.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Merges `fetched`, the card side's bytes from offset `from`, into the
     /// PC side and title memory while flights are on, spec 01 3.13: the
     /// fetch ran behind send `behind`, so where the PC side holds bytes not
@@ -1175,7 +1191,8 @@ impl Copy {
     /// them, its notes joining `landings`. The PC side is read before the
     /// runs left out are asked, as a refresh marks its runs before it
     /// writes them. Nothing goes back up: the card holds these bytes or a
-    /// later flight's.
+    /// later flight's. Under the merging lock shared, beside other jobs of
+    /// the landing, while no merge under writes runs.
     pub fn merge_in_flight(&self, from: u64, fetched: &[u8], behind: u64, landings: &mut Landings) {
         let (Ok(offset), true, Some(card)) = (
             usize::try_from(from),
@@ -1184,6 +1201,7 @@ impl Copy {
         ) else {
             return;
         };
+        let _shared = self.merging.read().unwrap_or_else(PoisonError::into_inner);
         let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
         let held = unsafe { std::slice::from_raw_parts_mut(at, fetched.len()) };
         let was = held.to_vec();
@@ -1221,11 +1239,13 @@ impl Copy {
     /// the card holds already, so nothing goes back up, spec 03 3.10, and
     /// the title's newer bytes come with the refresh as any of its writes
     /// do. Landed as `Copy::land` lands them, its notes joining
-    /// `landings`.
+    /// `landings`. Under the merging lock shared, as
+    /// [`Copy::merge_in_flight`].
     pub fn merge(&self, from: u64, fetched: &[u8], landings: &mut Landings) {
         let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
             return;
         };
+        let _shared = self.merging.read().unwrap_or_else(PoisonError::into_inner);
         let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
         let held = unsafe { std::slice::from_raw_parts_mut(at, fetched.len()) };
         let changed = |index: &usize| fetched[*index] != held[*index];

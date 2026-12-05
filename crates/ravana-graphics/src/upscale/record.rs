@@ -113,6 +113,10 @@ static SCALED: AtomicU64 = AtomicU64::new(0);
 /// last line.
 static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 
+/// Upscalings DLSS recorded with the scene's samples jittered since the last
+/// line, as the game's own upscaler is given them.
+static JITTERED: AtomicU64 = AtomicU64::new(0);
+
 /// Why an upscaling was not recorded, and whether DLSS had set its own state
 /// on the PC list by then, which the list's must then replace.
 #[derive(Debug, Clone, Copy)]
@@ -138,10 +142,11 @@ static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// Whether the published sizes had to choose a mode, said once.
 static PUBLISHED_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Upscalings recorded, failed, scaled plainly and recorded over the card's
-/// budget since the last time asked.
-pub fn counts_since() -> [u64; 4] {
-    [&TAKEN, &FAILED, &SCALED, &OVER_BUDGET].map(|count| count.swap(0, Ordering::Relaxed))
+/// Upscalings recorded, failed, scaled plainly, recorded over the card's
+/// budget and recorded with the scene jittered since the last time asked.
+pub fn counts_since() -> [u64; 5] {
+    [&TAKEN, &FAILED, &SCALED, &OVER_BUDGET, &JITTERED]
+        .map(|count| count.swap(0, Ordering::Relaxed))
 }
 
 /// Says `why` the game's own upscaling ran, once for each reason.
@@ -437,6 +442,9 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
         return Err("Streamline refused the frame's constants".into());
     }
     run_tagged(library, list, token, &viewport, &textures, &view)?;
+    if constants.offsets[0] != [0.0, 0.0] {
+        JITTERED.fetch_add(1, Ordering::Relaxed);
+    }
     if asked.count == 1 || changed {
         tracing::info!(
             target: "d3d12",

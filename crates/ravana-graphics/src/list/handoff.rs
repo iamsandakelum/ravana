@@ -620,10 +620,11 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
         })
 }
 
-/// Puts a submission's `lists` on `host`'s queue and then the compare of
-/// `landing`, with the card clock's pair in front of the lists and behind the
-/// compare when `RAVANA_CARD_STAMPS` asks for it, the card kept awake from
-/// then on: the lists from each place in `cuts` on, where a part of
+/// Puts a submission's `lists` on `host`'s queue with the compare of
+/// `landing` behind them, in the call of the last lists, as the spec sends
+/// its compare, and the card clock's pair in front of the lists and behind
+/// the compare when `RAVANA_CARD_STAMPS` asks for it, the card kept awake
+/// from then on: the lists from each place in `cuts` on, where a part of
 /// submissions prepared together begins, go in a call of their own.
 fn queue_stamped(
     host: &Host,
@@ -634,6 +635,12 @@ fn queue_stamped(
     let stamps = crate::output::card_clock::pair(host);
     if let Some([front, _]) = &stamps {
         lists.insert(0, Some(front.clone()));
+    }
+    if let Some(compare) = landing.compare_list(host) {
+        lists.push(Some(compare));
+    }
+    if let Some([_, back]) = &stamps {
+        lists.push(Some(back.clone()));
     }
     let shift = usize::from(stamps.is_some());
     let mut from = 0;
@@ -648,10 +655,6 @@ fn queue_stamped(
         host.queue_lists(&lists[from..]);
     }
     crate::output::keepalive::submitted();
-    landing.queue_compare(host);
-    if let Some([_, back]) = stamps {
-        host.queue_lists(&[Some(back)]);
-    }
 }
 
 /// The title memory the shaders of `list` are declared to write.
@@ -782,12 +785,11 @@ impl Landing {
         }
     }
 
-    /// Puts on the queue, right after its lists, the compare on the card of
-    /// what their shaders are declared to write.
-    fn queue_compare(&mut self, host: &Host) {
-        if let Some(plan) = self.plan.as_mut() {
-            crate::memory::back::queue_compare(host, plan);
-        }
+    /// The compare on the card of what its lists' shaders are declared to
+    /// write, for the call of its last lists; none when nothing is
+    /// compared.
+    fn compare_list(&mut self, host: &Host) -> Option<ID3D12CommandList> {
+        crate::memory::back::compare_list(host, self.plan.as_mut()?)
     }
 
     /// The title memory its lists' shaders, and the title copies done on
