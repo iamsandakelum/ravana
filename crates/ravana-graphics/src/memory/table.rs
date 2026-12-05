@@ -319,6 +319,78 @@ pub fn has_window(address: u64) -> bool {
         .contains_key(&key)
 }
 
+/// A side of a copy as a lost card's report tells it: where it starts on
+/// the card, its bytes, the title memory it copies, start and length, and
+/// which side it is.
+pub type Side = (u64, u64, u64, u64, &'static str);
+
+/// The PC and card sides of `copy`.
+fn sides_of(copy: &Copy) -> Vec<Side> {
+    let (start, length) = copy.range();
+    let pc = copy.buffer();
+    let mut sides = vec![(pc.gpu, pc.size, start, length, "PC side")];
+    if let Some(card) = copy.card() {
+        sides.push((card.card.gpu, card.card.size, start, length, "card side"));
+    }
+    sides
+}
+
+/// The copies of title memory nearest card address `address`, for the
+/// report of a page the card faulted on, a line each: the side starting
+/// nearest at or below it, with how far in the address lies and whether
+/// inside it, and the side starting nearest above it, among the sides of
+/// buffer objects' copies and of windows. A table another thread holds
+/// is said to be busy, as the report may be made while it is held.
+pub fn near(address: u64) -> Vec<String> {
+    let (Ok(buffers), Ok(windows)) = (BUFFERS.try_read(), WINDOWS.try_read()) else {
+        return vec![String::from(
+            "the copies of title memory were busy, so none is named near it",
+        )];
+    };
+    let sides: Vec<Side> = buffers
+        .values()
+        .filter_map(|entry| entry.copy.as_deref())
+        .chain(windows.values().map(Arc::as_ref))
+        .flat_map(sides_of)
+        .collect();
+    drop((buffers, windows));
+    nearest(&sides, address)
+}
+
+/// The lines [`near`] gives for card address `address` among `sides`.
+pub fn nearest(sides: &[Side], address: u64) -> Vec<String> {
+    let below = sides
+        .iter()
+        .filter(|side| side.0 <= address)
+        .max_by_key(|side| side.0);
+    let above = sides
+        .iter()
+        .filter(|side| side.0 > address)
+        .min_by_key(|side| side.0);
+    let mut lines = vec![match below {
+        Some(&(gpu, bytes, start, length, side)) => {
+            let into = address - gpu;
+            let place = if into < bytes {
+                "inside it"
+            } else {
+                "past its end"
+            };
+            format!(
+                "the copy of title memory nearest at or below it: the {side} of {start:#x}+{length:#x} at card address {gpu:#x}, {into:#x} in, {place}"
+            )
+        }
+        None => String::from("no copy of title memory lies at or below it"),
+    }];
+    if let Some(&(gpu, _, start, length, side)) = above {
+        lines.push(format!(
+            "the copy nearest above it: the {side} of {start:#x}+{length:#x} at card address {gpu:#x}, {:#x} on, of {} sides in all",
+            gpu - address,
+            sides.len()
+        ));
+    }
+    lines
+}
+
 /// How many buffer objects and windows the tables hold.
 pub fn sizes() -> (usize, usize) {
     let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner).len();

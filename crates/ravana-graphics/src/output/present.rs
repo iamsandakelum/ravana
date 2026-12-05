@@ -154,6 +154,7 @@ impl Ahead {
             host.device()
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
         })?;
+        crate::removal::name(&list, || String::from("a present list sent ahead"));
         check("Close", unsafe { list.Close() })?;
         Ok(Self {
             allocator,
@@ -305,6 +306,7 @@ impl Presenter {
             host.device()
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
         })?;
+        crate::removal::name(&list, || String::from("the present list"));
         check("Close", unsafe { list.Close() })?;
         let presenter = Self {
             window,

@@ -123,6 +123,7 @@ fn make(host: &Host) -> Option<Ring> {
             device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
         }
         .ok()?;
+        crate::removal::name(&list, || format!("the card clock's list {index}"));
         unsafe { list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, index) };
         let at = u64::from(index) * STAMP;
         unsafe {

@@ -877,6 +877,7 @@ fn land(host: &Host, mut items: Vec<Item>) {
             Item::Flight(flown) => {
                 flown.land.land(host);
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                crate::failure::note_landed(1);
             }
             Item::Signal(fence, value) => unsafe {
                 crate::fence::set_now(std::ptr::with_exposed_provenance(fence), value);

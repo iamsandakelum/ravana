@@ -408,6 +408,7 @@ impl Library {
             return unsafe { device.CreatePipelineState(stream) };
         }
         let wide = HSTRING::from(name);
+        let started = Instant::now();
         let loaded: windows::core::Result<ID3D12PipelineState> = {
             let _held = self
                 .load_lock(name)
@@ -415,12 +416,21 @@ impl Library {
                 .unwrap_or_else(PoisonError::into_inner);
             unsafe { self.driver.LoadPipeline(PCWSTR(wide.as_ptr()), stream) }
         };
+        let short: String = name.chars().take(16).collect();
         if let Ok(pipeline) = loaded {
             self.loaded.fetch_add(1, Ordering::Relaxed);
+            crate::failure::note(format!(
+                "the pipeline library loaded {short} in {:.1} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            ));
             return Ok(pipeline);
         }
         let made: ID3D12PipelineState = unsafe { device.CreatePipelineState(stream) }?;
         self.made.fetch_add(1, Ordering::Relaxed);
+        crate::failure::note(format!(
+            "the pipeline library made {short} in {:.1} ms, not holding it",
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
         self.keep(&wide, &made);
         Ok(made)
     }
@@ -518,6 +528,11 @@ impl Library {
         saved.number = next;
         saved.added = added;
         self.bytes.store(bytes.len() as u64, Ordering::Relaxed);
+        crate::failure::note(format!(
+            "the pipeline library saved {} MiB in {} ms",
+            bytes.len() >> 20,
+            started.elapsed().as_millis()
+        ));
         tracing::info!(target: "pipelines", added, mib = bytes.len() >> 20, ms = started.elapsed().as_millis(), "the pipeline library is saved");
         true
     }

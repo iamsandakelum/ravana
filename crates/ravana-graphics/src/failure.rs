@@ -1,20 +1,22 @@
 //! Failures of the card's device. A failure is logged with what failed,
-//! the device's removal reason when it was removed and, once, what the
-//! device's removal records say and the newest things done to the card's
-//! objects; then the platform's failure hook
-//! ends the run with a crash report, or the process aborts without one.
-//! The console has no such state, and carrying on would draw nothing at
-//! seconds a frame. The timeout policy Windows applies to the card is read
-//! when the device is made, with a warning for a policy that freezes or
-//! stops the machine.
+//! the device's removal reason with what Windows says of it when it was
+//! removed and, once, what the device's removal records say, what the
+//! queue had been sent and what had landed by then, and the newest things
+//! done to the card's objects, with the debug layer's first error when it
+//! is on; then the platform's failure hook ends the run with a crash
+//! report, or the process aborts without one. The console has no such
+//! state, and carrying on would draw nothing at seconds a frame. The
+//! timeout policy Windows applies to the card is read when the device is
+//! made, with a warning for a policy that freezes or stops the machine.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
+use windows::core::HRESULT;
 
 /// Where Windows keeps the card's timeout policy, under the local
 /// machine's key.
@@ -35,6 +37,63 @@ static ACTIONS: Mutex<VecDeque<(Instant, String, String)>> = Mutex::new(VecDeque
 
 /// Whether a loss was reported with its context already.
 static LOSS_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// Submissions sent to the card's queues so far, the lists of the last,
+/// and when it was sent, in microseconds since [`EPOCH`] plus one; 0
+/// before the first.
+static SENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Flights landed so far.
+static LANDED: AtomicU64 = AtomicU64::new(0);
+
+/// What the sending times count from.
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Notes a submission of `lists` lists sent to a queue of the card, for
+/// the report of a loss.
+pub fn note_sent(lists: usize) {
+    let since = EPOCH.get_or_init(Instant::now).elapsed();
+    SENT[0].fetch_add(1, Ordering::Relaxed);
+    SENT[1].store(u64::try_from(lists).unwrap_or(u64::MAX), Ordering::Relaxed);
+    let micros = u64::try_from(since.as_micros()).unwrap_or(u64::MAX - 1);
+    SENT[2].store(micros + 1, Ordering::Relaxed);
+}
+
+/// Notes `count` flights landed, for the report of a loss.
+pub fn note_landed(count: u64) {
+    LANDED.fetch_add(count, Ordering::Relaxed);
+}
+
+/// What had been sent and landed when a loss was found at `now`: the
+/// submissions sent, how long before the last went and of how many lists,
+/// and the flights landed.
+pub fn sending(now: Instant) -> String {
+    let before = match (SENT[2].load(Ordering::Relaxed), EPOCH.get()) {
+        (0, _) | (_, None) => None,
+        (micros, Some(epoch)) => {
+            let at = *epoch + std::time::Duration::from_micros(micros - 1);
+            Some(now.saturating_duration_since(at).as_secs_f64() * 1000.0)
+        }
+    };
+    sent_text(
+        SENT[0].load(Ordering::Relaxed),
+        (SENT[1].load(Ordering::Relaxed), before),
+        LANDED.load(Ordering::Relaxed),
+    )
+}
+
+/// The line [`sending`] gives for `sent` submissions, the last of `lists`
+/// lists sent `before` milliseconds before the loss was found, none
+/// before the first, and `landed` flights.
+pub fn sent_text(sent: u64, (lists, before): (u64, Option<f64>), landed: u64) -> String {
+    let last = before.map_or_else(
+        || String::from("none sent yet"),
+        |before| format!("the last {before:.1} ms before, of {lists} lists"),
+    );
+    format!(
+        "when the loss was found: {sent} submissions sent to the card's queues, {last}; {landed} flights landed"
+    )
+}
 
 /// Installs what ends the run when the card fails; only the first
 /// counts. False when one was installed already.
@@ -72,22 +131,38 @@ pub fn actions(now: Instant) -> Vec<String> {
         .collect()
 }
 
-/// The card failed doing `what`: logged with the removal reason when the
-/// device was removed, and the first time a removal is told, what the
-/// removal records say and the action log; then the failure hook, or an
-/// abort without one.
+/// The card failed doing `what`: logged with the removal reason and what
+/// Windows says of it when the device was removed, and the first time a
+/// removal is told, what the removal records say, what was sent and
+/// landed, and the action log; with the debug layer's first error when it
+/// is on; then the failure hook, or an abort without one.
 pub fn fail(what: &str) -> ! {
     let mut text = what.to_owned();
     if let Some(reason) = crate::host::removed_reason() {
-        let _ = write!(text, "; the card's device was removed ({reason:#010x})");
+        let said = HRESULT(reason).message();
+        let _ = write!(
+            text,
+            "; the card's device was removed ({reason:#010x}: {})",
+            said.trim()
+        );
         if !LOSS_TOLD.swap(true, Ordering::AcqRel) {
+            let now = Instant::now();
             let records = crate::host::made()
                 .map_or_else(Vec::new, |host| crate::removal::report(host.device()));
-            for line in records.into_iter().chain(actions(Instant::now())) {
+            let lines = records
+                .into_iter()
+                .chain(std::iter::once(sending(now)))
+                .chain(actions(now));
+            for line in lines {
                 text.push_str("\n  ");
                 text.push_str(&line);
             }
         }
+    }
+    if let Some(first) =
+        crate::host::made().and_then(|host| crate::removal::layer_messages(host.device()))
+    {
+        let _ = write!(text, "; the debug layer's first error: {first}");
     }
     tracing::error!(target: "d3d12", "{text}");
     match ON_FAILURE.get() {
