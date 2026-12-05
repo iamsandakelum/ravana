@@ -12,6 +12,7 @@
 //! on a thread of their own.
 
 mod pixels;
+pub mod targets;
 #[cfg(test)]
 mod tests;
 
@@ -121,6 +122,8 @@ pub struct Frame {
     pub row_bytes: usize,
     /// The rows.
     pub pixels: Vec<u8>,
+    /// What a texture the frame drew is named by, none for the frame.
+    pub tag: Option<String>,
 }
 
 /// A texture's copy recorded into a list, read once the list has run.
@@ -138,6 +141,8 @@ pub struct Copy {
     rows: u32,
     /// Bytes of one row.
     row_bytes: u64,
+    /// What a texture the frame drew is named by, none for the frame.
+    pub tag: Option<String>,
 }
 
 /// The location of `resource`'s first level, or of `footprint` in it
@@ -223,6 +228,7 @@ impl Copy {
             footprint,
             rows,
             row_bytes,
+            tag: None,
         })
     }
 
@@ -254,6 +260,7 @@ impl Copy {
             format: self.format,
             row_bytes,
             pixels,
+            tag: self.tag.clone(),
         })
     }
 }
@@ -293,21 +300,37 @@ fn uniform(frame: &Frame) -> bool {
 }
 
 /// The file name `frame` is written as: the process, the frame's number,
-/// and `-screen` for the swap chain's buffer.
+/// and `-screen` for the swap chain's buffer, or the tag of a texture
+/// the frame drew.
 fn file_name(frame: &Frame) -> String {
     let screen = if frame.screen { "-screen" } else { "" };
-    format!("frame-{}-{}{screen}.png", std::process::id(), frame.number)
+    let tag = frame
+        .tag
+        .as_ref()
+        .map_or_else(String::new, |tag| format!("-{tag}"));
+    format!(
+        "frame-{}-{}{screen}{tag}.png",
+        std::process::id(),
+        frame.number
+    )
 }
 
 /// Hashes `frame`, checks whether it is one colour, writes its PNG to
-/// the logs folder when its format is one read here, and logs all three.
+/// the logs folder when its format is one read here, a texture the frame
+/// drew scaled to show what it holds, and logs all three.
 fn save(frame: &Frame) {
     let hash = blake3::hash(&frame.pixels).to_hex();
     let one_colour = uniform(frame);
-    if !frame.screen && !one_colour && !SHOWN_SOMETHING.swap(true, Ordering::Relaxed) {
+    let drawn = frame.tag.is_some();
+    if !drawn && !frame.screen && !one_colour && !SHOWN_SOMETHING.swap(true, Ordering::Relaxed) {
         tracing::info!(target: "host", frame = frame.number, "the screen shows more than one colour for the first time");
     }
-    let written = pixels::rgb(frame).and_then(|rgb| {
+    let pixels = if drawn {
+        pixels::scaled(frame).or_else(|| pixels::rgb(frame))
+    } else {
+        pixels::rgb(frame)
+    };
+    let written = pixels.and_then(|rgb| {
         let config = ravana_core::Config::load(&ravana_core::ConfigOverrides::default()).ok()?;
         let path = config.logs_dir().join(file_name(frame));
         std::fs::write(&path, pixels::png(frame.width, frame.height, &rgb))
@@ -327,6 +350,10 @@ fn save(frame: &Frame) {
         uniform = one_colour,
         png = ?written,
         "{}",
-        if frame.screen { "screen captured" } else { "frame captured" }
+        match (drawn, frame.screen) {
+            (true, _) => "a texture the kept frame drew captured",
+            (false, true) => "screen captured",
+            (false, false) => "frame captured",
+        }
     );
 }

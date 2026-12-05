@@ -398,7 +398,9 @@ impl Presenter {
         self.record_logo(index, &back, planned.place);
         let number = picture.frame.unwrap_or(self.presents);
         let copies = if capture::wanted(number) {
-            self.record_copies(host, picture, planned.path, &back)
+            let mut copies = self.record_copies(host, picture, planned.path, &back);
+            copies.extend(capture::targets::record(host.device(), &self.list, number));
+            copies
         } else {
             Vec::new()
         };

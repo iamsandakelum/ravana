@@ -1,7 +1,7 @@
 //! The frames kept, apart from the card: the formats read, the PNG
 //! written, the names given and the one-colour check.
 
-use super::pixels::{half_float, png, rgb, small_float, texel};
+use super::pixels::{half_float, png, rgb, scaled, small_float, texel};
 use super::{Frame, file_name, uniform};
 
 /// Frame 1, `width` by `height` in `format`, holding `pixels`, not the
@@ -16,6 +16,7 @@ fn frame(width: u32, height: u32, format: u32, pixels: Vec<u8>) -> Frame {
         format,
         row_bytes,
         pixels,
+        tag: None,
     }
 }
 
@@ -72,4 +73,52 @@ fn names_and_judges_frames() {
     kept.screen = true;
     kept.number = 300;
     assert_eq!(file_name(&kept), format!("frame-{process}-300-screen.png"));
+}
+
+/// A texture a kept frame drew is named by its tag and saved scaled to
+/// show what it holds: single floats over their range, 24-bit depth over
+/// its range, colours over their largest finite channel with infinities
+/// as zero, and formats read neither way left out.
+#[test]
+fn drawn_textures_scale_to_what_they_hold() {
+    let mut drawn = frame(
+        3,
+        1,
+        41,
+        [2.0_f32, 6.0, 4.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+    );
+    assert_eq!(
+        scaled(&drawn).unwrap(),
+        vec![0, 0, 0, 255, 255, 255, 128, 128, 128]
+    );
+    drawn.tag = Some(String::from("t004-f41-3x1"));
+    let process = std::process::id();
+    assert_eq!(
+        file_name(&drawn),
+        format!("frame-{process}-1-t004-f41-3x1.png")
+    );
+    let depth = frame(
+        2,
+        1,
+        45,
+        [0x0000_1000_u32, 0xFF00_3000]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect(),
+    );
+    assert_eq!(scaled(&depth).unwrap(), vec![0, 0, 0, 255, 255, 255]);
+    let colours = frame(
+        2,
+        1,
+        2,
+        [4.0_f32, 2.0, 0.0, 1.0, f32::INFINITY, 1.0, 0.5, 1.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+    );
+    assert_eq!(scaled(&colours).unwrap(), vec![255, 128, 0, 0, 64, 32]);
+    assert!(scaled(&frame(1, 1, 71, vec![0; 8])).is_none());
 }
