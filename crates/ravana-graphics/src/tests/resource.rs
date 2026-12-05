@@ -39,7 +39,11 @@ unsafe extern "system" fn free(_block: *mut c_void, _attributes: u64) {}
 
 /// Hands the tests' allocators over, once for the process.
 fn allocators() {
-    let tests = Allocator { allocate, free };
+    let tests = Allocator {
+        allocate,
+        free,
+        zeroed: false,
+    };
     let _ = set_allocators(Allocators {
         game: tests,
         own: tests,

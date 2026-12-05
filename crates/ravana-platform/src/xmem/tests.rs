@@ -198,6 +198,24 @@ fn default_blocks_go_back_by_their_own_words() {
     unsafe { alloc::free_default(block, 1 << 29) };
 }
 
+/// A zeroed default block comes zeroed from Ravana's allocator, however
+/// aligned, and goes back by its own words.
+#[test]
+fn zeroed_default_blocks_come_zeroed() {
+    let _serial = serial();
+    ravana_sys::probe::install();
+    for given in [0_u64, 0xC, 0x10] {
+        let attributes = (given << 24) | (1 << 29);
+        let block = unsafe { alloc::alloc_default_zeroed(70_000, attributes) };
+        assert!(!block.is_null());
+        assert_eq!(block.addr() % alignment(attributes), 0);
+        let bytes = unsafe { std::slice::from_raw_parts(block.cast::<u8>(), 70_000) };
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        assert!(alloc::vouched(block.addr()).is_some());
+        unsafe { alloc::free_default(block, attributes) };
+    }
+}
+
 /// The 32-bit attribute does not pick the way back: a 32-bit block freed
 /// without it is still released whole, and a heap block freed with it
 /// still goes back to the heap.

@@ -61,6 +61,8 @@ pub struct Allocator {
     pub allocate: unsafe extern "system" fn(usize, u64) -> *mut c_void,
     /// Frees what `allocate` gave, with the same attributes.
     pub free: unsafe extern "system" fn(*mut c_void, u64),
+    /// Whether what `allocate` gives comes zeroed.
+    pub zeroed: bool,
 }
 
 /// The two title allocators the platform hands over.
@@ -103,15 +105,17 @@ fn refused(result: i32, size: u64, kind: i32, dimension: u32) {
     }
 }
 
-/// `size` zeroed bytes at `attributes` from `allocator`; `None` when it
-/// refuses.
+/// `size` zeroed bytes at `attributes` from `allocator`, written zero only
+/// when it does not hand over zeroed memory; `None` when it refuses.
 fn zeroed(allocator: Allocator, size: u64, attributes: u64) -> Option<usize> {
     let length = usize::try_from(size).ok()?;
     let block = unsafe { (allocator.allocate)(length, attributes) };
     if block.is_null() {
         return None;
     }
-    unsafe { std::ptr::write_bytes(block.cast::<u8>(), 0, length) };
+    if !allocator.zeroed {
+        unsafe { std::ptr::write_bytes(block.cast::<u8>(), 0, length) };
+    }
     Some(block.expose_provenance())
 }
 

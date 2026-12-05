@@ -118,10 +118,12 @@ unsafe extern "system" fn create_device(
             game: ravana_graphics::resource::objects::Allocator {
                 allocate: crate::xmem::alloc::alloc,
                 free: crate::xmem::alloc::free,
+                zeroed: false,
             },
             own: ravana_graphics::resource::objects::Allocator {
-                allocate: crate::xmem::alloc::alloc_default,
+                allocate: crate::xmem::alloc::alloc_default_zeroed,
                 free: crate::xmem::alloc::free_default,
+                zeroed: true,
             },
         },
     );
