@@ -1465,6 +1465,9 @@ static NO_LAYOUT_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether a texture in a pipe or bank mode was said to stay as made.
 static XOR_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether a copy the host gave no footprints of was said to stay as made.
+static NO_FOOTPRINTS_SAID: AtomicBool = AtomicBool::new(false);
+
 /// A title texture's upload a PC list asked for, decided at submission:
 /// the copy, where the texture lies in title memory, the title's
 /// description of it, and whether it goes in its submission whatever the
@@ -1737,17 +1740,19 @@ impl Unwatched {
 /// where the log cannot answer the bytes are digested at every asking, a
 /// video's uploaded unread, as [`Unwatched`] says; a digest that differs
 /// from the last upload's makes it due. Memory found partly readable is
-/// looked at once every 30 frames once uploaded, unless asked to go now,
-/// and a read of it that finds only zeros keeps the upload before. A copy
+/// read once every 30 frames, unless asked to go now, and a read of it
+/// that finds only zeros is not uploaded, the copy left as it was, so a
+/// texture whose memory the title has not filled yet stays due. A copy
 /// holding the levels from its base on reads
 /// and watches only the bytes those levels lie in, spec 07 3.5, as the
 /// rest is other textures' memory. None as well where the upload is given
 /// up for good, for a texture without a console layout (said once), one
 /// in a pipe or bank mode, whose addresses follow the console's pipes and
 /// which the title lays out only for targets the host renders, spec 07
-/// 3.4 (said once), or a detile that fails, the copy noted as uploaded so
-/// that views show it as it is; and when the host gives no staging
-/// memory.
+/// 3.4 (said once), a copy the host gives no footprints of (said once),
+/// or a detile that fails, the copy noted as uploaded so that views show
+/// it as it is; and when the host gives no staging memory now, the upload
+/// then left for a later submission.
 pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let frame = crate::queue::presenting().then(crate::queue::presents);
     let copy = &upload.copy;
@@ -1790,11 +1795,15 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let whole = crate::memory::copy::read_whole(from, &mut title);
     if !whole && let Some(frame) = frame {
         let last = copy.partly_at.swap(frame + 1, Ordering::AcqRel);
-        if !upload.now && taken != 0 && last != 0 && frame + 1 < last + PARTLY_FRAMES {
+        if !upload.now && last != 0 && frame + 1 < last + PARTLY_FRAMES {
             copy.partly_at.store(last, Ordering::Release);
             count_upload(LEFT_OUT);
             return None;
         }
+    }
+    if !whole && title.iter().all(|&byte| byte == 0) {
+        count_upload(LEFT_OUT);
+        return None;
     }
     let digest = if check == Check::Written {
         0
@@ -1807,17 +1816,31 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
             Some(_) => taken == 0 || copy.digest.load(Ordering::Acquire) != digest,
             None => changed_found(copy, (check, frame), digest),
         };
-        if !whole && taken != 0 && title.iter().all(|&byte| byte == 0) {
-            copy.digest.store(digest, Ordering::Release);
-            count_upload(LEFT_OUT);
-            return None;
-        }
         if !changed {
             count_upload(LEFT_OUT);
             return None;
         }
         digest
     };
+    stage(host, upload, &texture, &title, (stamp, digest))
+}
+
+/// `title`, the bytes of `upload`'s texture laid out as `texture` from the
+/// copy's base level on, detiled into a staging buffer at the host's
+/// footprints of the copy, with the write log's `stamp` and the bytes'
+/// `digest`; none where the host gives no footprints of the copy, said
+/// once, or the detile fails, the copy noted as uploaded so that views
+/// show it as it is, or where the host gives no staging memory now, the
+/// upload left for a later submission.
+fn stage(
+    host: &Host,
+    upload: &Upload,
+    texture: &Texture,
+    title: &[u8],
+    (stamp, digest): (u64, u64),
+) -> Option<Staged> {
+    let (copy, description) = (&upload.copy, &upload.description);
+    let base = copy.base();
     let slices = if description.dimension == 4 {
         1
     } else {
@@ -1825,13 +1848,22 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     };
     let planes = u32::try_from(texture.planes.len()).ok()?;
     let count = planes * texture.mips.saturating_sub(base).max(1) * slices;
-    let (footprints, placed, total) = footprints_of(host, copy.texture(), count)?;
-    let buffer = factory::upload(host, total)?;
+    let Some((footprints, placed, total)) = footprints_of(host, copy.texture(), count) else {
+        if !NO_FOOTPRINTS_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", width = description.width, height = description.height, format = description.format, "the host gives no footprints of a texture's copy: its contents are not uploaded");
+        }
+        copy.note_uploaded(1);
+        return None;
+    };
+    let Some(buffer) = factory::upload(host, total) else {
+        carry(upload);
+        return None;
+    };
     let length = usize::try_from(total).ok()?;
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(std::ptr::with_exposed_provenance_mut(buffer.cpu), length)
     };
-    if let Err(error) = detile_into(&texture, slices, &title, &footprints, bytes, base) {
+    if let Err(error) = detile_into(texture, slices, title, &footprints, bytes, base) {
         tracing::warn!(target: "d3d12", ?error, width = description.width, height = description.height, format = description.format, "a texture could not be detiled for its upload");
         copy.note_uploaded(1);
         return None;
