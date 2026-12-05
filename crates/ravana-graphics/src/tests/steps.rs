@@ -40,6 +40,7 @@ fn lists_bring_title_memory_up_at_submission() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     ravana_sys::probe::install();
+    ravana_sys::safe::install();
     let Some(host) = crate::host::host() else {
         return;
     };

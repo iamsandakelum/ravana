@@ -134,6 +134,10 @@ pub struct HostList {
     epoch: u64,
     /// Calls of the title that may record into it.
     title_calls: u64,
+    /// Calls of the title that may write buffer memory as it runs, which
+    /// what its indirect executions read their records from may lie in:
+    /// copies and clears.
+    title_writes: u64,
     /// When left open for the title's next reset: (title calls + 1, epoch
     /// + 1); zeros when not.
     left_open: (u64, u64),
@@ -215,6 +219,7 @@ impl HostList {
             worked: false,
             epoch: EPOCHS.fetch_add(1, Ordering::Relaxed),
             title_calls: 0,
+            title_writes: 0,
             left_open: (0, 0),
             open: true,
             held: Vec::new(),
@@ -252,6 +257,18 @@ impl HostList {
     /// it was made.
     pub const fn title_calls(&self) -> u64 {
         self.title_calls
+    }
+
+    /// Counts a call of the title that may write buffer memory as the list
+    /// runs: a copy or a clear.
+    pub fn title_write(&mut self) {
+        self.title_writes += 1;
+    }
+
+    /// The calls of the title that may write buffer memory as the list
+    /// runs counted since it was made.
+    pub const fn title_writes(&self) -> u64 {
+        self.title_writes
     }
 
     /// Defers a write until the list has run: something that does work.

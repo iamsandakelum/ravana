@@ -34,6 +34,7 @@ use super::bake::{self, Ahead};
 use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
 use super::buffers::{Copies, Held};
 use super::clamp::Records;
+use super::clamped::Closed;
 use super::dispatch::{counts_threads, cut_groups, groups, mesh_groups};
 use super::drops::{self, Why};
 use super::fill_light;
@@ -649,8 +650,10 @@ unsafe fn run(
     } else {
         dropped(Why::Unrecorded);
     }
-    if matches!(call, Call::Dispatch) || stores(&made) {
-        pc.indirect.close_batch();
+    if matches!(call, Call::Dispatch) {
+        pc.indirect.close_batch(Closed::Dispatch);
+    } else if stores(&made) {
+        pc.indirect.close_batch(Closed::Store);
     }
 }
 
@@ -724,12 +727,16 @@ fn batched(
 ) -> Option<Reading> {
     let base = table::find(host, arguments, 1)?.shader_buffer().gpu;
     let offset = source.checked_sub(base)?;
-    let calls = pc.title_calls();
+    let writes = if super::batch::ON_CALLS.on() {
+        pc.title_calls()
+    } else {
+        pc.title_writes()
+    };
     let (places, at) = pc.indirect.batched(
         host,
         recording,
         &mut pc.scratch,
-        (base, offset, kind, calls),
+        (base, offset, kind, writes),
     )?;
     Some(Reading {
         arguments: places,
@@ -1104,8 +1111,10 @@ unsafe fn run_indirect(
         return;
     }
     execute(pc, made_signature, &reading);
-    if kind == DISPATCH || stores(&made) {
-        pc.indirect.close_batch();
+    if kind == DISPATCH {
+        pc.indirect.close_batch(Closed::Dispatch);
+    } else if stores(&made) {
+        pc.indirect.close_batch(Closed::Store);
     }
     pc.indirect.keep(Arc::clone(&made));
     RAN.fetch_add(1, Ordering::Relaxed);

@@ -370,6 +370,7 @@ unsafe fn clear(
         return;
     };
     pc.title_call();
+    pc.title_write();
     let Some(found) = (unsafe { target_record(handle, tag) }) else {
         if !CLEAR_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", handle = format_args!("{handle:#x}"), "a clear names a handle with no target record: it is left out");

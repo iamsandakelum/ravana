@@ -23,6 +23,7 @@ pub mod batch;
 pub mod binder;
 pub mod buffers;
 pub mod clamp;
+pub mod clamped;
 pub mod dispatch;
 pub mod drops;
 pub mod fill_light;
