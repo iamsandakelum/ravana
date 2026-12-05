@@ -544,6 +544,25 @@ fn writes_earlier_read(read: &[Vec<(u64, u64)>], index: usize, to: u64, length: 
         .any(|&(start, stop)| start < end && to < stop)
 }
 
+/// Has the guards' line said each meter second, the first time asked.
+pub fn speak_guards_once() {
+    static SPEAKING: std::sync::Once = std::sync::Once::new();
+    SPEAKING.call_once(|| crate::output::meter::add_speaker(speak_guards));
+}
+
+/// The guards' line each meter second, per frame: the write faults the
+/// game's threads took on memory guarded for changes and ran on from, and
+/// the milliseconds the handler spent on them on those threads.
+fn speak_guards(frames: u64, _long: bool) {
+    let [faults, micros] = ravana_watch::fault::take_writes();
+    if faults == 0 {
+        return;
+    }
+    let per = |count: u64| format!("{:.1}", per_frame(count, frames));
+    let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
+    tracing::info!(target: "host", faults = per(faults), handler_ms = millis(micros), "write faults the game took on guarded memory, a frame");
+}
+
 #[cfg(test)]
 mod tests {
     use super::{per_frame, spreading, writes_earlier_read};

@@ -396,6 +396,7 @@ fn ask_write_log(lists: &[&HostList], begun: Option<ravana_watch::ask::Early>, d
         super::pending::timed(Phase::Guards, || {
             ravana_watch::guards::guard_batch(&super::pending::guarded(lists));
         });
+        super::pending::speak_guards_once();
     });
 }
 

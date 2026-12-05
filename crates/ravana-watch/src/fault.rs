@@ -42,6 +42,10 @@ static INSTALLED: OnceLock<bool> = OnceLock::new();
 /// Accesses that came back after a mapping change.
 static CAME_BACK: AtomicU64 = AtomicU64::new(0);
 
+/// Write faults the handler let the game's thread run on from since they
+/// were last taken, and the microseconds it spent on them.
+static WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 thread_local! {
     /// The last address a fault here was sent back to without asking
     /// Windows, how many times in a row, and when.
@@ -62,6 +66,15 @@ pub fn install() -> bool {
 /// Accesses that came back after a mapping change.
 pub fn came_back() -> u64 {
     CAME_BACK.load(Ordering::Relaxed)
+}
+
+/// The write faults the handler let the game's thread run on from since
+/// they were last taken, and the microseconds it spent on them, the counts
+/// starting again.
+pub fn take_writes() -> [u64; 2] {
+    WRITES
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
 }
 
 /// The handler. An exception in one of the fault-tolerant routines that is
@@ -103,8 +116,21 @@ fn fail_or_pass(fault: &mut Fault<'_>, ours: bool) -> Verdict {
     }
 }
 
-/// A write fault at `address`.
+/// A write fault at `address`, counted with the handler's time when the
+/// thread runs on from it.
 fn handle_write(fault: &mut Fault<'_>, address: usize, ours: bool) -> Verdict {
+    let began = Instant::now();
+    let verdict = handle_write_now(fault, address, ours);
+    if verdict == Verdict::Resume {
+        let spent = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        WRITES[0].fetch_add(1, Ordering::Relaxed);
+        WRITES[1].fetch_add(spent, Ordering::Relaxed);
+    }
+    verdict
+}
+
+/// [`handle_write`] itself.
+fn handle_write_now(fault: &mut Fault<'_>, address: usize, ours: bool) -> Verdict {
     let settings = settings::get();
     let block = block_of(address);
     if !ours
