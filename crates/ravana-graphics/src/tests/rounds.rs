@@ -2,15 +2,21 @@
 //! its placed shader-visible descriptor heaps, with values of their own.
 
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
 use windows::core::Interface;
 
+use super::copy_slots::{pattern, title_texture};
 use super::method;
 use crate::descriptor::heap::{DescriptorHeap, create};
-use crate::descriptor::record::VIEW_TAG;
-use crate::descriptor::round::{Shape, round, with_records};
-use crate::descriptor::write::sampler;
+use crate::descriptor::pc::rebuild_slot;
+use crate::descriptor::record::{self, VIEW_TAG};
+use crate::descriptor::round::{Seen, Shape, changed_records, left_to_draws, round, with_records};
+use crate::descriptor::write::{sampler, shader_resource};
+use crate::draw::backlog::{Backlog, Shadow};
+use crate::draw::heap_pass;
+use crate::draw::stamps::{Stamps, Switches};
 use crate::object::{Object, S_OK};
 
 /// A heap of `kind` with `count` slots and `flags`, at the placement
@@ -135,4 +141,148 @@ fn rounds_follow_raw_writes() {
     assert!(!own_card.shows(2));
     assert_eq!((release(scratch), release(placed), release(own)), (0, 0, 0));
     drop(memory);
+}
+
+/// The 32 bytes of a slot holding the record `(i, g)`.
+fn record_words(i: u32, g: u32) -> Vec<u8> {
+    let mut words = vec![0_u8; 32];
+    words[..4].copy_from_slice(&VIEW_TAG.to_le_bytes());
+    words[4..8].copy_from_slice(&i.to_le_bytes());
+    words[8..12].copy_from_slice(&g.to_le_bytes());
+    words
+}
+
+/// The key a slot keeps of the record `(i, g)`.
+fn key(i: u32, g: u32) -> u64 {
+    u64::from(g) << 32 | u64::from(i)
+}
+
+/// Spec 05 3.23's compare: of the slots read, only those whose record is
+/// not the one last seen are found, with the new key, 0 for a record that
+/// went; the last seen take the new ones, so the same bytes again find
+/// nothing; slots past the last seen are passed by.
+#[test]
+fn compares_records_with_the_last_seen() {
+    let shape = Shape {
+        start: 0,
+        step: 32,
+        count: 5,
+    };
+    let mut bytes = Vec::new();
+    bytes.extend(record_words(7, 1));
+    bytes.extend(record_words(8, 1));
+    bytes.extend(vec![0_u8; 32]);
+    bytes.extend(record_words(6, 2));
+    let mut last = vec![0, 0, key(7, 1), key(9, 1), key(5, 1)];
+    assert_eq!(
+        changed_records(shape, 2, &bytes, &mut last),
+        vec![(3, key(8, 1)), (4, 0)]
+    );
+    assert_eq!(last, [0, 0, key(7, 1), key(8, 1), 0]);
+    assert_eq!(
+        changed_records(shape, 2, &bytes, &mut last),
+        Vec::<(u32, u64)>::new()
+    );
+}
+
+/// Spec 05 3.16: a new record of a slot a draw read through a table is
+/// left to the draws for 8 frames after the read, and a slot no table
+/// read is not.
+#[test]
+fn leaves_tables_to_draws() {
+    let shadow = Arc::new(Shadow::new(16));
+    let queue = Mutex::new(Backlog::new(Arc::clone(&shadow)));
+    let stamps = Stamps::new(16);
+    let plain = Switches {
+        kept: false,
+        reread: false,
+    };
+    stamps.table((3, 100, true), (&queue, &shadow), plain);
+    stamps.table((4, 100, false), (&queue, &shadow), plain);
+    assert!(left_to_draws(&stamps, 3, 100));
+    assert!(left_to_draws(&stamps, 3, 108));
+    assert!(!left_to_draws(&stamps, 3, 109));
+    assert!(left_to_draws(&stamps, 4, 104));
+    assert!(!left_to_draws(&stamps, 5, 100));
+}
+
+/// New records of constant and placed views wait 4 frames for a draw:
+/// those found in a frame come back together 4 frames on, in order and
+/// each once, and later ones wait their own 4 frames.
+#[test]
+fn waits_four_frames_for_a_draw() {
+    let mut seen = Seen::default();
+    seen.wait(10, vec![9, 4, 9]);
+    seen.wait(12, vec![4]);
+    assert_eq!(seen.take_waited(13), Vec::<u32>::new());
+    assert_eq!(seen.take_waited(14), vec![4, 9]);
+    assert_eq!(seen.take_waited(15), Vec::<u32>::new());
+    assert_eq!(seen.take_waited(16), vec![4]);
+    assert_eq!(seen.take_waited(40), Vec::<u32>::new());
+}
+
+/// On the card: of two view records the title copies as bytes into a
+/// placed view heap, the one in a slot no table read is made by the round
+/// and the one in a slot a draw read through a table is left to the draw;
+/// a new record copied over a made slot a draw reads through a table is
+/// left too, the slot showing what it was made from until the draw makes
+/// it from the new record.
+#[test]
+fn rounds_leave_draws_tables() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (texture_memory, texture) = title_texture(&pattern(23));
+    let (made, scratch) = heap(0, 4, 0, (0, 0));
+    assert_eq!(made, S_OK);
+    let scratch_heap = unsafe { Object::<DescriptorHeap>::state(scratch) };
+    let sources = [
+        scratch_heap.handle(0).unwrap(),
+        scratch_heap.handle(1).unwrap(),
+    ];
+    for source in sources {
+        unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), source) };
+    }
+    let keys = sources.map(|source| {
+        let (i, g) = unsafe { record::read(source, VIEW_TAG) }.unwrap();
+        key(i, g)
+    });
+    assert_ne!(keys[0], keys[1]);
+    let mut memory = vec![0_u64; 16 * 4];
+    let at = memory.as_mut_ptr().expose_provenance();
+    let (made, placed) = heap(0, 16, 1, (at as u64, 16 * 32));
+    assert_eq!(made, S_OK);
+    let title = unsafe { Object::<DescriptorHeap>::state(placed) };
+    let Some(card) = title.card_side() else {
+        panic!("no card side of a placed view heap");
+    };
+    let copy = |source: usize, slot: usize| unsafe {
+        std::ptr::copy_nonoverlapping(
+            std::ptr::with_exposed_provenance::<u8>(source),
+            std::ptr::with_exposed_provenance_mut::<u8>(at + slot * 32),
+            32,
+        );
+    };
+    copy(sources[0], 5);
+    round(host);
+    assert_eq!(card.built_key(5), keys[0]);
+    copy(sources[0], 6);
+    heap_pass::table_slot(title, 6, true);
+    round(host);
+    assert!(!card.shows(6));
+    copy(sources[1], 5);
+    heap_pass::table_slot(title, 5, true);
+    round(host);
+    assert_eq!(card.built_key(5), keys[0]);
+    rebuild_slot(host, &card, title, 5, true);
+    assert_eq!(card.built_key(5), keys[1]);
+    drop(card);
+    assert_eq!(
+        (release(scratch), release(placed), release(texture)),
+        (0, 0, 0)
+    );
+    drop((memory, texture_memory));
 }
