@@ -159,12 +159,14 @@ impl Host {
     /// Puts `lists` on the queue without waiting for them, under the
     /// submission lock, so what is run on the queue after them, a
     /// submission waited for among it, runs behind them and the card's
-    /// implicit states of their resources decay between the two.
+    /// implicit states of their resources decay between the two; they run
+    /// behind every send of bytes up on the copy queue so far.
     pub fn queue_lists(&self, lists: &[Option<ID3D12CommandList>]) {
         if crate::list::send::collect(lists) {
             return;
         }
         let _turn = self.turn();
+        crate::memory::copy_queue::behind(&self.queue);
         unsafe { self.queue.ExecuteCommandLists(lists) };
         self.sent(lists, "a submission");
     }
@@ -284,9 +286,10 @@ impl Host {
     }
 
     /// Runs `lists` on the queue and waits for the card to finish them,
-    /// under the submission lock: a submission with nothing in flight. One
-    /// the card took over 250 ms with is warned of, and a device lost
-    /// meanwhile ends the run.
+    /// under the submission lock, behind every send of bytes up on the copy
+    /// queue so far: a submission with nothing in flight. One the card took
+    /// over 250 ms with is warned of, and a device lost meanwhile ends the
+    /// run.
     ///
     /// # Errors
     ///
@@ -296,6 +299,7 @@ impl Host {
         let started = Instant::now();
         *submitted += 1;
         let value = *submitted;
+        crate::memory::copy_queue::behind(&self.queue);
         unsafe { self.queue.ExecuteCommandLists(lists) };
         self.sent(lists, "a host submission");
         check("Signal", unsafe {

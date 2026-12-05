@@ -1,0 +1,322 @@
+//! The copy queue that takes bytes the processor sends up to buffers on
+//! the card ahead of submissions. A send's copies go in the order their
+//! bytes were taken: a copy all of whose bytes later copies of the send
+//! write is left out, as those hold later bytes, and the rest go as runs
+//! whose copies write no byte another of the run writes, each run a list
+//! and a call of its own, so a byte two runs write is written by the later
+//! run last. The queue's fence is signalled behind each send, and every
+//! list put on the host's queue afterwards goes behind what was sent
+//! before it, the host's queue waiting on that fence unless it was told to
+//! wait for as much already or the fence has passed it. A send's lists,
+//! their allocators and the upload buffers of its own the copies read are
+//! kept until the fence has passed it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::core::Interface;
+
+use super::factory::Buffer;
+use crate::host::Host;
+
+/// A copy the copy queue makes: `length` bytes from `offset` of upload
+/// buffer `from` to `at` of buffer `to` on the card.
+#[derive(Debug, Clone)]
+pub struct Up {
+    /// The buffer written.
+    pub to: ID3D12Resource,
+    /// Where in it.
+    pub at: u64,
+    /// The upload buffer read.
+    pub from: ID3D12Resource,
+    /// Where in it.
+    pub offset: u64,
+    /// The bytes.
+    pub length: u64,
+}
+
+/// The copy queue and its fence, made at the first send.
+#[derive(Debug)]
+struct Queue {
+    /// The queue.
+    queue: ID3D12CommandQueue,
+    /// Its fence, signalled behind each send.
+    fence: ID3D12Fence,
+}
+
+/// The copy queue, made once; none where the device made none.
+static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
+
+/// The value of the fence signalled behind the last send.
+static SENT: AtomicU64 = AtomicU64::new(0);
+
+/// Taken around a send, so sends' lists and signals go in order.
+static SENDING: Mutex<()> = Mutex::new(());
+
+/// The value of the fence the host's queue was told to wait for last.
+static WAITED: Mutex<u64> = Mutex::new(0);
+
+/// The lists kept for later sends, each with its allocator and the value
+/// of the send it went in.
+static LISTS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// The upload buffers kept until the fence passes the value of the send
+/// that read them.
+static HELD: Mutex<Vec<(u64, Buffer)>> = Mutex::new(Vec::new());
+
+/// Since the meter last spoke: sends, copies, bytes, calls and waits of
+/// the host's queue.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether the line was given to the meter.
+static SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A list of the copy queue's kept for a later send: the value of the send
+/// it went in, its allocator and the list.
+type Kept = (u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// The copy queue of `host`'s device, made the first time; none where the
+/// device makes no queue or fence.
+fn queue(host: &Host) -> Option<&'static Queue> {
+    QUEUE
+        .get_or_init(|| {
+            let device = host.device();
+            let description = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            };
+            let queue: ID3D12CommandQueue =
+                unsafe { device.CreateCommandQueue(&raw const description) }.ok()?;
+            crate::removal::name(&queue, || String::from("the copy queue of bytes sent up"));
+            let fence: ID3D12Fence =
+                unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            Some(Queue { queue, fence })
+        })
+        .as_ref()
+}
+
+/// The value of the copy queue's fence the card has passed: every send up
+/// to it has run.
+pub fn finished() -> u64 {
+    QUEUE
+        .get()
+        .and_then(Option::as_ref)
+        .map_or(0, |queue| unsafe { queue.fence.GetCompletedValue() })
+}
+
+/// Sends `ups` on `host`'s copy queue in the order given, the order their
+/// bytes were taken, as the module says, keeping `held` until they have
+/// run: the value of the fence signalled behind them, which every list put
+/// on the host's queue afterwards waits for; none when there is nothing to
+/// send or no queue, `held` let go at once then.
+pub fn send(host: &Host, ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
+    if ups.is_empty() {
+        return None;
+    }
+    let queue = queue(host)?;
+    let _sending = SENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let value = SENT.load(Ordering::Acquire) + 1;
+    let places: Vec<(usize, u64, u64)> = ups
+        .iter()
+        .map(|up| (up.to.as_raw().addr(), up.at, up.length))
+        .collect();
+    for run in runs(&places) {
+        let Some((allocator, list)) = fresh_list(host) else {
+            crate::failure::fail("no list for the copy queue of bytes sent up");
+        };
+        for up in run.iter().filter_map(|&index| ups.get(index)) {
+            unsafe { list.CopyBufferRegion(&up.to, up.at, &up.from, up.offset, up.length) };
+            COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            COUNTS[2].fetch_add(up.length, Ordering::Relaxed);
+        }
+        let closed = unsafe { list.Close() };
+        let sent = closed.and_then(|()| list.cast::<ID3D12CommandList>());
+        match sent {
+            Ok(sent) => unsafe { queue.queue.ExecuteCommandLists(&[Some(sent)]) },
+            Err(error) => crate::failure::fail(&format!(
+                "copies could not be sent on the copy queue of bytes sent up: {error}"
+            )),
+        }
+        crate::failure::if_lost(|| String::from("a list of the copy queue of bytes sent up"));
+        COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        LISTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((value, allocator, list));
+    }
+    if let Err(error) = unsafe { queue.queue.Signal(&queue.fence, value) } {
+        crate::failure::fail(&format!(
+            "the fence of the copy queue of bytes sent up could not be signalled: {error}"
+        ));
+    }
+    SENT.store(value, Ordering::Release);
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(held.into_iter().map(|buffer| (value, buffer)));
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    Some(value)
+}
+
+/// Makes the host's queue `queue` run nothing put on it from now on
+/// before the copy queue has run every send so far: told to wait for the
+/// fence's value of the last send, unless it was told to wait for as much
+/// already or the fence has passed it. Called under the host's submission
+/// lock, as lists are put on its queue, so whatever goes there after it is
+/// behind the copies.
+pub fn behind(queue: &ID3D12CommandQueue) {
+    let value = SENT.load(Ordering::Acquire);
+    if value == 0 {
+        return;
+    }
+    let mut waited = WAITED.lock().unwrap_or_else(PoisonError::into_inner);
+    if value <= *waited {
+        return;
+    }
+    *waited = value;
+    let Some(copies) = QUEUE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    if unsafe { copies.fence.GetCompletedValue() } >= value {
+        return;
+    }
+    if let Err(error) = unsafe { queue.Wait(&copies.fence, value) } {
+        crate::failure::fail(&format!(
+            "the host's queue could not be told to wait for the copy queue of bytes sent up: {error}"
+        ));
+    }
+    COUNTS[4].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A list of the copy queue's, open on its allocator: one whose send has
+/// run, reset, or a new one; the upload buffers held for sends that have
+/// run let go on the way. None where the device makes none.
+fn fresh_list(host: &Host) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+    let done = finished();
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&(value, _)| value > done);
+    let kept = {
+        let mut lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+        lists
+            .iter()
+            .position(|&(value, ..)| value <= done)
+            .map(|place| lists.swap_remove(place))
+    };
+    if let Some((_, allocator, list)) = kept {
+        let reset =
+            unsafe { allocator.Reset() }.and_then(|()| unsafe { list.Reset(&allocator, None) });
+        if reset.is_ok() {
+            return Some((allocator, list));
+        }
+    }
+    let device = host.device();
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.ok()?;
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None) }
+            .ok()?;
+    crate::removal::name(&list, || {
+        String::from("a list of the copy queue of bytes sent up")
+    });
+    Some((allocator, list))
+}
+
+/// Ranges `[from, to)` of one buffer apart, by their start, those that
+/// touch joined.
+#[derive(Debug, Default)]
+struct Spans(BTreeMap<u64, u64>);
+
+impl Spans {
+    /// Whether one range holds all of `[from, to)`.
+    fn covers(&self, from: u64, to: u64) -> bool {
+        self.0
+            .range(..=from)
+            .next_back()
+            .is_some_and(|(_, &end)| end >= to)
+    }
+
+    /// Whether a range shares a byte with `[from, to)`.
+    fn meets(&self, from: u64, to: u64) -> bool {
+        self.0
+            .range(..to)
+            .next_back()
+            .is_some_and(|(_, &end)| end > from)
+    }
+
+    /// Takes `[from, to)` in, joined with the ranges it touches.
+    fn add(&mut self, from: u64, to: u64) {
+        let (mut from, mut to) = (from, to);
+        if let Some((&start, &end)) = self.0.range(..=from).next_back()
+            && end >= from
+        {
+            from = start;
+            to = to.max(end);
+        }
+        let inside: Vec<u64> = self.0.range(from..=to).map(|(&start, _)| start).collect();
+        for start in inside {
+            if let Some(end) = self.0.remove(&start) {
+                to = to.max(end);
+            }
+        }
+        self.0.insert(from, to);
+    }
+}
+
+/// The copies `copies`, each the buffer it writes by its address, the
+/// offset there and its bytes, in the order their bytes were taken, as the
+/// copy queue's runs: places in `copies`, in order. A copy all of whose
+/// bytes later copies write is left out; a copy that writes a byte an
+/// earlier copy of the run writes begins the next run.
+pub fn runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    let mut later: HashMap<usize, Spans> = HashMap::new();
+    let mut kept = vec![false; copies.len()];
+    for (index, &(to, at, length)) in copies.iter().enumerate().rev() {
+        let spans = later.entry(to).or_default();
+        if !spans.covers(at, at + length) {
+            kept[index] = true;
+            spans.add(at, at + length);
+        }
+    }
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut run: HashMap<usize, Spans> = HashMap::new();
+    for (index, &(to, at, length)) in copies.iter().enumerate().filter(|&(index, _)| kept[index]) {
+        if runs.is_empty()
+            || run
+                .get(&to)
+                .is_some_and(|spans| spans.meets(at, at + length))
+        {
+            runs.push(Vec::new());
+            run.clear();
+        }
+        run.entry(to).or_default().add(at, at + length);
+        if let Some(last) = runs.last_mut() {
+            last.push(index);
+        }
+    }
+    runs
+}
+
+/// Tells what the copy queue sent in the last second, when it sent
+/// anything: sends, copies, kibibytes, calls and the waits of the host's
+/// queue behind them.
+fn speak(_frames: u64, _long: bool) {
+    let [sends, copies, bytes, calls, waits] = COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if sends == 0 {
+        return;
+    }
+    tracing::info!(target: "d3d12", sends, copies, kib = bytes >> 10, calls, waits, "bytes sent up on the copy queue in the last second");
+}
+
+#[cfg(test)]
+mod tests;
