@@ -429,7 +429,8 @@ impl HostList {
     /// the twins behind; writing a twin, through unordered views or as a
     /// copy's destination, leaves the depth side behind once the call is
     /// bound, [`HostList::twins_written`]. A 24-bit depth plane's twin,
-    /// which no copy moves, is drawn into the plane at the list's close.
+    /// which no copy moves, is drawn into the plane before the list's next
+    /// draw or dispatch, [`HostList::give_twins_back`], or at its close.
     fn keep_in_step(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
         let (depth, side, write) = if copy.twin().is_some() {
             (Arc::clone(copy), 0, wanted & DEPTH_WRITES != 0)
@@ -562,22 +563,54 @@ impl HostList {
 
     /// Records the pass that draws the depth plane of `depth` from its
     /// twin, the copy in the depth-write state and the twin readable by
-    /// pixel programs, then back to unordered access.
-    fn draw_plane(&mut self, depth: &Arc<PcTexture>) {
+    /// pixel programs, then back to unordered access, counted as at the
+    /// list's close when `at_close`; whether it was recorded.
+    fn draw_plane(&mut self, depth: &Arc<PcTexture>, at_close: bool) -> bool {
         let (Some(plane), Some(host)) = (depth.plane().cloned(), crate::host::made()) else {
-            return;
+            return false;
         };
         self.want_plain(depth, DEPTH_WRITE);
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
-        super::twins::draw_plane(host.device(), &self.list, depth.texture(), plane.texture());
+        let drawn =
+            super::twins::draw_plane(host.device(), &self.list, depth.texture(), plane.texture());
         self.want_plain(&plane, UNORDERED_ACCESS);
+        if drawn {
+            super::twins::count(if at_close {
+                super::twins::Counted::DrawnAtClose
+            } else {
+                super::twins::Counted::DrawnBeforeCall
+            });
+        }
+        drawn
     }
 
-    /// Before the list closes, spec 03 3.6: each depth copy whose twins it
-    /// wrote last is given what they hold, a 24-bit depth plane by the
-    /// pass, which sets the list's heaps and pipeline and so waits for the
-    /// close, and is left readable by shaders.
-    fn planes_given_back(&mut self) {
+    /// Whether a depth copy waits for this list to give its twins back:
+    /// its twins written by the list since, or its 24-bit plane's pass
+    /// still to come.
+    pub fn twins_pending(&self) -> bool {
+        self.twins
+            .iter()
+            .any(|used| used.behind[0] == Some(true) || used.late)
+    }
+
+    /// Before a draw or dispatch, spec 03 3.6 as the console sees it, where
+    /// what shaders write through the unordered views of a depth texture is
+    /// in its planes for the next call: each depth copy whose twins this
+    /// list wrote is given what they hold, and a 24-bit plane still to be
+    /// drawn is drawn now, where the spec waits for the list's close and the
+    /// list's later draws test the plane as the frame before left it.
+    /// Whether a pass was recorded: it sets the list's heaps, root
+    /// signature, pipeline, depth target, viewport, scissor and topology,
+    /// which the caller sets again for the title.
+    pub fn give_twins_back(&mut self) -> bool {
+        self.given_back(false).1
+    }
+
+    /// Gives back each depth copy whose twins this list wrote or whose
+    /// 24-bit plane waits for its pass, as [`HostList::give_twins_back`]
+    /// says, counted as at the list's close when `at_close`: the copies
+    /// given back, and whether a pass was recorded.
+    fn given_back(&mut self, at_close: bool) -> (Vec<Arc<PcTexture>>, bool) {
         let mut written = Vec::new();
         for used in &mut self.twins {
             let back = used.behind[0] == Some(true);
@@ -587,6 +620,8 @@ impl HostList {
                 used.late = false;
             }
         }
+        let mut passed = false;
+        let mut given = Vec::with_capacity(written.len());
         for (depth, back, late) in written {
             let pass = if back {
                 self.bring(&depth, false)
@@ -594,8 +629,19 @@ impl HostList {
                 late
             };
             if pass {
-                self.draw_plane(&depth);
+                passed |= self.draw_plane(&depth, at_close);
             }
+            given.push(depth);
+        }
+        (given, passed)
+    }
+
+    /// Before the list closes, spec 03 3.6: each depth copy whose twins it
+    /// wrote last is given what they hold, as before a call, and is left
+    /// readable by shaders.
+    fn planes_given_back(&mut self) {
+        let (given, _) = self.given_back(true);
+        for depth in given {
             self.want_plain(&depth, depth.legal(0x40 | 0x80));
         }
     }

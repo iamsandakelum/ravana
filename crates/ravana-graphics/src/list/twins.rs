@@ -18,7 +18,7 @@
 //! depth bits. A 32-bit float twin is written as it is.
 
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Foundation::RECT;
@@ -80,9 +80,55 @@ const RING: u32 = 256;
 /// unsigned steps.
 const STEP_TWIN: u32 = 53;
 
-/// Stencil planes copied into twins and back, and depth planes drawn from
-/// their twins, so far.
-static DONE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// What the twins' copies and passes did since the meter last spoke, by
+/// [`Counted`].
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Whether the twins' line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// What [`count`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counted {
+    /// A stencil plane copied into its twin.
+    StencilIntoTwin,
+    /// A stencil twin copied into its plane.
+    StencilIntoPlane,
+    /// A 32-bit float depth plane copied into its twin.
+    PlaneIntoTwin,
+    /// A 32-bit float depth plane's twin copied into the plane.
+    PlaneFromTwin,
+    /// A depth plane drawn from its twin before a draw or dispatch.
+    DrawnBeforeCall,
+    /// A depth plane drawn from its twin at a list's close.
+    DrawnAtClose,
+}
+
+/// Counts one `what`, the twins' line given to the meter the first time.
+pub fn count(what: Counted) {
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    COUNTS[what as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Tells what the twins' copies and passes did in the last second, when
+/// they did anything.
+fn speak(_frames: u64, _long: bool) {
+    let [
+        stencil_in,
+        stencil_back,
+        plane_in,
+        plane_back,
+        drawn_mid_list,
+        drawn_at_close,
+    ] = COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if stencil_in + stencil_back + plane_in + plane_back + drawn_mid_list + drawn_at_close > 0 {
+        tracing::info!(target: "d3d12", stencil_in, stencil_back, plane_in, plane_back, drawn_mid_list, drawn_at_close, "depth twins in the last second");
+    }
+}
 
 /// The pass's root signature and pipeline for one kind of twin and one
 /// depth format.
@@ -321,7 +367,6 @@ pub fn draw_plane(
             unsafe { list.DrawInstanced(3, 1, 0, 0) };
         }
     }
-    DONE[2].fetch_add(1, Ordering::Relaxed);
     true
 }
 
@@ -339,8 +384,8 @@ pub fn copy_stencil(
 ) {
     let shape = unsafe { depth.GetDesc() };
     let planes = u32::from(shape.MipLevels) * u32::from(shape.DepthOrArraySize);
-    let count = usize::try_from(planes).unwrap_or(0);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count];
+    let length = usize::try_from(planes).unwrap_or(0);
+    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); length];
     unsafe {
         device.GetCopyableFootprints(
             &raw const shape,
@@ -385,7 +430,11 @@ pub fn copy_stencil(
         drop(ManuallyDrop::into_inner(origin.pResource));
     }
     transition(list, through, source, common);
-    DONE[usize::from(!into_twin)].fetch_add(1, Ordering::Relaxed);
+    count(if into_twin {
+        Counted::StencilIntoTwin
+    } else {
+        Counted::StencilIntoPlane
+    });
 }
 
 /// Records on `list` the copy of the 32-bit float depth plane of the
@@ -411,6 +460,11 @@ pub fn copy_plane(
         drop(ManuallyDrop::into_inner(target.pResource));
         drop(ManuallyDrop::into_inner(origin.pResource));
     }
+    count(if into_twin {
+        Counted::PlaneIntoTwin
+    } else {
+        Counted::PlaneFromTwin
+    });
 }
 
 /// Subresource `index` of `texture` as a copy names it, holding a
@@ -423,10 +477,4 @@ fn level(texture: &ID3D12Resource, index: u32) -> D3D12_TEXTURE_COPY_LOCATION {
             SubresourceIndex: index,
         },
     }
-}
-
-/// Stencil planes copied into twins, twins copied into stencil planes, and
-/// depth planes drawn from their twins, so far.
-pub fn done() -> [u64; 3] {
-    DONE.each_ref().map(|count| count.load(Ordering::Relaxed))
 }

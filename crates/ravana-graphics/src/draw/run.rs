@@ -58,7 +58,7 @@ use crate::descriptor::view::TitleView;
 use crate::host::Host;
 use crate::list::host::{HostList, OneView, Standing};
 use crate::list::object::{List, ListState};
-use crate::list::record::RECTANGLE_LIST;
+use crate::list::record::{RECTANGLE_LIST, Recorded};
 use crate::list::state::DrawState;
 use crate::memory::address::{self, Ready, ReadyInputs};
 use crate::memory::copy::read_title;
@@ -600,6 +600,18 @@ fn dropped(why: Why) {
     drops::count(why);
 }
 
+/// Gives back, before a draw or dispatch on `pc`, of `host`'s device, the
+/// depth copies whose twins the list wrote or whose 24-bit planes wait
+/// for their pass, as [`HostList::give_twins_back`] says; where a pass
+/// was recorded, the title's recorded state and its targets, in the
+/// list's draw `state`, are set again as after a cut at a wait.
+fn twins_back(host: &Host, pc: &mut HostList, (state, recorded): (&DrawState, &Recorded)) {
+    if pc.twins_pending() && pc.give_twins_back() {
+        crate::list::record::replay(pc, recorded);
+        unsafe { crate::draw::targets::bind_targets(host, pc, &state.targets, state.depth) };
+    }
+}
+
 /// Binds `made` for `call` on `pc`, of `host`'s device, from the list's
 /// draw `state` and title `heaps`: the binder's root arguments and, for a
 /// draw, its buffers, `indexed` or not, the dispatch threads word holding
@@ -734,6 +746,7 @@ unsafe fn run(
         return;
     }
     let fold = fold(&made);
+    twins_back(host, pc, (state, recorded));
     if !bind_call(
         host,
         pc,
@@ -1285,6 +1298,7 @@ unsafe fn run_indirect(
         host: pc,
         state,
         heaps,
+        recorded,
         ..
     } = &mut *fields;
     let Some(pc) = pc.as_mut() else {
@@ -1300,6 +1314,7 @@ unsafe fn run_indirect(
     let Some((made, builds)) = asked(pipeline) else {
         return;
     };
+    twins_back(host, pc, (state, recorded));
     let bytes = u64::from(stride) * u64::from(most.max(1));
     let found = pc.find(host, arguments, bytes);
     let counted = count.map(|count| pc.find(host, count, 4).map(|(gpu, _)| gpu));
