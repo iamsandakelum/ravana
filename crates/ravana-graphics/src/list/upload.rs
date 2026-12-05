@@ -1,8 +1,9 @@
 //! Upload memory for `AllocateFromCommandAllocatorX`: blocks of 64 KiB
 //! from arenas of 4 MiB reserved between 4 GiB and 2^37, committed,
 //! write-watched and zeroed, kept for the process; a request of more than
-//! an arena gets one of its own, taken again by a later request it holds
-//! once given back. Freed blocks are taken again, zeroed on the way. Every
+//! an arena gets one of its own size. Any request takes the first run of
+//! free blocks long enough in any arena, a large one's among them, one bit
+//! a block, and blocks given back are taken again, zeroed on the way. Every
 //! arena is registered with the copies of title memory as a buffer covering
 //! all of it, so the card sees what the title writes there through its
 //! copy, the same copy for an address for good. The console's GPU
@@ -69,15 +70,64 @@ static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
 
 /// An arena of upload memory.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Arena {
     /// Its first byte.
     start: usize,
-    /// Its bytes: [`ARENA`], or more for one request of its own.
+    /// Its bytes: [`ARENA`], or more for a request larger than that.
     bytes: usize,
-    /// Its blocks taken, one bit each; all of them for an arena of one
-    /// request's own while that request holds it.
-    taken: u64,
+    /// Its blocks taken, one bit each, 64 to a word.
+    taken: Vec<u64>,
+}
+
+impl Arena {
+    /// A new arena at `start` of `bytes`, none of its blocks taken.
+    fn new(start: usize, bytes: usize) -> Self {
+        Self {
+            start,
+            bytes,
+            taken: vec![0; (bytes / BLOCK).div_ceil(64)],
+        }
+    }
+
+    /// Its blocks.
+    const fn blocks(&self) -> usize {
+        self.bytes / BLOCK
+    }
+
+    /// Whether block `block` is taken.
+    fn is_taken(&self, block: usize) -> bool {
+        self.taken
+            .get(block / 64)
+            .is_some_and(|word| word & (1 << (block % 64)) != 0)
+    }
+
+    /// The first of `count` free blocks side by side, if any.
+    fn free_run(&self, count: usize) -> Option<usize> {
+        let mut length = 0;
+        for block in 0..self.blocks() {
+            length = if self.is_taken(block) { 0 } else { length + 1 };
+            if length == count {
+                return Some(block + 1 - count);
+            }
+        }
+        None
+    }
+
+    /// Marks `count` blocks from block `first` on taken, or free when not
+    /// `taking`.
+    fn mark(&mut self, first: usize, count: usize, taking: bool) {
+        for block in first..(first + count).min(self.blocks()) {
+            let (word, bit) = (block / 64, 1_u64 << (block % 64));
+            if let Some(word) = self.taken.get_mut(word) {
+                if taking {
+                    *word |= bit;
+                } else {
+                    *word &= !bit;
+                }
+            }
+        }
+    }
 }
 
 /// A run of blocks handed out.
@@ -87,20 +137,6 @@ pub struct Blocks {
     pub start: usize,
     /// The bytes.
     pub bytes: usize,
-}
-
-/// The first of `count` free blocks side by side in `taken`'s 64, if
-/// any.
-pub fn free_run(taken: u64, count: u32) -> Option<u32> {
-    if count == 0 || count > 64 {
-        return None;
-    }
-    let run = if count == 64 {
-        u64::MAX
-    } else {
-        (1_u64 << count) - 1
-    };
-    (0..=64 - count).find(|&first| taken & (run << first) == 0)
 }
 
 /// Keeps `ROOM` bytes for arenas between 4 GiB and 2^37, as high as
@@ -221,64 +257,30 @@ fn refused(bytes: usize, placement: Placement, error: &ravana_sys::SysError, hel
     tracing::warn!(target: "d3d12", count, bytes, arenas = held.0, held_mib = held.1 >> 20, %error, holders = most.join(", "), "upload memory for the title's lists was refused below 2^37");
 }
 
-/// `bytes` of upload memory, zeroed: a run of blocks of an arena, or an
-/// arena of its own for more than an arena holds.
+/// `bytes` of upload memory, zeroed: the first run of free blocks long
+/// enough in any arena, one larger than [`ARENA`] made for a large request
+/// among them, else a new arena of [`ARENA`] or of the request's size.
 pub fn take(bytes: usize) -> Option<Blocks> {
     let length = bytes.max(1).checked_next_multiple_of(BLOCK)?;
+    let count = length / BLOCK;
     let mut arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
-    if length > ARENA {
-        if let Some(arena) = arenas
-            .iter_mut()
-            .find(|arena| arena.bytes != ARENA && arena.bytes >= length && arena.taken == 0)
-        {
-            arena.taken = u64::MAX;
-            let bytes = std::ptr::with_exposed_provenance_mut::<u8>(arena.start);
-            unsafe { std::ptr::write_bytes(bytes, 0, length) };
-            return Some(Blocks {
-                start: arena.start,
-                bytes: length,
-            });
-        }
-        let start = reserve(length, held(&arenas))?;
-        arenas.push(Arena {
-            start,
-            bytes: length,
-            taken: u64::MAX,
-        });
-        return Some(Blocks {
-            start,
-            bytes: length,
-        });
-    }
-    let count = u32::try_from(length / BLOCK).ok()?;
     let found = arenas
-        .iter_mut()
-        .filter(|arena| arena.bytes == ARENA)
-        .find_map(|arena| free_run(arena.taken, count).map(|first| (arena, first)));
-    if let Some((arena, first)) = found {
-        return mark(arena, first, count, length);
-    }
-    let start = reserve(ARENA, held(&arenas))?;
-    arenas.push(Arena {
-        start,
-        bytes: ARENA,
-        taken: 0,
-    });
-    mark(arenas.last_mut()?, 0, count, length)
-}
-
-/// Takes `count` blocks of `arena` from block `first` on, `length` bytes
-/// zeroed.
-fn mark(arena: &mut Arena, first: u32, count: u32, length: usize) -> Option<Blocks> {
-    let run = if count == 64 {
-        u64::MAX
+        .iter()
+        .enumerate()
+        .find_map(|(at, arena)| Some((at, arena.free_run(count)?)));
+    let (at, first) = if let Some(place) = found {
+        place
     } else {
-        ((1_u64 << count) - 1) << first
+        let size = length.max(ARENA);
+        let start = reserve(size, held(&arenas))?;
+        arenas.push(Arena::new(start, size));
+        (arenas.len() - 1, 0)
     };
-    arena.taken |= run;
-    let start = arena.start + usize::try_from(first).ok()? * BLOCK;
-    let bytes = std::ptr::with_exposed_provenance_mut::<u8>(start);
-    unsafe { std::ptr::write_bytes(bytes, 0, length) };
+    let arena = arenas.get_mut(at)?;
+    arena.mark(first, count, true);
+    let start = arena.start + first * BLOCK;
+    let zeroed = std::ptr::with_exposed_provenance_mut::<u8>(start);
+    unsafe { std::ptr::write_bytes(zeroed, 0, length) };
     Some(Blocks {
         start,
         bytes: length,
@@ -294,16 +296,9 @@ pub fn give_back(blocks: Blocks) {
     else {
         return;
     };
-    if arena.bytes != ARENA {
-        arena.taken = 0;
-        return;
-    }
     let first = (blocks.start - arena.start) / BLOCK;
-    let count = blocks.bytes / BLOCK;
-    let run = if count >= 64 {
-        u64::MAX
-    } else {
-        (1_u64 << count) - 1
-    };
-    arena.taken &= !(run << first);
+    arena.mark(first, blocks.bytes / BLOCK, false);
 }
+
+#[cfg(test)]
+mod tests;
