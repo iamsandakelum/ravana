@@ -286,7 +286,8 @@ fn land(batch: &[Job]) {
         let mut way = ON_WAY.lock().unwrap_or_else(PoisonError::into_inner);
         way.retain(|at| !batch.iter().any(|(upload, _, _)| key(&upload.copy) == *at));
     }
-    for (_, bytes, asked) in batch {
+    for (upload, bytes, asked) in batch {
+        crate::descriptor::standin::landed_ahead(&upload.copy);
         let micros = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
         BYTES.fetch_sub(*bytes, Ordering::Relaxed);
         COUNTS[0].fetch_add(1, Ordering::Relaxed);

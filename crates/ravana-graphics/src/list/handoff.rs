@@ -295,12 +295,6 @@ impl Run {
         costs::timed(Part::Remakes, || {
             crate::descriptor::waits::release();
             crate::descriptor::standin::swap(host);
-            let fresh = self
-                .sides
-                .iter()
-                .map(|side| side.host.remake_standing(host))
-                .sum();
-            crate::descriptor::standin::remade(fresh);
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         drop(awake);
@@ -781,6 +775,7 @@ impl Landing {
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {
                 side.host.finish();
+                crate::descriptor::standin::landed(side.host.number());
             }
         }
         for side in self.sides {

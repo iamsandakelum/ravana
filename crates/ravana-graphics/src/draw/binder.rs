@@ -200,7 +200,9 @@ pub trait Heaps: Copies {
     fn declare(&mut self, address: u64);
     /// Readies the PC slot of the descriptor at dword `dword` of the table
     /// starting at title handle `handle` for a draw to read, by a stage
-    /// that `stores` to buffers or not.
+    /// that `stores` to buffers or not: a texture's made over its copy at
+    /// once, never the stand-in, as the draw's list asks for the upload in
+    /// its own submission.
     fn ready(&mut self, handle: u64, dword: u32, stores: bool);
     /// The slots the PC heap of the title view heap bound mirrors; none
     /// without one.
