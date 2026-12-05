@@ -87,6 +87,8 @@ pub struct Library {
     pub new_token: unsafe extern "C" fn(*mut *mut abi::Token, *const u32) -> i32,
     /// `slSetD3DDevice(device)`.
     pub set_device: unsafe extern "C" fn(*mut c_void) -> i32,
+    /// `slUpgradeInterface(interface)`.
+    pub upgrade: unsafe extern "C" fn(*mut *mut c_void) -> i32,
 }
 
 /// DLSS's own functions, fetched once the device is handed over.
@@ -205,6 +207,7 @@ fn exports(module: usize) -> Option<(Init, Library)> {
         find("slGetFeatureFunction")?,
         find("slGetNewFrameToken")?,
         find("slSetD3DDevice")?,
+        find("slUpgradeInterface")?,
     ];
     let [
         shutdown,
@@ -217,6 +220,7 @@ fn exports(module: usize) -> Option<(Init, Library)> {
         feature_function,
         new_token,
         set_device,
+        upgrade,
     ] = addresses;
     let library = Library {
         shutdown: unsafe { function(shutdown) },
@@ -229,6 +233,7 @@ fn exports(module: usize) -> Option<(Init, Library)> {
         feature_function: unsafe { function(feature_function) },
         new_token: unsafe { function(new_token) },
         set_device: unsafe { function(set_device) },
+        upgrade: unsafe { function(upgrade) },
     };
     let init: Init = unsafe { function(init) };
     Some((init, library))
