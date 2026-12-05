@@ -125,9 +125,10 @@ impl EarlyDepthCounts {
 /// The process's counts, which the heartbeat reads.
 pub static EARLY_DEPTH: EarlyDepthCounts = EarlyDepthCounts::new();
 
-/// Whether the early-depth switch's text `text` turns it on: only `1`.
+/// Whether the early-depth switch's text `text` leaves it on: anything but
+/// `0`, as the spec's launcher runs it.
 pub fn early_depth_switch(text: Option<&str>) -> bool {
-    text == Some("1")
+    text != Some("0")
 }
 
 #[cfg(test)]
@@ -209,12 +210,12 @@ mod tests {
         assert_eq!(counts.read(), [2, 1, 1]);
     }
 
-    /// The switch is on for the text 1 alone.
+    /// The switch is off for the text 0 alone.
     #[test]
     fn reads_the_switch() {
-        assert!(early_depth_switch(Some("1")));
-        for text in [None, Some("0"), Some(" 1"), Some("true"), Some("")] {
-            assert!(!early_depth_switch(text), "{text:?}");
+        assert!(!early_depth_switch(Some("0")));
+        for text in [None, Some("1"), Some(" 0"), Some("true"), Some("")] {
+            assert!(early_depth_switch(text), "{text:?}");
         }
     }
 }

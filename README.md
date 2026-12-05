@@ -867,7 +867,7 @@ shader again.
 | `RAVANA_SHADER_OPT` | bits: 1 dead code, 2 constant folding, 4 reuse of alike results, 8 branch facts, 16 reuse of loads, 32 the first-lane shortcut, 64 wide loads | 63 | Which clean-ups and shortcuts the translator takes; `0` none |
 | `RAVANA_STRICT_JOINS` | any value | off | Needs a value for every join that feeds one a program reads, not only for those read. Stricter, for chasing translation faults; a program that cannot meet it is refused |
 | `RAVANA_F16_NEAREST` | `1` | off | Rounds 16-bit float results to nearest even, as the console does, rather than by the PC's own conversion |
-| `RAVANA_EARLY_DEPTH` | `1` | off | A pixel program that the console depth-tests before it runs, and which writes no depth or stencil, asks the PC for the same |
+| `RAVANA_EARLY_DEPTH` | `0` | on | A pixel program that the console depth-tests before it runs, and which writes no depth or stencil, asks the PC for the same, so hidden pixels are not shaded first. `0` shades them first |
 | `RAVANA_FILTER_3D` | `1` | off | A sample at level 0 of a volume texture through a linear, clamping sampler reads eight texels and blends them in the program, rather than through the sampler |
 | `RAVANA_MESH_OUTPUT_STRICT` | any value | off | Refuses a mesh program whose outputs pass the PC's 32 KiB even at its thread count, rather than giving it those limits |
 | `RAVANA_GROUP_SYNC` | `0`, `1` | every barrier waits | How far barriers wait for the whole thread group: `0` they only fence, `1` they wait only where every lane runs them |
