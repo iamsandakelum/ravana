@@ -763,6 +763,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_VIEW_INLINE` | `0` | on | Constant views and views of placed memory are written whole into their slots instead of the shared view table. `0` puts every view in the table |
 | `RAVANA_PLACED_NORMAL` | `0` | on | Views of placed memory are cleared of stray bytes, so views of one buffer ring at many offsets count as one. `0` keeps them as given, and the view table grows without end |
 | `RAVANA_HEAP_SYNC_ASIDE` | `0` | on | The views the game copies into its placed descriptor heaps are made on a thread of their own while a submission is prepared. `0` makes them on the submitting thread |
+| `RAVANA_HEAP_SYNC_AT_SUBMIT` | `0` | on | Each submission asks for those views to be made as the game submits it, so they are made while it waits its turn, and waits only for that, or for a later pass where something it waited on or an earlier submission changed the heaps. `0` asks as it is prepared, as before |
 | `RAVANA_HEAP_SYNC_EARLY` | milliseconds; `0` turns it off | 4 | While submissions come, that thread also makes what the game copied in after this long idle, so a submission's own turn finds less |
 | `RAVANA_KEEP_VIEWS` | `0` | on | A descriptor the game rewrites with a texture view that cannot be made yet goes on showing what it showed until the new view is made, as the console's card would still read the texture there. `0` shows nothing in the meantime |
 | `RAVANA_KEEP_SHOWN` | `0`, `1`, `2` | `1` | How alike the new view must be for the old one to stay: `1` a view of the same texture, of one of the same description placed elsewhere, or of the same format and shape in another size, as the game streams a texture with more or fewer levels; `2` any view of the same dimension; `0` only the same texture |
@@ -778,10 +779,10 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_TEXTURE_AWAY_MS` | milliseconds | 3000 | How long a texture whose memory the game has unmapped keeps showing before its slot goes blank, so textures the game moves do not flash black |
 | `RAVANA_SHOW_AFTER` | `0` | on | A texture the card has not been given yet shows mid grey until the submission that uploads it has run, so nothing flashes black while uploads wait their turn. `0` shows it at once, before it is filled |
 | `RAVANA_STALE_TEXTURES` | `overlap`, `0` | starts within 4 KiB | When a newly written texture view makes an older view of nearby memory stale: by default when their starts lie within 4 KiB of each other, with `overlap` when they overlap at all, with `0` never |
-| `RAVANA_QUEUE_HOST_TEXTURES` | `0` | on | The texture pass also queues textures the card writes: render targets, depth and textures shaders write. `0` queues only those the game fills |
+| `RAVANA_QUEUE_HOST_TEXTURES` | `1` | off | The texture pass also queues textures the card writes: render targets, depth and textures shaders write. Off, it queues only those the game fills |
 | `RAVANA_QUEUE_MARKS` | `0` | on | The texture backlog keeps each slot's write number where it can be read without a lock. `0` makes every look take the lock, for diagnosis or measuring |
 | `RAVANA_TABLED_TEXTURES` | `1` | off | Keeps slots that draws read through their tables in the texture backlog too |
-| `RAVANA_TABLED_REREAD` | `1` | off | Takes a slot out of the texture backlog at every table read in a frame, not just the first, for slots the game writes again between draws |
+| `RAVANA_TABLED_REREAD` | `0` | on | Takes a slot out of the texture backlog at every table read in a frame, not just the first, for slots the game writes again between draws. `0` takes it out at the first read only |
 | `RAVANA_HEAP_SPREAD` | `0` | on | The pass over buffers shaders pick by index looks at a sixteenth of them each frame, and at any new ones. `0` looks at all of them every frame |
 | `RAVANA_DEPTH_TWINS` | `0` | on | Depth textures that shaders also write get a colour twin for those writes; one with a stencil plane gets one for each plane, the stencil copied through a buffer, a 32-bit float depth plane copied and a 24-bit one drawn back from its twin when the list closes. Only the list that wrote a twin gives it back. `0` makes none |
 | `RAVANA_TEXTURE_GUARD` | `0` | on | Textures whose guarded memory saw no write are still checked for changes every 8 frames, as the game also writes them through other views of their pages. `0` checks them only when a write was seen |
@@ -799,6 +800,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_WC_KEEP_STORES` | `1` | off | Copies of the game's write-combined memory whose shader writes stay on the card send up only the bytes the game changed, so a refresh no longer puts older bytes over what shaders wrote there |
 | `RAVANA_WC_NO_BACK_MIN_KB` | KiB | 1024 | The least size of a copy of write-combined memory whose shaders' writes stay on the card |
 | `RAVANA_EXACT_POOL_MB` | MiB, `0` for none | 320, or 256 with limited RAM | The most memory kept for reuse by the pool of exact copies of buffer views; the sweep trims it, and drains it while the PC is short of memory. `0` keeps no pool |
+| `RAVANA_UPLOAD_AHEAD` | `0` | on | While unfilled textures show grey, the first upload of a texture that shaders pick by index is read, detiled and copied by two threads of their own on a copy queue of their own instead of with the frame that asked for it, at most 96 MiB at a time, and the texture shows once it is there. `0` uploads it in the asking frame's lists, within the staging budget, as before |
 | `RAVANA_UPLOAD_STAGE_MS` | milliseconds, 1 or more | 8 | How long staging texture uploads may take in one window |
 
 **Draws, lists and queues**

@@ -296,6 +296,7 @@ fn bootstrap() -> Result<u32, String> {
         return Ok(ravana_graphics::pipeline::warm::run(spec));
     }
     ravana_platform::xmem::low::keep();
+    ravana_graphics::list::upload::keep_room();
     if !std::arch::is_x86_feature_detected!("avx2") {
         return Err(String::from(
             "the game's code needs AVX2, which this processor does not have",

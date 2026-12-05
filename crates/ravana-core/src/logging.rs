@@ -125,6 +125,9 @@ static SITES: LazyLock<Mutex<HashMap<Identifier, Site>>> =
 thread_local! {
     /// Lines left out before the line this thread is logging now.
     static LEFT_OUT: Cell<u64> = const { Cell::new(0) };
+    /// Whether every line this thread logs is kept for now, by
+    /// [`keeping_all`].
+    static KEEPING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether every line is kept: `RAVANA_LOG_ALL` set to anything but 0.
@@ -132,6 +135,16 @@ fn keeps_all() -> bool {
     static ALL: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("RAVANA_LOG_ALL").is_some_and(|value| value != "0"));
     *ALL
+}
+
+/// Runs `work` with every line this thread logs in it kept, however many
+/// come from one place: for a report that is one burst by design, as
+/// every thread's stack is.
+pub fn keeping_all<T>(work: impl FnOnce() -> T) -> T {
+    let before = KEEPING.replace(true);
+    let result = work();
+    KEEPING.set(before);
+    result
 }
 
 /// Whether a line from `site` is logged now, given the lines it may log and
@@ -158,7 +171,7 @@ struct Throttle;
 impl<S: Subscriber> tracing_subscriber::Layer<S> for Throttle {
     /// Whether the event's place in the code may log it now.
     fn event_enabled(&self, event: &Event<'_>, _context: Context<'_, S>) -> bool {
-        if keeps_all() {
+        if keeps_all() || KEEPING.get() {
             LEFT_OUT.set(0);
             return true;
         }
@@ -715,8 +728,8 @@ mod tests {
     use tracing::Level;
 
     use super::{
-        BURST, Capped, FILE_MOST, LEFT_OUT, LEVEL, Logged, PER_SECOND, admit, again, component,
-        level_tone, level_word, line, prune, raw_rows, rows,
+        BURST, Capped, FILE_MOST, KEEPING, LEFT_OUT, LEVEL, Logged, PER_SECOND, admit, again,
+        component, keeping_all, level_tone, level_word, line, prune, raw_rows, rows,
     };
     use crate::panel::{COLOURED, NARROWEST, PLAIN, Tone, WIDEST, visible_width};
 
@@ -981,5 +994,15 @@ mod tests {
         assert!(left.contains(&String::from("frame-1-1.png")));
         assert!(left.contains(&String::from("game-13.log")));
         assert!(!left.contains(&String::from("game-3.log")));
+    }
+
+    /// Every line is kept inside `keeping_all`, nested or not, and only
+    /// there.
+    #[test]
+    fn keeping_all_holds_inside_and_gives_back_what_was() {
+        assert!(!KEEPING.get());
+        let inside = keeping_all(|| (keeping_all(|| KEEPING.get()), KEEPING.get()));
+        assert_eq!(inside, (true, true));
+        assert!(!KEEPING.get());
     }
 }

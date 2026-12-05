@@ -8,8 +8,9 @@
 //! for a draw, its texture's copy made and an upload asked of the list,
 //! decided at submission, within its time and bytes; it looks again at
 //! 4, 12, 40, 120 and 400 frames for memory the title fills later, and is
-//! done after the last look. `RAVANA_QUEUE_HOST_TEXTURES=0` queues only
-//! textures the title fills itself. The slots showing buffer views are
+//! done after the last look. Only textures the title fills itself are
+//! queued, a texture the card writes found nothing to bring up to date;
+//! `RAVANA_QUEUE_HOST_TEXTURES=1` queues those too. The slots showing buffer views are
 //! kept too, for the heap buffer pass a shader picking buffers by index
 //! asks for once a frame: it looks at a sixteenth of them in turn, and at
 //! those made since, for the copy of title memory each reads, and asks
@@ -53,9 +54,12 @@ use crate::resource::formats::footprint;
 use crate::resource::objects::{buffer_memory_at, description_at};
 use crate::resource::placed::{description_of, placed_texture};
 
-/// Queues textures the card writes too: `RAVANA_QUEUE_HOST_TEXTURES`, on
-/// unless 0.
-static QUEUE_HOST_TEXTURES: Flag = Flag::new("RAVANA_QUEUE_HOST_TEXTURES", Rule::OnUnlessZero);
+/// Queues textures the card writes too: `RAVANA_QUEUE_HOST_TEXTURES=1`.
+/// The title writes views of its targets and of textures its shaders write
+/// into its tables' slots every frame, and each queued again took the
+/// backlog's lock and stood among the due slots for a pass that found
+/// nothing to bring up to date.
+static QUEUE_HOST_TEXTURES: Flag = Flag::new("RAVANA_QUEUE_HOST_TEXTURES", Rule::OnlyIfOne);
 
 /// Whether a bake is running, which takes more due slots.
 static BAKING: AtomicBool = AtomicBool::new(false);
@@ -708,7 +712,7 @@ pub unsafe fn texture_pass(
         let ask = if baking {
             copies::ask_upload_now
         } else {
-            copies::ask_upload
+            copies::ask_upload_ahead
         };
         if unsafe { ask(list, resource) } {
             served.bytes += texture_bytes(resource);

@@ -503,6 +503,175 @@ fn uploads_bring_title_bytes_to_the_card() {
     drop(title);
 }
 
+/// On the card, spec 07 3.8 staged once per submission: two lists of one
+/// submission that both ask for the upload of a texture never uploaded
+/// have it staged and uploaded once, in the first list's lead-in, and both
+/// read back the rows its title memory was tiled from.
+#[test]
+fn a_submission_uploads_a_texture_once() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let skip = base - title.as_ptr().expose_provenance();
+    let rows = pattern(64, 16, 5);
+    layer
+        .layout
+        .tile(&mut title[skip + start..], 0, 0, &rows, 256, 256 * 16)
+        .unwrap();
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    let backs = [
+        make(host, Kind::ReadBack, 256 * 16).unwrap(),
+        make(host, Kind::ReadBack, 256 * 16).unwrap(),
+    ];
+    let mut sides = Vec::new();
+    for back in &backs {
+        let mut list = HostList::fresh(host).unwrap();
+        assert!(unsafe { ask_upload(&mut list, resource) });
+        let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+        copy_out(&mut list, &copy, &back.resource);
+        assert!(list.close().is_ok());
+        sides.push(Side {
+            host: list,
+            uploads: Vec::new(),
+        });
+    }
+    let run = Run {
+        sides,
+        order: vec![0, 1],
+    };
+    run.run(host);
+    for back in &backs {
+        let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+        assert_eq!(unsafe { std::slice::from_raw_parts(read, 256 * 16) }, rows);
+    }
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(copy.uploads(), 1);
+    drop(copy);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    drop(title);
+}
+
+/// On the card, spec 07's uploads ahead of the lists: with stand-ins on,
+/// the first upload the pass over textures picked by index asks for of a
+/// texture never used goes ahead of the list instead of into its uploads, and once it has landed the copy
+/// is filled, uploaded once and left in the common state, and a list after
+/// it reads back the rows its title memory was tiled from.
+#[test]
+fn first_uploads_go_ahead_of_the_lists() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let skip = base - title.as_ptr().expose_provenance();
+    let rows = pattern(64, 16, 7);
+    layer
+        .layout
+        .tile(&mut title[skip + start..], 0, 0, &rows, 256, 256 * 16)
+        .unwrap();
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    crate::descriptor::standin::set_on(true);
+    let mut asking = HostList::fresh(host).unwrap();
+    let asked = unsafe { crate::resource::copies::ask_upload_ahead(&mut asking, resource) };
+    let went = asking.uploads().is_empty();
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    crate::resource::ahead::wait_for(&copy);
+    crate::descriptor::standin::set_on(false);
+    asking.recycle();
+    assert!(asked && went);
+    assert!(copy.filled());
+    assert_eq!((copy.uploads(), copy.state()), (1, 0));
+    let back = make(host, Kind::ReadBack, 256 * 16).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    copy_out(&mut list, &copy, &back.resource);
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    run.run(host);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    assert_eq!(unsafe { std::slice::from_raw_parts(read, 256 * 16) }, rows);
+    drop(copy);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    drop(title);
+}
+
 /// On the card, spec 07 3.4 step 9 and 3.14 step 7: a copy made while this
 /// thread asks for the PC's memory lies there, in a custom heap of the
 /// PC's pool, takes its upload and reads back as the rows its title memory
@@ -903,4 +1072,24 @@ fn pipe_mode_textures_are_not_uploaded() {
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
     assert_eq!(unsafe { release(texture) }, 0);
     drop(memory);
+}
+
+/// Spec 07 3.8's digest, with values of its own: the same bytes give the
+/// same digest wherever they lie, taken in place or from a copy, and a
+/// byte changed anywhere, or one more byte, gives another.
+#[test]
+fn texture_digests_tell_changes() {
+    use crate::resource::copies::{digest_in_place, digest_of};
+    let mut bytes: Vec<u8> = (0..100_003_u32).map(|at| (at * 31 % 251) as u8).collect();
+    let first = digest_of(&bytes);
+    assert_eq!(digest_of(&bytes), first);
+    let at = bytes.as_ptr().expose_provenance();
+    assert_eq!(digest_in_place(at, bytes.len()), Some(first));
+    for place in [0, 63, 64, 65_536, 100_002] {
+        bytes[place] ^= 1;
+        assert_ne!(digest_of(&bytes), first, "byte {place}");
+        bytes[place] ^= 1;
+    }
+    assert_ne!(digest_of(&bytes[..100_002]), first);
+    assert_ne!(digest_of(&[0; 64]), digest_of(&[0; 65]));
 }

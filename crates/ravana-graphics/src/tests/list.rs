@@ -224,6 +224,29 @@ fn upload_blocks() {
     }
 }
 
+/// The room kept at start lies between 4 GiB and 2^37, short of the last
+/// block, and an arena asked after it is committed from it, write-watched
+/// and zeroed.
+#[test]
+fn arenas_come_from_the_room_kept_at_start() {
+    if std::env::var_os("RAVANA_UPLOAD_LOW").is_some() {
+        return;
+    }
+    upload::keep_room();
+    let (start, room) = upload::kept().unwrap();
+    assert!(start >= 1 << 32 && start + room <= (1 << 37) - BLOCK);
+    let own = upload::take(ARENA + 7 * BLOCK).unwrap();
+    assert!((start..start + room).contains(&own.start));
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::with_exposed_provenance::<u8>(own.start),
+            own.bytes,
+        )
+    };
+    assert!(bytes.iter().all(|&byte| byte == 0));
+    upload::give_back(own);
+}
+
 /// Views of Ravana's own of whole sections, as the platform's section
 /// windows and the watch's own views map them, lie above the title's
 /// 40-bit range, so an arena of upload memory asked after them still lies

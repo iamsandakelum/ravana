@@ -8,7 +8,12 @@
 //! copy, the same copy for an address for good. The console's GPU
 //! addresses have 40 bits and translated programs that read by address
 //! have no more: memory above 2^40 was read at another address, as zeros.
-//! `RAVANA_UPLOAD_LOW=0` takes the process heap's memory instead.
+//! Room for arenas is kept at start, below 2^37 and above anything the
+//! title places there, before a driver can take that range: the
+//! upscaler's driver reserving tens of gigabytes left no room for an arena
+//! at the story's start. Past the room, arenas are found between 4 GiB
+//! and 2^37, then, said, below 2^40 or anywhere, so the title is never
+//! answered with nothing. `RAVANA_UPLOAD_LOW=0` takes memory anywhere.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -30,11 +35,31 @@ const HIGHEST: usize = (1 << 37) - 1;
 /// `MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH`.
 const RESERVE_COMMIT_WATCHED: u32 = 0x2000 | 0x1000 | 0x20_0000;
 
+/// `MEM_RESERVE | MEM_WRITE_WATCH`: arenas committed in it later are
+/// write-watched as the title's own pools are.
+const RESERVE_WATCHED: u32 = 0x2000 | 0x20_0000;
+
+/// `MEM_COMMIT`.
+const COMMIT: u32 = 0x1000;
+
+/// The room kept for arenas at start: 512 MiB, where the most a run
+/// was seen to hold is 56 MiB.
+const ROOM: usize = 512 << 20;
+
+/// The highest address an arena may end at past 2^37, where translated
+/// programs no longer read it by address.
+const WIDEST: usize = (1 << 40) - 1;
+
 /// `PAGE_READWRITE`.
 const READ_WRITE: u32 = 0x04;
 
 /// Whether arenas lie low, between 4 GiB and 2^37.
 static UPLOAD_LOW: Flag = Flag::new("RAVANA_UPLOAD_LOW", Rule::OnUnlessZero);
+
+/// The room kept for arenas at start: its first byte, its bytes and the
+/// bytes of it arenas took, lowest first; nothing kept while its first
+/// byte is 0.
+static KEPT: Mutex<(usize, usize, usize)> = Mutex::new((0, 0, 0));
 
 /// Arenas Windows refused so far, for the warnings.
 static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -78,55 +103,122 @@ pub fn free_run(taken: u64, count: u32) -> Option<u32> {
     (0..=64 - count).find(|&first| taken & (run << first) == 0)
 }
 
-/// A new arena of `bytes` (a multiple of 64 KiB) where upload memory may
-/// lie, registered with the copies of title memory as a buffer covering
-/// all of it, keyed by its first byte.
-fn reserve(bytes: usize) -> Option<usize> {
-    let placement = if UPLOAD_LOW.on() {
-        Placement {
-            lowest: LOWEST,
-            highest: HIGHEST,
-            alignment: BLOCK,
-            top_down: false,
-        }
-    } else {
-        Placement::ANYWHERE
+/// Keeps [`ROOM`] bytes for arenas between 4 GiB and 2^37, as high as
+/// they fit short of the last block, reserved and write-watched before
+/// anything else of the process's can take that range; once.
+pub fn keep_room() {
+    if !UPLOAD_LOW.on() {
+        return;
+    }
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept.0 != 0 {
+        return;
+    }
+    let placement = Placement {
+        lowest: LOWEST,
+        highest: HIGHEST - BLOCK,
+        alignment: BLOCK,
+        top_down: true,
     };
-    let start = match vm::allocate(None, bytes, RESERVE_COMMIT_WATCHED, READ_WRITE, placement) {
-        Ok(start) => start,
+    match vm::allocate(None, ROOM, RESERVE_WATCHED, READ_WRITE, placement) {
+        Ok(start) => {
+            *kept = (start, ROOM, 0);
+            tracing::info!(target: "d3d12", start = format_args!("{start:#x}"), mib = ROOM >> 20, "room kept for the title's upload memory, where translated programs read it by address");
+        }
         Err(error) => {
-            refused(bytes, placement, &error);
-            return None;
+            tracing::warn!(target: "d3d12", mib = ROOM >> 20, %error, "no room could be kept for the title's upload memory; arenas are found as they are needed");
+        }
+    }
+}
+
+/// The room kept at start: its first byte and its bytes, for the tests.
+#[cfg(test)]
+pub(crate) fn kept() -> Option<(usize, usize)> {
+    let kept = *KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    (kept.0 != 0).then_some((kept.0, kept.1))
+}
+
+/// `bytes` committed from the room kept at start, while it has them.
+fn from_kept(bytes: usize) -> Option<usize> {
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let (start, room, used) = *kept;
+    if start == 0 || room - used < bytes {
+        return None;
+    }
+    let at = start + used;
+    vm::allocate(Some(at), bytes, COMMIT, READ_WRITE, Placement::ANYWHERE).ok()?;
+    kept.2 += bytes;
+    Some(at)
+}
+
+/// Arenas between `lowest` and `highest`, any 64 KiB.
+fn between(lowest: usize, highest: usize) -> Placement {
+    Placement {
+        lowest,
+        highest,
+        alignment: BLOCK,
+        top_down: false,
+    }
+}
+
+/// The arenas `arenas` hold: how many and their bytes.
+fn held(arenas: &[Arena]) -> (usize, usize) {
+    (arenas.len(), arenas.iter().map(|arena| arena.bytes).sum())
+}
+
+/// A new arena of `bytes` (a multiple of 64 KiB) where upload memory may
+/// lie, beside the arenas `held`: from the room kept at start while it
+/// lasts, else found between 4 GiB and 2^37, else, the refusal said,
+/// below 2^40 or anywhere; registered with the copies of title memory as
+/// a buffer covering all of it, keyed by its first byte, and told.
+fn reserve(bytes: usize, held: (usize, usize)) -> Option<usize> {
+    let watched =
+        |placement| vm::allocate(None, bytes, RESERVE_COMMIT_WATCHED, READ_WRITE, placement);
+    let (start, from) = if !UPLOAD_LOW.on() {
+        (watched(Placement::ANYWHERE).ok()?, "anywhere")
+    } else if let Some(start) = from_kept(bytes) {
+        (start, "the room kept at start")
+    } else {
+        let low = between(LOWEST, HIGHEST);
+        match watched(low) {
+            Ok(start) => (start, "below 2^37"),
+            Err(error) => {
+                refused(bytes, low, &error, held);
+                let start = watched(between(LOWEST, WIDEST))
+                    .or_else(|_| watched(Placement::ANYWHERE))
+                    .ok()?;
+                (
+                    start,
+                    "past 2^37, where translated programs do not read it by address",
+                )
+            }
         }
     };
     crate::memory::table::register(start as u64, bytes as u64, start);
+    tracing::info!(target: "d3d12", start = format_args!("{start:#x}"), bytes, arenas = held.0 + 1, from, "an arena of upload memory for the title's lists");
     Some(start)
 }
 
 /// Says, the first 8 times and then at powers of two, that Windows refused
 /// an arena of `bytes` within `placement` with `error`, with the arenas
-/// held and what holds the most of the range: the title's upload memory
-/// then comes back empty, which the title takes for a failure.
-fn refused(bytes: usize, placement: Placement, error: &ravana_sys::SysError) {
+/// `held`, and the first time what holds the most of the range.
+fn refused(bytes: usize, placement: Placement, error: &ravana_sys::SysError, held: (usize, usize)) {
     let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if count > 8 && !count.is_power_of_two() {
         return;
     }
-    let (arenas, held) = {
-        let arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
-        (
-            arenas.len(),
-            arenas.iter().map(|arena| arena.bytes).sum::<usize>(),
-        )
+    let most: Vec<String> = if count == 1 {
+        let mut holders = vm::holders(placement.lowest, placement.highest);
+        holders.sort_unstable_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+        holders
+            .iter()
+            .take(6)
+            .map(|(who, bytes)| format!("{who} {} MiB", bytes >> 20))
+            .collect()
+    } else {
+        Vec::new()
     };
-    let mut holders = vm::holders(placement.lowest, placement.highest);
-    holders.sort_unstable_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
-    let most: Vec<String> = holders
-        .iter()
-        .take(6)
-        .map(|(who, bytes)| format!("{who} {} MiB", bytes >> 20))
-        .collect();
-    tracing::warn!(target: "d3d12", count, bytes, arenas, held_mib = held >> 20, %error, holders = most.join(", "), "upload memory for the title's lists was refused");
+    tracing::warn!(target: "d3d12", count, bytes, arenas = held.0, held_mib = held.1 >> 20, %error, holders = most.join(", "), "upload memory for the title's lists was refused below 2^37");
 }
 
 /// `bytes` of upload memory, zeroed: a run of blocks of an arena, or an
@@ -147,7 +239,7 @@ pub fn take(bytes: usize) -> Option<Blocks> {
                 bytes: length,
             });
         }
-        let start = reserve(length)?;
+        let start = reserve(length, held(&arenas))?;
         arenas.push(Arena {
             start,
             bytes: length,
@@ -166,7 +258,7 @@ pub fn take(bytes: usize) -> Option<Blocks> {
     if let Some((arena, first)) = found {
         return mark(arena, first, count, length);
     }
-    let start = reserve(ARENA)?;
+    let start = reserve(ARENA, held(&arenas))?;
     arenas.push(Arena {
         start,
         bytes: ARENA,
