@@ -548,6 +548,88 @@ fn depth_planes_copy_into_colour_textures() {
     assert_eq!((release(depth), release(colour), release(later)), (0, 0, 0));
 }
 
+/// Memory for a title buffer holding `rows` from a 64 KiB boundary, and
+/// where that boundary lies in it.
+fn aligned_rows(rows: &[u8]) -> (Vec<u8>, usize) {
+    let mut memory = vec![0_u8; rows.len() + (64 << 10)];
+    let start = memory.as_ptr().expose_provenance();
+    let skip = start.next_multiple_of(64 << 10) - start;
+    memory[skip..skip + rows.len()].copy_from_slice(rows);
+    (memory, skip)
+}
+
+/// The placed footprint at byte 0 of the title buffer at `resource`: rows
+/// of [`SIZE`] texels of four bytes, [`PITCH`] apart.
+fn footprint_at(resource: *mut c_void) -> Location {
+    Location {
+        resource: resource.expose_provenance(),
+        kind: 1,
+        first: 0,
+        footprint: [28, SIZE.0, SIZE.1, 1, u32::try_from(PITCH).unwrap()],
+        ..Location::default()
+    }
+}
+
+/// On the card: rows of a title buffer copied into a texture through a
+/// placed footprint land in the texture's copy once the list runs, and a
+/// texture copied into a placed footprint of another buffer lands in that
+/// buffer's title memory, row for row.
+#[test]
+fn footprint_copies_run_on_the_card() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (rows, texels) = (pattern(7), pattern(11));
+    let (mut source_memory, source_at) = aligned_rows(&rows);
+    let (mut back_memory, back_at) = aligned_rows(&vec![0; rows.len()]);
+    let from_buffer = title_buffer(&mut source_memory[source_at..source_at + rows.len()]);
+    let into_buffer = title_buffer(&mut back_memory[back_at..back_at + rows.len()]);
+    let target = written_texture(0x7753_0000_0000, 28, UNORDERED);
+    let (texture_memory, texture) = title_texture(&texels);
+    let made = open_list();
+    let region: CopyRegion = slot_of(made.0, in_layout(slot::COPY_TEXTURE_REGION_X, true));
+    let copies = [
+        (whole_subresource(target), footprint_at(from_buffer)),
+        (footprint_at(into_buffer), whole_subresource(texture)),
+    ];
+    for (to, from) in &copies {
+        unsafe {
+            region(
+                made.0,
+                std::ptr::from_ref(to),
+                0,
+                0,
+                0,
+                std::ptr::from_ref(from),
+                std::ptr::null(),
+                0,
+            );
+        }
+    }
+    close_and_run(host, made);
+    let landed = unsafe { copy_of(target.expose_provenance(), Ask::Peek) }
+        .map(|(copy, _)| copy)
+        .unwrap();
+    assert!(landed.is_written());
+    assert_eq!(read_back(host, &landed), rows);
+    assert_eq!(&back_memory[back_at..back_at + rows.len()], &texels[..]);
+    drop(landed);
+    assert_eq!(
+        (
+            release(from_buffer),
+            release(into_buffer),
+            release(target),
+            release(texture)
+        ),
+        (0, 0, 0, 0)
+    );
+    drop((source_memory, back_memory, texture_memory));
+}
+
 /// A title subresource names the PC subresource of the same level less
 /// the copy's base, slices counted at the copy's levels; a level below
 /// the base names none.
