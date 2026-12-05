@@ -194,7 +194,7 @@ fn marks(host: &Host, asked: [u32; 2], way: Way) -> Vec<u32> {
     unsafe { list.list().SetComputeRootUnorderedAccessView(1, seen.gpu) };
     match &reading {
         None => {
-            let ([x, y, z], word) = direct([asked[0], asked[1], 1], true);
+            let ([x, y, z], word) = direct([asked[0], asked[1], 1], true, NARROW);
             unsafe { list.list().SetComputeRoot32BitConstant(0, word, 0) };
             unsafe { list.list().Dispatch(x, y, z) };
         }
@@ -223,20 +223,36 @@ const fn marked(height: u32) -> u32 {
 
 /// A dispatch folds into as many rows of at most 65,535 as hold its groups,
 /// each of equal length; a direct one folds only where its program takes
-/// the word, X passes 65,535 and the rows fit along Y, and is cut at
-/// 65,535 an axis otherwise.
+/// the word, X passes 65,535 and the rows fit along Y, and otherwise keeps
+/// X up to the card's widest, each other axis and X past it cut at
+/// 65,535.
 #[test]
 fn folds_into_rows_of_equal_length() {
     assert_eq!(rows(100_000), (2, 50_000));
     assert_eq!(rows(200_001), (4, 50_001));
     assert_eq!(rows(ROW), (1, ROW));
     assert_eq!(rows(0), (1, 0));
-    assert_eq!(direct([100_000, 1, 1], true), ([50_000, 2, 1], 100_000));
-    assert_eq!(direct([70_000, 3, 2], true), ([35_000, 6, 2], 70_000));
-    assert_eq!(direct([100_000, 1, 1], false), ([ROW, 1, 1], 0));
-    assert_eq!(direct([ROW, 9, 1], true), ([ROW, 9, 1], 0));
-    assert_eq!(direct([1 << 20, 40_000, 1], true), ([ROW, 40_000, 1], 0));
-    assert_eq!(direct([70_000, 1, 70_000], true), ([ROW, 1, ROW], 0));
+    assert_eq!(
+        direct([100_000, 1, 1], true, NARROW),
+        ([50_000, 2, 1], 100_000)
+    );
+    assert_eq!(direct([70_000, 3, 2], true, WIDE), ([35_000, 6, 2], 70_000));
+    assert_eq!(direct([100_000, 1, 1], false, NARROW), ([ROW, 1, 1], 0));
+    assert_eq!(direct([100_000, 1, 1], false, WIDE), ([100_000, 1, 1], 0));
+    assert_eq!(direct([ROW, 9, 1], true, NARROW), ([ROW, 9, 1], 0));
+    assert_eq!(
+        direct([1 << 20, 40_000, 1], true, NARROW),
+        ([ROW, 40_000, 1], 0)
+    );
+    assert_eq!(
+        direct([1 << 20, 40_000, 1], true, WIDE),
+        ([1 << 20, 40_000, 1], 0)
+    );
+    assert_eq!(
+        direct([70_000, 1, 70_000], true, NARROW),
+        ([ROW, 1, ROW], 0)
+    );
+    assert_eq!(direct([(1 << 20) + 1, 1, 1], false, WIDE), ([ROW, 1, 1], 0));
 }
 
 /// Dispatches of 100,000 and 200,001 groups along X and of 70,000 by 3,

@@ -159,6 +159,13 @@ pub fn widest(host: &Host) -> u32 {
     }
 }
 
+/// The widest dispatch along X the run's card runs, as [`widest`] says,
+/// found once.
+pub fn run_widest(host: &Host) -> u32 {
+    static WIDEST_RUN: OnceLock<u32> = OnceLock::new();
+    *WIDEST_RUN.get_or_init(|| widest(host))
+}
+
 /// The run's clamp, made the first time on `host`'s device; none, said
 /// once, when it cannot be.
 pub fn shared(host: &Host) -> Option<&'static Clamp> {

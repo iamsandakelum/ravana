@@ -569,7 +569,7 @@ setting in `ravana.toml` that does the same thing.
 |---|---|---|---|
 | `RAVANA_PIPELINE_WORKERS` | 1 to 64 | two thirds of the logical processors, 2 to 16, or three quarters, 2 to 8, with 32 GiB of memory or less | How many background threads build pipelines, besides two for passes over the whole screen. Lower it if building makes the game stutter |
 | `RAVANA_SCREEN_WAIT_MS` | milliseconds | 10000 | How long a frame waits in all for passes over the whole screen whose pipelines are still building, as the game may draw such a pass only once. |
-| `RAVANA_COMPUTE_WAIT_MS` | milliseconds | 3000 | How long a frame's dispatches wait in all for pipelines still building, as the game may run a compute pass only once; `0` never waits. |
+| `RAVANA_COMPUTE_WAIT_MS` | milliseconds | unset: dispatches share the 500 ms of `RAVANA_PIPELINE_WAIT_MS` | Gives a frame's dispatches a wait of their own for pipelines still building, as the game may run a compute pass only once; `0` never waits. |
 
 **Stability and reports**
 
@@ -797,7 +797,7 @@ Ravana works out from the light the visible surfaces send out.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_THREAD_DIMENSIONS` | `0` | on | A dispatch the game counts in threads is turned into thread groups by the program's group size. `0` takes the counts as groups |
-| `RAVANA_INDIRECT_WIDE` | `0` | on, on AMD and NVIDIA cards | The check that bounds indirect draw arguments runs up to 1,048,576 thread groups in one dispatch, as the game's tile passes ask for more than 65,535. `0` holds it to 65,535, as on other cards, where a pass whose shader reads its thread group's number is folded into rows of groups the card takes instead, so no tile is left undone |
+| `RAVANA_INDIRECT_WIDE` | `0` | on, on AMD and NVIDIA cards | The check that bounds indirect draw arguments runs up to 1,048,576 thread groups in one dispatch, as the game's tile passes ask for more than 65,535, and a direct dispatch that is not folded runs as wide. `0` holds it to 65,535, as on other cards, where a pass whose shader reads its thread group's number is folded into rows of groups the card takes instead, so no tile is left undone |
 | `RAVANA_CLAMP_TOGETHER` | `0` | on | The check that bounds indirect draw arguments takes the game's executions of one record together, in one pass from the first until anything may have written what they read (the game waiting after a dispatch, by a barrier, a pipeline sync or an indirect draw, a draw whose program stores, or a copy or clear of the game's), where `0` checks each alone, a pass and two waits on the card for every execution. A line a second tells how the executions were checked |
 | `RAVANA_CLAMP_PAST_DISPATCHES` | `0` | on | The checks' shared pass stays open past the game's dispatches until it waits for them, by a barrier, a pipeline sync or an indirect draw, as what a dispatch writes is not there for later commands before such a wait; `0` closes the pass at every dispatch, many more passes, each a wait on the card |
 | `RAVANA_CLAMP_PASS_CALLS` | `1` | off | The checks' shared pass closes on every call of the game's that records, its barriers and the state it sets among them, as it did before it closed on the game's copies and clears alone: many more passes, each a wait on the card, to set beside the default |

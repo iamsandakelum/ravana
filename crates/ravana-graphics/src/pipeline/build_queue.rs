@@ -20,10 +20,10 @@
 //! asked for is started at its creation, and one whose making took a
 //! second or more is slow, as the history says, which learns both from
 //! this run. A draw waits for its pipeline within the frame's wait budget,
-//! spec 09 3.8: half a second a frame for ordinary pipelines, ten seconds
-//! for passes over the screen and three for compute pipelines, whose
-//! passes the title often runs once, each wait reserving what is left of
-//! the frame's so other threads
+//! spec 09 3.8: half a second a frame for ordinary pipelines, compute ones
+//! among them as in the spec's run unless `RAVANA_COMPUTE_WAIT_MS` gives
+//! them their own, and ten seconds for passes over the screen, each wait
+//! reserving what is left of the frame's so other threads
 //! of the frame do not wait as well, and none once waits have held the
 //! frame 20 seconds, under the title's own 30-second watchdog; a draw
 //! whose pipeline is still being made when the budget runs out is dropped
@@ -63,7 +63,9 @@ static SCREEN_WAIT_MS: Number = Number::new("RAVANA_SCREEN_WAIT_MS");
 /// waits.
 static PIPELINE_WAIT_MS: Number = Number::new("RAVANA_PIPELINE_WAIT_MS");
 
-/// Each frame's wait for compute pipelines in milliseconds; 0 never waits.
+/// Each frame's wait for compute pipelines in milliseconds, a budget of
+/// their own; unset, they share the ordinary one, as the spec's run has
+/// them; 0 never waits.
 static COMPUTE_WAIT_MS: Number = Number::new("RAVANA_COMPUTE_WAIT_MS");
 
 /// Each wait reserves all that is left of the frame's budget unless `0`.
@@ -77,10 +79,6 @@ const SCREEN_WAIT_DEFAULT: i64 = 10_000;
 
 /// The ordinary wait by default, spec 09 3.8: half a second a frame.
 const PIPELINE_WAIT_DEFAULT: i64 = 500;
-
-/// The compute wait by default: three seconds a frame, so a pass the title
-/// runs once is not lost while its pipeline is made.
-const COMPUTE_WAIT_DEFAULT: i64 = 3_000;
 
 /// The longest waits hold a frame: none waits past it, under the title's
 /// own 30-second watchdog.
@@ -140,14 +138,21 @@ enum Kind {
 
 impl Kind {
     /// The kind of `record`, screen passes ordinary when they have no
-    /// budget of their own.
+    /// budget of their own, and compute pipelines unless theirs is set.
     fn of(record: &Record) -> Self {
+        Self::by(record, COMPUTE_WAIT_MS.get().is_some())
+    }
+
+    /// The kind of `record` where compute pipelines have a budget of
+    /// their own as `own_compute` says.
+    fn by(record: &Record, own_compute: bool) -> Self {
         if record.screen() && screen_waits() {
             Self::Screen
-        } else if record
-            .stages()
-            .first()
-            .is_some_and(|shader| shader.stage == "compute")
+        } else if own_compute
+            && record
+                .stages()
+                .first()
+                .is_some_and(|shader| shader.stage == "compute")
         {
             Self::Compute
         } else {
@@ -169,9 +174,8 @@ impl Kind {
     const fn milliseconds(self, set: Option<i64>) -> i64 {
         match (set, self) {
             (Some(set), _) => set,
-            (None, Self::Ordinary) => PIPELINE_WAIT_DEFAULT,
+            (None, Self::Ordinary | Self::Compute) => PIPELINE_WAIT_DEFAULT,
             (None, Self::Screen) => SCREEN_WAIT_DEFAULT,
-            (None, Self::Compute) => COMPUTE_WAIT_DEFAULT,
         }
     }
 }
@@ -918,17 +922,19 @@ mod tests {
         assert_eq!(reserve(&cell, budget, 9, false), Duration::from_millis(6));
     }
 
-    /// Spec 09 3.8's budgets: half a second for ordinary pipelines, ten
-    /// for passes over the screen and three for compute ones, a switch set
-    /// standing over each.
+    /// Spec 09 3.8's budgets: half a second for ordinary pipelines, compute
+    /// ones among them unless their switch gives them a budget of their
+    /// own, and ten for passes over the screen, a switch set standing over
+    /// each.
     #[test]
     fn budgets_by_kind() {
         assert_eq!(Kind::Ordinary.milliseconds(None), 500);
         assert_eq!(Kind::Screen.milliseconds(None), 10_000);
-        assert_eq!(Kind::Compute.milliseconds(None), 3_000);
+        assert_eq!(Kind::Compute.milliseconds(None), 500);
         assert_eq!(Kind::Compute.milliseconds(Some(40)), 40);
         assert_eq!(Kind::Ordinary.milliseconds(Some(0)), 0);
-        assert_eq!(Kind::of(&record(91)), Kind::Compute);
+        assert_eq!(Kind::by(&record(91), false), Kind::Ordinary);
+        assert_eq!(Kind::by(&record(91), true), Kind::Compute);
         let empty = Record::new(Vec::new(), None);
         assert_eq!(Kind::of(&empty), Kind::Ordinary);
     }
