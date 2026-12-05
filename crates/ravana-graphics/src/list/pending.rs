@@ -270,6 +270,29 @@ fn exact_within(from: u64, to: u64) -> u64 {
     taken
 }
 
+/// What a submission of `lists` asks the write log about, spec 01 3.8
+/// step 6.1: for each copy of watched memory its refresh steps bring up,
+/// one span from the lowest address asked to the highest end across the
+/// lists, in the order the copies first come. Memory the log cannot answer
+/// for is left out, as asking about it only has the kernel refuse.
+pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut pending = Pending::default();
+    for step in lists.iter().flat_map(|list| list.steps()) {
+        if let Step::Refresh { copy, from, to } = step
+            && copy.watched()
+        {
+            pending.join(copy, *from, *to);
+        }
+    }
+    pending
+        .spans
+        .iter()
+        .filter_map(|(_, from, to)| {
+            Some((usize::try_from(*from).ok()?, usize::try_from(*to).ok()?))
+        })
+        .collect()
+}
+
 /// Does at submission what `lists` asked of title memory, in their order,
 /// spec 03 3.13 with spec 01 3.8 step 8: refreshes join their copies'
 /// pending spans across the lists, brought up to date before each title

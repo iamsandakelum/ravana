@@ -128,6 +128,47 @@ fn a_submission_brings_a_copy_up_once() {
     crate::memory::table::unregister(start, object);
 }
 
+/// On the card, spec 01 3.8 step 6.1: a submission asks the write log
+/// about one span per copy across its lists, from the lowest address its
+/// refreshes ask for to the highest end, copies in the order they first
+/// come; once a refresh has found that nothing watches a copy's memory,
+/// the copy is left out.
+#[test]
+fn a_submission_asks_one_span_a_copy() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let half: usize = 64 << 10;
+    let title = vec![1_u8; 2 * half];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let (low, high) = (0x5150_0004_usize, 0x5150_0005_usize);
+    crate::memory::table::register(start, half as u64, low);
+    crate::memory::table::register(start + half as u64, half as u64, high);
+    let mut first = HostList::fresh(host).unwrap();
+    let mut second = HostList::fresh(host).unwrap();
+    assert!(first.find(host, start + 100, 50).is_some());
+    assert!(first.find(host, start + 65_546, 20).is_some());
+    assert!(second.find(host, start + 9_000, 100).is_some());
+    let at = |offset: u64| usize::try_from(start + offset).unwrap();
+    assert_eq!(
+        pending::asked(&[&first, &second]),
+        [(at(100), at(9_100)), (at(65_546), at(65_566))]
+    );
+    assert_eq!(pending::prepare(&[&first, &second]).1, 0);
+    assert_eq!(
+        pending::asked(&[&first, &second]),
+        [] as [(usize, usize); 0]
+    );
+    drop((first, second));
+    crate::memory::table::unregister(start, low);
+    crate::memory::table::unregister(start + half as u64, high);
+    drop(title);
+}
+
 /// Spec 03 3.6's upload buckets with values of our own: at least 64 KiB,
 /// powers of two up to 16 MiB, none above.
 #[test]
