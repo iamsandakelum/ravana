@@ -37,6 +37,29 @@ static SUBMITTING: Mutex<()> = Mutex::new(());
 thread_local! {
     /// Whether this thread is inside a submission already.
     static INSIDE: Cell<bool> = const { Cell::new(false) };
+
+    /// The record round the submission the line runs next on this thread
+    /// needs, its mark, `RAVANA_HEAP_SYNC_AT_SUBMIT`; 0 for none known.
+    static MARK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The line is about to run on this thread a submission that needs record
+/// round `mark`, taken as the title submitted it.
+pub fn give_mark(mark: u64) {
+    MARK.with(|kept| kept.set(mark));
+}
+
+/// The round a submission that waited for flights to land waits for: one
+/// asked now, in place of `early`, as what it reads may have been written
+/// since that was asked.
+fn after_waiting(early: Option<Ticket>) -> Option<Ticket> {
+    let Some(fresh) = crate::descriptor::aside::ask_early() else {
+        return early;
+    };
+    Some(match early {
+        Some(early) => early.superseded(fresh),
+        None => fresh,
+    })
 }
 
 /// Whether a list named twice whose second naming was dropped was said.
@@ -90,7 +113,9 @@ impl Run {
     /// A signal or event the card refuses is logged and the submission goes
     /// on, as nothing waits for it then.
     pub fn run(self, host: &Host) {
-        let early = crate::descriptor::aside::ask_early();
+        let mark = MARK.with(|mark| mark.replace(0));
+        let early =
+            crate::descriptor::aside::after(mark).or_else(crate::descriptor::aside::ask_early);
         if INSIDE.with(Cell::get) {
             self.run_in_turn(host, early);
             return;
@@ -129,6 +154,7 @@ impl Run {
         } else {
             (false, None)
         };
+        let early = if drained { after_waiting(early) } else { early };
         let lists = self.lists();
         let awake = crate::memory::wide::hot();
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
@@ -227,8 +253,12 @@ impl Run {
     /// submission came, unless its own copies wrote the memory of a placed
     /// heap, when a fresh one is asked in its place.
     fn round_for(&self, host: &Host, early: Option<Ticket>) -> Ticket {
+        let wrote = self.copies_wrote_heaps();
+        if wrote {
+            crate::descriptor::aside::copies_wrote_heaps();
+        }
         match early {
-            Some(early) if !self.copies_wrote_heaps() => early,
+            Some(early) if !wrote => early,
             early => {
                 let fresh = costs::timed(Part::RoundWait, || crate::descriptor::aside::ask(host));
                 match early {

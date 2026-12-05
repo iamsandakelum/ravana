@@ -1518,3 +1518,14 @@ fn texture_views_fit_their_shapes() {
     );
     assert_eq!(unordered([28, 9, 0, 0, 0, 0], cubes), None);
 }
+
+/// Spec 05's marks, with values of their own: a round asked and not begun
+/// yet begins after now and needs no asking; once the round asked last
+/// has begun, the next one is asked.
+#[test]
+fn marks_name_a_round_that_begins_after_now() {
+    use crate::descriptor::aside::round_after;
+    assert_eq!(round_after(5, 3), (5, false));
+    assert_eq!(round_after(5, 5), (6, true));
+    assert_eq!(round_after(0, 0), (1, true));
+}
