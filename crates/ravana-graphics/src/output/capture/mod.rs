@@ -11,9 +11,12 @@
 //! kept that is not all one colour is said. The copies are read and saved
 //! on a thread of their own.
 
+pub mod indirect;
 mod pixels;
+pub mod targets;
 #[cfg(test)]
 mod tests;
+pub mod views;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -37,6 +40,12 @@ static EVERY: Number = Number::new("RAVANA_CAPTURE_EVERY");
 
 /// Frames of the world between the frames kept after them.
 static WORLD: Number = Number::new("RAVANA_CAPTURE_WORLD");
+
+/// Frames after the first frame of the world to keep, comma-separated.
+static WORLD_AFTER: Text = Text::new("RAVANA_CAPTURE_WORLD_AFTER");
+
+/// Whether the first frame of the world was seen.
+static WORLD_BEGUN: AtomicBool = AtomicBool::new(false);
 
 /// Draws a frame makes at least to be a frame of the world.
 const WORLD_DRAWS: u64 = 1000;
@@ -85,10 +94,27 @@ pub fn wanted(number: u64) -> bool {
 }
 
 /// Notes that the title presented frame `number` after `draws` draws:
-/// with `RAVANA_CAPTURE_WORLD=n`, the frame after every n-th frame of at
-/// least `WORLD_DRAWS` draws is kept, up to `MOST_WORLD` of them, whatever
-/// number the world starts at.
+/// with `RAVANA_CAPTURE_WORLD_AFTER`, the frames that many frames after the
+/// first frame of at least `WORLD_DRAWS` draws are kept; with
+/// `RAVANA_CAPTURE_WORLD=n`, the frame after every n-th frame of at least
+/// `WORLD_DRAWS` draws is kept, up to `MOST_WORLD` of them, whatever number
+/// the world starts at.
 pub fn presented(number: u64, draws: u64) {
+    if draws >= WORLD_DRAWS && !WORLD_BEGUN.swap(true, Ordering::Relaxed) {
+        let after: Vec<u64> = WORLD_AFTER.get().map_or_else(Vec::new, |list| {
+            list.split(',')
+                .filter_map(|item| item.trim().parse().ok())
+                .collect()
+        });
+        if !after.is_empty() {
+            let kept: Vec<u64> = after.iter().map(|&frames| number + frames).collect();
+            tracing::info!(target: "host", first = number, ?kept, "the first frame of the world: frames after it are to be kept");
+            FOUND
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(kept);
+        }
+    }
     let every = count(&WORLD);
     if every == 0 || draws < WORLD_DRAWS {
         return;
@@ -121,6 +147,8 @@ pub struct Frame {
     pub row_bytes: usize,
     /// The rows.
     pub pixels: Vec<u8>,
+    /// What a texture the frame drew is named by, none for the frame.
+    pub tag: Option<String>,
 }
 
 /// A texture's copy recorded into a list, read once the list has run.
@@ -138,6 +166,8 @@ pub struct Copy {
     rows: u32,
     /// Bytes of one row.
     row_bytes: u64,
+    /// What a texture the frame drew is named by, none for the frame.
+    pub tag: Option<String>,
 }
 
 /// The location of `resource`'s first level, or of `footprint` in it
@@ -223,6 +253,7 @@ impl Copy {
             footprint,
             rows,
             row_bytes,
+            tag: None,
         })
     }
 
@@ -254,13 +285,14 @@ impl Copy {
             format: self.format,
             row_bytes,
             pixels,
+            tag: self.tag.clone(),
         })
     }
 }
 
 /// Reads `copies`, made by a list of the title's frame `number` that has
-/// run, and saves them on a thread of their own; a copy that cannot be
-/// read is said.
+/// run, and saves them on a thread of their own, the frame's indirect
+/// records first; a copy that cannot be read is said.
 pub fn keep(number: u64, copies: Vec<Copy>) {
     if copies.is_empty() {
         return;
@@ -268,6 +300,7 @@ pub fn keep(number: u64, copies: Vec<Copy>) {
     let spawned = std::thread::Builder::new()
         .name(String::from("ravana capture"))
         .spawn(move || {
+            indirect::write(number);
             for copy in &copies {
                 match copy.read(number) {
                     Ok(frame) => save(&frame),
@@ -293,21 +326,37 @@ fn uniform(frame: &Frame) -> bool {
 }
 
 /// The file name `frame` is written as: the process, the frame's number,
-/// and `-screen` for the swap chain's buffer.
+/// and `-screen` for the swap chain's buffer, or the tag of a texture
+/// the frame drew.
 fn file_name(frame: &Frame) -> String {
     let screen = if frame.screen { "-screen" } else { "" };
-    format!("frame-{}-{}{screen}.png", std::process::id(), frame.number)
+    let tag = frame
+        .tag
+        .as_ref()
+        .map_or_else(String::new, |tag| format!("-{tag}"));
+    format!(
+        "frame-{}-{}{screen}{tag}.png",
+        std::process::id(),
+        frame.number
+    )
 }
 
 /// Hashes `frame`, checks whether it is one colour, writes its PNG to
-/// the logs folder when its format is one read here, and logs all three.
+/// the logs folder when its format is one read here, a texture the frame
+/// drew scaled to show what it holds, and logs all three.
 fn save(frame: &Frame) {
     let hash = blake3::hash(&frame.pixels).to_hex();
     let one_colour = uniform(frame);
-    if !frame.screen && !one_colour && !SHOWN_SOMETHING.swap(true, Ordering::Relaxed) {
+    let drawn = frame.tag.is_some();
+    if !drawn && !frame.screen && !one_colour && !SHOWN_SOMETHING.swap(true, Ordering::Relaxed) {
         tracing::info!(target: "host", frame = frame.number, "the screen shows more than one colour for the first time");
     }
-    let written = pixels::rgb(frame).and_then(|rgb| {
+    let pixels = if drawn {
+        pixels::scaled(frame).or_else(|| pixels::rgb(frame))
+    } else {
+        pixels::rgb(frame)
+    };
+    let written = pixels.and_then(|rgb| {
         let config = ravana_core::Config::load(&ravana_core::ConfigOverrides::default()).ok()?;
         let path = config.logs_dir().join(file_name(frame));
         std::fs::write(&path, pixels::png(frame.width, frame.height, &rgb))
@@ -327,6 +376,10 @@ fn save(frame: &Frame) {
         uniform = one_colour,
         png = ?written,
         "{}",
-        if frame.screen { "screen captured" } else { "frame captured" }
+        match (drawn, frame.screen) {
+            (true, _) => "a texture the kept frame drew captured",
+            (false, true) => "screen captured",
+            (false, false) => "frame captured",
+        }
     );
 }

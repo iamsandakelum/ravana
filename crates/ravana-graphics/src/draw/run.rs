@@ -62,6 +62,7 @@ use crate::memory::address::{self, Ready, ReadyInputs};
 use crate::memory::copy::read_title;
 use crate::memory::table;
 use crate::object::Object;
+use crate::output::capture::views;
 use crate::pipeline::Pipeline;
 use crate::pipeline::build_queue;
 use crate::pipeline::builder;
@@ -70,6 +71,11 @@ use crate::pipeline::root::{self, ViewKind};
 
 /// Counts a dispatch flagged as counted in threads as groups at `0`.
 static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnUnlessZero);
+
+/// Whether what shaders store through root unordered views is declared
+/// written over the rest of the copy, brought back and kept from
+/// refreshes: `RAVANA_ROOT_UAV_WRITES`, on unless 0.
+static ROOT_UAV_WRITES: Flag = Flag::new("RAVANA_ROOT_UAV_WRITES", Rule::OnUnlessZero);
 
 /// Calls recorded on the card.
 static RAN: AtomicU64 = AtomicU64::new(0);
@@ -109,6 +115,24 @@ const MOST_CONSTANT: u32 = 65_536;
 /// The descriptors a table made afresh holds at most for all of them to
 /// count as read through it.
 const TABLED_WHOLE: u32 = 64;
+
+/// Declares the copy holding title `address` on `host` written by the
+/// shaders of `list` from `address` to its end, spec 01 3.7, as a root
+/// unordered view of a program that stores reaches all of it; nothing
+/// where no copy holds it. The range is declared after the view's own
+/// refresh, as `HostList::find` asked it when the view was bound.
+pub(crate) fn declare_root(host: &Host, list: &mut HostList, address: u64) {
+    let Some(copy) = table::find(host, address, 1) else {
+        return;
+    };
+    let (start, bytes) = copy.range();
+    if let Some(rest) = (start + bytes)
+        .checked_sub(address)
+        .filter(|&rest| rest > 0)
+    {
+        list.declare_written(&copy, address, rest);
+    }
+}
 
 /// Calls recorded on the card and calls dropped so far.
 pub fn counts() -> (u64, u64) {
@@ -392,6 +416,12 @@ impl Heaps for CardHeaps<'_> {
         Some(pc.gpu(slot))
     }
 
+    fn declare(&mut self, address: u64) {
+        if ROOT_UAV_WRITES.on() {
+            declare_root(self.host, self.list, address);
+        }
+    }
+
     fn ready(&mut self, handle: u64, dword: u32, stores: bool) {
         let Ok(address) = usize::try_from(handle.saturating_add(u64::from(dword) * 4)) else {
             return;
@@ -406,6 +436,7 @@ impl Heaps for CardHeaps<'_> {
             }
             readable(self.host, self.list, heap, slot, stores);
             heap_pass::table_slot(heap, slot, true);
+            unsafe { views::slot(self.list.number(), address) };
             return;
         }
     }
@@ -458,6 +489,11 @@ impl Heaps for CardHeaps<'_> {
             };
             if table.reads(number) && !constant() {
                 readable(self.host, self.list, heap, slot, table.stores);
+            }
+            if table.reads(number)
+                && let Some(handle) = heap.handle(slot)
+            {
+                unsafe { views::slot(self.list.number(), handle) };
             }
         }
         first.checked_mul(DESCRIPTOR_BYTES)
@@ -547,6 +583,7 @@ fn bind_call(
         compute,
         direct: root::direct(),
     };
+    views::roots(pc.number(), inputs.roots);
     if !compute {
         let mut ahead = Ahead {
             host,
@@ -652,6 +689,7 @@ unsafe fn run(
         return;
     }
     pc.indirect.keep(Arc::clone(&made));
+    note_call(pc, pipeline, || format!("{call:?}"));
     if record(pc, state, recorded.topology, &made) {
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
@@ -668,10 +706,73 @@ unsafe fn run(
     }
 }
 
+/// Adds the call `what` tells, of `pipeline`, that `pc` records to the
+/// order of calls of a frame kept with its textures, with its stages'
+/// short hashes.
+fn note_call(pc: &HostList, pipeline: &Pipeline, what: impl FnOnce() -> String) {
+    crate::output::capture::targets::op(pc.number(), || {
+        let stages: Vec<String> = pipeline
+            .stages()
+            .iter()
+            .map(|shader| format!("{} {}", shader.stage, shader.short))
+            .collect();
+        format!("{} [{}]", what(), stages.join(", "))
+    });
+}
+
 /// Whether a program of `made` can store to buffer memory, which what
 /// later indirect executions read may lie in.
 fn stores(made: &HostPipeline) -> bool {
     made.stages.iter().any(|stage| stage.translation.stores.any)
+}
+
+/// The call an indirect execution of records of `kind` makes: a
+/// dispatch, a mesh dispatch, else a draw.
+const fn call_of(kind: u32) -> Call {
+    match kind {
+        DISPATCH => Call::Dispatch,
+        MESH => Call::Mesh,
+        _ => Call::Draw,
+    }
+}
+
+/// Numbers on `pc` the indirect execution of `made` for the title's
+/// `pipeline`, of records of `kind`, `stride` bytes apart, `most` at
+/// most, with its note kept for a lost device: the number.
+fn noted(
+    pc: &HostList,
+    pipeline: &Pipeline,
+    made: &Arc<HostPipeline>,
+    (kind, stride, most): (u32, u32, u32),
+) -> u64 {
+    trail::note(
+        pc,
+        Note {
+            what: What::Indirect { kind, stride, most },
+            pipeline: Some(Arc::clone(made)),
+            record: Some(Arc::clone(pipeline.record())),
+        },
+    )
+}
+
+/// Reads back for a kept frame the first record of the indirect
+/// execution of records of `kind`, `stride` bytes apart, numbered
+/// `number`, that `pc` just recorded from title address `arguments`,
+/// at card address `source`, through `reading`.
+fn read_back(
+    host: &Host,
+    pc: &HostList,
+    (number, kind, stride): (u64, u32, u32),
+    (arguments, source): (u64, u64),
+    reading: &Reading,
+) {
+    crate::output::capture::indirect::note(
+        host,
+        pc,
+        (number, kind, stride),
+        (arguments, source),
+        (&reading.arguments, reading.offset),
+    );
 }
 
 /// Where an indirect execution reads its records and its count, and how
@@ -851,6 +952,9 @@ pub unsafe extern "system" fn draw_instanced(
     unsafe { crate::list::state::draw(this) };
     let record =
         |pc: &mut HostList, state: &DrawState, topology: Option<u32>, made: &Arc<HostPipeline>| {
+            crate::output::capture::targets::op(pc.number(), || {
+                format!("  vertices {vertices} x {instances} from {first_vertex}, {first_instance}")
+            });
             if topology == Some(RECTANGLE_LIST) && !made.rectangles {
                 let drawn = (vertices, instances, first_vertex, first_instance);
                 return expand_rectangles(pc, state, made, drawn);
@@ -879,22 +983,29 @@ pub unsafe extern "system" fn draw_indexed(
     first_instance: u32,
 ) {
     unsafe { crate::list::state::draw(this) };
-    let record =
-        |pc: &mut HostList, _: &DrawState, topology: Option<u32>, made: &Arc<HostPipeline>| {
-            if topology == Some(RECTANGLE_LIST) && !made.rectangles {
-                return refuse_rectangles();
-            }
-            unsafe {
-                pc.list().DrawIndexedInstanced(
-                    indices,
-                    instances,
-                    first_index,
-                    base_vertex,
-                    first_instance,
-                );
-            }
-            true
-        };
+    let record = |pc: &mut HostList,
+                  _: &DrawState,
+                  topology: Option<u32>,
+                  made: &Arc<HostPipeline>| {
+        crate::output::capture::targets::op(pc.number(), || {
+            format!(
+                "  indices {indices} x {instances} from {first_index}, {base_vertex}, {first_instance}"
+            )
+        });
+        if topology == Some(RECTANGLE_LIST) && !made.rectangles {
+            return refuse_rectangles();
+        }
+        unsafe {
+            pc.list().DrawIndexedInstanced(
+                indices,
+                instances,
+                first_index,
+                base_vertex,
+                first_instance,
+            );
+        }
+        true
+    };
     unsafe { run(this, Call::Draw, (true, 0), record) };
 }
 
@@ -939,6 +1050,7 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
                 record: None,
             },
         );
+        crate::output::capture::targets::op(pc.number(), || format!("  groups {x}x{y}x{z}"));
         unsafe { pc.list().Dispatch(x, y, z) };
         true
     };
@@ -1038,11 +1150,7 @@ unsafe fn run_indirect(
     let Some(host) = crate::host::made() else {
         return;
     };
-    let call = match kind {
-        DISPATCH => Call::Dispatch,
-        MESH => Call::Mesh,
-        _ => Call::Draw,
-    };
+    let call = call_of(kind);
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     let ListState {
@@ -1085,14 +1193,7 @@ unsafe fn run_indirect(
         return;
     }
     let recording = pc.list().clone();
-    let number = trail::note(
-        pc,
-        Note {
-            what: What::Indirect { kind, stride, most },
-            pipeline: Some(Arc::clone(&made)),
-            record: Some(Arc::clone(pipeline.record())),
-        },
-    );
+    let number = noted(pc, pipeline, &made, (kind, stride, most));
     let batched = (most == 1 && count.is_none() && super::batch::TOGETHER.on())
         .then(|| batched(host, pc, &recording, (arguments, source, kind)))
         .flatten();
@@ -1121,7 +1222,15 @@ unsafe fn run_indirect(
         dropped(Why::Unbound);
         return;
     }
+    note_call(pc, pipeline, || format!("indirect {call:?} most {most}"));
     execute(pc, made_signature, &reading);
+    read_back(
+        host,
+        pc,
+        (number, kind, stride),
+        (arguments, source),
+        &reading,
+    );
     if kind == DISPATCH {
         pc.indirect.close_batch(Closed::Dispatch);
     } else if stores(&made) {

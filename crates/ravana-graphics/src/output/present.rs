@@ -398,7 +398,9 @@ impl Presenter {
         self.record_logo(index, &back, planned.place);
         let number = picture.frame.unwrap_or(self.presents);
         let copies = if capture::wanted(number) {
-            self.record_copies(host, picture, planned.path, &back)
+            let mut copies = self.record_copies(host, picture, planned.path, &back);
+            copies.extend(capture::targets::record(host.device(), &self.list, number));
+            copies
         } else {
             Vec::new()
         };
@@ -534,11 +536,13 @@ impl Presenter {
     }
 
     /// Presents the back buffer as the choice says. A present between
-    /// refreshes that DXGI refuses goes at the refresh instead, and three
-    /// refused in a row stop presents asking for good, said once, as
-    /// DXGI's reasons are its own and need not pass.
+    /// refreshes that DXGI refuses goes at the refresh instead, unlimited
+    /// frames at once without tearing, and three refused in a row stop
+    /// presents asking for good, said once, as DXGI's reasons are its own
+    /// and need not pass.
     fn present(&mut self) {
         let choice = self.choice.unwrap_or(Choice::Uneven);
+        let free = choice == Choice::Free;
         if choice.tears() && self.tearing == Tearing::Allowed {
             if unsafe { self.chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.is_ok() {
                 self.refusals = 0;
@@ -549,11 +553,12 @@ impl Presenter {
             }
             self.refusals += 1;
             if self.refusals >= REFUSALS {
-                vrr::refused(self.refusals);
+                vrr::refused(self.refusals, free);
                 self.tearing = Tearing::Refused;
-                self.choice = Some(Choice::Uneven);
+                self.choice = Some(if free { Choice::Free } else { Choice::Uneven });
             }
-            let _ = unsafe { self.chain.Present(1, DXGI_PRESENT(0)) };
+            let again = u32::from(!free);
+            let _ = unsafe { self.chain.Present(again, DXGI_PRESENT(0)) };
             return;
         }
         let _ = unsafe { self.chain.Present(choice.sync_interval(), DXGI_PRESENT(0)) };

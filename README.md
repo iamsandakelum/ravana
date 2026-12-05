@@ -466,7 +466,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p"
 display = "fullscreen"            # or "windowed"
-frame_rate = 30                   # or 40, 60, "unlimited"
+frame_rate = 30                   # or 40, 60, 90, 120, "unlimited"
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
@@ -541,7 +541,7 @@ setting in `ravana.toml` that does the same thing.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_WINDOWED` | `1` | off: full screen | Starts the game in a window fitted to the screen at the game's shape; <kbd>Alt</kbd>+<kbd>Enter</kbd> still switches. The launcher sets it for `display = "windowed"` in `[game]` |
-| `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. The launcher sets it from the file |
+| `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. With `frame_rate = "unlimited"` frames take the variable refresh where the display has one in use, and otherwise go out at once and tear, so nothing holds them to the refresh; `off` still waits for each refresh. The launcher sets it from the file |
 | `RAVANA_VRR_DRIVER` | `0` | on | `0` leaves the driver unasked whether variable refresh is on for a display, NVIDIA's through its driver interface, so that the measure of the display's refreshes alone judges it |
 | `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: not at all, the game's own wholly on the shader cores, node tests too, or on the card's ray-tracing hardware, through DXR 1.1. The launcher sets it from the file, and the runtime takes it as each way lands |
 | `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else `game` | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file, and the runtime takes it once DLSS and FSR run |
@@ -567,6 +567,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_STACKS` | seconds after the start, comma-separated | off | Logs every thread's stack at that time, named by module and offset as crash reports are, to see where a game that stopped moving waits |
 | `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. |
 | `RAVANA_CAPTURE_EVERY` | a number of frames | `0`: none | Also saves every n-th frame. Shows when a black or frozen picture starts |
+| `RAVANA_CAPTURE_TARGETS` | any value but `0` | off | Each saved frame also saves every texture it rendered to, held depth in, wrote or copied into, as PNG files beside it, in the order first written, scaled to show what they hold, and a list of its calls with what each one binds and reads: tables, constants, and every view by format, size, levels and slices, buffers by address; each indirect execution's first record is also read back, as title memory held it, as the card held it and as the clamp let it run. Copying them back stalls the frame |
+| `RAVANA_CAPTURE_WORLD_AFTER` | frame counts, comma-separated, such as `30,80` | none | Saves the frames that many frames after the first frame of 1,000 draws or more, so captures of two runs land at the same point of play whatever frame it starts at |
 | `RAVANA_CAPTURE_WORLD` | a number of frames | `0`: none | Saves the frame after every n-th frame of 1,000 draws or more, up to 24 of them, so captures land in play whatever frame it starts at |
 
 **Input**
@@ -607,7 +609,7 @@ setting in `ravana.toml` that does the same thing.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `RAVANA_FRAME_INTERVAL_MS` | milliseconds, 0 to 1000, fractions allowed | the game's own; `frame_rate` in `[game]` sets 25 for 40, 16.667 for 60 and 0 for `"unlimited"` | The time between frames, the game's own frame-rate reads changed to match. The game measures time itself, so a shorter interval raises the frame rate without speeding the game up; `0` waits for nothing |
+| `RAVANA_FRAME_INTERVAL_MS` | milliseconds, 0 to 1000, fractions allowed | the game's own; `frame_rate` in `[game]` sets 25 for 40, 16.667 for 60, 11.111 for 90, 8.333 for 120 and 0 for `"unlimited"` | The time between frames, the game's own frame-rate reads changed to match. The game measures time itself, so a shorter interval raises the frame rate without speeding the game up; `0` waits for nothing |
 | `RAVANA_FRAME_INTERVAL_US` | microseconds, 1000 to 1000000 | unset | The same interval in microseconds, used only when `RAVANA_FRAME_INTERVAL_MS` is unset. It paces frames but leaves the game's frame-rate reads alone |
 | `RAVANA_TITLE_FPS` | a rate, 0 to 1000, or `off` | 1000 divided by the interval | The rate the game's frame-rate reads are given under `RAVANA_FRAME_INTERVAL_MS`; `off` leaves them alone |
 | `RAVANA_LATE_WAITS` | `1` | off | A frame wait whose tick has already passed sleeps to the next tick instead of ending at once. For strict pacing tests |
@@ -762,7 +764,9 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_REUPLOAD_WHEN_FULL` | `0` | on | While neither the card's memory nor system memory has room for more texture copies, textures that have their copies are still refreshed. `0` turns them away with the rest |
 | `RAVANA_FULL_CARD_PASS` | `0` | on | While there is no room for more texture copies, the texture pass holds back the textures it turns away, until there is room or for 16 to 256 frames, fewer the longer since its last run, and stops after 1,024 of them. `0` leaves them due and stops after 256 |
 | `RAVANA_UPLOAD_STAGE_MB` | MiB, 1 or more | by the card memory texture copies are kept under: 96 up to 6 GiB, 192 up to 12 GiB or when unknown, 256 under 20 GiB, 384 from 20 GiB; 128 at most with 32 GiB of memory or less | How much texture data one window, a frame or 33 ms at most, stages for upload while the game presents frames. Its first upload always goes; the rest wait for the next submission. While no frames come, everything due is staged at once |
+| `RAVANA_ROOT_UAV_WRITES` | `0` | on | What a shader stores through a root unordered view counts as written over the rest of its buffer's copy, so it is brought back into the game's memory and no refresh puts older bytes over it before then. `0` leaves such stores out, as before |
 | `RAVANA_WC_NO_BACK` | `0` | on | `0` brings back what shaders write into write-combined memory, which the game's processor writes and its card reads and never the other way; by default those writes stay on the card |
+| `RAVANA_WC_KEEP_STORES` | `1` | off | Copies of the game's write-combined memory whose shader writes stay on the card send up only the bytes the game changed, so a refresh no longer puts older bytes over what shaders wrote there |
 | `RAVANA_WC_NO_BACK_MIN_KB` | KiB | 1024 | The least size of a copy of write-combined memory whose shaders' writes stay on the card |
 | `RAVANA_EXACT_POOL_MB` | MiB, `0` for none | 320, or 256 with limited RAM | The most memory kept for reuse by the pool of exact copies of buffer views; the sweep trims it, and drains it while the PC is short of memory. `0` keeps no pool |
 | `RAVANA_UPLOAD_STAGE_MS` | milliseconds, 1 or more | 8 | How long staging texture uploads may take in one window |
@@ -772,7 +776,7 @@ Ravana works out from the light the visible surfaces send out.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_THREAD_DIMENSIONS` | `0` | on | A dispatch the game counts in threads is turned into thread groups by the program's group size. `0` takes the counts as groups |
-| `RAVANA_INDIRECT_WIDE` | `0` | on, on AMD cards | The check that bounds indirect draw arguments runs up to 1,048,576 thread groups in one dispatch. `0` holds it to 65,535, as on other cards |
+| `RAVANA_INDIRECT_WIDE` | `0` | on, on AMD and NVIDIA cards | The check that bounds indirect draw arguments runs up to 1,048,576 thread groups in one dispatch, as the game's tile passes ask for more than 65,535. `0` holds it to 65,535, as on other cards, and those passes then leave their last tiles undone |
 | `RAVANA_CLAMP_TOGETHER` | `0` | on | The check that bounds indirect draw arguments takes the game's executions of one record together, in one pass from the first until anything may write what they read (a dispatch, a draw whose program stores, or a copy or clear of the game's), where `0` checks each alone, a pass and two waits on the card for every execution. A line a second tells how the executions were checked |
 | `RAVANA_CLAMP_PASS_CALLS` | `1` | off | The checks' shared pass closes on every call of the game's that records, its barriers and the state it sets among them, as it did before it closed on the game's copies and clears alone: many more passes, each a wait on the card, to set beside the default |
 | `RAVANA_CARD_STAMPS` | `1` | off | Stamps each submission with the card's own clock and tells a line a second of how long the card worked on our submissions and stood between them, a frame, apart from the time Windows takes to hand each over, which the frame line's card time holds |

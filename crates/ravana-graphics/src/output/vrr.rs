@@ -316,11 +316,16 @@ pub(super) fn intervals(statistics: &[(u32, i64)], frequency: i64) -> Vec<f64> {
 }
 
 /// Says that DXGI refused `count` presents between refreshes in a row, so
-/// frames wait for the refresh from now on. DXGI refuses one for reasons
-/// of its own, a swap chain made without tearing among them, never for
-/// the display's variable refresh.
-pub fn refused(count: u32) {
-    tracing::warn!(target: "d3d12", count, "vrr: tearing refused; DXGI refused {count} presents between refreshes in a row, so frames wait for each refresh from now on");
+/// frames wait for the refresh from now on, or, `free`, unlimited ones go
+/// out at once without tearing. DXGI refuses one for reasons of its own, a
+/// swap chain made without tearing among them, never for the display's
+/// variable refresh.
+pub fn refused(count: u32, free: bool) {
+    if free {
+        tracing::warn!(target: "d3d12", count, "vrr: tearing refused; DXGI refused {count} presents between refreshes in a row, so unlimited frames go out at once without tearing from now on");
+    } else {
+        tracing::warn!(target: "d3d12", count, "vrr: tearing refused; DXGI refused {count} presents between refreshes in a row, so frames wait for each refresh from now on");
+    }
 }
 
 /// A line about a choice.
@@ -441,6 +446,15 @@ fn said(setting: Vrr, choice: Choice, display: &Display, rate: Option<f64>, ways
             format!("vrr: off; {}", why_uneven(setting, display, rate, ways)),
             0,
         ),
+        Choice::Free => line(
+            false,
+            format!(
+                "vrr: none in use, as {}; unlimited frames go out at once{}",
+                why_uneven(setting, display, rate, ways),
+                if ways.tearing { " and tear" } else { "" }
+            ),
+            0,
+        ),
     }
 }
 
@@ -536,6 +550,39 @@ mod tests {
             "vrr: off; built-in panel has no variable refresh"
         );
         assert!(!none.hdmi);
+    }
+
+    /// Unlimited frames with no variable refresh in use go out at once:
+    /// on a display without one they tear, said without warning and with
+    /// why; where the card refuses to tear they still go out at once,
+    /// without tearing.
+    #[test]
+    fn unlimited_frames_go_out_at_once() {
+        let fixed = Display {
+            range: None,
+            ..panel()
+        };
+        let free = said(Vrr::Auto, Choice::Free, &fixed, None, WAYS);
+        assert!(!free.warns);
+        assert_eq!(
+            free.message,
+            "vrr: none in use, as built-in panel has no variable refresh; unlimited frames go out at once and tear"
+        );
+        assert_eq!((free.times, free.rate), (0, 0));
+        let refused = said(
+            Vrr::Auto,
+            Choice::Free,
+            &panel(),
+            None,
+            Ways {
+                tearing: false,
+                ..WAYS
+            },
+        );
+        assert_eq!(
+            refused.message,
+            "vrr: none in use, as frames cannot go out between refreshes on this card; unlimited frames go out at once"
+        );
     }
 
     /// Statistics a refresh apart give its interval; readings that

@@ -3,8 +3,9 @@
 //! the lane order a group charges in, a budget that starts empty at every
 //! recording, and a scratch kept, grown and moved back to common; an
 //! execution that reads the scratch alone, the count the clamp wrote there
-//! bounded by the most records; and the trail a clamp tells what it let
-//! run in.
+//! bounded by the most records; the trail a clamp tells what it let run
+//! in; and, on a card that runs wide dispatches, an indirect dispatch of
+//! 100,000 groups run whole, as asked and through the clamp.
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -286,6 +287,73 @@ fn keeps_budget_and_scratch_per_recording() {
     }
 }
 
+/// A program writing each group's number plus one at the group's place
+/// in the buffer bound as `u0`.
+const NUMBERS: &str = r#"
+RWByteAddressBuffer seen : register(u0);
+[RootSignature("UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main(uint3 group : SV_GroupID) { seen.Store(group.x * 4, group.x + 1); }
+"#;
+
+/// The groups a wide dispatch asks along X, past D3D12's 65,535.
+const WIDE_GROUPS: u32 = 100_000;
+
+/// On a card that runs wide dispatches, an indirect dispatch of 100,000
+/// groups along X, past D3D12's 65,535, runs every group, asked of the
+/// card as the title wrote it and through the clamp: each group writes its
+/// number at its place, and every place holds its number.
+#[test]
+fn runs_wide_dispatches_whole() {
+    for (host, clamp) in hosts() {
+        if widest(&host) < WIDE_GROUPS {
+            continue;
+        }
+        let (root, pipeline) = program(&host, NUMBERS);
+        let signature = dispatches(&host, 12);
+        for clamped in [false, true] {
+            let source = buffer(&host, Kind::Upload, 16, 0, &[WIDE_GROUPS, 1, 1]);
+            let zeros = vec![0; usize::try_from(WIDE_GROUPS).unwrap()];
+            let seen = buffer(&host, Kind::Shared, u64::from(WIDE_GROUPS) * 4, 0, &zeros);
+            let mut list = HostList::make(&host).unwrap();
+            let mut indirect = ListIndirect::default();
+            let arguments = if clamped {
+                let asked = Records {
+                    kind: DISPATCH,
+                    stride: 12,
+                    most: 1,
+                    source: source.gpu,
+                    offset: 0,
+                    count: None,
+                    ahead: false,
+                    trail: None,
+                };
+                indirect
+                    .clamp_with(&host, list.list(), &clamp, &asked)
+                    .unwrap();
+                indirect.scratch().unwrap().clone()
+            } else {
+                source.resource.clone()
+            };
+            unsafe { list.list().SetComputeRootSignature(&root) };
+            unsafe { list.list().SetPipelineState(&pipeline) };
+            unsafe { list.list().SetComputeRootUnorderedAccessView(0, seen.gpu) };
+            unsafe {
+                list.list()
+                    .ExecuteIndirect(&signature, 1, &arguments, 0, None, 0);
+            }
+            indirect.close(list.list());
+            ran(&host, &mut list);
+            let numbers = words(&seen, zeros.len());
+            let reached = (1..=WIDE_GROUPS)
+                .zip(&numbers)
+                .filter(|(number, held)| number == *held)
+                .count();
+            assert_eq!(reached, zeros.len(), "clamped {clamped}");
+        }
+    }
+}
+
 /// A program counting its groups into the buffer bound as `u0`.
 const COUNTER: &str = r#"
 RWByteAddressBuffer counted : register(u0);
@@ -296,7 +364,13 @@ void main() { uint before; counted.InterlockedAdd(0, 1, before); }
 
 /// The counting program on `host`, with its root signature.
 fn counter(host: &Host) -> (ID3D12RootSignature, ID3D12PipelineState) {
-    let code = ravana_d3d::compile_hlsl(COUNTER, "main", "cs_5_1").unwrap();
+    program(host, COUNTER)
+}
+
+/// The compute program of HLSL `source` on `host`, with its root
+/// signature.
+fn program(host: &Host, source: &str) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    let code = ravana_d3d::compile_hlsl(source, "main", "cs_5_1").unwrap();
     let root: ID3D12RootSignature = unsafe { host.device().CreateRootSignature(0, &code) }.unwrap();
     let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),

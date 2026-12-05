@@ -96,7 +96,7 @@ impl Row {
                 "DLSS shows extra frames between the ones the game draws: smoother motion, slightly later response. The window must have focus."
             }
             Self::FrameRate => {
-                "How often the game makes a frame. It was made for 30; faster rates are untested and can change how it plays."
+                "How often the game makes a frame; it was made for 30. Faster rates, up to 120 and unlimited, are untested and can change how it plays."
             }
             Self::Display => {
                 "Fullscreen sends frames straight to the display, so a laptop's panel can switch to the graphics card. A window keeps the desktop around the game."
@@ -283,11 +283,7 @@ fn value(row: Row, config: &Config, here: Here<'_>) -> Shown {
         },
         Row::Upscaling => Shown::new(upscaling_words(graphics.upscaling), ""),
         Row::FrameGeneration => Shown::new(frames_words(graphics.frame_generation), ""),
-        Row::FrameRate => match config.frame_rate {
-            FrameRate::Thirty => Shown::new("30 a second", "as the console"),
-            FrameRate::Unlimited => Shown::new("unlimited", "untested"),
-            rate => Shown::new(format!("{} a second", rate.key()), "untested"),
-        },
+        Row::FrameRate => rate_shown(config.frame_rate, here.pc.refresh),
         Row::Display => match config.display {
             DisplayMode::Fullscreen => Shown::new("fullscreen", ""),
             DisplayMode::Borderless => Shown::new("borderless window", NOT_YET),
@@ -400,6 +396,27 @@ fn stepped<T: Copy + PartialEq>(choices: &[T], now: T, back: bool) -> Option<T> 
         (Some(at), false) => at + 1,
     };
     choices.get(next).copied()
+}
+
+/// What the frame-rate row shows for `rate` on a display refreshing
+/// `refresh` times a second, when that is known: 30 as the console; any
+/// other untested, and smooth only at a variable refresh where the
+/// display's refreshes are no whole number of its frames, as for
+/// unlimited.
+fn rate_shown(rate: FrameRate, refresh: Option<f64>) -> Shown {
+    const VARIABLE: &str = "untested; wants variable refresh";
+    match rate.per_second() {
+        Some(30) => Shown::new("30 a second", "as the console"),
+        Some(frames) => {
+            let refreshes = refresh.map(|hertz| hertz / f64::from(frames));
+            let uneven = refreshes.is_some_and(|share| (share - share.round()).abs() > 0.05);
+            Shown::new(
+                format!("{frames} a second"),
+                if uneven { VARIABLE } else { "untested" },
+            )
+        }
+        None => Shown::new("unlimited", VARIABLE),
+    }
 }
 
 /// Moves `row` of `config` one value on, or back when `back`, where `here`
@@ -715,6 +732,50 @@ pub(crate) mod tests {
                 .value
                 .as_deref(),
             Some("40")
+        );
+    }
+
+    /// The frame-rate row steps along the ladder, 30, 40, 60, 90, 120 and
+    /// unlimited, each written as `ravana.toml` takes it and shown with its
+    /// note, on the laptop's 240 Hz panel 90 and unlimited wanting a
+    /// variable refresh, and stops at unlimited; stepping back to 30 takes
+    /// the key out.
+    #[test]
+    fn frame_rates_step_the_ladder() {
+        let pc = laptop();
+        let at = here(&pc);
+        let mut config = config(PathBuf::from("home"));
+        let mut written = Vec::new();
+        while let Some(change) = step(Row::FrameRate, &mut config, at, false).pop() {
+            let read = shown(Row::FrameRate, &config, at);
+            written.push((change.value, read.value, read.note));
+        }
+        let variable = "untested; wants variable refresh";
+        let expected = [
+            ("40", "40 a second", "untested"),
+            ("60", "60 a second", "untested"),
+            ("90", "90 a second", variable),
+            ("120", "120 a second", "untested"),
+            ("\"unlimited\"", "unlimited", variable),
+        ];
+        assert_eq!(written.len(), expected.len());
+        for ((value, read, note), (want, words, says)) in written.iter().zip(expected) {
+            assert_eq!(
+                (value.as_deref(), read.as_str(), note.as_str()),
+                (Some(want), words, says)
+            );
+        }
+        assert_eq!(config.frame_rate, FrameRate::Unlimited);
+        for _ in 0..4 {
+            step(Row::FrameRate, &mut config, at, true);
+        }
+        let changes = step(Row::FrameRate, &mut config, at, true);
+        assert_eq!(changes[0].value, None);
+        assert_eq!(config.frame_rate, FrameRate::Thirty);
+        let read = shown(Row::FrameRate, &config, at);
+        assert_eq!(
+            (read.value.as_str(), read.note.as_str()),
+            ("30 a second", "as the console")
         );
     }
 

@@ -739,8 +739,8 @@ mod tests {
 │   console             Xbox Series X                                          │
 │   pipelines           built before play                                      │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ How often the game makes a frame. It was made for 30; faster rates are       │
-│ untested and can change how it plays.                                        │
+│ How often the game makes a frame; it was made for 30. Faster rates, up to    │
+│ 120 and unlimited, are untested and can change how it plays.                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · S saves · L log · R reset   arrows choose and change │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -911,7 +911,7 @@ mod tests {
         let pages = [
             (
                 &screen,
-                ["graphics  ", "faster rates", "pipelines", "< 30 a second >"],
+                ["graphics  ", "Faster rates", "pipelines", "< 30 a second >"],
                 "Enter play",
             ),
             (
