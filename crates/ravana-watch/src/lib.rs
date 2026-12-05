@@ -22,6 +22,7 @@ pub mod notices;
 mod os;
 mod place;
 mod quiet;
+pub mod reservations;
 mod settings;
 mod sites;
 pub mod trackers;
