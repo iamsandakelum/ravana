@@ -1745,9 +1745,15 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         Some(frame) if check == Check::Unwatched => unwatched().look(frame),
         _ => Look::Digest,
     };
+    let taken = copy.taken.load(Ordering::Acquire);
+    let looked = check != Check::Written && look != Look::Changing;
+    let in_place = looked.then(|| digest_in_place(from, size)).flatten();
+    if in_place.is_some_and(|digest| !changed_found(copy, (check, frame), digest)) {
+        count_upload(LEFT_OUT);
+        return None;
+    }
     let mut title = vec![0_u8; size];
     let whole = crate::memory::copy::read_whole(from, &mut title);
-    let taken = copy.taken.load(Ordering::Acquire);
     if !whole && let Some(frame) = frame {
         let last = copy.partly_at.swap(frame + 1, Ordering::AcqRel);
         if !upload.now && taken != 0 && last != 0 && frame + 1 < last + PARTLY_FRAMES {
@@ -1763,16 +1769,10 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         0
     } else {
         let digest = digest_of(&title);
-        let changed = taken == 0 || copy.digest.load(Ordering::Acquire) != digest;
-        if let Some(frame) = frame {
-            match check {
-                Check::Unwatched => unwatched().found(frame, changed),
-                Check::Guarded if changed && TEXTURE_HOT.on() => {
-                    copy.hot_until.store(frame + HOT_FRAMES, Ordering::Release);
-                }
-                _ => {}
-            }
-        }
+        let changed = match in_place {
+            Some(_) => taken == 0 || copy.digest.load(Ordering::Acquire) != digest,
+            None => changed_found(copy, (check, frame), digest),
+        };
         if !whole && taken != 0 && title.iter().all(|&byte| byte == 0) {
             copy.digest.store(digest, Ordering::Release);
             count_upload(LEFT_OUT);
@@ -2071,12 +2071,133 @@ fn due(
     (TEXTURE_GUARD.on() && looked).then_some((stamp, Check::Guarded))
 }
 
-/// A digest of `bytes`: the first eight bytes of their BLAKE3 hash.
-fn digest_of(bytes: &[u8]) -> u64 {
-    let hash = blake3::hash(bytes);
-    let mut first = [0_u8; 8];
-    first.copy_from_slice(&hash.as_bytes()[..8]);
-    u64::from_le_bytes(first)
+/// Whether title memory of `copy` with `digest` changed since its last
+/// upload, as the upload checked as `check` in frame `frame` found it: a
+/// memory the write log cannot answer for told it, and a guarded one that
+/// changed unseen kept hot for 64 frames.
+fn changed_found(copy: &PcTexture, (check, frame): (Check, Option<u64>), digest: u64) -> bool {
+    let changed =
+        copy.taken.load(Ordering::Acquire) == 0 || copy.digest.load(Ordering::Acquire) != digest;
+    if let Some(frame) = frame {
+        match check {
+            Check::Unwatched => copy
+                .unwatched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .found(frame, changed),
+            Check::Guarded if changed && TEXTURE_HOT.on() => {
+                copy.hot_until.store(frame + HOT_FRAMES, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// The multipliers and seeds of [`digest_at`]: odd 64-bit constants with
+/// their bits well spread.
+const DIGEST_KEYS: [u64; 8] = [
+    0x9e37_79b9_7f4a_7c15,
+    0xc2b2_ae3d_27d4_eb4f,
+    0x1656_67b1_9e37_79f9,
+    0x85eb_ca77_c2b2_ae63,
+    0x27d4_eb2f_1656_67c5,
+    0xff51_afd7_ed55_8ccd,
+    0xc4ce_b9fe_1a85_ec53,
+    0xd6e8_feb8_6659_fd93,
+];
+
+/// The high and low halves of the full product of `a` and `b`, folded
+/// into one word.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the two halves of a 128-bit product"
+)]
+fn fold(a: u64, b: u64) -> u64 {
+    let product = u128::from(a) * u128::from(b);
+    (product as u64) ^ ((product >> 64) as u64)
+}
+
+/// A digest of `bytes`, to tell whether a texture's memory changed, as
+/// `digest_at` takes it.
+pub fn digest_of(bytes: &[u8]) -> u64 {
+    unsafe { digest_at(bytes.as_ptr(), bytes.len()) }
+}
+
+/// A digest of the `length` bytes at `at`, to tell whether a texture's
+/// memory changed, spec 07 3.8's digest: four lanes of folded
+/// multiplications, each taking 16 bytes of every 64, the last block
+/// padded with zeros, then the lanes and the length folded together. Not
+/// a cryptographic hash, which cost four times the detiling it spared;
+/// nothing makes textures up to collide.
+///
+/// # Safety
+///
+/// The `length` bytes at `at` are readable; others may write them
+/// meanwhile, which only makes the digest one of what they held.
+unsafe fn digest_at(at: *const u8, length: usize) -> u64 {
+    let word = |offset: usize| {
+        let place = at.wrapping_add(offset).cast::<[u8; 8]>();
+        u64::from_le_bytes(unsafe { place.read_unaligned() })
+    };
+    let mut lanes = [
+        DIGEST_KEYS[0],
+        DIGEST_KEYS[1],
+        DIGEST_KEYS[2],
+        DIGEST_KEYS[3],
+    ];
+    let mix = |lanes: &mut [u64; 4], words: [u64; 8]| {
+        for (index, lane) in lanes.iter_mut().enumerate() {
+            let (low, high) = (words[2 * index], words[2 * index + 1]);
+            *lane = fold(low ^ DIGEST_KEYS[4 + index], high ^ *lane)
+                .wrapping_add(low.rotate_left(23) ^ lane.rotate_left(41))
+                ^ high;
+        }
+    };
+    let blocks = length / 64;
+    for block in 0..blocks {
+        let first = block * 64;
+        mix(
+            &mut lanes,
+            std::array::from_fn(|index| word(first + index * 8)),
+        );
+    }
+    let rest = length - blocks * 64;
+    let mut last = [0_u8; 64];
+    let tail = unsafe { std::slice::from_raw_parts(at.wrapping_add(blocks * 64), rest) };
+    last[..rest].copy_from_slice(tail);
+    let (words, _) = last.as_chunks::<8>();
+    mix(
+        &mut lanes,
+        std::array::from_fn(|index| u64::from_le_bytes(words[index])),
+    );
+    let length = length as u64;
+    let low = fold(lanes[0] ^ DIGEST_KEYS[1], lanes[1] ^ length)
+        ^ fold(lanes[2] ^ DIGEST_KEYS[3], lanes[3] ^ DIGEST_KEYS[5]);
+    let high = fold(lanes[0].rotate_left(32) ^ DIGEST_KEYS[6], lanes[2] ^ length)
+        ^ fold(
+            lanes[1].rotate_left(32) ^ DIGEST_KEYS[7],
+            lanes[3] ^ DIGEST_KEYS[2],
+        );
+    low ^ high.rotate_left(17)
+}
+
+/// The digest of title memory `[from, from + size)` taken where it lies,
+/// spec 07 3.8's digest in place, its mapping held steady meanwhile: none
+/// where book views show any of it, a change of mapping is under way, or
+/// not all of it is committed and readable, when it is read as before.
+pub fn digest_in_place(from: usize, size: usize) -> Option<u64> {
+    let mut runs = Vec::new();
+    ravana_watch::hooks::book_runs(from, size, &mut runs);
+    if !runs.is_empty() {
+        return None;
+    }
+    let _steady = ravana_watch::mapping::try_read_in_place()?;
+    if !ravana_sys::vm::readable(from, size) {
+        return None;
+    }
+    let at = std::ptr::with_exposed_provenance::<u8>(from);
+    Some(unsafe { digest_at(at, size) })
 }
 
 /// The host's footprints of the first `count` subresources of `texture`

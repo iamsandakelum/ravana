@@ -904,3 +904,23 @@ fn pipe_mode_textures_are_not_uploaded() {
     assert_eq!(unsafe { release(texture) }, 0);
     drop(memory);
 }
+
+/// Spec 07 3.8's digest, with values of its own: the same bytes give the
+/// same digest wherever they lie, taken in place or from a copy, and a
+/// byte changed anywhere, or one more byte, gives another.
+#[test]
+fn texture_digests_tell_changes() {
+    use crate::resource::copies::{digest_in_place, digest_of};
+    let mut bytes: Vec<u8> = (0..100_003_u32).map(|at| (at * 31 % 251) as u8).collect();
+    let first = digest_of(&bytes);
+    assert_eq!(digest_of(&bytes), first);
+    let at = bytes.as_ptr().expose_provenance();
+    assert_eq!(digest_in_place(at, bytes.len()), Some(first));
+    for place in [0, 63, 64, 65_536, 100_002] {
+        bytes[place] ^= 1;
+        assert_ne!(digest_of(&bytes), first, "byte {place}");
+        bytes[place] ^= 1;
+    }
+    assert_ne!(digest_of(&bytes[..100_002]), first);
+    assert_ne!(digest_of(&[0; 64]), digest_of(&[0; 65]));
+}
