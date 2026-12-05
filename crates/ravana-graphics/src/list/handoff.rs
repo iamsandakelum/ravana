@@ -302,13 +302,45 @@ fn ask_write_log(lists: &[&HostList], begun: Option<ravana_watch::ask::Early>, d
     });
 }
 
-/// Sweeps idle memory on `host`, spec 03 3.7 step 11, unless submissions
-/// fly, `flying`, and some are in the air, as the sweep may let go of what
-/// they use; the next submission after a present's wait for the line
-/// sweeps then.
+/// Sweeps idle memory on `host`, spec 03 3.7 step 11, as [`sweep_turn`]
+/// says when submissions fly, `flying`, as the sweep may let go of what
+/// flights in the air use.
 fn sweep(host: &Host, flying: bool) {
-    if !flying || super::flights::idle() {
-        costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
+    let idle = super::flights::idle();
+    let due = crate::resource::room::sweep_due();
+    match sweep_turn(flying, idle, super::flights::stage(), due) {
+        Turn::Not => return,
+        Turn::Landed => {
+            super::flights::drain_for(Why::Sweep);
+        }
+        Turn::Now => {}
+    }
+    costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
+}
+
+/// What a submission does for the sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// It sweeps now.
+    Now,
+    /// It waits for the flights to land, then sweeps.
+    Landed,
+    /// It leaves the sweep to a later one.
+    Not,
+}
+
+/// What a submission does for the sweep, spec 03 3.9: with submissions
+/// waited for, `flying` false, or none in the air, `idle`, it sweeps now;
+/// below `stage` 3 a present's wait lands the flights, and the submission
+/// after it sweeps; at stage 3, where presents wait for nothing, the one
+/// that finds the sweep `due` waits for the flights to land, then sweeps.
+pub(crate) const fn sweep_turn(flying: bool, idle: bool, stage: u8, due: bool) -> Turn {
+    if !flying || idle {
+        Turn::Now
+    } else if stage >= 3 && due {
+        Turn::Landed
+    } else {
+        Turn::Not
     }
 }
 
@@ -432,6 +464,16 @@ impl super::flights::Lands for Landing {
     fn land(self: Box<Self>, host: &Host) {
         self.land_parts(host);
         super::flights::levels_due();
+    }
+
+    /// The writes its lists deferred, in the order they ran, as its landing
+    /// does them.
+    fn values(&self) -> Vec<super::host::Deferred> {
+        self.order
+            .iter()
+            .filter_map(|&index| self.sides.get(index))
+            .flat_map(|side| side.host.deferred().iter().copied())
+            .collect()
     }
 }
 

@@ -44,6 +44,13 @@ pub const fn compares(value: u64, compare: u32, reference: u64) -> bool {
 }
 
 impl ValueWait {
+    /// Whether memory meets the wait now, or the flights in the air will
+    /// once they have landed, spec 03 3.9: a queue standing at it then goes
+    /// on, its work going to the card behind the flight that meets it.
+    pub fn met_or_ahead(&self) -> bool {
+        self.met() || super::flights::meets(self) == Some(true)
+    }
+
     /// Whether memory meets the wait now.
     pub fn met(&self) -> bool {
         let Ok(address) = usize::try_from(self.address) else {

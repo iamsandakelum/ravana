@@ -103,6 +103,46 @@ fn keeps_left_stores() -> bool {
     WC_KEEP_STORES.on()
 }
 
+/// Whether a flight's compare after its lists also stores the hashes it
+/// finds, spec 03 3.8's mode 2: `RAVANA_COMPARE_STORES`, on unless 0.
+static COMPARE_STORES: Flag = Flag::new("RAVANA_COMPARE_STORES", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, on whether flights'
+    /// compares store their hashes: 0 as the switch says, 1 not, 2 they
+    /// do.
+    static STORES_FORCED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Has the flights' compares of the calling test's thread store their
+/// hashes or not, whatever the switch says; none goes back to it.
+#[cfg(test)]
+pub fn force_compare_stores(stores: Option<bool>) {
+    STORES_FORCED.set(stores.map_or(0, |stores| 1 + u8::from(stores)));
+}
+
+/// The compare's mode after a submission's lists, spec 03 3.8: for a
+/// flight, 2, flagging the pieces that changed and storing their hashes,
+/// so that each flight's compare flags exactly what changed since the one
+/// before it, however late its pieces are fetched; 1, flagging alone,
+/// for a submission waited for or with `RAVANA_COMPARE_STORES=0`.
+fn after_mode() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = STORES_FORCED.get().checked_sub(1) {
+        return if forced == 1 && crate::list::flights::on() {
+            2
+        } else {
+            1
+        };
+    }
+    if COMPARE_STORES.on() && crate::list::flights::on() {
+        2
+    } else {
+        1
+    }
+}
+
 /// Bytes declared written in write-combined memory and left on the card
 /// since the last line.
 static LEFT_ON_CARD: AtomicU64 = AtomicU64::new(0);
@@ -511,10 +551,12 @@ fn keep_results_pair(pair: (Buffer, Buffer)) {
 }
 
 /// Puts on the queue, right after a submission's lists, the compare on
-/// the card of the ranges they declared with card sides, and the copy of
-/// its results to where the processor reads them, spec 01 3.8 step 13:
-/// each a list in a call of its own, not waited for, which the plan keeps
-/// with the passes; nothing when there is none to compare or no compare.
+/// the card of the ranges they declared with card sides, storing the
+/// hashes it finds for a flight unless `RAVANA_COMPARE_STORES=0`, and the
+/// copy of its results to where the processor reads them, spec 01 3.8
+/// step 13: each a list in a call of its own, not waited for, which the
+/// plan keeps with the passes; nothing when there is none to compare or no
+/// compare.
 pub fn queue_compare(host: &Host, plan: &mut Plan) {
     if plan.declared.is_empty() {
         return;
@@ -537,13 +579,14 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
     let Some((results, back)) = results_pair(host) else {
         return;
     };
+    let mode = after_mode();
     let compared = queue_on_card(host, |list| {
         for (copy, run, word) in &passes {
             let (Some(card), Some(hashes)) = (copy.card(), copy.hash_buffer_made()) else {
                 continue;
             };
             let addresses = (card.card.gpu, hashes, results.gpu);
-            unsafe { compare::record(kit, list.list(), pass(copy, 1, *run, *word), addresses) };
+            unsafe { compare::record(kit, list.list(), pass(copy, mode, *run, *word), addresses) };
         }
     });
     let Some(compared) = compared else {

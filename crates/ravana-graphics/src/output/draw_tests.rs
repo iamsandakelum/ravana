@@ -435,7 +435,7 @@ fn composes_and_scales_pictures() {
             view,
         };
         let (_allocator, list) = open_list(&host);
-        draw::record_scaled(&list, &planned, (&shown, 28), into, &mut composer);
+        draw::record_scaled(&list, &planned, (&shown, 28), into, (&mut composer, 0));
         draw::finish(&list, into);
         run(&host, &list);
         for (row, line) in (0_u32..).zip(&pixels(&host, &target)) {
@@ -466,7 +466,7 @@ fn composes_and_scales_pictures() {
         };
         let (_allocator, list) = open_list(&host);
         let planes = [(&shown, 28), (&interface, 28)];
-        draw::record_composed(&list, &together, planes, into, &mut composer);
+        draw::record_composed(&list, &together, planes, into, (&mut composer, 0));
         draw::finish(&list, into);
         run(&host, &list);
         for (row, line) in (0_u32..).zip(&pixels(&host, &both)) {

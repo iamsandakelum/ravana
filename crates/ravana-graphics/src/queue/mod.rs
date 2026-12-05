@@ -7,9 +7,10 @@
 //! the registry of kinds. A queue made while the submission line runs puts
 //! its submissions, signals, waits and presents into it, for the line's
 //! thread to do; otherwise the title's threads do them, holding a queue's
-//! work behind its waits. Also here: the line, generic over its work, and
-//! its work; what queues hold while their waits stand with the line off;
-//! the page mappings; and the values written when lists have run.
+//! work behind its waits. Page mappings keep their queue's place either
+//! way. Also here: the line, generic over its work, and its work; what
+//! queues hold while their waits stand with the line off; the page
+//! mappings; and the values written when lists have run.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -364,6 +365,34 @@ unsafe fn lined(this: *mut c_void) -> bool {
     !this.is_null() && unsafe { Object::<Queue>::state(this) }.lined
 }
 
+/// Puts the page mappings `mapping` of the queue at `this` behind the work
+/// it was given before them and has not done, keeping their place: on a
+/// queue on the line behind what it has there, otherwise held behind what
+/// it holds. Gives them back when the queue has nothing before them, or
+/// `this` is null, to be made at once.
+///
+/// # Safety
+///
+/// `this` is null or a live queue.
+pub(crate) unsafe fn keep_place(
+    this: *mut c_void,
+    mapping: pages::Mapping,
+) -> Option<pages::Mapping> {
+    if this.is_null() {
+        return Some(mapping);
+    }
+    if unsafe { lined(this) } {
+        return jobs::map(this.addr(), mapping);
+    }
+    let queue = unsafe { Object::<Queue>::state(this) };
+    let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
+    if held.is_empty() {
+        return Some(mapping);
+    }
+    held.push(Held::Map(mapping));
+    None
+}
+
 /// `Signal(fence, value)`: on a queue on the line, put behind what the
 /// queue has in it, or set now when that is nothing; otherwise held
 /// behind what the queue holds, else the fence set now and the queues let
@@ -601,7 +630,8 @@ pub const fn presenting_at(presents: u64, last: u64, now: u64) -> bool {
 /// are in it; the line passes waits nothing meets itself. With the line
 /// off, what the queues hold is released first, forced past waits nothing
 /// meets unless `RAVANA_WAIT_FORCE=0`, as waits are not kept across
-/// frames, and the present goes to the output at once.
+/// frames, and the present goes to the output at once, below flights'
+/// stage 3 once they have all landed.
 ///
 /// # Safety
 ///
@@ -615,7 +645,7 @@ unsafe extern "system" fn present_x(
     let on_line = unsafe { lined(this) };
     if !on_line {
         fallback::release(WAIT_FORCE.on());
-        crate::list::flights::drain();
+        crate::list::flights::settle_for_present();
     }
     LAST_PRESENT_MS.store(crate::resource::room::now_ms(), Ordering::Relaxed);
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
