@@ -17,7 +17,7 @@ use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::{LowerInput, lower};
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::encode::{
-    LITERAL, ds, int, mubuf, sop1, sop2, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc,
+    LITERAL, ds, int, mubuf, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc,
 };
 use crate::native;
 use crate::prepare::prepare;
@@ -517,4 +517,219 @@ fn first_lane_reads_tie_the_halves() {
     let native = program(&plain_words(&branched), THREADS, 0);
     let output = lowered_for(&native, false, host()).unwrap();
     assert_eq!(output.finished.inexact, [HALF_FIRST_LANE]);
+}
+
+/// The byte the append's counter lies at in the root view, past the four
+/// dwords each thread stores.
+const COUNTER: u32 = 16 * THREADS;
+
+/// The counter's value before the group runs.
+const COUNTER_START: u32 = 1000;
+
+/// The bytes each appending lane takes.
+const TAKEN: u32 = 4;
+
+/// The words of a DPP8 add of `register` to itself, lane `n` of each group
+/// of eight adding lane `selects[n]`'s value.
+fn dpp8_add(register: u32, selects: [u32; 8]) -> [u32; 2] {
+    let picked = (0..8).fold(0, |word, lane| word | (selects[lane] << (8 + 3 * lane)));
+    [
+        vop2("v_add_nc_u32", register, 0xE9, register),
+        register | picked,
+    ]
+}
+
+/// The words of a DPP16 add of `register` to itself through `control`
+/// within each row, with every row and bank writing; `bound` reads 0 from
+/// a lane outside the row.
+fn dpp_add(register: u32, control: u32, bound: bool) -> [u32; 2] {
+    [
+        vop2("v_add_nc_u32", register, DPP, register),
+        register | (control << 8) | (u32::from(bound) << 19) | (0xF << 24) | (0xF << 28),
+    ]
+}
+
+/// The words the console's compiler makes for an append of [`TAKEN`]
+/// bytes a lane by the lanes of each console wave whose lane times 13,
+/// modulo 64, lies below `s0`, or with `s1` set whose lane counted down
+/// from 63 does, the upper lanes alone for a count up to 32: the sum over
+/// every lane of the wave by DPP8,
+/// a row mirror, a cross-row permute and lane reads 32 and 0; one atomic
+/// add of that sum by the first lane the wave holds, its old value read
+/// from that lane as the base; and an exclusive count of the lanes below
+/// by DPP row shifts within rows, a cross-row permute in the upper rows
+/// and lane 31's total added to the upper half. Each appending lane keeps
+/// its slot, the base, the sum and 1. The branches that skip the append
+/// and the atomic where no lane is left are not there, as in the form
+/// without skips the ladder gives the tile classification's programs.
+fn append_words() -> Vec<u32> {
+    let atomic = {
+        let [head, tail] = mubuf("buffer_atomic_add", 18, 19, DESCRIPTOR, int(0), 0);
+        [head | (1 << 14), tail]
+    };
+    let across = |source: u32, select: u32, fetch: bool| {
+        let [head, tail] = vop3_three("v_permlanex16_b32", 20, vgpr(source), select, select);
+        [if fetch { head | (0b1001 << 11) } else { head }, tail]
+    };
+    let inside = [
+        vec![
+            vop1("v_mov_b32", 15, int(TAKEN)),
+            sop1("s_or_saveexec_b64", 26, MINUS_ONE),
+        ],
+        vop3_three("v_cndmask_b32", 16, int(0), vgpr(15), 26).to_vec(),
+        dpp8_add(16, [1, 0, 3, 2, 5, 4, 7, 6]).to_vec(),
+        dpp8_add(16, [2, 2, 0, 0, 6, 6, 4, 4]).to_vec(),
+        dpp8_add(16, [4, 4, 4, 4, 0, 0, 0, 0]).to_vec(),
+        dpp_add(16, 0x140, true).to_vec(),
+        across(16, int(0), false).to_vec(),
+        vec![vop2("v_add_nc_u32", 16, vgpr(20), 16)],
+        vop3("v_readlane_b32", 28, vgpr(16), int(32)).to_vec(),
+        vec![vop2("v_add_nc_u32", 16, 28, 16)],
+        vop3("v_readlane_b32", 28, vgpr(16), int(0)).to_vec(),
+        vec![sop1("s_mov_b64", EXEC_LOW, 26)],
+        vop3("v_mbcnt_lo_u32_b32", 17, MINUS_ONE, int(0)).to_vec(),
+        vec![
+            sop1("s_ff1_i32_b64", 29, EXEC_LOW),
+            sop1("s_mov_b64", 26, EXEC_LOW),
+        ],
+        vop3("v_mbcnt_hi_u32_b32", 17, MINUS_ONE, vgpr(17)).to_vec(),
+        vec![
+            vop1("v_mov_b32", 18, int(0)),
+            vopc("v_cmpx_eq_i32", 29, 17),
+            vop1("v_mov_b32", 18, 28),
+            vop1("v_mov_b32", 19, LITERAL),
+            COUNTER,
+        ],
+        atomic.to_vec(),
+        vec![
+            sop1("s_mov_b64", EXEC_LOW, 26),
+            sopp("s_waitcnt", 0x3F70),
+            vop1("v_readfirstlane_b32", 30, vgpr(18)),
+            sop1("s_or_saveexec_b64", 26, MINUS_ONE),
+        ],
+        vop3_three("v_cndmask_b32", 16, int(0), vgpr(15), 26).to_vec(),
+        vec![vop1("v_mov_b32", 17, vgpr(16))],
+        dpp_add(17, 0x111, true).to_vec(),
+        dpp_add(17, 0x112, false).to_vec(),
+        dpp_add(17, 0x114, false).to_vec(),
+        dpp_add(17, 0x118, false).to_vec(),
+        vec![
+            sop1("s_mov_b32", EXEC_LOW, LITERAL),
+            0xFFFF_0000,
+            sop1("s_mov_b32", EXEC_LOW + 1, LITERAL),
+            0xFFFF_0000,
+        ],
+        across(17, MINUS_ONE, true).to_vec(),
+        vec![vop2("v_add_nc_u32", 17, vgpr(20), 17)],
+        vop3("v_readlane_b32", 31, vgpr(17), int(31)).to_vec(),
+        vec![
+            sop1("s_mov_b32", EXEC_LOW, int(0)),
+            sop1("s_mov_b32", EXEC_LOW + 1, MINUS_ONE),
+            vop2("v_add_nc_u32", 17, 31, 17),
+            sop1("s_mov_b32", EXEC_LOW, MINUS_ONE),
+            sop1("s_mov_b32", EXEC_LOW + 1, MINUS_ONE),
+            vop2("v_sub_nc_u32", 17, vgpr(17), 16),
+            sop1("s_mov_b64", EXEC_LOW, 26),
+            vop2("v_add_nc_u32", RESULTS, 30, 17),
+            vop1("v_mov_b32", RESULTS + 1, 30),
+            vop1("v_mov_b32", RESULTS + 2, 28),
+            vop1("v_mov_b32", RESULTS + 3, int(1)),
+        ],
+    ]
+    .concat();
+    [
+        vec![
+            vop2("v_mul_u32_u24", 14, int(13), LANE),
+            vop2("v_and_b32", 14, int(63), 14),
+            vop2("v_sub_nc_u32", 21, int(63), LANE),
+            sopc("s_cmp_eq_u32", 1, int(0)),
+            sop2("s_cselect_b64", 22, MINUS_ONE, int(0)),
+        ],
+        vop3_three("v_cndmask_b32", 14, vgpr(21), vgpr(14), 22).to_vec(),
+        vec![
+            vopc("v_cmp_gt_u32", 0, 14),
+            vop1("v_mov_b32", RESULTS, int(0)),
+            vop1("v_mov_b32", RESULTS + 1, int(0)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+            sop1("s_and_saveexec_b64", 24, VCC_LOW),
+        ],
+        inside,
+        vec![sop2("s_or_b64", EXEC_LOW, EXEC_LOW, 24)],
+    ]
+    .concat()
+}
+
+/// The console's wave-aggregated append, as the depth of field's tile
+/// classification appends its tiles, in a group of two console waves of
+/// 64 lanes run as four host waves of 32: for each count of appending
+/// lanes a wave from 0 to 64, every appending lane of each console wave
+/// gets a slot of its own after the one base its wave took, the slots of
+/// both waves together fill the counter's advance with none twice and
+/// none missing, each lane reads its wave's base and sum, and the counter
+/// moves by both sums; lanes that do not append keep nothing.
+#[test]
+fn appends_give_every_lane_of_a_console_wave_its_own_slot() {
+    let native = program(&words(&append_words()), THREADS, 0);
+    let output = validated_for(&native, host());
+    assert_eq!(output.finished.inexact, [] as [&str; 0]);
+    let appends = |lane: u32, below: u32, upper: bool| {
+        if upper {
+            WAVE - 1 - lane < below
+        } else {
+            (lane * 13) % WAVE < below
+        }
+    };
+    let cases = [0, 1, 5, 31, 32, 33, 40, 63, 64]
+        .into_iter()
+        .flat_map(|below| [(below, false), (below, true)]);
+    for (below, upper) in cases {
+        let mut start = vec![0; 4 * THREADS as usize + 4];
+        start[(COUNTER / 4) as usize] = COUNTER_START;
+        let mut user_data = [0; 8];
+        user_data[0] = below;
+        user_data[1] = u32::from(upper);
+        for mut gpu in gpus_of_wave(32) {
+            let dwords = ran(&mut gpu, &output, &user_data, &start);
+            let advance = 2 * TAKEN * below;
+            assert_eq!(
+                dwords[(COUNTER / 4) as usize],
+                COUNTER_START + advance,
+                "below {below}"
+            );
+            let mut slots = Vec::new();
+            for thread in 0..THREADS {
+                let got = &dwords[4 * thread as usize..4 * thread as usize + 4];
+                let lane = thread % WAVE;
+                if !appends(lane, below, upper) {
+                    assert_eq!(got, [0, 0, 0, 0], "thread {thread}, below {below}");
+                    continue;
+                }
+                let earlier = (0..lane)
+                    .filter(|&other| appends(other, below, upper))
+                    .count();
+                let base = got[1];
+                assert!(
+                    base == COUNTER_START || base == COUNTER_START + TAKEN * below,
+                    "thread {thread}, below {below}, base {base}"
+                );
+                assert_eq!(
+                    got,
+                    [
+                        base + TAKEN * u32::try_from(earlier).unwrap(),
+                        base,
+                        TAKEN * below,
+                        1
+                    ],
+                    "thread {thread}, below {below}"
+                );
+                slots.push(got[0]);
+            }
+            slots.sort_unstable();
+            let expected: Vec<u32> = (0..2 * below)
+                .map(|index| COUNTER_START + TAKEN * index)
+                .collect();
+            assert_eq!(slots, expected, "below {below}");
+        }
+    }
 }
