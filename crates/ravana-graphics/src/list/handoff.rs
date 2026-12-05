@@ -211,9 +211,14 @@ impl Run {
     /// The title memory its lists read or write at submission, or whose
     /// bytes their shaders' writes are compared with, spec 03 3.9 point 2:
     /// what their steps copy, fill or expand, and what their shaders are
-    /// declared to write. Refreshes are left out: they leave alone what
-    /// flights may write (spec 01 3.9 step 3), and are looked at after the
-    /// submission's question to the write log instead.
+    /// declared to write into copies without a card side, which take a
+    /// snapshot at submission that a flight's shaders writing the same
+    /// bytes would leave stale. Refreshes are left out: they leave alone
+    /// what flights may write (spec 01 3.9 step 3), and are looked at after
+    /// the submission's question to the write log instead; so are writes
+    /// declared into copies with a card side, whose compare on the card
+    /// flags only what changed since the compare before it, however many
+    /// flights write the same bytes.
     fn reach(&self) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
         for side in &self.sides {
@@ -231,7 +236,7 @@ impl Run {
                     }
                 }
             }
-            out.extend(written_by(&side.host));
+            out.extend(snapshotted_by(&side.host));
         }
         out
     }
@@ -301,6 +306,18 @@ fn stale_under_flights(lists: &[&HostList]) -> bool {
             low < high && copy.written_since_taken(&reading, low, high)
         })
     })
+}
+
+/// The title memory the shaders of `list` are declared to write into
+/// copies without a card side, whose bytes are snapshotted at submission.
+fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
+    list.declared()
+        .iter()
+        .filter(|(copy, _, _)| copy.card().is_none())
+        .map(|(copy, from, to)| {
+            let start = copy.range().0;
+            (start + from, start + to)
+        })
 }
 
 /// The title memory the shaders of `list` are declared to write.

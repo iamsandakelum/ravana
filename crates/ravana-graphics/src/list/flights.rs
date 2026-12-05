@@ -154,8 +154,9 @@ thread_local! {
 }
 
 /// Since the last counts line: flights sent and landed, signals set
-/// behind flights.
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// behind flights, then the relay's microseconds landing and waiting for
+/// the card.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Since the last counts line, by reason: waits for the line and their
 /// microseconds.
@@ -414,14 +415,23 @@ fn relay() {
                 break Ok(line.items.drain(..ready).collect::<Vec<Item>>());
             }
         };
-        match next {
-            Ok(items) => land(host, items),
+        let started = Instant::now();
+        let slot = match next {
+            Ok(items) => {
+                land(host, items);
+                3
+            }
             Err(value) => {
                 if !host.wait_for(value, &event) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
+                4
             }
-        }
+        };
+        COUNTS[slot].fetch_add(
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -481,9 +491,11 @@ fn helper() {
 
 /// Says once a meter second, when anything flew, what the flights did a
 /// frame: sent, landed, waits for the line and their milliseconds, signals
-/// set behind flights, and the waits by reason with their milliseconds.
+/// set behind flights, the waits by reason with their milliseconds, the
+/// relay's milliseconds landing and waiting for the card, and the merges
+/// under flights' writes.
 fn speak(frames: u64, _long: bool) {
-    let [sent, landed, behind] = COUNTS
+    let [sent, landed, behind, landing, idle] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let waits = WAITS.each_ref().map(|[count, micros]| {
@@ -519,7 +531,7 @@ fn speak(frames: u64, _long: bool) {
         per(alone),
         per(over)
     );
-    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), reasons, under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
+    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), reasons, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
 }
 
 /// `count` a frame of `frames` frames.

@@ -1500,6 +1500,86 @@ fn flights_wait_only_for_those_they_reach() {
     drop(memory);
 }
 
+/// On the card, spec 03 3.9 point 2 with flights on for this thread: a
+/// submission declaring writes to the same range of a copy with a card
+/// side as a flight still held on the card behind a fence goes on without
+/// waiting for it, both in the air at once; once the fence is signalled
+/// the line lands both. Should it wait, a watchdog signals the fence after
+/// five seconds, so the test fails rather than hangs.
+#[test]
+fn writes_to_card_sides_do_not_wait_for_flights() {
+    use crate::list::flights;
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1D_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0078_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if copy.card().is_some() {
+        flights::force(true);
+        let blocker: ID3D12Fence =
+            unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+        let unblock = Unblock(blocker.clone());
+        let (told, heard) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if heard.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = unsafe { blocker.Signal(1) };
+            }
+        });
+        let run = || {
+            let mut list = HostList::fresh(host).unwrap();
+            list.declare_written(&copy, base, 64 << 10);
+            assert!(list.close().is_ok());
+            Run {
+                sides: vec![Side {
+                    host: list,
+                    uploads: Vec::new(),
+                }],
+                order: vec![0],
+            }
+            .run(host);
+        };
+        run();
+        let started = Instant::now();
+        run();
+        let took = started.elapsed();
+        let both_flying = flights::touches(&[(base, base + (64 << 10))]) && !flights::idle();
+        let _ = told.send(());
+        let _ = watchdog.join();
+        drop(unblock);
+        flights::drain();
+        flights::force(false);
+        assert!(
+            took < Duration::from_secs(2),
+            "the second submission waited {took:?} for the first"
+        );
+        assert!(both_flying, "the flights were not both in the air");
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
 /// On the card, spec 03 3.7 with flights on for this thread and the most
 /// lists in the air set to 2: a submission of three lists, past the most,
 /// is in the line no more once it is sent, as sending waited for its
