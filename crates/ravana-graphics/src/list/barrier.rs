@@ -125,8 +125,9 @@ unsafe fn named(resource: usize) -> Named {
     }
 }
 
-/// A wait for every unordered access.
-fn every_access() -> D3D12_RESOURCE_BARRIER {
+/// A wait for every unordered access, ray-tracing structures' builds and
+/// copies among them.
+pub fn every_access() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
