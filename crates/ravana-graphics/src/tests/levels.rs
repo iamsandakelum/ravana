@@ -302,6 +302,46 @@ fn held_levels_grow() {
     drop(title);
 }
 
+/// On the card, spec 07 3.5 as the spec keeps what the card wrote: a copy
+/// holding the levels from the third that the card wrote is not grown for
+/// a view from the first level, as the copy made in its place would be
+/// filled from title memory over the card's writes; the texture keeps it.
+#[test]
+fn written_held_levels_stay() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (title, out) = placed(&texture(256, 256, 9, 28, 9, 0));
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_third: [u32; 10] = [28, 4, 0x1688, 0, 2, u32::MAX, 0, 0, 0, 0];
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, out, &raw const from_third, state.handle(0).unwrap()) };
+    rebuild_slot(host, &card, heap, 0, true);
+    let (held, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(held.base(), 2);
+    held.mark_written();
+    unsafe { shader_resource(null, out, &raw const from_first, state.handle(1).unwrap()) };
+    rebuild_slot(host, &card, heap, 1, true);
+    let (kept, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(Arc::ptr_eq(&kept, &held) && !kept.is_grown());
+    drop((held, kept, card));
+    release(out);
+    release(views);
+    drop(title);
+}
+
 /// The bytes of PC slot `slot` of `card`, `size` of them; none where the
 /// card's heap cannot be read.
 fn slot_bytes(card: &PcHeap, slot: u32, size: usize) -> Option<Vec<u8>> {
