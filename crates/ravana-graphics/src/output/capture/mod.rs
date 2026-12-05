@@ -39,6 +39,12 @@ static EVERY: Number = Number::new("RAVANA_CAPTURE_EVERY");
 /// Frames of the world between the frames kept after them.
 static WORLD: Number = Number::new("RAVANA_CAPTURE_WORLD");
 
+/// Frames after the first frame of the world to keep, comma-separated.
+static WORLD_AFTER: Text = Text::new("RAVANA_CAPTURE_WORLD_AFTER");
+
+/// Whether the first frame of the world was seen.
+static WORLD_BEGUN: AtomicBool = AtomicBool::new(false);
+
 /// Draws a frame makes at least to be a frame of the world.
 const WORLD_DRAWS: u64 = 1000;
 
@@ -86,10 +92,27 @@ pub fn wanted(number: u64) -> bool {
 }
 
 /// Notes that the title presented frame `number` after `draws` draws:
-/// with `RAVANA_CAPTURE_WORLD=n`, the frame after every n-th frame of at
-/// least `WORLD_DRAWS` draws is kept, up to `MOST_WORLD` of them, whatever
-/// number the world starts at.
+/// with `RAVANA_CAPTURE_WORLD_AFTER`, the frames that many frames after the
+/// first frame of at least `WORLD_DRAWS` draws are kept; with
+/// `RAVANA_CAPTURE_WORLD=n`, the frame after every n-th frame of at least
+/// `WORLD_DRAWS` draws is kept, up to `MOST_WORLD` of them, whatever number
+/// the world starts at.
 pub fn presented(number: u64, draws: u64) {
+    if draws >= WORLD_DRAWS && !WORLD_BEGUN.swap(true, Ordering::Relaxed) {
+        let after: Vec<u64> = WORLD_AFTER.get().map_or_else(Vec::new, |list| {
+            list.split(',')
+                .filter_map(|item| item.trim().parse().ok())
+                .collect()
+        });
+        if !after.is_empty() {
+            let kept: Vec<u64> = after.iter().map(|&frames| number + frames).collect();
+            tracing::info!(target: "host", first = number, ?kept, "the first frame of the world: frames after it are to be kept");
+            FOUND
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(kept);
+        }
+    }
     let every = count(&WORLD);
     if every == 0 || draws < WORLD_DRAWS {
         return;

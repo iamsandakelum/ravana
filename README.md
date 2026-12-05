@@ -568,6 +568,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. The first runtime also traces each one and saves what it draws into |
 | `RAVANA_CAPTURE_EVERY` | a number of frames | `0`: none | Also saves every n-th frame. Shows when a black or frozen picture starts |
 | `RAVANA_CAPTURE_TARGETS` | any value but `0` | off | Each saved frame also saves every texture it rendered to, held depth in, wrote or copied into, as PNG files beside it, in the order first written, scaled to show what they hold. Copying them back stalls the frame |
+| `RAVANA_CAPTURE_WORLD_AFTER` | frame counts, comma-separated, such as `30,80` | none | Saves the frames that many frames after the first frame of 1,000 draws or more, so captures of two runs land at the same point of play whatever frame it starts at |
 | `RAVANA_CAPTURE_WORLD` | a number of frames | `0`: none | Saves the frame after every n-th frame of 1,000 draws or more, up to 24 of them, so captures land in play whatever frame it starts at |
 
 **Input**
