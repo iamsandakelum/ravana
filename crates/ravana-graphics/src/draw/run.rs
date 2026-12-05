@@ -392,9 +392,7 @@ impl Heaps for CardHeaps<'_> {
             let Some(slot) = heap.slot(address) else {
                 continue;
             };
-            if let Some(pc) = heap.card_side()
-                && !pc.shows(slot)
-            {
+            if let Some(pc) = heap.card_side() {
                 rebuild_slot(self.host, &pc, heap, slot, true);
             }
             readable(self.host, self.list, heap, slot, stores);
