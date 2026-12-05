@@ -486,29 +486,8 @@ pub fn limited_ram() -> bool {
     }
 }
 
-/// Takes `bytes` of the card's memory for a copy of a game-filled texture,
-/// which may wait, spec 07 3.13's room check: always while such copies
-/// stand under the floor; else when they fit under the line with the room
-/// kept for buffer copies and render targets not made yet, what lies free
-/// in the pool's card blocks counted as room, or no line is known, and the
-/// card's use stays 256 MiB under its budget. Whether they were taken.
-pub fn take_card(bytes: u64) -> bool {
-    if under_floor() {
-        CARD.count(bytes);
-        return true;
-    }
-    if !CARD.take_crediting(bytes, kept(), super::pool::card_room()) {
-        return false;
-    }
-    if near_budget() {
-        CARD.give_back(bytes);
-        return false;
-    }
-    true
-}
-
-/// Counts `bytes` of the card's memory a copy took that is made whatever
-/// the room.
+/// Counts `bytes` of the card's memory a copy took, every copy being made
+/// whatever the room.
 pub fn count_card(bytes: u64) {
     CARD.count(bytes);
 }
@@ -519,6 +498,12 @@ pub fn count_card(bytes: u64) {
 /// title's views null; the sweep trims instead.
 pub fn take_pc(bytes: u64) -> bool {
     PC.take(bytes)
+}
+
+/// Counts `bytes` of a copy in the PC's memory the card reads, put there
+/// whatever its line, as the texture pass puts one once the PC has room.
+pub fn count_pc(bytes: u64) {
+    PC.count(bytes);
 }
 
 /// The card's use as far as copies know and its line, then the same for
@@ -566,12 +551,12 @@ pub fn room_at(used: u64, budget: u64, percent: Option<i64>) -> bool {
 }
 
 /// Whether the PC's memory the card reads has room for copies of the
-/// title's textures, spec 07 3.13's PC room: figures read, its use with
-/// what copies took since under its line, and the PC not short of memory,
-/// as copies there take the very memory it lacks and a PC short of it
-/// stops making its buffers resident; no until a sweep has read them.
+/// title's textures, spec 07 3.13's PC room, as the reference's pass asks
+/// it: figures read and its use with what copies took since under its
+/// line, three quarters of its budget, and the PC's pool short of its
+/// most blocks; no until a sweep has read them.
 pub fn pc_has_room() -> bool {
-    PC.line() > 0 && PC.has_room() && !short() && !super::pool::pc_capped()
+    PC.line() > 0 && PC.has_room() && !super::pool::pc_capped()
 }
 
 /// Whether `used` bytes of a shared `budget` leave the PC's memory room
@@ -726,15 +711,16 @@ fn tell(now: u64, short: bool) {
     let pooled = crate::memory::exact::pooled();
     let (sides, window_sides, _, _) = crate::memory::card::totals();
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), waiting_textures = textures.waiting, buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
 }
 
 /// Sweeps the copies as a submission starts, at most once a second: the
 /// figures read into the accounts; the card's giving the idle time and
 /// the cap, copies are let go as [`sweep_with`] says, idle five seconds at
-/// most while the PC is short of memory; with room under the line, idle
-/// copies in the PC's memory go too, to be made on the card at their next
-/// use, spec 07 3.14 step 7; and windows on title memory idle as long as
+/// most while the PC is short of memory; with room on the card, copies
+/// made coarse without room grow, 256 a sweep at most; with room under the
+/// line, idle copies in the PC's memory go too, to be made on the card at
+/// their next use, spec 07 3.14 step 7; and windows on title memory idle as long as
 /// the PC's free memory allows go, spec 01 3.18, and the exact copies'
 /// pool is trimmed, step 1, drained while the PC is short, as is the pool
 /// of upload buffers. A line told when any went, and where memory goes
@@ -771,6 +757,12 @@ pub fn sweep(host: &Host) {
             bytes >> 20
         ));
         tracing::info!(target: "d3d12", count, mib = bytes >> 20, idle_ms = idle, total, used_mib = memory.map_or(0, |memory| memory.used >> 20), budget_mib = memory.map_or(0, |memory| memory.budget >> 20), "idle copies of the title's textures let go");
+    }
+    if has_room() {
+        let grown = super::levels::grow_coarse(host, super::levels::MOST_GROWN);
+        if grown > 0 {
+            tracing::debug!(target: "d3d12", grown, "copies made coarse without room grow, the card having room");
+        }
     }
     let room = memory.map_or(0, |memory| {
         back_room(

@@ -67,6 +67,32 @@ pub enum Start {
     Held,
 }
 
+impl Start {
+    /// Whether a copy starting for this cause may hold only some levels:
+    /// placed, held levels on, no alias the card writes, and a shape that
+    /// can.
+    pub const fn may_hold(self) -> bool {
+        matches!(
+            self,
+            Self::Unknown | Self::Wanted | Self::Viewed | Self::Rounded | Self::Held
+        )
+    }
+}
+
+/// The largest side, in texels, a copy made while the card has no room
+/// starts at: 256.
+const COARSE_SIDE: u64 = 256;
+
+/// The copies of a sweep that grow from a coarse start at most.
+pub const MOST_GROWN: usize = 256;
+
+/// Copies made coarse while the card had no room, with their title
+/// textures, to grow once it has room again.
+static COARSE: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
+
+/// Copies made coarse so far, and those a sweep grew.
+static COARSE_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 /// The causes [`Start`] tells apart.
 const STARTS: usize = 11;
 
@@ -260,6 +286,80 @@ pub fn base_level(description: &ResourceDescription, first: u32) -> u32 {
         base -= 1;
     }
     base
+}
+
+/// The level a copy of a texture of `description` that would start at
+/// `base` starts at while the card has no room, blurred rather than left
+/// out until room comes back: the first level from `base` on whose sides
+/// are 256 texels or fewer, as [`base_level`] holds it; `base` for a shape
+/// that cannot hold some levels.
+pub fn coarse_base(description: &ResourceDescription, base: u32) -> u32 {
+    if !shape_fits(description) {
+        return base;
+    }
+    let last = levels(description).saturating_sub(1);
+    let mut first = base;
+    while first < last
+        && (description.width >> first).max(u64::from(description.height >> first)) > COARSE_SIDE
+    {
+        first += 1;
+    }
+    base_level(description, first).max(base)
+}
+
+/// Notes `copy` of the title texture at `resource`, made coarse while the
+/// card had no room, to grow once it has room; told at the first and each
+/// power of two.
+pub fn note_coarse(resource: usize, copy: &Arc<PcTexture>) {
+    COARSE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((resource, Arc::downgrade(copy)));
+    let made = COARSE_COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if made.is_power_of_two() {
+        tracing::info!(target: "d3d12", made, grown = COARSE_COUNTS[1].load(Ordering::Relaxed), "copies of the title's textures made coarse while the card had no room");
+    }
+}
+
+/// Grows the copies made coarse while the card had no room, the card
+/// having room again: the slots of the visible view heaps showing those
+/// their textures still name are made again for draws, which takes each
+/// out for one holding the levels its views ask, shown once filled, as a
+/// view asking a level its copy lacks does; up to `most` of them, the rest
+/// kept for the next sweep, those gone or let go forgotten. The copies
+/// grown.
+pub fn grow_coarse(host: &Host, most: usize) -> usize {
+    let listed = std::mem::take(&mut *COARSE.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut alive = Vec::new();
+    let mut kept = Vec::new();
+    for (resource, weak) in listed {
+        let Some(copy) = weak.upgrade() else {
+            continue;
+        };
+        if !unsafe { super::copies::names(resource, &copy) } {
+            continue;
+        }
+        if alive.len() < most {
+            alive.push(copy);
+        } else {
+            kept.push((resource, weak));
+        }
+    }
+    COARSE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(kept);
+    if alive.is_empty() {
+        return 0;
+    }
+    let picked: HashSet<usize> = alive.iter().map(|copy| Arc::as_ptr(copy).addr()).collect();
+    let calm = crate::descriptor::aside::hold_off();
+    crate::descriptor::pc::remake_holding(host, |copy| picked.contains(&Arc::as_ptr(copy).addr()));
+    drop(calm);
+    drop(alive);
+    let grown = picked.len();
+    COARSE_COUNTS[1].fetch_add(u64::try_from(grown).unwrap_or(u64::MAX), Ordering::Relaxed);
+    grown
 }
 
 /// `description` cut to start at level `base`: its sides halved that many

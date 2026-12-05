@@ -365,7 +365,10 @@ fn levels_asked_go_with_the_copy() {
     assert_eq!(whole.base(), 0);
     unsafe { shader_resource(null, null, std::ptr::null(), state.handle(0).unwrap()) };
     rebuild_slot(host, &card, heap, 0, true);
-    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &whole)), Vec::<u32>::new());
+    assert_eq!(
+        card.holding(|copy| Arc::ptr_eq(copy, &whole)),
+        Vec::<u32>::new()
+    );
     assert!(unsafe { let_go(resource, whole) });
     unsafe { shader_resource(null, out, &raw const from_third, state.handle(1).unwrap()) };
     rebuild_slot(host, &card, heap, 1, true);
@@ -374,6 +377,64 @@ fn levels_asked_go_with_the_copy() {
     assert_eq!(held.base(), 2);
     assert_eq!((shape.Width, shape.Height, shape.MipLevels), (64, 64, 7));
     drop((held, card));
+    release(out);
+    release(views);
+    drop(title);
+}
+
+/// On the card: with no room on the card, a draw's copy of a texture
+/// placed in title memory and viewed from its first level starts coarse,
+/// held from its third level, 256 by 256 with nine levels of a 1024 by
+/// 1024 texture's eleven; once the card has room, the sweep's growing
+/// makes its slot again, which takes it out for a copy with every level,
+/// the slot showing the coarse one until that is uploaded and the new one
+/// once that submission has run.
+#[test]
+fn coarse_copies_grow_with_room() {
+    use crate::resource::levels::{MOST_GROWN, grow_coarse};
+    use crate::resource::room::{has_room, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (title, out) = placed(&texture(1024, 1024, 11, 28, 9, 0));
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, out, &raw const from_first, state.handle(0).unwrap()) };
+    let full = (100_u64 << 30, 1_u64 << 30);
+    read(full, full, false);
+    assert!(!has_room());
+    rebuild_slot(host, &card, heap, 0, true);
+    let (coarse, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    let shape = unsafe { coarse.texture().GetDesc() };
+    assert_eq!(coarse.base(), 2);
+    assert_eq!((shape.Width, shape.Height, shape.MipLevels), (256, 256, 9));
+    read((0, 0), (0, 0), false);
+    assert!(has_room());
+    assert!(grow_coarse(host, MOST_GROWN) >= 1);
+    let (grown, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(grown.base(), 0);
+    assert!(grown.is_grown());
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &coarse)), [0]);
+    assert_eq!(card.built_key(0), 0);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    submit(host, list);
+    assert!(!grown.is_grown());
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &grown)), [0]);
+    drop((coarse, grown, card));
     release(out);
     release(views);
     drop(title);
