@@ -401,7 +401,7 @@ fn card_side_limits() {
         let found = limits_for(budget);
         (found.least / KIB, found.most / MIB, found.windows / MIB)
     };
-    assert_eq!(limits(None), (16_384, 512, 0));
+    assert_eq!(limits(None), (64, 512, 0));
     assert_eq!(limits(Some(6 * GIB)), (64, 1105, 0));
     assert_eq!(limits(Some(7_123 * MIB)), (64, 1282, 0));
     assert_eq!(limits(Some(8 * GIB)), (64, 1474, 737));
