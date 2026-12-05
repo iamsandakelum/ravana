@@ -632,7 +632,8 @@ pub fn after_all(host: &Host, plans: Vec<Plan>) {
 fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
     let behind = plans.iter().map(|plan| plan.behind).max().unwrap_or(0);
     let several = plans.len() > 1;
-    let mut flagged: Vec<(Arc<Copy>, u64)> = Vec::new();
+    let mut cut: Vec<(Arc<Copy>, u64, u64)> = Vec::new();
+    let mut pieces_flagged = 0_u64;
     let mut done = Vec::with_capacity(plans.len());
     for plan in plans {
         let Plan {
@@ -653,18 +654,22 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
         }
         if let Some((card_results, back)) = results {
             if !passes.is_empty() {
-                flagged.extend(flags(&passes, words, &back));
+                let flagged = flags(&passes, words, &back);
+                pieces_flagged += flagged.len() as u64;
+                cut_to_declared(&flagged, &declared, &mut cut);
             }
             keep_results_pair((card_results, back));
         }
         done.push(declared);
     }
     if several {
-        flagged.sort_unstable_by_key(|(copy, piece)| (copy.serial(), *piece));
-        flagged.dedup_by(|next, kept| Arc::ptr_eq(&next.0, &kept.0) && next.1 == kept.1);
+        cut.sort_unstable_by_key(|(copy, from, to)| (copy.serial(), *from, *to));
+        cut.dedup_by(|next, kept| {
+            Arc::ptr_eq(&next.0, &kept.0) && (next.1, next.2) == (kept.1, kept.2)
+        });
     }
-    FETCHED.fetch_add(flagged.len() as u64, Ordering::Relaxed);
-    fetch_and_merge(host, &flagged, flying.then_some(behind));
+    FETCHED.fetch_add(pieces_flagged, Ordering::Relaxed);
+    fetch_and_merge(host, &cut, flying.then_some(behind));
     for declared in &done {
         for (copy, ranges) in declared {
             copy.done(ranges);
@@ -695,6 +700,31 @@ fn flags(
     }
     CARD_PIECES.fetch_add(words, Ordering::Relaxed);
     flagged
+}
+
+/// Appends to `cut` the parts of the `flagged` pieces that lie in the
+/// ranges `declared` for their copies, as (copy, from, to) offsets, spec 03
+/// 3.10: of a piece the compare found changed, only what a list declared
+/// written is fetched and merged, as the bytes beside it the card may hold
+/// for other reasons, older than title memory's.
+fn cut_to_declared(
+    flagged: &[(Arc<Copy>, u64)],
+    declared: &[Ranges],
+    cut: &mut Vec<(Arc<Copy>, u64, u64)>,
+) {
+    for (copy, piece) in flagged {
+        let Some((_, ranges)) = declared.iter().find(|(known, _)| Arc::ptr_eq(known, copy)) else {
+            continue;
+        };
+        let (start, length) = copy.range();
+        let (low, high) = pieces::span(start, length, *piece);
+        for &(from, to) in ranges {
+            let (cut_from, cut_to) = (low.max(from), high.min(to));
+            if cut_from < cut_to {
+                cut.push((Arc::clone(copy), cut_from, cut_to));
+            }
+        }
+    }
 }
 
 /// Fetches made so far, each one list bringing pieces down.
@@ -735,20 +765,15 @@ fn merge_snapshot(copy: &Copy, from: u64, before: &[u8], flying: bool) {
     copy.done(&[(from, to)]);
 }
 
-/// Brings the `flagged` pieces down from their card sides and merges each
-/// into its copy and title memory, by spec 01 3.13's rules for a fetch
-/// behind send `flying` when flights are on.
-fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)], flying: Option<u64>) {
+/// Brings the `flagged` parts of pieces, (copy, from, to) offsets, down
+/// from their card sides and merges each into its copy and title memory,
+/// by spec 01 3.13's rules for a fetch behind send `flying` when flights
+/// are on.
+fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Option<u64>) {
     if flagged.is_empty() {
         return;
     }
-    let spans: Vec<(u64, u64)> = flagged
-        .iter()
-        .map(|(copy, piece)| {
-            let (start, length) = copy.range();
-            pieces::span(start, length, *piece)
-        })
-        .collect();
+    let spans: Vec<(u64, u64)> = flagged.iter().map(|&(_, from, to)| (from, to)).collect();
     let bytes: u64 = spans.iter().map(|(from, to)| to - from).sum();
     costs::add(Cost::CopyBack, Duration::ZERO, bytes);
     FETCHED_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -762,7 +787,7 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)], flying: Option<u64
         at += to - from;
     }
     let record = |commands: &ID3D12GraphicsCommandList| {
-        for ((copy, _), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
+        for ((copy, ..), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
             if let Some(card) = copy.card() {
                 let (target, source, length) = (&fetch.resource, &card.card.resource, to - from);
                 unsafe { commands.CopyBufferRegion(target, place, source, from, length) };
@@ -776,7 +801,7 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)], flying: Option<u64
     for count in &FETCHES {
         count.fetch_add(1, Ordering::Relaxed);
     }
-    for ((copy, _), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
+    for ((copy, ..), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
         let length = usize::try_from(to - from).unwrap_or(0);
         let start = fetch.cpu + usize::try_from(place).unwrap_or(0);
         let fetched = unsafe {

@@ -342,14 +342,23 @@ impl Notes {
         out
     }
 
-    /// Notes each of `pages` that lies wholly inside `[from, to)` taken at
-    /// `now`, for a copy starting at `start`.
-    pub fn note_taken(&mut self, start: u64, (from, to): (u64, u64), pages: &[u64], now: u64) {
+    /// Notes each of `pages` taken at `now` whose part in the copy of
+    /// bounds `(start, end)` lies wholly inside `[from, to)`, spec 01 3.9: a
+    /// copy that starts or ends off a 64 KiB line has its first and last
+    /// pages noted by a range holding its part of them.
+    pub fn note_taken(
+        &mut self,
+        (start, end): (u64, u64),
+        (from, to): (u64, u64),
+        pages: &[u64],
+        now: u64,
+    ) {
         let base = start / PAGE;
         for &page in pages {
             let index = usize::try_from(page - base).unwrap_or(usize::MAX);
-            if from <= page * PAGE
-                && (page + 1) * PAGE <= to
+            let (low, high) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+            if from <= low
+                && high <= to
                 && let Some(slot) = self.taken.get_mut(index)
             {
                 *slot = now;
@@ -359,13 +368,14 @@ impl Notes {
 
     /// The runs of `[from, to)` that are stale against the write log's
     /// page stamps `written` (page, stamp) and its answer `now`, for a copy
-    /// starting at `start`, as [`Notes::stale_pages`] finds them; stale
-    /// pages wholly inside the range are noted taken at `now`, and with
-    /// light refresh the whole-range notes become the range. Runs join
-    /// consecutive stale pages of the same knowledge, cut to the range.
+    /// of bounds `(start, end)`, as [`Notes::stale_pages`] finds them; stale
+    /// pages whose part in the copy lies wholly inside the range are noted
+    /// taken at `now`, and with light refresh the whole-range notes become
+    /// the range. Runs join consecutive stale pages of the same knowledge,
+    /// cut to the range.
     pub fn stale(
         &mut self,
-        start: u64,
+        (start, end): (u64, u64),
         (from, to): (u64, u64),
         written: &[(u64, u64)],
         now: u64,
@@ -390,7 +400,7 @@ impl Notes {
             }
         }
         let pages: Vec<u64> = stale.iter().map(|&(page, _)| page).collect();
-        self.note_taken(start, (from, to), &pages, now);
+        self.note_taken((start, end), (from, to), &pages, now);
         if light {
             let note = WholeNote {
                 from,
@@ -562,6 +572,16 @@ fn read_plain(source: usize, out: &mut [u8]) -> bool {
         }
     }
     whole
+}
+
+/// Reads title memory at `at` into `into` for a landing, never faulting,
+/// spec 02 3.4: memory away while a change of mapping is under way is read
+/// again once the change has ended, as the runtime maps pages anew there;
+/// whether it was read.
+pub(crate) fn read_landing(at: usize, into: &mut [u8]) -> bool {
+    let since = ravana_watch::mapping::changes();
+    ravana_sys::safe::read(at, into)
+        || ravana_watch::mapping::retry_after_change(since, || ravana_sys::safe::read(at, into))
 }
 
 /// Title copies left out or cut short, for the warnings.
@@ -860,7 +880,12 @@ impl Copy {
             self.notes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .note_taken(self.start, (low, high), &merged, now);
+                .note_taken(
+                    (self.start, self.start + self.length),
+                    (low, high),
+                    &merged,
+                    now,
+                );
             if stopped.is_some() {
                 break;
             }
@@ -1059,7 +1084,7 @@ impl Copy {
         let stretch = first..last + 1;
         let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
         let mut title = vec![0_u8; stretch.len()];
-        if !ravana_sys::safe::read(title_at, &mut title) {
+        if !read_landing(title_at, &mut title) {
             return;
         }
         let merged: Vec<u8> = stretch
@@ -1120,7 +1145,7 @@ impl Copy {
         }
         let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
         let mut title = vec![0_u8; stretch.len()];
-        if ravana_sys::safe::read(title_at, &mut title) {
+        if read_landing(title_at, &mut title) {
             let merged: Vec<u8> = stretch
                 .clone()
                 .zip(&title)
@@ -1141,8 +1166,9 @@ impl Copy {
     /// changed, a byte the card changed is the card's and every other the
     /// title's, the PC side takes them, the runs differing from title
     /// memory are put there, and the stretch goes up with the next send;
-    /// title memory that cannot be read leaves the PC side the card's
-    /// bytes.
+    /// title memory away is read again once a change of mapping under way
+    /// has ended, and title memory that cannot be read leaves the PC side
+    /// the card's bytes.
     pub fn merge(&self, from: u64, fetched: &[u8]) {
         let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
             return;
@@ -1157,7 +1183,7 @@ impl Copy {
         let stretch = first..last + 1;
         let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
         let mut title = vec![0_u8; stretch.len()];
-        if ravana_sys::safe::read(title_at, &mut title) {
+        if read_landing(title_at, &mut title) {
             let merged: Vec<u8> = stretch
                 .clone()
                 .zip(&title)
@@ -1562,8 +1588,8 @@ impl Copy {
             if let Some(now) = asked {
                 let (runs, again) = {
                     let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
-                    let runs =
-                        notes.stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
+                    let bounds = (self.start, self.start + self.length);
+                    let runs = notes.stale(bounds, (from, to), &written, now, LIGHT_REFRESH.on());
                     (runs, std::mem::take(&mut notes.again))
                 };
                 let runs = if again.is_empty() {
