@@ -33,6 +33,7 @@ use super::heap::DescriptorHeap;
 use super::record::{self, VIEW_TAG};
 use super::sampler::pc_sampler;
 use super::standin;
+use super::table;
 use super::view::TitleView;
 use super::write::view_at;
 use crate::host::Host;
@@ -730,7 +731,9 @@ fn staging_slot(
 /// thread's staging slot and copied in, or the null of its kind when the
 /// record names nothing the card can show. A texture view makes the
 /// texture's copy only `for_draw`; otherwise a texture with no copy yet
-/// shows the null until a draw asks for the slot. A slot past the mirrored
+/// shows the null until a draw asks for the slot, or goes on showing the
+/// texture it showed where [`super::kin::keeps`] says so, the slot then
+/// known to show that view. A slot past the mirrored
 /// ones is left, and one already made from the same record is left as it
 /// is, unless it showed a copy taken out for a grown one, which is made
 /// again at its next asking. The slot's gate is held from a second look at
@@ -755,7 +758,18 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     }
     levels::take_interim();
     standin::take_noted();
-    let made = make_slot_in(host, pc, heap, slot, slot, for_draw);
+    let shown = built.load(Ordering::Acquire);
+    let old = (shown != 0)
+        .then(|| {
+            let (i, g) = (
+                u32::try_from(shown & u64::from(u32::MAX)).ok()?,
+                u32::try_from(shown >> 32).ok()?,
+            );
+            table::decode(i, g)
+        })
+        .flatten();
+    let slot_now = make_slot_in(host, pc, heap, (slot, slot), for_draw, old.as_ref());
+    let made = slot_now == Slot::Made;
     let interim = levels::take_interim();
     let standing = standin::take_noted();
     let view = unsafe { view_at(handle) };
@@ -765,7 +779,12 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     {
         super::waits::note_view(view, handle);
     }
-    built.store(if made && !interim { key } else { 0 }, Ordering::Release);
+    let now = match slot_now {
+        Slot::Made if !interim => key,
+        Slot::Kept => shown,
+        _ => 0,
+    };
+    built.store(now, Ordering::Release);
     if let Some(copy) = standing {
         standin::wait(handle, copy);
     }
@@ -826,31 +845,51 @@ pub fn make_slot_at(
     for_draw: bool,
 ) -> bool {
     let _gate = pc.gate(pc_slot);
-    make_slot_in(host, pc, heap, title_slot, pc_slot, for_draw)
+    make_slot_in(host, pc, heap, (title_slot, pc_slot), for_draw, None) == Slot::Made
 }
 
-/// [`make_slot_at`] with the gate of `pc_slot` held: the slot keeps alive
-/// the very copy its view was made over.
+/// What [`make_slot_in`] left in a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// The view of its record.
+    Made,
+    /// The null of its kind, or nothing changed for want of a record.
+    Null,
+    /// The view it showed before.
+    Kept,
+}
+
+/// [`make_slot_at`] with the gate of the PC slot held: the slot keeps
+/// alive the very copy its view was made over. A view that cannot be made
+/// yet, not `for_draw`, leaves a slot showing `before` as it is where
+/// [`super::kin::keeps`] says so, spec 05 3.12.
 fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
     heap: &DescriptorHeap,
-    title_slot: u32,
-    pc_slot: u32,
+    (title_slot, pc_slot): (u32, u32),
     for_draw: bool,
-) -> bool {
+    before: Option<&TitleView>,
+) -> Slot {
     let Some(handle) = heap.handle(title_slot) else {
-        return false;
+        return Slot::Null;
     };
     let device = host.device();
     let Some(staging) = staging_slot(device, pc.kind) else {
-        return false;
+        return Slot::Null;
     };
     let view = unsafe { view_at(handle) };
     let shows = view
         .as_ref()
         .and_then(|view| make_view(host, staging, view, for_draw));
     let made = shows.is_some();
+    if !made
+        && !for_draw
+        && let (Some(old), Some(new)) = (before, view.as_ref())
+        && super::kin::keeps(old, new)
+    {
+        return Slot::Kept;
+    }
     if !made {
         if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
             plain_sampler(device, staging);
@@ -863,7 +902,7 @@ fn make_slot_in(
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
     }
     pc.hold(pc_slot, shows.and_then(|shows| shows.held));
-    made
+    if made { Slot::Made } else { Slot::Null }
 }
 
 /// The title address and bytes of the constant view recorded at the
