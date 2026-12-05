@@ -25,6 +25,19 @@ static LIGHT_REFRESH: Flag = Flag::new("RAVANA_LIGHT_REFRESH", Rule::OnUnlessZer
 /// anything but 0; off, the others take whole runs.
 static SEND_CHANGED: Flag = Flag::new("RAVANA_SEND_CHANGED", Rule::SetNotZero);
 
+/// Since the last counts line: parts of long takes given to the helpers;
+/// then, of takes of changes only, the bytes compared, those of pages
+/// found unchanged, those taken and the runs they made.
+static TAKES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// What [`TAKES`] counted since the last call, the counts starting again:
+/// parts, then bytes compared, unchanged and taken, then runs.
+pub fn take_counts() -> [u64; 5] {
+    TAKES
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
 thread_local! {
     /// Title memory read for a take of changes only, a piece at a time.
     static PIECE_READ: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -774,6 +787,13 @@ impl Copy {
                 } else {
                     changed_dwords(at, read, held, &mut runs);
                 }
+                let taken: usize = runs.iter().map(|&(low, high)| high - low).sum();
+                TAKES[1].fetch_add(bytes as u64, Ordering::Relaxed);
+                if runs.is_empty() {
+                    TAKES[2].fetch_add(bytes as u64, Ordering::Relaxed);
+                }
+                TAKES[3].fetch_add(taken as u64, Ordering::Relaxed);
+                TAKES[4].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 for &(low, high) in &runs {
                     held[low..high].copy_from_slice(&read[low..high]);
                     let first = at - self.start + low as u64;
@@ -862,6 +882,7 @@ impl Copy {
             && let Some(copy) = self.myself.upgrade()
         {
             let parts: Vec<Run> = runs.into_iter().flat_map(parts_of).collect();
+            TAKES[0].fetch_add(parts.len() as u64, Ordering::Relaxed);
             super::wide::each(parts.len(), move |index| {
                 if let Some(&part) = parts.get(index) {
                     copy.take_run(part);

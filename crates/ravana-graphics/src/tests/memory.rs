@@ -775,8 +775,9 @@ fn exact_pool_rests_then_serves() {
 }
 
 /// On the card, spec 01 3.9 step 3: a flush of forty copies' spans goes
-/// over the helpers in chunks, and each copy of memory nothing watches
-/// takes its span whole.
+/// over the helpers in chunks, each copy of memory nothing watches taking
+/// its span whole, and is counted for the counts line as one flush of
+/// forty spans, none known unchanged, all spread.
 #[test]
 fn flushes_spread_over_the_helpers() {
     use crate::list::host::HostList;
@@ -802,7 +803,15 @@ fn flushes_spread_over_the_helpers() {
     for index in 0..objects {
         assert!(list.find(host, first(index) + 96, 1000).is_some());
     }
+    let before = pending::counts();
     assert_eq!(pending::prepare(&[&list]), (40 * 1000, 0));
+    let after = pending::counts();
+    let counted: Vec<u64> = after
+        .iter()
+        .zip(before)
+        .map(|(now, was)| now - was)
+        .collect();
+    assert_eq!(counted, [1, 40, 0, 40]);
     for index in 0..objects {
         let copy = peek(first(index) + 96, 1000).unwrap();
         let at = std::ptr::with_exposed_provenance::<u8>(copy.buffer().cpu + 96);

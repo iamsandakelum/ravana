@@ -41,6 +41,45 @@ const FEWEST_SPREAD: usize = 4;
 /// A pending span: the copy and the title addresses.
 type Span = (Arc<Copy>, u64, u64);
 
+/// Since the last counts line: flushes, the spans they brought up, those
+/// whose copies knew nothing was new, and those spread over the helpers.
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What [`COUNTS`] holds now, left as it is.
+#[cfg(test)]
+pub(crate) fn counts() -> [u64; 4] {
+    COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
+}
+
+/// `count` a frame of a meter second of `frames` frames.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts and frames are far below 2^52"
+)]
+fn per_frame(count: u64, frames: u64) -> f64 {
+    count as f64 / frames.max(1) as f64
+}
+
+/// Tells, for a meter second of `frames` frames, beside preparing's
+/// parts, what the refreshes did a frame when there were any: the flushes,
+/// the spans they brought up, those whose copies knew nothing was new,
+/// those spread over the helpers, the parts of long takes, and of takes of
+/// changes only the megabytes compared, found unchanged and taken, with
+/// their runs.
+pub fn tell_counts(frames: u64) {
+    let [flushes, spans, known, spread] = COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    let [parts, compared, unchanged, taken, runs] = memory::copy::take_counts();
+    if flushes == 0 {
+        return;
+    }
+    let per = |count: u64| format!("{:.1}", per_frame(count, frames));
+    let megabytes =
+        |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
+    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), "refreshes per frame, beside their part");
+}
+
 /// A submission's refreshes not done yet: one span per copy.
 #[derive(Debug, Default)]
 pub struct Pending {
@@ -87,6 +126,8 @@ impl Pending {
         if self.spans.is_empty() {
             return 0;
         }
+        COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        COUNTS[1].fetch_add(self.spans.len() as u64, Ordering::Relaxed);
         let light = memory::copy::light();
         let mut taken = 0;
         if light && self.spans.len() <= ONE_HOLD {
@@ -101,6 +142,7 @@ impl Pending {
                     !quiet
                 });
             }
+            COUNTS[2].fetch_add(known.len() as u64, Ordering::Relaxed);
             taken += known
                 .into_iter()
                 .map(|(from, to)| memory::exact::refresh_within(from, to))
@@ -120,6 +162,7 @@ impl Pending {
         }
         let spans = std::mem::take(&mut self.spans);
         taken += if spreads() && spans.len() >= FEWEST_SPREAD {
+            COUNTS[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
             spread(spans, light)
         } else {
             spans
@@ -172,6 +215,8 @@ fn spread(spans: Vec<Span>, light: bool) -> u64 {
                 for (quiet, (copy, from, to)) in known.iter_mut().zip(chunk) {
                     *quiet = copy.knows_nothing_new(&reading, *from, *to);
                 }
+                let dropped = known.iter().filter(|&&quiet| quiet).count();
+                COUNTS[2].fetch_add(dropped as u64, Ordering::Relaxed);
             }
             let bytes: u64 = chunk
                 .iter()
@@ -257,7 +302,15 @@ pub fn prepare(lists: &[&HostList]) -> (u64, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::spreading;
+    use super::{per_frame, spreading};
+
+    /// The counts line's figures with values of our own: a count over a
+    /// meter second's frames, and over one frame where none came.
+    #[test]
+    fn counts_go_per_frame() {
+        assert!((per_frame(45, 15) - 3.0).abs() < f64::EPSILON);
+        assert!((per_frame(7, 0) - 7.0).abs() < f64::EPSILON);
+    }
 
     /// Spec 01 3.9 step 3's switch with values of our own: on with four
     /// logical processors or more, `0` never, `1` always, and other text
