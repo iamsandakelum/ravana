@@ -425,11 +425,7 @@ fn relay() {
                     continue;
                 }
                 let finished = host.finished();
-                let ready = line
-                    .items
-                    .iter()
-                    .position(|item| matches!(item, Item::Flight(value, ..) if *value > finished))
-                    .unwrap_or(line.items.len());
+                let ready = landable(&line.items, finished);
                 if ready == 0 {
                     let value = match line.items.front() {
                         Some(Item::Flight(value, ..)) => *value,
@@ -459,6 +455,16 @@ fn relay() {
             Ordering::Relaxed,
         );
     }
+}
+
+/// How many of `items`, from the front, may land with the card's fence at
+/// `finished`, spec 03 3.10: everything ahead of the first flight the card
+/// has not run, so what is queued behind that flight waits too.
+fn landable(items: &VecDeque<Item>, finished: u64) -> usize {
+    items
+        .iter()
+        .position(|item| matches!(item, Item::Flight(value, ..) if *value > finished))
+        .unwrap_or(items.len())
 }
 
 /// Lands `items` taken out of the line, spec 03 3.10's batch: what the
@@ -589,7 +595,56 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::join;
+    use std::collections::VecDeque;
+
+    use super::{Item, Lands, join, landable};
+    use crate::host::Host;
+
+    /// A flight's landing that does nothing, for the line's order alone.
+    struct Nothing;
+
+    impl Lands for Nothing {
+        /// No plan.
+        fn plan(&mut self) -> Option<crate::memory::back::Plan> {
+            None
+        }
+
+        /// Nothing to land.
+        fn land(self: Box<Self>, _host: &Host) {}
+    }
+
+    /// A line of our own: `F` and a fence value for a flight, `W` for a
+    /// signal to set behind the flights before it.
+    fn line_of(items: &[(char, u64)]) -> VecDeque<Item> {
+        items
+            .iter()
+            .map(|&(kind, value)| {
+                if kind == 'F' {
+                    Item::Flight(value, Box::new(Nothing), Vec::new(), 1)
+                } else {
+                    Item::Signal(0, value)
+                }
+            })
+            .collect()
+    }
+
+    /// Spec 03 case 1 with values of our own: landing stops at the first
+    /// flight the card has not run, items behind it waiting too. Of
+    /// [flight 5, signal, signal, flight 6, signal], none lands at 4, three
+    /// at 5, all at 6 and 7; an empty line lands nothing; two signals alone
+    /// land at 0; [signal, flight 9, signal] lands the first at 8; the tail
+    /// [flight 6, signal] lands nothing at 5 and both at 6.
+    #[test]
+    fn landing_stops_at_the_first_flight_not_run() {
+        let line = line_of(&[('F', 5), ('W', 0), ('W', 0), ('F', 6), ('W', 0)]);
+        let landed: Vec<usize> = [4, 5, 6, 7].iter().map(|&at| landable(&line, at)).collect();
+        assert_eq!(landed, [0, 3, 5, 5]);
+        assert_eq!(landable(&VecDeque::new(), 9), 0);
+        assert_eq!(landable(&line_of(&[('W', 0), ('W', 0)]), 0), 2);
+        assert_eq!(landable(&line_of(&[('W', 0), ('F', 9), ('W', 0)]), 8), 1);
+        let tail = line_of(&[('F', 6), ('W', 0)]);
+        assert_eq!((landable(&tail, 5), landable(&tail, 6)), (0, 2));
+    }
 
     /// The line's written memory with values of our own: ranges join where
     /// they overlap or meet, stay sorted, and empty ones are left out.

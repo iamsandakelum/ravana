@@ -1665,6 +1665,56 @@ fn a_batch_of_flights_fetches_once() {
     unregister(start, object);
 }
 
+/// On the card, spec 03 case 34 with values of our own and flights on for
+/// this thread: a queue's signal of a fence while a flight is held on the
+/// card behind another fence leaves the fence at its value until the
+/// flight has landed, and sets it once the line has.
+#[test]
+fn signals_behind_flights_wait_for_them() {
+    use crate::list::flights;
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    use windows::core::Interface;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    let mut fence = std::ptr::null_mut();
+    let id = ID3D12Fence::IID;
+    let made =
+        unsafe { crate::fence::create(std::ptr::null_mut(), 1, 0, &raw const id, &raw mut fence) };
+    assert_eq!(made, crate::object::S_OK);
+    let blocker: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+    let unblock = Unblock(blocker);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    unsafe { crate::fence::set(fence, 6) };
+    let held = unsafe { crate::fence::value(fence) };
+    drop(unblock);
+    flights::drain();
+    flights::force(false);
+    let landed = unsafe { crate::fence::value(fence) };
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { super::method(fence, 0x10) };
+    assert_eq!(unsafe { release(fence) }, 0);
+    assert_eq!((held, landed), (1, 6));
+}
+
 /// On the card, spec 03 3.7 with flights on for this thread and the most
 /// lists in the air set to 2: a submission of three lists, past the most,
 /// is in the line no more once it is sent, as sending waited for its
