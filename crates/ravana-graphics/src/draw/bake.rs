@@ -32,7 +32,6 @@ use super::plan::{DESCRIPTOR_DWORDS, TablePlan};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc;
 use crate::descriptor::record::{DEPTH_TAG, TARGET_TAG};
-use crate::descriptor::standin;
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::{target_record, view_at};
 use crate::host::Host;
@@ -588,9 +587,7 @@ pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
     }
     if view_heap != 0 {
         let sources = bake_sources(ahead, &targets);
-        standin::without(|| unsafe {
-            bake_pass(host, ahead.list, view_heap, (bake, first), &sources)
-        });
+        unsafe { bake_pass(host, ahead.list, view_heap, (bake, first), &sources) };
     }
     true
 }

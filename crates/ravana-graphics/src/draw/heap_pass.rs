@@ -3,10 +3,13 @@
 //! plainest. Each slot made, as the title writes it or a draw or pass
 //! makes it, changes the pick backlog: a slot showing a texture is queued
 //! for the pass, any other taken out; tables' reads stamp their slots and
-//! take them out, as their draws bring their textures up to date. The
-//! texture pass takes the due slots in the backlog's order and makes each
-//! for a draw, its texture's copy made and an upload asked of the list,
-//! decided at submission, within its time and bytes; it looks again at
+//! take them out, as their draws bring their textures up to date, and the
+//! texture slots a table made afresh reads are made in place as the pass
+//! would, for programs that pick them by index. The texture pass takes the
+//! due slots in the backlog's order and makes each for a draw, its
+//! texture's copy made and an upload asked of the list, decided at
+//! submission, the slot showing the stand-in until the upload is in or the
+//! list has run, within its time and bytes; it looks again at
 //! 4, 12, 40, 120 and 400 frames for memory the title fills later, and is
 //! done after the last look. Only textures the title fills itself are
 //! queued, a texture the card writes found nothing to bring up to date;
@@ -41,6 +44,7 @@ use super::{away, notices};
 use crate::descriptor::VIEWS;
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
 use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot};
+use crate::descriptor::standin::{self, Until};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::view_at;
 use crate::host::Host;
@@ -492,6 +496,28 @@ pub fn table_slot(heap: &DescriptorHeap, slot: u32, read: bool) {
     }
 }
 
+/// Makes slot `slot` of the title view heap `heap` in `pc` on `host` from
+/// its record as the pass would, for programs that pick it by index, when
+/// a draw on `list` read it through a table made afresh, which took it out
+/// of the backlog, and it shows a texture the pass brings up to date: a
+/// copy made within the last second and not filled yet shows the stand-in
+/// until a lead-in fills it or `list`'s submission has run.
+pub fn mirror_tabled(
+    host: &Host,
+    list: &HostList,
+    (pc, heap): (&PcHeap, &DescriptorHeap),
+    slot: u32,
+) {
+    let view = heap
+        .handle(slot)
+        .and_then(|handle| unsafe { view_at(handle) });
+    if shows_texture(view.as_ref()) {
+        standin::after(Until::List(list.number()), true, || {
+            rebuild_slot(host, pc, heap, slot, true);
+        });
+    }
+}
+
 /// What a texture pass may spend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
@@ -708,7 +734,13 @@ pub unsafe fn texture_pass(
             }
             continue;
         }
-        rebuild_slot(host, &pc, title, slot.slot, true);
+        if baking {
+            rebuild_slot(host, &pc, title, slot.slot, true);
+        } else {
+            standin::after(Until::List(list.number()), false, || {
+                rebuild_slot(host, &pc, title, slot.slot, true);
+            });
+        }
         let ask = if baking {
             copies::ask_upload_now
         } else {
@@ -716,6 +748,12 @@ pub unsafe fn texture_pass(
         };
         if unsafe { ask(list, resource) } {
             served.bytes += texture_bytes(resource);
+        }
+        if !baking
+            && let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Peek) }
+            && crate::resource::ahead::on_way(&copy)
+        {
+            standin::ahead(&copy);
         }
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }

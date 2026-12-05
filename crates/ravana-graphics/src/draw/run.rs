@@ -53,10 +53,9 @@ use crate::descriptor::pc::{
     PcHeap, constant_view, heaps_for, make_slot_at, readable, rebuild_slot, stride_word,
     view_address,
 };
-use crate::descriptor::standin;
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
-use crate::list::host::{HostList, OneView, Standing};
+use crate::list::host::{HostList, OneView};
 use crate::list::object::{List, ListState};
 use crate::list::record::{RECTANGLE_LIST, Recorded};
 use crate::list::state::DrawState;
@@ -260,7 +259,8 @@ impl CardHeaps<'_> {
     /// view over a copy of its bytes on 256 filled into the list's scratch
     /// at submission, as the PC wants constant buffers there where the
     /// console has 16, and a null one when there is no scratch; any other
-    /// as the PC heap makes it.
+    /// as the PC heap makes it, a texture's over its copy at once, as the
+    /// draw's list asks for the upload in its own submission.
     fn make_fresh_slot(
         &mut self,
         pc: &PcHeap,
@@ -470,33 +470,26 @@ impl Heaps for CardHeaps<'_> {
             hash: records_hash(&records),
             written: self.list.scratch.written(),
         };
-        let first = if let Some(first) = self.list.tables.get(&key) {
-            first
+        let (first, made) = if let Some(first) = self.list.tables.get(&key) {
+            (first, false)
         } else {
             let first = self.list.take_slots(&pc, table.count)?;
             for number in 0..table.count {
-                standin::take_noted();
                 self.make_fresh_slot(&pc, heap, first_title + number, first + number);
-                if let Some(copy) = standin::take_noted() {
-                    self.list.note_standing(Standing {
-                        pc: Arc::clone(&pc),
-                        heap,
-                        title_slot: first_title + number,
-                        pc_slot: first + number,
-                        copy,
-                    });
-                }
                 if !table.reads(number) {
                     heap_pass::table_slot(heap, first_title + number, false);
                 }
             }
             self.list.tables.insert(key, first);
-            first
+            (first, true)
         };
         self.list.tables.took(table.plan.slot, first, table.count);
         for number in (0..table.count).filter(|&number| table.reads(number)) {
             let slot = first_title + number;
             heap_pass::table_slot(heap, slot, true);
+            if made {
+                heap_pass::mirror_tabled(self.host, self.list, (&pc, heap), slot);
+            }
             let Some(handle) = heap.handle(slot) else {
                 continue;
             };
