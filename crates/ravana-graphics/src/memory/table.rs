@@ -9,7 +9,9 @@
 //! the table alone, goes at the sweep, and its memory is copied again at
 //! its next use. A copy is made only when the PC's memory has room for it
 //! as the room's account says; otherwise it waits and is made at a later
-//! ask. Every change of the buffer table moves a change counter.
+//! ask. Every change of the buffer table moves a change counter. A range
+//! in the title's graphics heap fed on the card is the heap's one copy,
+//! `super::feed`, whatever buffer objects lie there.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,8 +133,11 @@ pub fn containing(address: u64, length: u64) -> Option<(u64, u64, usize)> {
 }
 
 /// The copy of the buffer object holding `[address, address + length)`
-/// when one was made; never makes one.
+/// when one was made, the fed heap's for a range in it; never makes one.
 pub fn peek(address: u64, length: u64) -> Option<Arc<Copy>> {
+    if let Some(fed) = super::feed::copy_holding(address, length.max(1)) {
+        return Some(Arc::clone(fed));
+    }
     let end = address.checked_add(length.max(1))?;
     let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
     let key = holder(&buffers, address, end)?;
@@ -140,9 +145,12 @@ pub fn peek(address: u64, length: u64) -> Option<Arc<Copy>> {
 }
 
 /// The copy [`find`] would give for `[address, address + length)` when
-/// one was made: inside a buffer object, that object's copy; outside, the
-/// window holding the range; never makes one.
+/// one was made: in the fed heap, its copy; inside a buffer object, that
+/// object's copy; outside, the window holding the range; never makes one.
 pub fn existing(address: u64, length: u64) -> Option<Arc<Copy>> {
+    if let Some(fed) = super::feed::copy_holding(address, length.max(1)) {
+        return Some(Arc::clone(fed));
+    }
     let end = address.checked_add(length.max(1))?;
     {
         let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
@@ -166,10 +174,15 @@ pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
 
 /// The copy for `[address, address + length)`, asked for the same way
 /// every time: a length of 0 or 1 reads from the address to the end of
-/// its copy. Inside a buffer object, that object's copy, made when it has
-/// none; outside, the window holding the range, made when there is none.
-/// `None` when the range overflows or no buffer can be made.
+/// its copy. In the title's graphics heap while it is fed, its one copy,
+/// made and filled when there is none; inside a buffer object, that
+/// object's copy, made when it has none; outside, the window holding the
+/// range, made when there is none. `None` when the range overflows or no
+/// buffer can be made.
 pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
+    if let Some(fed) = super::feed::fed_for(host, address, length.max(1)) {
+        return Some(fed);
+    }
     let end = address.checked_add(length.max(1))?;
     let found = {
         let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);

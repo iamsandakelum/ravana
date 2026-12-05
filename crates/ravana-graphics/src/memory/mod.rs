@@ -16,6 +16,7 @@ pub mod copy;
 pub mod copy_queue;
 pub mod exact;
 pub mod factory;
+pub mod feed;
 pub mod fetch;
 pub mod meter;
 pub mod own;

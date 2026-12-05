@@ -158,6 +158,7 @@ impl Placed {
         }
         let written = ravana_sys::safe::write(to, &read);
         ravana_watch::ask::our_writes(to, bytes);
+        memory::feed::layer_wrote(to, bytes);
         let mut there = vec![0_u8; bytes];
         (written && ravana_sys::safe::read(to, &mut there) && there == read).then_some(read)
     }
