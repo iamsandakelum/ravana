@@ -17,6 +17,8 @@ use windows::Win32::System::Threading::{FlushProcessWriteBuffers, GetCurrentProc
 
 use crate::vm::{self, Placement};
 
+pub mod detour;
+
 /// Bytes of executable memory reserved at a time.
 const REGION: u64 = 64 << 10;
 
