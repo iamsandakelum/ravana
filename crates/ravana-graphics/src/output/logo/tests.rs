@@ -22,8 +22,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12DescriptorHeap, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
@@ -428,20 +429,28 @@ const TARGET: (u32, u32) = (1100, 560);
 /// The prompts' block in the target: left, top, right and bottom.
 const PROMPTS: [u32; 4] = [900, 523, 940, 533];
 
-/// A target cleared to the slate through a plain view, with the prompts'
-/// block lit when `prompts`, looked at as the presenter looks at a buffer
-/// and the logo then drawn into it at `rect`, read back.
+/// A target of a swap chain's `format`, its bytes in order or reversed,
+/// cleared to the slate through a plain view, with the prompts' block lit
+/// when `prompts`, looked at as the presenter looks at a buffer and the
+/// logo then drawn into it at `rect`, read back in red, green, blue and
+/// alpha order.
 fn drawn_over(
     bench: &mut Bench,
-    kit: &Kit,
+    (kit, format): (&Kit, u32),
     logo: &mut Logo,
     prompts: bool,
     rect: Rect,
 ) -> Vec<[u8; 4]> {
+    let reversed = format == formats::BYTES_REVERSED;
+    let (typeless, plain_format) = if reversed {
+        (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM)
+    } else {
+        (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM)
+    };
     let desc = texture_desc(
         TARGET.0,
         TARGET.1,
-        DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        typeless,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     );
     let target = bench.resource(
@@ -458,7 +467,7 @@ fn drawn_over(
         unsafe { bench.device.CreateDescriptorHeap(&raw const heap_desc) }.unwrap();
     let plain: D3D12_CPU_DESCRIPTOR_HANDLE = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
     let view = D3D12_RENDER_TARGET_VIEW_DESC {
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: plain_format,
         ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_RTV {
@@ -492,13 +501,20 @@ fn drawn_over(
                 .ClearRenderTargetView(plain, &colour(TEXT), Some(&[block]));
         }
     }
-    let views = Views::of(formats::BYTES).unwrap();
+    let views = Views::of(format).unwrap();
     kit.look_at_buffer(&bench.list, (&target, views), [0, 0, TARGET.0, TARGET.1], 0);
     if let Some(upload) = logo.upload(&bench.list) {
         bench.kept.push(upload);
     }
     kit.draw(&bench.list, logo, (&target, views.write), 0, rect, 1.0);
-    bench.read(&target, D3D12_RESOURCE_STATE_RENDER_TARGET)
+    let read = bench.read(&target, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if reversed {
+        read.into_iter()
+            .map(|[blue, green, red, alpha]| [red, green, blue, alpha])
+            .collect()
+    } else {
+        read
+    }
 }
 
 /// What the target holds before the logo, at `x`, `y`: the slate, or the
@@ -513,7 +529,9 @@ fn ground(x: u32, y: u32, prompts: bool) -> [u8; 4] {
 /// its edges the coverage blended over the slate in linear light to within
 /// a level and far from a blend of the encoded values, the rest of the
 /// buffer and every alpha untouched; over one without the prompts it is
-/// drawn the same once the start screen was seen, and not at all before.
+/// drawn the same once the start screen was seen, and not at all before;
+/// into a buffer of reversed bytes, through its own pipeline, it is drawn
+/// the same.
 #[test]
 fn draws_the_logo_over_the_start_screen() {
     let Some((card, _turn)) = card() else {
@@ -530,7 +548,7 @@ fn draws_the_logo_over_the_start_screen() {
         height: coverage.height,
     };
     assert!(rect.bottom() <= band(TARGET.1));
-    let pixels = drawn_over(&mut bench, &kit, &mut logo, true, rect);
+    let pixels = drawn_over(&mut bench, (&kit, formats::BYTES), &mut logo, true, rect);
     let (mut edges, mut worst, mut off, mut gamma) = (0_u32, 0.0_f64, 0.0_f64, 0.0_f64);
     for (at, pixel) in pixels.iter().enumerate() {
         let at = u32::try_from(at).unwrap();
@@ -575,7 +593,7 @@ fn draws_the_logo_over_the_start_screen() {
         "edges {} levels from the blend of encoded values",
         gamma / samples
     );
-    let held = drawn_over(&mut bench, &kit, &mut logo, false, rect);
+    let held = drawn_over(&mut bench, (&kit, formats::BYTES), &mut logo, false, rect);
     for (at, (pixel, first)) in held.iter().zip(&pixels).enumerate() {
         let at = u32::try_from(at).unwrap();
         let (x, y) = (at % TARGET.0, at / TARGET.0);
@@ -588,8 +606,27 @@ fn draws_the_logo_over_the_start_screen() {
     }
     let unseen = Kit::new(card.device(), 1).unwrap();
     let (mut again, _) = make_logo(card.device(), 1024).unwrap();
-    let untouched = drawn_over(&mut bench, &unseen, &mut again, false, rect);
+    let untouched = drawn_over(
+        &mut bench,
+        (&unseen, formats::BYTES),
+        &mut again,
+        false,
+        rect,
+    );
     assert!(untouched.iter().all(|pixel| *pixel == SLATE));
+    let reversed = Kit::new(card.device(), 1).unwrap();
+    let (mut other, _) = make_logo(card.device(), 1024).unwrap();
+    let swapped = drawn_over(
+        &mut bench,
+        (&reversed, formats::BYTES_REVERSED),
+        &mut other,
+        true,
+        rect,
+    );
+    assert!(
+        swapped == pixels,
+        "the logo drawn into reversed bytes differs"
+    );
 }
 
 /// An upload is let go only once the presenter's fence reaches the frame
