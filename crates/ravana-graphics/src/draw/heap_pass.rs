@@ -124,6 +124,13 @@ static PASSES_MS: Number = Number::new("RAVANA_TEXTURE_PASSES_MS");
 /// The frame passes' milliseconds when the switch is unset.
 const PASSES_MS_DEFAULT: i64 = 8;
 
+/// Whether passes catch up on a long backlog: `RAVANA_TEXTURE_CATCHUP=1`;
+/// off, as the reference's launcher runs its pass.
+static CATCH_UP: Flag = Flag::new("RAVANA_TEXTURE_CATCHUP", Rule::OnlyIfOne);
+
+/// The slots due from which a pass catches up.
+const CATCH_UP_DUE: usize = 1_024;
+
 /// The most milliseconds a frame's passes are given together.
 const MOST_PASSES_MS: u64 = 1_000;
 
@@ -211,15 +218,60 @@ pub fn span_left(milliseconds: u64, cap: u64, spent: u64) -> Duration {
 /// The time a pass of `milliseconds` has now: all of it for a `bake`'s, or
 /// with the frame passes' switch at 0; else what the frame's cap leaves of
 /// it after the frame's passes took `spent` nanoseconds, with `room` for
-/// copies or not.
-fn pass_span(milliseconds: u64, bake: bool, spent: u64, room: bool) -> Duration {
+/// copies or not, the cap three times the frame passes' milliseconds while
+/// it is `catching_up` with room and the PC not short of memory.
+fn pass_span(
+    milliseconds: u64,
+    (bake, catching_up): (bool, bool),
+    spent: u64,
+    room: bool,
+) -> Duration {
     let passes = u64::try_from(PASSES_MS.or(PASSES_MS_DEFAULT)).unwrap_or(0);
     if bake || passes == 0 {
         return Duration::from_millis(milliseconds);
     }
     let line = crate::resource::room::accounts()[0].1;
-    let cap = frame_cap(passes, line, room, crate::resource::room::short());
+    let short = crate::resource::room::short();
+    let cap = if catching_up && room && !short {
+        passes.saturating_mul(3).min(MOST_PASSES_MS)
+    } else {
+        frame_cap(passes, line, room, short)
+    };
     span_left(milliseconds, cap, spent)
+}
+
+/// A pass of `budget` as it catches up on a long backlog, as the
+/// reference's pass does with its catch-up on: with
+/// `RAVANA_TEXTURE_CATCHUP=1`, as [`caught_up`] says with the PC's
+/// memory short or not.
+fn catch_up(budget: Budget, due: usize, baking: bool, room: bool) -> (Budget, bool) {
+    caught_up(
+        budget,
+        (CATCH_UP.on(), crate::resource::room::short()),
+        due,
+        (baking, room),
+    )
+}
+
+/// A pass of `budget` with catch-up `on`, not for a bake (`baking`), with
+/// 1,024 or more of its slots `due`, `room` for copies and the PC not
+/// `short` of memory: its milliseconds and bytes three times over; and
+/// whether it catches up.
+fn caught_up(
+    budget: Budget,
+    (on, short): (bool, bool),
+    due: usize,
+    (baking, room): (bool, bool),
+) -> (Budget, bool) {
+    if !on || baking || due < CATCH_UP_DUE || !room || short {
+        return (budget, false);
+    }
+    let caught = Budget {
+        milliseconds: budget.milliseconds.saturating_mul(3),
+        bytes: budget.bytes.saturating_mul(3),
+        ..budget
+    };
+    (caught, true)
 }
 
 /// The bytes the frame's passes may have asked when a pass of `budget`
@@ -1074,12 +1126,19 @@ pub unsafe fn texture_pass(
     let frame = crate::frames_begun();
     let baking = budget.bake || BAKING.load(Ordering::Relaxed);
     let (spent, nanos) = spent_in(frame);
-    let most_bytes = pass_bytes(budget, spent);
     let hold = hold_back(since_last_pass());
     let mut room = room_at_start();
     let due = due_slots(&state, frame, baking, room);
+    let (budget, catching_up) = catch_up(budget, due.len(), baking, room);
+    let most_bytes = pass_bytes(budget, spent);
     let began = Instant::now();
-    let deadline = began + pass_span(u64::from(budget.milliseconds), baking, nanos, room);
+    let span = pass_span(
+        u64::from(budget.milliseconds),
+        (baking, catching_up),
+        nanos,
+        room,
+    );
+    let deadline = began + span;
     let mut served = Served {
         ran: true,
         complete: true,
