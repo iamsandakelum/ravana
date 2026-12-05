@@ -8,8 +8,8 @@
 
 use ravana_core::display::{DisplayMode, FrameRate};
 use ravana_core::graphics::{
-    DARK_AREAS_MOST, DlssMode, FrameGeneration, FrameKind, TextureDetail, Upscaling,
-    VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit,
+    DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, FrameGeneration, FrameKind, TextureDetail,
+    Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit,
 };
 use ravana_core::settings::{Change, quoted};
 use ravana_core::{Config, Console, Output};
@@ -19,10 +19,6 @@ use crate::pc::Pc;
 /// What a setting this build cannot honour yet reads, in place of what it
 /// comes to.
 pub(crate) const NOT_YET: &str = "not in this build yet";
-
-/// The share of the light estimate dark areas get when `dark_areas` is not
-/// set, as the game's process takes it.
-pub(crate) const DARK_AREAS_DEFAULT: f32 = 0.8;
 
 /// How far one step moves the dark areas' share.
 const DARK_AREAS_STEP: f32 = 0.1;
@@ -128,20 +124,17 @@ impl Row {
 
     /// Whether a start honours the setting: the runtime has no DLSS yet,
     /// so neither its settings nor the presets built on them count, and it
-    /// takes neither the textures' setting nor the dark areas' light yet;
-    /// it builds pipelines before play from its book of those the game
-    /// made.
+    /// does not take the textures' setting yet; dark areas get the share
+    /// of the light estimate asked for, and pipelines are built before
+    /// play from the book of those the game made.
     pub(crate) const fn honoured(self) -> bool {
         match self {
-            Self::Preset
-            | Self::Upscaling
-            | Self::FrameGeneration
-            | Self::Textures
-            | Self::DarkAreas => false,
+            Self::Preset | Self::Upscaling | Self::FrameGeneration | Self::Textures => false,
             Self::FrameRate
             | Self::Display
             | Self::Output
             | Self::CardMemory
+            | Self::DarkAreas
             | Self::Console
             | Self::Warm => true,
         }
@@ -323,7 +316,7 @@ fn value(row: Row, config: &Config, here: Here<'_>) -> Shown {
             (VramLimit::Gigabytes(gigabytes), _) => Shown::new(format!("{gigabytes} GB"), ""),
         },
         Row::DarkAreas => match graphics.dark_areas {
-            None => Shown::new(format!("{DARK_AREAS_DEFAULT:.1}"), "Ravana's default"),
+            None => Shown::new(format!("{DARK_AREAS_UNSET:.1}"), "Ravana's default"),
             Some(share) if share <= 0.0 => Shown::new("0.0", "the game's own light only"),
             Some(share) => Shown::new(format!("{share:.1}"), ""),
         },
@@ -438,7 +431,7 @@ pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) ->
             .map(|next| graphics.vram_limit = next)
             .is_some(),
         Row::DarkAreas => {
-            let now = graphics.dark_areas.unwrap_or(DARK_AREAS_DEFAULT);
+            let now = graphics.dark_areas.unwrap_or(DARK_AREAS_UNSET);
             let shifted = if back {
                 now - DARK_AREAS_STEP
             } else {
@@ -448,7 +441,7 @@ pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) ->
             let changed = (next - now).abs() >= f32::EPSILON;
             if changed {
                 graphics.dark_areas =
-                    ((next - DARK_AREAS_DEFAULT).abs() > f32::EPSILON).then_some(next);
+                    ((next - DARK_AREAS_UNSET).abs() > f32::EPSILON).then_some(next);
             }
             changed
         }
@@ -663,10 +656,10 @@ pub(crate) mod tests {
     }
 
     /// What the runtime does not take yet reads so and never changes:
-    /// DLSS, frame generation, textures and the dark areas' light; the
-    /// frame rate and pipelines built before play are honoured, and a
-    /// borderless window, which this build's fullscreen already is, is shown
-    /// as stored but not offered.
+    /// DLSS, frame generation and textures; the frame rate, the dark areas'
+    /// light and pipelines built before play are honoured, and a borderless
+    /// window, which this build's fullscreen already is, is shown as stored
+    /// but not offered.
     #[test]
     fn honours_what_the_runtime_takes() {
         let pc = laptop();
@@ -685,7 +678,7 @@ pub(crate) mod tests {
         assert_eq!(frames.note, NOT_YET);
         assert_eq!(shown(Row::FrameRate, &config, at).note, "as the console");
         assert_eq!(shown(Row::Textures, &config, at).note, NOT_YET);
-        assert_eq!(shown(Row::DarkAreas, &config, at).note, NOT_YET);
+        assert_eq!(shown(Row::DarkAreas, &config, at).note, "Ravana's default");
         assert_eq!(shown(Row::Display, &config, at).note, NOT_YET);
         assert!(Row::Warm.honoured());
         let warm = shown(Row::Warm, &config, at);
@@ -694,14 +687,18 @@ pub(crate) mod tests {
             ("built before play", "")
         );
         let before = config.clone();
-        for row in [
-            Row::Upscaling,
-            Row::FrameGeneration,
-            Row::Textures,
-            Row::DarkAreas,
-        ] {
+        for row in [Row::Upscaling, Row::FrameGeneration, Row::Textures] {
             assert_eq!(step(row, &mut config, at, false), NONE, "{row:?}");
         }
+        assert_eq!(config, before);
+        let changes = step(Row::DarkAreas, &mut config, at, true);
+        assert_eq!(changes[0].value.as_deref(), Some("0.7"));
+        assert_eq!(config.graphics.dark_areas, Some(0.7));
+        let changes = step(Row::DarkAreas, &mut config, at, false);
+        assert_eq!(
+            (changes[0].key, changes[0].value.as_deref()),
+            ("dark_areas", None)
+        );
         assert_eq!(config, before);
         let changes = step(Row::Warm, &mut config, at, false);
         assert_eq!(changes[0].value.as_deref(), Some("false"));
@@ -783,19 +780,22 @@ pub(crate) mod tests {
         );
     }
 
-    /// Reset puts back what this build honours, pipelines built before
-    /// play among them, and keeps the rest as the file holds it.
+    /// Reset puts back what this build honours, the dark areas' light and
+    /// pipelines built before play among them, and keeps the rest as the
+    /// file holds it.
     #[test]
     fn reset_keeps_what_this_build_lacks() {
         let mut config = config(PathBuf::from("home"));
         config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
         config.graphics.texture_detail = TextureDetail::All;
+        config.graphics.dark_areas = Some(1.2);
         config.frame_rate = FrameRate::Sixty;
         config.console = Console::SeriesS;
         config.warm = false;
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 6);
+        assert_eq!(cleared.len(), 7);
+        assert_eq!(config.graphics.dark_areas, None);
         assert_eq!(
             config.graphics.upscaling,
             Upscaling::Dlss(DlssMode::Quality)

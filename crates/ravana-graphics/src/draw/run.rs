@@ -36,6 +36,7 @@ use super::buffers::{Copies, Held};
 use super::clamp::Records;
 use super::dispatch::{counts_threads, cut_groups, groups, mesh_groups};
 use super::drops::{self, Why};
+use super::fill_light;
 use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
@@ -433,6 +434,7 @@ impl Heaps for CardHeaps<'_> {
             self.list.tables.insert(key, first);
             first
         };
+        self.list.tables.took(table.plan.slot, first, table.count);
         for number in 0..table.count {
             let slot = first_title + number;
             if table.count <= TABLED_WHOLE || table.plan.entry(number).is_some() {
@@ -522,6 +524,7 @@ fn bind_call(
     (call, indexed, threads): (Call, bool, u32),
 ) -> bool {
     let compute = call == Call::Dispatch;
+    pc.tables.begin_bind();
     let inputs = Inputs {
         roots: if compute {
             &state.compute
@@ -640,6 +643,9 @@ unsafe fn run(
     if record(pc, state, recorded.topology, &made) {
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
+        if call == Call::Dispatch {
+            fill_light::after_dispatch(host, pc, (state, *heaps), &made, false);
+        }
     } else {
         dropped(Why::Unrecorded);
     }
@@ -1104,6 +1110,9 @@ unsafe fn run_indirect(
     pc.indirect.keep(Arc::clone(&made));
     RAN.fetch_add(1, Ordering::Relaxed);
     INDIRECT.fetch_add(1, Ordering::Relaxed);
+    if kind == DISPATCH {
+        fill_light::after_dispatch(host, pc, (state, *heaps), &made, true);
+    }
 }
 
 /// `ExecuteIndirect(signature, most, arguments, offset, count, count

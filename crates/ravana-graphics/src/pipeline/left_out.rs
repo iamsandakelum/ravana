@@ -61,18 +61,24 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether `container` holds the name of `named`: the `length` bytes from
-/// some `CS_` in it hash to its hash.
-pub fn names(container: &[u8], named: Named) -> bool {
+/// Where the name of `named` starts in `container`: each `CS_` whose
+/// `length` bytes from there hash to its hash.
+pub fn places(container: &[u8], named: Named) -> impl Iterator<Item = usize> + '_ {
     container
         .windows(3)
         .enumerate()
         .filter(|(_, window)| *window == b"CS_")
-        .any(|(at, _)| {
+        .map(|(at, _)| at)
+        .filter(move |&at| {
             container
                 .get(at..at + named.length)
                 .is_some_and(|name| fnv1a(name) == named.hash)
         })
+}
+
+/// Whether `container` holds the name of `named` anywhere.
+pub fn names(container: &[u8], named: Named) -> bool {
+    places(container, named).next().is_some()
 }
 
 /// The short hashes `text` lists: 16 hex digits each, trimmed and

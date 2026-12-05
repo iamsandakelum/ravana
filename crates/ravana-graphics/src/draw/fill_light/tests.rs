@@ -1,0 +1,430 @@
+//! Spec 09 3.19's fill light, its decisions: its switches read, its
+//! programs known by name, what it gives after each program, the
+//! reflections' layers, where it finds its image and depth and whether
+//! they suit, its passes' groups and constants, and the model of one
+//! bounce of the game's own light.
+
+use ravana_programs::native::{Binding, ResourceKind, RootKind};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+};
+
+use super::find::{Shape, depth_32, depth_like, light_place, stencil_plane, suits, twice};
+use super::passes::{GRID_BYTES, Step, TILE_BYTES, constants, steps};
+use super::{
+    Amount, Known, Left, Program, Reflected, Settings, Targets, layer, layer_names, plan,
+    program_among, read_amount, read_creases, read_haze, read_reflected,
+};
+use crate::descriptor::view::TitleView;
+use crate::list::state::Root;
+use crate::pipeline::left_out::{Named, fnv1a};
+
+/// `name` as the fill light knows a program.
+fn named(name: &[u8]) -> Named {
+    Named {
+        length: name.len(),
+        hash: fnv1a(name),
+    }
+}
+
+/// Names of test programs standing for the title's.
+fn known() -> Known {
+    Known {
+        diffuse: named(b"CS_Probe_Diffuse_Mix"),
+        emitted: named(b"CS_Surface_Glow"),
+        haze: named(b"CS_Fog_Light_Add"),
+        reflections: named(b"CS_RayMiss_"),
+    }
+}
+
+/// Settings asking for `amount` and `reflected`, the rest as the
+/// launcher leaves them.
+fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
+    Settings {
+        amount,
+        reflected,
+        haze: 1.5,
+        creases: [1.0, 0.6],
+        own_only: false,
+        alpha_too: true,
+    }
+}
+
+/// A 2D texture's shape of `format`, `width` by `height`.
+fn flat(format: u32, width: u64, height: u32) -> Shape {
+    Shape {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0,
+        width,
+        height,
+        layers: 1,
+        format,
+    }
+}
+
+/// Spec 09 case 29: the amount reads a share, `constant:` and a level, or
+/// off for nothing, zero, below zero and what is no finite number.
+#[test]
+fn reads_the_amount() {
+    assert_eq!(read_amount(""), Amount::Off);
+    assert_eq!(read_amount("off"), Amount::Off);
+    assert_eq!(read_amount("0"), Amount::Off);
+    assert_eq!(read_amount("-0.3"), Amount::Off);
+    assert_eq!(read_amount(" 1.25 "), Amount::Estimate(1.25));
+    assert_eq!(read_amount("constant: 0.35"), Amount::Even(0.35));
+    assert_eq!(read_amount("constant:inf"), Amount::Off);
+    assert_eq!(read_amount("constant:"), Amount::Off);
+}
+
+/// Spec 09 case 30: reflections take a share above zero and a sky cut to 0
+/// to 1, 0 when it is missing or no number; no share asks nothing.
+#[test]
+fn reads_the_reflections() {
+    assert_eq!(read_reflected(""), None);
+    assert_eq!(read_reflected("0"), None);
+    assert_eq!(read_reflected("half"), None);
+    assert_eq!(
+        read_reflected("2"),
+        Some(Reflected {
+            share: 2.0,
+            sky: 0.0
+        })
+    );
+    assert_eq!(
+        read_reflected(" 0.7 , 0.4 "),
+        Some(Reflected {
+            share: 0.7,
+            sky: 0.4
+        })
+    );
+    assert_eq!(read_reflected("0.7,9").map(|asked| asked.sky), Some(1.0));
+    assert_eq!(read_reflected("0.7,-1").map(|asked| asked.sky), Some(0.0));
+    assert_eq!(read_reflected("0.7,some").map(|asked| asked.sky), Some(0.0));
+}
+
+/// The haze takes a ceiling above zero or none; the creases keep 1 and
+/// 0.6 metres where a part is missing or no number.
+#[test]
+fn reads_haze_and_creases() {
+    assert!((read_haze("2.5") - 2.5).abs() < f32::EPSILON);
+    assert!(read_haze("-1").abs() < f32::EPSILON);
+    assert!(read_haze("nan").abs() < f32::EPSILON);
+    assert_eq!(read_creases(""), [1.0, 0.6]);
+    assert_eq!(read_creases("1.5"), [1.5, 0.6]);
+    assert_eq!(read_creases("0, 2"), [0.0, 2.0]);
+    assert_eq!(read_creases("strong,0.9"), [1.0, 0.9]);
+}
+
+/// Spec 09 case 31: programs are known by the first name a container holds
+/// in the order the diffuse resolve, the keeper and the haze pass; the
+/// reflections' name counts only followed by eight hex digits and `_`, not
+/// inside a longer name nor cut short by the container's end.
+#[test]
+fn knows_programs_by_name() {
+    let known = known();
+    let of = |container: &[u8]| program_among(container, &known);
+    assert_eq!(
+        of(b"..CS_Probe_Diffuse_Mix_0a1b2c3d_Main.."),
+        Some(Program::Diffuse)
+    );
+    assert_eq!(
+        of(b"CS_Surface_Glow\0CS_Probe_Diffuse_Mix"),
+        Some(Program::Diffuse)
+    );
+    assert_eq!(of(b"..CS_Surface_Glow_77aa.."), Some(Program::Emitted));
+    assert_eq!(of(b"CS_Fog_Light_Add"), Some(Program::Haze));
+    assert_eq!(
+        of(b"..CS_RayMiss_9f8e7d6c_Main.."),
+        Some(Program::Reflections)
+    );
+    assert_eq!(of(b"..CS_RayMiss_Cloud_9f8e7d6c_Main.."), None);
+    assert_eq!(of(b"..CS_Other_RayMiss_9f8e7d6c_.."), None);
+    assert_eq!(of(b"..CS_RayMiss_9f8e7d6c"), None);
+    assert_eq!(of(b"..CS_RayMiss_9f8e7d6x_.."), None);
+    assert_eq!(of(b"CS_Probe_Diffuse"), None);
+}
+
+/// Spec 09 case 32: names hash by FNV-1a 64 from its offset basis.
+#[test]
+fn names_hash_by_fnv1a() {
+    assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(fnv1a(b"CS_Surface_Glow"), 0xb746_d88b_d1e9_3801);
+    assert_eq!(known().haze.hash, 0xc072_f1d6_97b9_6147);
+}
+
+/// After the reflections their share and sky, after the keeper a sample
+/// even when only reflections ask, after the rest the amount; nothing is
+/// given unasked, no estimate before a frame's light is sampled, and the
+/// haze is left without a ceiling or under an even light.
+#[test]
+fn plans_what_each_program_gets() {
+    let mirrors = Some(Reflected {
+        share: 0.9,
+        sky: 0.25,
+    });
+    let estimate = asking(Amount::Estimate(0.6), mirrors);
+    assert_eq!(plan(Program::Diffuse, &estimate, true), Ok((0.6, 0.0)));
+    assert_eq!(plan(Program::Reflections, &estimate, true), Ok((0.9, 0.25)));
+    assert_eq!(plan(Program::Emitted, &estimate, false), Ok((0.6, 0.0)));
+    assert_eq!(plan(Program::Diffuse, &estimate, false), Err(Left::Early));
+    assert_eq!(
+        plan(Program::Reflections, &estimate, false),
+        Err(Left::Early)
+    );
+    assert_eq!(plan(Program::Haze, &estimate, true), Ok((0.6, 0.0)));
+    let only_mirrors = asking(Amount::Off, mirrors);
+    assert_eq!(plan(Program::Emitted, &only_mirrors, true), Ok((0.0, 0.0)));
+    assert_eq!(
+        plan(Program::Diffuse, &only_mirrors, true),
+        Err(Left::Unasked)
+    );
+    assert_eq!(plan(Program::Haze, &only_mirrors, true), Err(Left::Unasked));
+    let even = asking(Amount::Even(0.3), None);
+    assert_eq!(plan(Program::Diffuse, &even, false), Ok((0.0, 0.3)));
+    assert_eq!(plan(Program::Haze, &even, true), Err(Left::Haze));
+    assert_eq!(plan(Program::Reflections, &even, true), Err(Left::Unasked));
+    let no_haze = Settings {
+        haze: 0.0,
+        ..estimate
+    };
+    assert_eq!(plan(Program::Haze, &no_haze, true), Err(Left::Haze));
+    let nothing = asking(Amount::Off, None);
+    assert!(!nothing.asked() && estimate.asked() && only_mirrors.asked());
+    assert_eq!(plan(Program::Emitted, &nothing, true), Err(Left::Unasked));
+}
+
+/// A reflections' dispatch is of the layer its first root constants'
+/// first word says, `u32::MAX` without; the opaque layer is followed, the
+/// alpha layer unless left out, and others never.
+#[test]
+fn reflections_by_layer() {
+    let constants = Binding {
+        kind: ResourceKind::Cbv,
+        root: RootKind::Constants,
+        table_offset: 0,
+        lower_bound: 0,
+        stride: 0,
+        descriptor_dwords: 0,
+        user_data: 0,
+        slot: 2,
+    };
+    let roots = [
+        Root::Table(0x1000),
+        Root::None,
+        Root::Constants(vec![1, 77]),
+    ];
+    assert_eq!(layer(&roots, &[constants]), 1);
+    assert_eq!(layer(&roots[..2], &[constants]), u32::MAX);
+    assert_eq!(layer(&roots, &[]), u32::MAX);
+    let all = asking(Amount::Off, None);
+    let opaque_only = Settings {
+        alpha_too: false,
+        ..all
+    };
+    assert!(all.follows_layer(0) && all.follows_layer(1) && !all.follows_layer(2));
+    assert!(opaque_only.follows_layer(0) && !opaque_only.follows_layer(1));
+    assert_eq!(layer_names(0b0011), "opaque, alpha");
+    assert_eq!(layer_names(0b1100), "water, other");
+    assert_eq!(layer_names(0), "none");
+}
+
+/// Images sit at each program's place; a depth is 2D of 32 bits or 24
+/// with stencil, twice an image's size a texel either way.
+#[test]
+fn places_and_depths() {
+    assert_eq!(
+        (
+            light_place(Program::Diffuse).slot,
+            light_place(Program::Diffuse).dword
+        ),
+        (1, 176)
+    );
+    assert_eq!(light_place(Program::Reflections).dword, 104);
+    assert!(depth_like(&flat(19, 8, 8)) && depth_like(&flat(45, 8, 8)));
+    assert!(!depth_like(&flat(41, 8, 8)));
+    let volume = Shape {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D.0,
+        ..flat(40, 8, 8)
+    };
+    assert!(!depth_like(&volume));
+    assert!(depth_32(39) && depth_32(20) && !depth_32(44));
+    let half = flat(26, 960, 540);
+    assert!(twice(&flat(39, 1920, 1080), &half));
+    assert!(twice(&flat(39, 1921, 1079), &half));
+    assert!(!twice(&flat(39, 1922, 1080), &half));
+}
+
+/// The resolve's image is the diffuse light's format at the depth's size,
+/// the others' R11G11B10, the haze pass's alone a volume; the reflections'
+/// depth is 32 bits from their image's size to four times its width.
+#[test]
+fn judges_images_and_depths() {
+    let light = flat(42, 1920, 1080);
+    let depth = flat(40, 1920, 1080);
+    assert!(suits(Program::Diffuse, &light, &depth));
+    assert!(!suits(Program::Diffuse, &flat(26, 1920, 1080), &depth));
+    assert!(!suits(Program::Diffuse, &light, &flat(40, 960, 540)));
+    let packed = flat(26, 960, 540);
+    assert!(suits(Program::Emitted, &packed, &packed));
+    assert!(!suits(Program::Haze, &packed, &packed));
+    let haze = Shape {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D.0,
+        layers: 64,
+        ..flat(26, 160, 90)
+    };
+    assert!(suits(Program::Haze, &haze, &haze));
+    assert!(suits(Program::Reflections, &packed, &flat(19, 1920, 1080)));
+    assert!(suits(Program::Reflections, &packed, &flat(41, 960, 540)));
+    assert!(!suits(Program::Reflections, &packed, &flat(44, 1920, 1080)));
+    assert!(!suits(Program::Reflections, &packed, &flat(40, 3842, 2160)));
+    let buffer = Shape {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER.0,
+        ..flat(0, 4096, 1)
+    };
+    assert!(!suits(Program::Emitted, &buffer, &buffer));
+}
+
+/// A shader view reads only a stencil plane in a stencil format or as a
+/// 2D view of plane 1, placed ones too; unordered views and placed
+/// buffers never.
+#[test]
+fn knows_stencil_planes() {
+    let view = |format: u32, plane: u32| TitleView::Resource {
+        resource: 0x40,
+        description: Some([format, 4, 0x1688, 0, 0, 1, plane, 0, 0, 0]),
+    };
+    assert!(stencil_plane(&view(47, 0)));
+    assert!(stencil_plane(&view(22, 0)));
+    assert!(stencil_plane(&view(120, 0)));
+    assert!(stencil_plane(&view(41, 1)));
+    assert!(!stencil_plane(&view(41, 0)));
+    assert!(!stencil_plane(&TitleView::Resource {
+        resource: 0x40,
+        description: None
+    }));
+    assert!(!stencil_plane(&TitleView::Unordered {
+        resource: 0x40,
+        counter: 0,
+        description: Some([47, 4, 0, 0, 0, 0, 0, 0, 0, 0]),
+    }));
+    let placed = |dimension: u32| TitleView::Placed {
+        unordered: false,
+        resource: [dimension, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        view: [22, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    };
+    assert!(stencil_plane(&placed(3)));
+    assert!(!stencil_plane(&placed(1)));
+}
+
+/// The keeper samples and settles; the haze is capped over its volume two
+/// slices a group; the resolve lifts behind the grid, at once under an
+/// even light; the reflections fill behind the grid; tiles and grid take
+/// their fixed groups.
+#[test]
+fn passes_and_groups() {
+    let targets = Targets {
+        image: 1,
+        depth: 2,
+        size: [1281, 719],
+        layers: 33,
+        depth_size: [1281, 719],
+    };
+    assert_eq!(
+        steps(Program::Emitted, &targets, false),
+        [(Step::Sample, [8, 9, 1]), (Step::Settle, [1, 1, 1])]
+    );
+    assert_eq!(
+        steps(Program::Haze, &targets, false),
+        [(Step::Haze, [161, 90, 17])]
+    );
+    assert_eq!(
+        steps(Program::Diffuse, &targets, false),
+        [
+            (Step::Locate, [8, 9, 1]),
+            (Step::Spread, [20, 45, 1]),
+            (Step::Lift, [161, 90, 1])
+        ]
+    );
+    assert_eq!(
+        steps(Program::Diffuse, &targets, true),
+        [(Step::Lift, [161, 90, 1])]
+    );
+    assert_eq!(
+        steps(Program::Reflections, &targets, false)[2],
+        (Step::Reflect, [161, 90, 1])
+    );
+    assert_eq!((TILE_BYTES, GRID_BYTES), (995_344, 691_200));
+}
+
+/// The constants hold the depth's size, the share and level, the depth's
+/// near plane and field of view, the creases, the slow mean's rate, the
+/// ceiling, the haze's ceiling and the switch for the fill light's own
+/// light, in that order.
+#[test]
+fn constants_in_order() {
+    let targets = Targets {
+        image: 1,
+        depth: 2,
+        size: [960, 540],
+        layers: 1,
+        depth_size: [1920, 1080],
+    };
+    let settings = Settings {
+        creases: [0.5, 2.0],
+        own_only: true,
+        ..asking(Amount::Estimate(0.7), None)
+    };
+    let words = constants((0.7, 0.0), &targets, &settings);
+    let floats: Vec<f32> = words[2..]
+        .iter()
+        .map(|&word| f32::from_bits(word))
+        .collect();
+    assert_eq!(words[..2], [1920, 1080]);
+    assert_eq!(floats, [0.7, 0.0, 0.1, 0.45, 0.5, 2.0, 0.04, 4.0, 1.5, 1.0]);
+}
+
+/// The light each wall settles at, frame after frame, as the sampling and
+/// the lift treat it: each wall sending out `sent_share` of the light it
+/// gets, the game's own light on each as `own` gives it, and every wall
+/// raised to `level` of what they send out together, counted whole or,
+/// with `own_only`, by the share of each wall's light that was the game's
+/// own.
+fn steady_light(level: f32, sent_share: f32, own: &[f32], own_only: bool) -> Vec<f32> {
+    let walls = f32::from(u16::try_from(own.len()).unwrap());
+    let mut light = own.to_vec();
+    let mut own_part = vec![1.0_f32; own.len()];
+    for _ in 0..400 {
+        let counted: f32 = light
+            .iter()
+            .zip(&own_part)
+            .map(|(&lit, &part)| sent_share * lit * if own_only { part } else { 1.0 })
+            .sum();
+        let estimate = level * counted / walls;
+        for ((lit, part), &mine) in light.iter_mut().zip(own_part.iter_mut()).zip(own) {
+            *lit = mine.max(estimate);
+            *part = mine / lit.max(1e-6);
+        }
+    }
+    light
+}
+
+/// Spec 09 case 33: a lit wall and a dark one at a level of 0.7 settle,
+/// with the fill light's own light counted, at `0.7 a / 2 / (1 - 0.7 a /
+/// 2)` on the dark wall for walls sending out `a` of 0.5 and of 0.8, over
+/// a fifth more than one bounce; with only the game's own light counted,
+/// at one bounce, `0.7 a / 2`; and two lit walls stay lit as they were.
+#[test]
+fn own_light_only_is_one_bounce() {
+    for sent_share in [0.5_f32, 0.8] {
+        let bounce = 0.7 * sent_share / 2.0;
+        let counted = steady_light(0.7, sent_share, &[1.0, 0.0], false)[1];
+        let own_only = steady_light(0.7, sent_share, &[1.0, 0.0], true)[1];
+        assert!(
+            (counted - bounce / (1.0 - bounce)).abs() < 1e-4,
+            "{sent_share}: {counted}"
+        );
+        assert!((own_only - bounce).abs() < 1e-4, "{sent_share}: {own_only}");
+        assert!(counted > 1.2 * own_only);
+    }
+    assert_eq!(steady_light(0.7, 0.5, &[1.0, 1.0], true), [1.0, 1.0]);
+}
