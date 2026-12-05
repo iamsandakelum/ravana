@@ -27,7 +27,7 @@ game's own code on your PC.
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
 <img alt="Key prompts that show your keys, in progress" src="https://img.shields.io/badge/key%20prompts-in%20progress-D29922?style=flat-square">
-<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA, planned" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-6E7681?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA, in progress" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-D29922?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DLSS Frame Generation 2x to 6x or dynamic, 3x and up on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97%20%C2%B7%20dynamic-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="AMD FSR upscaling and frame generation, planned" src="https://img.shields.io/badge/AMD%20FSR-planned-6E7681?style=flat-square&logo=amd&logoColor=white">
@@ -558,6 +558,12 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_VRR_DRIVER` | `0` | on | `0` leaves the driver unasked whether variable refresh is on for a display, NVIDIA's through its driver interface, so that the measure of the display's refreshes alone judges it |
 | `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: not at all, the game's own wholly on the shader cores, node tests too, or on the card's ray-tracing hardware, through DXR 1.1. The launcher sets it from the file, and the runtime takes it as each way lands |
 | `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else `game` | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file, and the runtime takes it once DLSS and FSR run |
+| `RAVANA_STREAMLINE_DIR` | a folder | `data\redist\nvidia-streamline-v2.14.16` in Ravana's home | Where DLSS's Streamline files are loaded from. `sl.interposer.dll` must carry NVIDIA's valid signature, checked without going online, or DLSS stays off and the game's own upscaler runs |
+| `RAVANA_STREAMLINE_LOG` | a folder | none | Streamline writes its own detailed log into the folder |
+| `RAVANA_DLSS_PRESET` | `default`, `e`, `f`, `j`, `k`, `l`, `m` | `default` | The DLSS model for every mode; `default` lets DLSS pick its own |
+| `RAVANA_DLSS_JITTER` | `x,y`, two numbers | `1,1` | Multiplies the jitter DLSS is given each way, to try the other sign when the picture shimmers |
+| `RAVANA_DLSS_MV` | `x,y`, two numbers | `1,1` | Multiplies the motion vectors' scale DLSS is given each way, to try the other sign when moving things smear |
+| `RAVANA_DLSS_REACTIVE` | `0` | on | `0` leaves the game's reactive mask out of what DLSS reads |
 | `RAVANA_FRAME_GENERATION` | `off`, `dlss-2x`, `dlss-3x`, `dlss-4x`, `dlss-5x`, `dlss-6x`, `dlss-dynamic`, `fsr-2x` | `[graphics] frame_generation`, else `off` | Frames made between the game's own, and how many are shown for each it draws. The launcher sets it from the file, and the runtime takes it once frame generation runs |
 | `RAVANA_LOGO` | `0` | on | `0` leaves Ravana's logo off the start screen |
 | `RAVANA_VRAM_BUDGET_MB` | MiB, 2048 or more | what Windows grants, or `[graphics] vram_limit` | Caps the card memory Ravana plans for, to leave room for other programs or to try a smaller card |
@@ -1047,10 +1053,10 @@ a file with a mistake is not applied, and the keys stay as they were.
 ## Optional extras
 
 Ravana fetches each download only when you ask, with `ravana get` or from its
-row on the launch screen, straight from the company that makes it. Nothing uses
-them yet: they are ready for the DLSS and FSR options that are planned. The
-BCPack tables are different: the game needs them, and you import them from a
-file you have.
+row on the launch screen, straight from the company that makes it. DLSS
+upscaling and DLAA run from `ravana get dlss`'s files; FSR and frame
+generation are still planned. The BCPack tables are different: the game needs
+them, and you import them from a file you have.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
@@ -1266,6 +1272,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Pipelines built by background workers, and ahead of play by `ravana warm` from the book of those the game made
 - [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
 - [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
+- [ ] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline: built, checked on the card, not yet seen in play
 - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
 
 </details>

@@ -200,11 +200,16 @@ fn resolve(dll: &str, symbol: &Symbol, libraries: &[Library]) -> Option<(Source,
         (Provenance::Host, Some(address)) => return Some((Source::Host, address)),
         _ => {}
     }
-    libraries
+    let found = libraries
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case(dll))
-        .find_map(|&(_, base)| export(base, symbol))
-        .map(|address| (Source::Game, address))
+        .find_map(|&(_, base)| export(base, symbol))?;
+    if let Symbol::Name(name) = symbol
+        && let Some(ours) = ravana_graphics::upscale::interposed(dll, name, found)
+    {
+        return Some((Source::Ravana, ours));
+    }
+    Some((Source::Game, found))
 }
 
 /// Writes `value` into the address slot at `address`, its page opened

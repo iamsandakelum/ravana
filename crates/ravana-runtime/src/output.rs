@@ -63,8 +63,18 @@ fn holds(image: LoadedImage, patch: &Patch) -> bool {
 ///
 /// Returns Windows' error when the place cannot be made writable.
 fn write(image: LoadedImage, patch: &Patch) -> windows::core::Result<()> {
-    let at = std::ptr::with_exposed_provenance_mut::<u8>(image.address(patch.rva));
-    let length = patch.bytes.len();
+    write_bytes(image, patch.rva, &patch.bytes)
+}
+
+/// Writes `bytes` over the image at `rva`, the place opened for the write
+/// and its code seen anew.
+///
+/// # Errors
+///
+/// Returns Windows' error when the place cannot be made writable.
+pub(crate) fn write_bytes(image: LoadedImage, rva: u32, bytes: &[u8]) -> windows::core::Result<()> {
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(image.address(rva));
+    let length = bytes.len();
     let mut previous = PAGE_PROTECTION_FLAGS(0);
     unsafe {
         VirtualProtect(
@@ -74,7 +84,7 @@ fn write(image: LoadedImage, patch: &Patch) -> windows::core::Result<()> {
             &raw mut previous,
         )
     }?;
-    unsafe { at.copy_from_nonoverlapping(patch.bytes.as_ptr(), length) };
+    unsafe { at.copy_from_nonoverlapping(bytes.as_ptr(), length) };
     let mut ignored = PAGE_PROTECTION_FLAGS(0);
     unsafe { VirtualProtect(at.cast::<c_void>(), length, previous, &raw mut ignored) }?;
     let process = unsafe { GetCurrentProcess() };

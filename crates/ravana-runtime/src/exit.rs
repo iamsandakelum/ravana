@@ -3,7 +3,8 @@
 //! the handlers registered for the process's end, Ravana's among them:
 //! that one takes the attached images out of the notice list, stops thread
 //! notices, saves the pipeline library and play history for the next
-//! start and ends every other thread under a five-second watchdog, then
+//! start, shuts DLSS's Streamline down before the devices go, and ends
+//! every other thread under a five-second watchdog, then
 //! tells the images the process is going, the DLLs last attached first and
 //! then the executable. Images that do not finish in time are abandoned.
 
@@ -58,6 +59,7 @@ extern "C" fn at_exit() {
     let images = notices::take_all_for_exit();
     start_watchdog();
     ravana_graphics::pipeline::build_queue::save_now();
+    ravana_graphics::upscale::shut_down();
     stop_every_other_thread(&[]);
     detach_for_exit(&images);
 }

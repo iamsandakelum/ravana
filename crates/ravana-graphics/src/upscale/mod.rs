@@ -1,0 +1,100 @@
+//! NVIDIA DLSS Super Resolution in place of the game's own upscaler,
+//! through NVIDIA Streamline, spec 09 3.20 to 3.24 and spec 15 3.6: with
+//! `upscaling` set to a DLSS mode, Streamline is loaded at the start from
+//! the files `ravana get dlss` fetched, the game is changed to draw its
+//! scene at the mode's share of the output through its FidelityFX path,
+//! and each upscale dispatch it makes there is recorded by DLSS at that
+//! place of its list instead, from the same textures into the same output.
+//! Anything missing (the files, NVIDIA's signature, a card that runs it)
+//! leaves the game's own upscaler, with the reason.
+
+pub mod abi;
+pub mod fidelityfx;
+pub mod library;
+pub mod plan;
+pub mod record;
+pub mod scale;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::Path;
+use std::sync::OnceLock;
+
+use ravana_core::graphics::Upscaling;
+
+/// Why DLSS does not run when its start was never asked for.
+pub const NOT_ASKED: &str = "Streamline was not started";
+
+/// What starting DLSS came to: nothing in the way, or the reason.
+static STARTED: OnceLock<Result<(), &'static str>> = OnceLock::new();
+
+/// Starts DLSS when `asked` names one of its modes, from the files under
+/// Ravana's `home` (or `RAVANA_STREAMLINE_DIR`); once, before the host
+/// device is made. What it came to is what [`started`] answers.
+pub fn start(home: &Path, asked: Upscaling) {
+    let outcome = match asked {
+        Upscaling::Dlss(_) => library::start(&library::folder(home)),
+        Upscaling::Game | Upscaling::Fsr(_) => Err(NOT_ASKED),
+    };
+    let _ = STARTED.set(outcome);
+}
+
+/// Whether DLSS started, or the reason it did not.
+///
+/// # Errors
+///
+/// The reason DLSS cannot run.
+pub fn started() -> Result<(), &'static str> {
+    STARTED.get().copied().unwrap_or(Err(NOT_ASKED))
+}
+
+/// Ravana's function in place of the game's import `name` from `dll` at
+/// `theirs`, while DLSS runs: the FidelityFX loader's five functions;
+/// none for every other import, which keeps its own.
+pub fn interposed(dll: &str, name: &str, theirs: usize) -> Option<usize> {
+    let runs = matches!(
+        crate::effective::effective().upscaling.runs,
+        Upscaling::Dlss(_)
+    );
+    if !runs || !dll.eq_ignore_ascii_case(fidelityfx::LOADER) {
+        return None;
+    }
+    fidelityfx::wrap(name, theirs)
+}
+
+/// The host device is made: Streamline is given it before its queue.
+pub(crate) fn device_made(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    if started().is_ok() {
+        library::device_made(device);
+    }
+}
+
+/// Shuts Streamline down at the game's end, before its devices go.
+pub fn shut_down() {
+    library::shut_down();
+}
+
+/// Tells, over `frames` frames, the upscalings DLSS recorded, failed to
+/// record and scaled plainly, and those left to the game's own; nothing
+/// while DLSS does not run and none were left.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "counts of upscalings a few seconds long are exact in a float"
+)]
+pub fn line(frames: u64) {
+    let [taken, failed, scaled] = record::counts_since();
+    let left = fidelityfx::left_since();
+    if started().is_err() && left == 0 {
+        return;
+    }
+    let per = |count: u64| count as f64 / frames.max(1) as f64;
+    tracing::info!(
+        target: "d3d12",
+        by_dlss = format_args!("{:.2}", per(taken)),
+        failed = format_args!("{:.2}", per(failed)),
+        scaled = format_args!("{:.2}", per(scaled)),
+        left_to_the_game = format_args!("{:.2}", per(left)),
+        "DLSS upscalings per frame"
+    );
+}

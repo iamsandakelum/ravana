@@ -1,0 +1,478 @@
+//! DLSS's tests: the Streamline structures laid out as the SDK asserts,
+//! the modes the game's render sizes call for, the states, the camera's
+//! constants, the game's dispatch read back, and, where Streamline's files
+//! and an NVIDIA card are on the PC, DLSS started, handed a device and run
+//! on textures of its own.
+
+use std::mem::{offset_of, size_of};
+
+use ravana_core::graphics::DlssMode;
+
+use super::abi::{self, Adapter, Constants, DlssOptions, DlssSizes, Head, Needs, Preferences};
+use super::abi::{Resource, Tag, Versions, Viewport};
+use super::plan::{self, Lens, View};
+
+/// The offsets Streamline's own source asserts, which may only grow at the
+/// end, and those its headers give the rest.
+#[test]
+fn structures_lay_out_as_the_sdk() {
+    assert_eq!(size_of::<Head>(), 32);
+    assert_eq!(offset_of!(Preferences, plugins), 40);
+    assert_eq!(offset_of!(Preferences, log_folder), 56);
+    assert_eq!(offset_of!(Preferences, flags), 88);
+    assert_eq!(offset_of!(Preferences, load), 96);
+    assert_eq!(offset_of!(Preferences, engine_version), 120);
+    assert_eq!(offset_of!(Preferences, render_api), 136);
+    assert_eq!(offset_of!(Tag, extent), 48);
+    assert_eq!(size_of::<Tag>(), 64);
+    assert_eq!(offset_of!(Resource, state), 64);
+    assert_eq!(offset_of!(Resource, address), 88);
+    assert_eq!(offset_of!(Resource, own), 104);
+    assert_eq!(size_of::<Resource>(), 112);
+    assert_eq!(offset_of!(Constants, offsets), 352);
+    assert_eq!(offset_of!(Constants, axes), 376);
+    assert_eq!(offset_of!(Constants, planes), 424);
+    assert_eq!(offset_of!(Constants, switches), 444);
+    assert_eq!(offset_of!(Constants, switches) + abi::JITTERED, 450);
+    assert_eq!(offset_of!(Constants, separation), 452);
+    assert_eq!(size_of::<Constants>(), 456);
+    assert_eq!(offset_of!(Versions, pair) + size_of::<abi::Version>(), 44);
+    assert_eq!(offset_of!(Adapter, vulkan), 48);
+    assert_eq!(offset_of!(Needs, versions), 56);
+    assert_eq!(offset_of!(Needs, vulkan), 104);
+    assert_eq!(size_of::<Needs>(), 184);
+    assert_eq!(size_of::<Viewport>(), 40);
+    assert_eq!(offset_of!(DlssOptions, hdr), 56);
+    assert_eq!(offset_of!(DlssOptions, models), 60);
+    assert_eq!(offset_of!(DlssOptions, own_exposure), 84);
+    assert_eq!(size_of::<DlssOptions>(), 88);
+    assert_eq!(offset_of!(DlssSizes, most), 52);
+    assert_eq!(size_of::<DlssSizes>(), 64);
+    assert_eq!(abi::KIND_TAG.first, 0x4C6A_5AAD);
+    assert_eq!(
+        abi::KIND_TAG.last,
+        [0x87, 0xFF, 0x1A, 0xF3, 0x84, 0x5B, 0xE6, 0x53]
+    );
+    assert_eq!(abi::SDK >> 48, 2);
+    assert_eq!((abi::SDK >> 32) & 0xFFFF, 14);
+    assert_eq!((abi::SDK >> 16) & 0xFFFF, 16);
+    assert_eq!(abi::result(0), "eOk");
+    assert_eq!(abi::result(26), "eErrorMissingConstants");
+    assert_eq!(abi::result(-3), "an unknown result");
+}
+
+/// What DLSS answers for a 2560x1440 output, Ultra Quality having no
+/// size there.
+fn answered(mode: u32) -> Option<[u32; 2]> {
+    match mode {
+        abi::MODE_DLAA => Some([2560, 1440]),
+        abi::MODE_QUALITY => Some([1707, 960]),
+        abi::MODE_BALANCED => Some([1485, 835]),
+        abi::MODE_PERFORMANCE => Some([1280, 720]),
+        abi::MODE_ULTRA_PERFORMANCE => Some([853, 480]),
+        _ => None,
+    }
+}
+
+/// The render each mode makes the game draw at, as it truncates, calls
+/// for that mode, by DLSS's sizes and by the published ones alike; a
+/// render past the output or empty calls for none; a driver answering
+/// one size for every mode still leaves the right one.
+#[test]
+fn the_game_s_renders_call_for_their_modes() {
+    let output = [2560, 1440];
+    for (mode, render, value) in [
+        (DlssMode::Dlaa, [2560, 1440], abi::MODE_DLAA),
+        (DlssMode::Quality, [1706, 960], abi::MODE_QUALITY),
+        (DlssMode::Balanced, [1484, 835], abi::MODE_BALANCED),
+        (DlssMode::Performance, [1280, 720], abi::MODE_PERFORMANCE),
+        (
+            DlssMode::UltraPerformance,
+            [853, 480],
+            abi::MODE_ULTRA_PERFORMANCE,
+        ),
+    ] {
+        assert_eq!(plan::dlss_value(mode), value);
+        assert_eq!(
+            plan::mode_for(render, output, &answered),
+            Some(value),
+            "{mode:?}"
+        );
+        assert_eq!(
+            plan::mode_for(render, output, &|_| None),
+            Some(value),
+            "{mode:?}"
+        );
+    }
+    assert_eq!(plan::mode_for([2561, 1440], output, &answered), None);
+    assert_eq!(plan::mode_for([0, 1440], output, &answered), None);
+    assert_eq!(plan::mode_among([1706, 960], output, &|_| None), None);
+    assert_eq!(
+        plan::mode_for([1706, 960], output, &|_| Some([853, 480])),
+        Some(abi::MODE_QUALITY)
+    );
+    assert_eq!(
+        plan::published_size(abi::MODE_BALANCED, output),
+        Some([1485, 836])
+    );
+    assert_eq!(
+        plan::published_size(abi::MODE_QUALITY, output),
+        Some([1707, 960])
+    );
+    assert_eq!(
+        plan::mode_name(abi::MODE_ULTRA_PERFORMANCE),
+        "Ultra Performance"
+    );
+    assert_eq!(plan::preset_value(" K "), Some(11));
+    assert_eq!(plan::preset_value("default"), Some(0));
+    assert_eq!(plan::preset_value("z"), None);
+}
+
+/// The game's FidelityFX states read as the PC's: the reads it names
+/// kept, a copy's or the common state read as the shader-resource states,
+/// and the output always written as unordered access.
+#[test]
+fn states_read_as_the_pc_s() {
+    assert_eq!(plan::meant_state(0xC), Some(0xC0));
+    assert_eq!(plan::meant_state(0x200), Some(0x10));
+    assert_eq!(plan::meant_state(0x14), None);
+    assert_eq!(plan::read_state(0x4), 0x40);
+    assert_eq!(plan::read_state(0x10), 0xC0);
+    assert_eq!(plan::read_state(0x1), 0xC0);
+    assert_eq!(plan::read_state(0x14), 0xC0);
+    assert_eq!(plan::write_state(0x2), 0x8);
+    assert_eq!(plan::write_state(0x100), 0x8);
+}
+
+/// A dispatch's camera with these flags.
+fn view(flags: u32) -> View {
+    View {
+        jitter: [0.25, -0.5],
+        motion: [1484.0, 835.0],
+        render: [1484, 835],
+        output: [2560, 1440],
+        near: 0.15,
+        far: 10_000.0,
+        fov_y: 0.9,
+        reset: true,
+        flags,
+    }
+}
+
+/// The constants follow the dispatch: jitter and motion as it names them,
+/// the motion scale divided by the size the vectors cover, the flags as
+/// the library's, and multipliers on each side.
+#[test]
+fn constants_follow_the_dispatch() {
+    let constants = view(plan::HDR | plan::INVERTED_DEPTH).constants([1.0; 2], [1.0; 2]);
+    assert_eq!(constants.offsets[0], [0.25, -0.5]);
+    assert_eq!(constants.offsets[1], [1.0, 1.0]);
+    assert_eq!(constants.switches[abi::INVERTED], abi::YES);
+    assert_eq!(constants.switches[abi::RESET], abi::YES);
+    assert_eq!(constants.switches[abi::CAMERA_IN_VECTORS], abi::YES);
+    assert_eq!(constants.switches[abi::JITTERED], abi::NO);
+    assert_eq!((constants.planes[0], constants.planes[1]), (0.15, 10_000.0));
+    let turned = view(plan::JITTER_CANCELLED).constants([-1.0, 1.0], [1.0, -2.0]);
+    assert_eq!(turned.offsets[0], [-0.25, -0.5]);
+    assert_eq!(turned.offsets[1], [1.0, -2.0]);
+    assert_eq!(turned.switches[abi::INVERTED], abi::NO);
+    assert_eq!(turned.switches[abi::JITTERED], abi::YES);
+    let display = view(plan::DISPLAY_MOTION);
+    assert_eq!(display.motion_covers(), [2560, 1440]);
+    assert_eq!(
+        display.motion_scale([1.0; 2]),
+        [1484.0 / 2560.0, 835.0 / 1440.0]
+    );
+    assert_eq!(plan::multipliers(Some("-1, 1")), [-1.0, 1.0]);
+    assert_eq!(plan::multipliers(Some("1")), [1.0, 1.0]);
+    assert_eq!(plan::multipliers(Some("1,x")), [1.0, 1.0]);
+    assert_eq!(plan::multipliers(None), [1.0, 1.0]);
+}
+
+/// Where a point at `depth` metres lands in clip depth through `matrix`.
+fn clip_depth(matrix: &abi::Matrix, depth: f32) -> f32 {
+    (depth * matrix[2][2] + matrix[3][2]) / (depth * matrix[2][3] + matrix[3][3])
+}
+
+/// The projection puts the near and far planes at the depths each
+/// convention says, an endless one sends far points to 0, its inverse
+/// undoes it, and inputs that make no projection make none.
+#[test]
+fn lenses_place_their_planes() {
+    let lens = Lens::of(0.5, 100.0, 1.2, 16.0 / 9.0, false).unwrap();
+    assert!(clip_depth(&lens.matrix(), 0.5).abs() < 1e-5);
+    assert!((clip_depth(&lens.matrix(), 100.0) - 1.0).abs() < 1e-5);
+    let inverted = Lens::of(0.5, 100.0, 1.2, 16.0 / 9.0, true).unwrap();
+    assert!((clip_depth(&inverted.matrix(), 0.5) - 1.0).abs() < 1e-5);
+    assert!(clip_depth(&inverted.matrix(), 100.0).abs() < 1e-5);
+    let endless = Lens::of(0.5, f32::MAX, 1.2, 1.0, true).unwrap();
+    assert!((clip_depth(&endless.matrix(), 0.5) - 1.0).abs() < 1e-5);
+    assert!(clip_depth(&endless.matrix(), 1e7) < 1e-6);
+    for lens in [lens, inverted, endless] {
+        let (matrix, inverse) = (lens.matrix(), lens.inverse());
+        let columns: [[f32; 4]; 4] =
+            std::array::from_fn(|column| std::array::from_fn(|row| inverse[row][column]));
+        for (row, line) in matrix.iter().enumerate() {
+            for (column, down) in columns.iter().enumerate() {
+                let product: f32 = line.iter().zip(down).map(|(a, b)| a * b).sum();
+                let identity = if row == column { 1.0 } else { 0.0 };
+                assert!(
+                    (product - identity).abs() < 1e-4,
+                    "{row} {column} {product}"
+                );
+            }
+        }
+    }
+    assert_eq!(Lens::of(0.0, 100.0, 1.2, 1.0, false), None);
+    assert_eq!(Lens::of(0.5, 100.0, 4.0, 1.0, false), None);
+}
+
+/// The plain scale's views take typed formats: typeless ones made typed,
+/// sRGB written through its plain twin, and an unknown format refused.
+#[test]
+fn the_plain_scale_takes_typed_formats() {
+    assert_eq!(super::scale::typed(9, false), Some(10));
+    assert_eq!(super::scale::typed(29, false), Some(29));
+    assert_eq!(super::scale::typed(29, true), Some(28));
+    assert_eq!(super::scale::typed(91, true), Some(87));
+    assert_eq!(super::scale::typed(40, false), None);
+}
+
+/// The import names DLSS wraps are the FidelityFX loader's five; any other
+/// name keeps its own.
+#[test]
+fn five_imports_are_wrapped() {
+    for name in [
+        "ffxCreateContext",
+        "ffxDestroyContext",
+        "ffxConfigure",
+        "ffxQuery",
+        "ffxDispatch",
+    ] {
+        assert!(super::fidelityfx::wrap(name, 0x1000).is_some(), "{name}");
+    }
+    assert_eq!(super::fidelityfx::wrap("ffxGetVersion", 0x1000), None);
+}
+
+/// Streamline's folder under the home of this PC's user, where `ravana
+/// get dlss` puts it; none when it is not there.
+fn fetched() -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Ravana");
+    let folder = super::library::folder(&home);
+    folder.join("sl.interposer.dll").is_file().then_some(folder)
+}
+
+/// Where Streamline's files and a card that runs DLSS are on this PC:
+/// Streamline starts, takes a device made after it, answers DLSS's sizes
+/// for a 2560x1440 output, and runs DLSS Balanced on textures of its own
+/// without the device going; then it shuts down. Elsewhere nothing runs.
+#[test]
+fn dlss_runs_where_it_can() {
+    let Some(folder) = fetched() else {
+        return;
+    };
+    match super::library::start(&folder) {
+        Ok(()) => {}
+        Err(why) if why == super::library::NOT_HERE => return,
+        Err(why) => panic!("Streamline did not start: {why}"),
+    }
+    let card = crate::adapter::chosen().unwrap();
+    let mut device: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> = None;
+    unsafe {
+        windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(
+            &card.adapter,
+            windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+            &raw mut device,
+        )
+    }
+    .unwrap();
+    let device = device.unwrap();
+    super::library::device_made(&device);
+    let dlss = super::library::dlss().unwrap();
+    let options = DlssOptions::at(abi::MODE_BALANCED, [2560, 1440], 0);
+    let mut sizes = DlssSizes::empty();
+    assert_eq!(
+        unsafe { (dlss.sizes)(&raw const options, &raw mut sizes) },
+        0
+    );
+    assert_eq!(sizes.best, [1485, 835]);
+    for frame in 1..=3 {
+        run_on_stand_ins(&device, dlss, frame);
+    }
+    super::library::shut_down();
+}
+
+/// A texture of the test's own: `size`, DXGI `format`, `flags`, made in
+/// `state`.
+fn stand_in(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    size: [u32; 2],
+    format: i32,
+    flags: i32,
+    state: i32,
+) -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    let description = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(format),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAGS(flags),
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut made = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &raw const heap,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const description,
+            D3D12_RESOURCE_STATES(state),
+            None,
+            &raw mut made,
+        )
+    }
+    .unwrap();
+    made.unwrap()
+}
+
+/// DLSS Balanced from a 1485x835 colour, depth and motion of the test's
+/// own into a 2560x1440 output, as frame `frame`, run on the card and
+/// waited for: Streamline takes every call and the device stays.
+fn run_on_stand_ins(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    dlss: super::library::Dlss,
+    frame: u32,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
+    };
+    use windows::core::Interface;
+    let library = super::library::library().unwrap();
+    let render = [1485, 835];
+    let output = [2560, 1440];
+    let textures = [
+        (
+            stand_in(device, render, 10, 0, 0xC0),
+            abi::COLOUR_IN_BUFFER,
+            render,
+            0xC0,
+        ),
+        (
+            stand_in(device, render, 41, 0, 0xC0),
+            abi::DEPTH_BUFFER,
+            render,
+            0xC0,
+        ),
+        (
+            stand_in(device, render, 34, 0, 0xC0),
+            abi::MOTION_BUFFER,
+            render,
+            0xC0,
+        ),
+        (
+            stand_in(device, output, 10, 0x4, 0x8),
+            abi::COLOUR_OUT_BUFFER,
+            output,
+            0x8,
+        ),
+    ];
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+            .unwrap();
+    let viewport = Viewport::numbered(1);
+    let mut options = DlssOptions::at(abi::MODE_BALANCED, output, 0);
+    options.own_exposure = abi::YES;
+    assert_eq!(
+        unsafe { (dlss.set_options)(&raw const viewport, &raw const options) },
+        0
+    );
+    let mut token: *mut abi::Token = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { (library.new_token)(&raw mut token, &raw const frame) },
+        0
+    );
+    let camera = View {
+        render,
+        output,
+        motion: [1485.0, 835.0],
+        flags: plan::HDR | plan::INVERTED_DEPTH,
+        ..view(0)
+    };
+    let constants = camera.constants([1.0; 2], [1.0; 2]);
+    assert_eq!(
+        unsafe { (library.set_constants)(&raw const constants, token, &raw const viewport) },
+        0
+    );
+    let mut resources: Vec<(Resource, u32, [u32; 2])> = textures
+        .iter()
+        .map(|(texture, buffer, size, state)| {
+            (Resource::texture(texture.as_raw(), *state), *buffer, *size)
+        })
+        .collect();
+    let tags: Vec<Tag> = resources
+        .iter_mut()
+        .map(|(resource, buffer, size)| Tag {
+            head: Head::of(abi::KIND_TAG, 1),
+            resource: std::ptr::from_mut(resource),
+            buffer: *buffer,
+            lifecycle: abi::UNTIL_EVALUATE,
+            extent: [0, 0, size[0], size[1]],
+        })
+        .collect();
+    let mut inputs: Vec<*const Head> = vec![std::ptr::from_ref(&viewport.head)];
+    inputs.extend(tags.iter().map(|tag| std::ptr::from_ref(&tag.head)));
+    let count = u32::try_from(inputs.len()).unwrap();
+    let code =
+        unsafe { (library.evaluate)(abi::DLSS, token, inputs.as_ptr(), count, list.as_raw()) };
+    assert_eq!(code, 0, "{}", abi::result(code));
+    run_and_wait(device, &list);
+}
+
+/// Closes `list`, runs it on a queue of its own and waits for the card,
+/// at most 30 seconds, the device still there after.
+fn run_and_wait(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
+        ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+    };
+    use windows::core::Interface;
+    let direct = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
+    let queue: ID3D12CommandQueue =
+        unsafe { device.CreateCommandQueue(&raw const direct) }.unwrap();
+    unsafe { list.Close() }.unwrap();
+    let lists = [Some(list.cast::<ID3D12CommandList>().unwrap())];
+    unsafe { queue.ExecuteCommandLists(&lists) };
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { queue.Signal(&fence, 1) }.unwrap();
+    let started = std::time::Instant::now();
+    while unsafe { fence.GetCompletedValue() } < 1 {
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "the card never finished DLSS"
+        );
+        std::thread::yield_now();
+    }
+    assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+}

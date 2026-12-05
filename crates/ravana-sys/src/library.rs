@@ -2,12 +2,15 @@
 //! by name or ordinal, and their files named.
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+    GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA, LoadLibraryExW,
 };
-use windows::core::PCSTR;
+use windows::core::{PCSTR, PCWSTR};
 
 /// The module handle of the address `module`.
 fn handle(module: usize) -> HMODULE {
@@ -21,6 +24,16 @@ pub fn load_system32(name: &str) -> Option<usize> {
     text.push(0);
     let module =
         unsafe { LoadLibraryExA(PCSTR(text.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
+    Some(module.0.expose_provenance())
+}
+
+/// Loads the DLL at the full `path`, what it needs looked for in its own
+/// folder and System32 only; its handle, or `None` when it cannot be
+/// loaded.
+pub fn load_from(path: &Path) -> Option<usize> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    let module = unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, flags) }.ok()?;
     Some(module.0.expose_provenance())
 }
 
@@ -49,7 +62,7 @@ pub fn file_name(module: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_name, load_system32, procedure, procedure_ordinal};
+    use super::{file_name, load_from, load_system32, procedure, procedure_ordinal};
 
     /// System32's `kernel32.dll` loads, exports `GetTickCount` and names its
     /// own file; a DLL that is not there does not load.
@@ -63,5 +76,12 @@ mod tests {
         let sockets = load_system32("ws2_32.dll").unwrap();
         assert!(procedure_ordinal(sockets, 4).is_some());
         assert!(load_system32("no-such-library-anywhere.dll").is_none());
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let user = std::path::Path::new(&system)
+            .join("System32")
+            .join("user32.dll");
+        let module = load_from(&user).unwrap();
+        assert!(procedure(module, "GetSystemMetrics").is_some());
+        assert!(load_from(std::path::Path::new("C:/no/such/library.dll")).is_none());
     }
 }

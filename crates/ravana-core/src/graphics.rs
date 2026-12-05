@@ -354,18 +354,11 @@ impl Upscaling {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the upscaler's path change and the launch screen's notes will take their sizes from here"
-    )
-)]
 impl Upscaling {
     /// The FidelityFX quality mode the game is given for the mode, from
     /// native anti-aliasing's 0 to ultra performance's 4, spec 15 3.6.2;
     /// none for the game's own.
-    pub(crate) const fn quality_mode(self) -> Option<u32> {
+    pub const fn quality_mode(self) -> Option<u32> {
         match self {
             Self::Game => None,
             Self::Dlss(DlssMode::Dlaa) | Self::Fsr(FsrMode::Native) => Some(0),
@@ -381,7 +374,7 @@ impl Upscaling {
     /// The share of the output's size each way the scene is drawn at, as
     /// the game holds it in a 32-bit float, spec 15 3.6.2; none for the
     /// game's own.
-    const fn scale(self) -> Option<f32> {
+    pub const fn scale(self) -> Option<f32> {
         match self {
             Self::Game => None,
             Self::Dlss(DlssMode::Dlaa) | Self::Fsr(FsrMode::Native) => Some(1.0),
@@ -406,7 +399,7 @@ impl Upscaling {
         clippy::cast_sign_loss,
         reason = "a side times a scale of at most 1 truncates to a side no longer"
     )]
-    pub(crate) fn render_size(self, output: (u32, u32)) -> Option<(u32, u32)> {
+    pub fn render_size(self, output: (u32, u32)) -> Option<(u32, u32)> {
         let scale = self.scale()?;
         let side = |length: u32| {
             let length = f32::from(u16::try_from(length).unwrap_or(u16::MAX));
