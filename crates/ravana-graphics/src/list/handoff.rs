@@ -89,6 +89,7 @@ impl Run {
     /// each part of its preparing counted.
     fn run_in_turn(self, host: &Host) {
         let started = Instant::now();
+        let awake = crate::memory::wide::hot();
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
         costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
         let refreshing = Instant::now();
@@ -143,6 +144,7 @@ impl Run {
             crate::descriptor::standin::swap(host);
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
+        drop(awake);
         let running = Instant::now();
         if let Err(error) = host.run_now(&lists) {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");

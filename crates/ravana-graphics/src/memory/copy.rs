@@ -22,6 +22,39 @@ static LIGHT_REFRESH: Flag = Flag::new("RAVANA_LIGHT_REFRESH", Rule::OnUnlessZer
 /// The bytes of a page the write log keeps.
 pub const PAGE: u64 = 64 << 10;
 
+/// Stale bytes of one refresh from which they are taken on the helpers.
+const LONG_TAKE: u64 = 1 << 20;
+
+/// The most bytes of a part of a long take past the page line at or
+/// before its start.
+const TAKE_PART: u64 = 256 << 10;
+
+/// Whether ranges a copy took whole stand for the pages they hold in
+/// part, `RAVANA_LIGHT_REFRESH`: refreshes then drop what is known to be
+/// unchanged and spread over the helpers.
+pub fn light() -> bool {
+    LIGHT_REFRESH.on()
+}
+
+/// `run` cut into parts that each end at most [`TAKE_PART`] bytes past
+/// the page line at or before their start.
+fn parts_of(run: Run) -> impl Iterator<Item = Run> {
+    let mut at = run.from;
+    std::iter::from_fn(move || {
+        if at >= run.to {
+            return None;
+        }
+        let end = (at / PAGE * PAGE + TAKE_PART).min(run.to);
+        let part = Run {
+            from: at,
+            to: end,
+            known: run.known,
+        };
+        at = end;
+        Some(part)
+    })
+}
+
 /// The serial numbers given out.
 static SERIALS: AtomicU64 = AtomicU64::new(1);
 
@@ -663,7 +696,7 @@ impl Copy {
     /// Brings `[address, address + length)` of the copy up to date with
     /// title memory: the bytes taken. Nothing is asked or taken where the
     /// write log already knows nothing new was written there; otherwise
-    /// the log is asked what was written and only stale pages are taken;
+    /// the log is asked what was written and only stale runs are taken;
     /// memory it cannot answer for is marked not watched, for good, and
     /// taken whole.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
@@ -673,7 +706,11 @@ impl Copy {
             return 0;
         }
         if !self.unwatched.load(Ordering::Relaxed) {
-            if self.nothing_new(from, to) {
+            let known = {
+                let reading = ravana_watch::reading();
+                self.knows_nothing_new(&reading, from, to)
+            };
+            if known {
                 return 0;
             }
             let mut written = Vec::new();
@@ -689,13 +726,7 @@ impl Copy {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
-                return runs
-                    .iter()
-                    .map(|run| {
-                        self.take(run.from, run.to);
-                        run.to - run.from
-                    })
-                    .sum();
+                return self.take_runs(runs);
             }
             self.unwatched.store(true, Ordering::Relaxed);
         }
@@ -703,12 +734,62 @@ impl Copy {
         to - from
     }
 
-    /// Whether the write log knows nothing was written in `[from, to)` of
-    /// the copy since it took those pages, spec 01 3.10: the range quiet or
-    /// inside a standing query's coverage, every page taken, and none found
-    /// written after its taking or after a whole-range note holding the
-    /// range.
-    fn nothing_new(&self, from: u64, to: u64) -> bool {
+    /// Takes the stale `runs` into the copy, spec 01 3.9's taking of runs:
+    /// with light refresh, runs of 1 MiB or more in all are cut into parts
+    /// ending at most 256 KiB past a page line, taken on the helpers a part
+    /// at a time; otherwise one after another. The bytes taken.
+    fn take_runs(&self, runs: Vec<Run>) -> u64 {
+        let bytes = runs.iter().map(|run| run.to - run.from).sum();
+        if bytes >= LONG_TAKE
+            && LIGHT_REFRESH.on()
+            && let Some(copy) = self.myself.upgrade()
+        {
+            let parts: Vec<Run> = runs.into_iter().flat_map(parts_of).collect();
+            super::wide::each(parts.len(), move |index| {
+                if let Some(part) = parts.get(index) {
+                    copy.take(part.from, part.to);
+                }
+            });
+            return bytes;
+        }
+        for run in runs {
+            self.take(run.from, run.to);
+        }
+        bytes
+    }
+
+    /// Whether memory it copies is watched: the write log can answer for
+    /// it, so it takes part in batch questions.
+    pub fn watched(&self) -> bool {
+        !self.unwatched.load(Ordering::Relaxed)
+    }
+
+    /// Whether the write log, held by `reading`, knows that nothing was
+    /// written in title memory `[from, to)` since the copy took it, spec
+    /// 01 3.10: yes for a range outside the copy; no for memory not
+    /// watched or for a range shaders of a submission not done yet may be
+    /// writing; else whether the range is quiet or inside a standing
+    /// query's coverage, every page taken, and none found written after
+    /// its taking or after a whole-range note holding the range.
+    pub fn knows_nothing_new(&self, reading: &ravana_watch::Reading, from: u64, to: u64) -> bool {
+        let from = from.max(self.start);
+        let to = to.min(self.start + self.length);
+        if from >= to {
+            return true;
+        }
+        if self.unwatched.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (low, high) = (from - self.start, to - self.start);
+        if self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|&(start, end)| start < high && low < end)
+        {
+            return false;
+        }
         let first = from / PAGE;
         let last = to.div_ceil(PAGE);
         let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -727,6 +808,6 @@ impl Copy {
             .map(|note| note.stamp)
             .max()
             .unwrap_or(0);
-        ravana_watch::reading().nothing_new(first, last, pages, whole)
+        reading.nothing_new(first, last, pages, whole)
     }
 }

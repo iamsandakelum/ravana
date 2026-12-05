@@ -773,3 +773,92 @@ fn exact_pool_rests_then_serves() {
     assert_eq!(pool.counts(), (0, 0, 0));
     drop(buffer);
 }
+
+/// On the card, spec 01 3.9 step 3: a flush of forty copies' spans goes
+/// over the helpers in chunks, and each copy of memory nothing watches
+/// takes its span whole.
+#[test]
+fn flushes_spread_over_the_helpers() {
+    use crate::list::host::HostList;
+    use crate::list::pending;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (objects, size) = (40_usize, 4096_usize);
+    let title: Vec<u8> = (0..objects * size)
+        .map(|index| u8::try_from(index * 11 % 239).unwrap_or(0))
+        .collect();
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = |index: usize| 0x5150_0100_usize + index;
+    let first = |index: usize| start + (index * size) as u64;
+    for index in 0..objects {
+        register(first(index), size as u64, object(index));
+    }
+    let mut list = HostList::fresh(host).unwrap();
+    for index in 0..objects {
+        assert!(list.find(host, first(index) + 96, 1000).is_some());
+    }
+    assert_eq!(pending::prepare(&[&list]), (40 * 1000, 0));
+    for index in 0..objects {
+        let copy = peek(first(index) + 96, 1000).unwrap();
+        let at = std::ptr::with_exposed_provenance::<u8>(copy.buffer().cpu + 96);
+        let held = unsafe { std::slice::from_raw_parts(at, 1000) };
+        assert_eq!(held, &title[index * size + 96..index * size + 1096]);
+    }
+    drop(list);
+    for index in 0..objects {
+        unregister(first(index), object(index));
+    }
+}
+
+/// On the card, spec 01 3.9's taking of runs: 2 MiB of write-watched
+/// title memory never taken is one stale run, taken in parts on the
+/// helpers, every byte of it; brought up again with nothing written
+/// since, it takes nothing.
+#[test]
+fn long_runs_are_taken_in_parts() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 2 << 20;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1A_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0041_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    let pattern: Vec<u8> = (0..size)
+        .map(|index| u8::try_from(index % 253).unwrap_or(0))
+        .collect();
+    assert!(ravana_sys::safe::write(memory, &pattern));
+    let range = [(memory, memory + size)];
+    let refreshed = |copy: &crate::memory::copy::Copy| {
+        ravana_watch::ask::submission(&range);
+        let taken = copy.refresh(base, length);
+        ravana_watch::ask::end_standing();
+        taken
+    };
+    assert_eq!(refreshed(&copy), length);
+    let at = std::ptr::with_exposed_provenance::<u8>(copy.buffer().cpu);
+    let held = unsafe { std::slice::from_raw_parts(at, size) };
+    assert!(held == pattern.as_slice());
+    assert_eq!(refreshed(&copy), 0);
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
