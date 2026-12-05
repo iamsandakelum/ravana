@@ -1483,6 +1483,10 @@ pub struct Upload {
     /// Whether it is staged in its submission whatever the window has
     /// spent, as work done once, a bake, needs its sources there.
     pub now: bool,
+    /// Whether it is staged in its submission, never left for the window
+    /// nor carried to a later one: a draw's or a title copy's, which reads
+    /// the texture there.
+    pub kept: bool,
 }
 
 /// An upload found due at submission: the staging buffer holding every
@@ -1503,30 +1507,34 @@ pub struct Staged {
 
 /// Asks `list` for an upload of the title texture at `resource` into its
 /// copy, made now if it has none, before the list runs, spec 07 3.8's
-/// request at its plainest: whether it is due is decided at submission,
-/// and when it is, it is recorded in the list's lead-in while the staging
-/// window allows, else in a later submission's. Refused for a buffer, a
-/// texture the card renders or writes, a copy the card wrote, or no copy;
-/// whether it was asked.
+/// request at its plainest, for a draw or a title copy that reads it:
+/// whether it is due is decided at submission, and when it is, it is
+/// recorded in the list's lead-in whatever the staging window has spent,
+/// never carried to a later submission, as the spec records every draw's
+/// uploads in its list's prelude; an upload on its way ahead of the lists
+/// is not waited for. Refused for a buffer, a texture the card renders or
+/// writes, a copy the card wrote, or no copy; whether it was asked.
 ///
 /// # Safety
 ///
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
 pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
-    unsafe { ask(list, resource, (false, false)) }
+    unsafe { ask(list, resource, (false, false, true)) }
 }
 
 /// Asks `list` for an upload as [`ask_upload`] does, for a texture the
 /// pass over textures picked by index made a slot of: a first upload goes
-/// ahead of the lists when it may, `super::ahead`; whether it was asked.
+/// ahead of the lists when it may, `super::ahead`, and else waits for the
+/// staging window, carried to a later submission while it is spent;
+/// whether it was asked.
 ///
 /// # Safety
 ///
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
 pub unsafe fn ask_upload_ahead(list: &mut HostList, resource: usize) -> bool {
-    unsafe { ask(list, resource, (false, true)) }
+    unsafe { ask(list, resource, (false, true, false)) }
 }
 
 /// Asks `list` for an upload as [`ask_upload`] does, staged in the list's
@@ -1538,20 +1546,24 @@ pub unsafe fn ask_upload_ahead(list: &mut HostList, resource: usize) -> bool {
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
 pub unsafe fn ask_upload_now(list: &mut HostList, resource: usize) -> bool {
-    unsafe { ask(list, resource, (true, false)) }
+    unsafe { ask(list, resource, (true, false, false)) }
 }
 
 /// Asks `list` for an upload of the title texture at `resource`, staged
 /// in its own submission whatever the window has spent when `now`, after
-/// one on its way ahead of the lists, else going ahead itself when
-/// `ahead` and it may, as [`ask_upload`], [`ask_upload_now`] and
-/// [`ask_upload_ahead`] say.
+/// one on its way ahead of the lists, or when `kept`, never carried; else
+/// going ahead itself when `ahead` and it may, as [`ask_upload`],
+/// [`ask_upload_now`] and [`ask_upload_ahead`] say.
 ///
 /// # Safety
 ///
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
-unsafe fn ask(list: &mut HostList, resource: usize, (now, ahead): (bool, bool)) -> bool {
+unsafe fn ask(
+    list: &mut HostList,
+    resource: usize,
+    (now, ahead, kept): (bool, bool, bool),
+) -> bool {
     let Some((copy, _)) = (unsafe { copy_of(resource, Ask::Make) }) else {
         return false;
     };
@@ -1568,6 +1580,7 @@ unsafe fn ask(list: &mut HostList, resource: usize, (now, ahead): (bool, bool)) 
         address: state.address(),
         description,
         now,
+        kept,
     };
     if now {
         super::ahead::wait_for(&upload.copy);
