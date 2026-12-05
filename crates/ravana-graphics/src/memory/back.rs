@@ -846,9 +846,13 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
     fetch_and_merge(host, &cut, flying.then_some(behind));
     if WIDE_BACK.on() {
         let changed = changed_wide(&held);
-        for ((copy, from, before), pieces) in held.into_iter().zip(changed) {
-            merge_pieces(&copy, from, &before, &pieces, flying);
-            give_back_snapshot(before);
+        if LAND.on() {
+            merge_snapshots_in_jobs(held, &changed, flying);
+        } else {
+            for ((copy, from, before), pieces) in held.into_iter().zip(changed) {
+                merge_pieces(&copy, from, &before, &pieces, flying);
+                give_back_snapshot(before);
+            }
         }
     } else {
         for (copy, from, before) in held {
@@ -1103,6 +1107,80 @@ fn merge_pieces(copy: &Copy, from: u64, before: &[u8], pieces: &[(u64, u64)], fl
             usize::try_from(low - from).unwrap_or(0)..usize::try_from(high - from).unwrap_or(0);
         merged += high - low;
         copy.merge_snapshot(low, &before[range], flying);
+    }
+    MERGED.fetch_add(merged, Ordering::Relaxed);
+    costs::add(Cost::CopyBack, Duration::ZERO, merged);
+}
+
+/// Merges the pieces `changed` finds of each of `held`'s snapshots, a
+/// copy without a card side, the offset its snapshot starts at and the
+/// snapshot, as [`merge_pieces`] does, in landing jobs on the relay and
+/// its helpers, as the spec lands what it compared on the processor:
+/// cut where 64 KiB blocks of title memory end and ordered by them, the
+/// given order kept within one, so the pieces two copies hold of the
+/// same memory go in in order; the copies left as they are when `flying`.
+/// The snapshots go back for others once all are in.
+fn merge_snapshots_in_jobs(
+    held: Vec<(Arc<Copy>, u64, Vec<u8>)>,
+    changed: &[Vec<(u64, u64)>],
+    flying: bool,
+) {
+    let mut spots: Vec<Spot> = Vec::new();
+    let mut places: Vec<u64> = Vec::new();
+    let mut owners: Vec<usize> = Vec::new();
+    for (owner, ((copy, from, _), pieces)) in held.iter().zip(changed).enumerate() {
+        let start = copy.range().0;
+        for &(low, high) in pieces {
+            spots.push((start, low, high));
+            places.push(low - from);
+            owners.push(owner);
+        }
+    }
+    let parts = landing_order(&spots, &places);
+    let jobs = landing_jobs(&spots, &parts);
+    LAND_JOBS.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+    let shared = Arc::new((held, owners, parts));
+    let work: Vec<super::wide::Job> = jobs
+        .into_iter()
+        .map(|range| {
+            let shared = Arc::clone(&shared);
+            Box::new(move || {
+                let (held, owners, parts) = &*shared;
+                if let Some(parts) = parts.get(range) {
+                    merge_snapshot_parts(held, owners, parts, flying);
+                }
+            }) as super::wide::Job
+        })
+        .collect();
+    super::wide::run_landing(work);
+    if let Ok((held, ..)) = Arc::try_unwrap(shared) {
+        for (_, _, before) in held {
+            give_back_snapshot(before);
+        }
+    }
+}
+
+/// Merges `parts` of the snapshots `held`, whose owners `owners` gives by
+/// part, one job of a landing, counted as copied back by their bytes.
+fn merge_snapshot_parts(
+    held: &[(Arc<Copy>, u64, Vec<u8>)],
+    owners: &[usize],
+    parts: &[LandPart],
+    flying: bool,
+) {
+    let mut merged = 0;
+    for &(spot, from, to, place) in parts {
+        let Some((copy, _, before)) = owners.get(spot).and_then(|&owner| held.get(owner)) else {
+            continue;
+        };
+        let (Ok(place), Ok(length)) = (usize::try_from(place), usize::try_from(to - from)) else {
+            continue;
+        };
+        let Some(bytes) = before.get(place..place + length) else {
+            continue;
+        };
+        merged += to - from;
+        copy.merge_snapshot(from, bytes, flying);
     }
     MERGED.fetch_add(merged, Ordering::Relaxed);
     costs::add(Cost::CopyBack, Duration::ZERO, merged);
