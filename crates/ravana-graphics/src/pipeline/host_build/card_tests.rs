@@ -3,15 +3,16 @@
 //! the second time, and from the file a save writes in a library opened
 //! after it; a library file the driver refuses starts an empty library; a
 //! pipeline whose root signature holds static samplers goes around the
-//! library. A host pipeline's own hash worked out without making it is the
-//! one it is made under. The programs come from the PC's shader compiler;
-//! without one the tests check nothing.
+//! library. Every other pipeline made is kept, however quickly it was
+//! made, and saves keep their intervals, spec 09 3.15.4 and 3.15.5. A host
+//! pipeline's own hash worked out without making it is the one it is made
+//! under. The programs come from the PC's shader compiler; without one the
+//! tests check nothing.
 
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use ravana_programs::dxil::container::Kind;
 use ravana_programs::emit::program::Finished;
@@ -129,9 +130,9 @@ fn hosts() -> Vec<Host> {
         .collect()
 }
 
-/// A library of `host` in `folder` keeping every pipeline.
+/// A library of `host` in `folder`.
 fn library(host: &Host, folder: &std::path::Path) -> Library {
-    Library::open(host.device(), folder, "tests", Duration::ZERO, u64::MAX).unwrap()
+    Library::open(host.device(), folder, "tests").unwrap()
 }
 
 /// A folder of this test's own under the system's temporary folder.
@@ -264,6 +265,71 @@ fn depth_bounds_pipelines_come_from_the_library() {
         let _ = made(&assembly, &host, &kept);
         assert_eq!(counted(&kept), (1, 1, 1));
         drop(kept);
+        let _ = std::fs::remove_dir_all(&place);
+    }
+}
+
+/// Spec 09 3.15.3 to 3.15.5: two pipelines made in well under 100 ms are
+/// both kept; a save goes ahead at its first try and writes nothing again
+/// within its interval however much was added, while the save at a run's
+/// end writes at once and then has nothing left to write; a worker's first
+/// save for busy times only starts its clock; a library opened after loads
+/// both.
+#[test]
+fn every_pipeline_is_kept_and_saves_wait() {
+    let (Some(vertex), Some(pixel)) = (compiled(VERTEX, "vs_6_6"), compiled(PIXEL, "ps_6_6"))
+    else {
+        return;
+    };
+    let state = |format: u32| {
+        let mut state = GraphicsState {
+            target_count: 1,
+            targets: [format, 0, 0, 0, 0, 0, 0, 0],
+            topology: 3,
+            ..GraphicsState::default()
+        };
+        state.depth.DepthEnable = BOOL(0);
+        state
+    };
+    let (first, second) = (state(28), state(10));
+    let stages = || {
+        vec![
+            (
+                intern("vertex", &[0x81; 32]),
+                translation(Kind::Vertex, vertex.clone(), 0),
+            ),
+            (
+                intern("pixel", &[0x82; 32]),
+                translation(Kind::Pixel, pixel.clone(), 0),
+            ),
+        ]
+    };
+    let assembly = |state| Assembly {
+        shape: Shape::Vertex,
+        stages: stages(),
+        state: Some(state),
+    };
+    let hosts = hosts();
+    assert!(!hosts.is_empty());
+    for host in hosts {
+        let place = folder("saves");
+        let kept = library(&host, &place);
+        let _ = made(&assembly(&first), &host, &kept);
+        assert_eq!(counted(&kept), (0, 1, 1));
+        assert!(!kept.save_while_queued());
+        assert!(kept.save(false));
+        let _ = made(&assembly(&second), &host, &kept);
+        assert_eq!(counted(&kept), (0, 2, 2));
+        assert!(!kept.save(false));
+        assert!(!kept.save_while_queued());
+        assert!(kept.save(true));
+        assert!(!kept.save(true));
+        drop(kept);
+        let again = library(&host, &place);
+        let _ = made(&assembly(&first), &host, &again);
+        let _ = made(&assembly(&second), &host, &again);
+        assert_eq!(counted(&again), (2, 0, 0));
+        drop(again);
         let _ = std::fs::remove_dir_all(&place);
     }
 }

@@ -190,13 +190,19 @@ pub fn library() -> Option<&'static Library> {
     library::shared(translation::translator()?.fingerprint())
 }
 
-/// Saves the run's library when it was opened: at most every minute but
-/// when `now`.
+/// Saves the run's library when a pipeline opened it, at most once its
+/// interval but at once when `now`; nothing is opened for it.
 pub fn save(now: bool) {
-    if let Some(library) =
-        translation::translator().and_then(|translator| library::shared(translator.fingerprint()))
-    {
+    if let Some(library) = library::opened() {
         library.save(now);
+    }
+}
+
+/// Saves the run's library from a worker while pipelines are still queued,
+/// when a pipeline opened it, at most once the interval for such saves.
+pub fn save_while_queued() {
+    if let Some(library) = library::opened() {
+        library.save_while_queued();
     }
 }
 

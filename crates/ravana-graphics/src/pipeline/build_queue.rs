@@ -12,15 +12,18 @@
 //! runs once are not lost behind a world's worth of pipelines. General
 //! workers run at the lowest priority, screen workers below normal. A
 //! worker that empties the queue saves the pipeline library and the play
-//! history. Starting the workers on a cold start, when the history's early
-//! list is empty, gives the output the count of records waiting, for the
-//! hold on a first start. A record an earlier run asked for is started at
-//! its creation, and one whose making took a second or more is slow, as
-//! the history says, which learns both from this run. A draw waits for its
-//! pipeline within the frame's wait budget, spec 09 3.8: half a second a
-//! frame for ordinary pipelines, ten seconds for passes over the screen
-//! and three for compute pipelines, whose passes the title often runs
-//! once, each wait reserving what is left of the frame's so other threads
+//! history; one that leaves records queued tries the library's save for
+//! busy times, and the history is written every few seconds besides; both
+//! are saved at the run's end. Starting the workers on a cold start, when
+//! the history's early list is empty, gives the output the count of
+//! records waiting, for the hold on a first start. A record an earlier run
+//! asked for is started at its creation, and one whose making took a
+//! second or more is slow, as the history says, which learns both from
+//! this run. A draw waits for its pipeline within the frame's wait budget,
+//! spec 09 3.8: half a second a frame for ordinary pipelines, ten seconds
+//! for passes over the screen and three for compute pipelines, whose
+//! passes the title often runs once, each wait reserving what is left of
+//! the frame's so other threads
 //! of the frame do not wait as well, and none once waits have held the
 //! frame 20 seconds, under the title's own 30-second watchdog; a draw
 //! whose pipeline is still being made when the budget runs out is dropped
@@ -437,6 +440,7 @@ fn workers() -> usize {
         }
         tracing::info!(target: "pipelines", general, screens, slow = slow.min(64), started, "pipeline workers started");
         crate::output::meter::add_speaker(speak);
+        super::history::keep_written();
         if super::history::cold_start() {
             crate::output::hold::hold_on_first_start(waiting);
         }
@@ -465,19 +469,31 @@ fn work(screens_only: bool, slow_limit: usize) {
     }
 }
 
-/// Publishes `result` as `record`'s, ends its slow build if it was one,
-/// and when the queue drained, tells what was made and saves the library.
+/// Publishes `result` as `record`'s and ends its slow build if it was one;
+/// when the queue drained, tells what was made and saves the library and
+/// the history, else tries the library's save for busy times.
 fn made(record: &Record, result: super::record::Made) {
     record.publish(result);
     MADE.fetch_add(1, Ordering::Relaxed);
-    if let Some(peak) = QUEUE.done(record.slow_taken()) {
-        if peak >= TOLD_PEAK {
-            let library = host_build::library().map(super::library::Library::counts);
-            tracing::info!(target: "pipelines", made = MADE.load(Ordering::Relaxed), ?library, "the pipeline queue drained");
-        }
-        host_build::save(false);
-        super::history::save();
+    let Some(peak) = QUEUE.done(record.slow_taken()) else {
+        host_build::save_while_queued();
+        return;
+    };
+    if peak >= TOLD_PEAK {
+        let library = super::library::opened().map(super::library::Library::counts);
+        tracing::info!(target: "pipelines", made = MADE.load(Ordering::Relaxed), ?library, "the pipeline queue drained");
     }
+    host_build::save(false);
+    super::history::save();
+}
+
+/// Saves the pipeline library and the play history now, whatever their
+/// intervals: the run's last step, so the next start loads the pipelines
+/// this run made and starts those its draws asked for. A library no
+/// pipeline opened is left alone.
+pub fn save_now() {
+    host_build::save(true);
+    super::history::save();
 }
 
 /// Starts making `record` at `priority`: queued for the workers, or made
@@ -511,9 +527,10 @@ fn waiting() -> usize {
 /// Starts `record` at its creation where it should be, spec 09 3.16: a
 /// record making the first scene's inputs as asked for, so it goes to the
 /// screen list; one an earlier run asked for, or any with
-/// `RAVANA_EARLY_ALL=1`, as early.
+/// `RAVANA_EARLY_ALL=1`, as early. One without shaders or left out by
+/// choice is not started.
 pub fn created(record: &Arc<Record>) {
-    if record.left_out().is_some() {
+    if record.left_out().is_some() || record.stages().is_empty() {
         return;
     }
     if record.scene_input() {
