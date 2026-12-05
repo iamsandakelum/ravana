@@ -1,8 +1,8 @@
 //! Spec 09 3.19's fill light, its decisions: its switches read, its
 //! programs known by name, what it gives after each program, the
-//! reflections' layers, where it finds its image and depth and whether
-//! they suit, its passes' groups and constants, and the model of one
-//! bounce of the game's own light.
+//! reflections' layers, the counts of what came after each program, where
+//! it finds its image and depth and whether they suit, its passes' groups
+//! and constants, and the model of one bounce of the game's own light.
 
 use ravana_programs::native::{Binding, ResourceKind, RootKind};
 use windows::Win32::Graphics::Direct3D12::{
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::find::{Shape, depth_32, depth_like, light_place, stencil_plane, suits, twice};
 use super::passes::{GRID_BYTES, Step, TILE_BYTES, constants, steps};
 use super::{
-    Amount, Known, Left, Program, Reflected, Settings, Targets, layer, layer_names, plan,
+    Amount, Known, Left, Program, Reflected, Settings, Targets, counted, layer, layer_names, plan,
     program_among, read_amount, read_creases, read_haze, read_reflected,
 };
 use crate::descriptor::view::TitleView;
@@ -226,6 +226,21 @@ fn reflections_by_layer() {
     assert_eq!(layer_names(0b0011), "opaque, alpha");
     assert_eq!(layer_names(0b1100), "water, other");
     assert_eq!(layer_names(0), "none");
+}
+
+/// Each program has its own place in the counts, and the line of what
+/// came after each tells every program's frames and dispatches followed
+/// and dispatches left, in that order.
+#[test]
+fn counts_each_program() {
+    for (at, program) in Program::ALL.into_iter().enumerate() {
+        assert_eq!(program.index(), at);
+    }
+    let counts = [[64, 64, 0], [64, 64, 1], [63, 126, 0], [0, 0, 5]];
+    assert_eq!(
+        counted(&counts),
+        "Emitted 64, 64, 0; Diffuse 64, 64, 1; Reflections 63, 126, 0; Haze 0, 0, 5"
+    );
 }
 
 /// Images sit at each program's place; a depth is 2D of 32 bits or 24

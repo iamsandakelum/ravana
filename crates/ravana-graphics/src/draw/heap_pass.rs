@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use ravana_core::switches::{Flag, Number, Rule};
 
 use super::backlog::{Backlog, Census, Due, Print, Shadow, Verdict, serve};
-use super::footprints::{Footprints, Rule as Staleness};
+use super::footprints::{Footprints, Levels, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
 use super::{away, notices};
 use crate::descriptor::VIEWS;
@@ -450,6 +450,20 @@ static STATES: LazyLock<Mutex<HashMap<usize, Arc<HeapState>>>> =
 /// Whether the backlogs' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
+/// The slots the texture passes made, the uploads they asked and those
+/// uploads' bytes, since the backlogs' line last spoke.
+static PASSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts a slot a texture pass made, which asked an upload of `bytes`
+/// when they are not 0.
+fn count_made(bytes: u64) {
+    PASSED[0].fetch_add(1, Ordering::Relaxed);
+    if bytes != 0 {
+        PASSED[1].fetch_add(1, Ordering::Relaxed);
+        PASSED[2].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 /// The state of the title view heap `heap`, made at its first asking, the
 /// backlogs' line given to the meter with the first; none for a sampler
 /// heap.
@@ -471,11 +485,20 @@ pub fn state_of(heap: &DescriptorHeap) -> Option<Arc<HeapState>> {
 /// hold together: the slots queued, those due and how many frames the
 /// oldest not uploaded has waited since its write, those waiting for their
 /// memory, those uploaded in part and those uploaded whole and waiting to
-/// be looked at again; nothing while they hold none.
+/// be looked at again; with the slots the texture passes made since the
+/// line before, the uploads they asked and those uploads' MiB; nothing
+/// while the backlogs hold none and the passes made none.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "MiB told to a tenth, far below 2^52"
+)]
 fn speak_backlogs(_frames: u64, long: bool) {
     if !long {
         return;
     }
+    let [made, asked, bytes] = PASSED
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
     let frame = crate::frames_begun();
     let states: Vec<Arc<HeapState>> = STATES
         .lock()
@@ -497,7 +520,7 @@ fn speak_backlogs(_frames: u64, long: bool) {
         all.fingerprinted += census.fingerprinted;
         all.oldest = all.oldest.max(census.oldest);
     }
-    if all.entries == 0 {
+    if all.entries == 0 && made == 0 {
         return;
     }
     tracing::info!(
@@ -508,6 +531,9 @@ fn speak_backlogs(_frames: u64, long: bool) {
         waiting_for_memory = all.waiting,
         in_part = all.partly,
         whole = all.fingerprinted,
+        made,
+        asked,
+        asked_mib = format_args!("{:.1}", bytes as f64 / f64::from(1_u32 << 20)),
         "textures picked by index waiting for the texture pass"
     );
 }
@@ -617,6 +643,44 @@ fn placed_span(view: &TitleView) -> Option<(u64, u64)> {
     Some((start, start.checked_add(bytes)?))
 }
 
+/// What the placed texture view `view`, its texture at `start`, reads,
+/// spec 05 2.13: the first level a 2D view shows, 0 for any other view,
+/// and the end of the memory the level title memory is read from for it
+/// and the smaller ones take; none for a texture without a console layout.
+fn placed_levels(view: &TitleView, start: u64) -> Option<Levels> {
+    let TitleView::Placed { resource, view, .. } = view else {
+        return None;
+    };
+    let first = if view[1] == 4 {
+        view[4].min(crate::resource::levels::MOST_FIRST)
+    } else {
+        0
+    };
+    let texture = crate::resource::formats::layout(&description_of(resource))?;
+    let plane = texture.planes.first()?;
+    let read = crate::resource::levels::read_from(&plane.layout, first);
+    let end = start
+        .checked_add(plane.offset)?
+        .checked_add(plane.layout.bytes_from(read))?;
+    Some(Levels { first, end })
+}
+
+/// The lowest first level the placed views of the texture at `start` in
+/// the view heaps' slots show, spec 05 2.13, the level a copy of it may
+/// start at; none where no noted slot views it.
+pub fn first_viewed(start: u64) -> Option<u32> {
+    let states: Vec<Arc<HeapState>> = STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    states
+        .iter()
+        .filter_map(|state| state.footprints().lowest_level_at(start))
+        .min()
+}
+
 /// The texture object `view` shows: its resource, or the one standing for
 /// the placed texture it views.
 fn texture_object(view: &TitleView) -> Option<usize> {
@@ -685,7 +749,11 @@ pub fn slot_made(
             .unwrap_or_else(PoisonError::into_inner);
         if let Some((start, end)) = span {
             state.mark_spanned(slot, true);
-            footprints.note(slot, start, end, !seen)
+            let outdated = footprints.note(slot, start, end, !seen);
+            if let Some(levels) = view.and_then(|view| placed_levels(view, start)) {
+                footprints.note_levels(slot, levels);
+            }
+            outdated
         } else {
             footprints.forget(slot);
             state.mark_spanned(slot, false);
@@ -1072,6 +1140,7 @@ pub unsafe fn texture_pass(
         };
         served.bytes += bytes;
         SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        count_made(bytes);
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }
     state

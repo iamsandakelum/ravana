@@ -35,7 +35,9 @@
 //! `RAVANA_AMBIENT_ONCE=1` keeps the fill light's own light, sent back by
 //! the surfaces it lit, out of the next estimate, and
 //! `RAVANA_AMBIENT_SPECULAR_ALPHA=0` leaves the alpha layer's reflections
-//! as the title made them.
+//! as the title made them. Every ten seconds a line tells, for each of the
+//! four programs, the frames and dispatches the fill light ran after and
+//! the dispatches it left as the title made them.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -107,8 +109,22 @@ static UNFOUND_TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The most reflections' programs whose views are told.
 const UNFOUND_TOLD_MOST: usize = 16;
 
-/// The seconds between the reflections' tally lines.
+/// The seconds between the reflections' tally lines, and between the
+/// lines of what came after each program.
 const TALLY_SECONDS: f32 = 10.0;
+
+/// Since the last line of what came after each program, a program each in
+/// [`Program::ALL`]'s order: the dispatches the fill light ran after, the
+/// frames it ran in, and the dispatches it left as the title made them.
+static COUNTS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+
+/// The frame the fill light last ran after each program in, in
+/// [`Program::ALL`]'s order.
+static LAST_FRAMES: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
+
+/// When the last line of what came after each program was told, with the
+/// frames begun then; none before the first count.
+static COUNTS_TOLD: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
 
 /// A title program the fill light follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +139,22 @@ pub enum Program {
     /// The miss program of the reflection rays, not the volumetric or the
     /// screen probes' one.
     Reflections,
+}
+
+impl Program {
+    /// Every program, in the order the line of what came after each tells
+    /// them.
+    pub const ALL: [Self; 4] = [Self::Emitted, Self::Diffuse, Self::Reflections, Self::Haze];
+
+    /// Its place in [`Program::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Emitted => 0,
+            Self::Diffuse => 1,
+            Self::Reflections => 2,
+            Self::Haze => 3,
+        }
+    }
 }
 
 /// The names the fill light knows its programs by.
@@ -430,6 +462,7 @@ pub(crate) fn after_dispatch(
         return;
     }
     if heaps[0] == 0 {
+        count(program, false);
         return;
     }
     let view_heap = unsafe { find::title_heap(heaps[0]) };
@@ -447,6 +480,7 @@ pub(crate) fn after_dispatch(
         return;
     }
     let Some(passes) = passes::shared(host) else {
+        count(program, false);
         return;
     };
     let (share, even) = match plan(program, settings, SAMPLED.load(Ordering::Relaxed)) {
@@ -461,6 +495,9 @@ pub(crate) fn after_dispatch(
         unfound(program, &tables, &made.name, settings);
         return;
     };
+    if FOLLOWED.fetch_add(1, Ordering::Relaxed) < FOLLOWED_TOLD {
+        tracing::info!(target: "d3d12", ?program, size = ?targets.size, share, even, image = ?image.place, depth = ?depth.place, depth_size = ?targets.depth_size, depth_format = depth.shape.format, "the fill light follows a program of the title's");
+    }
     follow(pc.list(), passes, program, &targets, (share, even));
     if program == Program::Reflections {
         tally(Outcome::Ran(rays), settings);
@@ -468,8 +505,8 @@ pub(crate) fn after_dispatch(
 }
 
 /// Records on `list` the passes after `program` over `targets`, giving
-/// `share` of the estimate or an `even` level, the first five told; after
-/// the keeper, a frame's light is sampled.
+/// `share` of the estimate or an `even` level, counted; after the keeper,
+/// a frame's light is sampled.
 fn follow(
     list: &ID3D12GraphicsCommandList,
     passes: &passes::Passes,
@@ -477,37 +514,36 @@ fn follow(
     targets: &Targets,
     (share, even): (f32, f32),
 ) {
-    if FOLLOWED.fetch_add(1, Ordering::Relaxed) < FOLLOWED_TOLD {
-        tracing::info!(target: "d3d12", ?program, size = ?targets.size, share, even, "the fill light follows a program of the title's");
-    }
     let constants = passes::constants((share, even), targets, settings());
     let steps = passes::steps(program, targets, even > 0.0);
     passes::record(list, passes, targets, &constants, &steps);
+    count(program, true);
     if program == Program::Emitted {
         SAMPLED.store(true, Ordering::Relaxed);
     }
 }
 
-/// Counts a reflections' dispatch left as it is for want of a frame's
-/// light or of what the passes need.
+/// Counts a dispatch left as it is for want of a frame's light or of what
+/// the passes need, a reflections' one in their tally too.
 fn early(program: Program, settings: &Settings) {
+    count(program, false);
     if program == Program::Reflections {
         tally(Outcome::Early, settings);
     }
 }
 
 /// Says once that a program's tables held no image or depth the passes
-/// take, counts a reflections' dispatch left as it is, and for the first
+/// take, counts the dispatch left as it is, and for the first
 /// [`UNFOUND_TOLD_MOST`] reflections' programs met so tells the views
 /// their tables hold.
 fn unfound(program: Program, tables: &find::Tables<'_>, name: &str, settings: &Settings) {
     if !UNFOUND_SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(target: "d3d12", ?program, "the fill light leaves a program as it is: its tables hold no image or depth it takes");
     }
+    early(program, settings);
     if program != Program::Reflections {
         return;
     }
-    tally(Outcome::Early, settings);
     let mut told = UNFOUND_TOLD.lock().unwrap_or_else(PoisonError::into_inner);
     if told.len() < UNFOUND_TOLD_MOST && !told.iter().any(|seen| seen == name) {
         told.push(name.to_owned());
@@ -621,6 +657,59 @@ fn tally(outcome: Outcome, settings: &Settings) {
         counts.water.swap(0, Ordering::Relaxed),
         counts.early.swap(0, Ordering::Relaxed),
     );
+}
+
+/// Counts a dispatch of `program` the fill light ran after, when
+/// `followed`, else one it left as the title made it; once ten seconds
+/// have passed since the first count or the last line, an info line tells
+/// each program's frames and dispatches the fill light ran after and the
+/// dispatches it left, beside the frames begun, so a run shows whether
+/// each is followed every frame.
+fn count(program: Program, followed: bool) {
+    let kept = &COUNTS[program.index()];
+    let frame = crate::frames_begun();
+    if followed {
+        kept[0].fetch_add(1, Ordering::Relaxed);
+        if LAST_FRAMES[program.index()].swap(frame, Ordering::Relaxed) != frame {
+            kept[1].fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        kept[2].fetch_add(1, Ordering::Relaxed);
+    }
+    let now = Instant::now();
+    let mut told = COUNTS_TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((since, from)) = *told else {
+        *told = Some((now, frame));
+        return;
+    };
+    let seconds = now.duration_since(since).as_secs_f32();
+    if seconds < TALLY_SECONDS {
+        return;
+    }
+    *told = Some((now, frame));
+    drop(told);
+    let counts = Program::ALL.map(|each| {
+        let kept = &COUNTS[each.index()];
+        [1, 0, 2].map(|which: usize| kept[which].swap(0, Ordering::Relaxed))
+    });
+    tracing::info!(
+        target: "d3d12",
+        "the fill light in {seconds:.0} s of {} frames, each program's frames and dispatches it ran after and dispatches it left as the title made them: {}",
+        frame.saturating_sub(from),
+        counted(&counts),
+    );
+}
+
+/// Each program's counts `counts`, in [`Program::ALL`]'s order: the frames
+/// and dispatches the fill light ran after and the dispatches it left, as
+/// the line of what came after each program tells them.
+pub fn counted(counts: &[[u64; 3]; 4]) -> String {
+    Program::ALL
+        .iter()
+        .zip(counts)
+        .map(|(program, [frames, ran, left])| format!("{program:?} {frames}, {ran}, {left}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[cfg(test)]
