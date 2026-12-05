@@ -103,7 +103,7 @@ pub fn free_run(taken: u64, count: u32) -> Option<u32> {
     (0..=64 - count).find(|&first| taken & (run << first) == 0)
 }
 
-/// Keeps [`ROOM`] bytes for arenas between 4 GiB and 2^37, as high as
+/// Keeps `ROOM` bytes for arenas between 4 GiB and 2^37, as high as
 /// they fit short of the last block, reserved and write-watched before
 /// anything else of the process's can take that range; once.
 pub fn keep_room() {

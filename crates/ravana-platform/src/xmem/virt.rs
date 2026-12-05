@@ -192,6 +192,9 @@ pub unsafe extern "system" fn virtual_alloc(
     };
     let placeholder = kind & PAGE_SIZE_BITS == PAGE_SIZE_BITS && kind & MEM_COMMIT == 0;
     if placeholder && kind & MEM_REPLACE_PLACEHOLDER != 0 {
+        if protect & WRITE_COMBINED != 0 {
+            notices::write_combined(base, size);
+        }
         return std::ptr::with_exposed_provenance_mut(base);
     }
     let reserves_placeholder = placeholder || kind & MEM_RESERVE_PLACEHOLDER != 0;

@@ -93,6 +93,28 @@ impl Bits {
             .is_some_and(|(word, mask)| word.fetch_and(!mask, Ordering::SeqCst) & mask != 0)
     }
 
+    /// The bits of blocks `[64 word, 64 word + 64)`, a bit each: none set
+    /// where the piece was never made.
+    pub(crate) fn word_of(&self, word: u64) -> u64 {
+        self.word(word * 64)
+            .map_or(0, |(bits, _)| bits.load(Ordering::SeqCst))
+    }
+
+    /// Sets the bits `mask` of blocks `[64 word, 64 word + 64)`, the piece
+    /// made when missing.
+    pub(crate) fn set_in_word(&self, word: u64, mask: u64) {
+        if let Some((bits, _)) = self.word_made(word * 64) {
+            bits.fetch_or(mask, Ordering::SeqCst);
+        }
+    }
+
+    /// Clears the bits `mask` of blocks `[64 word, 64 word + 64)`.
+    pub(crate) fn clear_in_word(&self, word: u64, mask: u64) {
+        if let Some((bits, _)) = self.word(word * 64) {
+            bits.fetch_and(!mask, Ordering::SeqCst);
+        }
+    }
+
     /// Whether every bit of blocks `[first, last)` is set: never for an
     /// empty range or one outside the address space.
     pub(crate) fn all_set(&self, first: u64, last: u64) -> bool {

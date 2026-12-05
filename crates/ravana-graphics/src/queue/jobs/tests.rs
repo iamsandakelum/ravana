@@ -6,7 +6,7 @@ use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::core::Interface;
 
 use super::{FenceHold, LineJob, LineWork, UNDONE, Work};
@@ -33,23 +33,15 @@ fn empty_run(host: &Host, count: usize) -> Run {
     }
 }
 
-/// A fence the host's queue waits on, signalled when dropped so the queue
-/// runs on whatever the test finds.
-struct Unblock(ID3D12Fence);
-
-impl Drop for Unblock {
-    /// Signals the fence to 1, which the queue waits for.
-    fn drop(&mut self) {
-        let _ = unsafe { self.0.Signal(1) };
-    }
-}
-
 /// On the card with flights on for this thread: a queue's submission of
 /// two lists takes along its signal, a wait for the fence at the value
 /// that signal sets, and its next submission, which begins third in the
 /// joined order; it takes nothing of another queue, and no part past the
-/// most. Done while the card is held, the fence keeps its value until the
-/// joined parts have landed, then takes the signal's.
+/// most. Done while the relay is held from landing, the fence keeps its
+/// value until the joined parts have landed, then takes the signal's. The
+/// card itself is never held: other tests' work on the host's queue, with
+/// the queue's lock taken while they wait for the card, would stop this
+/// one's sending.
 #[test]
 fn a_submission_takes_along_what_follows_it() {
     let _turn = crate::tests::host::CARD
@@ -90,14 +82,11 @@ fn a_submission_takes_along_what_follows_it() {
         _ => Vec::new(),
     };
     let past_most = job.work.takes(&Work::Run(empty_run(host, 1)), (2, 48));
-    let blocker: ID3D12Fence =
-        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-    unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
-    let unblock = Unblock(blocker);
+    flights::hold_relay(true);
     UNDONE.fetch_add(2, Ordering::AcqRel);
     job.run(false);
     let while_held = held.value();
-    drop(unblock);
+    flights::hold_relay(false);
     flights::drain();
     flights::force(false);
     let landed = held.value();
