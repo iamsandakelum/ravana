@@ -43,11 +43,11 @@ static TAKEN: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 /// frame.
 static CALLS: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
-/// Copies kept so far, a frame's at most [`MOST`].
+/// Copies the frame being built kept so far, at most [`MOST`].
 static KEPT: AtomicU64 = AtomicU64::new(0);
 
-/// The most copies all watched calls keep.
-const MOST: u64 = 1024;
+/// The most copies the watched calls of one frame keep.
+const MOST: u64 = 4096;
 
 thread_local! {
     /// The copies the call being bound on this thread named, while it is
@@ -104,6 +104,7 @@ pub fn watched(pipeline: &Pipeline) -> Option<Watch> {
         let mut calls = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
         if calls.1 != frame {
             *calls = (0, frame);
+            KEPT.store(0, Ordering::Relaxed);
         }
         calls.0 += 1;
         calls.0
