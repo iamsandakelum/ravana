@@ -1925,6 +1925,19 @@ pub fn note_ahead(copy: &PcTexture, (stamp, digest): (u64, u64)) {
     copy.uploads.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Notes `copy` filled on the card from the texture whose memory it lies
+/// in, by a list that copies that texture into it: views show it from
+/// then on, as they show a copy an upload filled.
+pub fn note_filled_on_card(copy: &PcTexture) {
+    if copy
+        .taken
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        copy.uploads.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// `RAVANA_UPLOAD_STAGE_MB`: the bytes uploads may stage in a window, in
 /// MiB.
 static STAGE_MB: ravana_core::switches::Number =
