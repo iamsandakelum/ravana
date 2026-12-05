@@ -8,7 +8,7 @@
 //! `frame-<process>-<frame>-t<order>-f<format>-<width>x<height>.png`,
 //! floats scaled by the largest value they hold and depth by its range,
 //! so a pass whose output went wrong shows in what it wrote; a line names
-//! each with the state the list first wanted it in. Copying many textures
+//! each with the state and the list it was first wanted in. Copying many textures
 //! back stalls the frame it keeps.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,9 +32,9 @@ const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
 /// The most textures one kept frame keeps.
 const MOST: usize = 256;
 
-/// A texture a kept frame wrote: the frame, the copy and the state it was
-/// first wanted in.
-type Noted = (u64, Arc<PcTexture>, u32);
+/// A texture a kept frame wrote: the frame, the copy, the state it was
+/// first wanted in and the number of the list that first wanted it so.
+type Noted = (u64, Arc<PcTexture>, u32, u64);
 
 /// The textures noted for kept frames not presented yet.
 static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
@@ -45,10 +45,10 @@ fn noting(frame: u64) -> bool {
     TARGETS.on() && super::wanted(frame)
 }
 
-/// Notes `copy`, which a list wants in `state`, when that state writes it
-/// and the frame being built is one kept: once a frame, in the order first
-/// written, at most 256 a frame.
-pub fn note(copy: &Arc<PcTexture>, state: u32) {
+/// Notes `copy`, which list number `list` wants in `state`, when that
+/// state writes it and the frame being built is one kept: once a frame, in
+/// the order first written, at most 256 a frame.
+pub fn note(copy: &Arc<PcTexture>, state: u32, list: u64) {
     if state & WRITES == 0 {
         return;
     }
@@ -59,10 +59,10 @@ pub fn note(copy: &Arc<PcTexture>, state: u32) {
     let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
     let known = noted
         .iter()
-        .any(|(at, held, _)| *at == frame && Arc::ptr_eq(held, copy));
-    let count = noted.iter().filter(|(at, _, _)| *at == frame).count();
+        .any(|(at, held, _, _)| *at == frame && Arc::ptr_eq(held, copy));
+    let count = noted.iter().filter(|(at, _, _, _)| *at == frame).count();
     if !known && count < MOST {
-        noted.push((frame, Arc::clone(copy), state));
+        noted.push((frame, Arc::clone(copy), state, list));
     }
 }
 
@@ -74,12 +74,14 @@ pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u
     let taken: Vec<Noted> = {
         let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
         let (now, later): (Vec<Noted>, Vec<Noted>) =
-            noted.drain(..).partition(|(at, _, _)| *at <= number);
+            noted.drain(..).partition(|(at, _, _, _)| *at <= number);
         *noted = later;
-        now.into_iter().filter(|(at, _, _)| *at == number).collect()
+        now.into_iter()
+            .filter(|(at, _, _, _)| *at == number)
+            .collect()
     };
     let mut copies = Vec::with_capacity(taken.len());
-    for (order, (_, copy, first)) in taken.iter().enumerate() {
+    for (order, (_, copy, first, writer)) in taken.iter().enumerate() {
         let state = D3D12_RESOURCE_STATES(copy.state().cast_signed());
         let format = copy.format();
         let Some(mut made) = Copy::record(device, list, (copy.texture(), state), format, false)
@@ -91,7 +93,7 @@ pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u
             "t{order:03}-f{format}-{}x{}",
             shape.Width, shape.Height
         ));
-        tracing::info!(target: "host", frame = number, order, format, width = shape.Width, height = shape.Height, first_state = format_args!("{first:#x}"), "a texture the kept frame drew");
+        tracing::info!(target: "host", frame = number, order, format, width = shape.Width, height = shape.Height, first_state = format_args!("{first:#x}"), list = writer, "a texture the kept frame drew");
         copies.push(made);
     }
     copies

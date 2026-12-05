@@ -295,7 +295,7 @@ impl HostList {
     /// the state the list left it in, when that differs. A copy wanted to
     /// be written in a frame kept with its textures is noted for that.
     pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
-        crate::output::capture::targets::note(copy, wanted);
+        crate::output::capture::targets::note(copy, wanted, self.number);
         let wanted = copy.legal(wanted);
         self.keep_in_step(copy, wanted);
         self.want_plain(copy, wanted);
