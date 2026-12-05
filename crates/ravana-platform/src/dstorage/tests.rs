@@ -628,6 +628,34 @@ fn staging_bounds_buffered_reads() {
     assert_eq!(state.pick().unwrap().staging, 500);
 }
 
+/// A read writes its destination's range from its enqueue until it
+/// finishes, not yet submitted, waiting or running; a read into pages
+/// writes no range.
+#[test]
+fn reads_write_their_destination_until_done() {
+    let mut state = State::new();
+    let lane = state.open(64, 0);
+    let mut out = Vec::new();
+    let pages = Request {
+        destination: std::ptr::without_provenance_mut(0x10_0000),
+        ..job_request(PAGE_DESTINATION, 4096, 0x1_0000)
+    };
+    for request in [job_request(0, 4096, 0x2000), pages] {
+        state
+            .add(lane, Command::Read(request, 0), &mut out)
+            .unwrap();
+    }
+    assert!(state.writes(0x2000, 0x1000));
+    assert!(!state.writes(0x3000, 0x1000));
+    assert!(!state.writes(0x10_0000, 0x1000));
+    state.submit(lane, &mut out);
+    assert!(state.writes(0xFFF, 2));
+    let first = state.pick().unwrap();
+    assert!(state.writes(0x1000, 1));
+    state.finish(&first, Ok(()), &mut out);
+    assert!(!state.writes(0x1000, 0x2000));
+}
+
 /// Case 8.10.12: statuses wait for every read before them, however the
 /// reads finish, and take the first failure before them.
 #[test]
