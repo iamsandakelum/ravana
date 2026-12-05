@@ -46,6 +46,11 @@ const WAYS: usize = 8;
 /// The executions clamped each way so far, in the order of [`How::index`].
 static COUNTS: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
 
+/// The budget's words the lists' runs left since the last line: the most
+/// mesh groups one record asked, the mesh groups asked, the records run
+/// empty for want of budget, and the largest cost of those, 0 under 2^22.
+static BUDGET_WORDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 impl How {
     /// Its place among the counts.
     const fn index(self) -> usize {
@@ -67,6 +72,47 @@ pub fn count(how: How) {
     static SPEAKER: Once = Once::new();
     SPEAKER.call_once(|| crate::output::meter::add_speaker(speak));
     COUNTS[how.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Takes the budget's words a list's last run left, read at its
+/// submission: spent, the most mesh groups one record asked, the mesh
+/// groups asked, the records run empty for want of budget and the largest
+/// cost of those; the line's speaker added at the first.
+pub fn budget(words: [u32; 5]) {
+    static SPEAKER: Once = Once::new();
+    SPEAKER.call_once(|| crate::output::meter::add_speaker(speak_budget));
+    let [_, largest, asked, refused, biggest] = words.map(u64::from);
+    BUDGET_WORDS[0].fetch_max(largest, Ordering::Relaxed);
+    BUDGET_WORDS[1].fetch_add(asked, Ordering::Relaxed);
+    BUDGET_WORDS[2].fetch_add(refused, Ordering::Relaxed);
+    BUDGET_WORDS[3].fetch_max(biggest, Ordering::Relaxed);
+}
+
+/// Says after the frame line, for a second of `frames` frames, the most
+/// mesh groups one record asked, the mesh groups asked a frame, the
+/// records a frame run empty for want of their list's budget of 2^27 and
+/// the largest cost of those, 0 under 2^22; nothing for a second without
+/// frames.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "groups and records in a second are far below 2^52"
+)]
+fn speak_budget(frames: u64, _long: bool) {
+    if frames == 0 {
+        return;
+    }
+    let [largest, asked, refused, biggest] =
+        std::array::from_fn(|index| BUDGET_WORDS[index].swap(0, Ordering::Relaxed));
+    let asked = asked as f64 / frames as f64;
+    let refused = refused as f64 / frames as f64;
+    tracing::info!(
+        target: "d3d12",
+        mesh_largest = largest,
+        mesh_groups = format_args!("{asked:.0}"),
+        refused = format_args!("{refused:.2}"),
+        largest_cost = biggest,
+        "indirect records run empty for want of their list's budget of 2^27, a frame"
+    );
 }
 
 /// The executions clamped each way so far, in the order of [`How::index`].

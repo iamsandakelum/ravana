@@ -486,19 +486,19 @@ fn executes_from_the_scratch_alone() {
 /// or a pipeline sync, closes it once a dispatch came, so the next
 /// execution opens a pass of its own at the first place; an indirect draw
 /// joins while no dispatch came since the pass opened, and closes it
-/// otherwise. On the first host alone, as the pass's program is the
-/// process's own, made on the first device that asks for it.
+/// otherwise. On the process's own host alone, as the pass's program is
+/// the process's, made on the first device that asks for it.
 #[test]
 fn keeps_a_pass_open_past_dispatches_until_a_wait() {
-    if let Some((host, _)) = hosts().into_iter().next() {
-        let source = buffer(&host, Kind::Upload, 256, 0, &[1; 64]);
-        let list = HostList::make(&host).unwrap();
+    if let Some(host) = crate::host::host() {
+        let source = buffer(host, Kind::Upload, 256, 0, &[1; 64]);
+        let list = HostList::make(host).unwrap();
         let mut indirect = ListIndirect::default();
         let mut scratch = Scratch::default();
         let mut place = |indirect: &mut ListIndirect, offset: u64, kind: u32| {
             indirect
                 .batched(
-                    &host,
+                    host,
                     list.list(),
                     &mut scratch,
                     (source.gpu, offset, kind, 0),
