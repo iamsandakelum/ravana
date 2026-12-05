@@ -209,6 +209,57 @@ fn passes_bring_queued_textures_up() {
     drop(memory);
 }
 
+/// On the card, as the reference makes a draw's copies whatever the room:
+/// with no room on the card or in the PC's memory, the early pass holds a
+/// queued texture slot back and makes no copy, while a draw asking for
+/// the slot makes the texture's copy on the card and the slot holds it at
+/// once rather than the null.
+#[test]
+fn draws_take_copies_the_pass_holds_back() {
+    use crate::descriptor::pc::rebuild_slot;
+    use crate::resource::room::{has_room, pc_has_room, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let rows = pattern(29);
+    let (memory, texture) = title_texture(&rows);
+    let (made, views) = heap(0, 32, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let title = unsafe { Object::<DescriptorHeap>::state(views) };
+    let Some(card) = title.card_side() else {
+        panic!("no card side of a view heap");
+    };
+    let handle = title.handle(7).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), handle) };
+    let view = unsafe { view_at(handle) };
+    slot_made(title, 7, view.as_ref(), false);
+    let full = (100_u64 << 30, 1_u64 << 30);
+    read(full, full, false);
+    assert!(!has_room() && !pc_has_room());
+    let mut list = HostList::fresh(host).unwrap();
+    let early = unsafe { early_pass(host, &mut list, views.expose_provenance(), 12) };
+    assert!(early.ran && early.bytes == 0);
+    assert!(!card.shows(7));
+    assert!(unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.is_none());
+    rebuild_slot(host, &card, title, 7, true);
+    let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
+    assert!(!copy.in_pc());
+    assert!(card.shows(7));
+    assert_eq!(
+        card.holding(|held| std::sync::Arc::ptr_eq(held, &copy)),
+        [7]
+    );
+    read((0, 0), (0, 0), false);
+    drop((copy, list));
+    forget_heap(title);
+    assert_eq!((release(views), release(texture)), (0, 0));
+    drop(memory);
+}
+
 /// A 64 by 32 texture object in 8-bit RGBA with `flags` at `address`.
 fn texture_at(address: u64, flags: u32) -> *mut c_void {
     let description = ResourceDescription {
