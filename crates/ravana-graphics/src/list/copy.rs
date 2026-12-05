@@ -14,14 +14,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+    D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::host::HostList;
 use super::object::{List, ListState};
 use crate::object::Object;
-use crate::resource::copies::{self, Ask, DEPTH_BEHIND, PcTexture};
+use crate::resource::copies::{self, Ask, PcTexture};
 use crate::resource::formats::{ResourceDescription, element, family};
 use crate::resource::objects::{buffer_memory_at, description_at};
 
@@ -60,8 +63,15 @@ static UNCOPIED_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether a copy between texels of different sizes was said.
 static SIZES_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Whether a copy between a texture and a buffer was said.
+/// Whether a copy between a texture and a buffer the host cannot place
+/// was said.
 static FOOTPRINT_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The alignment the host asks of a placed footprint's offset.
+const PLACEMENT: u64 = 512;
+
+/// The alignment the host asks of a placed footprint's row pitch.
+const PITCH: u32 = 256;
 
 /// Copies of a texture onto itself.
 static SELF_COPIES: AtomicU64 = AtomicU64::new(0);
@@ -300,30 +310,15 @@ fn pc_subresource(at: &Location, copy: &PcTexture) -> Option<u32> {
     host_index(index, levels(&description), copy.base())
 }
 
-/// Where a copy reads subresource `index` of the copy `from`: the twin of
-/// its depth plane, at the same index, when `from` is a depth copy with a
-/// stencil plane whose twins this list wrote since it was last given them
-/// and the index lies in its depth plane, as the pass draws that plane
-/// only when the list closes; else `from` itself.
-fn plane_source(from: Arc<PcTexture>, index: u32) -> (Arc<PcTexture>, u32) {
-    let Some(plane) = from.plane().cloned() else {
-        return (from, index);
-    };
-    let shape = unsafe { from.texture().GetDesc() };
-    let planes = u32::from(shape.MipLevels) * u32::from(shape.DepthOrArraySize);
-    if from.behind() & DEPTH_BEHIND != 0 && index < planes {
-        (plane, index)
-    } else {
-        (from, index)
-    }
-}
-
 /// `CopyTextureRegion(destination, x, y, z, source, region)`, list slot
 /// 16: between two texture subresources on the card, at the title's
 /// corner and box, between their PC copies, a plane of a depth-stencil
-/// copy and a colour copy of its texels plane by plane, a depth plane its
-/// twin is ahead of read from the twin; a side that is a placed footprint
-/// is not done yet, said once.
+/// copy and a colour copy of its texels plane by plane, a depth copy
+/// whose twins this list wrote given them first; between a subresource
+/// and a placed
+/// footprint of a title buffer through the buffer's copy on the card, as
+/// [`footprint_copy`] says, a footprint the host cannot place dropped, said
+/// once.
 ///
 /// # Safety
 ///
@@ -347,8 +342,10 @@ pub unsafe extern "system" fn copy_texture_region(
             return;
         };
         if to_at.kind != 0 || from_at.kind != 0 {
-            if !FOOTPRINT_SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(target: "d3d12", "a copy between a texture and a buffer is not done yet");
+            if !footprint_copy(host, (&to_at, &from_at), (x, y, z), region.as_ref())
+                && !FOOTPRINT_SAID.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(target: "d3d12", to = to_at.kind, from = from_at.kind, "a copy between a texture and a buffer the host cannot place is dropped");
             }
             return;
         }
@@ -364,7 +361,6 @@ pub unsafe extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let (from, from_sub) = plane_source(from, from_sub);
         copy_textures(host, (&to, &from), pair, true, |host| {
             let (target, origin) = (
                 subresource(to.texture(), to_sub),
@@ -378,6 +374,132 @@ pub unsafe extern "system" fn copy_texture_region(
         });
     };
     unsafe { recording(this, record) };
+}
+
+/// The bytes of title memory the placed footprint at `at` covers from its
+/// offset: its rows of blocks, each a row pitch apart, over its depth, the
+/// last row as long as its blocks; none for a format of unknown size or a
+/// footprint of no texels.
+fn footprint_bytes(at: &Location) -> Option<u64> {
+    let [format, width, height, depth, pitch] = at.footprint;
+    let (bytes, side) = element(crate::resource::formats::pc_format(format))?;
+    let side = u32::try_from(side).ok()?.max(1);
+    let (columns, rows) = (width.div_ceil(side), height.div_ceil(side));
+    if columns == 0 || rows == 0 || depth == 0 {
+        return None;
+    }
+    let row = u64::from(columns).checked_mul(bytes)?;
+    let rows_in_all = u64::from(rows).checked_mul(u64::from(depth))?;
+    u64::from(pitch)
+        .checked_mul(rows_in_all - 1)?
+        .checked_add(row)
+}
+
+/// A copy between a texture subresource and a placed footprint of a
+/// title buffer, recorded into `host`, spec 06's copies at their plainest:
+/// the footprint taken in the card's copy of the buffer's title memory,
+/// whose bytes there are brought up to date first; a footprint read into
+/// the texture's copy, which is marked written by the card, or the texture
+/// written into the footprint, those bytes declared written by the list so
+/// that they come back to title memory once it has run. False, recording
+/// nothing, for two footprints or two subresources, a footprint outside
+/// its buffer, of a format of unknown size, off the host's 512-byte
+/// placement or 256-byte row pitch, or a side without a copy.
+fn footprint_copy(
+    host: &mut HostList,
+    (to_at, from_at): (&Location, &Location),
+    (x, y, z): (u32, u32, u32),
+    region: Option<&D3D12_BOX>,
+) -> bool {
+    let into_texture = match (to_at.kind, from_at.kind) {
+        (0, 1) => true,
+        (1, 0) => false,
+        _ => return false,
+    };
+    let (texture_at, rows_at) = if into_texture {
+        (to_at, from_at)
+    } else {
+        (from_at, to_at)
+    };
+    let Some(running) = crate::host::made() else {
+        return false;
+    };
+    let Some((memory, width)) = (unsafe { buffer_memory_at(rows_at.resource) }) else {
+        return false;
+    };
+    let Some(bytes) = footprint_bytes(rows_at) else {
+        return false;
+    };
+    let start = memory.saturating_add(rows_at.first);
+    if rows_at.first.saturating_add(bytes) > width || rows_at.footprint[4] % PITCH != 0 {
+        return false;
+    }
+    let Some(memory_copy) = crate::memory::table::find(running, start, bytes) else {
+        return false;
+    };
+    let offset = start.saturating_sub(memory_copy.range().0);
+    if offset % PLACEMENT != 0 {
+        return false;
+    }
+    let object = std::ptr::with_exposed_provenance_mut::<c_void>(texture_at.resource);
+    let Some((texture, _)) = (unsafe { copies::copy_of(object.addr(), Ask::Make) }) else {
+        return false;
+    };
+    let Some(index) = pc_subresource(texture_at, &texture) else {
+        return false;
+    };
+    host.refresh(&memory_copy, start, bytes);
+    if into_texture {
+        let _ = unsafe { copies::ask_upload(host, object.addr()) };
+        texture.mark_written();
+        host.want(&texture, COPY_DEST);
+    } else {
+        let _ = unsafe { copies::ask_upload(host, object.addr()) };
+        host.want(&texture, COPY_SOURCE);
+    }
+    let [_, width, height, depth, pitch] = rows_at.footprint;
+    let placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: offset,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT(texture.format().cast_signed()),
+            Width: width,
+            Height: height,
+            Depth: depth,
+            RowPitch: pitch,
+        },
+    };
+    let rows = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(memory_copy.shader_buffer().resource.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: placed,
+        },
+    };
+    let level = subresource(texture.texture(), index);
+    let (target, origin) = if into_texture {
+        (&level, &rows)
+    } else {
+        (&rows, &level)
+    };
+    let commands = host.list();
+    super::barrier::everything(running.device(), commands);
+    let boxed = region.map(std::ptr::from_ref);
+    unsafe {
+        commands.CopyTextureRegion(
+            std::ptr::from_ref(target),
+            x,
+            y,
+            z,
+            std::ptr::from_ref(origin),
+            boxed,
+        );
+    }
+    super::barrier::everything(running.device(), commands);
+    drop(ManuallyDrop::into_inner(rows.pResource));
+    if !into_texture {
+        host.declare_written(&memory_copy, start, bytes);
+    }
+    true
 }
 
 /// `CopyTextureRegionX(destination, x, y, z, source, region, flags)`, list

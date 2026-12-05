@@ -121,7 +121,8 @@ pub struct PcTexture {
     /// a depth format with a stencil plane, that plane's 8-bit twin.
     twin: Option<Arc<PcTexture>>,
     /// For a depth format with a stencil plane, the twin of its depth
-    /// plane, which a pass draws into the plane.
+    /// plane: a 32-bit float plane and its twin are copied into each
+    /// other, a pass draws the twin into a 24-bit plane.
     plane: Option<Arc<PcTexture>>,
     /// For a depth format with a stencil plane, the buffer its stencil
     /// plane and twin are copied through, as the host copies between a
@@ -130,8 +131,8 @@ pub struct PcTexture {
     through: Option<Buffer>,
     /// A twin's depth copy.
     of: OnceLock<Weak<PcTexture>>,
-    /// A depth copy's sides behind the other: [`DEPTH_BEHIND`] and
-    /// [`TWIN_BEHIND`].
+    /// A depth copy's sides behind the other after the lists submitted so
+    /// far: [`DEPTH_BEHIND`] and [`TWIN_BEHIND`].
     behind: AtomicU32,
     /// Made in place of a copy with fewer levels, whose slots are made
     /// again once this one is filled.
@@ -224,19 +225,16 @@ impl PcTexture {
         self.of.get().and_then(Weak::upgrade)
     }
 
-    /// A depth copy's sides behind the other.
+    /// A depth copy's sides behind the other after the lists submitted so
+    /// far.
     pub fn behind(&self) -> u32 {
         self.behind.load(Ordering::Acquire)
     }
 
-    /// Notes `bits` of a depth copy's sides behind.
-    pub fn mark_behind(&self, bits: u32) {
-        self.behind.fetch_or(bits, Ordering::AcqRel);
-    }
-
-    /// Notes `bits` of a depth copy's sides up to date.
-    pub fn clear_behind(&self, bits: u32) {
-        self.behind.fetch_and(!bits, Ordering::AcqRel);
+    /// Puts `bits` in as a depth copy's sides behind the other, as a list
+    /// submitted leaves them.
+    pub fn set_behind(&self, bits: u32) {
+        self.behind.store(bits, Ordering::Release);
     }
 
     /// When it was last asked for, in the sweep's milliseconds.
@@ -888,6 +886,14 @@ fn twins_of(
         plane,
         Some(through),
     )
+}
+
+/// Whether the depth plane of the depth copy `depth` and its twin are
+/// copied into each other: a 32-bit float plane, whose texels the twin's
+/// 32-bit typeless format holds as they are; no colour format holds a
+/// 24-bit plane's, which a pass draws from its twin.
+pub fn plane_copies(depth: &PcTexture) -> bool {
+    depth.plane.is_some() && family(depth.format) == WITH_STENCIL[0]
 }
 
 /// The side an unordered view of `copy` described by `words` (ten words
