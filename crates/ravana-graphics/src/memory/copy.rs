@@ -30,7 +30,7 @@ static SEND_CHANGED: Flag = Flag::new("RAVANA_SEND_CHANGED", Rule::SetNotZero);
 /// found unchanged, those taken and the runs they made.
 static TAKES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// What [`TAKES`] counted since the last call, the counts starting again:
+/// What the takes counted since the last call, the counts starting again:
 /// parts, then bytes compared, unchanged and taken, then runs.
 pub fn take_counts() -> [u64; 5] {
     TAKES
