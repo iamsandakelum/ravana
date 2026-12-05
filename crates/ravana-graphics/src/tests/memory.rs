@@ -1227,6 +1227,55 @@ fn landings_are_not_sent_again() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
+/// On the card, spec 01 3.8 step 13 as the spec sends: the bytes a send
+/// takes to a card side are those of its moment, though title memory is
+/// written and its PC side refreshed over them before the card runs the
+/// send's list.
+#[test]
+fn sends_take_the_bytes_of_their_moment() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 128 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1B_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0081_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if let Some(card) = copy.card() {
+        assert!(ravana_sys::safe::write(memory, &vec![6; size]));
+        let range = [(memory, memory + size)];
+        ravana_watch::ask::submission(&range);
+        assert_eq!(copy.refresh(base, length), length);
+        ravana_watch::ask::end_standing();
+        let (_, list) = crate::memory::card::send(host);
+        assert!(ravana_sys::safe::write(memory, &vec![8; size]));
+        ravana_watch::ask::submission(&range);
+        assert_eq!(copy.refresh(base, length), length);
+        ravana_watch::ask::end_standing();
+        assert!(host.run_now(&[]).is_ok());
+        if let Some(list) = list {
+            list.recycle();
+        }
+        assert_eq!(read_from_card(host, card, 4096, 64), vec![6; 64]);
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
 /// Sends what the copies' PC sides changed to their card sides on `host`
 /// and waits for the card, the send's list recycled after.
 fn sent_and_run(host: &crate::host::Host) {

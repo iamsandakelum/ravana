@@ -411,16 +411,61 @@ pub fn totals() -> (u64, u64, u64, u64) {
     )
 }
 
+/// Records on `list` the send of `length` bytes from offset `from` of the
+/// PC side `pc` to the card side `card`: the bytes taken now into upload
+/// memory `list` holds, read without faulting, as a PC side may lie in
+/// title memory itself; or read from the PC side as the list runs where no
+/// upload memory can be had, the PC side has no mapping, or not every
+/// byte could be read.
+fn send_run(
+    host: &Host,
+    list: &mut HostList,
+    (pc, card): (&Buffer, &Buffer),
+    (from, length): (u64, u64),
+) {
+    let staged = (pc.cpu != 0)
+        .then(|| factory::upload(host, length))
+        .flatten()
+        .filter(|staging| staging.cpu != 0);
+    let (Some(staging), Ok(offset), Ok(bytes)) =
+        (staged, usize::try_from(from), usize::try_from(length))
+    else {
+        unsafe {
+            list.list()
+                .CopyBufferRegion(&card.resource, from, &pc.resource, from, length);
+        }
+        return;
+    };
+    let target = std::ptr::with_exposed_provenance_mut::<u8>(staging.cpu);
+    let into = unsafe { std::slice::from_raw_parts_mut(target, bytes) };
+    if !super::copy::read_whole(pc.cpu + offset, into) {
+        unsafe {
+            list.list()
+                .CopyBufferRegion(&card.resource, from, &pc.resource, from, length);
+        }
+        return;
+    }
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&card.resource, from, &staging.resource, 0, length);
+    }
+    list.hold_pooled(staging);
+}
+
 /// Sends what changed on the PC sides of the touched copies to their card
-/// sides, before a submission's lists, spec 01 3.8 step 13: one copy of
-/// the buffer per run on a PC list of its own, put on the queue ahead of
-/// the lists and not waited for, so the card does it right before them; a
-/// copy sent for the first time is shown to the first-show meter. Card
-/// buffers stay common, and the list goes to the queue in a call of its
-/// own, so the copies need no barrier. With flights on the send takes the
-/// next number and each card side logs its runs under it, spec 01 2.2.
-/// The copies sent, with their runs, and the list, kept until the card
-/// has run it.
+/// sides, before a submission's lists, spec 01 3.8 step 13: each run's
+/// bytes taken now into upload memory the send's list holds until it has
+/// run, and copied from there on a PC list of its own, put on the queue
+/// ahead of the lists and not waited for, so the card does it right before
+/// them, the bytes being those of this moment however the PC side is
+/// written after, as the spec's sends read from memory of their own; a run
+/// whose upload memory cannot be had is copied from the PC side. A copy
+/// sent for the first time is shown to the first-show meter. Card buffers
+/// stay common, and the list goes to the queue in a call of its own, so
+/// the copies need no barrier. With flights on the send takes the next
+/// number and each card side logs its runs under it, spec 01 2.2. The
+/// copies sent, with their runs, and the list, kept until the card has run
+/// it.
 pub fn send(host: &Host) -> (Vec<Ranges>, Option<HostList>) {
     let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(PoisonError::into_inner));
     if touched.is_empty() {
@@ -444,10 +489,12 @@ pub fn send(host: &Host) -> (Vec<Ranges>, Option<HostList>) {
             continue;
         }
         for &(from, to) in &runs {
-            let (target, source) = (&card.card.resource, &copy.buffer().resource);
-            let length = to - from;
-            let commands = list.list();
-            unsafe { commands.CopyBufferRegion(target, from, source, from, length) };
+            send_run(
+                host,
+                &mut list,
+                (copy.buffer(), &card.card),
+                (from, to - from),
+            );
         }
         sent.push((copy, runs));
     }
