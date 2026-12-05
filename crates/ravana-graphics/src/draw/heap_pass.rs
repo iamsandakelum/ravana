@@ -1119,7 +1119,9 @@ fn looked(print: Option<Print>, frame: u64) -> Verdict {
 /// 3.20 at its plainest: the due slots in the backlog's order, at most
 /// 4,096, 65,536 for a bake, each made for a draw, its texture's upload
 /// asked of the list and decided at submission, while `budget`'s time and
-/// bytes last. A bake's time is its own; another's shares the frame's 8 ms
+/// bytes last; outside a bake the upload of a copy that holds a picture
+/// is asked only when the write log and the digest of its memory say it
+/// changed, `copies::ask_upload_ahead`, its bytes then counted. A bake's time is its own; another's shares the frame's 8 ms
 /// with the frame's other passes, twice that over a 12 GiB card line with
 /// room while the PC is not short of memory. Its bytes count on top of what
 /// the frame's passes asked, the frame pass's being the frame's whole, and

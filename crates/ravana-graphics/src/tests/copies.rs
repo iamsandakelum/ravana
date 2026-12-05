@@ -16,7 +16,7 @@ use windows::core::Interface;
 
 use super::method;
 use crate::host::Host;
-use crate::list::handoff::{Run, Side};
+use crate::list::handoff::{Run, Side, may_wait};
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 use crate::object::S_OK;
@@ -358,6 +358,7 @@ fn narrow_rows_are_staged() {
         description,
         now: false,
         kept: false,
+        changed: false,
     };
     let staged = staged(host, &upload).unwrap();
     assert_eq!(staged.placed[0].Footprint.RowPitch, 256);
@@ -443,6 +444,34 @@ fn upload_round(host: &Host, resource: usize) -> (Vec<u8>, u32, u32) {
     let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
     let landed = unsafe { std::slice::from_raw_parts(read, 256 * 16) }.to_vec();
     (landed, copy.uploads(), copy.state())
+}
+
+/// Runs on `host` one PC list for which the pass over textures picked by
+/// index asks the upload of the texture at `resource`, reading its copy's
+/// first level back when it was asked: the rows read and the copy's
+/// uploads so far; none when the pass did not ask it.
+fn pass_round(host: &Host, resource: usize) -> Option<(Vec<u8>, u32)> {
+    let mut list = HostList::fresh(host).unwrap();
+    if !unsafe { crate::resource::copies::ask_upload_ahead(&mut list, resource) } {
+        assert!(list.uploads().is_empty());
+        list.recycle();
+        return None;
+    }
+    let back = make(host, Kind::ReadBack, 256 * 16).unwrap();
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    copy_out(&mut list, &copy, &back.resource);
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(read, 256 * 16) }.to_vec();
+    Some((landed, copy.uploads()))
 }
 
 /// On the card: a texture placed at an address in the console's 4 KiB
@@ -690,6 +719,142 @@ fn first_uploads_go_ahead_of_the_lists() {
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
     assert_eq!(unsafe { release(out) }, 0);
     drop(title);
+}
+
+/// On the card, spec 07 3.8's check made by the pass over textures picked
+/// by index: a texture in write-watched title memory, uploaded once, is
+/// not asked again by the pass while the write log sees no write to it,
+/// nor when the bytes written are those its copy holds, nor after, its
+/// copy noted as holding them; with new rows written it is asked, staged
+/// at submission and read back as those rows, and then not asked again.
+#[test]
+fn the_pass_asks_only_changed_textures() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let bytes = usize::try_from(texture.size).unwrap();
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1C_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let reserved = bytes.next_multiple_of(64 << 10);
+    let Ok(memory) = ravana_sys::vm::allocate(None, reserved, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let write_rows = |seed: u8| {
+        let rows = pattern(64, 16, seed);
+        let mut tiled = vec![0_u8; bytes];
+        layer
+            .layout
+            .tile(&mut tiled[start..], 0, 0, &rows, 256, 256 * 16)
+            .unwrap();
+        assert!(ravana_sys::safe::write(memory, &tiled));
+        rows
+    };
+    let rows = write_rows(4);
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            u64::try_from(memory).unwrap(),
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    assert_eq!(upload_round(host, resource), (rows.clone(), 1, 0x800));
+    assert_eq!(pass_round(host, resource), None);
+    assert_eq!(write_rows(4), rows);
+    assert_eq!(pass_round(host, resource), None);
+    assert_eq!(pass_round(host, resource), None);
+    let fresh = write_rows(6);
+    assert_eq!(pass_round(host, resource), Some((fresh, 2)));
+    assert_eq!(pass_round(host, resource), None);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, spec 07's first uploads ahead at submission: a first
+/// upload the pass asked while it could not go ahead, stand-ins off,
+/// reaches the submission still free to wait and goes ahead of the lists
+/// there, the copy queue leaving its copy filled in the common state; one
+/// a later list of the same submission also asks, reading it there, is
+/// joined to that ask and uploaded in the first list's lead-in instead,
+/// its copy left in copy-dest.
+#[test]
+fn first_uploads_that_may_wait_go_ahead_at_submission() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (ahead_memory, ahead) = placed_square(0);
+    let (joined_memory, joined) = placed_square(0);
+    crate::descriptor::standin::set_on(false);
+    let mut first = HostList::fresh(host).unwrap();
+    for made in [ahead, joined] {
+        let resource = made.expose_provenance();
+        assert!(unsafe { crate::resource::copies::ask_upload_ahead(&mut first, resource) });
+    }
+    assert!(first.uploads().iter().all(may_wait));
+    let mut second = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut second, joined.expose_provenance()) });
+    assert!(first.close().is_ok() && second.close().is_ok());
+    crate::descriptor::standin::set_on(true);
+    Run {
+        sides: vec![
+            Side {
+                host: first,
+                uploads: Vec::new(),
+            },
+            Side {
+                host: second,
+                uploads: Vec::new(),
+            },
+        ],
+        order: vec![0, 1],
+    }
+    .run(host);
+    let (went, _) = unsafe { copy_of(ahead.expose_provenance(), Ask::Peek) }.unwrap();
+    crate::resource::ahead::wait_for(&went);
+    crate::descriptor::standin::set_on(false);
+    let (stayed, _) = unsafe { copy_of(joined.expose_provenance(), Ask::Peek) }.unwrap();
+    assert!(went.filled() && stayed.filled());
+    assert_eq!((went.uploads(), went.state()), (1, 0));
+    assert_eq!((stayed.uploads(), stayed.state()), (1, 0x400));
+    drop((went, stayed));
+    for made in [ahead, joined] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { release(made) }, 0);
+    }
+    drop((ahead_memory, joined_memory));
 }
 
 /// On the card, spec 07 3.4 step 9 and 3.14 step 7: a copy made while this
@@ -1023,10 +1188,10 @@ fn urgent_and_given_up_uploads() {
     let mut list = HostList::fresh(host).unwrap();
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert!(!list.uploads()[0].now);
-    assert!(list.uploads()[0].kept && !crate::list::handoff::may_wait(&list.uploads()[0]));
+    assert!(list.uploads()[0].kept && !may_wait(&list.uploads()[0]));
     let mut passed = list.uploads()[0].clone();
     passed.kept = false;
-    assert!(crate::list::handoff::may_wait(&passed));
+    assert!(may_wait(&passed));
     drop(passed);
     assert!(unsafe { ask_upload_now(&mut list, resource) });
     assert!(unsafe { ask_upload(&mut list, resource) });
@@ -1138,7 +1303,9 @@ fn texture_digests_tell_changes() {
 /// On the card, spec 07 3.8 over memory partly readable: a texture of
 /// 64 by 64 texels whose memory has only its first page committed, all
 /// zeros, is not staged and its copy stays unfilled, so it stays due;
-/// once the memory is whole and holds bytes, it is staged.
+/// once the memory is whole and holds bytes, it is staged. The reads that
+/// fault there need the safe copy's handler, put in here whatever ran
+/// before.
 #[test]
 fn partly_readable_zeros_are_not_uploaded() {
     use windows::Win32::System::Memory::{
@@ -1149,6 +1316,7 @@ fn partly_readable_zeros_are_not_uploaded() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     ravana_sys::probe::install();
+    ravana_sys::safe::install();
     let Some(host) = crate::host::host() else {
         return;
     };
