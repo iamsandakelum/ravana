@@ -227,6 +227,95 @@ pub(super) fn texel(format: u32, bytes: &[u8]) -> Option<([f32; 4], usize)> {
     })
 }
 
+/// `value` when it is finite, else 0.
+const fn finite(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+/// The values at shares `low` and `high` of the way through `values`
+/// sorted, finite ones only, from a sample of at most 65,536 of them; a
+/// few bright values then do not leave the rest black.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "shares are within [0, 1] and samples far below 2^24"
+)]
+fn bounds(values: impl Iterator<Item = f32>, (low, high): (f32, f32)) -> (f32, f32) {
+    let all: Vec<f32> = values.map(finite).collect();
+    let step = (all.len() / 65_536).max(1);
+    let mut sample: Vec<f32> = all.iter().step_by(step).copied().collect();
+    sample.sort_by(f32::total_cmp);
+    let at = |share: f32| {
+        let last = sample.len().saturating_sub(1);
+        sample
+            .get(((last as f32) * share).round() as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    (at(low), at(high))
+}
+
+/// `values` as grey 8-bit pixels over their range, from the 0.5th to the
+/// 99.5th hundredth of the finite ones.
+fn over_range(values: &[f32]) -> Vec<u8> {
+    let (low, high) = bounds(values.iter().copied(), (0.005, 0.995));
+    let span = (high - low).max(f32::MIN_POSITIVE);
+    values
+        .iter()
+        .flat_map(|&value| [unit((finite(value) - low) / span); 3])
+        .collect()
+}
+
+/// The pixels of `frame`, a texture a kept frame drew, as 8-bit red,
+/// green and blue scaled to show what it holds: depth and other single
+/// values over their range, colours over the 99.5th hundredth of their
+/// finite channels,
+/// infinities and NaNs as zero; `None` for formats read neither here nor
+/// by [`texel`].
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "24-bit depth values are exact in an f32"
+)]
+pub(super) fn scaled(frame: &Frame) -> Option<Vec<u8>> {
+    if matches!(frame.format, 44..=46) {
+        let depths: Vec<f32> = frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| (u32::from_le_bytes(*bytes) & 0x00FF_FFFF) as f32)
+            .collect();
+        return Some(over_range(&depths));
+    }
+    let size = frame.row_bytes / usize::try_from(frame.width.max(1)).ok()?;
+    let texels = frame
+        .pixels
+        .chunks_exact(size.max(1))
+        .map(|bytes| texel(frame.format, bytes))
+        .collect::<Option<Vec<_>>>()?;
+    if texels.first().is_some_and(|(_, channels)| *channels == 1) {
+        let values: Vec<f32> = texels.iter().map(|(texel, _)| texel[0]).collect();
+        return Some(over_range(&values));
+    }
+    let (_, high) = bounds(
+        texels
+            .iter()
+            .flat_map(|(texel, _)| texel[..3].iter().copied()),
+        (0.0, 0.995),
+    );
+    let scale = if high > 0.0 { 1.0 / high } else { 1.0 };
+    Some(
+        texels
+            .iter()
+            .flat_map(|([red, green, blue, _], channels)| {
+                let blue = if *channels == 2 { 0.0 } else { *blue };
+                [*red, *green, blue].map(|value| unit(finite(value) * scale))
+            })
+            .collect(),
+    )
+}
+
 /// A PNG file of `width` by `height` pixels of 8-bit red, green and blue.
 pub(super) fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let row = usize::try_from(width).unwrap_or(0) * 3;

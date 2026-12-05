@@ -1,8 +1,11 @@
 //! The frames kept, apart from the card: the formats read, the PNG
 //! written, the names given and the one-colour check.
 
-use super::pixels::{half_float, png, rgb, small_float, texel};
+use super::indirect::words;
+use super::pixels::{half_float, png, rgb, scaled, small_float, texel};
+use super::views::{covers, told};
 use super::{Frame, file_name, uniform};
+use crate::descriptor::view::{TitleView, with_address};
 
 /// Frame 1, `width` by `height` in `format`, holding `pixels`, not the
 /// screen.
@@ -16,6 +19,7 @@ fn frame(width: u32, height: u32, format: u32, pixels: Vec<u8>) -> Frame {
         format,
         row_bytes,
         pixels,
+        tag: None,
     }
 }
 
@@ -72,4 +76,124 @@ fn names_and_judges_frames() {
     kept.screen = true;
     kept.number = 300;
     assert_eq!(file_name(&kept), format!("frame-{process}-300-screen.png"));
+}
+
+/// A texture a kept frame drew is named by its tag and saved scaled to
+/// show what it holds: single floats over their range, 24-bit depth over
+/// its range, colours over the 99.5th hundredth of their channels with infinities
+/// as zero, and formats read neither way left out.
+#[test]
+fn drawn_textures_scale_to_what_they_hold() {
+    let mut drawn = frame(
+        3,
+        1,
+        41,
+        [2.0_f32, 6.0, 4.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+    );
+    assert_eq!(
+        scaled(&drawn).unwrap(),
+        vec![0, 0, 0, 255, 255, 255, 128, 128, 128]
+    );
+    drawn.tag = Some(String::from("t004-f41-3x1"));
+    let process = std::process::id();
+    assert_eq!(
+        file_name(&drawn),
+        format!("frame-{process}-1-t004-f41-3x1.png")
+    );
+    let depth = frame(
+        2,
+        1,
+        45,
+        [0x0000_1000_u32, 0xFF00_3000]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect(),
+    );
+    assert_eq!(scaled(&depth).unwrap(), vec![0, 0, 0, 255, 255, 255]);
+    let colours = frame(
+        2,
+        1,
+        2,
+        [4.0_f32, 2.0, 0.0, 1.0, f32::INFINITY, 1.0, 0.5, 1.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+    );
+    assert_eq!(scaled(&colours).unwrap(), vec![255, 128, 0, 0, 64, 32]);
+    assert!(scaled(&frame(1, 1, 71, vec![0; 8])).is_none());
+}
+
+/// The views a kept frame's calls read are told by what they cover: an
+/// unordered view by its level and slices, a shader view by its levels
+/// from its first, a buffer view by its elements, a constant view by its
+/// memory, and a view of placed memory by its address and the texture's
+/// shape; a view of no object says so.
+#[test]
+fn views_read_are_told_by_what_they_cover() {
+    assert_eq!(
+        covers(&[54, 4, 2, 0, 0, 0, 0, 0, 0, 0], true),
+        "f54 dimension 4 level 2"
+    );
+    assert_eq!(
+        covers(&[41, 5, 1, 3, 2, 0, 0, 0, 0, 0], true),
+        "f41 dimension 5 level 1, slices 2 from 3"
+    );
+    assert_eq!(
+        covers(&[54, 4, 5768, 0, 3, 1, 0, 0, 0, 0], false),
+        "f54 dimension 4 levels 1 from 3"
+    );
+    assert_eq!(
+        covers(&[10, 4, 5768, 0, 0, u32::MAX, 0, 0, 0, 0], false),
+        "f10 dimension 4 levels all from 0"
+    );
+    assert_eq!(
+        covers(&[0, 1, 5768, 0, 6, 0, 48, 0, 1, 0], false),
+        "f0 dimension 1 elements 48 from 6 stride 0"
+    );
+    assert_eq!(
+        told(&TitleView::Constant {
+            address: 0x0C13_FF70,
+            size: 80
+        }),
+        "constants at 0xc13ff70, 80 bytes"
+    );
+    assert_eq!(
+        told(&TitleView::Unordered {
+            resource: 0,
+            counter: 0,
+            description: Some([54, 4, 1, 0, 0, 0, 0, 0, 0, 0]),
+        }),
+        "unordered view f54 dimension 4 level 1 of nothing"
+    );
+    let mut placed = [0_u32; 16];
+    placed[..6].copy_from_slice(&[10, 8, 5768, 0, 0, 1]);
+    let placed = with_address(placed, 0x11B0_7400);
+    let mut resource = [0_u32; 14];
+    resource[0] = 4;
+    resource[4] = 17;
+    resource[6] = 17;
+    resource[7] = 0x0001_0011;
+    resource[8] = 10;
+    resource[11] = 0x105;
+    assert_eq!(
+        told(&TitleView::Placed {
+            unordered: false,
+            resource,
+            view: placed,
+        }),
+        "shader view f10 dimension 8 levels 1 from 0 of placed memory at 0x11b07400, texture f10 17x17x17 levels 1 layout 0x105"
+    );
+}
+
+/// An indirect record kept is told word by word in hex, as far as the
+/// bytes kept of it go.
+#[test]
+fn indirect_records_are_told_word_by_word() {
+    let record = [6, 0, 0, 0, 1, 0, 0, 0, 0x10, 0x27, 0, 0, 9, 9, 9, 9];
+    assert_eq!(words(&record, 12), "6 1 2710");
+    assert_eq!(words(&record, 4), "6");
+    assert_eq!(words(&record, 64), "6 1 2710 9090909");
 }

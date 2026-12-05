@@ -567,6 +567,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_STACKS` | seconds after the start, comma-separated | off | Logs every thread's stack at that time, named by module and offset as crash reports are, to see where a game that stopped moving waits |
 | `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. |
 | `RAVANA_CAPTURE_EVERY` | a number of frames | `0`: none | Also saves every n-th frame. Shows when a black or frozen picture starts |
+| `RAVANA_CAPTURE_TARGETS` | any value but `0` | off | Each saved frame also saves every texture it rendered to, held depth in, wrote or copied into, as PNG files beside it, in the order first written, scaled to show what they hold, and a list of its calls with what each one binds and reads: tables, constants, and every view by format, size, levels and slices, buffers by address; each indirect execution's first record is also read back, as title memory held it, as the card held it and as the clamp let it run. Copying them back stalls the frame |
+| `RAVANA_CAPTURE_WORLD_AFTER` | frame counts, comma-separated, such as `30,80` | none | Saves the frames that many frames after the first frame of 1,000 draws or more, so captures of two runs land at the same point of play whatever frame it starts at |
 | `RAVANA_CAPTURE_WORLD` | a number of frames | `0`: none | Saves the frame after every n-th frame of 1,000 draws or more, up to 24 of them, so captures land in play whatever frame it starts at |
 
 **Input**
@@ -773,7 +775,7 @@ Ravana works out from the light the visible surfaces send out.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_THREAD_DIMENSIONS` | `0` | on | A dispatch the game counts in threads is turned into thread groups by the program's group size. `0` takes the counts as groups |
-| `RAVANA_INDIRECT_WIDE` | `0` | on, on AMD cards | The check that bounds indirect draw arguments runs up to 1,048,576 thread groups in one dispatch. `0` holds it to 65,535, as on other cards |
+| `RAVANA_INDIRECT_WIDE` | `0` | on, on AMD and NVIDIA cards | The check that bounds indirect draw arguments runs up to 1,048,576 thread groups in one dispatch, as the game's tile passes ask for more than 65,535. `0` holds it to 65,535, as on other cards, and those passes then leave their last tiles undone |
 | `RAVANA_CLAMP_TOGETHER` | `0` | on | The check that bounds indirect draw arguments takes the game's executions of one record together, in one pass from the first until anything may write what they read (a dispatch, a draw whose program stores, or a copy or clear of the game's), where `0` checks each alone, a pass and two waits on the card for every execution. A line a second tells how the executions were checked |
 | `RAVANA_CLAMP_PASS_CALLS` | `1` | off | The checks' shared pass closes on every call of the game's that records, its barriers and the state it sets among them, as it did before it closed on the game's copies and clears alone: many more passes, each a wait on the card, to set beside the default |
 | `RAVANA_CARD_STAMPS` | `1` | off | Stamps each submission with the card's own clock and tells a line a second of how long the card worked on our submissions and stood between them, a frame, apart from the time Windows takes to hand each over, which the frame line's card time holds |
