@@ -92,7 +92,7 @@ impl Default for LowerSwitches {
             loop_limit: LoopLimit::DEFAULT,
             strict_joins: false,
             f16_nearest: false,
-            early_depth: false,
+            early_depth: true,
             filter_3d: false,
             mesh_output_strict: false,
             group_sync: GroupSync::DEFAULT,
