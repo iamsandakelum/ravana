@@ -777,7 +777,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_TEXTURE_AWAY_MS` | milliseconds | 3000 | How long a texture whose memory the game has unmapped keeps showing before its slot goes blank, so textures the game moves do not flash black |
 | `RAVANA_SHOW_AFTER` | `0` | on | A texture the card has not been given yet shows mid grey until the submission that uploads it has run, so nothing flashes black while uploads wait their turn. `0` shows it at once, before it is filled |
 | `RAVANA_STALE_TEXTURES` | `overlap`, `0` | starts within 4 KiB | When a newly written texture view makes an older view of nearby memory stale: by default when their starts lie within 4 KiB of each other, with `overlap` when they overlap at all, with `0` never |
-| `RAVANA_QUEUE_HOST_TEXTURES` | `0` | on | The texture pass also queues textures the card writes: render targets, depth and textures shaders write. `0` queues only those the game fills |
+| `RAVANA_QUEUE_HOST_TEXTURES` | `1` | off | The texture pass also queues textures the card writes: render targets, depth and textures shaders write. Off, it queues only those the game fills |
 | `RAVANA_QUEUE_MARKS` | `0` | on | The texture backlog keeps each slot's write number where it can be read without a lock. `0` makes every look take the lock, for diagnosis or measuring |
 | `RAVANA_TABLED_TEXTURES` | `1` | off | Keeps slots that draws read through their tables in the texture backlog too |
 | `RAVANA_TABLED_REREAD` | `1` | off | Takes a slot out of the texture backlog at every table read in a frame, not just the first, for slots the game writes again between draws |
