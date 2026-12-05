@@ -304,6 +304,20 @@ impl Plan {
     pub fn snapshots(&self) -> usize {
         self.snapshots.len()
     }
+
+    /// Each copy declared written, by serial, with each title range
+    /// declared of it.
+    pub fn writes_through(&self) -> Vec<crate::list::flights::Through> {
+        self.exact
+            .iter()
+            .flat_map(|(copy, ranges)| {
+                let start = copy.range().0;
+                ranges
+                    .iter()
+                    .map(move |&(from, to)| (copy.serial(), (start + from, start + to)))
+            })
+            .collect()
+    }
 }
 
 /// Records `record` on a fresh PC list and puts it on the queue without

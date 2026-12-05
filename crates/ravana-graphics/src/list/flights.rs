@@ -67,17 +67,41 @@ pub trait Lands: Send {
     fn values(&self) -> Vec<Deferred> {
         Vec::new()
     }
+
+    /// The copies its shaders are declared to write, by serial, each with
+    /// a title range declared of it; none unless it says.
+    fn through(&self) -> Vec<Through> {
+        Vec::new()
+    }
 }
+
+/// A copy a flight's shaders are declared to write, by serial, and a
+/// title range declared of it.
+pub type Through = (u64, (u64, u64));
 
 /// What lands a flight once the card has run it.
 pub type Land = Box<dyn Lands>;
 
+/// A submission on the card.
+struct Flown {
+    /// The host fence's value signalled behind it.
+    value: u64,
+    /// What lands it.
+    land: Land,
+    /// The title memory it may write.
+    written: Vec<(u64, u64)>,
+    /// How many PC lists it ran.
+    lists: usize,
+    /// The values its landing writes.
+    values: Vec<Deferred>,
+    /// The copies its shaders write through.
+    through: Vec<Through>,
+}
+
 /// One thing in the landing line, in the order it came.
 enum Item {
-    /// A submission on the card: the host fence's value signalled behind
-    /// it, what lands it, the title memory it may write, how many PC lists
-    /// it ran and the values its landing writes.
-    Flight(u64, Land, Vec<(u64, u64)>, usize, Vec<Deferred>),
+    /// A submission on the card.
+    Flight(Flown),
     /// A title fence, by address, to set to a value behind the flights
     /// before it.
     Signal(usize, u64),
@@ -98,6 +122,8 @@ struct Line {
     landings: u64,
     /// The values the flights being landed write, in order.
     in_hand: Vec<Deferred>,
+    /// The copies the flights being landed write through.
+    in_hand_through: Vec<Through>,
 }
 
 /// The line.
@@ -108,6 +134,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     lists: 0,
     landings: 0,
     in_hand: Vec::new(),
+    in_hand_through: Vec::new(),
 });
 
 /// Why the line is waited for, spec 03 3.9's drain points, each counted a
@@ -337,17 +364,19 @@ fn join(into: &mut Vec<(u64, u64)>, ranges: &[(u64, u64)]) {
 pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     start();
     let values = land.values();
+    let through = land.through();
     {
         let mut line = line();
         join(&mut line.written, written);
         line.lists += lists.max(1);
-        line.items.push_back(Item::Flight(
+        line.items.push_back(Item::Flight(Flown {
             value,
             land,
-            written.to_vec(),
-            lists.max(1),
+            written: written.to_vec(),
+            lists: lists.max(1),
             values,
-        ));
+            through,
+        }));
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     MOVED.notify_all();
@@ -505,7 +534,7 @@ pub fn meets(wait: &ValueWait) -> Option<bool> {
         return Some(false);
     }
     let queued = line.items.iter().flat_map(|item| match item {
-        Item::Flight(.., values) => values.as_slice(),
+        Item::Flight(flown) => flown.values.as_slice(),
         Item::Signal(..) => &[],
     });
     let found = met_in(&line.written, line.in_hand.iter().chain(queued), wait);
@@ -514,6 +543,96 @@ pub fn meets(wait: &ValueWait) -> Option<bool> {
         COUNTS[5].fetch_add(1, Ordering::Relaxed);
     }
     found
+}
+
+/// What the flights in the line and those being landed write, taken at
+/// once, for spec 03's steps on the card: the title memory their shaders
+/// may write, the copies they write it through and the values behind them.
+#[derive(Debug, Default)]
+pub struct Writers {
+    /// The title memory their shaders may write: sorted, joined.
+    written: Vec<(u64, u64)>,
+    /// Each copy written through, by serial, with its ranges joined.
+    through: Vec<Through>,
+    /// The title memory the values behind them write: sorted, joined.
+    values: Vec<(u64, u64)>,
+}
+
+impl Writers {
+    /// What `through` and `values` write, `written` by shaders, sorted
+    /// and joined.
+    fn of(
+        written: Vec<(u64, u64)>,
+        mut through: Vec<Through>,
+        values: impl Iterator<Item = (u64, u64)>,
+    ) -> Self {
+        through.sort_unstable();
+        through.dedup_by(|next, kept| {
+            if next.0 == kept.0 && next.1.0 <= kept.1.1 {
+                kept.1.1 = kept.1.1.max(next.1.1);
+                return true;
+            }
+            false
+        });
+        let mut joined = Vec::new();
+        join(&mut joined, &values.collect::<Vec<_>>());
+        Self {
+            written,
+            through,
+            values: joined,
+        }
+    }
+
+    /// Whether the flights' shaders may write any of `[from, to)`.
+    pub fn touches(&self, from: u64, to: u64) -> bool {
+        touches_in(&self.written, &[(from, to)])
+    }
+
+    /// The copy, by serial, the flights write `[from, to)` through: none
+    /// when none writes there.
+    ///
+    /// # Errors
+    ///
+    /// Why its bytes are not on one copy's card side once the flights have
+    /// run: they write it through two copies, or a value behind a flight
+    /// is written there, which reaches title memory alone as it lands.
+    pub fn holder(&self, from: u64, to: u64) -> Result<Option<u64>, &'static str> {
+        if touches_in(&self.values, &[(from, to)]) {
+            return Err("a value behind a flight is written there");
+        }
+        let mut found = None;
+        for &(serial, (low, high)) in &self.through {
+            if low < to && from < high {
+                match found {
+                    Some(other) if other != serial => {
+                        return Err("flights write it through two copies");
+                    }
+                    _ => found = Some(serial),
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// What the flights in the line and those being landed write, at once.
+pub fn writers() -> Writers {
+    let line = line();
+    let flown = line.items.iter().filter_map(|item| match item {
+        Item::Flight(flown) => Some(flown),
+        Item::Signal(..) => None,
+    });
+    let mut through = line.in_hand_through.clone();
+    let mut values: Vec<&Deferred> = line.in_hand.iter().collect();
+    for flown in flown {
+        through.extend_from_slice(&flown.through);
+        values.extend(&flown.values);
+    }
+    let values = values.into_iter().map(|write| {
+        let at = write.address as u64;
+        (at, at.saturating_add(write.bytes as u64))
+    });
+    Writers::of(line.written.clone(), through, values)
 }
 
 /// Whether `values`, written in order once flights have landed, meet
@@ -617,7 +736,7 @@ fn relay() {
                 let ready = landable(&line.items, finished);
                 if ready == 0 {
                     let value = match line.items.front() {
-                        Some(Item::Flight(value, ..)) => *value,
+                        Some(Item::Flight(flown)) => flown.value,
                         _ => finished,
                     };
                     break Err(value);
@@ -627,7 +746,15 @@ fn relay() {
                 line.in_hand = taken
                     .iter()
                     .flat_map(|item| match item {
-                        Item::Flight(.., values) => values.as_slice(),
+                        Item::Flight(flown) => flown.values.as_slice(),
+                        Item::Signal(..) => &[],
+                    })
+                    .copied()
+                    .collect();
+                line.in_hand_through = taken
+                    .iter()
+                    .flat_map(|item| match item {
+                        Item::Flight(flown) => flown.through.as_slice(),
                         Item::Signal(..) => &[],
                     })
                     .copied()
@@ -661,7 +788,7 @@ fn relay() {
 fn landable(items: &VecDeque<Item>, finished: u64) -> usize {
     items
         .iter()
-        .position(|item| matches!(item, Item::Flight(value, ..) if *value > finished))
+        .position(|item| matches!(item, Item::Flight(flown) if flown.value > finished))
         .unwrap_or(items.len())
 }
 
@@ -677,7 +804,7 @@ fn land(host: &Host, mut items: Vec<Item>) {
     let plans: Vec<crate::memory::back::Plan> = items
         .iter_mut()
         .filter_map(|item| match item {
-            Item::Flight(_, landing, ..) => landing.plan(),
+            Item::Flight(flown) => flown.land.plan(),
             Item::Signal(..) => None,
         })
         .collect();
@@ -692,8 +819,8 @@ fn land(host: &Host, mut items: Vec<Item>) {
     }
     for item in items {
         match item {
-            Item::Flight(_, landing, ..) => {
-                landing.land(host);
+            Item::Flight(flown) => {
+                flown.land.land(host);
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
             }
             Item::Signal(fence, value) => unsafe {
@@ -706,12 +833,13 @@ fn land(host: &Host, mut items: Vec<Item>) {
         line.landing = false;
         line.landings = line.landings.wrapping_add(1);
         line.in_hand.clear();
+        line.in_hand_through.clear();
         let mut written = Vec::new();
         let mut lists = 0;
         for item in &line.items {
-            if let Item::Flight(_, _, ranges, count, _) = item {
-                join(&mut written, ranges);
-                lists += count;
+            if let Item::Flight(flown) = item {
+                join(&mut written, &flown.written);
+                lists += flown.lists;
             }
         }
         line.written = written;
@@ -807,7 +935,7 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::{Item, Lands, Reached, join, landable, met_in, stage_of, touching_in};
+    use super::{Item, Lands, Reached, Writers, join, landable, met_in, stage_of, touching_in};
     use crate::host::Host;
     use crate::list::handoff::{Turn, sweep_turn};
     use crate::list::host::Deferred;
@@ -834,7 +962,14 @@ mod tests {
             .iter()
             .map(|&(kind, value)| {
                 if kind == 'F' {
-                    Item::Flight(value, Box::new(Nothing), Vec::new(), 1, Vec::new())
+                    Item::Flight(super::Flown {
+                        value,
+                        land: Box::new(Nothing),
+                        written: Vec::new(),
+                        lists: 1,
+                        values: Vec::new(),
+                        through: Vec::new(),
+                    })
                 } else {
                     Item::Signal(0, value)
                 }
@@ -960,6 +1095,39 @@ mod tests {
             [false, false, true, false, true, true]
         );
         assert_eq!(touching_in(&written, &[]), [false; 6]);
+    }
+
+    /// What holds bytes flights write, for the steps on the card: the copy
+    /// they write them through, its ranges joined; none where no flight
+    /// writes; refused where two copies or a value behind a flight write
+    /// them, a range only meeting another's end not counting.
+    #[test]
+    fn the_copy_flights_write_through() {
+        let writers = Writers::of(
+            vec![(0x1000, 0x5000)],
+            vec![
+                (7, (0x1000, 0x2000)),
+                (7, (0x1800, 0x3000)),
+                (9, (0x4000, 0x5000)),
+                (7, (0x4800, 0x4900)),
+            ],
+            [(0x2FFC, 0x3000), (0x6000, 0x6008)].into_iter(),
+        );
+        assert!(writers.touches(0x2000, 0x2100));
+        assert!(!writers.touches(0x5000, 0x5100));
+        assert_eq!(writers.holder(0x2800, 0x2900), Ok(Some(7)));
+        assert_eq!(writers.holder(0x1000, 0x2FFC), Ok(Some(7)));
+        assert_eq!(writers.holder(0x3000, 0x4000), Ok(None));
+        assert_eq!(writers.holder(0x4000, 0x4100), Ok(Some(9)));
+        assert_eq!(
+            writers.holder(0x4880, 0x4890),
+            Err("flights write it through two copies")
+        );
+        assert_eq!(
+            writers.holder(0x2F00, 0x3000),
+            Err("a value behind a flight is written there")
+        );
+        assert_eq!(writers.holder(0x6008, 0x7000), Ok(None));
     }
 
     /// The line's written memory with values of our own: ranges join where

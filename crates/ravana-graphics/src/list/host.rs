@@ -134,6 +134,25 @@ pub enum Step {
     Placed(super::placed::Placed),
 }
 
+/// What reads each of a list's fills' pieces, spec 03's steps on the
+/// card: a fill read only through table slots may be done on the card and
+/// its slots pointed at what the card made, anything else reading it
+/// keeps it with the processor.
+#[derive(Debug, Default)]
+struct FillUses {
+    /// Each piece's processor address by its card address.
+    into: HashMap<u64, usize>,
+    /// The table slots that read each piece, by its processor address:
+    /// each slot's processor handle and its constant view's bytes.
+    slots: HashMap<usize, Vec<(usize, u32)>>,
+    /// The pieces something else reads, root views among them, by
+    /// processor address.
+    plain: HashSet<usize>,
+    /// The pieces filled on the card at this submission, by processor
+    /// address, which the processor leaves.
+    card: HashSet<usize>,
+}
+
 /// A PC list.
 #[derive(Debug)]
 pub struct HostList {
@@ -201,6 +220,8 @@ pub struct HostList {
     pooled: Vec<memory::factory::Buffer>,
     /// Scratch slots of its tables made afresh that show a stand-in.
     standing: Vec<Standing>,
+    /// What reads each of its fills' pieces, for fills done on the card.
+    fills: FillUses,
     /// What it does with each depth copy with twins it uses.
     twins: Vec<TwinUse>,
     /// The scratch slots of one-view tables its root views were bound
@@ -326,6 +347,7 @@ impl HostList {
             kept: Vec::new(),
             pooled: Vec::new(),
             standing: Vec::new(),
+            fills: FillUses::default(),
             twins: Vec::new(),
             one_views: HashMap::new(),
             targets: crate::draw::targets::TargetStates::default(),
@@ -708,6 +730,33 @@ impl HostList {
     /// bytes are filled once until the list next writes title memory. None
     /// when no scratch can be had.
     pub fn fill(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
+        let gpu = self.fill_piece(host, from, length)?;
+        if let Some(&into) = self.fills.into.get(&gpu) {
+            self.fills.plain.insert(into);
+        }
+        Some(gpu)
+    }
+
+    /// [`HostList::fill`] for the table slot at processor handle `slot`,
+    /// whose constant view reads `size` bytes of it: noted, so that the
+    /// fill may be done on the card and the slot pointed there.
+    pub fn fill_for_slot(
+        &mut self,
+        host: &Host,
+        (from, length): (u64, u64),
+        (slot, size): (usize, u32),
+    ) -> Option<u64> {
+        let gpu = self.fill_piece(host, from, length)?;
+        if let Some(&into) = self.fills.into.get(&gpu) {
+            self.fills.slots.entry(into).or_default().push((slot, size));
+        }
+        Some(gpu)
+    }
+
+    /// The card address of the piece `length` bytes of title memory at
+    /// `from` are filled into: the one filled already, or a new one with
+    /// its fill step.
+    fn fill_piece(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
         if let Some(gpu) = self.scratch.filled(from, length) {
             return Some(gpu);
         }
@@ -719,7 +768,30 @@ impl HostList {
             length,
         });
         self.scratch.note_fill(from, length, piece.gpu);
+        self.fills.into.insert(piece.gpu, piece.cpu);
         Some(piece.gpu)
+    }
+
+    /// The table slots that alone read the piece at processor address
+    /// `into`, each as its processor handle with its constant view's
+    /// bytes; none when something else reads it too, or no slot does.
+    pub fn slots_of(&self, into: usize) -> Option<&[(usize, u32)]> {
+        if self.fills.plain.contains(&into) {
+            return None;
+        }
+        self.fills.slots.get(&into).map(Vec::as_slice)
+    }
+
+    /// Notes that the fill into the piece at processor address `into` is
+    /// done on the card at this submission: the processor leaves it.
+    pub fn fill_on_card(&mut self, into: usize) {
+        self.fills.card.insert(into);
+    }
+
+    /// Whether the fill into the piece at processor address `into` is done
+    /// on the card at this submission.
+    pub fn filled_on_card(&self, into: usize) -> bool {
+        self.fills.card.contains(&into)
     }
 
     /// Asks for `length` bytes of title memory to be copied from `from` to
@@ -929,6 +1001,7 @@ impl HostList {
         self.uploads.clear();
         self.kept.clear();
         self.standing.clear();
+        self.fills = FillUses::default();
         self.twins.clear();
         self.one_views.clear();
         self.targets = crate::draw::targets::TargetStates::default();
