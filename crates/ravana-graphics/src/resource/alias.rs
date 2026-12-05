@@ -40,8 +40,9 @@ const COPY_DEST: u32 = 0x400;
 /// The flags of a texture the card renders to or writes.
 const WRITTEN: u32 = RENDER_TARGET | DEPTH_STENCIL | UNORDERED;
 
-/// The writers of textures by their title address: resources the card
-/// renders to or writes.
+/// The writers of textures by their title address: textures the card
+/// renders to, holds depth in or writes, noted as the title makes them and
+/// let go as it frees them.
 static WRITERS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The buffers alias copies go through, by the placed copy's serial.
@@ -52,13 +53,23 @@ static BUFFERS: LazyLock<Mutex<HashMap<u64, Buffer>>> =
 static UNLIKE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Notes the texture at `resource`, of `description` at `address`, as one
-/// the card writes, when its flags say so.
+/// the card writes, when its flags say the title does not fill it, as the
+/// title makes it, spec 07 3.7.
 pub fn note_writer(resource: usize, address: u64, description: &ResourceDescription) {
-    if description.flags & (RENDER_TARGET | UNORDERED) != 0 && description.dimension != BUFFER {
+    if description.flags & WRITTEN != 0 && description.dimension != BUFFER {
         WRITERS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(address, resource);
+    }
+}
+
+/// Lets the texture at `resource` go as the writer at `address` while the
+/// title frees it, when that is still the writer noted there.
+pub fn forget_writer(resource: usize, address: u64) {
+    let mut writers = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if writers.get(&address) == Some(&resource) {
+        writers.remove(&address);
     }
 }
 

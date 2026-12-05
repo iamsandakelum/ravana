@@ -94,11 +94,10 @@ fn site(at: usize) -> &'static AtomicU64 {
     &SITE_TABLE[usize::try_from(hash).unwrap_or(0) % SITES]
 }
 
-/// Adds one overrun to a site; past [`OVERRUNS_FORGIVEN`] the site starts
-/// again.
+/// Adds one overrun to a site; a site that already had more than
+/// [`OVERRUNS_FORGIVEN`] starts again.
 fn overrun(slot: &AtomicU64) {
-    let next = slot.fetch_add(1 << 32, Ordering::Relaxed) + (1 << 32);
-    if next >> 32 > OVERRUNS_FORGIVEN {
+    if slot.fetch_add(1 << 32, Ordering::Relaxed) >> 32 > OVERRUNS_FORGIVEN {
         slot.store(0, Ordering::Relaxed);
     }
 }

@@ -1,10 +1,13 @@
 //! Memory notices into due slots, spec 05 3.19. The watch tells of ranges
-//! of title memory mapped anew, about to be unmapped, and written behind
-//! the guards' back; each is kept here, a range outside every placed
-//! texture span left out, joined with the last where they touch, and all
-//! dropped, counted, past 32,768. The texture pass takes them: the slots
-//! whose textures lie in a range mapped or unmapped are due the next
-//! frame; those written behind the guards are due two frames on when
+//! of title memory mapped anew, about to be unmapped, changed with no
+//! descriptor written (the card's bytes landed there, through the title's
+//! address or another view, the runtime's own writes and the kernel's),
+//! and written behind the guards' back; each is kept here, a range outside
+//! every placed texture span left out, joined with the last where they
+//! touch, and all dropped, counted, past 32,768. The texture pass takes
+//! them: the slots whose textures lie in a range mapped, unmapped or
+//! changed are due the next frame; those written behind the guards are
+//! due two frames on when
 //! `RAVANA_PAGE_WRITES` makes placed textures due again (`1`, `slots`,
 //! `all`), and are otherwise kept for decoration bakes, whose pass makes
 //! them due in the frame it bakes in. A slot a table read lately is left
@@ -74,15 +77,16 @@ pub struct Due {
     pub uploaded_before: bool,
 }
 
-/// What the watch tells, `told` of `[at, at + len)`: a range mapped anew
-/// or about to be unmapped, and one written behind the guards' back, are
-/// kept; nothing else. Called with the watch's locks held: it locks one
-/// mutex and calls nothing.
+/// What the watch tells, `told` of `[at, at + len)`: a range mapped anew,
+/// about to be unmapped or changed, whose placed textures may have come,
+/// gone or changed with no descriptor written, and one written behind the
+/// guards' back, are kept; nothing else. Called with the watch's locks
+/// held: it locks one mutex and calls nothing.
 pub fn told(told: Told, at: usize, len: usize) {
     let start = u64::try_from(at).unwrap_or(u64::MAX);
     let end = start.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
     match told {
-        Told::Remapped | Told::Unmapping => note(start, end, false),
+        Told::Remapped | Told::Unmapping | Told::Changed => note(start, end, false),
         Told::PagesWritten => note(start, end, true),
         _ => {}
     }

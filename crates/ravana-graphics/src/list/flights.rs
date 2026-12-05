@@ -171,6 +171,53 @@ impl Why {
     }
 }
 
+/// What a submission reaches in title memory that flights may write, by
+/// the kind of its step, for the read waits' counts, spec 03 3.9 point 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reached {
+    /// A title buffer copy done by the processor.
+    Copy,
+    /// The processor's part of a title copy done at its place.
+    Placed,
+    /// A fill of a constant buffer from title memory.
+    Fill,
+    /// Vertices expanded from title memory.
+    Expand,
+    /// A snapshot of what shaders are declared to write.
+    Snapshot,
+    /// A title texture a lead-in uploads, the submission's own or one
+    /// carried from a submission before.
+    Upload,
+}
+
+impl Reached {
+    /// Every kind, in the order the counts line says them.
+    const ALL: [Self; 6] = [
+        Self::Copy,
+        Self::Placed,
+        Self::Fill,
+        Self::Expand,
+        Self::Snapshot,
+        Self::Upload,
+    ];
+
+    /// The kind's word in the counts line.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Copy => "copies",
+            Self::Placed => "placed",
+            Self::Fill => "fills",
+            Self::Expand => "expansions",
+            Self::Snapshot => "snapshots",
+            Self::Upload => "uploads",
+        }
+    }
+}
+
+/// Since the last counts line, by [`Reached`]: read waits that kind's
+/// steps had a part in.
+static READ_BY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Told when something joins the line.
 static MOVED: Condvar = Condvar::new();
 
@@ -410,6 +457,28 @@ pub fn idle() -> bool {
 /// another's end not touching it.
 pub fn touches(ranges: &[(u64, u64)]) -> bool {
     touches_in(&line().written, ranges)
+}
+
+/// Counts, for a read wait about to begin, each kind of `reach`, a
+/// submission's steps with the title memory each reaches, that touches
+/// what the flights may write; nothing when none does.
+pub fn count_read_waits(reach: &[(Reached, (u64, u64))]) {
+    let touching = touching_in(&line().written, reach);
+    for (count, touches) in READ_BY.iter().zip(touching) {
+        if touches {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// For each kind of [`Reached`], in its order, whether some range of
+/// `reach` of that kind touches `written`, sorted and joined.
+fn touching_in(written: &[(u64, u64)], reach: &[(Reached, (u64, u64))]) -> [bool; 6] {
+    Reached::ALL.map(|kind| {
+        reach
+            .iter()
+            .any(|&(of, range)| of == kind && touches_in(written, &[range]))
+    })
 }
 
 /// Whether any of `ranges` touches `written`, sorted and joined.
@@ -703,6 +772,17 @@ fn speak(frames: u64, _long: bool) {
         })
         .collect::<Vec<String>>()
         .join(", ");
+    let read_by = Reached::ALL
+        .iter()
+        .zip(
+            READ_BY
+                .each_ref()
+                .map(|count| count.swap(0, Ordering::Relaxed)),
+        )
+        .filter(|&(_, count)| count > 0)
+        .map(|(kind, count)| format!("{} {}", kind.word(), per(count)))
+        .collect::<Vec<String>>()
+        .join(", ");
     let [pages, runs, bytes, unwatched, silent, alone, over] = crate::memory::copy::under_tally();
     let refused = format!(
         "not watched {}, log silent {}, no card side {}, budget {}",
@@ -711,7 +791,7 @@ fn speak(frames: u64, _long: bool) {
         per(alone),
         per(over)
     );
-    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
+    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, read_by, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
 }
 
 /// `count` a frame of `frames` frames.
@@ -727,7 +807,7 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::{Item, Lands, join, landable, met_in, stage_of};
+    use super::{Item, Lands, Reached, join, landable, met_in, stage_of, touching_in};
     use crate::host::Host;
     use crate::list::handoff::{Turn, sweep_turn};
     use crate::list::host::Deferred;
@@ -859,6 +939,27 @@ mod tests {
             Some(false)
         );
         assert_eq!(met_in(&[], [].iter(), &wait), Some(false));
+    }
+
+    /// Spec 03 3.9 point 2's read waits by kind, with values of our own: a
+    /// fill, a snapshot and an upload touching what flights write count, a
+    /// copy beside it and a placed copy only meeting its end do not, nor
+    /// does any kind with nothing reached.
+    #[test]
+    fn read_waits_by_kind() {
+        let written = [(0x1000, 0x2000)];
+        let reach = [
+            (Reached::Copy, (0x3000, 0x3100)),
+            (Reached::Fill, (0x1F00, 0x2100)),
+            (Reached::Placed, (0x2000, 0x2100)),
+            (Reached::Snapshot, (0x0800, 0x1001)),
+            (Reached::Upload, (0x1800, 0x1900)),
+        ];
+        assert_eq!(
+            touching_in(&written, &reach),
+            [false, false, true, false, true, true]
+        );
+        assert_eq!(touching_in(&written, &[]), [false; 6]);
     }
 
     /// The line's written memory with values of our own: ranges join where

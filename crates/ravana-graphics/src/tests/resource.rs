@@ -274,6 +274,52 @@ fn resources_at_an_address() {
     assert_eq!(none, E_INVALIDARG);
 }
 
+/// A texture of `description` made at title `address`.
+fn texture_at(address: u64, description: &ResourceDescription) -> *mut c_void {
+    let id = ID3D12Resource::IID;
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            address,
+            std::ptr::from_ref(description),
+            0,
+            std::ptr::null(),
+            &raw const id,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// Spec 07 3.7's writers: a texture the card renders to is the writer at
+/// its address from the moment the title makes it, before any copy of
+/// it, and stays so while it lives; a second writer made at that address
+/// takes its place, the first one freed leaves the second standing, and
+/// freeing the second leaves none. A texture the title fills is no
+/// writer.
+#[test]
+fn writers_live_as_long_as_their_textures() {
+    use crate::resource::alias::has_writer;
+    use crate::resource::copies::RENDER_TARGET;
+    let target = ResourceDescription {
+        flags: RENDER_TARGET,
+        ..texture(28, 64, 64, 1)
+    };
+    let (at, filled_at) = (0x7770_0000_0000, 0x7771_0000_0000);
+    let first = texture_at(at, &target);
+    assert!(has_writer(at));
+    let second = texture_at(at, &target);
+    assert_eq!(release(first), 0);
+    assert!(has_writer(at));
+    assert_eq!(release(second), 0);
+    assert!(!has_writer(at));
+    let filled = texture_at(filled_at, &texture(28, 64, 64, 1));
+    assert!(!has_writer(filled_at));
+    assert_eq!(release(filled), 0);
+}
+
 /// Case 8.1.7: buffers take whole 64 KiB; a texture with a console layout
 /// takes its layout's size at its alignment; a single-level BC1 texture of
 /// 512 by 512 takes 128 KiB; a 1-bit format has no size; layout fields
