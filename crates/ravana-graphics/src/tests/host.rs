@@ -817,8 +817,8 @@ fn the_host_device_writes_back_what_shaders_wrote() {
     });
     let near = usize::try_from(offset).unwrap_or(0) + 5000;
     title[near] = 0x77;
-    crate::memory::back::queue_compare(host, &mut plan);
-    assert!(host.run_now(&[]).is_ok());
+    let compare = crate::memory::back::compare_list(host, &mut plan);
+    assert!(host.run_now(&[compare]).is_ok());
     crate::memory::back::after(host, plan);
     let place = usize::try_from(offset).unwrap_or(0) + 1000;
     assert_eq!(title[place..place + 16], written);
@@ -1143,10 +1143,11 @@ fn each_compare_keeps_its_results() {
             list.CopyBufferRegion(&card.card.resource, offset + place, &upload.resource, 0, 16);
         });
     }
-    for plan in &mut plans {
-        crate::memory::back::queue_compare(host, plan);
-    }
-    assert!(host.run_now(&[]).is_ok());
+    let compares: Vec<_> = plans
+        .iter_mut()
+        .map(|plan| crate::memory::back::compare_list(host, plan))
+        .collect();
+    assert!(host.run_now(&compares).is_ok());
     for plan in plans {
         crate::memory::back::after(host, plan);
     }
@@ -1202,8 +1203,8 @@ fn fetches_go_on_a_copy_queue_while_flying() {
     run_on_card(host, |list| unsafe {
         list.CopyBufferRegion(&card.card.resource, offset + 300, &upload.resource, 0, 16);
     });
-    crate::memory::back::queue_compare(host, &mut plan);
-    assert!(host.run_now(&[]).is_ok());
+    let compare = crate::memory::back::compare_list(host, &mut plan);
+    assert!(host.run_now(&[compare]).is_ok());
     crate::memory::back::after(host, plan);
     crate::list::flights::force(false);
     let place = usize::try_from(offset).unwrap_or(0) + 300;

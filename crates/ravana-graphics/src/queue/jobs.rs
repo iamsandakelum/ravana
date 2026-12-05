@@ -147,10 +147,17 @@ enum Count {
     /// Submissions others were prepared together with, the first of each
     /// group.
     Groups,
+    /// Calls putting lists on the queue that draws.
+    QueueCalls,
 }
 
 /// The kinds counted.
-const COUNTS: usize = 12;
+const COUNTS: usize = 13;
+
+/// Counts a call that put lists on the queue that draws, for the line.
+pub fn note_queue_call() {
+    COUNTED[Count::QueueCalls as usize].fetch_add(1, Ordering::Relaxed);
+}
 
 /// What the line counted since its last line, in the order of [`Count`].
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
@@ -897,6 +904,7 @@ fn speak(frames: u64, _long: bool) {
         ),
         groups = format_args!("{:.1}", per(Count::Groups)),
         joined = format_args!("{:.1}", per(Count::Joined)),
+        queue_calls = format_args!("{:.1}", per(Count::QueueCalls)),
         "the submission line, a frame"
     );
 }

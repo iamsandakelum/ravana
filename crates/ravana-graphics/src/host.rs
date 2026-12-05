@@ -175,6 +175,7 @@ impl Host {
     /// removes a device at once over a list it refuses.
     fn sent(&self, lists: &[Option<ID3D12CommandList>], what: &str) {
         failure::note_sent(lists.len());
+        crate::queue::jobs::note_queue_call();
         let _ = crate::removal::layer_messages(&self.device);
         if self.removed().is_some() {
             failure::fail(&format!(
