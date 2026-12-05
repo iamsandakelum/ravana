@@ -1181,6 +1181,126 @@ fn flights_land_what_their_lists_wrote() {
     drop(memory);
 }
 
+/// A fence the host's queue waits on, signalled when dropped so the queue
+/// runs on whatever a test finds.
+struct Unblock(windows::Win32::Graphics::Direct3D12::ID3D12Fence);
+
+impl Drop for Unblock {
+    /// Signals the fence to 1, which the queue waits for.
+    fn drop(&mut self) {
+        let _ = unsafe { self.0.Signal(1) };
+    }
+}
+
+/// On the card, spec 03 3.7 step 7 with flights on for this thread: of two
+/// flights writing exact copies apart, the second held on the card behind
+/// a fence the test signals, a wait for what the first writes ends once
+/// the first has landed, its bytes in title memory, while the second stays
+/// in the air, its range still the title's; once the fence is signalled
+/// the line lands the second too.
+#[test]
+fn flights_wait_only_for_those_they_reach() {
+    use crate::descriptor::heap::DescriptorHeap;
+    use crate::descriptor::pc::{buffer_source, readable};
+    use crate::descriptor::write::placed_unordered;
+    use crate::list::flights::{self, Why};
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use crate::memory::factory::{self, Kind};
+    use crate::object::Object;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    let mut memory = vec![0x33_u8; 256 << 10];
+    let base = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0074_usize;
+    register(base, 256 << 10, object);
+    let views = super::levels::view_heap(4);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let words: [u32; 10] = [2, 1, 0, 0, 4, 0, 0, 0, 0, 0];
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    resource[4] = 64;
+    let places = [24_usize, (128 << 10) + 24];
+    let mut kept = Vec::new();
+    let mut runs = Vec::new();
+    for (slot, &place) in (0_u8..).zip(&places) {
+        let address = base + place as u64;
+        let mut view = [0_u32; 16];
+        view[..10].copy_from_slice(&words);
+        view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+        view[11] = u32::try_from(address >> 32).unwrap();
+        let at = state.handle(u32::from(slot)).unwrap();
+        unsafe {
+            placed_unordered(
+                std::ptr::null_mut(),
+                &raw const resource,
+                &raw const view,
+                at,
+            );
+        }
+        let mut list = HostList::fresh(host).unwrap();
+        readable(host, &mut list, state, u32::from(slot), true);
+        let (exact, _) = buffer_source(host, address, 64, &words, true).unwrap();
+        let upload = factory::make(host, Kind::Upload, 256).unwrap();
+        let values: Vec<u8> = (0..64_u8)
+            .map(|at| at.wrapping_mul(5).wrapping_add(slot + 1))
+            .collect();
+        let into = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+        unsafe { into.copy_from_nonoverlapping(values.as_ptr(), 64) };
+        unsafe {
+            list.list()
+                .CopyBufferRegion(&exact.buffer().resource, 0, &upload.resource, 0, 64);
+        }
+        assert!(list.close().is_ok());
+        runs.push(Run {
+            sides: vec![Side {
+                host: list,
+                uploads: Vec::new(),
+            }],
+            order: vec![0],
+        });
+        kept.push((exact, upload, values));
+    }
+    let blocker: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let mut runs = runs.into_iter();
+    runs.next().unwrap().run(host);
+    unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+    let unblock = Unblock(blocker);
+    runs.next().unwrap().run(host);
+    let [first, second] = places.map(|place| (base + place as u64, base + place as u64 + 64));
+    flights::settle(Why::Read, || flights::touches(&[first]));
+    let first_landed = memory[places[0]..places[0] + 64] == kept[0].2[..];
+    let second_flying = flights::touches(&[second]);
+    let second_untouched = memory[places[1]..places[1] + 64]
+        .iter()
+        .all(|&byte| byte == 0x33);
+    drop(unblock);
+    flights::drain();
+    flights::force(false);
+    assert!(first_landed, "the first flight had not landed");
+    assert!(second_flying, "the wait landed the second flight too");
+    assert!(
+        second_untouched,
+        "the second flight's range changed before it landed"
+    );
+    assert_eq!(&memory[places[1]..places[1] + 64], &kept[1].2[..]);
+    for &place in &places {
+        assert_eq!((memory[place - 1], memory[place + 64]), (0x33, 0x33));
+    }
+    drop(kept);
+    unregister(base, object);
+    super::levels::release(views);
+    drop(memory);
+}
+
 /// On the card, spec 01 case 19 with values of our own: a range stays
 /// pending until every submission that declared it is done with it. Range
 /// a declared three times by submission 3 and b by 3, then a by 4: done

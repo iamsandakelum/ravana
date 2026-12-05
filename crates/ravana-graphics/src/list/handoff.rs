@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use super::flights::Why;
 use super::host::{HostList, Noted, Step};
 use super::object::List;
 use super::pending::Phase;
@@ -102,7 +103,7 @@ impl Run {
         let drained = flying && self.clear_the_way(host);
         let awake = crate::memory::wide::hot();
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
-        costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
+        sweep(host, flying);
         let refreshing = Instant::now();
         costs::timed(Part::WatchAsk, || {
             super::pending::timed(Phase::Question, || {
@@ -125,8 +126,7 @@ impl Run {
                 ravana_watch::guards::guard_batch(&super::pending::guarded(&lists));
             });
         });
-        if flying && stale_under_flights(&lists) {
-            super::flights::drain();
+        if flying && super::flights::settle(Why::Stale, || stale_under_flights(&lists)) {
             costs::timed(Part::WatchAsk, || {
                 ravana_watch::ask::submission(&super::pending::asked(&lists));
             });
@@ -193,18 +193,19 @@ impl Run {
 
     /// Clears the way for a submission while flights are on, spec 03 3.9:
     /// the slots of grown copies the relay left due made again, rounds kept
-    /// off meanwhile; then, when a sweep is due or its lists reach title
-    /// memory flights in the air may write, the line waited for until it
-    /// has landed. Whether it waited, as what landed meanwhile is title
-    /// memory written.
+    /// off meanwhile; then, while its lists reach title memory flights in
+    /// the air may write, the line waited for until the flights that may
+    /// write it have landed, those after them left in the air, spec 03 3.7
+    /// step 7. Whether it waited, as what landed meanwhile is title memory
+    /// written.
     fn clear_the_way(&self, host: &Host) -> bool {
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
             drop(calm);
         }
-        (crate::resource::room::sweep_due() || super::flights::touches(&self.reach()))
-            && super::flights::drain()
+        let reach = self.reach();
+        super::flights::settle(Why::Read, || super::flights::touches(&reach))
     }
 
     /// The title memory its lists read or write at submission, or whose
@@ -233,6 +234,16 @@ impl Run {
             out.extend(written_by(&side.host));
         }
         out
+    }
+}
+
+/// Sweeps idle memory on `host`, spec 03 3.7 step 11, unless submissions
+/// fly, `flying`, and some are in the air, as the sweep may let go of what
+/// they use; the next submission after a present's wait for the line
+/// sweeps then.
+fn sweep(host: &Host, flying: bool) {
+    if !flying || super::flights::idle() {
+        costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
     }
 }
 

@@ -5,10 +5,11 @@
 //! back, the lists' deferred writes done, the lists recycled. A queue's
 //! fence signal given while anything is in the line goes into it behind
 //! the flights and is set once they have landed. Whoever is about to read
-//! or write title memory the flights may write, or to present, waits
-//! until the line has landed; the relay never waits so, and never prepares
-//! a submission: what queues hold once values have landed is released by
-//! a helper thread.
+//! or write title memory the flights may write waits until the flights
+//! that may write it have landed, and a present until the whole line has,
+//! each wait counted by its reason; the relay never waits so, and never
+//! prepares a submission: what queues hold once values have landed is
+//! released by a helper thread.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -54,6 +55,8 @@ struct Line {
     /// The title memory the flights in the line, and those being landed,
     /// may write: sorted, joined.
     written: Vec<(u64, u64)>,
+    /// How many times the relay has landed what it took, wrapping.
+    landings: u64,
 }
 
 /// The line.
@@ -61,7 +64,48 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     items: VecDeque::new(),
     landing: false,
     written: Vec::new(),
+    landings: 0,
 });
+
+/// Why the line is waited for, spec 03 3.9's drain points, each counted a
+/// frame with the time it took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// A present, or work of ours run at once: point 1.
+    Synchronous,
+    /// The next submission reaches title memory flights may write: point 2.
+    Read,
+    /// A refresh would leave the title's bytes stale under a flight's
+    /// writes: point 3.
+    Stale,
+    /// The title blocks on a fence with no event: point 5.
+    Fence,
+}
+
+impl Why {
+    /// Every reason, in the order the counts line says them.
+    const ALL: [Self; 4] = [Self::Synchronous, Self::Read, Self::Stale, Self::Fence];
+
+    /// The reason's place among the counts.
+    const fn slot(self) -> usize {
+        match self {
+            Self::Synchronous => 0,
+            Self::Read => 1,
+            Self::Stale => 2,
+            Self::Fence => 3,
+        }
+    }
+
+    /// The reason's word in the counts line.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Synchronous => "synchronous",
+            Self::Read => "read",
+            Self::Stale => "stale",
+            Self::Fence => "fence",
+        }
+    }
+}
 
 /// Told when something joins the line.
 static MOVED: Condvar = Condvar::new();
@@ -84,18 +128,26 @@ thread_local! {
     static RELAY: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Since the last counts line: flights sent and landed, waits for the
-/// line to land and their microseconds, signals set behind flights.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Since the last counts line: flights sent and landed, signals set
+/// behind flights.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Since the last counts line, by reason: waits for the line and their
+/// microseconds.
+static WAITS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
 
 /// The line, locked.
 fn line() -> MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether submissions fly.
+/// Whether submissions fly; always on the relay's thread, which only
+/// lands flights.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if RELAY.get() {
+        return true;
+    }
     #[cfg(test)]
     match FORCED.get() {
         1 => return false,
@@ -154,32 +206,68 @@ pub fn behind(fence: *const c_void, value: u64) -> bool {
     }
     line.items.push_back(Item::Signal(fence.addr(), value));
     drop(line);
-    COUNTS[4].fetch_add(1, Ordering::Relaxed);
+    COUNTS[2].fetch_add(1, Ordering::Relaxed);
     MOVED.notify_all();
     true
 }
 
-/// Waits until everything in the line has landed; nothing on the relay or
-/// with flights off. Whether it waited.
+/// Waits until everything in the line has landed, for a present or work
+/// of ours run at once; nothing on the relay or with flights off. Whether
+/// it waited.
 pub fn drain() -> bool {
+    drain_for(Why::Synchronous)
+}
+
+/// Waits until everything in the line has landed, for `why`; nothing on
+/// the relay or with flights off. Whether it waited.
+pub fn drain_for(why: Why) -> bool {
+    settle(why, || true)
+}
+
+/// Waits for the line to land until `still` says no more or nothing is
+/// left in it, `still` asked first and again each time the relay has
+/// landed something, spec 03 3.7 step 7's wait for landings: a submission
+/// goes on once the flights it reaches have landed, those after them left
+/// in the air. Nothing on the relay or with flights off. Whether it
+/// waited, counted for `why` with the time.
+pub fn settle(why: Why, still: impl Fn() -> bool) -> bool {
     if !on() || RELAY.get() {
         return false;
     }
-    let mut line = line();
-    if line.items.is_empty() && !line.landing {
-        return false;
-    }
     let started = Instant::now();
-    while !line.items.is_empty() || line.landing {
-        line = LANDED.wait(line).unwrap_or_else(PoisonError::into_inner);
+    let mut waited = false;
+    loop {
+        let seen = {
+            let line = line();
+            if line.items.is_empty() && !line.landing {
+                break;
+            }
+            line.landings
+        };
+        if !still() {
+            break;
+        }
+        waited = true;
+        let mut line = line();
+        while line.landings == seen && (!line.items.is_empty() || line.landing) {
+            line = LANDED.wait(line).unwrap_or_else(PoisonError::into_inner);
+        }
     }
-    drop(line);
-    COUNTS[2].fetch_add(1, Ordering::Relaxed);
-    COUNTS[3].fetch_add(
-        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
-    true
+    if waited {
+        let [count, micros] = &WAITS[why.slot()];
+        count.fetch_add(1, Ordering::Relaxed);
+        micros.fetch_add(
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+    waited
+}
+
+/// Whether nothing is in the line or being landed.
+pub fn idle() -> bool {
+    let line = line();
+    line.items.is_empty() && !line.landing
 }
 
 /// Whether any of `ranges` of title memory touches what the flights in the
@@ -296,6 +384,7 @@ fn land(host: &Host, items: Vec<Item>) {
     {
         let mut line = line();
         line.landing = false;
+        line.landings = line.landings.wrapping_add(1);
         let mut written = Vec::new();
         for item in &line.items {
             if let Item::Flight(_, _, ranges) = item {
@@ -327,16 +416,37 @@ fn helper() {
 
 /// Says once a meter second, when anything flew, what the flights did a
 /// frame: sent, landed, waits for the line and their milliseconds, signals
-/// set behind flights.
+/// set behind flights, and the waits by reason with their milliseconds.
 fn speak(frames: u64, _long: bool) {
-    let [sent, landed, waits, waited, behind] = COUNTS
+    let [sent, landed, behind] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    let waits = WAITS.each_ref().map(|[count, micros]| {
+        (
+            count.swap(0, Ordering::Relaxed),
+            micros.swap(0, Ordering::Relaxed),
+        )
+    });
     if sent + landed == 0 {
         return;
     }
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
-    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(waits), waited_ms = format!("{:.1}", per_frame(waited, frames) / 1000.0), signals_behind = per(behind), "flights per frame");
+    let millis = |micros: u64| format!("{:.1}", per_frame(micros, frames) / 1000.0);
+    let (all, waited) = waits
+        .iter()
+        .fold((0, 0), |(all, waited), &(count, micros)| {
+            (all + count, waited + micros)
+        });
+    let reasons = Why::ALL
+        .iter()
+        .zip(waits)
+        .filter(|&(_, (count, _))| count > 0)
+        .map(|(why, (count, micros))| {
+            format!("{} {} for {} ms", why.word(), per(count), millis(micros))
+        })
+        .collect::<Vec<String>>()
+        .join(", ");
+    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), reasons, "flights per frame");
 }
 
 /// `count` a frame of `frames` frames.
