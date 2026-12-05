@@ -23,6 +23,7 @@ mod libraries;
 mod lock;
 mod notices;
 mod output;
+mod pager;
 mod stacks;
 mod stubs;
 mod upscaler;
@@ -351,6 +352,7 @@ fn bootstrap() -> Result<u32, String> {
     tracing::info!(target: "imports", ravana = report.ravana, pc = report.host, game = report.game, missing = report.missing, "the executable's imports are bound");
     ravana_input::install(image.base_address(), BUILD.get());
     ravana_prompts::install(image.base_address(), BUILD.get());
+    pager::install(image.base_address(), BUILD.get())?;
     output::apply(image, console);
     upscaler::apply(image, console);
     changes::write_sites(image);
