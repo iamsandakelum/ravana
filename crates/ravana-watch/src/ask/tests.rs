@@ -1,7 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{batch, begin_submission, end_standing, hold, merged, more, query, rest_of_submission};
+use super::{
+    Tally, batch, begin_submission, end_standing, hold, merged, more, query, rest_of_submission,
+    submission, take_tally,
+};
 use crate::log::LOG;
 use crate::quiet::block_of;
 use crate::tests::{Watched, poke, serial};
@@ -125,6 +128,42 @@ fn early_queries_and_more() {
     assert!(stamp_at(memory.at(300, 0)) > other);
     end_standing();
     begin_submission(Vec::new()).wait();
+}
+
+/// The questions' tally: a submission query over two ranges of
+/// write-watched memory far apart, one of them written, counts one query
+/// of two ranges, both loud, asked in kernel calls that walked their
+/// blocks and found the page written, their time within the query's; a
+/// query outside a submission counts as another thread's kernel call and
+/// no query.
+#[test]
+fn questions_are_tallied() {
+    let _serial = serial();
+    let memory = Watched::new(600);
+    let ranges = [
+        (memory.at(0, 0), memory.at(2, 0)),
+        (memory.at(500, 0), memory.at(502, 0)),
+    ];
+    let _ = take_tally();
+    poke(memory.at(1, 8), 1);
+    submission(&ranges);
+    end_standing();
+    let (tally, longest) = take_tally();
+    let of = |kind: Tally| tally[kind as usize];
+    assert_eq!(
+        (of(Tally::Submissions), of(Tally::Ranges), of(Tally::Loud)),
+        (1, 2, 2)
+    );
+    assert!(of(Tally::Calls) >= 2, "{tally:?}");
+    assert!(of(Tally::WalkedKib) >= 4 * 64, "{tally:?}");
+    assert!(of(Tally::Found) >= 1, "{tally:?}");
+    assert!(of(Tally::KernelNs) > 0 && longest > 0);
+    assert!(of(Tally::SubmissionNs) >= of(Tally::KernelNs));
+    let mut found = Vec::new();
+    assert!(query(memory.at(100, 0), memory.at(101, 0), false, &mut found).is_some());
+    let (other, _) = take_tally();
+    assert_eq!(other[Tally::Submissions as usize], 0);
+    assert!(other[Tally::OtherCalls as usize] >= 1, "{other:?}");
 }
 
 /// Case 8.8.48: ranges merge in order and drop empty ones; touching

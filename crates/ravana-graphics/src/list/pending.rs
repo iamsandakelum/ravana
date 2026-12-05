@@ -101,6 +101,7 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 /// runs of pages held before and never held, and, among all of those, what
 /// exact copies took.
 pub fn tell_counts(frames: u64) {
+    tell_questions(frames);
     let [flushes, spans, known, spread] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
@@ -120,6 +121,51 @@ pub fn tell_counts(frames: u64) {
     let megabytes =
         |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
     tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), exact_mb = megabytes(exact), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), "refreshes per frame, beside their part");
+}
+
+/// Tells, for a meter second of `frames` frames, what the submissions'
+/// questions to the write log did a frame when anything was asked: the
+/// queries, the ranges they were given and those not quiet, their kernel
+/// calls with those refused, the MiB walked, the pages found written and
+/// the milliseconds, the calls of a millisecond or more with their
+/// milliseconds and the longest call, the waits for ranges another thread
+/// held with their milliseconds, the milliseconds noting in the log and
+/// those of the queries in all; then every other thread's kernel calls
+/// and their milliseconds.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's nanoseconds are far below 2^52"
+)]
+fn tell_questions(frames: u64) {
+    use ravana_watch::ask::Tally;
+    let (tally, longest) = ravana_watch::ask::take_tally();
+    if tally.iter().all(|&count| count == 0) {
+        return;
+    }
+    let of = |kind: Tally| tally[kind as usize];
+    let per = |kind: Tally| format!("{:.1}", per_frame(of(kind), frames));
+    let millis = |kind: Tally| format!("{:.1}", per_frame(of(kind), frames) / 1e6);
+    tracing::info!(
+        target: "host",
+        queries = per(Tally::Submissions),
+        ranges = per(Tally::Ranges),
+        loud = per(Tally::Loud),
+        calls = per(Tally::Calls),
+        refused = per(Tally::Refused),
+        walked_mb = format!("{:.1}", per_frame(of(Tally::WalkedKib), frames) / 1024.0),
+        found_pages = per(Tally::Found),
+        kernel_ms = millis(Tally::KernelNs),
+        slow = per(Tally::Slow),
+        slow_ms = millis(Tally::SlowNs),
+        longest_ms = format!("{:.2}", longest as f64 / 1e6),
+        held_waits = per(Tally::HeldWaits),
+        held_ms = millis(Tally::HeldNs),
+        log_ms = millis(Tally::LogNs),
+        queries_ms = millis(Tally::SubmissionNs),
+        other_calls = per(Tally::OtherCalls),
+        other_ms = millis(Tally::OtherNs),
+        "the write log's questions per frame: the submitting thread's queries, then every other kernel call"
+    );
 }
 
 /// A submission's refreshes not done yet: one span per copy.
