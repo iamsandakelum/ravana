@@ -493,9 +493,10 @@ fn unfit(error: &GraphicsError) -> ! {
 
 /// The host device, made the first time on the chosen card; `None` when
 /// none could be made, warned of once. A card that cannot run the
-/// translated programs ends the run.
+/// translated programs ends the run. The program a send stores its short
+/// runs with is made ahead once the host is.
 pub fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| {
+    let made = HOST.get_or_init(|| {
         let card = adapter::chosen();
         match Host::on(card.as_ref().map(|card| &card.adapter)) {
             Ok(host) => {
@@ -509,7 +510,11 @@ pub fn host() -> Option<&'static Host> {
             }
         }
     })
-    .as_ref()
+    .as_ref();
+    if let Some(host) = made {
+        crate::memory::own::prepare(host);
+    }
+    made
 }
 
 /// The card's memory in use and its budget, in bytes, for the run's

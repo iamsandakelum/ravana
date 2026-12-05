@@ -346,16 +346,16 @@ pub unsafe extern "system" fn allocate(
     alignment: u64,
 ) -> *mut c_void {
     let alignment = usize::try_from(alignment).unwrap_or(0).max(LEAST_ALIGNMENT);
-    if !alignment.is_power_of_two() {
-        return std::ptr::null_mut();
-    }
-    let Some(length) = usize::try_from(size)
+    let length = usize::try_from(size)
         .ok()
-        .and_then(|size| size.checked_add(alignment))
+        .and_then(|size| size.checked_add(alignment));
+    let Some(blocks) = length
+        .filter(|_| alignment.is_power_of_two())
+        .and_then(upload::take)
     else {
-        return std::ptr::null_mut();
-    };
-    let Some(blocks) = upload::take(length) else {
+        if !EMPTY_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", size, alignment, "a list's upload memory comes back empty");
+        }
         return std::ptr::null_mut();
     };
     let place = blocks.start.next_multiple_of(alignment);
@@ -558,6 +558,9 @@ static NO_FRESH_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether a wait recorded with cuts off was said.
 static NO_CUTS_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether upload memory of a list coming back empty was said.
+static EMPTY_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A write done once the list at `this` has run, or at once without a PC
 /// list.

@@ -447,16 +447,21 @@ pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u
     let mut done = (0, 0);
     let mut spent = [Duration::ZERO; costs::PARTS];
     let read = textures_read(lists);
-    let steps = lists
-        .iter()
-        .enumerate()
-        .flat_map(|(index, list)| list.steps().iter().map(move |step| (index, step)));
-    for (index, step) in steps {
+    let steps = lists.iter().enumerate().flat_map(|(index, list)| {
+        list.steps()
+            .iter()
+            .enumerate()
+            .map(move |(at, step)| (index, at, step))
+    });
+    for (index, at, step) in steps {
         let started = Instant::now();
         let part = match step {
             Step::Refresh { copy, from, to } => {
                 pending.join(copy, *from, *to);
                 Part::Refresh
+            }
+            Step::Copy { .. } if lists.get(index).is_some_and(|list| list.copied_on_card(at)) => {
+                Part::TitleCopies
             }
             Step::Copy { to, from, length } => {
                 if writes_earlier_read(&read, index, *to, *length) {

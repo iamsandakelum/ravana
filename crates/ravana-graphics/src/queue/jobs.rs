@@ -273,6 +273,25 @@ impl LineWork for LineJob {
         matches!(self.work, Work::Lists { .. })
     }
 
+    fn mark_now() -> u64 {
+        crate::descriptor::aside::round_after_now()
+    }
+
+    fn mark_later() -> u64 {
+        crate::descriptor::aside::round_after_now()
+    }
+
+    fn raises(&self) -> bool {
+        match &self.work {
+            Work::Memory { wait, .. } => !crate::descriptor::aside::marks_on() || wait.met(),
+            _ => true,
+        }
+    }
+
+    fn marked(&mut self, mark: u64) {
+        handoff::give_mark(mark);
+    }
+
     fn expand(self) -> Vec<Self> {
         let Self { queue, work } = self;
         let Work::Lists { gathering, put } = work else {

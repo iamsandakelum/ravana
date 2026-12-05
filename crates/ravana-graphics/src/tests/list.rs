@@ -224,6 +224,32 @@ fn upload_blocks() {
     }
 }
 
+/// Views of Ravana's own of whole sections, as the platform's section
+/// windows and the watch's own views map them, lie above the title's
+/// 40-bit range, so an arena of upload memory asked after them still lies
+/// between 4 GiB and 2^37, where translated programs read it by address.
+#[test]
+fn own_views_leave_room_for_upload_arenas() {
+    if std::env::var_os("RAVANA_UPLOAD_LOW").is_some() {
+        return;
+    }
+    let sections: Vec<ravana_sys::section::Section> = (0..4)
+        .map(|_| ravana_sys::section::Section::new(64 << 20).unwrap())
+        .collect();
+    let views: Vec<ravana_sys::section::View> = sections
+        .iter()
+        .map(|section| section.map().unwrap())
+        .collect();
+    for view in &views {
+        assert!(view.as_ptr().addr() >= 1 << 41);
+    }
+    let blocks = upload::take(ARENA + BLOCK).unwrap();
+    assert!(blocks.start >= 1 << 32);
+    assert!(blocks.start + blocks.bytes <= 1 << 37);
+    upload::give_back(blocks);
+    drop(views);
+}
+
 /// Spec 06 3.15's rules for a wait being met: address 0 and memory that
 /// cannot be read meet any wait; values compare with the reference as
 /// asked, a 32-bit wait by the low halves, an unknown comparison meeting

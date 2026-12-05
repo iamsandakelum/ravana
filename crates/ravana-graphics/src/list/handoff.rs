@@ -37,6 +37,29 @@ static SUBMITTING: Mutex<()> = Mutex::new(());
 thread_local! {
     /// Whether this thread is inside a submission already.
     static INSIDE: Cell<bool> = const { Cell::new(false) };
+
+    /// The record round the submission the line runs next on this thread
+    /// needs, its mark, `RAVANA_HEAP_SYNC_AT_SUBMIT`; 0 for none known.
+    static MARK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The line is about to run on this thread a submission that needs record
+/// round `mark`, taken as the title submitted it.
+pub fn give_mark(mark: u64) {
+    MARK.with(|kept| kept.set(mark));
+}
+
+/// The round a submission that waited for flights to land waits for: one
+/// asked now, in place of `early`, as what it reads may have been written
+/// since that was asked.
+fn after_waiting(early: Option<Ticket>) -> Option<Ticket> {
+    let Some(fresh) = crate::descriptor::aside::ask_early() else {
+        return early;
+    };
+    Some(match early {
+        Some(early) => early.superseded(fresh),
+        None => fresh,
+    })
 }
 
 /// Whether a list named twice whose second naming was dropped was said.
@@ -90,7 +113,9 @@ impl Run {
     /// A signal or event the card refuses is logged and the submission goes
     /// on, as nothing waits for it then.
     pub fn run(self, host: &Host) {
-        let early = crate::descriptor::aside::ask_early();
+        let mark = MARK.with(|mark| mark.replace(0));
+        let early =
+            crate::descriptor::aside::after(mark).or_else(crate::descriptor::aside::ask_early);
         if INSIDE.with(Cell::get) {
             self.run_in_turn(host, early);
             return;
@@ -124,11 +149,12 @@ impl Run {
         let flying = super::flights::on();
         let begun = flying
             .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
-        let (drained, steps) = if flying {
+        let (drained, mut steps) = if flying {
             self.clear_the_way(host)
         } else {
             (false, None)
         };
+        let early = if drained { after_waiting(early) } else { early };
         let lists = self.lists();
         let awake = crate::memory::wide::hot();
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
@@ -147,11 +173,14 @@ impl Run {
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         drop(calm);
         let round = self.round_for(host, early);
-        let declared = self
+        let mut declared: Vec<crate::memory::back::Declared> = self
             .sides
             .iter()
             .flat_map(|side| side.host.declared().iter().cloned())
             .collect();
+        if let Some(steps) = steps.as_mut() {
+            declared.extend(steps.take_declared());
+        }
         let mut plan = crate::memory::back::before(host, declared);
         if let Some(steps) = &steps {
             steps.queue(host);
@@ -224,8 +253,12 @@ impl Run {
     /// submission came, unless its own copies wrote the memory of a placed
     /// heap, when a fresh one is asked in its place.
     fn round_for(&self, host: &Host, early: Option<Ticket>) -> Ticket {
+        let wrote = self.copies_wrote_heaps();
+        if wrote {
+            crate::descriptor::aside::copies_wrote_heaps();
+        }
         match early {
-            Some(early) if !self.copies_wrote_heaps() => early,
+            Some(early) if !wrote => early,
             early => {
                 let fresh = costs::timed(Part::RoundWait, || crate::descriptor::aside::ask(host));
                 match early {
@@ -250,17 +283,34 @@ impl Run {
             crate::resource::levels::settle(host);
             drop(calm);
         }
+        let refreshes = self.refreshes();
+        let crossed = super::flights::settle(Why::Read, || {
+            super::flights::refreshes_meet_card_copies(&refreshes)
+        });
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
         if !super::flights::touches(&ranges) {
-            return (false, None);
+            return (crossed, None);
         }
-        if let Some(steps) = super::card_steps::take(host, &mut self.sides, &reach) {
+        if let Some(steps) = super::card_steps::take(host, &mut self.sides, &self.order, &reach) {
             return (false, Some(steps));
         }
         super::flights::count_read_waits(&reach);
         let waited = super::flights::settle(Why::Read, || super::flights::touches(&ranges));
-        (waited, None)
+        (waited || crossed, None)
+    }
+
+    /// What its refresh steps bring up: each copy, by serial, with the
+    /// title range.
+    fn refreshes(&self) -> Vec<super::flights::Through> {
+        self.sides
+            .iter()
+            .flat_map(|side| side.host.steps())
+            .filter_map(|step| match step {
+                Step::Refresh { copy, from, to } => Some((copy.serial(), (*from, *to))),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The title memory its lists read or write at submission, or whose
@@ -533,6 +583,14 @@ impl super::flights::Lands for Landing {
             .as_ref()
             .map_or_else(Vec::new, crate::memory::back::Plan::writes_through)
     }
+
+    /// The title copies done on the card in front of its lists, by the
+    /// destination copy's serial, with each range.
+    fn copied(&self) -> Vec<super::flights::Through> {
+        self.steps
+            .as_ref()
+            .map_or_else(Vec::new, |steps| steps.copied().to_vec())
+    }
 }
 
 impl Landing {
@@ -563,11 +621,17 @@ impl Landing {
         }
     }
 
-    /// The title memory its lists' shaders are declared to write.
+    /// The title memory its lists' shaders, and the title copies done on
+    /// the card in front of them, are declared to write.
     fn written(&self) -> Vec<(u64, u64)> {
+        let copied = self
+            .steps
+            .iter()
+            .flat_map(|steps| steps.copied().iter().map(|&(_, range)| range));
         self.sides
             .iter()
             .flat_map(|side| written_by(&side.host))
+            .chain(copied)
             .collect()
     }
 

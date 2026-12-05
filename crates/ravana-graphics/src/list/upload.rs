@@ -36,6 +36,9 @@ const READ_WRITE: u32 = 0x04;
 /// Whether arenas lie low, between 4 GiB and 2^37.
 static UPLOAD_LOW: Flag = Flag::new("RAVANA_UPLOAD_LOW", Rule::OnUnlessZero);
 
+/// Arenas Windows refused so far, for the warnings.
+static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// The arenas, each its first byte, its bytes and its blocks taken, one
 /// bit each.
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -89,9 +92,41 @@ fn reserve(bytes: usize) -> Option<usize> {
     } else {
         Placement::ANYWHERE
     };
-    let start = vm::allocate(None, bytes, RESERVE_COMMIT_WATCHED, READ_WRITE, placement).ok()?;
+    let start = match vm::allocate(None, bytes, RESERVE_COMMIT_WATCHED, READ_WRITE, placement) {
+        Ok(start) => start,
+        Err(error) => {
+            refused(bytes, placement, &error);
+            return None;
+        }
+    };
     crate::memory::table::register(start as u64, bytes as u64, start);
     Some(start)
+}
+
+/// Says, the first 8 times and then at powers of two, that Windows refused
+/// an arena of `bytes` within `placement` with `error`, with the arenas
+/// held and what holds the most of the range: the title's upload memory
+/// then comes back empty, which the title takes for a failure.
+fn refused(bytes: usize, placement: Placement, error: &ravana_sys::SysError) {
+    let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if count > 8 && !count.is_power_of_two() {
+        return;
+    }
+    let (arenas, held) = {
+        let arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            arenas.len(),
+            arenas.iter().map(|arena| arena.bytes).sum::<usize>(),
+        )
+    };
+    let mut holders = vm::holders(placement.lowest, placement.highest);
+    holders.sort_unstable_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    let most: Vec<String> = holders
+        .iter()
+        .take(6)
+        .map(|(who, bytes)| format!("{who} {} MiB", bytes >> 20))
+        .collect();
+    tracing::warn!(target: "d3d12", count, bytes, arenas, held_mib = held >> 20, %error, holders = most.join(", "), "upload memory for the title's lists was refused");
 }
 
 /// `bytes` of upload memory, zeroed: a run of blocks of an arena, or an

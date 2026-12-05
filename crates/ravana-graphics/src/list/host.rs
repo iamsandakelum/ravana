@@ -151,6 +151,9 @@ struct FillUses {
     /// The pieces filled on the card at this submission, by processor
     /// address, which the processor leaves.
     card: HashSet<usize>,
+    /// The title copies done on the card at this submission, by their
+    /// place among the steps, which the processor leaves.
+    copies: HashSet<usize>,
 }
 
 /// A PC list.
@@ -414,6 +417,7 @@ impl HostList {
     /// be written in a frame kept with its textures is noted for that.
     pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
         crate::output::capture::targets::note(copy, wanted, self.number);
+        crate::output::capture::at::seen(copy);
         let wanted = copy.legal(wanted);
         self.keep_in_step(copy, wanted);
         self.want_plain(copy, wanted);
@@ -838,6 +842,18 @@ impl HostList {
     /// on the card at this submission.
     pub fn filled_on_card(&self, into: usize) -> bool {
         self.fills.card.contains(&into)
+    }
+
+    /// Notes that the title copy at place `step` among its steps is done on
+    /// the card at this submission: the processor leaves it.
+    pub fn copy_on_card(&mut self, step: usize) {
+        self.fills.copies.insert(step);
+    }
+
+    /// Whether the title copy at place `step` among its steps is done on
+    /// the card at this submission.
+    pub fn copied_on_card(&self, step: usize) -> bool {
+        self.fills.copies.contains(&step)
     }
 
     /// Asks for `length` bytes of title memory to be copied from `from` to
