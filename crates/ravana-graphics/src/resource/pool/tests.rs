@@ -38,11 +38,15 @@ fn the_tightest_range_is_taken() {
 
 /// The card keeps 64 empty blocks while it uses under 85 % of its budget,
 /// else 2, and 2 with no figures read; the PC keeps at most 8, 1 while
-/// short.
+/// short and none while its commit is critical.
 #[test]
 fn blocks_kept_follow_the_cards_use() {
-    assert_eq!(kept_for(Some((80, 100)), false), (SPARE_KEPT, PC_KEPT));
-    assert_eq!(kept_for(Some((90, 100)), false), (SPARE, SPARE));
-    assert_eq!(kept_for(None, false), (SPARE, SPARE));
-    assert_eq!(kept_for(Some((10, 100)), true), (SPARE_KEPT, 1));
+    assert_eq!(
+        kept_for(Some((80, 100)), false, false),
+        (SPARE_KEPT, PC_KEPT)
+    );
+    assert_eq!(kept_for(Some((90, 100)), false, false), (SPARE, SPARE));
+    assert_eq!(kept_for(None, false, false), (SPARE, SPARE));
+    assert_eq!(kept_for(Some((10, 100)), true, false), (SPARE_KEPT, 1));
+    assert_eq!(kept_for(Some((10, 100)), true, true), (SPARE_KEPT, 0));
 }

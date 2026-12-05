@@ -841,20 +841,22 @@ fn copies_wait_for_room() {
     drop((filled_memory, target_memory, memory));
 }
 
-/// The PC short of memory refuses no copy: with the PC's memory under its
-/// line and the PC short, the PC's memory has room and takes a copy, and
+/// The PC short of memory takes no copies into its memory: with the PC's
+/// memory under its line it has room only while the PC is not short, and
 /// past its line it refuses as before; the pool of upload buffers, trimmed
 /// to nothing, gives back the bytes it kept.
 #[test]
-fn short_memory_refuses_no_copy() {
+fn short_memory_takes_no_copy_into_the_pc() {
     use crate::resource::room::{pc_has_room, read, take_pc};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     read((0, 0), (1 << 30, 4 << 30), true);
+    assert!(!pc_has_room());
+    read((0, 0), (1 << 30, 4 << 30), false);
     assert!(pc_has_room());
     assert!(take_pc(64 << 10));
-    read((0, 0), (4 << 30, 4 << 30), true);
+    read((0, 0), (4 << 30, 4 << 30), false);
     assert!(!take_pc(64 << 10));
     read((0, 0), (0, 0), false);
     let Some(host) = crate::host::host() else {

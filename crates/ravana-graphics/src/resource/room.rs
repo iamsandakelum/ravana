@@ -73,8 +73,15 @@ impl Account {
     /// Whether anything more fits with `kept` bytes kept aside: under the
     /// line, or no line known.
     pub fn has_room_keeping(&self, kept: u64) -> bool {
+        self.has_room_crediting(kept, 0)
+    }
+
+    /// Whether anything more fits with `kept` bytes kept aside and
+    /// `credit` bytes of its use free for copies all the same: under the
+    /// line, or no line known.
+    pub fn has_room_crediting(&self, kept: u64, credit: u64) -> bool {
         let line = self.line();
-        line == 0 || self.in_use().saturating_add(kept) < line
+        line == 0 || self.in_use().saturating_sub(credit).saturating_add(kept) < line
     }
 
     /// Takes `bytes` for a copy when they fit under the line, or with no
@@ -86,8 +93,19 @@ impl Account {
     /// Takes `bytes` for a copy when they fit under the line with `kept`
     /// bytes kept aside, or with no line known: whether they were taken.
     pub fn take_keeping(&self, bytes: u64, kept: u64) -> bool {
+        self.take_crediting(bytes, kept, 0)
+    }
+
+    /// Takes `bytes` for a copy when they fit under the line with `kept`
+    /// bytes kept aside and `credit` bytes of its use free for copies all
+    /// the same, or with no line known: whether they were taken.
+    pub fn take_crediting(&self, bytes: u64, kept: u64, credit: u64) -> bool {
         let line = self.line();
-        let used = self.used.load(Ordering::Relaxed).saturating_add(kept);
+        let used = self
+            .used
+            .load(Ordering::Relaxed)
+            .saturating_sub(credit)
+            .saturating_add(kept);
         self.since
             .try_update(Ordering::AcqRel, Ordering::Relaxed, |since| {
                 let after = since.saturating_add(bytes);
@@ -239,16 +257,35 @@ pub const fn targets_kept(most: u64, targets: u64, still: u64, settle: u64) -> u
     }
 }
 
-/// The most room kept for render targets, in bytes.
+/// The most room kept for render targets, in bytes: as asked, or the
+/// console's profile scaled by the share of the output's area DLSS
+/// renders, when it runs, as the profile was measured for targets made at
+/// the output's size.
 fn most_for_targets() -> u64 {
     let profile = match crate::console() {
         Console::SeriesX => 3_072,
         Console::SeriesS => 1_536,
     };
-    let mib = ROOM_FOR_TARGETS
-        .get()
-        .map_or(profile, |asked| asked.clamp(0, 8_192));
-    u64::try_from(mib).unwrap_or(0) << 20
+    if let Some(asked) = ROOM_FOR_TARGETS.get() {
+        return u64::try_from(asked.clamp(0, 8_192)).unwrap_or(0) << 20;
+    }
+    let share = match crate::effective::effective().upscaling.runs {
+        ravana_core::graphics::Upscaling::Dlss(mode) => {
+            crate::upscale::plan::area_share(crate::upscale::plan::dlss_value(mode))
+        }
+        _ => None,
+    };
+    scaled_for_targets(profile << 20, share)
+}
+
+/// `profile` bytes kept for render targets made at the output's size,
+/// scaled by the `share` of the output's area they are made at, as a
+/// numerator and denominator; all of it with none.
+pub const fn scaled_for_targets(profile: u64, share: Option<(u64, u64)>) -> u64 {
+    match share {
+        Some((times, over)) if over > 0 && times < over => profile / over * times,
+        _ => profile,
+    }
 }
 
 /// The room to keep for render targets of `targets` bytes at `now`
@@ -407,8 +444,13 @@ pub const fn prefetch_most(bytes: u64, critical: bool, short: bool) -> u64 {
 /// second of a refused upload buffer, and the PC short of memory as the
 /// last sweep found it.
 pub fn prefetch_limit(bytes: u64) -> u64 {
-    let critical = uploads_refused() || commit_free() < CRITICAL_COMMIT;
-    prefetch_most(bytes, critical, short())
+    prefetch_most(bytes, critical(), short())
+}
+
+/// Whether the PC's commit is critical: an upload buffer refused in the
+/// last half second, or less commit free than the critical line.
+pub fn critical() -> bool {
+    uploads_refused() || commit_free() < CRITICAL_COMMIT
 }
 
 /// Whether the PC is short of memory after a reading of `physical` bytes of
@@ -447,15 +489,15 @@ pub fn limited_ram() -> bool {
 /// Takes `bytes` of the card's memory for a copy of a game-filled texture,
 /// which may wait, spec 07 3.13's room check: always while such copies
 /// stand under the floor; else when they fit under the line with the room
-/// kept for buffer copies and render targets not made yet, or no line is
-/// known, and the card's use stays 256 MiB under its budget. Whether they
-/// were taken.
+/// kept for buffer copies and render targets not made yet, what lies free
+/// in the pool's card blocks counted as room, or no line is known, and the
+/// card's use stays 256 MiB under its budget. Whether they were taken.
 pub fn take_card(bytes: u64) -> bool {
     if under_floor() {
         CARD.count(bytes);
         return true;
     }
-    if !CARD.take_keeping(bytes, kept()) {
+    if !CARD.take_crediting(bytes, kept(), super::pool::card_room()) {
         return false;
     }
     if near_budget() {
@@ -510,10 +552,11 @@ static GONE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Whether the card has room for more copies of the title's textures, spec
 /// 07 3.13's room check: such copies under the floor; else its use, with
 /// what copies took since the last sweep and the room kept for buffer
-/// copies and render targets not made yet, under the line, and 256 MiB
-/// under its budget; yes until a sweep has read it.
+/// copies and render targets not made yet, less what lies free in the
+/// pool's card blocks, under the line, and 256 MiB under its budget; yes
+/// until a sweep has read it.
 pub fn has_room() -> bool {
-    under_floor() || (CARD.has_room_keeping(kept()) && !near_budget())
+    under_floor() || (CARD.has_room_crediting(kept(), super::pool::card_room()) && !near_budget())
 }
 
 /// Whether a card using `used` bytes of `budget` has room for more
@@ -523,11 +566,12 @@ pub fn room_at(used: u64, budget: u64, percent: Option<i64>) -> bool {
 }
 
 /// Whether the PC's memory the card reads has room for copies of the
-/// title's textures, spec 07 3.13's PC room: figures read, and its use
-/// with what copies took since under its line, the PC short of memory or
-/// not; no until a sweep has read them.
+/// title's textures, spec 07 3.13's PC room: figures read, its use with
+/// what copies took since under its line, and the PC not short of memory,
+/// as copies there take the very memory it lacks and a PC short of it
+/// stops making its buffers resident; no until a sweep has read them.
 pub fn pc_has_room() -> bool {
-    PC.line() > 0 && PC.has_room()
+    PC.line() > 0 && PC.has_room() && !short()
 }
 
 /// Whether `used` bytes of a shared `budget` leave the PC's memory room
