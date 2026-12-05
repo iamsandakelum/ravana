@@ -44,8 +44,19 @@ thread_local! {
     static MOST_FORCED: Cell<usize> = const { Cell::new(0) };
 }
 
+/// What lands a flight once the card has run it: its plan of what shaders
+/// wrote, taken out so a batch of flights compares and fetches together,
+/// spec 03 3.10, then the rest of its landing.
+pub trait Lands: Send {
+    /// The plan of what its shaders wrote, taken out; none the second time.
+    fn plan(&mut self) -> Option<crate::memory::back::Plan>;
+
+    /// Lands the rest once every plan of its batch is in title memory.
+    fn land(self: Box<Self>, host: &Host);
+}
+
 /// What lands a flight once the card has run it.
-pub type Land = Box<dyn FnOnce(&Host) + Send>;
+pub type Land = Box<dyn Lands>;
 
 /// One thing in the landing line, in the order it came.
 enum Item {
@@ -148,6 +159,10 @@ static POKE: Condvar = Condvar::new();
 /// as the relay leaves that to it.
 static LEVELS_DUE: AtomicU8 = AtomicU8::new(0);
 
+/// A test's hold on the relay: while set, it lands nothing.
+#[cfg(test)]
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 thread_local! {
     /// Whether this thread is the relay.
     static RELAY: Cell<bool> = const { Cell::new(false) };
@@ -208,6 +223,13 @@ pub fn force_stage(stage: u8) {
 #[cfg(test)]
 pub fn force_most(lists: usize) {
     MOST_FORCED.set(lists);
+}
+
+/// Holds the relay from landing anything, or lets it go on, for a test
+/// that needs flights landed in one batch.
+#[cfg(test)]
+pub fn hold_relay(held: bool) {
+    HELD.store(held, Ordering::SeqCst);
 }
 
 /// `ranges` joined into `into`, which stays sorted and joined.
@@ -391,6 +413,10 @@ fn relay() {
         crate::failure::fail("no event for the thread that lands flights");
     };
     loop {
+        #[cfg(test)]
+        while HELD.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let next = {
             let mut line = line();
             loop {
@@ -435,17 +461,35 @@ fn relay() {
     }
 }
 
-/// Lands `items` taken out of the line, in order: each flight's landing
-/// done, each signal set; then the line's written memory made again of
-/// what is left, the waiters told and the helper poked.
-fn land(host: &Host, items: Vec<Item>) {
+/// Lands `items` taken out of the line, spec 03 3.10's batch: what the
+/// shaders of all its flights wrote compared, fetched together and merged,
+/// before anything else; then in order each flight's landing done and
+/// each signal set; then the line's written memory made again of what is
+/// left, the waiters told and the helper poked.
+fn land(host: &Host, mut items: Vec<Item>) {
     if host.removed().is_some() {
         crate::failure::fail("flights on the card");
+    }
+    let plans: Vec<crate::memory::back::Plan> = items
+        .iter_mut()
+        .filter_map(|item| match item {
+            Item::Flight(_, landing, ..) => landing.plan(),
+            Item::Signal(..) => None,
+        })
+        .collect();
+    if !plans.is_empty() {
+        let bringing_back = Instant::now();
+        crate::memory::back::after_all(host, plans);
+        crate::output::costs::add(
+            crate::output::costs::Cost::CopyBack,
+            bringing_back.elapsed(),
+            0,
+        );
     }
     for item in items {
         match item {
             Item::Flight(_, landing, ..) => {
-                landing(host);
+                landing.land(host);
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
             }
             Item::Signal(fence, value) => unsafe {

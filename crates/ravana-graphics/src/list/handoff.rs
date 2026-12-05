@@ -175,11 +175,11 @@ impl Run {
             order: self.order,
             leads,
             firsts,
-            plan,
+            plan: Some(plan),
         };
         let running = Instant::now();
         host.queue_lists(&lists);
-        crate::memory::back::queue_compare(host, &mut landing.plan);
+        landing.queue_compare(host);
         if flying {
             landing.fly(host);
             return;
@@ -341,8 +341,23 @@ struct Landing {
     leads: Vec<HostList>,
     /// The copies whose first upload a lead-in recorded.
     firsts: Vec<Arc<PcTexture>>,
-    /// What shaders wrote, to compare after the lists.
-    plan: crate::memory::back::Plan,
+    /// What shaders wrote, to compare after the lists, until the relay
+    /// takes it for its batch.
+    plan: Option<crate::memory::back::Plan>,
+}
+
+impl super::flights::Lands for Landing {
+    /// The plan of what its shaders wrote, taken out for the relay's batch.
+    fn plan(&mut self) -> Option<crate::memory::back::Plan> {
+        self.plan.take()
+    }
+
+    /// Lands the rest once its batch's plans are merged, the slots of grown
+    /// copies left due for the submitting side.
+    fn land(self: Box<Self>, host: &Host) {
+        self.land_parts(host);
+        super::flights::levels_due();
+    }
 }
 
 impl Landing {
@@ -356,20 +371,20 @@ impl Landing {
             Ok(value) => {
                 let written = self.written();
                 let lists = self.leads.len() + self.order.len();
-                super::flights::fly(
-                    value,
-                    &written,
-                    lists,
-                    Box::new(move |host: &Host| {
-                        self.land_parts(host);
-                        super::flights::levels_due();
-                    }),
-                );
+                super::flights::fly(value, &written, lists, Box::new(self));
             }
             Err(error) => {
                 tracing::warn!(target: "d3d12", %error, "a flight's signal was refused");
                 self.land(host);
             }
+        }
+    }
+
+    /// Puts on the queue, right after its lists, the compare on the card of
+    /// what their shaders are declared to write.
+    fn queue_compare(&mut self, host: &Host) {
+        if let Some(plan) = self.plan.as_mut() {
+            crate::memory::back::queue_compare(host, plan);
         }
     }
 
@@ -394,9 +409,9 @@ impl Landing {
 
     /// Lands the submission on `host` once the card has run it: the first
     /// uploads noted finished, the lead-ins recycled, what shaders wrote
-    /// brought back, each list's deferred writes done in the order the
-    /// lists ran, their upload memory given back and the lists to the
-    /// pool.
+    /// brought back unless the relay took its plan for its batch, each
+    /// list's deferred writes done in the order the lists ran, their upload
+    /// memory given back and the lists to the pool.
     fn land_parts(self, host: &Host) {
         let finished = host.finished();
         for copy in self.firsts {
@@ -405,9 +420,11 @@ impl Landing {
         for lead in self.leads {
             lead.recycle();
         }
-        let bringing_back = Instant::now();
-        crate::memory::back::after(host, self.plan);
-        costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
+        if let Some(plan) = self.plan {
+            let bringing_back = Instant::now();
+            crate::memory::back::after(host, plan);
+            costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
+        }
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {
                 side.host.finish();

@@ -61,6 +61,10 @@ static FETCHED: AtomicU64 = AtomicU64::new(0);
 /// Bytes fetched from the card since the last line.
 static FETCHED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Fetches made, each one list bringing pieces down, since the last meter
+/// second and in all.
+static FETCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether what shaders write into write-combined memory stays on the
 /// card, spec 01 3.11: `RAVANA_WC_NO_BACK`, on unless 0.
 static WC_NO_BACK: Flag = Flag::new("RAVANA_WC_NO_BACK", Rule::OnUnlessZero);
@@ -124,8 +128,9 @@ fn speak(_frames: u64, _long: bool) {
         tracing::info!(target: "d3d12", left_mb = format_args!("{:.1}", megabytes(left)), "shader writes declared in write-combined memory left on the card");
     }
     let (pieces, fetched, bytes) = (take(&CARD_PIECES), take(&FETCHED), take(&FETCHED_BYTES));
+    let lists = take(&FETCHES[0]);
     if pieces > 0 {
-        tracing::info!(target: "d3d12", pieces, fetched, fetched_mb = format_args!("{:.1}", megabytes(bytes)), "pieces compared on the card");
+        tracing::info!(target: "d3d12", pieces, fetched, fetch_lists = lists, fetched_mb = format_args!("{:.1}", megabytes(bytes)), "pieces compared on the card");
     }
 }
 
@@ -481,48 +486,76 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
 /// flights on the merges follow spec 01 3.13, and every fetch still to be
 /// merged is then known to have come after the plan's last send.
 pub fn after(host: &Host, plan: Plan) {
-    let Plan {
-        declared,
-        snapshots,
-        ahead,
-        passes,
-        words,
-        results,
-        behind,
-    } = plan;
-    let flying = crate::list::flights::on().then_some(behind);
-    for list in ahead {
-        list.recycle();
-    }
-    for (copy, from, before) in snapshots {
-        merge_snapshot(&copy, from, &before, flying.is_some());
-        give_back_snapshot(before);
-    }
-    if let Some((card_results, back)) = results {
-        if !passes.is_empty() {
-            compared(host, &passes, words, &back, flying);
+    land_plans(host, vec![plan], crate::list::flights::on());
+}
+
+/// After the lists of a batch of flights, the card having run them all,
+/// spec 03 3.10: each plan's lists recycled and snapshots merged, in
+/// order; the compare results of every plan read and the pieces flagged
+/// under any of them fetched once, in one list, behind the newest plan's
+/// last send, and merged by spec 01 3.13's rules; then every plan's
+/// copies done with their ranges.
+pub fn after_all(host: &Host, plans: Vec<Plan>) {
+    land_plans(host, plans, true);
+}
+
+/// Lands `plans` as [`after`] and [`after_all`] say, by spec 01 3.13's
+/// rules when `flying`: one fetch for the pieces any plan's compare
+/// flagged, each piece once, behind the last send of the newest plan, as
+/// the card ran every plan's lists before it.
+fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
+    let behind = plans.iter().map(|plan| plan.behind).max().unwrap_or(0);
+    let several = plans.len() > 1;
+    let mut flagged: Vec<(Arc<Copy>, u64)> = Vec::new();
+    let mut done = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let Plan {
+            declared,
+            snapshots,
+            ahead,
+            passes,
+            words,
+            results,
+            ..
+        } = plan;
+        for list in ahead {
+            list.recycle();
         }
-        keep_results_pair((card_results, back));
+        for (copy, from, before) in snapshots {
+            merge_snapshot(&copy, from, &before, flying);
+            give_back_snapshot(before);
+        }
+        if let Some((card_results, back)) = results {
+            if !passes.is_empty() {
+                flagged.extend(flags(&passes, words, &back));
+            }
+            keep_results_pair((card_results, back));
+        }
+        done.push(declared);
     }
-    for (copy, ranges) in &declared {
-        copy.done(ranges);
+    if several {
+        flagged.sort_unstable_by_key(|(copy, piece)| (copy.serial(), *piece));
+        flagged.dedup_by(|next, kept| Arc::ptr_eq(&next.0, &kept.0) && next.1 == kept.1);
     }
-    if flying.is_some() {
+    FETCHED.fetch_add(flagged.len() as u64, Ordering::Relaxed);
+    fetch_and_merge(host, &flagged, flying.then_some(behind));
+    for declared in &done {
+        for (copy, ranges) in declared {
+            copy.done(ranges);
+        }
+    }
+    if flying {
         super::card::landed_behind(behind);
     }
 }
 
-/// Reads what the compare queued after the lists left in `back` for
-/// `passes`, `words` result words, and fetches and merges the pieces whose
-/// hashes changed, by spec 01 3.13's rules for a fetch behind send
-/// `flying` when flights are on.
-fn compared(
-    host: &Host,
+/// The pieces whose hashes changed, as the compare queued after the lists
+/// left them in `back` for `passes`, `words` result words.
+fn flags(
     passes: &[(Arc<Copy>, (u64, u64), u64)],
     words: u64,
     back: &Buffer,
-    flying: Option<u64>,
-) {
+) -> Vec<(Arc<Copy>, u64)> {
     let flags = std::ptr::with_exposed_provenance::<u32>(back.cpu);
     let mut flagged: Vec<(Arc<Copy>, u64)> = Vec::new();
     for (copy, (first, count), word) in passes {
@@ -535,8 +568,12 @@ fn compared(
         }
     }
     CARD_PIECES.fetch_add(words, Ordering::Relaxed);
-    FETCHED.fetch_add(flagged.len() as u64, Ordering::Relaxed);
-    fetch_and_merge(host, &flagged, flying);
+    flagged
+}
+
+/// Fetches made so far, each one list bringing pieces down.
+pub fn fetches() -> u64 {
+    FETCHES[1].load(Ordering::Relaxed)
 }
 
 /// Merges into title memory what shaders changed in the range of `copy`
@@ -609,6 +646,9 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)], flying: Option<u64
     let aside = flying.is_some() && super::fetch::run(host, record);
     if !aside {
         run_on_card(host, |list| record(list.list()));
+    }
+    for count in &FETCHES {
+        count.fetch_add(1, Ordering::Relaxed);
     }
     for ((copy, _), (&(from, to), &place)) in flagged.iter().zip(spans.iter().zip(&places)) {
         let length = usize::try_from(to - from).unwrap_or(0);

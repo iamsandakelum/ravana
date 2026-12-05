@@ -1580,6 +1580,91 @@ fn writes_to_card_sides_do_not_wait_for_flights() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
+/// On the card, spec 03 3.10 with flights on for this thread: two flights
+/// writing the same piece of a copy with a card side, held on the card
+/// behind a fence and then by the relay until the card has run both, land
+/// as one batch: one fetch brings the piece down once, both writes reach
+/// title memory and the bytes beside them stay the title's.
+#[test]
+fn a_batch_of_flights_fetches_once() {
+    use crate::list::flights;
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use crate::memory::factory::{Kind, make};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 2_usize << 20;
+    let title = vec![0x5A_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0079_usize;
+    register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    let Some(card) = copy.card() else {
+        unregister(start, object);
+        return;
+    };
+    flights::force(true);
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    let offset = 1_u64 << 20;
+    let blocker: ID3D12Fence =
+        unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+    let unblock = Unblock(blocker);
+    flights::hold_relay(true);
+    let mut kept = Vec::new();
+    for (place, byte) in [(300_u64, 0x3C_u8), (600, 0x4D)] {
+        let mut list = HostList::fresh(host).unwrap();
+        list.declare_written(&copy, start + offset, 64 << 10);
+        let Some(upload) = make(host, Kind::Upload, 16) else {
+            panic!("no upload buffer");
+        };
+        let at = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+        unsafe { at.write_bytes(byte, 16) };
+        unsafe {
+            list.list().CopyBufferRegion(
+                &card.card.resource,
+                offset + place,
+                &upload.resource,
+                0,
+                16,
+            );
+        }
+        assert!(list.close().is_ok());
+        Run {
+            sides: vec![Side {
+                host: list,
+                uploads: Vec::new(),
+            }],
+            order: vec![0],
+        }
+        .run(host);
+        kept.push(upload);
+    }
+    let fetches = crate::memory::back::fetches();
+    drop(unblock);
+    let ran = host.run_now(&[]).is_ok();
+    flights::hold_relay(false);
+    flights::drain();
+    flights::force(false);
+    assert!(ran);
+    assert_eq!(crate::memory::back::fetches(), fetches + 1);
+    let place = usize::try_from(offset).unwrap_or(0);
+    assert_eq!(title[place + 300..place + 316], [0x3C; 16]);
+    assert_eq!(title[place + 600..place + 616], [0x4D; 16]);
+    assert_eq!((title[place + 299], title[place + 316]), (0x5A, 0x5A));
+    assert_eq!((title[place + 599], title[place + 616]), (0x5A, 0x5A));
+    drop(kept);
+    unregister(start, object);
+}
+
 /// On the card, spec 03 3.7 with flights on for this thread and the most
 /// lists in the air set to 2: a submission of three lists, past the most,
 /// is in the line no more once it is sent, as sending waited for its
