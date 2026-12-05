@@ -1157,6 +1157,141 @@ fn landings_are_not_sent_again() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
+/// Sends what the copies' PC sides changed to their card sides on `host`
+/// and waits for the card, the send's list recycled after.
+fn sent_and_run(host: &crate::host::Host) {
+    let (_, list) = crate::memory::card::send(host);
+    assert!(host.run_now(&[]).is_ok());
+    if let Some(list) = list {
+        list.recycle();
+    }
+}
+
+/// Copies `bytes` to `at` of `card` on `host` from upload memory, as a
+/// shader's write would put them there, and waits for the card.
+fn written_on_card(
+    host: &crate::host::Host,
+    card: &crate::memory::card::CardSide,
+    at: u64,
+    bytes: &[u8],
+) {
+    use crate::memory::factory::{Kind, make};
+    let length = bytes.len() as u64;
+    let Some(upload) = make(host, Kind::Upload, length) else {
+        panic!("no upload buffer");
+    };
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { into.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&card.card.resource, at, &upload.resource, 0, length);
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+}
+
+/// The `count` bytes at `at` of `card` on `host`, read back through the
+/// card.
+fn read_from_card(
+    host: &crate::host::Host,
+    card: &crate::memory::card::CardSide,
+    at: u64,
+    count: usize,
+) -> Vec<u8> {
+    use crate::memory::factory::{Kind, make};
+    let length = count as u64;
+    let Some(back) = make(host, Kind::ReadBack, length) else {
+        panic!("no read-back buffer");
+    };
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&back.resource, 0, &card.card.resource, at, length);
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+    let from = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    unsafe { std::slice::from_raw_parts(from, count) }.to_vec()
+}
+
+/// On the card, spec 01 3.19 with values of our own and
+/// `RAVANA_WC_KEEP_STORES` on for this thread: in a copy of 2 MiB that
+/// write-combined memory holds, whose shaders' writes stay on the card, a
+/// write on the card survives a later refresh of its part, whose
+/// page the notes call never held as only parts of it were ever taken and
+/// another range is now the copy's last and longest, since only dwords
+/// title memory changed go up; a dword the title then writes there goes up
+/// beside it, the card's write kept.
+#[test]
+fn writes_left_on_the_card_survive_refreshes() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 2 << 20;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    ravana_watch::notices::write_combined(memory, size);
+    let object = 0x5150_007A_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if let Some(card) = copy.card().filter(|_| copy.combined()) {
+        crate::memory::back::force_keep_stores(true);
+        assert!(ravana_sys::safe::write(memory, &vec![3; size]));
+        let range = [(memory, memory + size)];
+        let refreshed = |from: u64, bytes: u64| {
+            ravana_watch::ask::submission(&range);
+            let taken = copy.refresh(base + from, bytes);
+            ravana_watch::ask::end_standing();
+            taken
+        };
+        assert_eq!(refreshed(70_000, 200), 200);
+        sent_and_run(host);
+        let mut list = crate::list::host::HostList::fresh(host).unwrap();
+        list.declare_written(&copy, base + 69_632, 4096);
+        assert!(list.declared().is_empty());
+        list.recycle();
+        written_on_card(host, card, 70_100, &[7; 16]);
+        assert!(refreshed(300_000, 5_000) > 0);
+        sent_and_run(host);
+        refreshed(70_000, 200);
+        sent_and_run(host);
+        let kept = read_from_card(host, card, 70_100, 16);
+        assert!(ravana_sys::safe::write(memory + 70_150, &[9; 4]));
+        refreshed(70_000, 200);
+        sent_and_run(host);
+        let both = read_from_card(host, card, 70_100, 54);
+        crate::memory::back::force_keep_stores(false);
+        assert_eq!(
+            kept, [7; 16],
+            "a refresh put title memory over the card's write"
+        );
+        assert_eq!(
+            (both[..16].to_vec(), both[50..54].to_vec()),
+            (vec![7; 16], vec![9; 4])
+        );
+        assert_eq!(both[16..50], [3; 34]);
+    }
+    drop(copy);
+    unregister(base, object);
+    ravana_watch::notices::freed(memory, size);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
 /// On the card, spec 01 3.13 with values of our own: a landing in flight
 /// takes a byte the card changed for a shader write, but not where the PC
 /// side holds game bytes that have not gone up yet, nor those of a send
