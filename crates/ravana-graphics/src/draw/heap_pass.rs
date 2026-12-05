@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::{Flag, Number, Rule};
 
 use super::backlog::{Backlog, Due, Print, Shadow, Verdict, serve};
 use super::footprints::{Footprints, Rule as Staleness};
@@ -105,9 +105,29 @@ const MOST_REFUSED: (usize, usize) = (1024, 256);
 /// The bytes asked for between two looks at the card's room.
 const ROOM_EVERY: u64 = 32 << 20;
 
-/// The due slots a pass takes between two askings whether the PC's free
-/// commit still admits it.
-const ADMIT_EVERY: usize = 6;
+/// The milliseconds a frame's passes other than a bake's take together at
+/// most: `RAVANA_TEXTURE_PASSES_MS`, 8 unless set; 0 lets each take its
+/// own.
+static PASSES_MS: Number = Number::new("RAVANA_TEXTURE_PASSES_MS");
+
+/// The frame passes' milliseconds when the switch is unset.
+const PASSES_MS_DEFAULT: i64 = 8;
+
+/// The most milliseconds a frame's passes are given together.
+const MOST_PASSES_MS: u64 = 1_000;
+
+/// The card line over which, with room for copies and the PC not short of
+/// memory, a frame's passes take twice their milliseconds.
+const LARGE_CARD: u64 = 12 << 30;
+
+/// The frame whose passes' spending is counted.
+static SPENT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The bytes of the textures the frame's passes asked uploads of.
+static SPENT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The nanoseconds the frame's passes other than a bake's took.
+static SPENT_NANOS: AtomicU64 = AtomicU64::new(0);
 
 /// When the last texture pass ran, in milliseconds since the first.
 static LAST_PASS: AtomicU64 = AtomicU64::new(0);
@@ -139,6 +159,110 @@ fn since_last_pass() -> u64 {
     static FIRST: LazyLock<Instant> = LazyLock::new(Instant::now);
     let now = u64::try_from(FIRST.elapsed().as_millis()).unwrap_or(u64::MAX);
     now.saturating_sub(LAST_PASS.swap(now, Ordering::Relaxed))
+}
+
+/// What the passes of `frame` spent so far, the bytes asked and the
+/// nanoseconds taken, counted from nothing again at a new frame.
+fn spent_in(frame: u64) -> (u64, u64) {
+    if SPENT_FRAME.swap(frame, Ordering::Relaxed) != frame {
+        SPENT_BYTES.store(0, Ordering::Relaxed);
+        SPENT_NANOS.store(0, Ordering::Relaxed);
+    }
+    (
+        SPENT_BYTES.load(Ordering::Relaxed),
+        SPENT_NANOS.load(Ordering::Relaxed),
+    )
+}
+
+/// The milliseconds a frame's passes other than a bake's take together of
+/// the `passes` asked: twice them over a card `line` of 12 GiB while there
+/// is `room` for copies and the PC is not `short` of memory; 1,000 at most.
+pub const fn frame_cap(passes: u64, line: u64, room: bool, short: bool) -> u64 {
+    let cap = if room && !short && line > LARGE_CARD {
+        passes.saturating_mul(2)
+    } else {
+        passes
+    };
+    if cap < MOST_PASSES_MS {
+        cap
+    } else {
+        MOST_PASSES_MS
+    }
+}
+
+/// The time a pass of `milliseconds` has of a frame's `cap` milliseconds
+/// when the frame's passes took `spent` nanoseconds.
+pub fn span_left(milliseconds: u64, cap: u64, spent: u64) -> Duration {
+    Duration::from_millis(milliseconds)
+        .min(Duration::from_millis(cap).saturating_sub(Duration::from_nanos(spent)))
+}
+
+/// The time a pass of `milliseconds` has now: all of it for a `bake`'s, or
+/// with the frame passes' switch at 0; else what the frame's cap leaves of
+/// it after the frame's passes took `spent` nanoseconds, with `room` for
+/// copies or not.
+fn pass_span(milliseconds: u64, bake: bool, spent: u64, room: bool) -> Duration {
+    let passes = u64::try_from(PASSES_MS.or(PASSES_MS_DEFAULT)).unwrap_or(0);
+    if bake || passes == 0 {
+        return Duration::from_millis(milliseconds);
+    }
+    let line = crate::resource::room::accounts()[0].1;
+    let cap = frame_cap(passes, line, room, crate::resource::room::short());
+    span_left(milliseconds, cap, spent)
+}
+
+/// The bytes the frame's passes may have asked when a pass of `budget`
+/// stops, the frame's passes having asked `spent` before it: the frame
+/// pass's own bytes, which count the frame's whole, and another's on top
+/// of `spent`.
+pub const fn frame_bytes(budget: Budget, spent: u64) -> u64 {
+    if budget.frame {
+        budget.bytes
+    } else {
+        spent.saturating_add(budget.bytes)
+    }
+}
+
+/// [`frame_bytes`] for a pass of `budget` after `spent`, held to the
+/// prefetch limit unless for a bake or with the staging window's bytes set
+/// by hand.
+fn pass_bytes(budget: Budget, spent: u64) -> u64 {
+    let most = frame_bytes(budget, spent);
+    if budget.bake || copies::window_set() {
+        most
+    } else {
+        crate::resource::room::prefetch_limit(most)
+    }
+}
+
+/// Whether there is room for more copies as a pass begins, the first pass
+/// to find none saying so.
+fn room_at_start() -> bool {
+    let room = room_for_copies();
+    if !room && NO_ROOM.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(target: "d3d12", "no room for more copies of the title's textures: the texture pass holds slots back until there is");
+    }
+    room
+}
+
+/// Whether slots refused for room are held back, and the refusals after
+/// which a pass stops: held back and 1,024, or left due and 256 with
+/// `RAVANA_FULL_CARD_PASS=0`.
+fn refusal_rule() -> (bool, usize) {
+    if FULL_CARD_PASS.on() {
+        (true, MOST_REFUSED.0)
+    } else {
+        (false, MOST_REFUSED.1)
+    }
+}
+
+/// Counts the time since a pass `began` among the frame's passes, unless
+/// it ran for a bake, `baking`.
+fn count_time(began: Instant, baking: bool) {
+    if !baking {
+        let took = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        SPENT_NANOS.fetch_add(took, Ordering::Relaxed);
+    }
 }
 
 /// A range of title memory and the copy holding it.
@@ -400,16 +524,16 @@ pub fn slot_made(
 /// sixteenth in turn and those made since, each slot's buffer found in its
 /// copy of title memory; then every range known, joined by copy and cut to
 /// the copy's end, asked of the list to be brought up to date at
-/// submission.
-pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) {
+/// submission. Whether it ran, the first time this frame for the heap.
+pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> bool {
     let Some(state) = state_of(heap) else {
-        return;
+        return false;
     };
     let frame = crate::frames_begun();
     let look: Vec<u32> = {
         let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         if buffers.frame == Some(frame) {
-            return;
+            return false;
         }
         buffers.frame = Some(frame);
         let whole = buffers.passes == 0 || !HEAP_SPREAD.on();
@@ -466,6 +590,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) {
             list.refresh(&copy, from, to - from);
         }
     }
+    true
 }
 
 /// Slot `slot` of the title view heap `heap` was made null to free room
@@ -505,6 +630,9 @@ pub struct Budget {
     pub bytes: u64,
     /// Whether it runs for a bake.
     pub bake: bool,
+    /// Whether it is the frame's own pass, whose bytes count what every
+    /// pass of the frame asked; another's count only its own.
+    pub frame: bool,
 }
 
 /// The slots a pass for a bake made, to be shown once the bake's own list
@@ -617,20 +745,28 @@ fn looked(print: Option<Print>, frame: u64) -> Verdict {
 /// 3.20 at its plainest: the due slots in the backlog's order, at most
 /// 4,096, 65,536 for a bake, each made for a draw, its texture's upload
 /// asked of the list and decided at submission, while `budget`'s time and
-/// bytes last; looked at again at 4, 12, 40, 120 and 400 frames, then
-/// done; a slot showing no texture now is done at once. The memory
-/// notices are taken into the backlog first, spec 05 3.19. A slot of a
-/// placed texture whose memory is away is looked at again 4 frames on,
-/// its print kept, until spec 05 3.21's wait has passed, and is then made
-/// null and done, its footprint kept so memory mapped there again makes it
-/// due. While neither the card nor the PC's memory it reads has room for
-/// more copies, a slot whose texture has its copy is still refreshed and
-/// the others are held back, 4,000 frames over the milliseconds since the
-/// last pass, from 16 to 256, the pass stopping after 1,024 of them; slots
-/// held back are due at once when room comes back, and the room is looked
-/// at again every 32 MiB asked for. A bake's uploads go in the list's own
-/// submission whatever the staging window has spent, so the bake reads the
-/// textures it draws from. Nothing for no view heap or no PC heap.
+/// bytes last. A bake's time is its own; another's shares the frame's 8 ms
+/// with the frame's other passes, twice that over a 12 GiB card line with
+/// room while the PC is not short of memory. Its bytes count on top of what
+/// the frame's passes asked, the frame pass's being the frame's whole, and
+/// are held to the prefetch limit unless for a bake or with the staging
+/// window's bytes set by hand. A slot is looked at again at 4, 12, 40, 120
+/// and 400 frames, then done; a slot showing no texture now is done at
+/// once. The memory notices are taken into the backlog first, spec 05 3.19.
+/// A slot of a placed texture whose memory is away is looked at again 4
+/// frames on, its print kept, until spec 05 3.21's wait has passed, and is
+/// then made null and done, its footprint kept so memory mapped there again
+/// makes it due. While neither the card nor the PC's memory it reads has
+/// room for more copies, a slot whose texture has its copy is still
+/// refreshed and the others are held back, 4,000 frames over the
+/// milliseconds since the last pass, from 16 to 256, the pass stopping
+/// after 1,024 of them; slots held back are due at once when room comes
+/// back, and the room is looked at again every 32 MiB asked for. A slot
+/// with room is made only while the PC's free commit admits a pass, and the
+/// pass stops once an upload buffer was refused, as making the slot may
+/// have found. A bake's uploads go in the list's own submission whatever
+/// the staging window has spent, so the bake reads the textures it draws
+/// from. Nothing for no view heap or no PC heap.
 ///
 /// # Safety
 ///
@@ -655,17 +791,13 @@ pub unsafe fn texture_pass(
     };
     let frame = crate::frames_begun();
     let baking = budget.bake || BAKING.load(Ordering::Relaxed);
-    if !crate::resource::room::admit_texture_pass(baking) {
-        return Served::default();
-    }
-    let most_bytes = crate::resource::room::prefetch_limit(budget.bytes);
+    let (spent, nanos) = spent_in(frame);
+    let most_bytes = pass_bytes(budget, spent);
     let hold = hold_back(since_last_pass());
-    let mut room = room_for_copies();
-    if !room && NO_ROOM.fetch_add(1, Ordering::Relaxed) == 0 {
-        tracing::info!(target: "d3d12", "no room for more copies of the title's textures: the texture pass holds slots back until there is");
-    }
+    let mut room = room_at_start();
     let due = due_slots(&state, frame, baking, room);
-    let deadline = Instant::now() + Duration::from_millis(u64::from(budget.milliseconds));
+    let began = Instant::now();
+    let deadline = began + pass_span(u64::from(budget.milliseconds), baking, nanos, room);
     let mut served = Served {
         ran: true,
         complete: true,
@@ -674,16 +806,9 @@ pub unsafe fn texture_pass(
     let mut told = Vec::with_capacity(due.len());
     let mut refusals = 0;
     let mut next_look = ROOM_EVERY;
-    let (held_back, most_refused) = if FULL_CARD_PASS.on() {
-        (true, MOST_REFUSED.0)
-    } else {
-        (false, MOST_REFUSED.1)
-    };
-    for (taken, slot) in due.iter().enumerate() {
-        let admitted =
-            !taken.is_multiple_of(ADMIT_EVERY) || crate::resource::room::admit_texture_pass(baking);
-        if !admitted
-            || served.bytes >= most_bytes
+    let (held_back, most_refused) = refusal_rule();
+    for slot in &due {
+        if SPENT_BYTES.load(Ordering::Relaxed) >= most_bytes
             || Instant::now() >= deadline
             || refusals >= most_refused
         {
@@ -722,14 +847,24 @@ pub unsafe fn texture_pass(
             }
             continue;
         }
+        if !crate::resource::room::admit_texture_pass(baking) {
+            served.complete = false;
+            break;
+        }
         rebuild_slot(host, &pc, title, slot.slot, true);
+        if crate::resource::room::uploads_refused() {
+            served.complete = false;
+            break;
+        }
         let ask = if baking {
             copies::ask_upload_now
         } else {
             copies::ask_upload_ahead
         };
         if unsafe { ask(list, resource) } {
-            served.bytes += texture_bytes(resource);
+            let bytes = texture_bytes(resource);
+            served.bytes += bytes;
+            SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
         }
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }
@@ -738,6 +873,7 @@ pub unsafe fn texture_pass(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .tell_all(&told);
+    count_time(began, baking);
     served
 }
 

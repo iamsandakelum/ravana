@@ -8,7 +8,12 @@ use std::ffi::c_void;
 use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
 use windows::core::Interface;
 
-use super::{forget_heap, hold_back, nulled, refused, slot_made, state_of, table_slot};
+use std::time::Duration;
+
+use super::{
+    Budget, forget_heap, frame_bytes, frame_cap, hold_back, nulled, refused, slot_made, span_left,
+    state_of, table_slot,
+};
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
 use crate::object::{Object, S_OK, release};
@@ -144,4 +149,37 @@ fn holds_slots_back_without_room() {
     assert!(!refused(false, true, true));
     assert!(refused(false, true, false));
     assert!(refused(false, false, true));
+}
+
+/// A frame's passes other than a bake's share 8 ms, twice that over a 12
+/// GiB card line with room while the PC is not short of memory, 1,000 at
+/// most; the frame pass's bytes count the frame's whole, another's go on
+/// top of what the frame's passes asked.
+#[test]
+fn frame_passes_share_their_time_and_bytes() {
+    let ms = Duration::from_millis;
+    assert_eq!(span_left(16, 8, 0), ms(8));
+    assert_eq!(span_left(4, 8, 0), ms(4));
+    assert_eq!(span_left(16, 8, 5_000_000), ms(3));
+    assert_eq!(span_left(16, 8, 9_000_000), Duration::ZERO);
+    let gib = 1_u64 << 30;
+    assert_eq!(frame_cap(8, 16 * gib, true, false), 16);
+    assert_eq!(frame_cap(8, 16 * gib, false, false), 8);
+    assert_eq!(frame_cap(8, 16 * gib, true, true), 8);
+    assert_eq!(frame_cap(8, 8 * gib, true, false), 8);
+    assert_eq!(frame_cap(800, 16 * gib, true, false), 1_000);
+    let mib = 1_u64 << 20;
+    let early = Budget {
+        milliseconds: 12,
+        bytes: 64 * mib,
+        bake: false,
+        frame: false,
+    };
+    let whole = Budget {
+        bytes: 192 * mib,
+        frame: true,
+        ..early
+    };
+    assert_eq!(frame_bytes(early, 100 * mib), 164 * mib);
+    assert_eq!(frame_bytes(whole, 100 * mib), 192 * mib);
 }

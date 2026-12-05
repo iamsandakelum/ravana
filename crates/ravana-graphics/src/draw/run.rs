@@ -518,8 +518,8 @@ impl Heaps for CardHeaps<'_> {
 
     fn strides(&mut self, sweep: bool) -> Option<u64> {
         let (heap, pc) = self.view_heap()?;
-        if sweep {
-            heap_pass::buffer_pass(self.host, self.list, heap);
+        if sweep && heap_pass::buffer_pass(self.host, self.list, heap) {
+            unsafe { bake::frame_pass(self.host, self.list, self.title[0]) };
         }
         pc.strides()
     }
