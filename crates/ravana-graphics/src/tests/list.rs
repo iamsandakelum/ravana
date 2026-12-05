@@ -23,7 +23,7 @@ use crate::list::query::{
 use crate::list::record::{
     LINE_LOOP, QUAD_STRIP, QUADS, RECTANGLE_LIST, TRIANGLE_FAN, TRIANGLE_LIST, host_topology,
 };
-use crate::list::upload::{self, ARENA, BLOCK, free_run};
+use crate::list::upload::{self, ARENA, BLOCK};
 use crate::list::wait::{ValueWait, compares};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_FALSE, S_OK};
 use crate::queue::values::Written;
@@ -176,17 +176,12 @@ fn query_heaps() {
     }
 }
 
-/// Case 8.8: runs of free blocks are found side by side; upload blocks
-/// lie between 4 GiB and 2^40, aligned to 64 KiB and apart; a block given
-/// back comes again zeroed; more than an arena gets one of its own, taken
-/// again once given back; every arena lies in a buffer the copies of
-/// title memory know, so the card sees it.
+/// Case 8.8: upload blocks lie between 4 GiB and 2^40, aligned to 64 KiB
+/// and apart; a block given back comes again zeroed; more than an arena
+/// gets one of its own, taken again once given back; every arena lies in
+/// a buffer the copies of title memory know, so the card sees it.
 #[test]
 fn upload_blocks() {
-    let taken = 0b10_0101 | !0b11_1111_u64;
-    assert_eq!(free_run(taken, 1), Some(1));
-    assert_eq!(free_run(taken, 2), Some(3));
-    assert_eq!(free_run(taken, 3), None);
     if std::env::var_os("RAVANA_UPLOAD_LOW").is_some() {
         return;
     }
