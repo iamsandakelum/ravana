@@ -3,14 +3,14 @@
 //! `XMemAlloc` and `XMemFree` goes through them, its middleware's
 //! included; the GPU side gets these two functions as its resource
 //! allocator, so resource memory honours them too. Otherwise blocks come
-//! from the process heap at the alignment the attributes ask for, or for
-//! a 32-bit address from console virtual memory. The process heap is the
-//! title's own; Ravana's Rust code allocates elsewhere, spec 02 3.10.
+//! from Ravana's own allocator, as the spec's do, at the alignment the
+//! attributes ask for, with four words before the game's pointer that
+//! give the block back, or for a 32-bit address from console virtual
+//! memory.
 
+use std::alloc::Layout;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-
-use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapFree};
 
 use super::virt::{self, ADDRESS_32, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
 use crate::process::record;
@@ -25,10 +25,11 @@ const FLAGS_32: u64 = 3 | ADDRESS_32;
 /// The game's export holding its two allocator words.
 const HOOKS_EXPORT: &str = "__XMemAllocationHooks__";
 
-/// The two words below a heap block's pointer: the start of the block the
-/// process heap gave, and that start turned by [`VOUCH`], so a pointer the
-/// words do not vouch for is never given back to the heap.
-const HEADER: usize = 2 * size_of::<usize>();
+/// The four words below a default block's pointer: the start of the block
+/// Ravana's allocator gave, its bytes and its alignment, and the three
+/// turned by [`VOUCH`], so a pointer the words do not vouch for is never
+/// given back.
+const HEADER: usize = 4 * size_of::<usize>();
 
 /// What turns a block's start into the second word below its pointer.
 const VOUCH: usize = 0x9E37_79B9_7F4A_7C15;
@@ -109,14 +110,36 @@ pub fn alignment(attributes: u64) -> usize {
 }
 
 /// `XMemAllocDefault(size, attributes)`. A 32-bit block is committed
-/// console memory below 4 GiB. Else the block comes from the process heap
-/// with room for the alignment and two words before the game's pointer,
-/// which hold the block's start and its vouch.
+/// console memory below 4 GiB. Else the block comes from Ravana's own
+/// allocator, aligned as the attributes ask and at least to the header,
+/// with the game's pointer that far into it and four words before the
+/// pointer: the block's start, bytes and alignment, and their vouch.
 ///
 /// # Safety
 ///
 /// The game's arguments to `XMemAllocDefault`.
 pub unsafe extern "system" fn alloc_default(size: usize, attributes: u64) -> *mut c_void {
+    unsafe { default_block(size, attributes, false) }
+}
+
+/// [`alloc_default`] with the block's bytes zeroed: Ravana's allocator
+/// hands over memory zeroed, which for a large block leaves its pages
+/// untouched until used, as a 32-bit block's are anyway.
+///
+/// # Safety
+///
+/// The arguments of `XMemAllocDefault`.
+pub unsafe extern "system" fn alloc_default_zeroed(size: usize, attributes: u64) -> *mut c_void {
+    unsafe { default_block(size, attributes, true) }
+}
+
+/// A default block of `size` bytes as `attributes` ask, its bytes zeroed
+/// when `zeroed`; null when refused.
+///
+/// # Safety
+///
+/// The arguments of `XMemAllocDefault`.
+unsafe fn default_block(size: usize, attributes: u64, zeroed: bool) -> *mut c_void {
     if attributes & ATTRIBUTE_32 != 0 {
         return unsafe {
             virt::virtual_alloc(
@@ -128,31 +151,37 @@ pub unsafe extern "system" fn alloc_default(size: usize, attributes: u64) -> *mu
             )
         };
     }
-    let alignment = alignment(attributes);
-    let Some(total) = size
-        .checked_add(alignment)
-        .and_then(|total| total.checked_add(HEADER))
+    let offset = alignment(attributes).max(HEADER);
+    let Some(layout) = size
+        .checked_add(offset)
+        .and_then(|total| Layout::from_size_align(total, offset).ok())
     else {
         return std::ptr::null_mut();
     };
-    let block = unsafe { GetProcessHeap() }.map_or(std::ptr::null_mut(), |heap| unsafe {
-        HeapAlloc(heap, HEAP_FLAGS(0), total)
-    });
+    let block = if zeroed {
+        unsafe { std::alloc::alloc_zeroed(layout) }
+    } else {
+        unsafe { std::alloc::alloc(layout) }
+    };
     if block.is_null() {
-        tracing::warn!(target: "xmem", size, alignment, "the process heap refused a block");
+        tracing::warn!(target: "xmem", size, alignment = offset, "Ravana's allocator refused a block");
         return std::ptr::null_mut();
     }
-    let start = block.addr();
-    let pointer = (start + HEADER).next_multiple_of(alignment);
-    let words = [start, start ^ VOUCH];
-    let at = block.cast::<u8>().wrapping_add(pointer - start);
+    let start = block.expose_provenance();
+    let words = [
+        start,
+        layout.size(),
+        layout.align(),
+        start ^ layout.size() ^ layout.align() ^ VOUCH,
+    ];
+    let at = block.wrapping_add(offset);
     let below = at.wrapping_sub(HEADER);
     unsafe { below.copy_from_nonoverlapping(words.as_ptr().cast::<u8>(), HEADER) };
     at.cast()
 }
 
-/// `XMemFreeDefault(address, attributes)`: a block of the process heap
-/// whose words vouch for it goes back to the heap, whatever the attributes
+/// `XMemFreeDefault(address, attributes)`: a default block whose words
+/// vouch for it goes back to Ravana's allocator, whatever the attributes
 /// name, its alignment or a 32-bit address among them; else a 32-bit block
 /// is released whole, and anything else is kept and told. Null does
 /// nothing.
@@ -164,13 +193,9 @@ pub unsafe extern "system" fn free_default(address: *mut c_void, _attributes: u6
     if address.is_null() {
         return;
     }
-    if let Some(start) = vouched(address.addr()) {
-        let given = std::ptr::with_exposed_provenance::<c_void>(start);
-        let freed = unsafe { GetProcessHeap() }
-            .and_then(|heap| unsafe { HeapFree(heap, HEAP_FLAGS(0), Some(given)) });
-        if freed.is_err() {
-            tracing::warn!(target: "xmem", address = format_args!("{:#x}", address.addr()), "the process heap refused a block back");
-        }
+    if let Some((start, layout)) = vouched_block(address.addr()) {
+        let block = std::ptr::with_exposed_provenance_mut::<u8>(start);
+        unsafe { std::alloc::dealloc(block, layout) };
         return;
     }
     if !virt::release(address) {
@@ -178,16 +203,35 @@ pub unsafe extern "system" fn free_default(address: *mut c_void, _attributes: u6
     }
 }
 
-/// The start of the process heap block holding the game's pointer
-/// `address`, when the two words below it, read without faulting, vouch
-/// for a start before them within the room an alignment takes.
+/// The start of the default block holding the game's pointer `address`,
+/// when the words below it vouch for it, for the tests.
+#[cfg(test)]
 pub(crate) fn vouched(address: usize) -> Option<usize> {
+    vouched_block(address).map(|(start, _)| start)
+}
+
+/// The start and layout of the default block holding the game's pointer
+/// `address`, when the four words below it, read without faulting, vouch
+/// for a start before them within the room an alignment takes and for a
+/// layout that holds the pointer.
+fn vouched_block(address: usize) -> Option<(usize, Layout)> {
     let below = address.checked_sub(HEADER)?;
     let mut bytes = [0_u8; HEADER];
     if !ravana_sys::safe::read(below, &mut bytes) {
         return None;
     }
-    let start = usize::from_le_bytes(bytes[..HEADER / 2].try_into().ok()?);
-    let vouch = usize::from_le_bytes(bytes[HEADER / 2..].try_into().ok()?);
-    (vouch == start ^ VOUCH && start <= below && below - start < MOST_ALIGNMENT).then_some(start)
+    let word = |index: usize| {
+        let at = index * size_of::<usize>();
+        bytes[at..at + size_of::<usize>()]
+            .try_into()
+            .ok()
+            .map(usize::from_le_bytes)
+    };
+    let (start, size, align, vouch) = (word(0)?, word(1)?, word(2)?, word(3)?);
+    let sound = vouch == start ^ size ^ align ^ VOUCH
+        && start <= below
+        && below - start < MOST_ALIGNMENT
+        && address - start <= size;
+    let layout = Layout::from_size_align(size, align).ok()?;
+    sound.then_some((start, layout))
 }
