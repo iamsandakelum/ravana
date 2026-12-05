@@ -171,6 +171,9 @@ struct Presenter {
     window: usize,
     /// The swap chain.
     chain: IDXGISwapChain3,
+    /// What frames are presented through: Streamline's proxy of the swap
+    /// chain while DLSS runs, else the swap chain itself.
+    shown: IDXGISwapChain3,
     /// The factory it was made from.
     factory: IDXGIFactory2,
     /// Its buffers' width and height.
@@ -275,6 +278,7 @@ impl Presenter {
             factory.CreateSwapChainForHwnd(host.queue(), handle, &raw const description, None, None)
         })?;
         let chain: IDXGISwapChain3 = check("a swap chain's newer interface", made.cast())?;
+        let shown = crate::upscale::presenting(&chain);
         if let Err(error) = unsafe { factory.MakeWindowAssociation(handle, DXGI_MWA_NO_ALT_ENTER) }
         {
             tracing::warn!(target: "d3d12", %error, "DXGI may still take Alt+Enter to full screen of its own");
@@ -305,6 +309,7 @@ impl Presenter {
         let presenter = Self {
             window,
             chain,
+            shown,
             factory,
             size,
             format,
@@ -658,7 +663,7 @@ impl Presenter {
         let choice = self.choice.unwrap_or(Choice::Uneven);
         let free = choice == Choice::Free;
         if choice.tears() && self.tearing == Tearing::Allowed {
-            if unsafe { self.chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.is_ok() {
+            if unsafe { self.shown.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.is_ok() {
                 self.refusals = 0;
                 if let Some(choice) = self.refresh.presented(&self.chain) {
                     self.choice = Some(choice);
@@ -672,10 +677,10 @@ impl Presenter {
                 self.choice = Some(if free { Choice::Free } else { Choice::Uneven });
             }
             let again = u32::from(!free);
-            let _ = unsafe { self.chain.Present(again, DXGI_PRESENT(0)) };
+            let _ = unsafe { self.shown.Present(again, DXGI_PRESENT(0)) };
             return;
         }
-        let _ = unsafe { self.chain.Present(choice.sync_interval(), DXGI_PRESENT(0)) };
+        let _ = unsafe { self.shown.Present(choice.sync_interval(), DXGI_PRESENT(0)) };
     }
 }
 
