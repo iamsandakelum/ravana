@@ -154,6 +154,12 @@ impl Done {
         self.list.command_list()
     }
 
+    /// Notes on its list the value of the submit fence its submission was
+    /// given, for its reset.
+    pub fn sent_under(&mut self, value: u64) {
+        self.list.sent_under(value);
+    }
+
     /// The title copies' destinations, declared written as shaders' writes
     /// are, taken for the submission's plan.
     pub fn take_declared(&mut self) -> Vec<Declared> {

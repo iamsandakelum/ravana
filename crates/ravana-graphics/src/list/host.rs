@@ -230,6 +230,9 @@ pub struct HostList {
     /// The buffer objects it read while a write lock on them was open, once
     /// each, whose bytes go up ahead of its submission.
     open_uses: Vec<Arc<memory::uploaded::Object>>,
+    /// The value of the submit fence its last submission was given; 0 when
+    /// it has gone in none since its last reset.
+    sent_under: u64,
     /// The title textures it reads whose uploads are decided at
     /// submission, one for each copy.
     uploads: Vec<Upload>,
@@ -337,6 +340,56 @@ fn speak_copies(frames: u64, _long: bool) {
     tracing::info!(target: "host", copies = per(copies), going_on = per(going_on), joined = JOIN_COPIES.on(), "title copies recorded per frame (RAVANA_JOIN_COPIES)");
 }
 
+/// Since the meter last spoke: resets that waited for the card to run the
+/// list's submission, resets of a list whose submission waited to be
+/// sent, and lists taken for a submission while still recorded.
+static EARLY_RESETS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Where [`EARLY_RESETS`] counts a reset that waited for the card.
+const WAITED: usize = 0;
+
+/// Where [`EARLY_RESETS`] counts a reset ahead of its submission's sending.
+const UNSENT: usize = 1;
+
+/// Where [`EARLY_RESETS`] counts a list taken for a submission while still
+/// recorded.
+const UNFINISHED: usize = 2;
+
+/// The early resets of each kind of [`EARLY_RESETS`] since the start.
+static EARLY_EVER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether the line of early resets was given to the meter.
+static EARLY_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// How many of each kind of [`EARLY_RESETS`] are told one by one before
+/// only those at powers of two are.
+const EARLY_TOLD_ALWAYS: u64 = 16;
+
+/// Counts an early reset of kind `at` of [`EARLY_RESETS`], the line given
+/// to the meter the first time: the count of that kind since the start.
+fn early_reset(at: usize) -> u64 {
+    if !EARLY_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_early);
+    }
+    EARLY_RESETS[at].fetch_add(1, Ordering::Relaxed);
+    EARLY_EVER[at].fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Whether the `count`th of a kind of [`EARLY_RESETS`] is told on its own.
+const fn told(count: u64) -> bool {
+    count <= EARLY_TOLD_ALWAYS || count.is_power_of_two()
+}
+
+/// Tells the early resets of the last second, when there were any.
+fn speak_early(_frames: u64, _long: bool) {
+    let [waited, unsent, unfinished] = EARLY_RESETS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if waited + unsent + unfinished > 0 {
+        tracing::warn!(target: "d3d12", waited, unsent, unfinished, "lists reset before the card ran them, or taken while still recorded, in the last second");
+    }
+}
+
 impl HostList {
     /// A new list on `host`'s device, open.
     ///
@@ -379,6 +432,7 @@ impl HostList {
             declared: Vec::new(),
             declaring: HashSet::new(),
             open_uses: Vec::new(),
+            sent_under: 0,
             uploads: Vec::new(),
             kept: Vec::new(),
             pooled: Vec::new(),
@@ -810,6 +864,44 @@ impl HostList {
         &self.open_uses
     }
 
+    /// Notes the value of the submit fence the submission it goes in was
+    /// given.
+    pub fn sent_under(&mut self, value: u64) {
+        self.sent_under = self.sent_under.max(value);
+    }
+
+    /// Before its allocator is reset: when its last submission's value is
+    /// on the queue and the card has not reached it, waits until it has,
+    /// counted and warned of the first time; when that value is published
+    /// but not on the queue yet, which this thread may be the one to send,
+    /// nothing is waited for, and the reset is told as an error naming the
+    /// list, its value, the values sent and finished and `caller`, and
+    /// counted.
+    fn wait_for_card(&self, caller: &std::panic::Location<'static>) {
+        let value = self.sent_under;
+        let Some(host) = crate::host::made().filter(|_| value != 0) else {
+            return;
+        };
+        let finished = host.finished();
+        if finished >= value {
+            return;
+        }
+        let signalled = crate::host::signalled();
+        if value > signalled {
+            let count = early_reset(UNSENT);
+            if told(count) {
+                tracing::error!(target: "d3d12", count, list = self.number, value, signalled, finished, %caller, "a list is reset while its submission waits to be sent: nothing is waited for");
+            }
+            return;
+        }
+        if early_reset(WAITED) == 1 {
+            tracing::warn!(target: "d3d12", list = self.number, value, finished, %caller, "a list is reset before the card has run its submission: the reset waits for the card");
+        }
+        if let Ok(event) = crate::residency::Event::new() {
+            let _ = host.wait_for(value, &event);
+        }
+    }
+
     /// The card address of title `address` in the copy of title memory
     /// holding it, made now if there is none, with the bytes from
     /// `address` to the copy's end; `length` bytes from `address`, or all
@@ -1071,6 +1163,27 @@ impl HostList {
         self.left_open != (0, 0)
     }
 
+    /// Closes it as it is taken for a submission, when it is open: left
+    /// open for the title's next reset with nothing recorded since, or
+    /// else still recorded, the title's close not come, which the queue
+    /// would refuse as an invalid call, told as an error and counted.
+    ///
+    /// # Errors
+    ///
+    /// As [`HostList::close`].
+    pub fn close_for_submission(&mut self) -> Result<(), GraphicsError> {
+        if !self.open {
+            return Ok(());
+        }
+        if !self.is_left_open() {
+            let count = early_reset(UNFINISHED);
+            if told(count) {
+                tracing::error!(target: "d3d12", count, list = self.number, calls = self.title_calls, "a list is taken for a submission while it is still recorded: it is closed first");
+            }
+        }
+        self.close()
+    }
+
     /// Closes the list.
     ///
     /// # Errors
@@ -1093,7 +1206,10 @@ impl HostList {
     /// # Errors
     ///
     /// [`GraphicsError::Call`] when the driver refuses.
+    #[track_caller]
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
+        self.wait_for_card(std::panic::Location::caller());
+        self.sent_under = 0;
         let marks = std::mem::take(&mut self.left_open);
         let untouched = marks != (0, 0)
             && marks == (self.title_calls + 1, self.epoch + 1)
@@ -1176,6 +1292,7 @@ impl HostList {
     /// Gives the list back to the pool once it has run, reset; dropped
     /// when the pool is full or off (`RAVANA_LIST_POOL=0`) or the reset
     /// fails.
+    #[track_caller]
     pub fn recycle(mut self) {
         if !LIST_POOL.on() || self.reset().is_err() {
             return;

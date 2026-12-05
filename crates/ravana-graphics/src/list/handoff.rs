@@ -777,12 +777,30 @@ impl Landing {
     /// the sender with the value of the submit fence taken for it; then its
     /// flight goes into the line behind that value, so the next submission
     /// finds it in the air.
-    fn publish(self, host: &Host, round: Ticket) {
+    fn publish(mut self, host: &Host, round: Ticket) {
         let collected = super::send::finish();
         let written = self.written();
         let lists = self.leads.len() + self.order.len();
         let value = host.publish(|value| super::send::Sending::new(value, round, collected));
+        self.sent_under(value);
         super::flights::fly(value, &written, lists, Box::new(self));
+    }
+
+    /// Notes on every list it puts on the queue the value of the submit
+    /// fence its submission was given, for their resets.
+    fn sent_under(&mut self, value: u64) {
+        for side in &mut self.sides {
+            side.host.sent_under(value);
+        }
+        for lead in &mut self.leads {
+            lead.sent_under(value);
+        }
+        if let Some(steps) = self.steps.as_mut() {
+            steps.sent_under(value);
+        }
+        if let Some(plan) = self.plan.as_mut() {
+            plan.sent_under(value);
+        }
     }
 
     /// Sends the submission, its lists on the queue, into the flights'
@@ -790,9 +808,10 @@ impl Landing {
     /// once the card has run it, the slots of grown copies left due for
     /// the submitting side; landed at once when the queue refuses the
     /// signal.
-    fn fly(self, host: &Host) {
+    fn fly(mut self, host: &Host) {
         match host.signal_next() {
             Ok(value) => {
+                self.sent_under(value);
                 let written = self.written();
                 let lists = self.leads.len() + self.order.len();
                 super::flights::fly(value, &written, lists, Box::new(self));
@@ -1072,15 +1091,15 @@ fn moves(lead: &HostList, noted: &[Noted]) {
 }
 
 /// Swaps a fresh PC list, left open, for the list's current one, closing
-/// the current one when it was left open itself (a list submitted again
-/// without a reset): the current one, or `None` without a PC list or a
-/// fresh one.
+/// the current one when it is open, left so itself (a list submitted again
+/// without a reset) or still recorded: the current one, or `None` without
+/// a PC list or a fresh one.
 fn swap_out(current: &mut Option<HostList>, host: &Host) -> Option<HostList> {
     let held = current.as_mut()?;
     let mut fresh = HostList::fresh(host).ok()?;
     fresh.leave_open().ok()?;
     let mut taken = std::mem::replace(held, fresh);
-    if taken.is_left_open() && taken.close().is_err() {
+    if taken.close_for_submission().is_err() {
         return None;
     }
     Some(taken)
