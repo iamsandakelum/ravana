@@ -925,9 +925,8 @@ impl HostList {
     }
 
     /// Asks for `upload` to be decided at submission and, when due,
-    /// recorded in the list's lead-in; one for each copy, staged in its own
-    /// submission whatever the window has spent when any ask of it says
-    /// so, and never carried when any ask keeps it.
+    /// recorded in the list's lead-in; one for each copy, its asks joined
+    /// as [`Upload::join`] joins them.
     pub fn ask_upload(&mut self, upload: Upload) {
         let serial = upload.copy.serial();
         match self
@@ -935,10 +934,7 @@ impl HostList {
             .iter_mut()
             .find(|known| known.copy.serial() == serial)
         {
-            Some(known) => {
-                known.now |= upload.now;
-                known.kept |= upload.kept;
-            }
+            Some(known) => known.join(&upload),
             None => self.uploads.push(upload),
         }
     }
