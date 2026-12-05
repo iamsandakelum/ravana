@@ -31,15 +31,15 @@ use crate::resource::formats::ResourceDescription;
 use crate::resource::objects::create_at;
 
 /// The width and height of every texture here.
-const SIZE: (usize, usize) = (64, 32);
+pub(super) const SIZE: (usize, usize) = (64, 32);
 
 /// The bytes between rows in the buffers filled and read here: what the
 /// host asks of a depth-stencil plane's rows on some cards, and a multiple
 /// of what it asks of the others.
-const PITCH: usize = 512;
+pub(super) const PITCH: usize = 512;
 
 /// The bytes of one plane's rows in those buffers.
-const PLANE: usize = PITCH * SIZE.1;
+pub(super) const PLANE: usize = PITCH * SIZE.1;
 
 /// The first column and row the twin writes cover, and how many of each.
 const WRITTEN: ((usize, usize), (usize, usize)) = ((16, 8), (32, 16));
@@ -64,7 +64,7 @@ const COPY_SOURCE: u32 = 0x800;
 
 /// A title depth texture at `address`, of [`SIZE`] in `format`, asking
 /// depth and unordered access, and its copy.
-fn depth_texture(address: u64, format: u32) -> (*mut c_void, Arc<PcTexture>) {
+pub(super) fn depth_texture(address: u64, format: u32) -> (*mut c_void, Arc<PcTexture>) {
     let description = ResourceDescription {
         dimension: 3,
         width: SIZE.0 as u64,
@@ -94,7 +94,7 @@ fn depth_texture(address: u64, format: u32) -> (*mut c_void, Arc<PcTexture>) {
 }
 
 /// Lets the title texture at `texture` go once its copies are dropped.
-fn release(texture: *mut c_void) {
+pub(super) fn release(texture: *mut c_void) {
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
     assert_eq!(unsafe { release(texture) }, 0);
 }
@@ -124,7 +124,7 @@ fn given_back(x: usize, y: usize) -> f32 {
 
 /// Rows [`PITCH`] bytes apart of `N`-byte texels, `texel(x, y)` for each
 /// texel of a `width` by `height` rectangle.
-fn rows<const N: usize>(
+pub(super) fn rows<const N: usize>(
     (width, height): (usize, usize),
     texel: impl Fn(usize, usize) -> [u8; N],
 ) -> Vec<u8> {
@@ -139,7 +139,7 @@ fn rows<const N: usize>(
 }
 
 /// An upload buffer holding `bytes`.
-fn staged(host: &Host, bytes: &[u8]) -> Buffer {
+pub(super) fn staged(host: &Host, bytes: &[u8]) -> Buffer {
     let buffer = make(host, Kind::Upload, bytes.len() as u64).unwrap();
     let at = std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu);
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len()) };
@@ -148,7 +148,7 @@ fn staged(host: &Host, bytes: &[u8]) -> Buffer {
 
 /// The footprint of a `width` by `height` rectangle of texels in
 /// `format` at byte `offset` of a buffer, rows [`PITCH`] bytes apart.
-fn footprint(
+pub(super) fn footprint(
     format: u32,
     (width, height): (usize, usize),
     offset: usize,
@@ -200,7 +200,7 @@ fn plane_rows(
 /// Records on `list` a copy between subresource `index` of `texture`, at
 /// column and row `at`, and `buffer` at `rows`: into the texture when
 /// `into_texture`, else out of it.
-fn copy_rows(
+pub(super) fn copy_rows(
     list: &HostList,
     (texture, index, at): (&ID3D12Resource, u32, (usize, usize)),
     (buffer, rows): (&ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
@@ -320,13 +320,13 @@ fn written_rows() -> Vec<u8> {
 }
 
 /// Closes `list` and runs it on `host` behind its lead-in.
-fn run(host: &Host, mut list: HostList) {
+pub(super) fn run(host: &Host, mut list: HostList) {
     assert!(list.close().is_ok());
     run_closed(host, list);
 }
 
 /// Runs the closed `list` on `host` behind its lead-in.
-fn run_closed(host: &Host, list: HostList) {
+pub(super) fn run_closed(host: &Host, list: HostList) {
     let run = Run {
         sides: vec![Side {
             host: list,
@@ -363,7 +363,7 @@ fn bytes(back: &Buffer, offset: usize) -> Vec<u8> {
 }
 
 /// What `texel(x, y)` gives for each texel of [`SIZE`], row by row.
-fn each<T>(texel: impl Fn(usize, usize) -> T) -> Vec<T> {
+pub(super) fn each<T>(texel: impl Fn(usize, usize) -> T) -> Vec<T> {
     (0..SIZE.1)
         .flat_map(|y| (0..SIZE.0).map(move |x| (x, y)))
         .map(|(x, y)| texel(x, y))
