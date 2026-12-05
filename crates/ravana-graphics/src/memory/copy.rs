@@ -448,6 +448,9 @@ pub struct Copy {
     /// Whether its card side takes only the dwords title memory changed:
     /// shaders store into it where nothing declares, spec 01 3.6.
     changes_only: AtomicBool,
+    /// Whether shaders' writes were left on its card side, where nothing
+    /// brings them back, so its card side differs from its PC side.
+    left: AtomicBool,
     /// Whether it is on the touched list since its card side last sent.
     touched: AtomicBool,
     /// Whether its card side was ever sent to.
@@ -660,6 +663,7 @@ impl Copy {
                 ravana_watch::views::Coverage::None
             ),
             changes_only: AtomicBool::new(false),
+            left: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             sent: AtomicBool::new(false),
             myself,
@@ -1267,6 +1271,15 @@ impl Copy {
         self.combined
     }
 
+    /// Notes that shaders' writes were left on its card side and switches it
+    /// to changes only, so its refreshes send up only the dwords title
+    /// memory changed and never put title memory's older bytes over what
+    /// shaders wrote there.
+    pub fn keep_left(&self) {
+        self.left.store(true, Ordering::Relaxed);
+        self.keep_stores();
+    }
+
     /// Switches it to changes only from now on, spec 01 3.6's keep stores:
     /// shaders store into it where nothing declares, so its refreshes send
     /// up only the dwords title memory changed and leave the card's other
@@ -1408,12 +1421,16 @@ impl Copy {
     /// Takes into the PC side the dwords of `run` that title memory holds
     /// otherwise, a 64 KiB page at a time, each run marked for the card
     /// side; the whole run where the copy never held it and no shader
-    /// write was ever declared, as both sides then began as zeros together.
+    /// write was ever declared, as both sides then began as zeros together,
+    /// but never in a copy whose shaders' writes were left on its card
+    /// side, which a page the notes call never held, as a refresh took it
+    /// in part only, holds as well.
     fn take_changed(&self, card: &CardSide, run: Run) {
         if self.buffer.cpu == 0 {
             return;
         }
-        let whole = !run.known && self.hash_buffer_made().is_none();
+        let whole =
+            !run.known && self.hash_buffer_made().is_none() && !self.left.load(Ordering::Relaxed);
         let mut runs = Vec::new();
         let mut marked = false;
         PIECE_READ.with_borrow_mut(|read| {

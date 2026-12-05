@@ -3,8 +3,10 @@
 //! the rate frames are shown at, or each going out at once for the display
 //! to wait for it where a variable refresh can run, shown again as often
 //! as the display's range needs, as the variable refresh setting allows;
-//! whether the refresh then follows the frames, from the intervals the
-//! display refreshed at; and what to turn on where it does not.
+//! unlimited frames where no variable refresh can run going out at once,
+//! tearing, so nothing holds them back; whether the refresh then follows
+//! the frames, from the intervals the display refreshed at; and what to
+//! turn on where it does not.
 
 use crate::display::Vrr;
 
@@ -58,6 +60,9 @@ pub enum Choice {
     Variable(u32),
     /// Each waits for a refresh and stays an uneven number of them.
     Uneven,
+    /// Each goes out at once, unlimited, with no variable refresh to wait
+    /// for it: between refreshes, tearing, where the card allows it.
+    Free,
 }
 
 impl Choice {
@@ -65,14 +70,14 @@ impl Choice {
     /// else 1.
     pub const fn sync_interval(self) -> u32 {
         match self {
-            Self::Variable(_) => 0,
+            Self::Variable(_) | Self::Free => 0,
             Self::Whole(_) | Self::Uneven => 1,
         }
     }
 
     /// Whether presents ask to go out between refreshes.
     pub const fn tears(self) -> bool {
-        matches!(self, Self::Variable(_))
+        matches!(self, Self::Variable(_) | Self::Free)
     }
 }
 
@@ -98,7 +103,9 @@ fn repeats(rate: f64, (lowest, highest): (u32, u32)) -> Option<u32> {
 /// refresh otherwise; on takes the variable refresh wherever it can run;
 /// off always waits for the refresh. A variable refresh that cannot run,
 /// or cannot reach the frames' rate by showing them again, leaves frames
-/// waiting for the refresh.
+/// waiting for the refresh, but for unlimited frames, which then go out at
+/// once, tearing, so that unlimited is never held to the refresh, as the
+/// user asked; off still waits for it.
 pub fn choose(setting: Vrr, rate: Option<f64>, screen: Screen) -> Choice {
     let whole = rate.and_then(|rate| whole(rate, screen.refresh));
     let variable = screen
@@ -109,6 +116,7 @@ pub fn choose(setting: Vrr, rate: Option<f64>, screen: Screen) -> Choice {
     match (setting, whole, variable) {
         (Vrr::Auto, Some(refreshes), _) => Choice::Whole(refreshes),
         (Vrr::Auto | Vrr::On, _, Some(times)) => Choice::Variable(times),
+        (Vrr::Auto | Vrr::On, _, None) if rate.is_none() => Choice::Free,
         _ => fixed,
     }
 }
@@ -261,8 +269,11 @@ mod tests {
     }
 
     /// An unlimited rate is never a whole number of refreshes: the
-    /// variable refresh where it can run, each frame shown once, else the
-    /// refresh waited for.
+    /// variable refresh where it can run, each frame shown once; where it
+    /// cannot, the display having none, the card refusing to tear or the
+    /// desktop composing, each frame goes out at once and tears, auto and
+    /// on alike, so nothing holds unlimited to the refresh; off still waits
+    /// for it.
     #[test]
     fn unlimited_frames() {
         let range = Some((48, 240));
@@ -272,14 +283,32 @@ mod tests {
         );
         assert_eq!(
             choose(Vrr::Auto, None, screen(240, range, false)),
-            Choice::Uneven
+            Choice::Free
+        );
+        assert_eq!(
+            choose(Vrr::Auto, None, screen(60, None, true)),
+            Choice::Free
+        );
+        assert_eq!(
+            choose(Vrr::On, None, screen(144, None, false)),
+            Choice::Free
         );
         assert_eq!(
             choose(Vrr::Off, None, screen(240, range, true)),
             Choice::Uneven
         );
+        assert_eq!(
+            choose(Vrr::Off, None, screen(60, None, true)),
+            Choice::Uneven
+        );
+        assert_eq!(
+            choose(Vrr::Auto, Some(90.0), screen(240, None, true)),
+            Choice::Uneven
+        );
         assert_eq!(Choice::Variable(1).sync_interval(), 0);
+        assert_eq!(Choice::Free.sync_interval(), 0);
         assert!(Choice::Variable(2).tears() && !Choice::Whole(8).tears());
+        assert!(Choice::Free.tears() && !Choice::Uneven.tears());
     }
 
     /// Case 72 of spec 15's verdicts: refreshes 16.67 ms apart with frames

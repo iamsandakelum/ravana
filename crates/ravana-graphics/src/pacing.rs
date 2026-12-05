@@ -71,6 +71,12 @@ fn whole_nanoseconds(ms: f64) -> Duration {
     Duration::from_nanos((ms * 1_000_000.0).round() as u64)
 }
 
+/// The interval `text`, as `RAVANA_FRAME_INTERVAL_MS` writes it, asks for,
+/// to the nanosecond; none for no interval from 0 to 1000 ms.
+pub(crate) fn interval_asked(text: &str) -> Option<Duration> {
+    ravana_loader::patch::rate::interval(text).map(whole_nanoseconds)
+}
+
 /// The interval the switches ask for, read once: `RAVANA_FRAME_INTERVAL_MS`
 /// when it is set (nothing, with a warning, when it is no interval), else
 /// `RAVANA_FRAME_INTERVAL_US` when it is 1,000 to 1,000,000 (warned of
@@ -79,7 +85,7 @@ fn asked() -> Option<Duration> {
     static ASKED: OnceLock<Option<Duration>> = OnceLock::new();
     *ASKED.get_or_init(|| {
         if let Some(text) = INTERVAL_MS.get() {
-            let read = ravana_loader::patch::rate::interval(text).map(whole_nanoseconds);
+            let read = interval_asked(text);
             if read.is_none() {
                 tracing::warn!(target: "pace", "RAVANA_FRAME_INTERVAL_MS={text} is not a number of milliseconds from 0 to 1000; frames keep the title's interval");
             }
