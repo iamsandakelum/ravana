@@ -161,6 +161,9 @@ pub struct Copy {
     unwatched: AtomicBool,
     /// Whether it is a window: memory outside buffer objects.
     window: bool,
+    /// Whether write-combined memory holds all of it: memory the game's
+    /// processor writes and the card reads, never the other way.
+    combined: bool,
     /// Whether it is on the touched list since its card side last sent.
     touched: AtomicBool,
     /// Whether its card side was ever sent to.
@@ -350,6 +353,10 @@ impl Copy {
             notes: Mutex::new(notes),
             unwatched: AtomicBool::new(false),
             window,
+            combined: ravana_watch::combined::contains(
+                usize::try_from(start).unwrap_or(usize::MAX),
+                usize::try_from(length).unwrap_or(usize::MAX),
+            ),
             touched: AtomicBool::new(false),
             sent: AtomicBool::new(false),
             myself,
@@ -421,6 +428,34 @@ impl Copy {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|buffer| buffer.gpu)
+    }
+
+    /// Puts the PC side's bytes from offset `from` to `to` into `out` in
+    /// place of what it held; nothing without a PC mapping.
+    pub fn hold_into(&self, from: u64, to: u64, out: &mut Vec<u8>) {
+        out.clear();
+        let (Ok(offset), Ok(bytes)) = (
+            usize::try_from(from),
+            usize::try_from(to.saturating_sub(from)),
+        ) else {
+            return;
+        };
+        if self.buffer.cpu == 0 {
+            return;
+        }
+        let at = std::ptr::with_exposed_provenance::<u8>(self.buffer.cpu + offset);
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(at, bytes) });
+    }
+
+    /// Whether the PC side's bytes from offset `from` are still those of
+    /// `before`; yes without a PC mapping.
+    pub fn unchanged(&self, from: u64, before: &[u8]) -> bool {
+        let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
+            return true;
+        };
+        let at = std::ptr::with_exposed_provenance::<u8>(self.buffer.cpu + offset);
+        let now = unsafe { std::slice::from_raw_parts(at, before.len()) };
+        now == before
     }
 
     /// The PC side's bytes from offset `from` to `to`; none without a PC
@@ -595,6 +630,12 @@ impl Copy {
     /// Whether it is a window.
     pub const fn is_window(&self) -> bool {
         self.window
+    }
+
+    /// Whether write-combined memory holds all of it, as decided when it
+    /// was made.
+    pub const fn combined(&self) -> bool {
+        self.combined
     }
 
     /// Takes title memory `[from, to)` into the copy.

@@ -9,9 +9,10 @@
 //! has nothing to undo; lists that have run are reset and kept for the
 //! next, at most 512, as making them cost tens of milliseconds a frame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -24,6 +25,7 @@ use crate::descriptor::pc::PcHeap;
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::memory;
+use crate::output::costs::{self, Part};
 use crate::queue::values::{self, Written};
 use crate::resource::copies::{DEPTH_BEHIND, PcTexture, TWIN_BEHIND, Upload, transition};
 
@@ -155,6 +157,12 @@ pub struct HostList {
     /// Where the refresh of each copy asked since the last title copy lies
     /// among the steps, by the copy's serial.
     refreshing: HashMap<u64, usize>,
+    /// The ranges of copies its commands' shaders write, each declared
+    /// once since the last title copy, for its own submission alone.
+    declared: Vec<memory::back::Declared>,
+    /// The ranges declared since the last title copy, by copy serial and
+    /// offsets.
+    declaring: HashSet<(u64, u64, u64)>,
     /// The title textures it reads whose uploads are decided at
     /// submission, one for each copy.
     uploads: Vec<Upload>,
@@ -212,6 +220,8 @@ impl HostList {
             tables: crate::draw::tables::FreshTables::default(),
             steps: Vec::new(),
             refreshing: HashMap::new(),
+            declared: Vec::new(),
+            declaring: HashSet::new(),
             uploads: Vec::new(),
             kept: Vec::new(),
             pooled: Vec::new(),
@@ -362,6 +372,27 @@ impl HostList {
         });
     }
 
+    /// Declares `[address, address + length)` of `copy` written by its
+    /// commands' shaders, spec 01 3.11 step 3: once each between two title
+    /// copies, and taken by its own submission alone; nothing for a range
+    /// outside the copy.
+    pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
+        let Some(declared) = memory::back::declared(copy, address, length) else {
+            return;
+        };
+        if self
+            .declaring
+            .insert((copy.serial(), declared.1, declared.2))
+        {
+            self.declared.push(declared);
+        }
+    }
+
+    /// The ranges its commands' shaders write.
+    pub fn declared(&self) -> &[memory::back::Declared] {
+        &self.declared
+    }
+
     /// The card address of title `address` in the copy of title memory
     /// holding it, made now if there is none, with the bytes from
     /// `address` to the copy's end; `length` bytes from `address`, or all
@@ -426,6 +457,7 @@ impl HostList {
             return;
         }
         self.refreshing.clear();
+        self.declaring.clear();
         self.scratch.forget_fills();
         self.steps.push(Step::Copy { to, from, length });
     }
@@ -457,26 +489,39 @@ impl HostList {
 
     /// Does at submission, before the list runs, what it asked of title
     /// memory, in order: each refresh brings its range of its copy up to
-    /// date and each title copy is done by the processor. The bytes
-    /// refreshed and the bytes copied.
+    /// date and each title copy is done by the processor, the time of each
+    /// kind of step counted as its part of preparing. The bytes refreshed
+    /// and the bytes copied.
     pub fn prepare(&self) -> (u64, u64) {
         let mut done = (0, 0);
+        let mut spent = [Duration::ZERO; costs::PARTS];
         for step in &self.steps {
-            match step {
+            let started = Instant::now();
+            let part = match step {
                 Step::Refresh { copy, from, to } => {
                     done.0 +=
                         copy.refresh(*from, to - from) + memory::exact::refresh_within(*from, *to);
+                    Part::Refresh
                 }
                 Step::Copy { to, from, length } => {
                     if memory::copy::copy_title(*to, *from, *length) {
                         done.1 += length;
                     }
+                    Part::TitleCopies
                 }
-                Step::Expand(expansion) => expansion.run(),
+                Step::Expand(expansion) => {
+                    expansion.run();
+                    Part::Fills
+                }
                 Step::Fill { from, into, length } => {
                     crate::draw::scratch::fill(*from, *into, *length);
+                    Part::Fills
                 }
-            }
+            };
+            spent[part as usize] += started.elapsed();
+        }
+        for part in [Part::Refresh, Part::TitleCopies, Part::Fills] {
+            costs::add_part(part, spent[part as usize]);
         }
         done
     }
@@ -580,6 +625,7 @@ impl HostList {
             && self.states.is_empty()
             && self.slots.is_empty()
             && self.steps.is_empty()
+            && self.declared.is_empty()
             && self.uploads.is_empty()
             && self.kept.is_empty()
             && self.pooled.is_empty();
@@ -591,6 +637,8 @@ impl HostList {
         self.states.clear();
         self.steps.clear();
         self.refreshing.clear();
+        self.declared.clear();
+        self.declaring.clear();
         self.uploads.clear();
         self.kept.clear();
         self.give_back_pooled();

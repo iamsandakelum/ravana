@@ -23,6 +23,7 @@ mod pacing;
 mod pages;
 mod pipeline;
 mod queue;
+mod rays;
 mod removal;
 mod resource;
 mod root_views;
