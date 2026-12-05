@@ -213,6 +213,19 @@ impl View {
         self.flags & INVERTED_DEPTH != 0
     }
 
+    /// The view with its nearer plane as the near one: the game, whose
+    /// depth is inverted, names the far plane first, which FidelityFX takes
+    /// in either order, while Streamline's constants for frame generation
+    /// name them as they are.
+    #[must_use]
+    pub fn planes_in_order(&self) -> Self {
+        let mut view = *self;
+        if self.near > self.far && self.far > 0.0 {
+            (view.near, view.far) = (self.far, self.near);
+        }
+        view
+    }
+
     /// The size the motion vectors cover: the output's or the render's.
     pub const fn motion_covers(&self) -> [u32; 2] {
         if self.flags & DISPLAY_MOTION != 0 {

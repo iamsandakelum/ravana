@@ -6,7 +6,11 @@
 //! and each upscale dispatch it makes there is recorded by DLSS at that
 //! place of its list instead, from the same textures into the same output.
 //! Anything missing (the files, NVIDIA's signature, a card that runs it)
-//! leaves the game's own upscaler, with the reason.
+//! leaves the game's own upscaler, with the reason. With `frame_generation`
+//! set to one of DLSS's, its frame generation runs on Ravana's presents
+//! from the inputs of those upscalings, [`generation`].
+
+pub mod generation;
 
 pub mod abi;
 pub mod fidelityfx;
@@ -21,25 +25,57 @@ mod tests;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use ravana_core::graphics::Upscaling;
+use ravana_core::graphics::{FrameGeneration, FrameKind, Upscaling};
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
 /// Why DLSS does not run when its start was never asked for.
 pub const NOT_ASKED: &str = "Streamline was not started";
 
+/// Why DLSS's frame generation does not run when it was not asked for.
+pub const NOT_ASKED_FRAMES: &str = "DLSS frame generation was not asked for";
+
+/// Why DLSS's frame generation does not run without a DLSS upscaling,
+/// whose depth and motion vectors it reads.
+pub const NEEDS_DLSS: &str =
+    "it needs a DLSS upscaling mode, whose depth and motion vectors it reads";
+
 /// What starting DLSS came to: nothing in the way, or the reason.
 static STARTED: OnceLock<Result<(), &'static str>> = OnceLock::new();
 
+/// What starting DLSS's frame generation came to: nothing in the way, or
+/// the reason.
+static GENERATING: OnceLock<Result<(), &'static str>> = OnceLock::new();
+
 /// Starts DLSS when `asked` names one of its modes, from the files under
-/// Ravana's `home` (or `RAVANA_STREAMLINE_DIR`); once, before the host
-/// device is made. What it came to is what [`started`] answers.
-pub fn start(home: &Path, asked: Upscaling) {
+/// Ravana's `home` (or `RAVANA_STREAMLINE_DIR`), with its frame generation
+/// when `frames` names one of DLSS's; once, before the host device is
+/// made. What they came to is what [`started`] and [`generating`] answer.
+pub fn start(home: &Path, asked: Upscaling, frames: FrameGeneration) {
+    let wanted = frames.kind() == Some(FrameKind::Dlss);
     let outcome = match asked {
-        Upscaling::Dlss(_) => library::start(&library::folder(home)),
+        Upscaling::Dlss(_) => library::start(&library::folder(home), wanted),
         Upscaling::Game | Upscaling::Fsr(_) => Err(NOT_ASKED),
     };
     let _ = STARTED.set(outcome);
+    let generation = match (wanted, asked, outcome) {
+        (false, _, _) => Err(NOT_ASKED_FRAMES),
+        (true, Upscaling::Dlss(_), Ok(())) if library::generation_here() => Ok(()),
+        (true, Upscaling::Dlss(_), Ok(())) => Err(library::NO_GENERATION),
+        (true, Upscaling::Dlss(_), Err(why)) => Err(why),
+        (true, Upscaling::Game | Upscaling::Fsr(_), _) => Err(NEEDS_DLSS),
+    };
+    let _ = GENERATING.set(generation);
+}
+
+/// Whether DLSS's frame generation started, or the reason it did not.
+///
+/// # Errors
+///
+/// The reason frame generation cannot run.
+pub fn generating() -> Result<(), &'static str> {
+    GENERATING.get().copied().unwrap_or(Err(NOT_ASKED_FRAMES))
 }
 
 /// Whether DLSS started, or the reason it did not.
@@ -65,11 +101,16 @@ pub fn interposed(dll: &str, name: &str, theirs: usize) -> Option<usize> {
     fidelityfx::wrap(name, theirs)
 }
 
-/// The host device is made: Streamline is given it before its queue.
-pub(crate) fn device_made(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
-    if started().is_ok() {
-        library::device_made(device);
+/// The host device is made: Streamline is given it before its queue; the
+/// direct queue for Ravana's lists when frame generation made it through
+/// Streamline's proxy, none to make it as before.
+pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    started().ok()?;
+    let queue = library::device_made(device);
+    if queue.is_none() && generating().is_ok() {
+        tracing::warn!(target: "d3d12", "DLSS Frame Generation stays off: the device's hand-over to Streamline did not complete");
     }
+    queue
 }
 
 /// The swap chain to present `chain`'s frames through: while DLSS runs,
@@ -77,6 +118,9 @@ pub(crate) fn device_made(device: &windows::Win32::Graphics::Direct3D12::ID3D12D
 /// frees what DLSS let go of and keeps its memory budget; else, or where
 /// Streamline will not make the proxy, said, `chain` itself.
 pub(crate) fn presenting(chain: &IDXGISwapChain3) -> IDXGISwapChain3 {
+    if generation::proxied() {
+        return chain.clone();
+    }
     let Some(library) = library::library().filter(|_| library::dlss().is_some()) else {
         return chain.clone();
     };
@@ -97,8 +141,9 @@ pub fn shut_down() {
 
 /// Tells, over `frames` frames, the upscalings DLSS recorded, those of them
 /// with the scene jittered and with the card over its budget, those it
-/// failed to record and scaled plainly, and those left to the game's own;
-/// nothing while DLSS does not run and none were left.
+/// failed to record and scaled plainly, and those left to the game's own,
+/// then frame generation's presents; nothing while DLSS does not run and
+/// none were left.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of upscalings a few seconds long are exact in a float"
@@ -120,4 +165,5 @@ pub fn line(frames: u64) {
         left_to_the_game = format_args!("{:.2}", per(left)),
         "DLSS upscalings per frame"
     );
+    generation::line(frames);
 }

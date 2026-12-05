@@ -307,7 +307,8 @@ fn bootstrap() -> Result<u32, String> {
     let console = console();
     ravana_platform::xmem::budget::set_console(console);
     ravana_graphics::set_console(console);
-    ravana_graphics::upscale::start(&home, ravana_graphics::effective::asked().1);
+    let (_, upscaling, frames) = ravana_graphics::effective::asked();
+    ravana_graphics::upscale::start(&home, upscaling, frames);
     ravana_graphics::effective::start();
     let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
     let image = LoadedImage::new(module.0.addr());
