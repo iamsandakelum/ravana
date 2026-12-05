@@ -1,5 +1,6 @@
 //! The device's removal records as a failure's report reads them, from
-//! records made up here, and the names lists carry for them on the card.
+//! records made up here, a marked operation told by its note, and the
+//! names lists carry for them on the card.
 
 use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
 use windows::Win32::Graphics::Direct3D12::{
@@ -8,6 +9,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::PCWSTR;
 
+use crate::draw::trail::{self, Note, What};
 use crate::list::host::HostList;
 use crate::removal::{lists, page};
 
@@ -56,6 +58,51 @@ fn stopped_lists_are_named() {
         [
             "host list 7 on the host queue stopped at operation 2 of 5: ResourceBarrier, SetPipelineState1, [Dispatch], ResourceBarrier, DrawInstanced, within a shadow pass",
             "lists in the records: 1 finished, 1 stopped part way, 0 not begun",
+        ]
+    );
+}
+
+/// A list the card stopped in at an indirect execution after a marker of
+/// a numbered operation: the marker is told by the operation's note.
+#[test]
+fn marked_operations_are_told() {
+    let number = trail::keep(Note {
+        what: What::Indirect {
+            kind: 2,
+            stride: 12,
+            most: 37,
+        },
+        pipeline: None,
+        record: None,
+    });
+    let history = [0, 6, 15, 5, 15].map(D3D12_AUTO_BREADCRUMB_OP);
+    let (list, queue, marker) = (
+        wide("host list 291"),
+        wide("the host queue"),
+        wide(&format!("op {number}")),
+    );
+    let mut contexts = [D3D12_DRED_BREADCRUMB_CONTEXT {
+        BreadcrumbIndex: 0,
+        pContextString: PCWSTR(marker.as_ptr()),
+    }];
+    let reached = 3_u32;
+    let stopped = D3D12_AUTO_BREADCRUMB_NODE1 {
+        pCommandListDebugNameW: PCWSTR(list.as_ptr()),
+        pCommandQueueDebugNameW: PCWSTR(queue.as_ptr()),
+        BreadcrumbCount: 5,
+        pLastBreadcrumbValue: &raw const reached,
+        pCommandHistory: history.as_ptr(),
+        BreadcrumbContextsCount: 1,
+        pBreadcrumbContexts: contexts.as_mut_ptr(),
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe { lists(&raw const stopped) },
+        [
+            format!(
+                "host list 291 on the host queue stopped at operation 3 of 5: SetMarker, Dispatch, ResourceBarrier, [ExecuteIndirect], ResourceBarrier, within op {number}, an indirect execution of dispatches, stride 12, most 37, no host pipeline noted"
+            ),
+            String::from("lists in the records: 0 finished, 1 stopped part way, 0 not begun"),
         ]
     );
 }

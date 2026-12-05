@@ -9,8 +9,9 @@
 //! of draws, the scratch memory of PC lists the processor fills, and the
 //! pick backlog of slots shaders may pick by index with its table stamps,
 //! footprints and heap texture pass, the memory notices that make its
-//! slots due and texture memory away from them, and what a bind sets
-//! where the title gave nothing.
+//! slots due and texture memory away from them, what a bind sets where
+//! the title gave nothing, and the trail of numbered operations a lost
+//! device is told by.
 
 pub mod away;
 pub mod backlog;
@@ -31,4 +32,5 @@ pub mod stamps;
 pub mod stand_ins;
 pub mod tables;
 pub mod targets;
+pub mod trail;
 pub mod words;
