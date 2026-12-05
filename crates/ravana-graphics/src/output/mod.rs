@@ -17,6 +17,7 @@ pub mod draw;
 pub mod fit;
 pub mod formats;
 pub mod hold;
+pub mod keepalive;
 mod logo;
 pub mod meter;
 pub mod plan;
