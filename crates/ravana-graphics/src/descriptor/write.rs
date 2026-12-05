@@ -144,8 +144,9 @@ pub unsafe extern "system" fn console_sampler(
     }
 }
 
-/// A view of placed memory, unordered when `unordered`; nothing when
-/// either description is absent.
+/// A view of placed memory, unordered when `unordered`, an event of the
+/// title's for the texture events once written; nothing when either
+/// description is absent.
 ///
 /// # Safety
 ///
@@ -166,7 +167,9 @@ unsafe fn placed(
         resource,
         view,
     };
+    let event = view.clone();
     unsafe { put(handle, view) };
+    crate::resource::events::placed(&event, handle);
 }
 
 /// The placed shader-resource view, device slot 0x230.

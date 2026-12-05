@@ -216,6 +216,13 @@ impl PcTexture {
         self.written.load(Ordering::Acquire)
     }
 
+    /// Takes it as never uploaded, so its next upload reads its memory
+    /// whole: the title placed the same texture again at an event, which
+    /// it fills anew.
+    pub fn refill(&self) {
+        self.taken.store(0, Ordering::Release);
+    }
+
     /// Its host resource flags.
     pub fn flags(&self) -> u32 {
         self.flags

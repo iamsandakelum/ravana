@@ -480,7 +480,8 @@ fn count(passes: &AtomicU64, served: Served, bake: bool) {
     }
 }
 
-/// The early pass, spec 06 3.19 step 7: the heap texture pass over the
+/// The early pass, spec 06 3.19 step 7: the texture events waiting served
+/// for `early` milliseconds at most, then the heap texture pass over the
 /// title view heap at `view_heap` on `list` with `early` milliseconds and
 /// 64 MiB, its uploads landing in the list's lead-in.
 ///
@@ -494,6 +495,7 @@ pub unsafe fn early_pass(host: &Host, list: &mut HostList, view_heap: usize, ear
         bake: false,
         frame: false,
     };
+    drain_events(host, list, budget.milliseconds);
     let served = unsafe { texture_pass(host, list, view_heap, budget, None) };
     if served.ran {
         count(&EARLY_PASSES, served, false);
@@ -501,8 +503,16 @@ pub unsafe fn early_pass(host: &Host, list: &mut HostList, view_heap: usize, ear
     served
 }
 
+/// Serves the texture events waiting, in their order, on `list` of `host`
+/// for `milliseconds` at most, ahead of a pass.
+fn drain_events(host: &Host, list: &mut HostList, milliseconds: u32) {
+    let until = Instant::now() + std::time::Duration::from_millis(u64::from(milliseconds));
+    crate::resource::events::drain(host, list, Some(until), false);
+}
+
 /// The frame's own pass, at the first bind of a frame of the stride table
 /// of the title view heap at `view_heap`, as the buffer pass over it runs:
+/// the texture events waiting served for its milliseconds at most, then
 /// the heap texture pass on `list` with `RAVANA_FRAME_TEXTURES_MS` and the
 /// frame's staging bytes, what the frame's other passes asked counted in.
 ///
@@ -520,6 +530,7 @@ pub unsafe fn frame_pass(host: &Host, list: &mut HostList, view_heap: usize) -> 
         bake: false,
         frame: true,
     };
+    drain_events(host, list, budget.milliseconds);
     let served = unsafe { texture_pass(host, list, view_heap, budget, None) };
     if served.ran {
         count(&FRAME_PASSES, served, false);
@@ -535,7 +546,9 @@ pub fn bake_pass_runs(left: u64, first: bool, exact: bool, (now, served): (u64, 
 }
 
 /// The pass ahead of a bake, spec 06 3.19 step 6 on the draw's own `list`
-/// over the title view heap at `view_heap`: marked as baking when exact,
+/// over the title view heap at `view_heap`: every texture event waiting
+/// served first, its uploads in the list's own submission; marked as
+/// baking when exact,
 /// the heap texture pass runs as [`bake_pass_runs`] says with what is left
 /// of the frame's `bake` milliseconds and 2 GiB, the slots it made shown,
 /// the news remembered when it served every due slot; then the bake's
@@ -552,6 +565,7 @@ pub unsafe fn bake_pass(
     sources: &[u32],
 ) -> Served {
     let started = Instant::now();
+    crate::resource::events::drain(host, list, None, true);
     let exact = EXACT.on();
     if exact {
         heap_pass::set_baking(true);
