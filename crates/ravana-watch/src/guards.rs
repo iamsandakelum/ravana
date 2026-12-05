@@ -1332,8 +1332,9 @@ pub fn landing(at: usize, len: usize, frame: u64) {
 /// by address over 4 KiB) through Ravana's own view in frame `frame`: no
 /// guard was opened, so the write is noted in the log under one new
 /// stamp, per block by its parts and the other views' blocks whole, after
-/// the bytes are in; the card's side is told. Returns the stamp and, per
-/// block of the pages, its stamp before.
+/// the bytes are in, and a submission query standing has its coverage
+/// stamped anew, as our own writes keep it true; the card's side is told.
+/// Returns the stamp and, per block of the pages, its stamp before.
 pub fn landed_pages(pages: &[u64], frame: u64) -> (u64, Vec<(u64, u64)>) {
     let blocks = landing_blocks(pages);
     note_landed_pages(&blocks, frame);
@@ -1347,6 +1348,10 @@ pub fn landed_pages(pages: &[u64], frame: u64) -> (u64, Vec<(u64, u64)>) {
             } else {
                 before.push((block, log.note(block, mask, stamp)));
             }
+        }
+        if log.standing() {
+            let spans = log.coverage().to_vec();
+            log.cover(spans, stamp);
         }
         (stamp, before)
     };
