@@ -153,12 +153,10 @@ static LAST_PASS: AtomicU64 = AtomicU64::new(0);
 /// Passes that found no room on the card or in the PC's memory.
 static NO_ROOM: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the card has room for more copies of the title's textures, and
-/// whether the PC's memory it reads has when the card has none, as the
-/// reference's pass reads them; the pass alone asks.
-fn rooms() -> (bool, bool) {
-    let room = crate::resource::room::has_room();
-    (room, !room && crate::resource::room::pc_has_room())
+/// Whether the card has room for more copies of the title's textures, on
+/// itself or in the PC's memory it reads.
+fn room_for_copies() -> bool {
+    crate::resource::room::has_room() || crate::resource::room::pc_has_room()
 }
 
 /// The frames a slot refused for room is held back, with `since`
@@ -167,24 +165,11 @@ fn hold_back(since: u64) -> u64 {
     (4_000 / since.max(1)).clamp(16, 256)
 }
 
-/// Whether a pass makes a slot whose texture `has_copy` already or not,
-/// and whether its copy goes to the PC's memory, with the card's `room`
-/// and the PC's `pc_room` as last read, as the reference's pass decides:
-/// made, on the card, while the card has room or, a copy refreshed anyway
-/// when `reupload_when_full`, for a texture with its copy; else made in
-/// the PC's memory while it has room; none, the slot held back, else.
-const fn admission(
-    (room, pc_room): (bool, bool),
-    has_copy: bool,
-    reupload_when_full: bool,
-) -> Option<bool> {
-    if room || (has_copy && reupload_when_full) {
-        Some(false)
-    } else if pc_room {
-        Some(true)
-    } else {
-        None
-    }
+/// Whether a slot whose texture `has_copy` already is refused while the
+/// card has `room` or not, a copy refreshed anyway when
+/// `reupload_when_full`.
+const fn refused(room: bool, has_copy: bool, reupload_when_full: bool) -> bool {
+    !(room || (has_copy && reupload_when_full))
 }
 
 /// The milliseconds since the last texture pass, which is now.
@@ -313,14 +298,14 @@ fn pass_bytes(budget: Budget, spent: u64) -> u64 {
     }
 }
 
-/// The [`rooms`] as a pass begins, the first pass to find none on the
-/// card or in the PC's memory saying so.
-fn room_at_start() -> (bool, bool) {
-    let rooms = rooms();
-    if rooms == (false, false) && NO_ROOM.fetch_add(1, Ordering::Relaxed) == 0 {
-        tracing::info!(target: "d3d12", "no room for more copies of the title's textures on the card or in the PC's memory: the texture pass holds slots back until there is");
+/// Whether there is room for more copies as a pass begins, the first pass
+/// to find none saying so.
+fn room_at_start() -> bool {
+    let room = room_for_copies();
+    if !room && NO_ROOM.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(target: "d3d12", "no room for more copies of the title's textures: the texture pass holds slots back until there is");
     }
-    rooms
+    room
 }
 
 /// Whether slots refused for room are held back, and the refusals after
@@ -336,34 +321,25 @@ fn refusal_rule() -> (bool, usize) {
 
 /// Makes slot `slot` of the title heap on its PC heap, `heaps`, for a
 /// draw, a pass's slot with room: outside a bake under the stand-in rule
-/// until the submission of the list numbered `list` has run, its copy in
-/// the PC's memory when `in_pc`, as the reference's pass makes one once
-/// the card has no room. False, the pass to stop, when the PC's free
-/// commit does not admit a pass, or once an upload buffer was refused as
-/// the slot was made.
+/// until the submission of the list numbered `list` has run. False, the
+/// pass to stop, when the PC's free commit does not admit a pass, or once
+/// an upload buffer was refused as the slot was made.
 fn make_admitted(
     host: &Host,
     (pc, title): (&PcHeap, &DescriptorHeap),
     slot: u32,
-    (baking, in_pc): (bool, bool),
+    baking: bool,
     list: u64,
 ) -> bool {
     if !crate::resource::room::admit_texture_pass(baking) {
         return false;
     }
-    let make = || {
-        if baking {
-            rebuild_slot(host, pc, title, slot, true);
-        } else {
-            standin::after(Until::List(list), false, || {
-                rebuild_slot(host, pc, title, slot, true);
-            });
-        }
-    };
-    if in_pc {
-        copies::in_pc_mode(make);
+    if baking {
+        rebuild_slot(host, pc, title, slot, true);
     } else {
-        make();
+        standin::after(Until::List(list), false, || {
+            rebuild_slot(host, pc, title, slot, true);
+        });
     }
     !crate::resource::room::uploads_refused()
 }
@@ -1118,13 +1094,12 @@ fn looked(print: Option<Print>, frame: u64) -> Verdict {
 /// A slot of a placed texture whose memory is away is looked at again 4
 /// frames on, its print kept, until spec 05 3.21's wait has passed, and is
 /// then made null and done, its footprint kept so memory mapped there again
-/// makes it due. The pass alone asks for room, as the reference's does:
-/// while the card has none, a slot whose texture has its copy is still
-/// refreshed, the others are made with their copies in the PC's memory
-/// while it has room, and else held back, 4,000 frames over the
+/// makes it due. While neither the card nor the PC's memory it reads has
+/// room for more copies, a slot whose texture has its copy is still
+/// refreshed and the others are held back, 4,000 frames over the
 /// milliseconds since the last pass, from 16 to 256, the pass stopping
-/// after 1,024 of them; slots held back are due at once when the card has
-/// room again, and the room is looked at again every 32 MiB asked for. A slot
+/// after 1,024 of them; slots held back are due at once when room comes
+/// back, and the room is looked at again every 32 MiB asked for. A slot
 /// with room is made only while the PC's free commit admits a pass, and the
 /// pass stops once an upload buffer was refused, as making the slot may
 /// have found. A bake's uploads go in the list's own submission whatever
@@ -1156,16 +1131,16 @@ pub unsafe fn texture_pass(
     let baking = budget.bake || BAKING.load(Ordering::Relaxed);
     let (spent, nanos) = spent_in(frame);
     let hold = hold_back(since_last_pass());
-    let mut rooms = room_at_start();
-    let due = due_slots(&state, frame, baking, rooms.0);
-    let (budget, catching_up) = catch_up(budget, due.len(), baking, rooms.0 || rooms.1);
+    let mut room = room_at_start();
+    let due = due_slots(&state, frame, baking, room);
+    let (budget, catching_up) = catch_up(budget, due.len(), baking, room);
     let most_bytes = pass_bytes(budget, spent);
     let began = Instant::now();
     let span = pass_span(
         u64::from(budget.milliseconds),
         (baking, catching_up),
         nanos,
-        rooms.0 || rooms.1,
+        room,
     );
     let deadline = began + span;
     let mut served = Served {
@@ -1186,7 +1161,7 @@ pub unsafe fn texture_pass(
             break;
         }
         if served.bytes >= next_look {
-            rooms = self::rooms();
+            room = room_for_copies();
             next_look = served.bytes + ROOM_EVERY;
         }
         let view = title
@@ -1204,21 +1179,20 @@ pub unsafe fn texture_pass(
             told.push((slot.slot, slot.write, verdict));
             continue;
         }
-        let copied = !rooms.0 && unsafe { has_copy(resource) };
-        let Some(in_pc) = admission(rooms, copied, REUPLOAD_WHEN_FULL.on()) else {
+        if !room
+            && refused(
+                false,
+                unsafe { has_copy(resource) },
+                REUPLOAD_WHEN_FULL.on(),
+            )
+        {
             refusals += 1;
             if held_back {
                 told.push((slot.slot, slot.write, Verdict::NoRoom { due: frame + hold }));
             }
             continue;
-        };
-        if !make_admitted(
-            host,
-            (&pc, title),
-            slot.slot,
-            (baking, in_pc),
-            list.number(),
-        ) {
+        }
+        if !make_admitted(host, (&pc, title), slot.slot, baking, list.number()) {
             served.complete = false;
             break;
         }

@@ -356,22 +356,35 @@ pub fn pc_fit(description: &ResourceDescription, clear: [u32; 5]) -> bool {
 }
 
 /// Where a new copy of `bytes` of a texture of `description` with clear
-/// value `clear` goes, whether to the PC's memory, as the reference's
-/// copies go whatever the room: a game-filled one, with textures in the
-/// PC's memory allowed, there while this thread asks for that, which only
-/// the texture pass does once the card has no room and the PC has; any
-/// other to the card, counted there, the card's line passed when it has
-/// no room, so a draw never waits for its textures.
-fn place(description: &ResourceDescription, clear: [u32; 5], bytes: u64) -> bool {
-    if pc_fit(description, clear) && TEXTURES_IN_PC.on() && PC_MODE.with(std::cell::Cell::get) {
-        super::room::count_pc(bytes);
-        return true;
+/// value `clear` goes, spec 07 3.13, whether to the PC's memory: a copy
+/// the card renders, holds depth in or writes goes to the card whatever
+/// the room, counted there. A game-filled one, with textures in the PC's
+/// memory allowed, goes there first while this thread asks for that and
+/// the room's account of it takes the copy; else to the card while it has
+/// room for the copy; else to the PC's memory while its figures, read,
+/// leave room. None, the copy waiting for room, when neither has.
+fn place(description: &ResourceDescription, clear: [u32; 5], bytes: u64) -> Option<bool> {
+    if !pc_fit(description, clear) {
+        super::room::count_card(bytes);
+        return Some(false);
     }
-    if !super::room::has_room() {
-        OVER_LINE.fetch_add(1, Ordering::Relaxed);
+    let allowed = TEXTURES_IN_PC.on();
+    if allowed && PC_MODE.with(std::cell::Cell::get) && super::room::take_pc(bytes) {
+        return Some(true);
     }
-    super::room::count_card(bytes);
-    false
+    if super::room::take_card(bytes) {
+        return Some(false);
+    }
+    (allowed && super::room::pc_has_room() && super::room::take_pc(bytes)).then_some(true)
+}
+
+/// Why a texture's copy was not made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unmade {
+    /// Neither memory had room: it is made at a later asking once one has.
+    Waits,
+    /// The host refused it.
+    Refused,
 }
 
 /// Notes `copy` of the title texture at `resource` as made in the PC's
@@ -508,19 +521,19 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 /// address, for the sweep.
 static LIVE: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
 
-/// Copies made on the card while it had no room, so far.
-static OVER_LINE: AtomicU64 = AtomicU64::new(0);
+/// Copies held back for want of room so far.
+static WAITED: AtomicU64 = AtomicU64::new(0);
 
 /// How many live copies there are and their bytes, on the card and in the
-/// PC's memory, and how many were made on the card past its line so far.
+/// PC's memory, and how many times a copy waited for room so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Totals {
     /// Copies on the card and their bytes.
     pub card: (u64, u64),
     /// Copies in the PC's memory and their bytes.
     pub pc: (u64, u64),
-    /// Copies made on the card while it had no room, so far.
-    pub over_line: u64,
+    /// Copies held back for want of room so far.
+    pub waiting: u64,
     /// The bytes of copies of game-filled textures on the card.
     pub filled: u64,
     /// The bytes on the card of copies the card writes, render targets,
@@ -533,7 +546,7 @@ pub fn totals() -> Totals {
     let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
     live.retain(|(_, copy)| copy.strong_count() > 0);
     let mut totals = Totals {
-        over_line: OVER_LINE.load(Ordering::Relaxed),
+        waiting: WAITED.load(Ordering::Relaxed),
         ..Totals::default()
     };
     for copy in live.iter().filter_map(|(_, copy)| copy.upgrade()) {
@@ -634,21 +647,25 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         }
         let host = crate::host::host()?;
         let base = held_base(state, side);
-        let Some(Made {
+        let made = make_texture(
+            host,
+            &super::levels::cut(state.description(), base),
+            state.creation_state(),
+            state.clear_value(),
+        );
+        let Made {
             texture,
             format,
             initial,
             bytes,
             in_pc,
-        }) = make_texture(
-            host,
-            &super::levels::cut(state.description(), base),
-            state.creation_state(),
-            state.clear_value(),
-        )
-        else {
-            side.refused.store(true, Ordering::Release);
-            return None;
+        } = match made {
+            Ok(made) => made,
+            Err(Unmade::Waits) => return None,
+            Err(Unmade::Refused) => {
+                side.refused.store(true, Ordering::Release);
+                return None;
+            }
         };
         crate::removal::name(&texture, || {
             let shape = state.description();
@@ -1243,6 +1260,17 @@ fn heap_for(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
+/// Counts a copy of `bytes` that waits for room and says so, the first
+/// time and at powers of two, with the accounts.
+fn waits_for_room(bytes: u64) -> Unmade {
+    let waited = WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+    if waited.is_power_of_two() {
+        let [card, pc] = super::room::accounts();
+        tracing::info!(target: "d3d12", waited, kib = bytes >> 10, card_mib = card.0 >> 20, card_line_mib = card.1 >> 20, pc_mib = pc.0 >> 20, pc_line_mib = pc.1 >> 20, short = super::room::short(), "a copy of a title texture waits for room on the card and in the PC's memory");
+    }
+    Unmade::Waits
+}
+
 /// A host texture for the title texture of `description`, made from its
 /// creation `state` with `clear` where the copy renders or holds depth:
 /// placed where [`place`] says for its bytes; a copy the title fills, of
@@ -1251,14 +1279,15 @@ fn heap_for(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
 /// PC's memory when that is the place; any other, or one no block takes,
 /// committed in the PC's memory when that is the place and the host takes
 /// it there, else in the card's own memory, made resident and mapped
-/// before it is named. None, warned of with the host's error, when the
-/// host refuses, and the run ended when it refused for a lost device.
+/// before it is named. [`Unmade::Waits`] when neither memory has room;
+/// [`Unmade::Refused`], warned of with the host's error, when the host
+/// refuses, and the run ended when it refused for a lost device.
 fn make_texture(
     host: &Host,
     description: &ResourceDescription,
     state: u32,
     clear: [u32; 5],
-) -> Option<Made> {
+) -> Result<Made, Unmade> {
     let refused = refusals(host);
     let stands_in = |format: u32| {
         STAND_IN_FORMATS
@@ -1289,11 +1318,18 @@ fn make_texture(
     let device = host.device();
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
-    let in_pc = bytes != u64::MAX && place(description, clear, bytes);
+    let placed = if bytes == u64::MAX {
+        Some(false)
+    } else {
+        place(description, clear, bytes)
+    };
+    let Some(in_pc) = placed else {
+        return Err(waits_for_room(bytes));
+    };
     if poolable(description, flags, clear_value.is_some())
         && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc)
     {
-        return Some(made);
+        return Ok(made);
     }
     let committed = |in_pc: bool| {
         let properties = heap_for(in_pc);
@@ -1328,7 +1364,7 @@ fn make_texture(
                 });
                 let error = error.code().0;
                 tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, flags, error = format_args!("{error:#010x}"), "no host texture");
-                return None;
+                return Err(Unmade::Refused);
             }
         },
     };
@@ -1337,9 +1373,9 @@ fn make_texture(
         .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok());
     if !resident || host.mapped().wait(device).is_err() {
         tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, "a host texture could not be made resident");
-        return None;
+        return Err(Unmade::Refused);
     }
-    Some(Made {
+    Ok(Made {
         texture,
         format,
         initial,
@@ -1360,10 +1396,10 @@ fn poolable(description: &ResourceDescription, flags: u32, cleared: bool) -> boo
 
 /// A host texture of `shape` in its host `format`, made in the state
 /// `initial` and taking `bytes`, cut from a block of the pool on `host`:
-/// with `in_pc`, in free space of the card's blocks first, as the
-/// reference's textures the card has no room for take it, else in a block
-/// of the PC's memory; else in a block of the card's; none where no block
-/// takes it.
+/// with `in_pc`, in a block of the PC's memory, unless the card had no
+/// room for it rather than this thread asking for the PC's memory, when
+/// free space of the card's blocks is taken first; else in a block of the
+/// card's; none where no block takes it.
 fn from_pool(
     host: &Host,
     shape: &D3D12_RESOURCE_DESC,
@@ -1372,11 +1408,12 @@ fn from_pool(
 ) -> Option<Made> {
     let state = D3D12_RESOURCE_STATES(initial.cast_signed());
     let (texture, in_pc) = if in_pc {
-        super::pool::texture_in_holes(host, shape, state)
-            .map(|texture| (texture, false))
-            .or_else(|| {
-                super::pool::texture_pc(host, shape, state).map(|texture| (texture, true))
-            })?
+        let holes = (!PC_MODE.with(std::cell::Cell::get))
+            .then(|| super::pool::texture_in_holes(host, shape, state))
+            .flatten();
+        holes.map(|texture| (texture, false)).or_else(|| {
+            super::pool::texture_pc(host, shape, state).map(|texture| (texture, true))
+        })?
     } else {
         (super::pool::texture(host, shape, state)?, false)
     };
