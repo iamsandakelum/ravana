@@ -14,6 +14,7 @@ pub mod compare;
 pub mod copy;
 pub mod exact;
 pub mod factory;
+pub mod fetch;
 pub mod meter;
 pub mod pieces;
 pub mod table;

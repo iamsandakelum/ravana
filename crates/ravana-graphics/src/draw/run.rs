@@ -51,9 +51,10 @@ use crate::descriptor::pc::{
     PcHeap, constant_view, heaps_for, make_slot_at, readable, rebuild_slot, stride_word,
     view_address,
 };
+use crate::descriptor::standin;
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
-use crate::list::host::HostList;
+use crate::list::host::{HostList, Standing};
 use crate::list::object::{List, ListState};
 use crate::list::record::RECTANGLE_LIST;
 use crate::list::state::DrawState;
@@ -430,7 +431,17 @@ impl Heaps for CardHeaps<'_> {
         } else {
             let first = self.list.take_slots(&pc, table.count)?;
             for number in 0..table.count {
+                standin::take_noted();
                 self.make_fresh_slot(&pc, heap, first_title + number, first + number);
+                if let Some(copy) = standin::take_noted() {
+                    self.list.note_standing(Standing {
+                        pc: Arc::clone(&pc),
+                        heap,
+                        title_slot: first_title + number,
+                        pc_slot: first + number,
+                        copy,
+                    });
+                }
             }
             self.list.tables.insert(key, first);
             first

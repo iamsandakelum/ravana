@@ -466,7 +466,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p"
 display = "fullscreen"            # or "windowed"
-frame_rate = 30                   # or 40, 60, "unlimited"; the new runtime only
+frame_rate = 30                   # or 40, 60, "unlimited"
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
@@ -523,7 +523,7 @@ A switch lasts until that terminal is closed, and one you set wins over the
 setting in `ravana.toml` that does the same thing.
 
 <details>
-<summary><b>The launcher and both runtimes</b></summary>
+<summary><b>The launcher and the runtime</b></summary>
 
 **Folders, settings and the game**
 
@@ -534,7 +534,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_CONFIG` | a file | the first `ravana.toml` found | The settings file, as `--config` names it. The game is handed the file read, for its keys |
 | `RAVANA_CONSOLE` | `series-x`, `series-s` | `[game] console`, else `series-x` | The console the game is told it runs on, as `--console` names it: its memory budget, output size and texture layouts follow. An unknown name is refused |
 | `RAVANA_OUTPUT` | `auto`, `2160p`, `1440p`, `1080p` | `[game] output`, else `auto` | The size the game makes its picture at; `auto` is the largest the display takes. Only a Series X on the supported build changes size: a Series S keeps its own 1080p |
-| `RAVANA_SAVES` | a folder | `data\saves` in Ravana's folder on the first runtime, `data` on the new one | Keeps the game's saves there instead, and on the new runtime its stored settings too, so test runs never touch your own. The launch screen lists the saves of the same folder |
+| `RAVANA_SAVES` | a folder | `data` in Ravana's folder | Keeps the game's saves there instead, and its stored settings too, so test runs never touch your own. The launch screen lists the saves of the same folder |
 
 **The window and the picture**
 
@@ -554,7 +554,7 @@ setting in `ravana.toml` that does the same thing.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `RAVANA_PIPELINE_WORKERS` | 1 to 64 | first runtime: half the efficiency cores, 2 to 4; new runtime: two thirds of the logical processors, 2 to 16, or three quarters, 2 to 8, with 32 GiB of memory or less | How many background threads build pipelines, besides one for urgent builds on the first runtime and two for passes over the whole screen on the new one. Lower it if building makes the game stutter |
+| `RAVANA_PIPELINE_WORKERS` | 1 to 64 | two thirds of the logical processors, 2 to 16, or three quarters, 2 to 8, with 32 GiB of memory or less | How many background threads build pipelines, besides two for passes over the whole screen. Lower it if building makes the game stutter |
 | `RAVANA_SCREEN_WAIT_MS` | milliseconds | 10000 | How long a frame waits in all for passes over the whole screen whose pipelines are still building, as the game may draw such a pass only once. |
 | `RAVANA_COMPUTE_WAIT_MS` | milliseconds | 3000 | How long a frame's dispatches wait in all for pipelines still building, as the game may run a compute pass only once; `0` never waits. |
 
@@ -563,9 +563,9 @@ setting in `ravana.toml` that does the same thing.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_TITLE_WATCHDOG` | `1` | off | Leaves the game's own hang watchdog alone, so the game ends itself after any 30-second stall, a long pipeline build included. Ravana otherwise tells it to quit, on the supported build |
-| `RAVANA_DRED` | first runtime: any value; new runtime: `0` | first runtime off, new runtime on | Keeps Direct3D 12's removal records, so a lost graphics device is logged with whether it hung or faulted, how far each list got and the page it faulted on. Set it before reproducing a device-removed crash for a report |
-| `RAVANA_STACKS` | seconds after the start; the new runtime takes several, comma-separated | off | Logs every thread's stack at that time, named by module and offset as crash reports are, to see where a game that stopped moving waits |
-| `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. The first runtime also traces each one and saves what it draws into |
+| `RAVANA_DRED` | `0` | on | Keeps Direct3D 12's removal records, so a lost graphics device is logged with whether it hung or faulted, how far each list got and the page it faulted on. Set it before reproducing a device-removed crash for a report |
+| `RAVANA_STACKS` | seconds after the start, comma-separated | off | Logs every thread's stack at that time, named by module and offset as crash reports are, to see where a game that stopped moving waits |
+| `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. |
 | `RAVANA_CAPTURE_EVERY` | a number of frames | `0`: none | Also saves every n-th frame. Shows when a black or frozen picture starts |
 | `RAVANA_CAPTURE_WORLD` | a number of frames | `0`: none | Saves the frame after every n-th frame of 1,000 draws or more, up to 24 of them, so captures land in play whatever frame it starts at |
 
@@ -586,41 +586,6 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_LOG` | a filter, such as `debug` or `info,pipelines=debug` | `info` | How much the game's log file gets. Set it when a bug report asks; the panel stays as it is |
 | `RAVANA_LOG_ALL` | anything but `0` | off | Keeps every line. Otherwise a place that logs the same line over and over is held to four lines a second after a burst of 64 |
 | `RAVANA_PANEL_COPY` | a file | none | Writes each frame of the launcher's panel to that file without colour, for checking the panel from a script |
-
-</details>
-
-<details>
-<summary><b>The first runtime, the one <code>ravana run</code> uses</b></summary>
-
-**Light**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Textures and card memory**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Pipelines**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Frames and the order of work**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Frame captures and traces**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Measuring and checking**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
 
 </details>
 
@@ -672,6 +637,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_BVH_BUILDER` | `1` | off | Lets the game's ray-tracing structure builder run, all or none: its programs run only once every one of them has a PC pipeline, all made at its first dispatch, and a dispatch of it that cannot be bound rests it for that frame and the next. Off, its draws and dispatches are dropped, and the programs that resolve traced rays' hits are left out unless `RAVANA_RT_RESOLVE` keeps them |
 | `RAVANA_ACTIVATE_RAYS` | `0` | on | `0` leaves out the pass that activates the screen probes' rays, its dispatches dropped |
 | `RAVANA_WARM_LIBRARY` | `1` | off | A `ravana warm` process keeps the pipelines it builds in the pipeline library and saves it when it ends, so a start loads them from there. For the one process that fills the library |
+| `RAVANA_RECORD_BOOK` | `1` | off | The game records the book of pipelines and closes itself, once the book has taken nothing new for 20 s after the first frame or after 4 minutes. `ravana warm` sets it when the book is empty, so a warm on a cleared cache needs no play first |
 | `RAVANA_D3D12_BACKGROUND` | `0` | the driver's choice | `0` turns off the driver's background shader compiling, to measure frame times without it |
 | `RAVANA_ROOT_SRV_DIRECT` | any value | off | Binds the game's root shader-resource and unordered-access views as root views instead of tables of one view; reads past a buffer's end then no longer give zeros, and a draw or dispatch whose view has no copy is dropped. For diagnosis |
 
@@ -707,7 +673,9 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_WIDE_SPIN` | microseconds | 0 | How long a helper thread, and a thread waiting for the helpers, stays awake looking for work before it sleeps |
 | `RAVANA_PASSES_HOT` | microseconds; `0` for never | 1 | Each submission wakes the helper threads as its preparing begins, and an idle helper stays awake this long after its last work while it lasts |
 | `RAVANA_LAND_ECHO` | `0` | on | What shaders wrote, once put into the game's memory, is not sent up to the card again: a refresh compares the pages it landed in and takes only those the game changed too. `0` takes and sends them like any other written page |
-| `RAVANA_LATE_WAIT` | `1` | off: each submission waited for | `1` sends the game's submissions to the card without a wait for each; a thread of their own brings back what their shaders wrote as the card finishes them, the game's fence signals given meanwhile are set behind them, and a present, a sweep or a submission reaching memory they may write first waits until they have landed. Off while it settles |
+| `RAVANA_LATE_WAIT` | `1`, `2` | off: each submission waited for | `1` sends the game's submissions to the card without a wait for each; a thread of their own brings back what their shaders wrote as the card finishes them, the game's fence signals given meanwhile are set behind them, a present first waits until they have all landed, and a submission reaching memory they may write until those that may write it have. `2` also puts the game's newer bytes in memory they may write into the copies under their writes rather than waiting, where it can. Off while it settles |
+| `RAVANA_LATE_WAIT_LISTS` | `128` | `256` | With `RAVANA_LATE_WAIT`, the most of Ravana's lists that may be on the card at once; a submission sent past it waits until enough have landed. At least 1 |
+| `RAVANA_RELAY_COPY` | `0` | on, with `RAVANA_LATE_WAIT` | What shaders wrote is fetched for the game's memory on a copy queue of its own, as soon as the submissions that wrote it are done, rather than behind every submission sent since on the queue that draws. `0` fetches on the queue that draws |
 | `RAVANA_SEND_CHANGED` | any value but `0` | off | Every copy with a card buffer takes and sends up only the dwords the game changed, as copies that shaders store into by address always do. Off, the others send up whole the pages the game wrote |
 | `RAVANA_COPIES_IN_PLACE` | `0` | on | The game's buffer copies run on the card at their place in its command lists, so a copy of what a shader wrote earlier in the same submission takes what the shader wrote, and draws before and after it read the bytes as they stand there. `0` does every buffer copy on the processor before the submission's lists run, as before |
 | `RAVANA_SCRATCH_POOL` | `0` | on | Command lists share their scratch memory through up to 128 MiB of spare chunks, given back when a list is reset. `0` lets each list keep its own, which takes more memory |

@@ -133,6 +133,24 @@ pub fn writable(address: usize, bytes: usize) -> bool {
     true
 }
 
+/// Puts the guard back on the 4 KiB page holding `address` after a touch
+/// took it off: the page keeps the protection it has now, with
+/// `PAGE_GUARD` added. False when the page is not committed, is guarded
+/// already or cannot be changed.
+pub(crate) fn guard_again(address: usize) -> bool {
+    const PAGE: usize = 0x1000;
+    const COMMITTED: u32 = 0x1000;
+    const GUARD: u32 = 0x100;
+    let page = address & !(PAGE - 1);
+    let Ok(region) = query(page) else {
+        return false;
+    };
+    if region.state != COMMITTED || region.protect == 0 || region.protect & GUARD != 0 {
+        return false;
+    }
+    unsafe { protect(page, PAGE, region.protect | GUARD) }.is_ok()
+}
+
 /// Reads `out.len()` bytes at `address` of this process through the
 /// kernel, which reports an address that cannot be read instead of
 /// faulting; how many bytes were read.

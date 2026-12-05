@@ -17,8 +17,8 @@ use crate::words::FIX;
 /// the pipelines the game made, its play history and its pipeline library.
 pub(crate) const PIPELINES: &str = "pipelines";
 
-/// The names the cache's folders had while a second runtime shared the
-/// cache, each with its name now.
+/// The names the cache's folders had in earlier builds, each with its name
+/// now.
 const RENAMED: [(&str, &str); 2] = [
     ("host-programs", ravana_programs::cache::FOLDER),
     ("host-pipelines", PIPELINES),

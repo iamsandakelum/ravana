@@ -195,7 +195,7 @@ unsafe extern "system" fn set_event_on_completion(
 /// `fence` is a live fence's state.
 unsafe fn block(fence: &Fence, value: u64) -> i32 {
     crate::queue::jobs::drain();
-    crate::list::flights::drain();
+    crate::list::flights::drain_for(crate::list::flights::Why::Fence);
     let deadline = Instant::now() + BLOCKING_LIMIT;
     fallback::release(false);
     loop {

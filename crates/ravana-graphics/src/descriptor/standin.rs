@@ -2,15 +2,20 @@
 //! texture's copy is filled by the first submission that stages its upload,
 //! which may come a submission or more after a slot first shows it, as
 //! uploads are staged within a budget and the rest carried; a slot made
-//! meanwhile would show the copy's zeros. So a shader view of a copy whose
-//! first upload has not run shows a texel of mid grey instead, kept unbuilt
-//! so draws make it again, and once the submission carrying the upload has
-//! finished, the next submission makes the slots that showed the stand-in
-//! again, those picked only by index too. Integer and multisampled views
-//! show the copy as before, as grey means nothing to them, and so do a
-//! bake's views, whose uploads go in the bake's own submission. The runtime
-//! turns stand-ins on as it starts unless `RAVANA_SHOW_AFTER=0`; until then,
-//! as in tests, views show their copies at once.
+//! meanwhile would show the copy's zeros. So a shader view of a copy no
+//! lead-in has recorded a first upload for shows a texel of mid grey at
+//! half cover instead, kept unbuilt so draws make it again; once a lead-in
+//! has recorded the upload, the slots that showed the stand-in, those
+//! picked only by index and the scratch slots of tables made afresh too,
+//! are made again before that submission's lists run, as the lists behind
+//! the lead-in read the copy filled, so a texture staged with its first
+//! draw never shows the stand-in for a whole frame. Integer and
+//! multisampled views show the copy as before, as grey means nothing to
+//! them, and so do a bake's views, whose uploads go in the bake's own
+//! submission. The runtime turns stand-ins on as it starts
+//! unless `RAVANA_SHOW_AFTER=0`; until then, as in tests, views show their
+//! copies at once. A line a second tells the views made as stand-ins and
+//! the slots made again.
 
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
@@ -45,8 +50,9 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// The stand-ins' format: 8-bit RGBA.
 const FORMAT: u32 = 28;
 
-/// A stand-in texel: mid grey, opaque.
-const GREY: [u8; 4] = [128, 128, 128, 255];
+/// A stand-in texel: mid grey at half cover, so a card the title blends
+/// by its texture's cover shows as a faint grey, not a solid one.
+const GREY: [u8; 4] = [128, 128, 128, 128];
 
 /// The slices of the 2D stand-in, enough for a cube.
 const SLICES: u16 = 6;
@@ -93,6 +99,9 @@ static WAITING: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
 
 /// Stand-ins shown, and slots made again once their copies were filled.
 static COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// What [`COUNTS`] held when the line last told them.
+static TOLD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 thread_local! {
     /// The copy the view this thread made last stood in for, if it showed
@@ -292,14 +301,42 @@ pub fn set_on(on: bool) {
     ON.store(on, Ordering::Release);
 }
 
-/// Turns stand-ins on as `RAVANA_SHOW_AFTER` says, as the runtime starts.
+/// Turns stand-ins on as `RAVANA_SHOW_AFTER` says, as the runtime starts,
+/// and with them their line a second.
 pub fn set_by_switch() {
-    set_on(SHOW_AFTER.on());
+    let on = SHOW_AFTER.on();
+    set_on(on);
+    if on {
+        crate::output::meter::add_speaker(speak);
+    }
 }
 
-/// Whether a shader view of `copy` shows a stand-in: stand-ins are on, its
-/// first upload has not yet run, and this thread is not making a bake's
-/// views.
+/// Tells, a frame over the second's `frames`, the views made as stand-ins
+/// and the slots made again over copies a lead-in filled; nothing in a
+/// second without either.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's views are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
+    let (shown, remade) = counts();
+    let shown = shown.saturating_sub(TOLD[0].swap(shown, Ordering::Relaxed));
+    let remade = remade.saturating_sub(TOLD[1].swap(remade, Ordering::Relaxed));
+    if shown + remade == 0 {
+        return;
+    }
+    let frames = frames.max(1) as f64;
+    tracing::info!(
+        target: "d3d12",
+        shown = format_args!("{:.1}", shown as f64 / frames),
+        made_again = format_args!("{:.1}", remade as f64 / frames),
+        "texture views standing in for uploads to come, a frame"
+    );
+}
+
+/// Whether a shader view of `copy` shows a stand-in: stand-ins are on, no
+/// lead-in has recorded its first upload yet, and this thread is not
+/// making a bake's views.
 pub fn stands_in(copy: &PcTexture) -> bool {
     ON.load(Ordering::Acquire) && !OFF.get() && !copies::shown_yet(copy)
 }
@@ -364,6 +401,14 @@ pub fn swap(host: &Host) {
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
             }
         });
+    }
+}
+
+/// Counts `count` slots made again elsewhere once their copies were
+/// filled: scratch slots of tables made afresh.
+pub fn remade(count: usize) {
+    if count != 0 {
+        COUNTS[1].fetch_add(count as u64, Ordering::Relaxed);
     }
 }
 

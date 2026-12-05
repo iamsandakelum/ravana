@@ -81,7 +81,7 @@ struct Ring {
     /// The lists, the front and the back of each pair in turn.
     lists: Vec<ID3D12CommandList>,
     /// Card ticks a millisecond.
-    ticks_per_ms: f64,
+    ticks_in_a_ms: f64,
     /// The next pair.
     next: usize,
     /// What the stamps read since the last line come to.
@@ -144,13 +144,13 @@ fn make(host: &Host) -> Option<Ring> {
         clippy::cast_precision_loss,
         reason = "a card's clock runs far below 2^52 ticks a second"
     )]
-    let ticks_per_ms = frequency as f64 / 1_000.0;
+    let ticks_in_a_ms = frequency as f64 / 1_000.0;
     Some(Ring {
         _allocator: allocator,
         _heap: heap,
         back,
         lists,
-        ticks_per_ms,
+        ticks_in_a_ms,
         next: 0,
         tally: Tally::default(),
     })
@@ -203,7 +203,7 @@ fn speak(frames: u64, _long: bool) {
         return;
     }
     let frames = frames.max(1) as f64;
-    let ms = |ticks: u64| ticks as f64 / ring.ticks_per_ms;
+    let ms = |ticks: u64| ticks as f64 / ring.ticks_in_a_ms;
     tracing::info!(
         target: "d3d12",
         submissions = format_args!("{:.1}", tally.submissions as f64 / frames),

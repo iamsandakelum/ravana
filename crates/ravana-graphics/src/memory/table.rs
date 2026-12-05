@@ -283,9 +283,13 @@ pub const fn idle_ms(available: u64) -> u64 {
 /// `now` and frame `frame`, spec 01 3.18: those only the table holds, so no
 /// list not yet reset, no slot, pass or submission reads or writes them.
 /// The windows let go and their bytes; a game that presents no frames has
-/// none idle.
+/// none idle, and none has stood idle `idle` milliseconds before the clock
+/// has run that long, a window asked for at its first millisecond among
+/// them.
 pub fn sweep_windows(now: u64, frame: u64, idle: u64) -> (u64, u64) {
-    let before = now.saturating_sub(idle);
+    let Some(before) = now.checked_sub(idle) else {
+        return (0, 0);
+    };
     let gone: Vec<Arc<Copy>> = {
         let mut windows = WINDOWS.write().unwrap_or_else(PoisonError::into_inner);
         let mut gone = Vec::new();
