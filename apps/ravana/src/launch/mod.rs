@@ -718,7 +718,7 @@ pub(crate) mod tests {
 
     use ravana_core::Config;
     use ravana_core::display::DisplayMode;
-    use ravana_core::graphics::FrameGeneration;
+    use ravana_core::graphics::TextureDetail;
     use ravana_core::panel::Tone;
     use ravana_sys::keys::Key;
 
@@ -1000,8 +1000,8 @@ pub(crate) mod tests {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("ravana.toml");
         let mut screen = screen_in(home.path());
-        screen.config.graphics.frame_generation = FrameGeneration::Dlss4x;
-        std::fs::write(&file, "[graphics]\nframe_generation = \"dlss-4x\"\n").unwrap();
+        screen.config.graphics.texture_detail = TextureDetail::All;
+        std::fs::write(&file, "[graphics]\ntexture_detail = \"all\"\n").unwrap();
         screen.row = Row::ALL
             .iter()
             .position(|row| *row == Row::FrameRate)
@@ -1012,7 +1012,7 @@ pub(crate) mod tests {
         assert!(text.contains("[game]\nframe_rate = 40"), "{text}");
         screen.row = Row::ALL
             .iter()
-            .position(|row| *row == Row::FrameGeneration)
+            .position(|row| *row == Row::Textures)
             .unwrap();
         let before = screen.config.clone();
         answer(&mut screen, Key::Right);
@@ -1026,7 +1026,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "[graphics]\nframe_generation = \"dlss-4x\"\n\n[game]\n"
+            "[graphics]\ntexture_detail = \"all\"\n\n[game]\n"
         );
         let game = home.path().join("game");
         std::fs::create_dir_all(&game).unwrap();

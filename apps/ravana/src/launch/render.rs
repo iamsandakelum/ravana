@@ -758,7 +758,7 @@ mod tests {
 ├──────────────────────────────────────────────────────────────────────────────┤
 │   preset              as the console                   not in this build yet │
 │ » upscaling         < the game's own >                                       │
-│   frame generation    off                              not in this build yet │
+│   frame generation    off                                                    │
 │   frame rate          30 a second                             as the console │
 │   display             fullscreen                                             │
 │   output              auto                        2560x1440 for this display │
@@ -793,7 +793,7 @@ mod tests {
 ├──────────────────────────────────────────────────────────────────────────────┤
 │   preset              as the console                   not in this build yet │
 │   upscaling           the game's own                                         │
-│   frame generation    off                              not in this build yet │
+│   frame generation    off                                                    │
 │   frame rate          30 a second                             as the console │
 │   display             fullscreen                                             │
 │   output              auto                        2560x1440 for this display │

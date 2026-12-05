@@ -72,17 +72,19 @@ pub struct Effective {
 impl Effective {
     /// What this build runs of `ray_tracing`, `upscaling` and
     /// `frame_generation` asked for, one arm a setting, DLSS running when
-    /// `dlss` says it started.
+    /// `dlss` says it started and its frame generation when `generation`
+    /// does.
     pub const fn of(
         ray_tracing: RayTracing,
         upscaling: Upscaling,
         frame_generation: FrameGeneration,
         dlss: Result<(), &'static str>,
+        generation: Result<(), &'static str>,
     ) -> Self {
         Self {
             ray_tracing: rays(ray_tracing),
             upscaling: upscaler(upscaling, dlss),
-            frame_generation: frames(frame_generation),
+            frame_generation: frames(frame_generation, generation),
         }
     }
 }
@@ -111,17 +113,33 @@ const fn upscaler(asked: Upscaling, dlss: Result<(), &'static str>) -> Outcome<U
     }
 }
 
-/// Frame generation's arm: none made yet.
-const fn frames(asked: FrameGeneration) -> Outcome<FrameGeneration> {
-    match asked {
-        FrameGeneration::Off => Outcome::as_asked(asked),
-        FrameGeneration::Dlss2x
-        | FrameGeneration::Dlss3x
-        | FrameGeneration::Dlss4x
-        | FrameGeneration::Dlss5x
-        | FrameGeneration::Dlss6x
-        | FrameGeneration::DlssDynamic
-        | FrameGeneration::Fsr2x => Outcome::instead(asked, FrameGeneration::Off, NOT_BUILT),
+/// Why DLSS's own choice of how many frames to show runs as two.
+pub const DYNAMIC_NOT_BUILT: &str =
+    "DLSS choosing the frames is not in this build yet, so two are shown";
+
+/// Frame generation's arm: DLSS's as asked once `generation` says it
+/// started, the frames shown capped at the first present by what the card
+/// answers, its own choice of them as two; else off with the reason; FSR's
+/// not made yet.
+const fn frames(
+    asked: FrameGeneration,
+    generation: Result<(), &'static str>,
+) -> Outcome<FrameGeneration> {
+    match (asked, generation) {
+        (FrameGeneration::Off, _)
+        | (
+            FrameGeneration::Dlss2x
+            | FrameGeneration::Dlss3x
+            | FrameGeneration::Dlss4x
+            | FrameGeneration::Dlss5x
+            | FrameGeneration::Dlss6x,
+            Ok(()),
+        ) => Outcome::as_asked(asked),
+        (FrameGeneration::Fsr2x, _) => Outcome::instead(asked, FrameGeneration::Off, NOT_BUILT),
+        (FrameGeneration::DlssDynamic, Ok(())) => {
+            Outcome::instead(asked, FrameGeneration::Dlss2x, DYNAMIC_NOT_BUILT)
+        }
+        (_, Err(why)) => Outcome::instead(asked, FrameGeneration::Off, why),
     }
 }
 
@@ -151,6 +169,7 @@ pub fn effective() -> &'static Effective {
             upscaling,
             frame_generation,
             crate::upscale::started(),
+            crate::upscale::generating(),
         )
     })
 }
@@ -275,7 +294,7 @@ pub fn start() {
 mod tests {
     use ravana_core::graphics::{DlssMode, FrameGeneration, FsrMode, RayTracing, Upscaling};
 
-    use super::{Effective, Line, NOT_BUILT, Outcome, lines, read};
+    use super::{DYNAMIC_NOT_BUILT, Effective, Line, NOT_BUILT, Outcome, lines, read};
 
     /// Why DLSS did not start in these tests.
     const NOT_FETCHED: &str = "its files are not fetched (ravana get dlss)";
@@ -283,13 +302,15 @@ mod tests {
     /// Case 78 of spec 15: hardware asked for before its way is built runs
     /// as the build does, with no line; DLSS Quality where DLSS did not
     /// start runs the game's own, refused with the reason; DLSS 2x runs off
-    /// with the reason; each line warns and names whose way was asked for.
+    /// with the same reason; each line warns and names whose way was asked
+    /// for.
     #[test]
     fn unbuilt_ways_run_as_the_build_does() {
         let effective = Effective::of(
             RayTracing::Hardware,
             Upscaling::Dlss(DlssMode::Quality),
             FrameGeneration::Dlss2x,
+            Err(NOT_FETCHED),
             Err(NOT_FETCHED),
         );
         assert_eq!(
@@ -316,10 +337,10 @@ mod tests {
                 Line {
                     warns: true,
                     message: String::from(
-                        "frame generation: runs off; asked dlss-2x: not in this build yet"
+                        "frame generation: runs off; asked dlss-2x: its files are not fetched (ravana get dlss)"
                     ),
                     kind: Some("DLSS"),
-                    reason: Some(NOT_BUILT),
+                    reason: Some(NOT_FETCHED),
                 },
             ]
         );
@@ -327,6 +348,7 @@ mod tests {
             RayTracing::Off,
             Upscaling::Fsr(FsrMode::Balanced),
             FrameGeneration::Fsr2x,
+            Ok(()),
             Ok(()),
         );
         assert_eq!(off.ray_tracing.runs, RayTracing::Software);
@@ -343,6 +365,7 @@ mod tests {
             RayTracing::default(),
             Upscaling::default(),
             FrameGeneration::default(),
+            Err(NOT_FETCHED),
             Err(NOT_FETCHED),
         );
         assert_eq!(effective.ray_tracing.why, None);
@@ -368,6 +391,7 @@ mod tests {
             Upscaling::Dlss(DlssMode::Balanced),
             FrameGeneration::Off,
             Ok(()),
+            Err(NOT_FETCHED),
         );
         assert_eq!(
             effective.upscaling.runs,
@@ -388,9 +412,51 @@ mod tests {
             Upscaling::Fsr(FsrMode::Quality),
             FrameGeneration::Off,
             Ok(()),
+            Err(NOT_FETCHED),
         );
         assert_eq!(fsr.upscaling.runs, Upscaling::Game);
         assert_eq!(fsr.upscaling.why, Some(NOT_BUILT));
+    }
+
+    /// DLSS's frame generation runs as asked once it started, two to six
+    /// frames shown; DLSS choosing them runs two, said; FSR's is not made.
+    #[test]
+    fn dlss_frames_run_once_started() {
+        for asked in [
+            FrameGeneration::Dlss2x,
+            FrameGeneration::Dlss3x,
+            FrameGeneration::Dlss4x,
+            FrameGeneration::Dlss5x,
+            FrameGeneration::Dlss6x,
+        ] {
+            let effective = Effective::of(
+                RayTracing::Software,
+                Upscaling::Dlss(DlssMode::Balanced),
+                asked,
+                Ok(()),
+                Ok(()),
+            );
+            assert_eq!(effective.frame_generation.runs, asked);
+            assert_eq!(effective.frame_generation.why, None);
+        }
+        let dynamic = Effective::of(
+            RayTracing::Software,
+            Upscaling::Dlss(DlssMode::Balanced),
+            FrameGeneration::DlssDynamic,
+            Ok(()),
+            Ok(()),
+        );
+        assert_eq!(dynamic.frame_generation.runs, FrameGeneration::Dlss2x);
+        assert_eq!(dynamic.frame_generation.why, Some(DYNAMIC_NOT_BUILT));
+        let fsr = Effective::of(
+            RayTracing::Software,
+            Upscaling::Dlss(DlssMode::Balanced),
+            FrameGeneration::Fsr2x,
+            Ok(()),
+            Ok(()),
+        );
+        assert_eq!(fsr.frame_generation.runs, FrameGeneration::Off);
+        assert_eq!(fsr.frame_generation.why, Some(NOT_BUILT));
     }
 
     /// A variable reads as its setting's key; unset or unreadable, it asks

@@ -8,7 +8,10 @@
 //! which landed between 4 GiB and 2^37, where the game's memory must lie
 //! for its programs to read it by address; the free gaps there are held
 //! meanwhile, the game's own requests waiting, so the driver's land
-//! above.
+//! above. With frame generation asked, DLSS Frame Generation, Reflex and
+//! the latency markers are loaded too, Reflex's low latency is turned on
+//! and the direct queue is made through Streamline's proxy of the device,
+//! which frame generation watches.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -18,7 +21,9 @@ use std::sync::{OnceLock, PoisonError};
 
 use ravana_core::switches::Text;
 use ravana_sys::vm;
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device,
+};
 use windows::core::Interface;
 
 use super::abi;
@@ -62,6 +67,9 @@ pub const NOT_STARTED: &str = "Streamline did not start";
 /// Why DLSS does not run on a card without it.
 pub const NOT_HERE: &str = "this card does not run DLSS";
 
+/// Why frame generation does not run on a card without it.
+pub const NO_GENERATION: &str = "this card does not run DLSS Frame Generation";
+
 /// `slInit(preferences, sdk version)`.
 type Init = unsafe extern "C" fn(*const abi::Preferences, u64) -> i32;
 
@@ -99,6 +107,16 @@ pub struct Library {
     pub set_device: unsafe extern "C" fn(*mut c_void) -> i32,
     /// `slUpgradeInterface(interface)`.
     pub upgrade: unsafe extern "C" fn(*mut *mut c_void) -> i32,
+    /// `slSetTagForFrame(token, viewport, tags, tag count, list)`.
+    pub set_tags: unsafe extern "C" fn(
+        *const abi::Token,
+        *const abi::Viewport,
+        *const abi::Tag,
+        u32,
+        *mut c_void,
+    ) -> i32,
+    /// `slGetNativeInterface(proxy, native)`.
+    pub native: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
 }
 
 /// DLSS's own functions, fetched once the device is handed over.
@@ -110,8 +128,45 @@ pub struct Dlss {
     pub set_options: unsafe extern "C" fn(*const abi::Viewport, *const abi::DlssOptions) -> i32,
 }
 
+/// DLSS Frame Generation's, Reflex's and the markers' own functions,
+/// fetched once the device is handed over.
+#[derive(Debug, Clone, Copy)]
+pub struct Generation {
+    /// `slDLSSGSetOptions(viewport, options)`.
+    pub set_options:
+        unsafe extern "C" fn(*const abi::Viewport, *const abi::GenerationOptions) -> i32,
+    /// `slDLSSGGetState(viewport, state, options)`.
+    pub state: unsafe extern "C" fn(
+        *const abi::Viewport,
+        *mut abi::GenerationState,
+        *const abi::GenerationOptions,
+    ) -> i32,
+    /// `slReflexSetOptions(options)`.
+    pub reflex: unsafe extern "C" fn(*const abi::ReflexOptions) -> i32,
+    /// `slPCLSetMarker(marker, token)`.
+    pub marker: unsafe extern "C" fn(u32, *const abi::Token) -> i32,
+}
+
+/// Streamline's proxies of the device and of the direct queue made by it.
+#[derive(Debug)]
+pub struct Proxies {
+    /// The device's proxy, kept alive with the queue it made.
+    pub device: ID3D12Device,
+    /// The direct queue's proxy, the queue the swap chain is made on.
+    pub queue: ID3D12CommandQueue,
+}
+
 /// The library, once loaded and started.
 static LIBRARY: OnceLock<Library> = OnceLock::new();
+
+/// Frame generation's functions, once the device is handed over.
+static GENERATION: OnceLock<Generation> = OnceLock::new();
+
+/// Whether frame generation was asked and the card runs it.
+static GENERATION_HERE: AtomicBool = AtomicBool::new(false);
+
+/// Streamline's proxies of the device and the direct queue, once made.
+static PROXIES: OnceLock<Proxies> = OnceLock::new();
 
 /// DLSS's functions, once the device is handed over.
 static DLSS: OnceLock<Dlss> = OnceLock::new();
@@ -122,6 +177,26 @@ static SHUT: AtomicBool = AtomicBool::new(false);
 /// The library, when loaded and started and not shut down.
 pub fn library() -> Option<&'static Library> {
     LIBRARY.get().filter(|_| !SHUT.load(Ordering::Acquire))
+}
+
+/// Frame generation's functions, when the device was handed over with the
+/// direct queue made through its proxy.
+pub fn generation() -> Option<Generation> {
+    GENERATION
+        .get()
+        .copied()
+        .filter(|_| !SHUT.load(Ordering::Acquire) && PROXIES.get().is_some())
+}
+
+/// Streamline's proxies of the device and the direct queue, when made.
+pub fn proxies() -> Option<&'static Proxies> {
+    PROXIES.get().filter(|_| !SHUT.load(Ordering::Acquire))
+}
+
+/// Whether frame generation was asked and the card runs it, as Streamline
+/// answered at its start.
+pub fn generation_here() -> bool {
+    GENERATION_HERE.load(Ordering::Acquire)
 }
 
 /// DLSS's functions, when the device was handed over.
@@ -148,15 +223,16 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// Loads Streamline from `folder`, starts it for DLSS and asks whether the
-/// chosen card runs it, spec 09 3.20 steps 2 to 9; the reason when it
-/// cannot run. Called once, before the host device is made.
+/// Loads Streamline from `folder`, starts it for DLSS, and with
+/// `generation` for frame generation too, and asks whether the chosen card
+/// runs them, spec 09 3.20 steps 2 to 9; the reason when DLSS cannot run.
+/// Called once, before the host device is made.
 ///
 /// # Errors
 ///
 /// Why DLSS cannot run: its files missing, the signature, Streamline not
 /// starting, or the card.
-pub fn start(folder: &Path) -> Result<(), &'static str> {
+pub fn start(folder: &Path, generation: bool) -> Result<(), &'static str> {
     let path = folder.join(LOADER);
     if !path.is_file() {
         tracing::warn!(target: "d3d12", folder = %folder.display(), "Streamline's files are not in this folder; `ravana get dlss` fetches them");
@@ -178,15 +254,20 @@ pub fn start(folder: &Path) -> Result<(), &'static str> {
         tracing::warn!(target: "d3d12", file = %path.display(), "Streamline's library lacks a function Ravana calls");
         return Err(NOT_STARTED);
     };
-    let code = initialise(init, folder);
+    let code = initialise(init, folder, generation);
     if code != 0 {
         tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused to start");
         return Err(NOT_STARTED);
     }
     let library = LIBRARY.get_or_init(|| library);
-    let supported = card_runs_dlss(library);
+    let supported = card_runs(library, abi::DLSS, "DLSS Super Resolution");
     tell_needs(library, supported.is_ok());
     supported?;
+    if generation {
+        let runs = card_runs(library, abi::GENERATION, "DLSS Frame Generation").is_ok()
+            && card_runs(library, abi::REFLEX, "Reflex").is_ok();
+        GENERATION_HERE.store(runs, Ordering::Release);
+    }
     tracing::info!(target: "d3d12", file = %path.display(), "Streamline started for DLSS: manual hooking, nothing downloaded");
     Ok(())
 }
@@ -218,6 +299,8 @@ fn exports(module: usize) -> Option<(Init, Library)> {
         find("slGetNewFrameToken")?,
         find("slSetD3DDevice")?,
         find("slUpgradeInterface")?,
+        find("slSetTagForFrame")?,
+        find("slGetNativeInterface")?,
     ];
     let [
         shutdown,
@@ -231,6 +314,8 @@ fn exports(module: usize) -> Option<(Init, Library)> {
         new_token,
         set_device,
         upgrade,
+        set_tags,
+        native,
     ] = addresses;
     let library = Library {
         shutdown: unsafe { function(shutdown) },
@@ -244,6 +329,8 @@ fn exports(module: usize) -> Option<(Init, Library)> {
         new_token: unsafe { function(new_token) },
         set_device: unsafe { function(set_device) },
         upgrade: unsafe { function(upgrade) },
+        set_tags: unsafe { function(set_tags) },
+        native: unsafe { function(native) },
     };
     let init: Init = unsafe { function(init) };
     Some((init, library))
@@ -252,8 +339,9 @@ fn exports(module: usize) -> Option<(Init, Library)> {
 /// Calls `slInit` with Ravana's preferences, spec 09 3.20 step 5: no
 /// console, plugins from `folder`, the log callback, a log file only with
 /// `RAVANA_STREAMLINE_LOG`, manual hooking, the factory proxy, tags by
-/// frame and no state tracking of lists, DLSS alone; the result.
-fn initialise(init: Init, folder: &Path) -> i32 {
+/// frame and no state tracking of lists, DLSS, and with `generation` DLSS
+/// Frame Generation, Reflex and the latency markers too; the result.
+fn initialise(init: Init, folder: &Path, generation: bool) -> i32 {
     let plugins = wide(folder);
     let folders = [plugins.as_ptr()];
     let log = LOG_SWITCH
@@ -261,7 +349,8 @@ fn initialise(init: Init, folder: &Path) -> i32 {
         .map(str::trim)
         .filter(|text| !text.is_empty() && *text != "0")
         .map(|text| wide(Path::new(text)));
-    let features = [abi::DLSS];
+    let features = [abi::DLSS, abi::GENERATION, abi::REFLEX, abi::MARKERS];
+    let count = if generation { features.len() } else { 1 };
     let preferences = abi::Preferences {
         head: abi::Head::of(abi::KIND_PREFERENCES, 1),
         console: false,
@@ -284,7 +373,7 @@ fn initialise(init: Init, folder: &Path) -> i32 {
             | abi::TAGS_BY_FRAME,
         load: abi::Loaded {
             features: features.as_ptr(),
-            count: 1,
+            count: u32::try_from(count).unwrap_or(1),
             application: 0,
         },
         engine: abi::ENGINE_OWN,
@@ -313,15 +402,15 @@ unsafe extern "C" fn log_line(kind: u32, text: *const c_char) {
     }
 }
 
-/// Whether the chosen card, the one the host device is made on, runs DLSS,
-/// asked by its locally unique id.
+/// Whether the chosen card, the one the host device is made on, runs
+/// `feature`, named `name` in the log, asked by its locally unique id.
 ///
 /// # Errors
 ///
 /// [`NOT_HERE`] when there is no card or it does not.
-fn card_runs_dlss(library: &Library) -> Result<(), &'static str> {
+fn card_runs(library: &Library, feature: u32, name: &str) -> Result<(), &'static str> {
     let Some(card) = crate::adapter::chosen() else {
-        tracing::warn!(target: "d3d12", "DLSS has no card to run on");
+        tracing::warn!(target: "d3d12", "{name} has no card to run on");
         return Err(NOT_HERE);
     };
     let Ok(description) = (unsafe { card.adapter.GetDesc1() }) else {
@@ -334,12 +423,12 @@ fn card_runs_dlss(library: &Library) -> Result<(), &'static str> {
         luid_bytes: u32::try_from(size_of_val(&luid)).unwrap_or(0),
         vulkan: std::ptr::null_mut(),
     };
-    let code = unsafe { (library.supported)(abi::DLSS, &raw const adapter) };
+    let code = unsafe { (library.supported)(feature, &raw const adapter) };
     if code == 0 {
-        tracing::info!(target: "d3d12", card = card.name, "DLSS Super Resolution runs on this card");
+        tracing::info!(target: "d3d12", card = card.name, "{name} runs on this card");
         Ok(())
     } else {
-        tracing::warn!(target: "d3d12", card = card.name, result = abi::result(code), "DLSS Super Resolution does not run on this card");
+        tracing::warn!(target: "d3d12", card = card.name, result = abi::result(code), "{name} does not run on this card");
         Err(NOT_HERE)
     }
 }
@@ -367,12 +456,12 @@ fn tell_needs(library: &Library, supported: bool) {
 }
 
 /// Hands the host `device` to Streamline as it is made, before its queue,
-/// and fetches DLSS's own functions, spec 09 3.21; nothing when Streamline
-/// was not started.
-pub fn device_made(device: &ID3D12Device) {
-    let Some(library) = library() else {
-        return;
-    };
+/// and fetches DLSS's own functions, spec 09 3.21, and frame generation's
+/// when it runs here; the direct queue made through Streamline's proxy of
+/// the device for frame generation, the native one behind the proxy, for
+/// Ravana's own use. Nothing when Streamline was not started.
+pub fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    let library = library()?;
     let code = {
         let _gate = vm::WINDOW_GATE
             .write()
@@ -386,22 +475,22 @@ pub fn device_made(device: &ID3D12Device) {
     };
     if code != 0 {
         tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the device; the game's own upscaler runs");
-        return;
+        return None;
     }
-    let fetch = |name: &CStr| -> Option<usize> {
+    let fetch = |feature: u32, name: &CStr| -> Option<usize> {
         let mut found: *mut c_void = std::ptr::null_mut();
-        let code = unsafe { (library.feature_function)(abi::DLSS, name.as_ptr(), &raw mut found) };
+        let code = unsafe { (library.feature_function)(feature, name.as_ptr(), &raw mut found) };
         if code != 0 || found.is_null() {
-            tracing::warn!(target: "d3d12", function = %name.to_string_lossy(), result = abi::result(code), "DLSS lacks a function");
+            tracing::warn!(target: "d3d12", function = %name.to_string_lossy(), result = abi::result(code), "Streamline lacks a function");
             return None;
         }
         Some(found.addr())
     };
     let (Some(sizes), Some(set_options)) = (
-        fetch(c"slDLSSGetOptimalSettings"),
-        fetch(c"slDLSSSetOptions"),
+        fetch(abi::DLSS, c"slDLSSGetOptimalSettings"),
+        fetch(abi::DLSS, c"slDLSSSetOptions"),
     ) else {
-        return;
+        return None;
     };
     let _ = DLSS.set(Dlss {
         sizes: unsafe { function(sizes) },
@@ -417,6 +506,68 @@ pub fn device_made(device: &ID3D12Device) {
     } else {
         tracing::info!(target: "d3d12", "DLSS is ready on the device");
     }
+    if !GENERATION_HERE.load(Ordering::Acquire) {
+        return None;
+    }
+    let (Some(set_options), Some(state), Some(reflex), Some(marker)) = (
+        fetch(abi::GENERATION, c"slDLSSGSetOptions"),
+        fetch(abi::GENERATION, c"slDLSSGGetState"),
+        fetch(abi::REFLEX, c"slReflexSetOptions"),
+        fetch(abi::MARKERS, c"slPCLSetMarker"),
+    ) else {
+        tracing::warn!(target: "d3d12", "DLSS Frame Generation stays off: a function of it is missing");
+        return None;
+    };
+    let generation = Generation {
+        set_options: unsafe { function(set_options) },
+        state: unsafe { function(state) },
+        reflex: unsafe { function(reflex) },
+        marker: unsafe { function(marker) },
+    };
+    let low = abi::ReflexOptions::low_latency();
+    let code = unsafe { (generation.reflex)(&raw const low) };
+    tracing::info!(target: "d3d12", result = abi::result(code), "Reflex's low latency is on, as frame generation needs");
+    let native = proxied_queue(library, device)?;
+    let _ = GENERATION.set(generation);
+    Some(native)
+}
+
+/// The direct queue made through Streamline's proxy of `device`, whose
+/// queue creation frame generation watches: the proxy kept for the swap
+/// chain, the native queue behind it handed back for Ravana's own lists;
+/// none, said, where the device or the queue has no proxy.
+fn proxied_queue(library: &Library, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    let mut raw = device.as_raw();
+    let code = unsafe { (library.upgrade)(&raw mut raw) };
+    if code != 0 || raw.is_null() || raw == device.as_raw() {
+        tracing::warn!(target: "d3d12", result = abi::result(code), "DLSS Frame Generation stays off: Streamline made no proxy of the device");
+        return None;
+    }
+    let proxy = unsafe { ID3D12Device::from_raw(raw) };
+    let direct = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
+    let queue: ID3D12CommandQueue = match unsafe { proxy.CreateCommandQueue(&raw const direct) } {
+        Ok(queue) => queue,
+        Err(error) => {
+            tracing::warn!(target: "d3d12", %error, "DLSS Frame Generation stays off: the device's proxy made no queue");
+            return None;
+        }
+    };
+    let mut native: *mut c_void = std::ptr::null_mut();
+    let code = unsafe { (library.native)(queue.as_raw(), &raw mut native) };
+    if code != 0 || native.is_null() {
+        tracing::warn!(target: "d3d12", result = abi::result(code), "DLSS Frame Generation stays off: no native queue behind the proxy");
+        return None;
+    }
+    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
+    tracing::info!(target: "d3d12", "the direct queue is made through Streamline's proxy of the device, for frame generation");
+    let _ = PROXIES.set(Proxies {
+        device: proxy,
+        queue,
+    });
+    Some(native)
 }
 
 /// Shuts Streamline down once, before the devices go, spec 15 3.6.4:

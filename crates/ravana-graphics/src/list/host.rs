@@ -182,6 +182,9 @@ pub struct HostList {
     deferred: Vec<Deferred>,
     /// Whether anything that does work was recorded since it was opened.
     worked: bool,
+    /// The upscaling whose inputs frame generation noted from this list
+    /// since it was opened, by its number.
+    upscale: Option<u64>,
     /// The epoch: renewed when something a draw's bring-up depends on
     /// changes.
     epoch: u64,
@@ -356,6 +359,7 @@ impl HostList {
             newest,
             deferred: Vec::new(),
             worked: false,
+            upscale: None,
             epoch: EPOCHS.fetch_add(1, Ordering::Relaxed),
             title_calls: 0,
             title_writes: 0,
@@ -925,9 +929,8 @@ impl HostList {
     }
 
     /// Asks for `upload` to be decided at submission and, when due,
-    /// recorded in the list's lead-in; one for each copy, staged in its own
-    /// submission whatever the window has spent when any ask of it says
-    /// so, and never carried when any ask keeps it.
+    /// recorded in the list's lead-in; one for each copy, its asks joined
+    /// as [`Upload::join`] joins them.
     pub fn ask_upload(&mut self, upload: Upload) {
         let serial = upload.copy.serial();
         match self
@@ -935,10 +938,7 @@ impl HostList {
             .iter_mut()
             .find(|known| known.copy.serial() == serial)
         {
-            Some(known) => {
-                known.now |= upload.now;
-                known.kept |= upload.kept;
-            }
+            Some(known) => known.join(&upload),
             None => self.uploads.push(upload),
         }
     }
@@ -1009,6 +1009,17 @@ impl HostList {
     /// dispatch, so a wait recorded after it cuts the list there.
     pub fn note_work(&mut self) {
         self.worked = true;
+    }
+
+    /// Notes that frame generation took upscaling `number`'s inputs from
+    /// this list, for the present after its submission; the newest kept.
+    pub fn mark_upscale(&mut self, number: u64) {
+        self.upscale = Some(number);
+    }
+
+    /// The upscaling frame generation noted from this list, if any.
+    pub fn upscale(&self) -> Option<u64> {
+        self.upscale
     }
 
     /// Leaves the list open and empty for the title's next reset, or with
@@ -1084,6 +1095,7 @@ impl HostList {
         self.give_back_pooled();
         self.give_back_slots();
         self.worked = false;
+        self.upscale = None;
         if untouched {
             self.left_open = (0, 0);
             return Ok(());

@@ -7,7 +7,10 @@
 //! when the write log says the texture's pages were written since, or,
 //! where the log cannot answer, when the bytes' digest changed, looked at
 //! once a frame and a video's taken as changing unread, and never once the
-//! card wrote the copy. A depth texture shaders also write gets
+//! card wrote the copy. The pass over textures picked by index looks at a
+//! copy that holds a picture as it asks, by the write log and the digest
+//! of its memory, and asks only what changed, so the lead-ins do not.
+//! A depth texture shaders also write gets
 //! a colour twin beside its copy, spec 07 3.6: for the 32- and 16-bit
 //! depth formats without stencil one of its family, which unordered views
 //! show; for a format with a stencil plane one for each plane, an 8-bit
@@ -1578,6 +1581,21 @@ pub struct Upload {
     /// nor carried to a later one: a draw's or a title copy's, which reads
     /// the texture there.
     pub kept: bool,
+    /// Whether the pass over textures picked by index found its memory
+    /// changed from what the copy holds as it asked: staged unread at
+    /// submission.
+    pub changed: bool,
+}
+
+impl Upload {
+    /// Takes in another ask of the same copy, `other`: staged in its own
+    /// submission when either says so, never carried when either keeps
+    /// it, and staged unread when either found its memory changed.
+    pub fn join(&mut self, other: &Self) {
+        self.now |= other.now;
+        self.kept |= other.kept;
+        self.changed |= other.changed;
+    }
 }
 
 /// An upload found due at submission: the staging buffer holding every
@@ -1592,7 +1610,8 @@ pub struct Staged {
     pub placed: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     /// The stamp to note.
     stamp: u64,
-    /// The digest to note; 0 where the write log answered.
+    /// The digest to note of the bytes staged; 0 for a video's bytes
+    /// uploaded unread.
     digest: u64,
 }
 
@@ -1617,8 +1636,9 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
 /// Asks `list` for an upload as [`ask_upload`] does, for a texture the
 /// pass over textures picked by index made a slot of: a first upload goes
 /// ahead of the lists when it may, `super::ahead`, and else waits for the
-/// staging window, carried to a later submission while it is spent;
-/// whether it was asked.
+/// staging window, carried to a later submission while it is spent; one
+/// of a copy that holds a picture is asked only when `looked_in_pass`
+/// finds it due; whether it was asked.
 ///
 /// # Safety
 ///
@@ -1666,20 +1686,68 @@ unsafe fn ask(
     {
         return false;
     }
-    let upload = Upload {
+    let mut upload = Upload {
         copy,
         address: state.address(),
         description,
         now,
         kept,
+        changed: false,
     };
     if now {
         super::ahead::wait_for(&upload.copy);
-    } else if ahead && super::ahead::take(&upload) {
-        return true;
+    } else if ahead {
+        if super::ahead::take(&upload) {
+            return true;
+        }
+        match looked_in_pass(&upload) {
+            Some(changed) => upload.changed = changed,
+            None => return false,
+        }
     }
     list.ask_upload(upload);
     true
+}
+
+/// Spec 07 3.8's check of an upload the pass over textures picked by index
+/// asks of a copy that holds a picture, made in the pass as it asks rather
+/// than in the submission's lead-in, as the spec's pass looks whether a
+/// copy holds what memory holds before it stages an upload: none, the
+/// upload not asked, where the write log saw no write to its memory since
+/// the last upload and it is neither the texture's turn nor hot, or where
+/// the digest of its memory taken in place is the one its copy was filled
+/// with, counted as left out, the copy then noted as holding the memory
+/// as the log's stamp has it; else whether the digest found a change,
+/// which keeps guarded memory hot and has the submission stage the bytes
+/// unread. A copy never filled or filled without a digest, memory the
+/// write log cannot answer for, a texture without a console layout and
+/// memory not digested in place are asked as before, decided at
+/// submission.
+fn looked_in_pass(upload: &Upload) -> Option<bool> {
+    let copy = &upload.copy;
+    let held = copy.digest.load(Ordering::Acquire);
+    if !copy.filled() || held == 0 {
+        return Some(false);
+    }
+    let Some((from, to)) = upload_span(upload)
+        .and_then(|(from, to)| Some((usize::try_from(from).ok()?, usize::try_from(to).ok()?)))
+    else {
+        return Some(false);
+    };
+    let frame = crate::queue::presenting().then(crate::queue::presents);
+    let (stamp, check) = due(copy, (from, to), frame, false)?;
+    if check == Check::Unwatched {
+        return Some(false);
+    }
+    let Some(digest) = digest_in_place(from, to - from) else {
+        return Some(false);
+    };
+    if changed_found(copy, (check, frame), digest) {
+        return Some(true);
+    }
+    copy.taken.fetch_max(stamp, Ordering::AcqRel);
+    count_upload(LEFT_OUT);
+    None
 }
 
 /// Uploads counted since the meter last spoke: of copies that held a
@@ -1843,8 +1911,12 @@ impl Unwatched {
 /// same on the texture's turn and while it is hot, as `due` says, and
 /// where the log cannot answer the bytes are digested at every asking, a
 /// video's uploaded unread, as [`Unwatched`] says; a digest that differs
-/// from the last upload's makes it due. Memory found partly readable is
-/// read once every 30 frames, unless asked to go now, and a read of it
+/// from the last upload's makes it due. One the pass found changed is
+/// due unread, its digest taken then. The digest of the bytes staged is
+/// noted with every upload but a video's taken unread, so that the pass
+/// can tell whether the copy still holds what memory holds. Memory found
+/// partly readable is read once every 30 frames, unless asked to go now,
+/// and a read of it
 /// that finds only zeros is not uploaded, the copy left as it was, so a
 /// texture whose memory the title has not filled yet stays due. A copy
 /// holding the levels from its base on reads
@@ -1878,7 +1950,12 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let base = copy.base();
     let size = usize::try_from(held_bytes(&texture, base)).ok()?;
     let from = usize::try_from(upload.address).ok()?;
-    let (stamp, check) = due(copy, (from, from.checked_add(size)?), frame, upload.now)?;
+    let (stamp, check) = due(
+        copy,
+        (from, from.checked_add(size)?),
+        frame,
+        upload.now || upload.changed,
+    )?;
     let unwatched = || {
         copy.unwatched
             .lock()
@@ -1889,7 +1966,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         _ => Look::Digest,
     };
     let taken = copy.taken.load(Ordering::Acquire);
-    let looked = check != Check::Written && look != Look::Changing;
+    let looked = check != Check::Written && look != Look::Changing && !upload.changed;
     let in_place = looked.then(|| digest_in_place(from, size)).flatten();
     if in_place.is_some_and(|digest| !changed_found(copy, (check, frame), digest)) {
         count_upload(LEFT_OUT);
@@ -1911,17 +1988,16 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         super::unread::note(Why::Zeros, (from, size), description, base);
         return None;
     }
-    let digest = if check == Check::Written {
-        0
-    } else if look == Look::Changing {
+    let digest = if look == Look::Changing {
         count_upload(UNREAD);
         0
     } else {
         let digest = digest_of(&title);
-        let changed = match in_place {
-            Some(_) => taken == 0 || copy.digest.load(Ordering::Acquire) != digest,
-            None => changed_found(copy, (check, frame), digest),
-        };
+        let changed = !looked
+            || match in_place {
+                Some(_) => taken == 0 || copy.digest.load(Ordering::Acquire) != digest,
+                None => changed_found(copy, (check, frame), digest),
+            };
         if !changed {
             count_upload(LEFT_OUT);
             return None;

@@ -326,8 +326,10 @@ pub fn note_coarse(resource: usize, copy: &Arc<PcTexture>) {
 /// their textures still name are made again for draws, which takes each
 /// out for one holding the levels its views ask, shown once filled, as a
 /// view asking a level its copy lacks does; up to `most` of them, the rest
-/// kept for the next sweep, those gone or let go forgotten. The copies
-/// grown.
+/// kept for the next sweep, those gone or let go forgotten. The descriptor
+/// rounds stay held off by the caller, the sweep inside a submission's
+/// turn, whose hold taken again here waited for itself and stopped the
+/// line for good (combined-17 at 62.5 s). The copies grown.
 pub fn grow_coarse(host: &Host, most: usize) -> usize {
     let listed = std::mem::take(&mut *COARSE.lock().unwrap_or_else(PoisonError::into_inner));
     let mut alive = Vec::new();
@@ -353,9 +355,7 @@ pub fn grow_coarse(host: &Host, most: usize) -> usize {
         return 0;
     }
     let picked: HashSet<usize> = alive.iter().map(|copy| Arc::as_ptr(copy).addr()).collect();
-    let calm = crate::descriptor::aside::hold_off();
     crate::descriptor::pc::remake_holding(host, |copy| picked.contains(&Arc::as_ptr(copy).addr()));
-    drop(calm);
     drop(alive);
     let grown = picked.len();
     COARSE_COUNTS[1].fetch_add(u64::try_from(grown).unwrap_or(u64::MAX), Ordering::Relaxed);

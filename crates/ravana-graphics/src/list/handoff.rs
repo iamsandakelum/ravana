@@ -11,6 +11,7 @@
 //! what the submission gathers, which the line holds until they have.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -625,7 +626,9 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// its compare, and the card clock's pair in front of the lists and behind
 /// the compare when `RAVANA_CARD_STAMPS` asks for it, the card kept awake
 /// from then on: the lists from each place in `cuts` on, where a part of
-/// submissions prepared together begins, go in a call of their own.
+/// submissions prepared together begins, go in a call of their own. The
+/// upscalings frame generation noted from the lists are submitted with
+/// them.
 fn queue_stamped(
     host: &Host,
     lists: &mut Vec<Option<ID3D12CommandList>>,
@@ -653,6 +656,11 @@ fn queue_stamped(
     }
     if from < lists.len() {
         host.queue_lists(&lists[from..]);
+    }
+    for side in &landing.sides {
+        if let Some(number) = side.host.upscale() {
+            crate::upscale::generation::submitted(number);
+        }
     }
     crate::output::keepalive::submitted();
 }
@@ -871,12 +879,15 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// What a submission's lead-ins upload, spec 07 3.8, staged once ahead of
 /// them: each upload the ones `carried` from submissions before and the
 /// lists of `sides`, in running order, name, once, for the first list
-/// that names it, as the lists behind it find the copy filled, none whose
-/// upload is on its way ahead of the lists; those that
-/// may not wait for the staging budget staged on the wide helpers
-/// together, a first upload while the budget allows, the rest carried to
-/// the next submission, as all are when there is no list. Per list, its
-/// uploads with what was staged.
+/// that names it, as the lists behind it find the copy filled, its asks
+/// joined as [`copies::Upload::join`] joins them, none whose upload is on
+/// its way ahead of the lists; those that may not wait for the staging
+/// budget staged on the wide helpers together; a first upload that may
+/// wait sent ahead of the lists on the copy queue when it may go, as the
+/// spec sends first uploads, its stand-ins then waiting for it to land,
+/// and else staged while the budget allows, the rest carried to the next
+/// submission, as all are when there is no list. Per list, its uploads
+/// with what was staged.
 fn stage_once(
     host: &Host,
     carried: Vec<copies::Upload>,
@@ -889,7 +900,8 @@ fn stage_once(
         return Vec::new();
     }
     let staging = Instant::now();
-    let mut named: Vec<(usize, copies::Upload)> = Vec::new();
+    let mut named: Vec<ListUpload> = Vec::new();
+    let mut places: HashMap<usize, usize> = HashMap::new();
     let firsts = carried.into_iter().map(|upload| (0, upload));
     let rest = sides.iter().enumerate().flat_map(|(index, side)| {
         side.uploads()
@@ -897,16 +909,20 @@ fn stage_once(
             .map(move |upload| (index, upload.clone()))
     });
     for (index, upload) in firsts.chain(rest) {
-        if !crate::resource::ahead::on_way(&upload.copy)
-            && !named
-                .iter()
-                .any(|(_, known)| Arc::ptr_eq(&known.copy, &upload.copy))
-        {
+        let key = Arc::as_ptr(&upload.copy).addr();
+        if let Some((_, known)) = places.get(&key).and_then(|&place| named.get_mut(place)) {
+            known.join(&upload);
+        } else if !crate::resource::ahead::on_way(&upload.copy) {
+            places.insert(key, named.len());
             named.push((index, upload));
         }
     }
     let (waiting, wide): (Vec<_>, Vec<_>) =
         named.into_iter().partition(|(_, upload)| may_wait(upload));
+    let waiting: Vec<ListUpload> = waiting
+        .into_iter()
+        .filter(|(_, upload)| !went_ahead(upload))
+        .collect();
     let mut staged: Vec<Vec<(copies::Upload, Staged)>> =
         std::iter::repeat_with(Vec::new).take(sides.len()).collect();
     for ((index, upload), found) in stage_wide(wide) {
@@ -938,6 +954,17 @@ fn stage_once(
 
 /// A list's place in its submission and an upload for it.
 type ListUpload = (usize, copies::Upload);
+
+/// Whether `upload`, a first upload that may wait, went ahead of the lists
+/// on the copy queue, `crate::resource::ahead`, its stand-ins then waiting
+/// for it to land rather than for the list's submission.
+fn went_ahead(upload: &copies::Upload) -> bool {
+    let went = crate::resource::ahead::take(upload);
+    if went {
+        crate::descriptor::standin::ahead(&upload.copy);
+    }
+    went
+}
 
 /// The uploads of `named`, each with the list it is for, staged on the
 /// wide helpers together, each spent from the staging budget: each with
