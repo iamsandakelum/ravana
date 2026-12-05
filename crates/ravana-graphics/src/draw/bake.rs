@@ -17,7 +17,7 @@
 //! A bake never reads its own targets, nor a texture the title denies
 //! shader reads of, and one whose colour targets are not all on the card
 //! is dropped, as its outputs would go nowhere or into the wrong targets.
-//! `RAVANA_EARLY_TEXTURES_MS` (12), `RAVANA_FRAME_TEXTURES_MS` (16) and
+//! `RAVANA_EARLY_TEXTURES_MS` (16), `RAVANA_FRAME_TEXTURES_MS` (16) and
 //! `RAVANA_BAKE_TEXTURES_MS` (1,500) give their budgets, 0 turning each
 //! off; with `RAVANA_BAKE_EXACT` (on) a bake's pass runs marked as baking,
 //! and after the frame's first draw only when the texture news changed
@@ -57,7 +57,7 @@ static BAKE: Number = Number::new("RAVANA_BAKE_TEXTURES_MS");
 static FRAME_PASS: Number = Number::new("RAVANA_FRAME_TEXTURES_MS");
 
 /// The early pass's budget when the switch is unset.
-const EARLY_DEFAULT: i64 = 12;
+const EARLY_DEFAULT: i64 = 16;
 
 /// The bake passes' budget when the switch is unset.
 const BAKE_DEFAULT: i64 = 1_500;
