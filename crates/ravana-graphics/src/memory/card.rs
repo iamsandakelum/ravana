@@ -6,6 +6,7 @@
 //! granted while the card stays under its fill line and the copies' total
 //! under their maximum, and refused, counted and told, otherwise.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
@@ -58,6 +59,14 @@ static WINDOWS_MB: Number = Number::new("RAVANA_CARD_WINDOWS_MB");
 
 /// The bytes of card sides of buffer copies alive.
 static LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Sends numbered so far while flights are on, spec 01 2.2's send log:
+/// each send of changed runs to card sides takes the next number.
+static SENDS: AtomicU64 = AtomicU64::new(0);
+
+/// The send every fetch still to be merged came after, raised as flights
+/// land: the send logs keep only later sends.
+static LANDED_BEHIND: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes of card sides of windows alive.
 static LIVE_WINDOWS: AtomicU64 = AtomicU64::new(0);
@@ -207,15 +216,26 @@ pub fn join_last(runs: &mut Vec<(u64, u64)>, from: u64, to: u64) {
     }
 }
 
+/// A card side's PC-side runs not sent yet, and with flights the runs
+/// each send took, spec 01 2.2.
+#[derive(Debug, Default)]
+struct Unsent {
+    /// PC-side offsets changed and not sent, in the order they came,
+    /// joined with the last where they touch.
+    runs: Vec<(u64, u64)>,
+    /// Each send's number with the runs it took, oldest first, kept while
+    /// a fetch still to be merged may have run ahead of it.
+    sent: VecDeque<(u64, Vec<(u64, u64)>)>,
+}
+
 /// What a copy's card side holds: the card's buffer, which shaders bind,
 /// and the runs of the PC side changed and not sent yet.
 #[derive(Debug)]
 pub struct CardSide {
     /// The buffer in the card's own memory.
     pub card: Buffer,
-    /// PC-side offsets changed and not sent, in the order they came,
-    /// joined with the last where they touch.
-    dirty: Mutex<Vec<(u64, u64)>>,
+    /// The runs not sent and the send log.
+    dirty: Mutex<Unsent>,
     /// Whether it is a window's.
     window: bool,
 }
@@ -228,17 +248,67 @@ impl CardSide {
             return;
         }
         join_last(
-            &mut self.dirty.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut self
+                .dirty
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .runs,
             from,
             to,
         );
     }
 
-    /// Takes the runs changed since the last take, joined.
-    pub fn take(&self) -> Vec<(u64, u64)> {
-        let taken = std::mem::take(&mut *self.dirty.lock().unwrap_or_else(PoisonError::into_inner));
-        super::pieces::join_ranges(&taken)
+    /// Takes the runs changed since the last take, joined; with `number`,
+    /// the send taking them, they go into the send log under it, sends
+    /// every fetch still to be merged came after leaving it.
+    pub fn take(&self, number: Option<u64>) -> Vec<(u64, u64)> {
+        let mut unsent = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = super::pieces::join_ranges(&std::mem::take(&mut unsent.runs));
+        if let Some(number) = number {
+            let landed = LANDED_BEHIND.load(Ordering::Acquire);
+            while unsent.sent.front().is_some_and(|(sent, _)| *sent <= landed) {
+                unsent.sent.pop_front();
+            }
+            if !taken.is_empty() {
+                unsent.sent.push_back((number, taken.clone()));
+            }
+        }
+        taken
     }
+
+    /// The PC-side runs within `[from, to)` whose bytes the card may not
+    /// hold when a fetch that ran behind send `behind` read it, spec 01
+    /// 3.13: runs not sent yet, and those of every later send; cut to the
+    /// range, sorted and joined.
+    pub fn left_out(&self, from: u64, to: u64, behind: u64) -> Vec<(u64, u64)> {
+        let unsent = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
+        let later = unsent
+            .sent
+            .iter()
+            .filter(|(number, _)| *number > behind)
+            .flat_map(|(_, runs)| runs.iter());
+        let cut: Vec<(u64, u64)> = unsent
+            .runs
+            .iter()
+            .chain(later)
+            .map(|&(low, high)| (low.max(from), high.min(to)))
+            .filter(|&(low, high)| low < high)
+            .collect();
+        drop(unsent);
+        super::pieces::join_ranges(&cut)
+    }
+}
+
+/// The number of the last send while flights are on: a fetch made after a
+/// submission's lists ran behind every send up to it.
+pub fn sends() -> u64 {
+    SENDS.load(Ordering::Acquire)
+}
+
+/// Notes that every fetch still to be merged came after send `number`, as
+/// a flight that ran behind it has landed.
+pub fn landed_behind(number: u64) {
+    LANDED_BEHIND.fetch_max(number, Ordering::AcqRel);
 }
 
 impl Drop for CardSide {
@@ -325,7 +395,7 @@ pub fn grant(host: &Host, size: u64, window: bool) -> Option<CardSide> {
     crate::resource::room::count_card(size);
     Some(CardSide {
         card,
-        dirty: Mutex::new(Vec::new()),
+        dirty: Mutex::new(Unsent::default()),
         window,
     })
 }
@@ -347,8 +417,10 @@ pub fn totals() -> (u64, u64, u64, u64) {
 /// the lists and not waited for, so the card does it right before them; a
 /// copy sent for the first time is shown to the first-show meter. Card
 /// buffers stay common, and the list goes to the queue in a call of its
-/// own, so the copies need no barrier. The copies sent, with their runs,
-/// and the list, kept until the card has run it.
+/// own, so the copies need no barrier. With flights on the send takes the
+/// next number and each card side logs its runs under it, spec 01 2.2.
+/// The copies sent, with their runs, and the list, kept until the card
+/// has run it.
 pub fn send(host: &Host) -> (Vec<Ranges>, Option<HostList>) {
     let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(PoisonError::into_inner));
     if touched.is_empty() {
@@ -361,9 +433,10 @@ pub fn send(host: &Host) -> (Vec<Ranges>, Option<HostList>) {
         tracing::warn!(target: "d3d12", "no PC list to send copies to the card with");
         return (Vec::new(), None);
     };
+    let number = crate::list::flights::on().then(|| SENDS.load(Ordering::Acquire) + 1);
     let mut sent = Vec::new();
     for copy in copies {
-        let runs = copy.take_changes();
+        let runs = copy.take_changes_sent(number);
         let Some(card) = copy.card() else {
             continue;
         };
@@ -388,6 +461,9 @@ pub fn send(host: &Host) -> (Vec<Ranges>, Option<HostList>) {
         ));
     }
     host.queue_lists(&[list.command_list()]);
+    if let Some(number) = number {
+        SENDS.store(number, Ordering::Release);
+    }
     for (copy, _) in &sent {
         if copy.first_send() {
             super::meter::shown(copy.serial());
