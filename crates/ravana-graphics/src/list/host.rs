@@ -227,6 +227,12 @@ pub struct HostList {
     /// The ranges declared since the last title copy, by copy serial and
     /// offsets.
     declaring: HashSet<(u64, u64, u64)>,
+    /// The buffer objects it read while a write lock on them was open, once
+    /// each, whose bytes go up ahead of its submission.
+    open_uses: Vec<Arc<memory::uploaded::Object>>,
+    /// The value of the submit fence its last submission was given; 0 when
+    /// it has gone in none since its last reset.
+    sent_under: u64,
     /// The title textures it reads whose uploads are decided at
     /// submission, one for each copy.
     uploads: Vec<Upload>,
@@ -337,6 +343,56 @@ fn speak_copies(frames: u64, _long: bool) {
     tracing::info!(target: "host", copies = per(copies), going_on = per(going_on), joined = JOIN_COPIES.on(), "title copies recorded per frame (RAVANA_JOIN_COPIES)");
 }
 
+/// Since the meter last spoke: resets that waited for the card to run the
+/// list's submission, resets of a list whose submission waited to be
+/// sent, and lists taken for a submission while still recorded.
+static EARLY_RESETS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Where [`EARLY_RESETS`] counts a reset that waited for the card.
+const WAITED: usize = 0;
+
+/// Where [`EARLY_RESETS`] counts a reset ahead of its submission's sending.
+const UNSENT: usize = 1;
+
+/// Where [`EARLY_RESETS`] counts a list taken for a submission while still
+/// recorded.
+const UNFINISHED: usize = 2;
+
+/// The early resets of each kind of [`EARLY_RESETS`] since the start.
+static EARLY_EVER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether the line of early resets was given to the meter.
+static EARLY_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// How many of each kind of [`EARLY_RESETS`] are told one by one before
+/// only those at powers of two are.
+const EARLY_TOLD_ALWAYS: u64 = 16;
+
+/// Counts an early reset of kind `at` of [`EARLY_RESETS`], the line given
+/// to the meter the first time: the count of that kind since the start.
+fn early_reset(at: usize) -> u64 {
+    if !EARLY_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_early);
+    }
+    EARLY_RESETS[at].fetch_add(1, Ordering::Relaxed);
+    EARLY_EVER[at].fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Whether the `count`th of a kind of [`EARLY_RESETS`] is told on its own.
+const fn told(count: u64) -> bool {
+    count <= EARLY_TOLD_ALWAYS || count.is_power_of_two()
+}
+
+/// Tells the early resets of the last second, when there were any.
+fn speak_early(_frames: u64, _long: bool) {
+    let [waited, unsent, unfinished] = EARLY_RESETS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if waited + unsent + unfinished > 0 {
+        tracing::warn!(target: "d3d12", waited, unsent, unfinished, "lists reset before the card ran them, or taken while still recorded, in the last second");
+    }
+}
+
 impl HostList {
     /// A new list on `host`'s device, open.
     ///
@@ -378,6 +434,8 @@ impl HostList {
             refreshing: HashMap::new(),
             declared: Vec::new(),
             declaring: HashSet::new(),
+            open_uses: Vec::new(),
+            sent_under: 0,
             uploads: Vec::new(),
             kept: Vec::new(),
             alive: Vec::new(),
@@ -562,21 +620,29 @@ impl HostList {
     /// `HostList::bring` does, the twins given the depth side's texels
     /// when `into_twins`: each texture moved from the state the lists
     /// submitted before leave it in to its copy state, which it is then
-    /// known to be in.
-    pub fn bring_twins(&mut self, depth: &Arc<PcTexture>, into_twins: bool) {
+    /// known to be in. Each texture moved, with the state it was known in
+    /// before, to put back should the lead-in never go to the queue.
+    pub fn bring_twins(
+        &mut self,
+        depth: &Arc<PcTexture>,
+        into_twins: bool,
+    ) -> Vec<(Arc<PcTexture>, u32)> {
         let (from, to) = sides(depth, into_twins);
-        let moves = from
-            .iter()
+        let wanted = from
+            .into_iter()
             .map(|texture| (texture, COPY_SOURCE))
-            .chain(to.iter().map(|texture| (texture, COPY_DEST)));
-        for (texture, state) in moves {
+            .chain(to.into_iter().map(|texture| (texture, COPY_DEST)));
+        let mut moved = Vec::new();
+        for (texture, state) in wanted {
             let known = texture.swap_state(state);
             if known != state {
                 transition(&self.list, texture.texture(), known, state);
             }
+            moved.push((texture, known));
         }
         record_copies(&self.list, depth, into_twins);
         self.worked = true;
+        moved
     }
 
     /// Records now the copy of one side of the depth copy `depth` into the
@@ -749,6 +815,16 @@ impl HostList {
     /// which the title's statements feed.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
+            if let Some(object) = copy.object()
+                && object.lock_open()
+                && !self
+                    .open_uses
+                    .iter()
+                    .any(|known| Arc::ptr_eq(known, &object))
+            {
+                memory::uploaded::used_open();
+                self.open_uses.push(object);
+            }
             return;
         }
         let end = address.saturating_add(length);
@@ -774,6 +850,9 @@ impl HostList {
     /// where what shaders write stays.
     pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
+            if let Some(object) = copy.object() {
+                object.leave(memory::uploaded::Leave::ShaderWrites);
+            }
             return;
         }
         let Some(declared) = memory::back::declared(copy, address, length) else {
@@ -790,6 +869,49 @@ impl HostList {
     /// The ranges its commands' shaders write.
     pub fn declared(&self) -> &[memory::back::Declared] {
         &self.declared
+    }
+
+    /// The buffer objects it read while a write lock on them was open.
+    pub fn open_uses(&self) -> &[Arc<memory::uploaded::Object>] {
+        &self.open_uses
+    }
+
+    /// Notes the value of the submit fence the submission it goes in was
+    /// given.
+    pub fn sent_under(&mut self, value: u64) {
+        self.sent_under = self.sent_under.max(value);
+    }
+
+    /// Before its allocator is reset: when its last submission's value is
+    /// on the queue and the card has not reached it, waits until it has,
+    /// counted and warned of the first time; when that value is published
+    /// but not on the queue yet, which this thread may be the one to send,
+    /// nothing is waited for, and the reset is told as an error naming the
+    /// list, its value, the values sent and finished and `caller`, and
+    /// counted.
+    fn wait_for_card(&self, caller: &std::panic::Location<'static>) {
+        let value = self.sent_under;
+        let Some(host) = crate::host::made().filter(|_| value != 0) else {
+            return;
+        };
+        let finished = host.finished();
+        if finished >= value {
+            return;
+        }
+        let signalled = crate::host::signalled();
+        if value > signalled {
+            let count = early_reset(UNSENT);
+            if told(count) {
+                tracing::error!(target: "d3d12", count, list = self.number, value, signalled, finished, %caller, "a list is reset while its submission waits to be sent: nothing is waited for");
+            }
+            return;
+        }
+        if early_reset(WAITED) == 1 {
+            tracing::warn!(target: "d3d12", list = self.number, value, finished, %caller, "a list is reset before the card has run its submission: the reset waits for the card");
+        }
+        if let Ok(event) = crate::residency::Event::new() {
+            let _ = host.wait_for(value, &event);
+        }
     }
 
     /// The card address of title `address` in the copy of title memory
@@ -1060,6 +1182,28 @@ impl HostList {
         self.left_open != (0, 0)
     }
 
+    /// Closes it as it is taken for a submission as `what`, when it is
+    /// open: left open for the title's next reset with nothing recorded
+    /// since, or else still recorded, the title's close not come, whose
+    /// call the queue would drop, told as an error naming the list and
+    /// `what` it is, and counted.
+    ///
+    /// # Errors
+    ///
+    /// As [`HostList::close`].
+    pub fn close_for_submission(&mut self, what: &str) -> Result<(), GraphicsError> {
+        if !self.open {
+            return Ok(());
+        }
+        if !self.is_left_open() {
+            let count = early_reset(UNFINISHED);
+            if told(count) {
+                tracing::error!(target: "d3d12", count, list = self.number, what, calls = self.title_calls, "a list is taken for a submission while it is still recorded: it is closed first");
+            }
+        }
+        self.close()
+    }
+
     /// Closes the list.
     ///
     /// # Errors
@@ -1082,7 +1226,10 @@ impl HostList {
     /// # Errors
     ///
     /// [`GraphicsError::Call`] when the driver refuses.
+    #[track_caller]
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
+        self.wait_for_card(std::panic::Location::caller());
+        self.sent_under = 0;
         let marks = std::mem::take(&mut self.left_open);
         let untouched = marks != (0, 0)
             && marks == (self.title_calls + 1, self.epoch + 1)
@@ -1106,6 +1253,7 @@ impl HostList {
         self.refreshing.clear();
         self.declared.clear();
         self.declaring.clear();
+        self.open_uses.clear();
         self.uploads.clear();
         self.kept.clear();
         self.alive.clear();
@@ -1166,6 +1314,7 @@ impl HostList {
     /// Gives the list back to the pool once it has run, reset; dropped
     /// when the pool is full or off (`RAVANA_LIST_POOL=0`) or the reset
     /// fails.
+    #[track_caller]
     pub fn recycle(mut self) {
         if !LIST_POOL.on() || self.reset().is_err() {
             return;

@@ -11,7 +11,9 @@
 //! as the room's account says; otherwise it waits and is made at a later
 //! ask. Every change of the buffer table moves a change counter. A range
 //! in the title's graphics heap fed on the card is the heap's one copy,
-//! `super::feed`, whatever buffer objects lie there.
+//! `super::feed`, whatever buffer objects lie there, and one in a buffer
+//! object the processor writes and the card reads is that object's copy,
+//! `super::uploaded`.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -138,6 +140,9 @@ pub fn peek(address: u64, length: u64) -> Option<Arc<Copy>> {
     if let Some(fed) = super::feed::copy_holding(address, length.max(1)) {
         return Some(Arc::clone(fed));
     }
+    if let Some(object) = super::uploaded::copy_holding(address, length.max(1)) {
+        return Some(object);
+    }
     let end = address.checked_add(length.max(1))?;
     let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
     let key = holder(&buffers, address, end)?;
@@ -150,6 +155,9 @@ pub fn peek(address: u64, length: u64) -> Option<Arc<Copy>> {
 pub fn existing(address: u64, length: u64) -> Option<Arc<Copy>> {
     if let Some(fed) = super::feed::copy_holding(address, length.max(1)) {
         return Some(Arc::clone(fed));
+    }
+    if let Some(object) = super::uploaded::copy_holding(address, length.max(1)) {
+        return Some(object);
     }
     let end = address.checked_add(length.max(1))?;
     {
@@ -182,6 +190,9 @@ pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
 pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
     if let Some(fed) = super::feed::fed_for(host, address, length.max(1)) {
         return Some(fed);
+    }
+    if let Some(object) = super::uploaded::copy_for(host, address, length.max(1)) {
+        return Some(object);
     }
     let end = address.checked_add(length.max(1))?;
     let found = {

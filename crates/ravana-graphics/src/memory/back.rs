@@ -364,6 +364,15 @@ impl Plan {
         self.ahead.len()
     }
 
+    /// Notes on the lists put on the queue around the submission's the
+    /// value of the submit fence the submission was given, for their
+    /// resets.
+    pub fn sent_under(&mut self, value: u64) {
+        for list in &mut self.ahead {
+            list.sent_under(value);
+        }
+    }
+
     /// The copies declared written.
     pub fn copies_written(&self) -> Vec<Arc<Copy>> {
         self.exact

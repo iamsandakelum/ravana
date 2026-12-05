@@ -534,6 +534,9 @@ pub struct Copy {
     fed: bool,
     /// What it holds of final ranges of title memory, `super::finals`.
     finals: super::finals::Held,
+    /// The buffer object it is the copy of, `super::uploaded`, for a copy
+    /// of one.
+    object: Option<Weak<super::uploaded::Object>>,
 }
 
 /// Puts the runs where `merged` differs from `title`, both of title
@@ -564,6 +567,7 @@ fn put_runs(at: usize, merged: &[u8], title: &[u8]) -> bool {
         ravana_watch::ask::our_writes(at + index, end - index);
         super::feed::layer_wrote(at + index, end - index);
         super::finals::written(at + index, end - index, true);
+        super::uploaded::our_write(at + index, end - index);
         put = true;
         index = end;
     }
@@ -724,6 +728,7 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     ravana_watch::ask::our_writes(to, bytes);
     super::feed::layer_wrote(to, bytes);
     super::finals::written(to, bytes, false);
+    super::uploaded::our_write(to, bytes);
     if !written {
         left_out(
             to,
@@ -805,7 +810,30 @@ impl Copy {
             used_frame: AtomicU64::new(0),
             fed: false,
             finals: super::finals::Held::new(),
+            object: None,
         }
+    }
+
+    /// The copy of the buffer object `object` of `length` bytes from `start`
+    /// in `buffer`, a buffer of the card's own memory, `super::uploaded`:
+    /// card-only as the fed heap is, its bytes sent up whole by the
+    /// object's events, nothing refreshing it or declaring its shaders'
+    /// writes; `myself` is the reference it will be shared by.
+    pub fn uploaded(
+        start: u64,
+        length: u64,
+        buffer: Buffer,
+        object: Weak<super::uploaded::Object>,
+        myself: Weak<Self>,
+    ) -> Self {
+        let mut copy = Self::fed(start, length, buffer, myself);
+        copy.object = Some(object);
+        copy
+    }
+
+    /// The buffer object it is the copy of, while it is registered.
+    pub fn object(&self) -> Option<std::sync::Arc<super::uploaded::Object>> {
+        self.object.as_ref().and_then(Weak::upgrade)
     }
 
     /// The title's graphics heap of `length` bytes from `start` fed on the
@@ -1382,6 +1410,7 @@ impl Copy {
             ravana_watch::ask::our_writes(title + low, high - low);
             super::feed::layer_wrote(title + low, high - low);
             super::finals::written(title + low, high - low, true);
+            super::uploaded::our_write(title + low, high - low);
         }
         self.note_landed(from + low as u64, from + high as u64);
     }

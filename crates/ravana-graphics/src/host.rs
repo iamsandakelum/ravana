@@ -44,6 +44,15 @@ use crate::residency::{Event, MappedWait};
 use crate::views::{self, ViewLimit};
 use crate::{failure, video};
 
+/// The highest value of the submit fence whose signal is on the queue.
+static SIGNALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The highest value of the submit fence whose signal is on the queue:
+/// every submission up to it has been put there.
+pub fn signalled() -> u64 {
+    SIGNALLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The exit code of a run whose card cannot run the translated programs.
 const UNFIT: u32 = 3;
 
@@ -235,7 +244,9 @@ impl Host {
         let _turn = self.turn();
         check("Signal", unsafe {
             self.queue.Signal(&self.submit_fence, value)
-        })
+        })?;
+        SIGNALLED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
     }
 
     /// Signals the submit fence with the next value behind what is on the
@@ -264,6 +275,7 @@ impl Host {
         check("Signal", unsafe {
             self.queue.Signal(&self.submit_fence, value)
         })?;
+        SIGNALLED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
         Ok(value)
     }
 
@@ -305,6 +317,7 @@ impl Host {
         check("Signal", unsafe {
             self.queue.Signal(&self.submit_fence, value)
         })?;
+        SIGNALLED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
         if unsafe { self.submit_fence.GetCompletedValue() } < value {
             check("SetEventOnCompletion", unsafe {
                 self.submit_fence

@@ -23,6 +23,7 @@ pub mod meter;
 pub mod own;
 pub mod pieces;
 pub mod table;
+pub mod uploaded;
 pub mod wide;
 
 /// The seconds between card-memory lines.
