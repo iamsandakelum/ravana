@@ -744,8 +744,10 @@ fn held_base(state: &Resource, side: &PcSide) -> u32 {
 /// first level asked is kept for its making; a copy starting above the
 /// level views from `first` need is taken out of the texture's slot, so
 /// the next use makes one with the levels asked, and kept beside it for
-/// the views that show it until that one is filled. The copy taken out;
-/// none otherwise.
+/// the views that show it until that one is filled; but never one the
+/// card wrote, as the spec uploads no title memory over the card's writes
+/// once a texture has any, and the copy made in its place would be filled
+/// from title memory. The copy taken out; none otherwise.
 ///
 /// # Safety
 ///
@@ -767,7 +769,8 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
         side.wanted.fetch_min(first, Ordering::AcqRel);
         return None;
     };
-    if copy.base == 0 || copy.base <= side.base_for(state.description(), first) {
+    if copy.base == 0 || copy.base <= side.base_for(state.description(), first) || copy.is_written()
+    {
         return None;
     }
     let (old, _) = slot.take()?;
