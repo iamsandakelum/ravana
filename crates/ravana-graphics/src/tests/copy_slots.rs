@@ -296,9 +296,11 @@ fn whole_subresource(resource: *mut c_void) -> Location {
 /// On the card: a title texture copied whole into another by the title's
 /// list holds the source's title rows once the list runs, the source
 /// brought up from title memory first and the destination then marked
-/// written by the card; a region copied into a third lands at its corner
-/// over that texture's own rows, which are brought up first; a texture
-/// copied onto itself records nothing.
+/// written by the card; a region copied into a third, never filled and
+/// not used by the list before, lands at its corner over zeros, as the
+/// texture's title memory holds nothing the card made; into a fourth the
+/// list read first, over that texture's own rows, which are brought up
+/// first; a texture copied onto itself records nothing.
 #[test]
 fn texture_copies_run_on_the_card() {
     let _turn = super::host::CARD
@@ -312,10 +314,13 @@ fn texture_copies_run_on_the_card() {
     let (source_memory, source) = title_texture(&rows);
     let (whole_memory, whole) = title_texture(&pattern(0));
     let (part_memory, part) = title_texture(&ground);
+    let (used_memory, used) = title_texture(&ground);
+    let (read_memory, read) = title_texture(&pattern(0));
     let made = open_list();
     let copy: CopyResource = slot_of(made.0, in_layout(slot::COPY_RESOURCE_X, true));
     unsafe { copy(made.0, whole, source, 0) };
     unsafe { copy(made.0, source, source, 0) };
+    unsafe { copy(made.0, read, used, 0) };
     let region: CopyRegion = slot_of(made.0, in_layout(slot::COPY_TEXTURE_REGION_X, true));
     let (to, from) = (whole_subresource(part), whole_subresource(source));
     let corner = D3D12_BOX {
@@ -326,17 +331,20 @@ fn texture_copies_run_on_the_card() {
         bottom: 6,
         back: 1,
     };
-    unsafe {
-        region(
-            made.0,
-            &raw const to,
-            32,
-            10,
-            0,
-            &raw const from,
-            &raw const corner,
-            0,
-        );
+    let into_used = whole_subresource(used);
+    for target in [&to, &into_used] {
+        unsafe {
+            region(
+                made.0,
+                std::ptr::from_ref(target),
+                32,
+                10,
+                0,
+                &raw const from,
+                &raw const corner,
+                0,
+            );
+        }
     }
     close_and_run(host, made);
     let copy_at = |resource: *mut c_void| {
@@ -344,26 +352,46 @@ fn texture_copies_run_on_the_card() {
             .map(|(copy, _)| copy)
             .unwrap()
     };
-    let (copied, regioned) = (copy_at(whole), copy_at(part));
-    assert!(copied.is_written() && regioned.is_written());
+    let (copied, regioned, over) = (copy_at(whole), copy_at(part), copy_at(used));
+    assert!(copied.is_written() && regioned.is_written() && over.is_written());
     assert_eq!(read_back(host, &copied), rows);
-    let landed = read_back(host, &regioned);
-    for row in 0..SIZE.1 as usize {
-        for column in 0..SIZE.0 as usize {
-            let at = row * PITCH + column * 4;
-            let inside = (32..48).contains(&column) && (10..14).contains(&row);
-            let wanted = if inside {
-                let from = (row - 8) * PITCH + (column - 24) * 4;
-                &rows[from..from + 4]
-            } else {
-                &ground[at..at + 4]
-            };
-            assert_eq!(&landed[at..at + 4], wanted, "texel {column}, {row}");
+    let zeros = [0_u8; 4];
+    for (landed, around) in [
+        (read_back(host, &regioned), None),
+        (read_back(host, &over), Some(&ground)),
+    ] {
+        for row in 0..SIZE.1 as usize {
+            for column in 0..SIZE.0 as usize {
+                let at = row * PITCH + column * 4;
+                let inside = (32..48).contains(&column) && (10..14).contains(&row);
+                let wanted = if inside {
+                    let from = (row - 8) * PITCH + (column - 24) * 4;
+                    &rows[from..from + 4]
+                } else {
+                    around.map_or(&zeros[..], |ground| &ground[at..at + 4])
+                };
+                assert_eq!(&landed[at..at + 4], wanted, "texel {column}, {row}");
+            }
         }
     }
-    drop((copied, regioned));
-    assert_eq!((release(source), release(whole), release(part)), (0, 0, 0));
-    drop((source_memory, whole_memory, part_memory));
+    drop((copied, regioned, over));
+    assert_eq!(
+        (
+            release(source),
+            release(whole),
+            release(part),
+            release(used),
+            release(read)
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    drop((
+        source_memory,
+        whole_memory,
+        part_memory,
+        used_memory,
+        read_memory,
+    ));
 }
 
 /// A title texture at `address`, of [`SIZE`], in `format` with `flags`,

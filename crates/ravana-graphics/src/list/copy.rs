@@ -196,9 +196,12 @@ fn texture_pair(
 /// `from` of the title textures `destination` and `source`: the source
 /// brought up to date from title memory and moved to copy source; when
 /// the copy covers only `part` of the destination and the card never
-/// wrote it, the destination brought up first too; the destination marked
-/// written by the card and moved to copy destination. A texture copied
-/// onto itself is counted, the first said, and nothing recorded.
+/// wrote it, the destination brought up first too, or, never filled from
+/// title memory and not used by the list yet, filled with zeros in the
+/// list, as the spec copies over such a texture, whose title memory holds
+/// nothing the card made; the destination marked written by the card and
+/// moved to copy destination. A texture copied onto itself is counted,
+/// the first said, and nothing recorded.
 fn copy_textures(
     host: &mut HostList,
     (to, from): (&Arc<PcTexture>, &Arc<PcTexture>),
@@ -213,12 +216,17 @@ fn copy_textures(
         return;
     }
     let _ = unsafe { copies::ask_upload(host, source.addr()) };
-    if part && !to.is_written() {
+    let first = part && !to.is_written();
+    let zeros = first && !to.filled() && host.state_of(to).is_none();
+    if first && !zeros {
         let _ = unsafe { copies::ask_upload(host, destination.addr()) };
     }
     to.mark_written();
     host.want(from, COPY_SOURCE);
     host.want(to, COPY_DEST);
+    if zeros {
+        copies::record_zeros(host, to);
+    }
     copy(host);
 }
 

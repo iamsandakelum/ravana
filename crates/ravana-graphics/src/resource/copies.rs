@@ -30,8 +30,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_MEMORY_POOL_L0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION,
-    D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
 };
@@ -101,6 +101,13 @@ pub struct PcTexture {
     digest: AtomicU64,
     /// What is known of those bytes from frame to frame.
     unwatched: Mutex<Unwatched>,
+    /// The frame until which its memory, guarded, is digested at every
+    /// asking although the write log saw no write; 0 before its first
+    /// asking.
+    hot_until: AtomicU64,
+    /// The frame, plus one, its memory was last found partly readable in;
+    /// 0 when it never was.
+    partly_at: AtomicU64,
     /// Whether the card wrote it: title memory is no longer uploaded over
     /// it.
     written: AtomicBool,
@@ -672,6 +679,8 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             taken: AtomicU64::new(0),
             digest: AtomicU64::new(0),
             unwatched: Mutex::new(Unwatched::new()),
+            hot_until: AtomicU64::new(0),
+            partly_at: AtomicU64::new(0),
             written: AtomicBool::new(false),
             uploads: AtomicU32::new(0),
             uploaded_in: AtomicU64::new(0),
@@ -1037,6 +1046,8 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         taken: AtomicU64::new(0),
         digest: AtomicU64::new(0),
         unwatched: Mutex::new(Unwatched::new()),
+        hot_until: AtomicU64::new(0),
+        partly_at: AtomicU64::new(0),
         written: AtomicBool::new(true),
         uploads: AtomicU32::new(0),
         uploaded_in: AtomicU64::new(0),
@@ -1571,17 +1582,65 @@ fn speak(_frames: u64, _long: bool) {
 /// video's.
 const VIDEO_STREAK: u32 = 4;
 
+/// Every how many frames a guarded texture the write log saw no write to
+/// is digested all the same, at a frame its address picks.
+const HASH_EVERY: u64 = 8;
+
+/// The frames a guarded texture is digested at every asking from its
+/// first asking, and after a digest found a change the write log did not
+/// see.
+const HOT_FRAMES: u64 = 64;
+
+/// The frames between looks at memory found partly readable.
+const PARTLY_FRAMES: u64 = 30;
+
+/// Whether guarded textures the write log saw no write to are digested
+/// on their turns: `RAVANA_TEXTURE_GUARD`, on unless 0.
+static TEXTURE_GUARD: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_TEXTURE_GUARD",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// Whether guarded textures are digested at every asking while hot:
+/// `RAVANA_TEXTURE_HOT`, on unless 0.
+static TEXTURE_HOT: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_TEXTURE_HOT",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// How an upload found due is checked before it is staged, spec 07 3.8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// The write log says its pages were written since the last upload:
+    /// staged unread.
+    Written,
+    /// The write log saw no write to its guarded pages, but it is the
+    /// texture's turn or it is hot: its digest decides, and a change found
+    /// makes it hot.
+    Guarded,
+    /// The write log cannot answer for its memory: its digest decides.
+    Unwatched,
+}
+
+/// Whether frame `frame` is the turn, every [`HASH_EVERY`] frames, of the
+/// guarded texture whose memory starts at `from`: textures 64 KiB apart
+/// take turns on different frames.
+pub const fn turn(frame: u64, from: usize) -> bool {
+    frame
+        .wrapping_add((from >> 16) as u64)
+        .is_multiple_of(HASH_EVERY)
+}
+
 /// The frames a video's bytes are then taken as changing, unread.
 const VIDEO_FRAMES: u64 = 30;
 
 /// What is known, from frame to frame, of the bytes of a copy the write
-/// log cannot answer for, spec 07 3.8 step 11: the frame they were last
-/// looked at in, the changes their digest found in a row, and the frame
-/// until which they are taken as a video's, changing every frame.
+/// log cannot answer for, spec 07 3.8 step 11: the changes their digest
+/// found in a row, and the frame until which they are taken as a video's,
+/// changing every frame. They are looked at at every asking, as the spec
+/// digests such memory at every submission that reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Unwatched {
-    /// The frame they were last looked at in, plus one; 0 before.
-    looked: u64,
     /// Changes found in a row.
     streak: u32,
     /// Before this frame they are taken as changing, unread.
@@ -1591,8 +1650,6 @@ pub struct Unwatched {
 /// What a look at such bytes does in a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Look {
-    /// Leaves them: they were looked at in this frame already.
-    Looked,
     /// Uploads them unread, a video's.
     Changing,
     /// Digests them and compares the digest with the last upload's.
@@ -1603,19 +1660,14 @@ impl Unwatched {
     /// Nothing known.
     pub const fn new() -> Self {
         Self {
-            looked: 0,
             streak: 0,
             until: 0,
         }
     }
 
-    /// What looking at the bytes in `frame` does, the look noted: at most
-    /// one look a frame, and none of a video's bytes' digest.
-    pub const fn look(&mut self, frame: u64) -> Look {
-        if self.looked == frame + 1 {
-            return Look::Looked;
-        }
-        self.looked = frame + 1;
+    /// What looking at the bytes in `frame` does: no digest of a video's
+    /// bytes.
+    pub const fn look(&self, frame: u64) -> Look {
         if frame < self.until {
             Look::Changing
         } else {
@@ -1642,10 +1694,14 @@ impl Unwatched {
 /// faulting and every subresource of the copy detiled into a staging
 /// buffer at the host's footprints: due the first time, then when the
 /// write log says pages of the texture were written since the last
-/// upload, or, where the log cannot answer, when the bytes' digest differs
-/// from the last upload's. While the title presents frames, such bytes are
-/// looked at once a frame, and a video's are uploaded unread, as
-/// [`Unwatched`] says. A copy holding the levels from its base on reads
+/// upload; guarded pages the log saw no write to are digested all the
+/// same on the texture's turn and while it is hot, as [`due`] says, and
+/// where the log cannot answer the bytes are digested at every asking, a
+/// video's uploaded unread, as [`Unwatched`] says; a digest that differs
+/// from the last upload's makes it due. Memory found partly readable is
+/// looked at once every 30 frames once uploaded, unless asked to go now,
+/// and a read of it that finds only zeros keeps the upload before. A copy
+/// holding the levels from its base on reads
 /// and watches only the bytes those levels lie in, spec 07 3.5, as the
 /// rest is other textures' memory. None as well where the upload is given
 /// up for good, for a texture without a console layout (said once), one
@@ -1655,6 +1711,7 @@ impl Unwatched {
 /// that views show it as it is; and when the host gives no staging
 /// memory.
 pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
+    let frame = crate::queue::presenting().then(crate::queue::presents);
     let copy = &upload.copy;
     let description = &upload.description;
     let Some(texture) = layout(description) else {
@@ -1674,34 +1731,48 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let base = copy.base();
     let size = usize::try_from(held_bytes(&texture, base)).ok()?;
     let from = usize::try_from(upload.address).ok()?;
-    let (stamp, watched) = due(copy, from, from.checked_add(size)?)?;
-    let frame = crate::queue::presenting().then(crate::queue::presents);
+    let (stamp, check) = due(copy, (from, from.checked_add(size)?), frame, upload.now)?;
     let unwatched = || {
         copy.unwatched
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     };
     let look = match frame {
-        Some(frame) if !watched => unwatched().look(frame),
+        Some(frame) if check == Check::Unwatched => unwatched().look(frame),
         _ => Look::Digest,
     };
-    if look == Look::Looked {
-        count_upload(LEFT_OUT);
-        return None;
-    }
     let mut title = vec![0_u8; size];
-    crate::memory::copy::read_title(from, &mut title);
-    let digest = if watched {
+    let whole = crate::memory::copy::read_whole(from, &mut title);
+    let taken = copy.taken.load(Ordering::Acquire);
+    if !whole && let Some(frame) = frame {
+        let last = copy.partly_at.swap(frame + 1, Ordering::AcqRel);
+        if !upload.now && taken != 0 && last != 0 && frame + 1 < last + PARTLY_FRAMES {
+            copy.partly_at.store(last, Ordering::Release);
+            count_upload(LEFT_OUT);
+            return None;
+        }
+    }
+    let digest = if check == Check::Written {
         0
     } else if look == Look::Changing {
         count_upload(UNREAD);
         0
     } else {
         let digest = digest_of(&title);
-        let changed = copy.taken.load(Ordering::Acquire) == 0
-            || copy.digest.load(Ordering::Acquire) != digest;
+        let changed = taken == 0 || copy.digest.load(Ordering::Acquire) != digest;
         if let Some(frame) = frame {
-            unwatched().found(frame, changed);
+            match check {
+                Check::Unwatched => unwatched().found(frame, changed),
+                Check::Guarded if changed && TEXTURE_HOT.on() => {
+                    copy.hot_until.store(frame + HOT_FRAMES, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
+        if !whole && taken != 0 && title.iter().all(|&byte| byte == 0) {
+            copy.digest.store(digest, Ordering::Release);
+            count_upload(LEFT_OUT);
+            return None;
         }
         if !changed {
             count_upload(LEFT_OUT);
@@ -1962,18 +2033,38 @@ pub fn shown_yet(copy: &PcTexture) -> bool {
     at != 0 && crate::host::made().is_some_and(|host| host.finished() >= at)
 }
 
-/// Whether `copy` wants title memory `[from, to)` uploaded, asked of the
-/// write log: the stamp to note, at least 1, and whether the log
-/// answered. Where it cannot, the upload is due and its bytes' digest
-/// decides.
-fn due(copy: &PcTexture, from: usize, to: usize) -> Option<(u64, bool)> {
+/// Whether `copy` wants title memory `[from, to)` uploaded in frame
+/// `frame` (none while the title presents none), asked of the write log,
+/// spec 07 3.8: the stamp to note, at least 1, and how it is checked.
+/// Written since its last upload, it is due unread; guarded and unwritten,
+/// it is digested all the same on its turn every 8 frames, in the 64
+/// frames from its first asking and after a digest found a change the log
+/// did not see, or when asked to go `now`; where the log cannot answer,
+/// the upload is due and its bytes' digest decides.
+fn due(
+    copy: &PcTexture,
+    (from, to): (usize, usize),
+    frame: Option<u64>,
+    now: bool,
+) -> Option<(u64, Check)> {
     let taken = copy.taken.load(Ordering::Acquire);
     let mut written = Vec::new();
-    match ravana_watch::ask::query(from, to, true, &mut written) {
-        Some(now) => (taken == 0 || written.iter().any(|&(_, stamp)| stamp > taken))
-            .then_some((now.max(1), true)),
-        None => Some((taken.max(1), false)),
+    let Some(stamp) = ravana_watch::ask::query(from, to, true, &mut written) else {
+        return Some((taken.max(1), Check::Unwatched));
+    };
+    let stamp = stamp.max(1);
+    let hot = frame.is_some_and(|frame| {
+        let until = copy.hot_until.load(Ordering::Acquire);
+        if until == 0 {
+            copy.hot_until.store(frame + HOT_FRAMES, Ordering::Release);
+        }
+        TEXTURE_HOT.on() && (until == 0 || frame < until)
+    });
+    if taken == 0 || written.iter().any(|&(_, at)| at > taken) {
+        return Some((stamp, Check::Written));
     }
+    let looked = now || hot || frame.is_some_and(|frame| turn(frame, from));
+    (TEXTURE_GUARD.on() && looked).then_some((stamp, Check::Guarded))
 }
 
 /// A digest of `bytes`: the first eight bytes of their BLAKE3 hash.
@@ -2022,6 +2113,36 @@ fn footprints_of(
         })
         .collect::<Option<Vec<_>>>()?;
     (total != u64::MAX).then_some((footprints, placed, total))
+}
+
+/// Records into `list` zeros over every subresource of `copy`, which is
+/// in copy-dest: a staging buffer at the host's footprints filled with
+/// zeros, held by the list until it has run, copied in level by level and
+/// slice by slice. Nothing when the host gives no staging memory.
+pub fn record_zeros(list: &mut HostList, copy: &PcTexture) {
+    let Some(host) = crate::host::made() else {
+        return;
+    };
+    let shape = unsafe { copy.texture().GetDesc() };
+    let slices = if shape.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(shape.DepthOrArraySize)
+    };
+    let count = u32::from(shape.MipLevels) * slices;
+    let Some((_, placed, total)) = footprints_of(host, copy.texture(), count) else {
+        return;
+    };
+    let Some(buffer) = factory::upload(host, total) else {
+        return;
+    };
+    let Ok(length) = usize::try_from(total) else {
+        return;
+    };
+    let zeros = std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu);
+    unsafe { std::ptr::write_bytes(zeros, 0, length) };
+    record_upload(list.list(), copy.texture(), &buffer.resource, &placed);
+    list.hold_pooled(buffer);
 }
 
 /// Records into `list` the copies of every subresource from `staging` at

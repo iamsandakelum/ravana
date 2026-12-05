@@ -101,14 +101,17 @@ fn planes_are_linear_bytes() {
 }
 
 /// Spec 07 3.8 step 11's look at bytes the write log cannot answer for:
-/// at most one a frame; four changes in a row make them a video's,
-/// changing unread for the next 30 frames, and one more change found then
-/// keeps them so; a digest that finds them the same ends a run of changes.
+/// at every asking, twice in a frame too; four changes in a row make them
+/// a video's, changing unread for the next 30 frames, and one more change
+/// found then keeps them so; a digest that finds them the same ends a run
+/// of changes. Guarded textures take turns every 8 frames by the 64 KiB
+/// their memory starts in.
 #[test]
 fn videos_change_unread() {
+    use crate::resource::copies::turn;
     let mut video = Unwatched::new();
     assert_eq!(video.look(1), Look::Digest);
-    assert_eq!(video.look(1), Look::Looked);
+    assert_eq!(video.look(1), Look::Digest);
     video.found(1, true);
     for frame in 2..=4 {
         assert_eq!(video.look(frame), Look::Digest);
@@ -116,7 +119,6 @@ fn videos_change_unread() {
     }
     for frame in 5..=34 {
         assert_eq!(video.look(frame), Look::Changing);
-        assert_eq!(video.look(frame), Look::Looked);
     }
     assert_eq!(video.look(35), Look::Digest);
     video.found(35, true);
@@ -133,6 +135,9 @@ fn videos_change_unread() {
         still.found(frame, true);
     }
     assert_eq!(still.look(9), Look::Changing);
+    assert!(turn(8, 0) && turn(7, 1 << 16) && turn(15, 0x10_0000 + (1 << 16)));
+    assert!(!turn(9, 0) && !turn(8, 1 << 16));
+    assert_eq!((0..64).filter(|&frame| turn(frame, 0x7_0000)).count(), 8);
 }
 
 /// On the card: the first upload of a tiled texture may wait for the
