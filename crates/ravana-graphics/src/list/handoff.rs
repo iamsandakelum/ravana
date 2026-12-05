@@ -146,7 +146,7 @@ impl Run {
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         drop(awake);
-        let landing = Landing {
+        let mut landing = Landing {
             sides: self.sides,
             order: self.order,
             leads,
@@ -154,7 +154,9 @@ impl Run {
             plan,
         };
         let running = Instant::now();
-        if let Err(error) = host.run_now(&lists) {
+        host.queue_lists(&lists);
+        crate::memory::back::queue_compare(host, &mut landing.plan);
+        if let Err(error) = host.run_now(&[]) {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");
         }
         costs::add(Cost::Card, running.elapsed(), 0);

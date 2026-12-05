@@ -156,6 +156,18 @@ impl Host {
         }
     }
 
+    /// Puts `lists` on the queue without waiting for them, under the
+    /// submission lock, so what is run on the queue after them, a
+    /// submission waited for among it, runs behind them and the card's
+    /// implicit states of their resources decay between the two.
+    pub fn queue_lists(&self, lists: &[Option<ID3D12CommandList>]) {
+        let _turn = self
+            .submitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        unsafe { self.queue.ExecuteCommandLists(lists) };
+    }
+
     /// The last submission the card finished, by the submit fence's value.
     pub fn finished(&self) -> u64 {
         unsafe { self.submit_fence.GetCompletedValue() }
