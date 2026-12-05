@@ -753,6 +753,8 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_PLACED_NORMAL` | `0` | on | Views of placed memory are cleared of stray bytes, so views of one buffer ring at many offsets count as one. `0` keeps them as given, and the view table grows without end |
 | `RAVANA_HEAP_SYNC_ASIDE` | `0` | on | The views the game copies into its placed descriptor heaps are made on a thread of their own while a submission is prepared. `0` makes them on the submitting thread |
 | `RAVANA_HEAP_SYNC_EARLY` | milliseconds; `0` turns it off | 4 | While submissions come, that thread also makes what the game copied in after this long idle, so a submission's own turn finds less |
+| `RAVANA_KEEP_VIEWS` | `0` | on | A descriptor the game rewrites with a texture view that cannot be made yet goes on showing what it showed until the new view is made, as the console's card would still read the texture there. `0` shows nothing in the meantime |
+| `RAVANA_KEEP_SHOWN` | `0`, `1`, `2` | `1` | How alike the new view must be for the old one to stay: `1` a view of the same texture, of one of the same description placed elsewhere, or of the same format and shape in another size, as the game streams a texture with more or fewer levels; `2` any view of the same dimension; `0` only the same texture |
 
 **Textures**
 
