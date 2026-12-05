@@ -7,26 +7,18 @@
 use super::container::{self, BoundResource, Kind, Validation};
 use super::op::{Operation, properties};
 use super::tests::signed;
-use super::{Binary, Bound, Cast, Entry, Module};
+use super::{Binary, Block, Bound, Cast, Entry, Module, Value};
 use crate::container::Tag;
 
-/// The body of a program whose thread `id` traces a ray from
-/// `(0.25 + 1.75 × id, 0.25, -1)` along `+z`, from 0 to 10, through the
-/// structure at `t0`, and stores at byte `id × 8` of the raw buffer at `u0`
-/// its query's committed status and distance; its entry function.
-fn tracing_body(module: &mut Module) -> super::Value {
+/// The handle, made in `entry`, of the resource of class `class` bound at
+/// register 0 of space 0, annotated as of kind `kind`.
+fn bound_at_zero(module: &mut Module, entry: Block, class: u8, kind: u32) -> Value {
     let int = module.int(32);
     let bit = module.int(1);
-    let byte = module.int(8);
-    let float = module.float();
     let void = module.void();
     let handle = module.handle_type();
     let binding = module.binding_type();
     let props = module.properties_type();
-    let main = module.entry("main");
-    let entry = module.block();
-    let walk = module.block();
-    let done = module.block();
     let from_binding = module.operation(
         Operation::CreateHandleFromBinding,
         void,
@@ -34,6 +26,41 @@ fn tracing_body(module: &mut Module) -> super::Value {
         &[binding, int, bit],
     );
     let annotate = module.operation(Operation::AnnotateHandle, void, handle, &[handle, props]);
+    let zero = module.i32(0);
+    let no = module.bool(false);
+    let class = module.i8(class);
+    let range = module.aggregate(binding, &[zero, zero, zero, class]);
+    let bound = module.call_operation(
+        entry,
+        from_binding,
+        Operation::CreateHandleFromBinding,
+        &[range, zero, no],
+    );
+    let kind = module.i32(kind);
+    let described = module.aggregate(props, &[kind, zero]);
+    module.call_operation(
+        entry,
+        annotate,
+        Operation::AnnotateHandle,
+        &[bound, described],
+    )
+}
+
+/// The body of a program whose thread `id` traces a ray from
+/// `(0.25 + 1.75 × id, 0.25, -1)` along `+z`, from 0 to 10, through the
+/// structure at `t0`, and stores at byte `id × 8` of the raw buffer at `u0`
+/// its query's committed status and distance; its entry function.
+fn tracing_body(module: &mut Module) -> Value {
+    let int = module.int(32);
+    let bit = module.int(1);
+    let byte = module.int(8);
+    let float = module.float();
+    let void = module.void();
+    let handle = module.handle_type();
+    let main = module.entry("main");
+    let entry = module.block();
+    let walk = module.block();
+    let done = module.block();
     let thread = module.operation(Operation::ThreadId, int, int, &[int]);
     let allocate = module.operation(Operation::AllocateRayQuery, void, int, &[int]);
     let trace = module.operation(
@@ -54,42 +81,12 @@ fn tracing_body(module: &mut Module) -> super::Value {
         &[handle, int, int, int, int, int, int, byte, int],
     );
     let zero = module.i32(0);
-    let no = module.bool(false);
-    let structure_range = {
-        let class = module.i8(0);
-        module.aggregate(binding, &[zero, zero, zero, class])
-    };
-    let output_range = {
-        let class = module.i8(1);
-        module.aggregate(binding, &[zero, zero, zero, class])
-    };
-    let bound = module.call_operation(
+    let structure = bound_at_zero(module, entry, 0, properties::ACCELERATION_STRUCTURE);
+    let output = bound_at_zero(
+        module,
         entry,
-        from_binding,
-        Operation::CreateHandleFromBinding,
-        &[structure_range, zero, no],
-    );
-    let structure_kind = module.i32(properties::ACCELERATION_STRUCTURE);
-    let structure_props = module.aggregate(props, &[structure_kind, zero]);
-    let structure = module.call_operation(
-        entry,
-        annotate,
-        Operation::AnnotateHandle,
-        &[bound, structure_props],
-    );
-    let bound = module.call_operation(
-        entry,
-        from_binding,
-        Operation::CreateHandleFromBinding,
-        &[output_range, zero, no],
-    );
-    let output_kind = module.i32(properties::RAW_BUFFER | properties::WRITABLE);
-    let output_props = module.aggregate(props, &[output_kind, zero]);
-    let output = module.call_operation(
-        entry,
-        annotate,
-        Operation::AnnotateHandle,
-        &[bound, output_props],
+        1,
+        properties::RAW_BUFFER | properties::WRITABLE,
     );
     let id = module.call_operation(entry, thread, Operation::ThreadId, &[zero]);
     let across = module.cast(entry, Cast::UiToFp, id, float);
