@@ -379,6 +379,19 @@ fn requests_wait_while_the_window_is_held() {
     unsafe { vm::free(at, 0, MEM_RELEASE) }.unwrap();
 }
 
+/// Memory for 40-bit addresses ending past 2^37 lies past the game's
+/// window, memory ending at it does not, and neither does memory asked for
+/// with a wider address field.
+#[test]
+fn memory_past_the_window() {
+    let window = 1_usize << 37;
+    let wider = 1_u64 << 12;
+    assert!(!virt::past_the_window(window - PAGE, PAGE, 0));
+    assert!(virt::past_the_window(window - PAGE, 2 * PAGE, 0));
+    assert!(virt::past_the_window(window << 1, PAGE, 0));
+    assert!(!virt::past_the_window(window << 1, PAGE, wider));
+}
+
 /// Case 8.4.6: a placeholder request that replaces a placeholder returns
 /// its base without asking Windows.
 #[test]
