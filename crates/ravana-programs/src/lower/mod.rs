@@ -75,6 +75,8 @@ mod joined;
 #[cfg(test)]
 mod joined_tests;
 mod lanes;
+#[cfg(test)]
+mod last_resort_tests;
 mod lds;
 #[cfg(test)]
 mod lds_tests;
@@ -149,7 +151,14 @@ use crate::prepare::Prepared;
 
 /// Every form the lowering names as one some lane may see differ from the
 /// console's, so a kept translation can name its forms again.
-pub const INEXACT: &[&str] = &[cross::MESH_FIRST_LANE, ballot::MESH_ALIKE_TEST];
+pub const INEXACT: &[&str] = &[
+    cross::MESH_FIRST_LANE,
+    ballot::MESH_ALIKE_TEST,
+    shuffle::FETCH_ELSEWHERE,
+    order::ATOMICS_AS_WRITES,
+    section::SECTION_LEFT,
+    flow::PARTED_SCC,
+];
 
 /// Why a program fails when a join it declared missing is found missing
 /// again.

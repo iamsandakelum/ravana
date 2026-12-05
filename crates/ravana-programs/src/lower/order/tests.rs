@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{lds_order, meeting_plan};
+use super::{Atomics, lds_order, meeting_plan};
 use crate::encode::{built, ds, int, sop1, sop2, sopp, vop1, vopc};
 use crate::front::ir::{Program, Site};
 use crate::hash::FastSet;
@@ -87,45 +87,79 @@ fn atomics_of_a_loop_take_fences() {
     assert!(lds_order(&program, &lanes.exits).looped.is_empty());
 }
 
+/// The words of a branch the lanes below 16 take, running `inside`, then a
+/// block every lane runs.
+fn skipping(inside: &[u32]) -> Vec<u32> {
+    [
+        &[
+            vopc("v_cmp_gt_u32", int(16), 0),
+            sop1("s_and_saveexec_b64", 22, VCC),
+            sopp("s_cbranch_execz", i16::try_from(inside.len()).unwrap()),
+        ][..],
+        inside,
+        &[
+            sop2("s_or_b64", EXEC, EXEC, 22),
+            vop1("v_mov_b32", 3, int(0)),
+            sopp("s_endpgm", 0),
+        ],
+    ]
+    .concat()
+}
+
+/// Whether every lane runs each block of `program`, whose lane form is
+/// `lanes`.
+fn every_lane_of(program: &Program, lanes: &LaneForm) -> Vec<bool> {
+    let regions = Regions::of(program, lanes, Variant::default()).unwrap();
+    (0..program.blocks.len())
+        .map(|block| regions.every_lane(block))
+        .collect()
+}
+
 /// A branch some lanes skip that only reads gets meetings around it, every
 /// access counted as without pair meetings: before the exit of the block
 /// branching into it and at the start of the block after; one that reads
 /// and writes cannot be planned.
 #[test]
 fn halves_meet_around_regions_that_only_read() {
-    let skipping = |inside: &[u32]| {
-        [
-            &[
-                vopc("v_cmp_gt_u32", int(16), 0),
-                sop1("s_and_saveexec_b64", 22, VCC),
-                sopp("s_cbranch_execz", i16::try_from(inside.len()).unwrap()),
-            ][..],
-            inside,
-            &[
-                sop2("s_or_b64", EXEC, EXEC, 22),
-                vop1("v_mov_b32", 3, int(0)),
-                sopp("s_endpgm", 0),
-            ],
-        ]
-        .concat()
-    };
     let read = ds("ds_read_b32", 2, 1, 0);
     let (program, lanes) = formed(&skipping(&read));
-    let every: Vec<bool> = {
-        let regions = Regions::of(&program, &lanes, Variant::default()).unwrap();
-        (0..program.blocks.len())
-            .map(|block| regions.every_lane(block))
-            .collect()
-    };
+    let every = every_lane_of(&program, &lanes);
     let counted = FastSet::default();
-    let plan = meeting_plan(&program, &lanes.exits, &every, &counted).unwrap();
+    let plan = meeting_plan(&program, &lanes.exits, &every, &counted, Atomics::Both).unwrap();
     assert_eq!(plan.exit, [true, false, false]);
     assert_eq!(plan.start, [false, false, true]);
     let both = [read, ds("ds_write_b32", 0, 1, 8)].concat();
     let (program, lanes) = formed(&skipping(&both));
-    let regions = Regions::of(&program, &lanes, Variant::default()).unwrap();
-    let every: Vec<bool> = (0..program.blocks.len())
-        .map(|block| regions.every_lane(block))
-        .collect();
-    assert_eq!(meeting_plan(&program, &lanes.exits, &every, &counted), None);
+    let every = every_lane_of(&program, &lanes);
+    assert_eq!(
+        meeting_plan(&program, &lanes.exits, &every, &counted, Atomics::Both),
+        None
+    );
+}
+
+/// A branch some lanes skip whose only LDS accesses are an atomic add and
+/// a plain write cannot be planned while the atomic counts as a read and a
+/// write; counted as a write alone, the halves meet around it as around a
+/// region that only writes. A plain read beside them leaves it unplanned
+/// either way.
+#[test]
+fn atomics_counted_as_writes_meet_around_their_region() {
+    let written = [ds("ds_add_u32", 0, 1, 0), ds("ds_write_b32", 0, 1, 8)].concat();
+    let (program, lanes) = formed(&skipping(&written));
+    let every = every_lane_of(&program, &lanes);
+    let counted = FastSet::default();
+    assert_eq!(
+        meeting_plan(&program, &lanes.exits, &every, &counted, Atomics::Both),
+        None
+    );
+    let plan = meeting_plan(&program, &lanes.exits, &every, &counted, Atomics::Writes).unwrap();
+    assert_eq!(plan.exit, [true, false, false]);
+    assert_eq!(plan.start, [false, false, true]);
+    let read = [written.as_slice(), &ds("ds_read_b32", 2, 1, 12)].concat();
+    let (program, lanes) = formed(&skipping(&read));
+    let every = every_lane_of(&program, &lanes);
+    assert_eq!(
+        meeting_plan(&program, &lanes.exits, &every, &counted, Atomics::Writes),
+        None
+    );
 }

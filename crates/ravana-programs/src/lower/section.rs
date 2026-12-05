@@ -18,7 +18,8 @@
 //! on their own where every lane of the console wave runs the section's
 //! block. A lane read after the section of a lane holding
 //! the whole reduction takes it. A compute program's section the run does
-//! not follow, in a block every lane runs, is lowered as it is.
+//! not follow, in a block every lane runs, is lowered as it is, but in the
+//! last resort, where its values without a shape are missing as elsewhere.
 
 use super::attempt::{Attempt, Form};
 use super::cross::keeps_old;
@@ -37,6 +38,13 @@ use crate::native::Stage;
 
 /// Why a value a section leaves no shape for is missing.
 pub(super) const UNFOLLOWED: &str = "a whole-wave section step the simulation does not follow";
+
+/// What a compute program's section the run does not follow, in a block
+/// every lane runs, gives in the last resort, where it is not lowered as it
+/// stands: its values without a shape are missing, and 0 where a later
+/// write keeps them in some lanes.
+pub(super) const SECTION_LEFT: &str =
+    "values of a whole-wave section the run does not follow, 0 where a later write keeps them";
 
 /// Why a mesh program's wave reduction other than a minimum or maximum,
 /// or its prefix, is refused.
@@ -1343,7 +1351,8 @@ impl Attempt<'_> {
     /// block of a lane a reduction left whole. Where some value leaving a
     /// compute program's section has no shape, but every lane of its console
     /// wave runs the block, the section is left to be lowered as it is, and
-    /// false given.
+    /// false given; in the last resort it is not, its values without a shape
+    /// missing as elsewhere, named inexact.
     ///
     /// # Errors
     ///
@@ -1378,7 +1387,10 @@ impl Attempt<'_> {
             && self.console_lanes
             && self.every_lane(block)
         {
-            return Ok(false);
+            if !self.modes.last_resort {
+                return Ok(false);
+            }
+            self.out.inexact.insert(SECTION_LEFT);
         }
         let mut made = Made::default();
         let at = Site { block, op: start };

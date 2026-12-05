@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 
 use super::attempt::Attempt;
 use super::lds::{SHARED_FENCE, WAIT};
-use super::order::{MeetingPlan, meeting_plan, orders};
+use super::order::{ATOMICS_AS_WRITES, Atomics, MeetingPlan, meeting_plan, orders};
 use super::scalar::field;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Atomic, Binary, Block, Predicate};
@@ -174,6 +174,12 @@ pub(super) struct Weighed<'a> {
     pub(super) unordered: &'a FastSet<Site>,
     /// Whether each console wave's halves meet on their own.
     pub(super) pairs: bool,
+    /// Whether the last resort's forms are taken: a region the halves
+    /// cannot meet around while its atomics count as reads is met around
+    /// with them counted as writes alone.
+    pub(super) last_resort: bool,
+    /// Whether a region ends where the lanes of its branch join again.
+    pub(super) bounded: bool,
 }
 
 /// The form a program in waves of 64 lanes takes on a host whose waves
@@ -196,6 +202,7 @@ pub(super) fn decide(
     let variant = Variant {
         group: false,
         pairs: weighed.pairs,
+        bounded: weighed.bounded,
     };
     let every: Option<Vec<bool>> = Regions::of(weighed.ir, weighed.lanes, variant).map(|regions| {
         (0..weighed.ir.blocks.len())
@@ -225,7 +232,22 @@ pub(super) fn decide(
             .collect();
         let outside = |site: &&Site| !every.get(site.block).copied().unwrap_or(false);
         if split && matter.iter().any(|site| outside(&site)) {
-            plan = meeting_plan(weighed.ir, &weighed.lanes.exits, every, weighed.unordered);
+            let planned = |atomics| {
+                meeting_plan(
+                    weighed.ir,
+                    &weighed.lanes.exits,
+                    every,
+                    weighed.unordered,
+                    atomics,
+                )
+            };
+            plan = planned(Atomics::Both);
+            if plan.is_none() && weighed.last_resort {
+                plan = planned(Atomics::Writes);
+                if plan.is_some() {
+                    out.inexact.insert(ATOMICS_AS_WRITES);
+                }
+            }
             if plan.is_none() {
                 needs.extend(matter.iter().filter(outside).map(|site| site.block));
                 return Ok(None);
@@ -583,6 +605,7 @@ impl Attempt<'_> {
         let variant = Variant {
             group: false,
             pairs: self.mesh_pairs.is_some(),
+            bounded: self.modes.bounded,
         };
         self.regions
             .get_or_init(|| Regions::of(ir, lanes, variant))
@@ -852,6 +875,7 @@ impl Attempt<'_> {
         let variant = Variant {
             group: self.modes.pairs,
             pairs: self.modes.pairs,
+            bounded: self.modes.bounded,
         };
         backward
             || Regions::of(self.ir, self.lanes, variant)

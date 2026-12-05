@@ -355,7 +355,7 @@ fn dpp_row_masks_pick_console_rows() {
 
 /// The words of a DS instruction `name` of data `data` at the address in
 /// `address`, its result in `destination`.
-fn shared(name: &str, destination: u32, address: u32, data: u32) -> [u32; 2] {
+pub(super) fn shared(name: &str, destination: u32, address: u32, data: u32) -> [u32; 2] {
     let [first, _] = ds(name, 0, 0, 0);
     [first, address | (data << 8) | (destination << 24)]
 }

@@ -967,6 +967,8 @@ fn waves(
             shares,
             unordered: &order.unordered,
             pairs: input.modes.pairs,
+            last_resort: input.modes.last_resort,
+            bounded: input.modes.bounded,
         };
         halves = decide(out, &weighed, needs)?;
         if halves.is_some() {
