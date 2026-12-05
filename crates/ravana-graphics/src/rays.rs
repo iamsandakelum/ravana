@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_DESC_0,
     D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
     D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-    D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, D3D12_RAYTRACING_TIER_1_0, ID3D12Device5,
+    D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, D3D12_RAYTRACING_TIER, D3D12_RAYTRACING_TIER_1_0,
+    D3D12_RAYTRACING_TIER_1_1, ID3D12Device5,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN,
@@ -109,19 +110,33 @@ pub const fn aligned(size: u64) -> u64 {
     size.div_ceil(ALIGNMENT) * ALIGNMENT
 }
 
-/// The host device as DXR's, when it answers tier 1.0 or more; found
-/// once.
-fn dxr() -> Option<&'static ID3D12Device5> {
-    static DXR: OnceLock<Option<ID3D12Device5>> = OnceLock::new();
+/// The host device as DXR's and the tier it answers, when it answers tier
+/// 1.0 or more; found once.
+fn answered() -> Option<&'static (ID3D12Device5, D3D12_RAYTRACING_TIER)> {
+    static DXR: OnceLock<Option<(ID3D12Device5, D3D12_RAYTRACING_TIER)>> = OnceLock::new();
     DXR.get_or_init(|| {
         let device = host::host()?.device().cast::<ID3D12Device5>().ok()?;
         let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
         let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>()).ok()?;
         let pointer = (&raw mut data).cast::<c_void>();
         unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, pointer, size) }.ok()?;
-        (data.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_0.0).then_some(device)
+        (data.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_0.0)
+            .then_some((device, data.RaytracingTier))
     })
     .as_ref()
+}
+
+/// The host device as DXR's, when it answers tier 1.0 or more.
+fn dxr() -> Option<&'static ID3D12Device5> {
+    answered().map(|(device, _)| device)
+}
+
+/// The host device as DXR's when it answers tier 1.1 or more, which
+/// builds the title's structures on the host and traces its rays there.
+pub fn dxr_1_1() -> Option<&'static ID3D12Device5> {
+    answered()
+        .filter(|(_, tier)| tier.0 >= D3D12_RAYTRACING_TIER_1_1.0)
+        .map(|(device, _)| device)
 }
 
 /// `geometry` as the host builds it, with 32-bit float positions and

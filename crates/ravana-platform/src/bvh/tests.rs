@@ -1,13 +1,14 @@
 use std::ptr::{null, null_mut};
 
 use ravana_graphics::rays::{Geometry as Held, Holds, Shape};
+use ravana_graphics::structures::{Inputs as Read, Refusal};
 
 use super::layout::{
     ARRAY, Batched, Build, Geometry, Inputs, Postbuild, Prebuild, TOP_LEVEL, TRIANGLES, Triangles,
 };
 use super::{
     S_OK, answers, build, build_batched, check_build, check_result, construct, copy, destruct,
-    exports, prebuild, rehydrate, rehydrate_from, rehydrate_now,
+    exports, jobs, prebuild, rehydrate, rehydrate_from, rehydrate_now,
 };
 
 /// The address of `value`, as the game's descriptions hold addresses.
@@ -150,24 +151,27 @@ fn single_builds_answer_at_once() {
     assert_eq!(unsafe { (&raw const slot).read_volatile() }, 11_264);
 }
 
-/// Case 15 of spec 15: both rehydrates, the processor's and the checks
-/// succeed and record nothing, and a copy does nothing, with null lists.
+/// Case 15 of spec 15: without host structures, both rehydrates, the
+/// processor's and the checks succeed and record nothing, and a copy does
+/// nothing, with null lists.
 #[test]
 fn rehydrates_and_copies_do_nothing() {
     let described = Build::default();
     let source = 0_u64;
     assert_eq!(
-        rehydrate_from(
-            null_mut(),
-            null_mut(),
-            1,
-            &raw const described,
-            &raw const source
-        ),
+        unsafe {
+            rehydrate_from(
+                null_mut(),
+                null_mut(),
+                1,
+                &raw const described,
+                &raw const source,
+            )
+        },
         S_OK
     );
     assert_eq!(
-        rehydrate(null_mut(), null_mut(), 1, &raw const described),
+        unsafe { rehydrate(null_mut(), null_mut(), 1, &raw const described) },
         S_OK
     );
     assert_eq!(
@@ -253,4 +257,115 @@ fn twelve_exports() {
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), 12);
+}
+
+/// A bottom level's job reads its triangles at the call, each transform's
+/// 48 bytes with them, the stride's low 15 bits and the corner swap of
+/// bit 15 apart; a build's span is the size told for its shape, a
+/// rehydrate's the least a structure takes.
+#[test]
+fn jobs_read_triangles() {
+    let transform: [u8; 48] = std::array::from_fn(|index| u8::try_from(index).unwrap());
+    let mut first = triangles(36, 20);
+    first.triangles.transform = address(transform.as_ptr());
+    first.triangles.vertex_format = 6;
+    first.triangles.stride = 0x800C;
+    first.triangles.vertex_buffer = 0x5000;
+    first.triangles.index_buffer = 0x6000;
+    let second = triangles(0, 9);
+    let geometries = [first, second];
+    let build = Build {
+        destination: 0x9000_0000,
+        inputs: Inputs {
+            kind: 1,
+            flags: 0x21,
+            count: 2,
+            layout: ARRAY,
+            descriptions: address(geometries.as_ptr()),
+        },
+        source: 0x9000_0000,
+        scratch: 0,
+    };
+    let job = unsafe { jobs::job(&build, false) };
+    assert_eq!(job.destination, 0x9000_0000);
+    assert_eq!(job.flags, 0x21);
+    assert_eq!(job.source, 0x9000_0000);
+    assert_eq!(
+        job.span,
+        answers::told(&unsafe { answers::shape(&build.inputs) })
+    );
+    let Ok(Read::Bottom(read)) = job.inputs else {
+        panic!("{:?}", job.inputs);
+    };
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0].transform, Some(transform));
+    assert_eq!((read[0].stride, read[0].swap), (12, true));
+    assert_eq!(
+        (read[0].index_format, read[0].indices, read[0].vertices),
+        (42, 36, 20)
+    );
+    assert_eq!(
+        (read[0].vertex_buffer, read[0].index_buffer),
+        (0x5000, 0x6000)
+    );
+    assert_eq!(
+        (read[1].transform, read[1].swap, read[1].index_format),
+        (None, false, 0)
+    );
+    assert_eq!(unsafe { jobs::job(&build, true) }.span, 256);
+}
+
+/// Boxes, and a null place among pointers to geometries, are refused;
+/// a top level reads its instances, laid out one after another or as
+/// pointers to them, and an empty one none.
+#[test]
+fn jobs_refuse_boxes_and_read_instances() {
+    let boxes = Geometry {
+        kind: 1,
+        ..Geometry::default()
+    };
+    let bottom = |layout, descriptions| Inputs {
+        kind: 1,
+        flags: 0,
+        count: 1,
+        layout,
+        descriptions,
+    };
+    assert_eq!(
+        jobs::read(&bottom(ARRAY, address(&raw const boxes))),
+        Err(Refusal::Boxes)
+    );
+    let pointers = [0_u64];
+    assert_eq!(
+        jobs::read(&bottom(1, address(pointers.as_ptr()))),
+        Err(Refusal::Unreadable)
+    );
+    let instances: [[u8; 64]; 2] = [[7; 64], [9; 64]];
+    let top = Inputs {
+        kind: TOP_LEVEL,
+        flags: 0,
+        count: 2,
+        layout: ARRAY,
+        descriptions: address(instances.as_ptr()),
+    };
+    assert_eq!(jobs::read(&top), Ok(Read::Top(instances.to_vec())));
+    let pointed = [
+        address(&raw const instances[1]),
+        address(&raw const instances[0]),
+    ];
+    let by_pointer = Inputs {
+        layout: 1,
+        descriptions: address(pointed.as_ptr()),
+        ..top
+    };
+    assert_eq!(
+        jobs::read(&by_pointer),
+        Ok(Read::Top(vec![instances[1], instances[0]]))
+    );
+    let empty = Inputs {
+        count: 0,
+        descriptions: 0,
+        ..top
+    };
+    assert_eq!(jobs::read(&empty), Ok(Read::Top(Vec::new())));
 }

@@ -33,6 +33,7 @@ pub mod rays;
 pub mod removal;
 pub mod residency;
 pub mod resource;
+pub mod structures;
 pub mod upscale;
 pub mod video;
 pub mod views;

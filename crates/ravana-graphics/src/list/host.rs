@@ -232,6 +232,9 @@ pub struct HostList {
     uploads: Vec<Upload>,
     /// The PC descriptor heaps its commands bind, kept while it may run.
     kept: Vec<Arc<PcHeap>>,
+    /// What else its commands read or write, kept while it may run: the
+    /// ranges of ray-tracing structures it builds, copies or reads.
+    alive: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     /// Pooled buffers its commands read, each with the call that takes it
     /// back at the list's next reset.
     pooled: Vec<(memory::factory::Buffer, fn(memory::factory::Buffer))>,
@@ -377,6 +380,7 @@ impl HostList {
             declaring: HashSet::new(),
             uploads: Vec::new(),
             kept: Vec::new(),
+            alive: Vec::new(),
             pooled: Vec::new(),
             fills: FillUses::default(),
             twins: Vec::new(),
@@ -1000,6 +1004,13 @@ impl HostList {
         self.held.push(buffer);
     }
 
+    /// Keeps `kept`, which a recorded command reads or writes, until the
+    /// list is next reset or let go, when its commands have run.
+    pub fn keep_alive(&mut self, kept: Arc<dyn std::any::Any + Send + Sync>) {
+        self.worked = true;
+        self.alive.push(kept);
+    }
+
     /// Whether anything that does work was recorded since it was opened.
     pub fn worked(&self) -> bool {
         self.worked
@@ -1074,6 +1085,7 @@ impl HostList {
             && self.declared.is_empty()
             && self.uploads.is_empty()
             && self.kept.is_empty()
+            && self.alive.is_empty()
             && self.pooled.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         crate::draw::trail::forget(self.number);
@@ -1088,6 +1100,7 @@ impl HostList {
         self.declaring.clear();
         self.uploads.clear();
         self.kept.clear();
+        self.alive.clear();
         self.fills = FillUses::default();
         self.twins.clear();
         self.one_views.clear();

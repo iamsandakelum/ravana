@@ -1,0 +1,934 @@
+//! Host ray-tracing structures in place of the console builder's, spec 15
+//! 3.3, with `RAVANA_HOST_STRUCTURES=1` on a card that answers DXR 1.1
+//! and ray tracing not set off; otherwise nothing here runs. A build the
+//! title asks of the builder, read at its call, is recorded at that place
+//! of the title's list as host DXR work: a bottom level from its triangles,
+//! its vertices and indices read through their copies on the card and each
+//! transform as the title's bytes at the call; a top level from its
+//! instances as the title wrote them, each bottom level named by its title
+//! address given as the host structure built there, or with no structure
+//! and a mask of 0 where none was. Bottom levels are recorded before top
+//! levels, a wait for every unordered access before and after each. An
+//! update of a structure built for updates updates it, in place when the
+//! title updates in place; any other is a full build, as a rehydrate is,
+//! from its descriptions. A copy clones the source's structure, for a
+//! compaction too. A build's scratch is Ravana's own.
+//!
+//! A structure lies in Ravana's own memory, in the book of
+//! structures under the title address it was built at, with the bytes the
+//! title gave it there: a structure built over part of another's ends the
+//! other, as the title's memory there was given again; one built there
+//! again reuses its range when it fits. A list keeps every range it builds,
+//! copies or reads, and a top level those of the bottom levels it names,
+//! so no range is used again while anything may still read it.
+//!
+//! Geometries of boxes, in the console's packed index format or of its
+//! quantised positions are not built yet: their structure is not, counted.
+
+mod slabs;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ravana_core::graphics::RayTracing;
+use ravana_core::switches::{Flag, Rule};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0, D3D12_ELEMENTS_LAYOUT_ARRAY,
+    D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, D3D12_RAYTRACING_GEOMETRY_DESC,
+    D3D12_RAYTRACING_GEOMETRY_DESC_0, D3D12_RAYTRACING_GEOMETRY_FLAGS,
+    D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+    ID3D12Device5, ID3D12GraphicsCommandList4,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
+
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::list::object::List;
+use crate::memory::factory::{self, Buffer};
+use crate::object::Object;
+use slabs::Range;
+
+/// Whether the title's structures are built on the host:
+/// `RAVANA_HOST_STRUCTURES=1`.
+static STRUCTURES: Flag = Flag::new("RAVANA_HOST_STRUCTURES", Rule::OnlyIfOne);
+
+/// The update flag of a build, the console's and the host's.
+const UPDATE: u32 = 0x20;
+
+/// The build flag that lets a structure take updates.
+const ALLOW_UPDATE: u32 = 0x1;
+
+/// The console's packed index format, which the host does not take.
+const PACKED_INDICES: u32 = 53;
+
+/// The console's quantised position format, which the host does not take.
+const QUANTISED_POSITIONS: u32 = 16;
+
+/// The bytes the upload memory gives a transform or an instance.
+const PIECE: u64 = 64;
+
+/// The instance flags the host knows: culling off, counter-clockwise
+/// fronts, opaque, not opaque.
+const INSTANCE_FLAGS: u8 = 0x0F;
+
+/// What a list keeps alive.
+type Kept = Arc<dyn std::any::Any + Send + Sync>;
+
+/// A bottom level's triangles as the title describes them, read at the
+/// call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Triangles {
+    /// The geometry flags.
+    pub flags: u32,
+    /// The 3x4 transform's bytes at the call; none for none.
+    pub transform: Option<[u8; 48]>,
+    /// The index format, 0 for no index buffer.
+    pub index_format: u32,
+    /// The vertex format.
+    pub vertex_format: u32,
+    /// The indices.
+    pub indices: u32,
+    /// The vertices.
+    pub vertices: u32,
+    /// The index buffer's title address.
+    pub index_buffer: u64,
+    /// The vertex buffer's title address.
+    pub vertex_buffer: u64,
+    /// The bytes from one vertex to the next.
+    pub stride: u64,
+    /// Whether corners 0 and 2 of a packed index buffer's triangles swap.
+    pub swap: bool,
+}
+
+/// What a structure is built from, read at the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inputs {
+    /// A bottom level's triangles.
+    Bottom(Vec<Triangles>),
+    /// A top level's instances, 64 bytes each as the title wrote them.
+    Top(Vec<[u8; 64]>),
+}
+
+/// Why a structure was not built on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// A geometry of boxes.
+    Boxes,
+    /// A place of the geometries with none, or a bottom level of none.
+    Empty,
+    /// Descriptions the title's memory did not give.
+    Unreadable,
+    /// Indices in the console's packed format.
+    PackedIndices,
+    /// Positions in the console's quantised format.
+    QuantisedPositions,
+    /// An index or vertex format the host does not build from.
+    Format,
+    /// Vertices or indices with no copy on the card holding them whole.
+    NoCopy,
+    /// Vertices, a stride or indices not on the bytes the host asks.
+    Alignment,
+    /// A copy whose source has no host structure.
+    NoSource,
+    /// No room left for structures.
+    NoRoom,
+    /// No upload or scratch memory.
+    NoMemory,
+}
+
+/// Every refusal, in the order [`REFUSED`] counts them.
+const REFUSALS: [Refusal; 11] = [
+    Refusal::Boxes,
+    Refusal::Empty,
+    Refusal::Unreadable,
+    Refusal::PackedIndices,
+    Refusal::QuantisedPositions,
+    Refusal::Format,
+    Refusal::NoCopy,
+    Refusal::Alignment,
+    Refusal::NoSource,
+    Refusal::NoRoom,
+    Refusal::NoMemory,
+];
+
+/// A build the title asked for, read at the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    /// The title address it is built at.
+    pub destination: u64,
+    /// The bytes the title gave it there.
+    pub span: u64,
+    /// The console's build flags.
+    pub flags: u32,
+    /// The structure an update starts from.
+    pub source: u64,
+    /// What it is built from, or why it is not built.
+    pub inputs: Result<Inputs, Refusal>,
+}
+
+/// A host structure, under the title address it was built at.
+#[derive(Debug)]
+struct Structure {
+    /// Whether it is a top level.
+    top: bool,
+    /// The host build flags it was built with, the update flag left out.
+    flags: u32,
+    /// The bytes the title gave it.
+    span: u64,
+    /// Where it lies.
+    range: Arc<Range>,
+    /// A top level's bottom levels, which it names.
+    holds: Arc<Vec<Arc<Range>>>,
+}
+
+/// The host structures by the title address they were built at.
+static BOOK: Mutex<BTreeMap<u64, Structure>> = Mutex::new(BTreeMap::new());
+
+/// Builds, updates, rehydrates, copies, instances naming no host
+/// structure, and calls on no list of Ravana's, since the start.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Where [`COUNTS`] counts builds.
+const BUILDS: usize = 0;
+
+/// Where it counts updates.
+const UPDATES: usize = 1;
+
+/// Where it counts rehydrates.
+const REHYDRATES: usize = 2;
+
+/// Where it counts copies.
+const COPIES: usize = 3;
+
+/// Where it counts instances naming no host structure.
+const NAMELESS: usize = 4;
+
+/// Where it counts calls on no list of Ravana's.
+const NO_LIST: usize = 5;
+
+/// Structures not built since the start, in [`REFUSALS`]' order.
+static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Whether the structures' line was given to the meter.
+static TELLING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's structures are built on the host: asked with
+/// `RAVANA_HOST_STRUCTURES=1`, ray tracing not set off, and a card that
+/// answers DXR 1.1.
+pub fn on() -> bool {
+    STRUCTURES.on()
+        && crate::effective::asked().0 != RayTracing::Off
+        && crate::rays::dxr_1_1().is_some()
+}
+
+/// Records `jobs` at this place of the title's `list`, rehydrates when
+/// `rehydrate`; nothing without host structures, and nothing but a count
+/// on a list that is not Ravana's or has no PC list.
+pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
+    if jobs.is_empty() || !on() {
+        return;
+    }
+    if !TELLING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    at_place(list, move |host, current| {
+        record_jobs(host, current, &jobs, rehydrate);
+    });
+}
+
+/// Records at this place of the title's `list` a copy of the structure at
+/// title address `from` to `to`, a clone; nothing without host
+/// structures.
+pub fn copy(list: usize, to: u64, from: u64) {
+    if to == 0 || from == 0 || to == from || !on() {
+        return;
+    }
+    at_place(list, move |host, current| {
+        record_copy(host, current, to, from);
+    });
+}
+
+/// The host structure built at title address `address`: its card address
+/// and whether it is a top level; none where none was.
+pub fn at(address: u64) -> Option<(u64, bool)> {
+    BOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&address)
+        .map(|structure| (structure.range.gpu(), structure.top))
+}
+
+/// Whether the address `list` is a list object of Ravana's.
+fn is_list(list: usize) -> bool {
+    let mut first = [0_u8; 8];
+    if list == 0 || !ravana_sys::safe::read(list, &mut first) {
+        return false;
+    }
+    let table = usize::try_from(u64::from_le_bytes(first)).unwrap_or(0);
+    [false, true]
+        .into_iter()
+        .any(|newer| crate::list::methods::list_table(newer).0.as_ptr().addr() == table)
+}
+
+/// Runs `work` on the PC list the title's `list` records into, at this
+/// place of it: at once, or with `RAVANA_THIN` written down behind the
+/// list's calls before it, as one of them; counted and not run on a list
+/// that is not Ravana's or has no PC list.
+fn at_place(list: usize, work: impl FnOnce(&Host, &mut HostList) + Send + 'static) {
+    if crate::host::made().is_none() || !is_list(list) {
+        COUNTS[NO_LIST].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let object = std::ptr::with_exposed_provenance_mut::<c_void>(list);
+    let placed = move |this: *mut c_void| unsafe { recorded_at(this, work) };
+    unsafe { crate::list::thin::write(object, placed) };
+}
+
+/// [`at_place`]'s work on the list at `this`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn recorded_at(this: *mut c_void, work: impl FnOnce(&Host, &mut HostList)) {
+    let Some(host) = crate::host::made() else {
+        return;
+    };
+    let title = unsafe { Object::<List>::state(this) };
+    let mut fields = title.lock();
+    let Some(current) = fields.host.as_mut() else {
+        COUNTS[NO_LIST].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    current.title_call();
+    work(host, current);
+}
+
+/// A job made ready to record.
+#[derive(Default)]
+struct Ready {
+    /// A bottom level's geometries as the host builds them.
+    geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    /// The geometries with a transform, by place, with its bytes.
+    transforms: Vec<(usize, [u8; 48])>,
+    /// A top level's instances as the host reads them.
+    instances: Vec<[u8; 64]>,
+    /// The card address of a top level's instances.
+    instances_at: u64,
+    /// A top level's bottom levels, which its instances name.
+    holds: Vec<Arc<Range>>,
+}
+
+impl Ready {
+    /// The bytes of upload memory it takes.
+    fn upload_bytes(&self) -> u64 {
+        u64::try_from(self.transforms.len() + self.instances.len()).unwrap_or(u64::MAX) * PIECE
+    }
+
+    /// Writes its transforms and instances into `upload` from `at`, where
+    /// its geometries and instances then read them; the bytes after them.
+    fn upload(&mut self, upload: &Buffer, mut at: u64) -> u64 {
+        for (place, bytes) in &self.transforms {
+            write(upload, at, bytes);
+            if let Some(geometry) = self.geometries.get_mut(*place) {
+                geometry.Anonymous.Triangles.Transform3x4 = upload.gpu + at;
+            }
+            at += PIECE;
+        }
+        self.instances_at = upload.gpu + at;
+        for instance in &self.instances {
+            write(upload, at, instance);
+            at += PIECE;
+        }
+        at
+    }
+}
+
+/// Writes `bytes` into the upload buffer `upload` at `at`, which it holds.
+fn write(upload: &Buffer, at: u64, bytes: &[u8]) {
+    let Ok(offset) = usize::try_from(at) else {
+        return;
+    };
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu + offset);
+    unsafe { into.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+}
+
+/// Records `jobs` on `list` of `host`, rehydrates when `rehydrate`: the
+/// bottom levels, then the top levels, which may name them.
+fn record_jobs(host: &Host, list: &mut HostList, jobs: &[Job], rehydrate: bool) {
+    let top = |job: &&Job| matches!(job.inputs, Ok(Inputs::Top(_)));
+    let bottoms: Vec<&Job> = jobs.iter().filter(|job| !top(job)).collect();
+    let tops: Vec<&Job> = jobs.iter().filter(top).collect();
+    for level in [bottoms, tops] {
+        if !level.is_empty() {
+            record_level(host, list, &level, rehydrate);
+        }
+    }
+}
+
+/// Records `jobs`, all of one level, on `list` of `host`, rehydrates when
+/// `rehydrate`.
+fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool) {
+    let (Some(device), Some(newest)) = (crate::rays::dxr_1_1(), list.newest().cloned()) else {
+        return;
+    };
+    let mut ready: Vec<(&Job, Ready)> = Vec::new();
+    for job in jobs {
+        let made = job
+            .inputs
+            .as_ref()
+            .map_err(|why| *why)
+            .and_then(|inputs| prepared(host, list, inputs));
+        match made {
+            Ok(made) => ready.push((*job, made)),
+            Err(why) => refuse(job.destination, why),
+        }
+    }
+    let upload = uploaded(host, &mut ready);
+    let placed: Vec<Placed> = ready
+        .iter()
+        .filter_map(|(job, made)| placed(host, device, job, made, rehydrate))
+        .collect();
+    let scratch_bytes: u64 = placed.iter().map(|one| one.scratch).sum();
+    let scratch = (scratch_bytes > 0)
+        .then(|| slabs::scratch(host, scratch_bytes))
+        .flatten();
+    let Some(scratch) = scratch else {
+        for one in &placed {
+            refuse(one.destination, Refusal::NoMemory);
+        }
+        return;
+    };
+    let list4: &ID3D12GraphicsCommandList4 = &newest;
+    let wait = [crate::list::barrier::every_access()];
+    unsafe { list4.ResourceBarrier(&wait) };
+    let mut at = 0;
+    for one in &placed {
+        let description = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: one.range.gpu(),
+            Inputs: one.inputs,
+            SourceAccelerationStructureData: one.from.as_ref().map_or(0, |from| from.gpu()),
+            ScratchAccelerationStructureData: scratch.gpu + at,
+        };
+        unsafe { list4.BuildRaytracingAccelerationStructure(&raw const description, None) };
+        at += one.scratch;
+    }
+    unsafe { list4.ResourceBarrier(&wait) };
+    drop(ready);
+    list.hold_until_reset(scratch, slabs::scratch_back);
+    if let Some(upload) = upload {
+        list.hold_pooled(upload);
+    }
+    let counted = if rehydrate { REHYDRATES } else { BUILDS };
+    for one in placed {
+        let kind = if one.from.is_some() { UPDATES } else { counted };
+        COUNTS[kind].fetch_add(1, Ordering::Relaxed);
+        list.keep_alive(Arc::clone(&one.range) as Kept);
+        list.keep_alive(Arc::clone(&one.holds) as Kept);
+        if let Some(from) = &one.from {
+            list.keep_alive(Arc::clone(from) as Kept);
+        }
+        put(one.destination, one.structure());
+    }
+}
+
+/// The upload memory of `ready`'s transforms and instances on `host`,
+/// written, each job's geometries and instances reading theirs from it;
+/// none when none is taken, or with the jobs that take some refused when
+/// none could be had.
+fn uploaded(host: &Host, ready: &mut Vec<(&Job, Ready)>) -> Option<Buffer> {
+    let bytes: u64 = ready.iter().map(|(_, made)| made.upload_bytes()).sum();
+    if bytes == 0 {
+        return None;
+    }
+    let Some(upload) = factory::upload(host, bytes) else {
+        ready.retain(|(job, made)| {
+            let kept = made.upload_bytes() == 0;
+            if !kept {
+                refuse(job.destination, Refusal::NoMemory);
+            }
+            kept
+        });
+        return None;
+    };
+    let mut at = 0;
+    for (_, made) in ready.iter_mut() {
+        at = made.upload(&upload, at);
+    }
+    Some(upload)
+}
+
+/// A build placed: its range, inputs and scratch.
+struct Placed {
+    /// The title address it is built at.
+    destination: u64,
+    /// Whether it is a top level.
+    top: bool,
+    /// The host build flags, the update flag left out.
+    flags: u32,
+    /// The bytes the title gave it.
+    span: u64,
+    /// Where it is built.
+    range: Arc<Range>,
+    /// The structure it updates; none for a full build.
+    from: Option<Arc<Range>>,
+    /// Its host inputs, which point into its [`Ready`].
+    inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    /// The bytes of scratch it takes, on 256.
+    scratch: u64,
+    /// A top level's bottom levels.
+    holds: Arc<Vec<Arc<Range>>>,
+}
+
+impl Placed {
+    /// The book's record of it once built.
+    fn structure(&self) -> Structure {
+        Structure {
+            top: self.top,
+            flags: self.flags,
+            span: self.span,
+            range: Arc::clone(&self.range),
+            holds: Arc::clone(&self.holds),
+        }
+    }
+}
+
+/// `job`, made ready as `made`, placed on `device` of `host`: an update of
+/// the structure standing at its source where it was built for updates
+/// with the same flags, in place when its destination is its source, else
+/// a full build; its range the one standing at its destination when that
+/// fits, else a new one. None, refused, without room.
+fn placed(
+    host: &Host,
+    device: &ID3D12Device5,
+    job: &Job,
+    made: &Ready,
+    rehydrate: bool,
+) -> Option<Placed> {
+    let top = matches!(job.inputs, Ok(Inputs::Top(_)));
+    let flags = crate::rays::host_flags(job.flags) & !UPDATE;
+    let count = if top {
+        made.instances.len()
+    } else {
+        made.geometries.len()
+    };
+    let mut inputs = inputs_of(top, flags, u32::try_from(count).ok()?, made);
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    unsafe {
+        device.GetRaytracingAccelerationStructurePrebuildInfo(&raw const inputs, &raw mut info);
+    };
+    let standing = (!rehydrate && job.flags & UPDATE != 0)
+        .then(|| updatable(job.source, top, flags))
+        .flatten();
+    let (range, from, scratch) = match standing {
+        Some(source) => {
+            inputs.Flags =
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((flags | UPDATE).cast_signed());
+            let range = if job.source == job.destination {
+                Arc::clone(&source)
+            } else {
+                room(host, job.destination, source.len())?
+            };
+            (range, Some(source), info.UpdateScratchDataSizeInBytes)
+        }
+        None => (
+            room(host, job.destination, info.ResultDataMaxSizeInBytes)?,
+            None,
+            info.ScratchDataSizeInBytes,
+        ),
+    };
+    Some(Placed {
+        destination: job.destination,
+        top,
+        flags,
+        span: job.span,
+        range,
+        from,
+        inputs,
+        scratch: scratch.max(1).div_ceil(slabs::ALIGNMENT) * slabs::ALIGNMENT,
+        holds: Arc::new(made.holds.clone()),
+    })
+}
+
+/// The host inputs of a structure of `count` items, a top level's
+/// instances or a bottom level's geometries as `made` holds them, with the
+/// host's build `flags`.
+fn inputs_of(
+    top: bool,
+    flags: u32,
+    count: u32,
+    made: &Ready,
+) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    let (kind, items) = if top {
+        (
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                InstanceDescs: if count == 0 { 0 } else { made.instances_at },
+            },
+        )
+    } else {
+        (
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                pGeometryDescs: made.geometries.as_ptr(),
+            },
+        )
+    };
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: kind,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags.cast_signed()),
+        NumDescs: count,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: items,
+    }
+}
+
+/// `inputs` made ready on `list` of `host`: a bottom level's geometries
+/// as the host builds them, or a top level's instances with the host
+/// structures they name.
+fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, Refusal> {
+    let mut made = Ready::default();
+    match inputs {
+        Inputs::Bottom(geometries) => {
+            if geometries.is_empty() {
+                return Err(Refusal::Empty);
+            }
+            for (place, triangles) in geometries.iter().enumerate() {
+                made.geometries.push(geometry(host, list, triangles)?);
+                if let Some(bytes) = triangles.transform {
+                    made.transforms.push((place, bytes));
+                }
+            }
+        }
+        Inputs::Top(instances) => {
+            let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut named = HashSet::new();
+            let mut nameless = 0_u64;
+            for instance in instances {
+                let structure = book
+                    .get(&bottom_of(instance))
+                    .filter(|structure| !structure.top);
+                let mut host_instance = *instance;
+                rewrite(
+                    &mut host_instance,
+                    structure.map(|structure| structure.range.gpu()),
+                );
+                match structure {
+                    Some(structure) if named.insert(structure.range.gpu()) => {
+                        made.holds.push(Arc::clone(&structure.range));
+                    }
+                    Some(_) => {}
+                    None => nameless += 1,
+                }
+                made.instances.push(host_instance);
+            }
+            drop(book);
+            COUNTS[NAMELESS].fetch_add(nameless, Ordering::Relaxed);
+        }
+    }
+    Ok(made)
+}
+
+/// The title address of the bottom level an instance names, in its last
+/// eight bytes.
+pub fn bottom_of(instance: &[u8; 64]) -> u64 {
+    let mut word = [0_u8; 8];
+    word.copy_from_slice(&instance[56..]);
+    u64::from_le_bytes(word)
+}
+
+/// Gives `instance` the card address of the host structure it names,
+/// `named`, or, for none, no structure and a mask of 0, so nothing hits it;
+/// of its flags only the host's four stay, as the title may set bits the
+/// host has no flag for.
+pub fn rewrite(instance: &mut [u8; 64], named: Option<u64>) {
+    if named.is_none() {
+        instance[51] = 0;
+    }
+    instance[55] &= INSTANCE_FLAGS;
+    instance[56..].copy_from_slice(&named.unwrap_or(0).to_le_bytes());
+}
+
+/// The host index format of the console's `format` and the bytes of an
+/// index of it: none, 16 or 32 bits; none for another.
+pub const fn index_format(format: u32) -> Option<(DXGI_FORMAT, u64)> {
+    match format {
+        0 => Some((DXGI_FORMAT_UNKNOWN, 0)),
+        57 => Some((DXGI_FORMAT(57), 2)),
+        42 => Some((DXGI_FORMAT(42), 4)),
+        _ => None,
+    }
+}
+
+/// The bytes of a component of a vertex of `format` and of the vertex, of
+/// the formats DXR 1.1 builds from; none for another.
+pub const fn vertex_format(format: u32) -> Option<(u64, u64)> {
+    match format {
+        6 => Some((4, 12)),
+        24 => Some((4, 4)),
+        10 | 11 | 13 => Some((2, 8)),
+        34 | 35 | 37 => Some((2, 4)),
+        28 | 31 => Some((1, 4)),
+        49 | 51 => Some((1, 2)),
+        _ => None,
+    }
+}
+
+/// The host's description of `triangles`, its vertices and indices read
+/// through their copies on the card on `list` of `host`, asked to be
+/// brought up to date at submission; its transform is set once the upload
+/// memory is cut.
+fn geometry(
+    host: &Host,
+    list: &mut HostList,
+    triangles: &Triangles,
+) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Refusal> {
+    let (index_format, index_bytes, component, vertex_bytes) = formats(triangles)?;
+    let indices = if index_bytes == 0 {
+        0
+    } else {
+        triangles.indices / 3 * 3
+    };
+    let vertices = if index_bytes != 0 && indices == 0 {
+        0
+    } else {
+        triangles.vertices
+    };
+    if index_bytes != 0 && indices > 0 && vertices == 0 {
+        return Err(Refusal::Format);
+    }
+    if vertices > 0 && !triangles.stride.is_multiple_of(component) {
+        return Err(Refusal::Alignment);
+    }
+    let vertex_gpu = if vertices == 0 {
+        0
+    } else {
+        let len = u64::from(vertices - 1) * triangles.stride + vertex_bytes;
+        found(host, list, triangles.vertex_buffer, len, component)?
+    };
+    let index_gpu = if indices == 0 {
+        0
+    } else {
+        let len = u64::from(indices) * index_bytes;
+        found(host, list, triangles.index_buffer, len, index_bytes)?
+    };
+    Ok(D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS((triangles.flags & 3).cast_signed()),
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: if indices == 0 {
+                    DXGI_FORMAT_UNKNOWN
+                } else {
+                    index_format
+                },
+                VertexFormat: DXGI_FORMAT(triangles.vertex_format.cast_signed()),
+                IndexCount: indices,
+                VertexCount: vertices,
+                IndexBuffer: index_gpu,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: vertex_gpu,
+                    StrideInBytes: triangles.stride,
+                },
+            },
+        },
+    })
+}
+
+/// The host index format of `triangles` and its bytes, and the bytes of a
+/// component of its vertices and of a vertex; refused for the console's
+/// packed indices and quantised positions and for formats the host does
+/// not build from.
+fn formats(triangles: &Triangles) -> Result<(DXGI_FORMAT, u64, u64, u64), Refusal> {
+    if triangles.index_format == PACKED_INDICES {
+        return Err(Refusal::PackedIndices);
+    }
+    if triangles.vertex_format == QUANTISED_POSITIONS {
+        return Err(Refusal::QuantisedPositions);
+    }
+    let (index, index_bytes) = index_format(triangles.index_format).ok_or(Refusal::Format)?;
+    let (component, vertex_bytes) =
+        vertex_format(triangles.vertex_format).ok_or(Refusal::Format)?;
+    Ok((index, index_bytes, component, vertex_bytes))
+}
+
+/// The card address of `len` bytes of title memory at `address` in the copy
+/// on `list` of `host` holding them, which must lie on `alignment` bytes.
+fn found(
+    host: &Host,
+    list: &mut HostList,
+    address: u64,
+    len: u64,
+    alignment: u64,
+) -> Result<u64, Refusal> {
+    let (gpu, rest) = list.find(host, address, len).ok_or(Refusal::NoCopy)?;
+    if rest < len {
+        return Err(Refusal::NoCopy);
+    }
+    if !gpu.is_multiple_of(alignment) {
+        return Err(Refusal::Alignment);
+    }
+    Ok(gpu)
+}
+
+/// The range of the structure built for updates at title address
+/// `source`, of the same level as `top` and built with the host's
+/// `flags`; none for another.
+fn updatable(source: u64, top: bool, flags: u32) -> Option<Arc<Range>> {
+    BOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&source)
+        .filter(|structure| {
+            structure.top == top && structure.flags == flags && flags & ALLOW_UPDATE != 0
+        })
+        .map(|structure| Arc::clone(&structure.range))
+}
+
+/// The range a structure of `len` bytes at title address `destination`
+/// lies in on `host`: the one standing there when it fits, else a new one;
+/// none, refused, when no room is left.
+fn room(host: &Host, destination: u64, len: u64) -> Option<Arc<Range>> {
+    let standing = BOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&destination)
+        .map(|structure| Arc::clone(&structure.range))
+        .filter(|range| range.len() >= len);
+    let range = standing.or_else(|| slabs::take(host, len));
+    if range.is_none() {
+        refuse(destination, Refusal::NoRoom);
+    }
+    range
+}
+
+/// Records on `list` of `host` a copy of the structure at title address
+/// `from` to `to`: a clone in a range of its size, which takes the
+/// source's level, flags, span and bottom levels.
+fn record_copy(host: &Host, list: &mut HostList, to: u64, from: u64) {
+    let Some(newest) = list.newest().cloned() else {
+        return;
+    };
+    let source = BOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&from)
+        .map(|structure| Structure {
+            top: structure.top,
+            flags: structure.flags,
+            span: structure.span,
+            range: Arc::clone(&structure.range),
+            holds: Arc::clone(&structure.holds),
+        });
+    let Some(source) = source else {
+        refuse(to, Refusal::NoSource);
+        return;
+    };
+    let Some(range) = room(host, to, source.range.len()) else {
+        return;
+    };
+    let list4: &ID3D12GraphicsCommandList4 = &newest;
+    let wait = [crate::list::barrier::every_access()];
+    let mode = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE;
+    unsafe { list4.ResourceBarrier(&wait) };
+    unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), source.range.gpu(), mode) };
+    unsafe { list4.ResourceBarrier(&wait) };
+    COUNTS[COPIES].fetch_add(1, Ordering::Relaxed);
+    list.keep_alive(Arc::clone(&source.range) as Kept);
+    list.keep_alive(Arc::clone(&range) as Kept);
+    list.keep_alive(Arc::clone(&source.holds) as Kept);
+    put(to, Structure { range, ..source });
+}
+
+/// Counts `why` a structure at title address `destination` was not
+/// built, and takes out of the book what stood there: the title's memory
+/// there no longer holds it.
+fn refuse(destination: u64, why: Refusal) {
+    if let Some(place) = REFUSALS.iter().position(|refusal| *refusal == why) {
+        REFUSED[place].fetch_add(1, Ordering::Relaxed);
+    }
+    BOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&destination);
+}
+
+/// Puts `structure` in the book under title address `at`, the structures
+/// whose bytes from the title meet its own taken out, so those in the book
+/// lie apart.
+fn put(at: u64, structure: Structure) {
+    let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    for gone in overlapping(&book, |other| other.span, (at, structure.span)) {
+        book.remove(&gone);
+    }
+    book.insert(at, structure);
+}
+
+/// The title addresses in `book` other than `at` whose bytes, as `span_of`
+/// tells them, meet the `span` bytes from `at`, those in the book lying
+/// apart: the last before `at` when it reaches it, and those starting
+/// inside it.
+pub fn overlapping<T>(
+    book: &BTreeMap<u64, T>,
+    span_of: impl Fn(&T) -> u64,
+    (at, span): (u64, u64),
+) -> Vec<u64> {
+    let end = at.saturating_add(span.max(1));
+    let before = book
+        .range(..at)
+        .next_back()
+        .filter(|&(&other, value)| other.saturating_add(span_of(value).max(1)) > at)
+        .map(|(&other, _)| other);
+    let inside = book
+        .range(at.saturating_add(1)..end)
+        .map(|(&other, _)| other);
+    before.into_iter().chain(inside).collect()
+}
+
+/// Tells, on the meter's longer lines, the builds, updates, rehydrates and
+/// copies recorded since the start, the instances naming no host
+/// structure, the calls on no list of Ravana's, the structures not built
+/// by why, those in the book, and the buffers they lie in.
+fn speak(_frames: u64, long: bool) {
+    if !long {
+        return;
+    }
+    let counts = COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed));
+    let refused = REFUSED
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    let standing = BOOK.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let (buffers, bytes) = slabs::figures();
+    tracing::info!(
+        target: "d3d12",
+        builds = counts[BUILDS],
+        updates = counts[UPDATES],
+        rehydrates = counts[REHYDRATES],
+        copies = counts[COPIES],
+        instances_nameless = counts[NAMELESS],
+        no_list = counts[NO_LIST],
+        refused_boxes = refused[0],
+        refused_empty = refused[1],
+        refused_unreadable = refused[2],
+        refused_packed_indices = refused[3],
+        refused_quantised = refused[4],
+        refused_format = refused[5],
+        refused_no_copy = refused[6],
+        refused_alignment = refused[7],
+        refused_no_source = refused[8],
+        refused_no_room = refused[9],
+        refused_no_memory = refused[10],
+        standing,
+        buffers,
+        buffers_mib = bytes >> 20,
+        "ray-tracing structures built on the host since the start"
+    );
+}
