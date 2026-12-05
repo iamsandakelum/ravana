@@ -193,17 +193,19 @@ impl Run {
         let mut lists = Vec::new();
         let mut firsts = Vec::new();
         costs::timed(Part::LeadIns, || {
-            let mut carried = copies::carried();
-            for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-                if let Some(lead) = lead_in(host, &side.host, &carried, &mut firsts) {
+            let running: Vec<&HostList> = self
+                .order
+                .iter()
+                .filter_map(|&index| self.sides.get(index))
+                .map(|side| &side.host)
+                .collect();
+            let staged = stage_once(host, copies::carried(), &running);
+            for (side, staged) in running.iter().zip(staged) {
+                if let Some(lead) = lead_in(host, side, staged, &mut firsts) {
                     lists.push(lead.command_list());
                     leads.push(lead);
                 }
-                carried.clear();
-                lists.push(side.host.command_list());
-            }
-            for upload in &carried {
-                copies::carry(upload);
+                lists.push(side.command_list());
             }
         });
         costs::timed(Part::RoundWait, || round.wait());
@@ -694,12 +696,112 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
     !upload.now && !upload.copy.filled() && !upload.description.is_plane()
 }
 
+/// What a submission's lead-ins upload, spec 07 3.8, staged once ahead of
+/// them: each upload the ones `carried` from submissions before and the
+/// lists of `sides`, in running order, name, once, for the first list
+/// that names it, as the lists behind it find the copy filled; those that
+/// may not wait for the staging budget staged on the wide helpers
+/// together, a first upload while the budget allows, the rest carried to
+/// the next submission, as all are when there is no list. Per list, its
+/// uploads with what was staged.
+fn stage_once(
+    host: &Host,
+    carried: Vec<copies::Upload>,
+    sides: &[&HostList],
+) -> Vec<Vec<(copies::Upload, Staged)>> {
+    if sides.is_empty() {
+        for upload in &carried {
+            copies::carry(upload);
+        }
+        return Vec::new();
+    }
+    let staging = Instant::now();
+    let mut named: Vec<(usize, copies::Upload)> = Vec::new();
+    let firsts = carried.into_iter().map(|upload| (0, upload));
+    let rest = sides.iter().enumerate().flat_map(|(index, side)| {
+        side.uploads()
+            .iter()
+            .map(move |upload| (index, upload.clone()))
+    });
+    for (index, upload) in firsts.chain(rest) {
+        if !named
+            .iter()
+            .any(|(_, known)| Arc::ptr_eq(&known.copy, &upload.copy))
+        {
+            named.push((index, upload));
+        }
+    }
+    let (waiting, wide): (Vec<_>, Vec<_>) =
+        named.into_iter().partition(|(_, upload)| may_wait(upload));
+    let mut staged: Vec<Vec<(copies::Upload, Staged)>> =
+        std::iter::repeat_with(Vec::new).take(sides.len()).collect();
+    for ((index, upload), found) in stage_wide(wide) {
+        if let (Some(found), Some(side)) = (found, staged.get_mut(index)) {
+            side.push((upload, found));
+        }
+    }
+    for (index, upload) in waiting {
+        if !copies::may_stage() {
+            copies::carry(&upload);
+            continue;
+        }
+        let began = Instant::now();
+        if let Some(found) = copies::staged(host, &upload) {
+            copies::spend(found.buffer.size, began.elapsed());
+            if let Some(side) = staged.get_mut(index) {
+                side.push((upload, found));
+            }
+        }
+    }
+    let bytes = staged
+        .iter()
+        .flatten()
+        .map(|(_, found)| found.buffer.size)
+        .sum();
+    costs::add(Cost::Textures, staging.elapsed(), bytes);
+    staged
+}
+
+/// A list's place in its submission and an upload for it.
+type ListUpload = (usize, copies::Upload);
+
+/// The uploads of `named`, each with the list it is for, staged on the
+/// wide helpers together, each spent from the staging budget: each with
+/// what was staged, none where nothing was due.
+fn stage_wide(named: Vec<ListUpload>) -> Vec<(ListUpload, Option<Staged>)> {
+    let uploads: Arc<Vec<copies::Upload>> =
+        Arc::new(named.iter().map(|(_, upload)| upload.clone()).collect());
+    let found: Arc<Vec<Mutex<Option<Staged>>>> = Arc::new(
+        std::iter::repeat_with(|| Mutex::new(None))
+            .take(uploads.len())
+            .collect(),
+    );
+    let (shared, into) = (Arc::clone(&uploads), Arc::clone(&found));
+    crate::memory::wide::each(uploads.len(), move |index| {
+        let (Some(host), Some(upload), Some(slot)) =
+            (crate::host::made(), shared.get(index), into.get(index))
+        else {
+            return;
+        };
+        let began = Instant::now();
+        if let Some(staged) = copies::staged(host, upload) {
+            copies::spend(staged.buffer.size, began.elapsed());
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(staged);
+        }
+    });
+    named
+        .into_iter()
+        .zip(found.iter())
+        .map(|(named, slot)| {
+            let staged = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            (named, staged)
+        })
+        .collect()
+}
+
 /// The lead-in list of the PC list `side`, spec 03 and spec 07 3.8: a
-/// fresh PC list, closed, recording first the uploads that are due, those
-/// `carried` from submissions before and then those of the title textures
-/// `side` reads, each staged while the staging budget allows, or always
-/// when it may not wait, the rest carried to the next submission, each
-/// copy moved to copy-dest for it; then the sides of depth copies with
+/// fresh PC list, closed, recording first the uploads `staged` for it,
+/// each copy moved to copy-dest for it; then the sides of depth copies with
 /// twins that `side` takes as it finds them and the lists submitted
 /// before it left behind, each given the other side's texels, spec 03
 /// 3.6; then moving each copy `side` names from the state the lists
@@ -711,24 +813,9 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 fn lead_in(
     host: &Host,
     side: &HostList,
-    carried: &[copies::Upload],
+    staged: Vec<(copies::Upload, Staged)>,
     firsts: &mut Vec<Arc<PcTexture>>,
 ) -> Option<HostList> {
-    let staging = Instant::now();
-    let mut staged: Vec<(&copies::Upload, Staged)> = Vec::new();
-    for upload in carried.iter().chain(side.uploads()) {
-        if may_wait(upload) && !copies::may_stage() {
-            copies::carry(upload);
-            continue;
-        }
-        let began = Instant::now();
-        if let Some(found) = copies::staged(host, upload) {
-            copies::spend(found.buffer.size, began.elapsed());
-            staged.push((upload, found));
-        }
-    }
-    let bytes = staged.iter().map(|(_, staged)| staged.buffer.size).sum();
-    costs::add(Cost::Textures, staging.elapsed(), bytes);
     let noted = side.noted();
     let brought = side.twins_at_submission();
     let lead = if staged.is_empty()
