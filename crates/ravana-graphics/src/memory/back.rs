@@ -103,44 +103,36 @@ fn keeps_left_stores() -> bool {
     WC_KEEP_STORES.on()
 }
 
-/// Whether a flight's compare after its lists also stores the hashes it
-/// finds, spec 03 3.8's mode 2: `RAVANA_COMPARE_STORES`, on unless 0.
+/// Whether the compare after a submission's lists also stores the hashes
+/// it finds, spec 03 3.8's mode 2: `RAVANA_COMPARE_STORES`, on unless 0.
 static COMPARE_STORES: Flag = Flag::new("RAVANA_COMPARE_STORES", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
-    /// A test's word, for its own thread alone, on whether flights'
-    /// compares store their hashes: 0 as the switch says, 1 not, 2 they
-    /// do.
+    /// A test's word, for its own thread alone, on whether compares store
+    /// their hashes: 0 as the switch says, 1 not, 2 they do.
     static STORES_FORCED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// Has the flights' compares of the calling test's thread store their
-/// hashes or not, whatever the switch says; none goes back to it.
+/// Has the compares of the calling test's thread store their hashes or
+/// not, whatever the switch says; none goes back to it.
 #[cfg(test)]
 pub fn force_compare_stores(stores: Option<bool>) {
     STORES_FORCED.set(stores.map_or(0, |stores| 1 + u8::from(stores)));
 }
 
-/// The compare's mode after a submission's lists, spec 03 3.8: for a
-/// flight, 2, flagging the pieces that changed and storing their hashes,
-/// so that each flight's compare flags exactly what changed since the one
-/// before it, however late its pieces are fetched; 1, flagging alone,
-/// for a submission waited for or with `RAVANA_COMPARE_STORES=0`.
+/// The compare's mode after a submission's lists, spec 03 3.8: 2,
+/// flagging the pieces that changed and storing their hashes, so that each
+/// compare flags exactly what changed since the one before it, however
+/// late its pieces are fetched, and a landing that leaves the card side
+/// as it is sends nothing back up; 1, flagging alone, with
+/// `RAVANA_COMPARE_STORES=0`.
 fn after_mode() -> u32 {
     #[cfg(test)]
     if let Some(forced) = STORES_FORCED.get().checked_sub(1) {
-        return if forced == 1 && crate::list::flights::on() {
-            2
-        } else {
-            1
-        };
+        return if forced == 1 { 2 } else { 1 };
     }
-    if COMPARE_STORES.on() && crate::list::flights::on() {
-        2
-    } else {
-        1
-    }
+    if COMPARE_STORES.on() { 2 } else { 1 }
 }
 
 /// Bytes declared written in write-combined memory and left on the card
@@ -294,6 +286,10 @@ pub struct Plan {
     passes: Vec<(Arc<Copy>, (u64, u64), u64)>,
     /// The result words the passes fill.
     words: u64,
+    /// The declared pieces no pass compares, of a copy without hashes or
+    /// past the results' room or with no compare at all, each fetched
+    /// whole after the lists.
+    uncompared: Vec<(Arc<Copy>, u64)>,
     /// The pair of results buffers the compare fills, held until its
     /// results are read after the lists.
     results: Option<(Buffer, Buffer)>,
@@ -574,28 +570,33 @@ fn keep_results_pair(pair: (Buffer, Buffer)) {
 /// hashes it finds for a flight unless `RAVANA_COMPARE_STORES=0`, and the
 /// copy of its results to where the processor reads them, spec 01 3.8
 /// step 13: each a list in a call of its own, not waited for, which the
-/// plan keeps with the passes; nothing when there is none to compare or no
-/// compare.
+/// plan keeps with the passes. The pieces no pass compares, of a copy
+/// whose hashes could not be had, past the results' room, or all of them
+/// when there is no compare, are fetched whole after the lists instead,
+/// as the spec's fetch takes every piece of a range not compared.
 pub fn queue_compare(host: &Host, plan: &mut Plan) {
     if plan.declared.is_empty() {
         return;
     }
-    let Some(kit) = compare::kit(host) else {
-        return;
-    };
     let mut passes: Vec<(Arc<Copy>, (u64, u64), u64)> = Vec::new();
     let mut words = 0_u64;
     for (copy, ranges) in &plan.declared {
         let (start, length) = copy.range();
+        let hashed = copy.hash_buffer_made().is_some();
         for run in pieces::piece_runs(start, length, ranges) {
-            if (words + run.1) * 4 > RESULTS {
-                break;
+            if !hashed || (words + run.1) * 4 > RESULTS {
+                plan.uncompared.extend(whole_run(copy, run));
+                continue;
             }
             passes.push((Arc::clone(copy), run, words));
             words += run.1;
         }
     }
-    let Some((results, back)) = results_pair(host) else {
+    let ready = compare::kit(host).and_then(|kit| Some((kit, results_pair(host)?)));
+    let Some((kit, (results, back))) = ready else {
+        for (copy, run, _) in &passes {
+            plan.uncompared.extend(whole_run(copy, *run));
+        }
         return;
     };
     let mode = after_mode();
@@ -610,6 +611,9 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
     });
     let Some(compared) = compared else {
         keep_results_pair((results, back));
+        for (copy, run, _) in &passes {
+            plan.uncompared.extend(whole_run(copy, *run));
+        }
         return;
     };
     plan.ahead.push(compared);
@@ -620,6 +624,14 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
     plan.passes = passes;
     plan.words = words;
     plan.results = Some((results, back));
+}
+
+/// Each piece of `run`, a first piece and a count, of `copy`.
+fn whole_run(
+    copy: &Arc<Copy>,
+    (first, count): (u64, u64),
+) -> impl Iterator<Item = (Arc<Copy>, u64)> {
+    (first..first + count).map(move |piece| (Arc::clone(copy), piece))
 }
 
 /// After a submission's lists, the card having run them: the lists put on
@@ -635,11 +647,12 @@ pub fn after(host: &Host, plan: Plan) {
 }
 
 /// After the lists of a batch of flights, the card having run them all,
-/// spec 03 3.10: each plan's lists recycled and snapshots merged, in
-/// order; the compare results of every plan read and the pieces flagged
-/// under any of them fetched once, in one list, behind the newest plan's
-/// last send, and merged by spec 01 3.13's rules; then every plan's
-/// copies done with their ranges.
+/// spec 03 3.10: each plan's lists recycled; the compare results of every
+/// plan read and the pieces flagged under any of them fetched once, in one
+/// list, behind the newest plan's last send, and merged by spec 01 3.13's
+/// rules; then the snapshots of copies without a card side merged, in
+/// order, as a landing's copies on the card come before its others; then
+/// every plan's copies done with their ranges.
 pub fn after_all(host: &Host, plans: Vec<Plan>) {
     land_plans(host, plans, true);
 }
@@ -654,6 +667,7 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
     let mut cut: Vec<(Arc<Copy>, u64, u64)> = Vec::new();
     let mut pieces_flagged = 0_u64;
     let mut done = Vec::with_capacity(plans.len());
+    let mut held = Vec::new();
     for plan in plans {
         let Plan {
             declared,
@@ -662,16 +676,14 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
             ahead,
             passes,
             words,
+            uncompared,
             results,
             ..
         } = plan;
         for list in ahead {
             list.recycle();
         }
-        for (copy, from, before) in snapshots {
-            merge_snapshot(&copy, from, &before, flying);
-            give_back_snapshot(before);
-        }
+        held.extend(snapshots);
         if let Some((card_results, back)) = results {
             if !passes.is_empty() {
                 let flagged = flags(&passes, words, &back);
@@ -679,6 +691,10 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
                 cut_to_declared(&flagged, &declared, &mut cut);
             }
             keep_results_pair((card_results, back));
+        }
+        if !uncompared.is_empty() {
+            pieces_flagged += uncompared.len() as u64;
+            cut_to_declared(&uncompared, &declared, &mut cut);
         }
         done.push(exact);
     }
@@ -690,6 +706,10 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
     }
     FETCHED.fetch_add(pieces_flagged, Ordering::Relaxed);
     fetch_and_merge(host, &cut, flying.then_some(behind));
+    for (copy, from, before) in held {
+        merge_snapshot(&copy, from, &before, flying);
+        give_back_snapshot(before);
+    }
     for declared in &done {
         for (copy, ranges) in declared {
             copy.done(ranges);

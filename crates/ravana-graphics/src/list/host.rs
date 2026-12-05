@@ -476,7 +476,7 @@ impl HostList {
 
     /// Records on this lead-in list, at a list's submission, the copy of
     /// one side of the depth copy `depth` into the other as
-    /// [`HostList::bring`] does, the twins given the depth side's texels
+    /// `HostList::bring` does, the twins given the depth side's texels
     /// when `into_twins`: each texture moved from the state the lists
     /// submitted before leave it in to its copy state, which it is then
     /// known to be in.
