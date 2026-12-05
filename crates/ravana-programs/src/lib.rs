@@ -1,10 +1,8 @@
 //! The game's shader programs, translated from the console's machine code
-//! to DXIL the PC's driver builds. So far: the archives and containers the
-//! game ships its programs in, the pipeline pack, the RDNA2 machine code
-//! decoded, the front end that readies a program for lowering, the DXIL
-//! writer, the builder programs are emitted through, and the lowering of
-//! a readied program's control flow and scalar ALU into it. Part of the
-//! fresh runtime, which is being written.
+//! to DXIL the PC's driver builds: the archives and containers the game
+//! ships its programs in, the pipeline pack, the RDNA2 machine code
+//! decoded, the front end that readies a program for lowering, the
+//! lowering itself, the DXIL writer and the cache of what was translated.
 
 pub mod archive;
 pub mod cache;
