@@ -11,6 +11,7 @@
 //! kept that is not all one colour is said. The copies are read and saved
 //! on a thread of their own.
 
+pub mod at;
 pub mod indirect;
 mod pixels;
 pub mod targets;
@@ -176,6 +177,16 @@ fn location(
     resource: &ID3D12Resource,
     footprint: Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
 ) -> D3D12_TEXTURE_COPY_LOCATION {
+    location_of(resource, footprint, 0)
+}
+
+/// The location of subresource `index` of `resource`, or of `footprint`
+/// in it when given; it holds no reference of its own to the resource.
+fn location_of(
+    resource: &ID3D12Resource,
+    footprint: Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    index: u32,
+) -> D3D12_TEXTURE_COPY_LOCATION {
     let held = unsafe {
         std::mem::transmute_copy::<ID3D12Resource, std::mem::ManuallyDrop<Option<ID3D12Resource>>>(
             resource,
@@ -193,7 +204,7 @@ fn location(
             pResource: held,
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
+                SubresourceIndex: index,
             },
         },
     }
@@ -211,6 +222,20 @@ impl Copy {
         format: u32,
         screen: bool,
     ) -> Option<Self> {
+        let mut made = Self::record_of(device, list, (texture, state), format, 0)?;
+        made.screen = screen;
+        Some(made)
+    }
+
+    /// Records into `list` a copy of subresource `index` of `texture`, as
+    /// [`Copy::record`] copies its first level, read in `format`.
+    pub fn record_of(
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        (texture, state): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+        format: u32,
+        index: u32,
+    ) -> Option<Self> {
         let description = unsafe { texture.GetDesc() };
         if description.SampleDesc.Count > 1 {
             tracing::warn!(target: "host", format, "a picture of many samples is not kept");
@@ -221,7 +246,7 @@ impl Copy {
         unsafe {
             device.GetCopyableFootprints(
                 &raw const description,
-                0,
+                index,
                 1,
                 0,
                 Some(&raw mut footprint),
@@ -240,14 +265,17 @@ impl Copy {
             let readable = transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
             unsafe { list.ResourceBarrier(&[readable]) };
         }
-        let (destination, source) = (location(&buffer, Some(footprint)), location(texture, None));
+        let (destination, source) = (
+            location(&buffer, Some(footprint)),
+            location_of(texture, None, index),
+        );
         unsafe { list.CopyTextureRegion(&raw const destination, 0, 0, 0, &raw const source, None) };
         if moves {
             let back = transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
             unsafe { list.ResourceBarrier(&[back]) };
         }
         Some(Self {
-            screen,
+            screen: false,
             format,
             buffer,
             footprint,
