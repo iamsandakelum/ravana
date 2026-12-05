@@ -614,13 +614,14 @@ fn exact_copy_limits() {
 /// On the card, spec 01 3.5: a shader-resource view of four 16-byte
 /// texels starting 8 bytes into a buffer object of title memory starts on
 /// no element of the object's copy, so it reads an exact copy of its own
-/// 64 bytes, counted from its first; bringing the object's memory up to
-/// date brings the title's bytes into the exact copy too. An unordered
-/// view of the same bytes writes that same exact copy, counted alike.
+/// 64 bytes, counted from its first; reading the view asks that exact copy
+/// to be brought up to date, which brings the title's bytes into it. An
+/// unordered view of the same bytes writes that same exact copy, counted
+/// alike.
 #[test]
 fn views_off_their_elements_read_exact_copies() {
-    use crate::descriptor::pc::buffer_source;
-    use crate::memory::exact::refresh_within;
+    use crate::descriptor::pc::{buffer_source, read_buffer};
+    use crate::list::host::{HostList, Step};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -644,7 +645,15 @@ fn views_off_their_elements_read_exact_copies() {
     assert!(std::sync::Arc::ptr_eq(&writes, &exact));
     assert_eq!((view.first, view.count), (0, 4));
     drop(writes);
-    assert!(refresh_within(base, base + (256 << 10)) >= 64);
+    let mut list = HostList::fresh(host).unwrap();
+    read_buffer(host, &mut list, (base + 8, 64), Some(read), None);
+    let asked = list.steps().iter().any(|step| {
+        matches!(step, Step::Refresh { copy, from, to }
+            if std::sync::Arc::ptr_eq(copy, &exact) && (*from, *to) == (base + 8, base + 72))
+    });
+    assert!(asked);
+    drop(list);
+    assert!(exact.refresh(base + 8, 64) >= 64);
     let landed = std::ptr::with_exposed_provenance::<u8>(exact.buffer().cpu);
     let landed = unsafe { std::slice::from_raw_parts(landed, 64) };
     assert_eq!(landed, &texels[..]);

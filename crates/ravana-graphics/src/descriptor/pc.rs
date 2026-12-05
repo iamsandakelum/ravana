@@ -685,7 +685,7 @@ fn null_raw_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 /// Makes at `at` the plain sampler: point filtering, clamped, no
-/// comparison, one level.
+/// comparison, every level.
 fn plain_sampler(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let description = D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
@@ -697,7 +697,7 @@ fn plain_sampler(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         BorderColor: [0.0; 4],
         MinLOD: 0.0,
-        MaxLOD: 0.0,
+        MaxLOD: f32::MAX,
     };
     unsafe { device.CreateSampler(&raw const description, at) };
 }
@@ -1205,14 +1205,38 @@ fn view_bytes(
     }
 }
 
+/// The copy a buffer view of the `width` bytes of title memory at
+/// `address`, described by `description`, reads, `unordered` or not, as
+/// its slot shows it, and the bytes it covers there: from its first
+/// element over its elements, in the copy holding the buffer or, where the
+/// view starts on no element of that copy, an exact copy of its own bytes,
+/// as [`buffer_source`] finds; the copy holding the buffer over its whole
+/// width for a view of no buffer description.
+pub(crate) fn shown_copy(
+    host: &Host,
+    (address, width): (u64, u64),
+    description: Option<&[u32; 10]>,
+    unordered: bool,
+) -> Option<(Arc<crate::memory::copy::Copy>, u64, u64)> {
+    let (from, length) = view_bytes((address, width), description, unordered);
+    let shown = description
+        .filter(|words| words[1] == 1)
+        .and_then(|words| buffer_source(host, address, width, words, unordered))
+        .map(|(copy, _)| copy);
+    let copy = match shown {
+        Some(copy) => copy,
+        None => crate::memory::table::find(host, address, width)?,
+    };
+    Some((copy, from, length))
+}
+
 /// Makes the bytes of the `width` bytes of title memory at `address` that
 /// a buffer view covers readable by the commands of `list`, as
 /// [`readable`] says: the view's own range, from its first element and
-/// its count in its `description`, asked of the copy holding them; and
-/// for an unordered view that stores, that range declared written in the
-/// copy it writes, spec 01 3.5: an exact copy of its own bytes where the
-/// view starts on no element of that copy, which the copy's refresh
-/// brings up to date with it.
+/// its count in its `description`, asked of the copy its slot shows, spec
+/// 01 3.5, as [`shown_copy`] finds it, an exact copy of its own bytes
+/// where the view starts on no element of the copy holding them; for an
+/// unordered view that stores, that range declared written in that copy.
 pub(crate) fn read_buffer(
     host: &Host,
     list: &mut HostList,
@@ -1220,25 +1244,18 @@ pub(crate) fn read_buffer(
     description: Option<[u32; 10]>,
     unordered: Option<bool>,
 ) {
-    let Some(copy) = crate::memory::table::find(host, address, width) else {
+    let shown = shown_copy(
+        host,
+        (address, width),
+        description.as_ref(),
+        unordered.is_some(),
+    );
+    let Some((copy, from, length)) = shown else {
         return;
     };
-    let (from, length) = view_bytes((address, width), description.as_ref(), unordered.is_some());
     list.refresh(&copy, from, length);
-    if unordered != Some(true) {
-        return;
-    }
-    let exact = description
-        .filter(|words| words[1] == 1)
-        .and_then(|words| buffer_source(host, address, width, &words, true))
-        .map(|(written, _)| written)
-        .filter(|written| !Arc::ptr_eq(written, &copy));
-    match exact {
-        Some(exact) => {
-            let (start, length) = exact.range();
-            list.declare_written(&exact, start, length);
-        }
-        None => list.declare_written(&copy, from, length),
+    if unordered == Some(true) {
+        list.declare_written(&copy, from, length);
     }
 }
 
@@ -1642,16 +1659,27 @@ pub fn buffer_source(
     Some((exact, placed))
 }
 
+/// The bytes a constant view of `size` views on the card: at most 64 KiB,
+/// rounded up to 256, none for none.
+pub const fn constant_bytes(size: u32) -> u32 {
+    let bytes = if size < MOST_CONSTANT {
+        size
+    } else {
+        MOST_CONSTANT
+    };
+    bytes.next_multiple_of(256)
+}
+
 /// A constant view of `size` bytes at title `address`, spec 05 3.14.2:
-/// the copy holding them, its card address a multiple of 256, at most 64
-/// KiB rounded up to 256 bytes.
+/// the copy holding them, its card address a multiple of 256, as many
+/// bytes as [`constant_bytes`] says.
 fn make_constant_view(
     host: &Host,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     address: u64,
     size: u32,
 ) -> Option<Shows> {
-    let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
+    let bytes = constant_bytes(size);
     let copy = crate::memory::table::find(host, address, u64::from(size.max(1)))?;
     let gpu = copy.gpu_at(address)?;
     if !gpu.is_multiple_of(256) {

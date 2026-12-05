@@ -1537,3 +1537,15 @@ fn marks_name_a_round_that_begins_after_now() {
     assert_eq!(round_after(5, 5), (6, true));
     assert_eq!(round_after(0, 0), (1, true));
 }
+
+/// A constant view views at most 64 KiB, rounded up to 256 bytes, and
+/// nothing for a view of none.
+#[test]
+fn constant_views_view_whole_256s() {
+    use crate::descriptor::pc::constant_bytes;
+    assert_eq!(constant_bytes(0), 0);
+    assert_eq!(constant_bytes(1), 256);
+    assert_eq!(constant_bytes(300), 512);
+    assert_eq!(constant_bytes(65_536), 65_536);
+    assert_eq!(constant_bytes(70_000), 65_536);
+}

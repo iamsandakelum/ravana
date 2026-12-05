@@ -1,23 +1,24 @@
-//! Stand-ins for textures not filled yet, spec 05 3.20 at its plainest. A
-//! texture's copy is filled by the first submission that stages its upload,
-//! which may come a submission or more after a slot first shows it, as
-//! uploads are staged within a budget and the rest carried; a slot made
-//! meanwhile would show the copy's zeros. So a shader view of a copy no
-//! lead-in has recorded a first upload for shows a texel of mid grey at
-//! half cover instead, kept unbuilt so draws make it again; once a lead-in
-//! has recorded the upload, the slots that showed the stand-in, those
-//! picked only by index and the scratch slots of tables made afresh too,
-//! are made again before that submission's lists run, as the lists behind
-//! the lead-in read the copy filled, so a texture staged with its first
-//! draw never shows the stand-in for a whole frame. Integer and
-//! multisampled views show the copy as before, as grey means nothing to
-//! them, and so do a bake's views, whose uploads go in the bake's own
-//! submission. The runtime turns stand-ins on as it starts
+//! Stand-ins for textures not filled yet, spec 05 3.20. Two kinds of slot
+//! show a texel of mid grey at half cover for a copy no lead-in has
+//! recorded a first upload for: one the texture pass makes for a texture
+//! whose upload it asks, and the slot of a table made afresh a draw reads,
+//! made in place for programs that pick it by index, when its copy was
+//! made within the last second. Each is kept unbuilt, so its next asking
+//! makes it again, and waits until its copy is filled, or the submission
+//! of the list asking the upload has run, or the upload ahead of the lists
+//! has landed; then it is made again from its record before the next
+//! submission's lists run, whatever the copy holds, so a texture whose
+//! upload never comes is not grey for good. Every other slot shows its
+//! copy at once: a draw's own, read at a dword of a table or a scratch
+//! slot of a table made afresh, as its list asks for the upload in its
+//! own submission, a bake's, and those the title's writes and the rounds
+//! make. Integer and multisampled views show the copy as before, as grey
+//! means nothing to them. The runtime turns stand-ins on as it starts
 //! unless `RAVANA_SHOW_AFTER=0`; until then, as in tests, views show their
 //! copies at once. A line a second tells the views made as stand-ins and
 //! the slots made again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -93,11 +94,33 @@ struct Textures {
 /// asked for; none where the card refused them.
 static TEXTURES: OnceLock<Option<Textures>> = OnceLock::new();
 
-/// The slots that show a stand-in, by title handle, with the copy they
-/// stand in for.
-static WAITING: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
+/// What a stand-in waits for besides its copy's fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Until {
+    /// The submission of the list with this number, which asks the
+    /// upload, has run.
+    List(u64),
+    /// The copy's upload ahead of the lists has landed.
+    Ahead,
+}
 
-/// Stand-ins shown, and slots made again once their copies were filled.
+/// A slot showing a stand-in.
+#[derive(Debug)]
+struct Waiting {
+    /// Its title handle.
+    handle: usize,
+    /// The copy it stands in for.
+    copy: Weak<PcTexture>,
+    /// What it waits for besides the copy's fill.
+    until: Until,
+    /// Whether that has come.
+    due: bool,
+}
+
+/// The slots that show a stand-in.
+static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
+
+/// Stand-ins shown, and slots made again once their waits were over.
 static COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// What [`COUNTS`] held when the line last told them.
@@ -108,9 +131,10 @@ thread_local! {
     /// a stand-in.
     static NOTED: RefCell<Option<Weak<PcTexture>>> = const { RefCell::new(None) };
 
-    /// Whether views this thread makes now show their copies whatever
-    /// their uploads: a bake's, whose uploads its own list stages first.
-    static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the stand-ins of the views this thread makes now wait for,
+    /// and whether only copies made within the last second take one; none
+    /// while views show their copies at once.
+    static AFTER: Cell<Option<(Until, bool)>> = const { Cell::new(None) };
 }
 
 /// Makes a texture of `shape` in the card's memory, in copy-dest.
@@ -317,7 +341,7 @@ pub fn set_by_switch() {
 }
 
 /// Tells, a frame over the second's `frames`, the views made as stand-ins
-/// and the slots made again over copies a lead-in filled; nothing in a
+/// and the slots made again once their waits were over; nothing in a
 /// second without either.
 #[expect(
     clippy::cast_precision_loss,
@@ -339,21 +363,23 @@ fn speak(frames: u64, _long: bool) {
     );
 }
 
-/// Whether a shader view of `copy` shows a stand-in: stand-ins are on, no
-/// lead-in has recorded its first upload yet, and this thread is not
-/// making a bake's views.
+/// Whether a shader view of `copy` shows a stand-in: stand-ins are on,
+/// this thread makes views shown after their uploads, of any copy or only
+/// of those made within the last second, and no lead-in has recorded its
+/// first upload yet.
 pub fn stands_in(copy: &PcTexture) -> bool {
-    ON.load(Ordering::Acquire) && !OFF.get() && !copies::shown_yet(copy)
+    ON.load(Ordering::Acquire)
+        && AFTER.get().is_some_and(|(_, fresh)| !fresh || copy.fresh())
+        && !copies::shown_yet(copy)
 }
 
-/// Runs `work` with stand-ins off on this thread: the views it makes show
-/// their copies, as a bake's sources must, their uploads asked of the
-/// bake's own list to go in its submission whatever the staging window
-/// has spent.
-pub fn without<T>(work: impl FnOnce() -> T) -> T {
-    let before = OFF.replace(true);
+/// Runs `work` with the views it makes showing stand-ins for copies not
+/// filled yet, only for those made within the last second when `fresh`,
+/// each until its copy is filled or `until` has come.
+pub fn after<T>(until: Until, fresh: bool, work: impl FnOnce() -> T) -> T {
+    let before = AFTER.replace(Some((until, fresh)));
     let done = work();
-    OFF.set(before);
+    AFTER.set(before);
     done
 }
 
@@ -368,20 +394,67 @@ pub fn take_noted() -> Option<Weak<PcTexture>> {
 }
 
 /// Notes that the slot at title handle `handle` shows a stand-in for
-/// `copy`, once: it is made again once the copy is filled.
+/// `copy`, once, waiting for what this thread's views wait for: it is made
+/// again once the copy is filled or that has come.
 pub fn wait(handle: usize, copy: Weak<PcTexture>) {
+    let Some((until, _)) = AFTER.get() else {
+        return;
+    };
+    let entry = Waiting {
+        handle,
+        copy,
+        until,
+        due: false,
+    };
     let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(entry) = waiting.iter_mut().find(|(at, _)| *at == handle) {
-        entry.1 = copy;
+    if let Some(known) = waiting.iter_mut().find(|known| known.handle == handle) {
+        *known = entry;
     } else {
-        waiting.push((handle, copy));
+        waiting.push(entry);
+    }
+}
+
+/// The upload of `copy` went ahead of the lists: its stand-ins waiting for
+/// a list's submission wait for that upload to land instead.
+pub fn ahead(copy: &PcTexture) {
+    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+    for entry in waiting
+        .iter_mut()
+        .filter(|entry| std::ptr::eq(entry.copy.as_ptr(), copy))
+    {
+        entry.until = Until::Ahead;
+    }
+}
+
+/// The submission of the list numbered `list` has run: the stand-ins
+/// waiting for it are made again at the next swap, whatever their copies
+/// hold.
+pub fn landed(list: u64) {
+    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+    for entry in waiting
+        .iter_mut()
+        .filter(|entry| entry.until == Until::List(list))
+    {
+        entry.due = true;
+    }
+}
+
+/// The upload of `copy` ahead of the lists has landed, filled or not: the
+/// stand-ins waiting for it are made again at the next swap.
+pub fn landed_ahead(copy: &PcTexture) {
+    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+    for entry in waiting
+        .iter_mut()
+        .filter(|entry| entry.until == Until::Ahead && std::ptr::eq(entry.copy.as_ptr(), copy))
+    {
+        entry.due = true;
     }
 }
 
 /// Makes again for a draw on `host`, before a submission's lists run, the
-/// slots showing a stand-in whose copies are filled now, each in the first
-/// registered heap holding it while it has its card side; a slot whose
-/// copy went is forgotten.
+/// slots showing a stand-in whose copies are filled now or whose wait has
+/// come, from their records, each in the first registered heap holding it
+/// while it has its card side; a slot whose copy went is forgotten.
 pub fn swap(host: &Host) {
     let ready: Vec<usize> = {
         let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -389,10 +462,10 @@ pub fn swap(host: &Host) {
             return;
         }
         let mut ready = Vec::new();
-        waiting.retain(|(handle, copy)| match copy.upgrade() {
-            Some(copy) if stands_in(&copy) => true,
+        waiting.retain(|entry| match entry.copy.upgrade() {
+            Some(copy) if !entry.due && !copies::shown_yet(&copy) => true,
             Some(_) => {
-                ready.push(*handle);
+                ready.push(entry.handle);
                 false
             }
             None => false,
@@ -409,15 +482,7 @@ pub fn swap(host: &Host) {
     }
 }
 
-/// Counts `count` slots made again elsewhere once their copies were
-/// filled: scratch slots of tables made afresh.
-pub fn remade(count: usize) {
-    if count != 0 {
-        COUNTS[1].fetch_add(count as u64, Ordering::Relaxed);
-    }
-}
-
-/// Stand-ins shown and slots made again once filled, so far.
+/// Stand-ins shown and slots made again once their waits were over, so far.
 pub fn counts() -> (u64, u64) {
     (
         COUNTS[0].load(Ordering::Relaxed),

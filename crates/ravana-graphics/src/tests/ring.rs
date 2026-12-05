@@ -16,7 +16,7 @@ use super::rounds::heap;
 use super::standin::On;
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::rebuild_slot;
-use crate::descriptor::standin::counts;
+use crate::descriptor::standin::{Until, after, counts};
 use crate::descriptor::write::shader_resource;
 use crate::list::handoff::{Run, Side, may_wait};
 use crate::list::host::HostList;
@@ -185,10 +185,10 @@ fn uploads_never_leave_an_older_picture() {
     drop((square_memory, plane_memory));
 }
 
-/// On the card, with stand-ins on: a view of a video plane made for a draw
-/// before its first upload has run shows the plane's copy, as that upload
-/// goes in the draw's own submission, while a tiled texture's view stands
-/// in.
+/// On the card, with stand-ins on: a view of a video plane the texture
+/// pass makes before its first upload has run shows the plane's copy, as
+/// that upload goes in its list's own submission, while a tiled texture's
+/// view stands in.
 #[test]
 fn planes_never_stand_in() {
     let _turn = super::host::CARD
@@ -212,9 +212,13 @@ fn planes_never_stand_in() {
         unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), handle) };
     }
     let (shown, _) = counts();
-    rebuild_slot(host, &card, title, 4, true);
+    after(Until::List(u64::MAX), false, || {
+        rebuild_slot(host, &card, title, 4, true);
+    });
     assert_eq!(counts().0, shown);
-    rebuild_slot(host, &card, title, 5, true);
+    after(Until::List(u64::MAX), false, || {
+        rebuild_slot(host, &card, title, 5, true);
+    });
     assert_eq!(counts().0, shown + 1);
     drop(card);
     assert_eq!((release(views), release(plane), release(square)), (0, 0, 0));

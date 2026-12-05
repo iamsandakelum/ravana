@@ -3,10 +3,13 @@
 //! plainest. Each slot made, as the title writes it or a draw or pass
 //! makes it, changes the pick backlog: a slot showing a texture is queued
 //! for the pass, any other taken out; tables' reads stamp their slots and
-//! take them out, as their draws bring their textures up to date. The
-//! texture pass takes the due slots in the backlog's order and makes each
-//! for a draw, its texture's copy made and an upload asked of the list,
-//! decided at submission, within its time and bytes; it looks again at
+//! take them out, as their draws bring their textures up to date, and the
+//! texture slots a table made afresh reads are made in place as the pass
+//! would, for programs that pick them by index. The texture pass takes the
+//! due slots in the backlog's order and makes each for a draw, its
+//! texture's copy made and an upload asked of the list, decided at
+//! submission, the slot showing the stand-in until the upload is in or the
+//! list has run, within its time and bytes; it looks again at
 //! 4, 12, 40, 120 and 400 frames for memory the title fills later, and is
 //! done after the last look. Only textures the title fills itself are
 //! queued, a texture the card writes found nothing to bring up to date;
@@ -41,6 +44,7 @@ use super::{away, notices};
 use crate::descriptor::VIEWS;
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
 use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot};
+use crate::descriptor::standin::{self, Until};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::view_at;
 use crate::host::Host;
@@ -406,6 +410,26 @@ fn buffer_memory(view: &TitleView) -> Option<(u64, u64)> {
     }
 }
 
+/// The copy the buffer view `view` reads as its slot shows it, and the
+/// bytes it covers there, as [`crate::descriptor::pc::shown_copy`] finds
+/// them for its buffer's memory and description; none for any other view.
+fn shown_range(host: &Host, view: &TitleView) -> Option<Range> {
+    let memory = buffer_memory(view)?;
+    let (description, unordered) = match view {
+        TitleView::Resource { description, .. } => (*description, false),
+        TitleView::Unordered { description, .. } => (*description, true),
+        TitleView::Placed {
+            unordered, view, ..
+        } => {
+            let mut words = [0_u32; 10];
+            words.copy_from_slice(&view[..10]);
+            (Some(words), *unordered)
+        }
+        _ => return None,
+    };
+    crate::descriptor::pc::shown_copy(host, memory, description.as_ref(), unordered)
+}
+
 /// Where the placed texture `view` shows lies at full size, spec 05 3.13
 /// step 3: from its address over the bytes its description takes; none
 /// for any other view or a size not known.
@@ -521,10 +545,12 @@ pub fn slot_made(
 /// The heap buffer pass over the title view heap `heap` on `list`, spec
 /// 06 3.20 and spec 05 3.27 at their plainest, once a frame: the buffer
 /// slots looked at, all of them at the first pass and after it a
-/// sixteenth in turn and those made since, each slot's buffer found in its
-/// copy of title memory; then every range known, joined by copy and cut to
-/// the copy's end, asked of the list to be brought up to date at
-/// submission. Whether it ran, the first time this frame for the heap.
+/// sixteenth in turn and those made since, each slot's view found in the
+/// copy its slot shows over the bytes it covers, the copy holding its
+/// buffer or an exact copy of its own bytes where it starts on no element
+/// of that copy; then every range known, joined by copy and cut to the
+/// copy's end, asked of the list to be brought up to date at submission.
+/// Whether it ran, the first time this frame for the heap.
 pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> bool {
     let Some(state) = state_of(heap) else {
         return false;
@@ -555,13 +581,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
             let view = heap
                 .handle(slot)
                 .and_then(|handle| unsafe { view_at(handle) });
-            let range = view
-                .as_ref()
-                .and_then(buffer_memory)
-                .and_then(|(address, bytes)| {
-                    crate::memory::table::find(host, address, bytes)
-                        .map(|copy| (copy, address, bytes))
-                });
+            let range = view.as_ref().and_then(|view| shown_range(host, view));
             (slot, range)
         })
         .collect();
@@ -618,6 +638,28 @@ pub fn table_slot(heap: &DescriptorHeap, slot: u32, read: bool) {
             state.queue(),
             Switches::chosen(),
         );
+    }
+}
+
+/// Makes slot `slot` of the title view heap `heap` in `pc` on `host` from
+/// its record as the pass would, for programs that pick it by index, when
+/// a draw on `list` read it through a table made afresh, which took it out
+/// of the backlog, and it shows a texture the pass brings up to date: a
+/// copy made within the last second and not filled yet shows the stand-in
+/// until a lead-in fills it or `list`'s submission has run.
+pub fn mirror_tabled(
+    host: &Host,
+    list: &HostList,
+    (pc, heap): (&PcHeap, &DescriptorHeap),
+    slot: u32,
+) {
+    let view = heap
+        .handle(slot)
+        .and_then(|handle| unsafe { view_at(handle) });
+    if shows_texture(view.as_ref()) {
+        standin::after(Until::List(list.number()), true, || {
+            rebuild_slot(host, pc, heap, slot, true);
+        });
     }
 }
 
@@ -851,7 +893,13 @@ pub unsafe fn texture_pass(
             served.complete = false;
             break;
         }
-        rebuild_slot(host, &pc, title, slot.slot, true);
+        if baking {
+            rebuild_slot(host, &pc, title, slot.slot, true);
+        } else {
+            standin::after(Until::List(list.number()), false, || {
+                rebuild_slot(host, &pc, title, slot.slot, true);
+            });
+        }
         if crate::resource::room::uploads_refused() {
             served.complete = false;
             break;
@@ -865,6 +913,12 @@ pub unsafe fn texture_pass(
             let bytes = texture_bytes(resource);
             served.bytes += bytes;
             SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if !baking
+            && let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Peek) }
+            && crate::resource::ahead::on_way(&copy)
+        {
+            standin::ahead(&copy);
         }
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }

@@ -31,7 +31,6 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12CommandList,
 };
 
-use super::host::Standing;
 use crate::descriptor::aside::Ticket;
 use crate::host::Host;
 
@@ -83,8 +82,6 @@ pub struct Sending {
     value: u64,
     /// The record round its lists wait for.
     round: Ticket,
-    /// The slots of its tables made afresh that showed a stand-in.
-    standing: Vec<Standing>,
     /// What it puts on the queue and points at.
     collected: Collected,
 }
@@ -94,13 +91,12 @@ pub struct Sending {
 unsafe impl Send for Sending {}
 
 impl Sending {
-    /// A submission published with `value`, waiting for `round`, making
-    /// `standing` again and putting `collected` on the queue.
-    pub fn new(value: u64, round: Ticket, standing: Vec<Standing>, collected: Collected) -> Self {
+    /// A submission published with `value`, waiting for `round` and
+    /// putting `collected` on the queue.
+    pub fn new(value: u64, round: Ticket, collected: Collected) -> Self {
         Self {
             value,
             round,
-            standing,
             collected,
         }
     }
@@ -121,7 +117,7 @@ impl Sending {
         let waiting = Instant::now();
         self.round.wait();
         tally(Count::RoundMicros, waiting);
-        super::handoff::remake_slots(host, std::iter::once(self.standing.as_slice()));
+        super::handoff::remake_slots(host);
         for put in &self.collected.puts {
             match put {
                 Put::Lists(lists) => host.queue_lists(lists),

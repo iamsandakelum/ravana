@@ -874,29 +874,25 @@ pub(crate) fn open_locked(start: usize, end: usize) -> usize {
     open(&mut book, start, end)
 }
 
-/// Marks quiet the blocks of `[first, last)` a query just made clean, or
-/// that are held holes: under the lock, and taken back at once from any
-/// that got a beside bit or became unsettled meanwhile.
-pub(crate) fn publish(first: u64, last: u64) {
+/// Marks quiet those of `blocks` an asking found written and made clean
+/// again, or that are held holes: under the lock, and taken back at once
+/// from any that got a beside bit or became unsettled meanwhile.
+pub(crate) fn publish(blocks: &[u64]) {
     let book = lock();
-    publish_in(&book, first, last);
+    publish_in(&book, blocks);
 }
 
 /// [`publish`] with the lock held.
-fn publish_in(book: &Book, first: u64, last: u64) {
+fn publish_in(book: &Book, blocks: &[u64]) {
     if !settings::get().light() {
         return;
     }
-    for word in first / 64..last.div_ceil(64) {
-        let settled = (book.clean.word_of(word) | book.held.word_of(word)) & !unsettled_in(word);
-        let quiet = settled & word_mask(word, first, last);
-        if quiet == 0 {
-            continue;
-        }
-        QUIET.set_in_word(word, quiet);
-        let stirred = (BESIDE.word_of(word) | unsettled_in(word)) & quiet;
-        if stirred != 0 {
-            QUIET.clear_in_word(word, stirred);
+    for &block in blocks {
+        if (book.clean.contains(block) || book.held.contains(block)) && !unsettled(block) {
+            QUIET.set(block);
+            if BESIDE.test(block) || unsettled(block) {
+                QUIET.clear(block);
+            }
         }
     }
 }
@@ -1035,9 +1031,9 @@ fn settle(book: &mut Book) {
 }
 
 /// The guard batch, for the ranges a submission refreshes of copies of
-/// view memory: their blocks are guarded in one round of the lock, the
-/// written ones noted in the log under one stamp, and the blocks published,
-/// so the refreshes find the ranges quiet and read the log without a lock.
+/// view memory: their blocks are guarded in one round of the lock, and the
+/// written ones noted in the log under one stamp and published, so the
+/// refreshes find them quiet and read the log without a lock.
 pub fn guard_batch(ranges: &[(usize, usize)]) {
     let settings = settings::get();
     if !settings.light()
@@ -1097,9 +1093,7 @@ pub fn guard_batch(ranges: &[(usize, usize)]) {
         }
     }
     let book = lock();
-    for &(first, last) in &spans {
-        publish_in(&book, first, last);
-    }
+    publish_in(&book, &written);
 }
 
 /// Notes the range `[at, at + len)` as written by the kernel until the

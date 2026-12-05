@@ -187,6 +187,17 @@ fn stores_open_small_buffers() {
     assert_eq!(release(views), 0);
 }
 
+/// A program that stores by address is readied as the builder is: 256
+/// KiB from its root views and single dwords of its constants taken for
+/// addresses; one that only reads gets 64 KiB and pairs alone.
+#[test]
+fn storing_programs_are_readied_as_the_builder() {
+    use crate::memory::address::reach_of;
+    assert_eq!(reach_of(Use::Reads), (64 << 10, false));
+    assert_eq!(reach_of(Use::Writes), (256 << 10, true));
+    assert_eq!(reach_of(Use::Builds), (256 << 10, true));
+}
+
 /// On the card, spec 02 3.7.3's bounds with memory of our own: a root view
 /// naming the directory's last page, where programs read every page past
 /// the directory, gives it no place even with write-watched memory there,

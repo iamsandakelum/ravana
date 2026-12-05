@@ -232,8 +232,6 @@ pub struct HostList {
     /// Pooled buffers its commands read, each with the call that takes it
     /// back at the list's next reset.
     pooled: Vec<(memory::factory::Buffer, fn(memory::factory::Buffer))>,
-    /// Scratch slots of its tables made afresh that show a stand-in.
-    standing: Vec<Standing>,
     /// What reads each of its fills' pieces, for fills done on the card.
     fills: FillUses,
     /// What it does with each depth copy with twins it uses.
@@ -289,23 +287,6 @@ pub struct OneView {
     pub elements: u32,
 }
 
-/// A scratch slot of a table a list made afresh that shows a stand-in:
-/// made again from its title slot at the list's submission once a lead-in
-/// has filled the copy it stands in for.
-#[derive(Debug, Clone)]
-pub struct Standing {
-    /// The PC heap holding the scratch slot.
-    pub pc: Arc<PcHeap>,
-    /// The title heap holding the record.
-    pub heap: &'static crate::descriptor::heap::DescriptorHeap,
-    /// The title slot it was made from.
-    pub title_slot: u32,
-    /// The scratch slot.
-    pub pc_slot: u32,
-    /// The copy it stands in for.
-    pub copy: std::sync::Weak<PcTexture>,
-}
-
 /// A copy a PC list moves.
 #[derive(Debug)]
 pub struct Noted {
@@ -348,37 +329,6 @@ fn speak_copies(frames: u64, _long: bool) {
     }
     let per = |count: u64| format!("{:.0}", count as f64 / frames.max(1) as f64);
     tracing::info!(target: "host", copies = per(copies), going_on = per(going_on), joined = JOIN_COPIES.on(), "title copies recorded per frame (RAVANA_JOIN_COPIES)");
-}
-
-/// Makes again on `host` each of `standing`, scratch slots of tables made
-/// afresh that showed a stand-in, for a copy a lead-in has filled since,
-/// from the record its title slot holds now, as the console's card reads
-/// the record as the list runs, unless that is a constant view by now,
-/// which only the table's own making places; the slots made again.
-pub fn remake(host: &Host, standing: &[Standing]) -> usize {
-    let mut made = 0;
-    for standing in standing {
-        let filled = standing
-            .copy
-            .upgrade()
-            .is_some_and(|copy| crate::resource::copies::shown_yet(&copy));
-        let constant = standing
-            .heap
-            .handle(standing.title_slot)
-            .is_none_or(|handle| unsafe { crate::descriptor::pc::constant_view(handle) }.is_some());
-        if filled && !constant {
-            crate::descriptor::pc::make_slot_at(
-                host,
-                &standing.pc,
-                standing.heap,
-                standing.title_slot,
-                standing.pc_slot,
-                true,
-            );
-            made += 1;
-        }
-    }
-    made
 }
 
 impl HostList {
@@ -424,7 +374,6 @@ impl HostList {
             uploads: Vec::new(),
             kept: Vec::new(),
             pooled: Vec::new(),
-            standing: Vec::new(),
             fills: FillUses::default(),
             twins: Vec::new(),
             one_views: HashMap::new(),
@@ -963,18 +912,6 @@ impl HostList {
         self.steps.push(Step::Copy { to, from, length });
     }
 
-    /// Notes `standing`, a scratch slot of a table made afresh that showed
-    /// a stand-in, until the list is next reset.
-    pub fn note_standing(&mut self, standing: Standing) {
-        self.standing.push(standing);
-    }
-
-    /// The scratch slots of its tables made afresh that showed a stand-in,
-    /// made again before the list runs by [`remake`].
-    pub fn standing(&self) -> &[Standing] {
-        &self.standing
-    }
-
     /// Adds `placed`, a title copy recorded on the card at this place, to
     /// what the list asks of title memory at submission, spec 04 3.4 step
     /// 10: title memory counts as written here, so the refreshes,
@@ -1136,7 +1073,6 @@ impl HostList {
         self.declaring.clear();
         self.uploads.clear();
         self.kept.clear();
-        self.standing.clear();
         self.fills = FillUses::default();
         self.twins.clear();
         self.one_views.clear();

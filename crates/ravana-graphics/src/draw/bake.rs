@@ -5,8 +5,8 @@
 //! A bake draw is one of the listed bake shaders, or by its shape: no
 //! depth, at least four colour targets, the first a square of at least
 //! 512 texels. Ahead of one, every texture the draw can pick, a slot whose
-//! number is a word of its constants or of its structured buffers' records,
-//! is made on the card and brought up from title memory in the list's
+//! number is a word of its constants or of the records its last stage
+//! reads, is made on the card and brought up from title memory in the list's
 //! lead-in, before the draw runs. The first graphics draw of each frame
 //! runs the heap texture pass as the early pass, and a bake runs it again
 //! within what is left of the frame's bake time, both on the draw's own
@@ -31,11 +31,9 @@ use std::time::Instant;
 use ravana_core::switches::{Flag, Number, Rule};
 
 use super::heap_pass::{self, Budget, Publish, Served, texture_pass};
-use super::plan::{DESCRIPTOR_DWORDS, TablePlan};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc;
 use crate::descriptor::record::{DEPTH_TAG, TARGET_TAG};
-use crate::descriptor::standin;
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::{target_record, view_at};
 use crate::host::Host;
@@ -47,7 +45,7 @@ use crate::pipeline::host_build::HostPipeline;
 use crate::resource::copies::{self, Ask, DENY_SHADER};
 use crate::resource::objects::{buffer_memory_at, description_at};
 use crate::resource::placed::placed_texture;
-use ravana_programs::native::ResourceKind;
+use ravana_programs::native::{ResourceKind, RootKind};
 
 /// The early pass's budget in milliseconds a frame.
 static EARLY: Number = Number::new("RAVANA_EARLY_TEXTURES_MS");
@@ -103,12 +101,11 @@ pub const MOST_SOURCES: usize = 1_024;
 /// The byte of a constant buffer holding the first record a bake reads.
 const RECORDS_FIRST: usize = 0x78;
 
-/// The most records a bake reads of a structured buffer by its constants.
-const MOST_RECORDS: u64 = 256;
+/// The most records a bake reads of a buffer by its constants.
+const MOST_RECORDS: u32 = 256;
 
-/// The bytes of a structured buffer a bake reads when its constants name
-/// no records.
-const RECORD_BYTES: u64 = 64 << 10;
+/// The most bytes a bake reads of one constant buffer or buffer view.
+const MOST_READ: u64 = 64 << 10;
 
 /// What the draw path gives the hook ahead of a graphics draw.
 #[derive(Debug)]
@@ -237,26 +234,34 @@ pub fn sources(words: impl IntoIterator<Item = u32>, holds: impl Fn(u32) -> bool
     found
 }
 
-/// The records a bake reads of a structured buffer of `bytes` with
-/// `stride`, by the first and end record the constants `words` name at
-/// byte 0x78 and 0x7c: their byte range when end is past first, by at
-/// most 256 records, inside the buffer; else its first 64 KiB.
-pub fn record_bytes(words: &[u32], stride: u64, bytes: u64) -> (u64, u64) {
+/// The records a constant buffer's `words` name for a bake, the first
+/// and the end at bytes 0x78 and 0x7c: when end is past first by 256
+/// records at most.
+pub fn record_range(words: &[u32]) -> Option<(u32, u32)> {
     let at = RECORDS_FIRST / 4;
-    let named = words.get(at).zip(words.get(at + 1));
-    if let Some((&first, &end)) = named {
-        let (first, end) = (u64::from(first), u64::from(end));
-        if end > first && end - first <= MOST_RECORDS && stride > 0 && end * stride <= bytes {
-            return (first * stride, end * stride);
-        }
+    match words.get(at..at + 2) {
+        Some(&[first, end]) if end > first && end - first <= MOST_RECORDS => Some((first, end)),
+        _ => None,
     }
-    (0, bytes.min(RECORD_BYTES))
 }
 
-/// The words of title memory `[address, address + bytes)`, none where it
-/// cannot be read.
+/// The bytes a bake reads of a buffer view of `bytes` whose records are
+/// `stride` apart: from the first to the end record of `range` when they
+/// lie inside it, else from its start; 64 KiB at most.
+pub fn record_bytes(range: Option<(u32, u32)>, stride: u64, bytes: u64) -> (u64, u64) {
+    let (from, to) = match range {
+        Some((first, end)) if stride > 0 && u64::from(end) * stride <= bytes => {
+            (u64::from(first) * stride, u64::from(end) * stride)
+        }
+        _ => (0, bytes),
+    };
+    (from, to.min(from + MOST_READ))
+}
+
+/// The words of title memory `[address, address + bytes)`, 64 KiB at
+/// most, none where it cannot be read.
 fn words_at(address: u64, bytes: u64) -> Vec<u32> {
-    let length = usize::try_from(bytes / 4 * 4).unwrap_or(0);
+    let length = usize::try_from(bytes.min(MOST_READ) / 4 * 4).unwrap_or(0);
     let mut read = vec![0_u8; length];
     if length == 0 || !ravana_sys::safe::read(usize::try_from(address).unwrap_or(0), &mut read) {
         return Vec::new();
@@ -268,94 +273,95 @@ fn words_at(address: u64, bytes: u64) -> Vec<u32> {
         .collect()
 }
 
-/// A structured buffer a bake reads: its title address and bytes and the
-/// stride of its records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Records {
-    /// Where its first element lies.
-    address: u64,
-    /// Its bytes from there.
-    bytes: u64,
-    /// The bytes of a record.
-    stride: u64,
-}
-
-/// The structured buffer `view` shows, when it shows one: a buffer view
-/// with a stride, its first element and count.
-fn records_of(view: &TitleView) -> Option<Records> {
-    let (TitleView::Resource {
-        resource,
-        description: Some(words),
-    }
-    | TitleView::Unordered {
-        resource,
-        description: Some(words),
-        ..
-    }) = view
-    else {
-        return None;
+/// The title memory the buffer view `view` reads, from its first element
+/// over its elements: a shader or unordered view of a buffer object, or a
+/// placed buffer's; none for any other view.
+fn viewed_bytes(view: &TitleView) -> Option<(u64, u64)> {
+    let (base, words, unordered) = match view {
+        TitleView::Resource {
+            resource,
+            description: Some(words),
+        } => (unsafe { buffer_memory_at(*resource) }?.0, *words, false),
+        TitleView::Unordered {
+            resource,
+            description: Some(words),
+            ..
+        } => (unsafe { buffer_memory_at(*resource) }?.0, *words, true),
+        TitleView::Placed {
+            unordered,
+            resource,
+            view,
+        } if resource[0] == 1 => (
+            u64::from(view[11]) << 32 | u64::from(view[10]),
+            view[..10].try_into().ok()?,
+            *unordered,
+        ),
+        _ => return None,
     };
-    let (start, length) = unsafe { buffer_memory_at(*resource) }?;
-    let first = u64::from(words[4]) | u64::from(words[5]) << 32;
-    let stride = u64::from(words[7]);
-    let address = start.checked_add(first.checked_mul(stride)?)?;
-    let bytes = (u64::from(words[6]) * stride).min(length.saturating_sub(address - start));
-    (stride > 0).then_some(Records {
-        address,
-        bytes,
-        stride,
-    })
+    if words[1] != 1 {
+        return None;
+    }
+    let buffer = pc::BufferView::of(&words, unordered);
+    let element = buffer.element();
+    Some((
+        base.checked_add(buffer.first.checked_mul(element)?)?,
+        u64::from(buffer.count) * element,
+    ))
 }
 
-/// The words a bake draw's sources are named by: its root constants, the
-/// constant buffers its stages read through tables, and the records of
-/// the structured buffers they read through tables.
+/// The words a bake draw's sources are named by, each stage's in turn:
+/// the constant buffers it reads through tables, then its root constants,
+/// and for the last stage the buffer views it reads through tables, from
+/// the first to the end record the last of its constant buffers to name
+/// them picks, else from their start, 64 KiB of each at most.
 fn candidate_words(ahead: &Ahead<'_>) -> Vec<u32> {
     let roots = &ahead.state.graphics;
-    let mut words: Vec<u32> = roots
-        .iter()
-        .filter_map(|root| match root {
-            Root::Constants(values) => Some(values.iter().copied()),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    let mut constants = Vec::new();
-    let mut buffers = Vec::new();
-    for stage in &ahead.pipeline.stages {
-        let plan = TablePlan::of(
-            &stage.translation.resources,
-            &stage.translation.program.views,
-        );
-        for slot in &plan.slots {
-            let Some(Root::Table(table)) = roots.get(usize::from(slot.slot)) else {
-                continue;
-            };
-            for entry in &slot.entries {
-                let number = u64::from(entry.offset / DESCRIPTOR_DWORDS);
-                let handle = usize::try_from(table + number * 32).unwrap_or(0);
-                let Some(view) = (unsafe { view_at(handle) }) else {
-                    continue;
-                };
-                match (entry.kind, &view) {
-                    (ResourceKind::Cbv, TitleView::Constant { address, size }) => {
-                        constants.push(words_at(*address, u64::from(*size)));
-                    }
-                    (ResourceKind::Srv | ResourceKind::Uav, view) => {
-                        buffers.extend(records_of(view));
-                    }
-                    _ => {}
-                }
+    let entry = |slot: u8, offset: u32| {
+        let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
+            return None;
+        };
+        let handle = usize::try_from(table.checked_add(u64::from(offset) * 4)?).ok()?;
+        unsafe { view_at(handle) }
+    };
+    let mut words = Vec::new();
+    let last = ahead.pipeline.stages.len().saturating_sub(1);
+    for (place, stage) in ahead.pipeline.stages.iter().enumerate() {
+        let bindings = &stage.translation.resources;
+        let mut range = None;
+        for binding in bindings
+            .iter()
+            .filter(|binding| binding.root == RootKind::Table && binding.kind == ResourceKind::Cbv)
+        {
+            if let Some(TitleView::Constant { address, size }) =
+                entry(binding.slot, binding.table_offset)
+            {
+                let read = words_at(address, u64::from(size));
+                range = record_range(&read).or(range);
+                words.extend(read);
             }
         }
-    }
-    let named = constants.first().cloned().unwrap_or_default();
-    for read in &constants {
-        words.extend_from_slice(read);
-    }
-    for records in buffers {
-        let (from, to) = record_bytes(&named, records.stride, records.bytes);
-        words.extend(words_at(records.address + from, to - from));
+        for binding in bindings
+            .iter()
+            .filter(|binding| binding.root == RootKind::Constants)
+        {
+            if let Some(Root::Constants(values)) = roots.get(usize::from(binding.slot)) {
+                words.extend(values.iter().copied());
+            }
+        }
+        if place != last {
+            continue;
+        }
+        for binding in bindings
+            .iter()
+            .filter(|binding| binding.root == RootKind::Table && binding.kind == ResourceKind::Srv)
+        {
+            let viewed = entry(binding.slot, binding.table_offset);
+            let Some((address, bytes)) = viewed.as_ref().and_then(viewed_bytes) else {
+                continue;
+            };
+            let (from, to) = record_bytes(range, u64::from(binding.stride), bytes);
+            words.extend(words_at(address.saturating_add(from), to - from));
+        }
     }
     words
 }
@@ -628,9 +634,7 @@ pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
     }
     if view_heap != 0 {
         let sources = bake_sources(ahead, &targets);
-        standin::without(|| unsafe {
-            bake_pass(host, ahead.list, view_heap, (bake, first), &sources)
-        });
+        unsafe { bake_pass(host, ahead.list, view_heap, (bake, first), &sources) };
     }
     true
 }

@@ -16,7 +16,7 @@ use crate::descriptor::pc::SHADER_READ;
 use crate::descriptor::write::{render_target, shader_resource, view_at};
 use crate::draw::bake::{
     MOST_SOURCES, Shape, bake_pass, bake_pass_runs, bound_targets, bring_up, early_pass, is_bake,
-    may_source, record_bytes, sources, texture_in,
+    may_source, record_bytes, record_range, sources, texture_in,
 };
 use crate::draw::heap_pass::{forget_heap, slot_made};
 use crate::list::handoff::{Run, Side};
@@ -74,21 +74,31 @@ fn sources_from_words() {
     assert_eq!(found[MOST_SOURCES - 1], 1_024);
 }
 
-/// The records a bake reads: from the first to the end record its
-/// constants name at bytes 0x78 and 0x7c, by at most 256 records inside
-/// the buffer; else the buffer's first 64 KiB.
+/// The records a bake reads: from the first to the end record a constant
+/// buffer names at bytes 0x78 and 0x7c, by at most 256 records inside the
+/// view; else the view from its start; 64 KiB at most either way.
 #[test]
 fn records_by_constants() {
     let mut words = vec![0_u32; 32];
     (words[30], words[31]) = (2, 5);
-    assert_eq!(record_bytes(&words, 304, 10_000), (608, 1_520));
-    assert_eq!(record_bytes(&words, 304, 1_000), (0, 1_000));
+    assert_eq!(record_range(&words), Some((2, 5)));
+    assert_eq!(
+        record_bytes(record_range(&words), 304, 10_000),
+        (608, 1_520)
+    );
+    assert_eq!(record_bytes(record_range(&words), 304, 1_000), (0, 1_000));
+    (words[30], words[31]) = (0, 256);
+    assert_eq!(
+        record_bytes(record_range(&words), 304, 1 << 20),
+        (0, 65_536)
+    );
     (words[30], words[31]) = (5, 5);
-    assert_eq!(record_bytes(&words, 304, 200_000), (0, 65_536));
+    assert_eq!(record_range(&words), None);
+    assert_eq!(record_bytes(None, 304, 200_000), (0, 65_536));
     (words[30], words[31]) = (0, 300);
-    assert_eq!(record_bytes(&words, 16, 200_000), (0, 65_536));
-    assert_eq!(record_bytes(&words[..20], 16, 4_096), (0, 4_096));
-    assert_eq!(record_bytes(&words, 0, 4_096), (0, 4_096));
+    assert_eq!(record_range(&words), None);
+    assert_eq!(record_range(&words[..20]), None);
+    assert_eq!(record_bytes(Some((0, 4)), 0, 4_096), (0, 4_096));
 }
 
 /// On the card: a bake's sources are made on the card through the view

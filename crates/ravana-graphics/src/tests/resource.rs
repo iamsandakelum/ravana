@@ -410,6 +410,33 @@ fn copyable_footprints_of_plain_textures() {
     assert_eq!(footprints(&texture(28, 8, 8, 1), 1, 1, 0).3, u64::MAX);
 }
 
+/// Footprints asked with no description are all unknown, and so is their
+/// total.
+#[test]
+fn copyable_footprints_of_no_description() {
+    let mut layouts = [Placed::default(); 2];
+    let mut rows = [0_u32; 2];
+    let mut row_sizes = [0_u64; 2];
+    let mut total = 0_u64;
+    unsafe {
+        copyable_footprints(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            0,
+            2,
+            0,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            row_sizes.as_mut_ptr(),
+            &raw mut total,
+        );
+    }
+    assert!(layouts.iter().all(|placed| placed.offset == u64::MAX));
+    assert_eq!(rows, [u32::MAX; 2]);
+    assert_eq!(row_sizes, [u64::MAX; 2]);
+    assert_eq!(total, u64::MAX);
+}
+
 /// Case 8.1.9: a depth-stencil texture of two levels and two slices
 /// gives its depth plane's footprints then its stencil plane's, pitched to
 /// 512, from the base asked; a ninth subresource does not exist.

@@ -20,6 +20,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use ravana_formats::{Error as LayoutError, Texture};
 use windows::Win32::Graphics::Direct3D12::{
@@ -144,7 +145,13 @@ pub struct PcTexture {
     /// Made in place of a copy with fewer levels, whose slots are made
     /// again once this one is filled.
     grown: AtomicBool,
+    /// When it was made.
+    made: Instant,
 }
+
+/// How long a copy counts as made a moment ago, for the stand-ins of the
+/// slots draws read through tables made afresh.
+const FRESH: Duration = Duration::from_secs(1);
 
 /// The depth side is behind its twin.
 pub const DEPTH_BEHIND: u32 = 1;
@@ -300,6 +307,11 @@ impl PcTexture {
     /// sent after read them.
     pub fn filled(&self) -> bool {
         self.taken.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether it was made within the last second.
+    pub fn fresh(&self) -> bool {
+        self.made.elapsed() < FRESH
     }
 
     /// Whether it lies in the PC's memory.
@@ -695,6 +707,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             of: OnceLock::new(),
             behind: AtomicU32::new(0),
             grown: AtomicBool::new(side.grown.swap(false, Ordering::AcqRel)),
+            made: Instant::now(),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -1065,6 +1078,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
         grown: AtomicBool::new(false),
+        made: Instant::now(),
     }))
 }
 
@@ -2040,7 +2054,7 @@ pub fn may_stage() -> bool {
 }
 
 /// Counts `bytes` staged in `took`.
-pub fn spend(bytes: u64, took: std::time::Duration) {
+pub fn spend(bytes: u64, took: Duration) {
     let frame = crate::queue::presents();
     let now = super::room::now_ms();
     let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
