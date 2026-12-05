@@ -25,11 +25,11 @@ fn slot_bytes(card: &PcHeap, slot: u32, size: usize) -> Vec<u8> {
 }
 
 /// Stand-ins on while it lives, off again when it goes.
-struct On;
+pub(super) struct On;
 
 impl On {
     /// Turns stand-ins on.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         set_on(true);
         Self
     }

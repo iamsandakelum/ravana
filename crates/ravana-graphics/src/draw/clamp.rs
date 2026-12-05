@@ -14,6 +14,15 @@
 //! reading records clamped together follow one another with nothing
 //! between, and goes back to common once, at the list's close, when the
 //! budget's words go to memory the processor reads at the next submission.
+//! A clamp given a trail writes there what it let run, which the processor
+//! can read after the card is lost, `draw::trail`. Executions of one
+//! record with no count, nearly all of the title's, are clamped together
+//! instead by a pass of the list's, `draw::batch`, from the first of them
+//! until anything may write what they read: a dispatch, a draw whose
+//! program stores, another call of the title that records, or a pass that
+//! cannot take the next record; each reads its record in the pass's
+//! places, which go back to common at the list's close as the scratch
+//! does.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +42,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use super::indirect;
+use super::scratch::Scratch;
+use super::{batch, indirect};
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::pipeline::host_build::HostPipeline;
@@ -62,6 +72,9 @@ const COUNTED: u32 = 1;
 
 /// The flag of a clamp ahead of the records' use.
 const AHEAD: u32 = 2;
+
+/// The flag of a clamp that writes what it let run in a trail.
+const TRAIL: u32 = 4;
 
 /// The least scratch.
 const LEAST_SCRATCH: u64 = 64 << 10;
@@ -162,6 +175,9 @@ pub struct Records {
     pub count: Option<(u64, u64)>,
     /// Whether they are clamped ahead of their use, for a window.
     pub ahead: bool,
+    /// The card address of the trail the clamp writes what it let run in
+    /// and the mark it writes it under, when it has one.
+    pub trail: Option<(u64, u32)>,
 }
 
 /// A base address and an offset from it the clamp reads at: as given when
@@ -181,7 +197,8 @@ pub fn count_place(records: &Records) -> u64 {
 
 /// Records on `list` the clamp of `records` by `clamp` into the scratch at
 /// card address `scratch`, which holds the records and their count after
-/// them, charging the budget at card address `budget`; false, recording
+/// them, charging the budget at card address `budget` and telling the
+/// records' trail, when they have one, what it let run; false, recording
 /// nothing, when an address is not on a whole dword or the records' layout
 /// is refused.
 pub fn record(
@@ -210,7 +227,9 @@ pub fn record(
         .count
         .map_or((source, 0), |(address, offset)| based(address, offset, 4));
     let flags = (if records.count.is_some() { COUNTED } else { 0 })
-        | (if records.ahead { AHEAD } else { 0 });
+        | (if records.ahead { AHEAD } else { 0 })
+        | (if records.trail.is_some() { TRAIL } else { 0 });
+    let (trail, mark) = records.trail.unwrap_or((scratch, 0));
     let constants = [
         records.kind,
         records.stride,
@@ -218,16 +237,18 @@ pub fn record(
         offset,
         flags,
         count_offset,
+        mark,
     ];
     unsafe {
         list.SetComputeRootSignature(&clamp.root);
     }
     unsafe { list.SetPipelineState(&clamp.pipeline) };
-    unsafe { list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0) };
+    unsafe { list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0) };
     unsafe { list.SetComputeRootShaderResourceView(1, source) };
     unsafe { list.SetComputeRootShaderResourceView(2, count) };
     unsafe { list.SetComputeRootUnorderedAccessView(3, scratch) };
     unsafe { list.SetComputeRootUnorderedAccessView(4, budget) };
+    unsafe { list.SetComputeRootUnorderedAccessView(5, trail) };
     if records.most > 0 {
         unsafe { list.Dispatch(records.most.div_ceil(GROUP), 1, 1) };
     }
@@ -235,7 +256,7 @@ pub fn record(
 }
 
 /// A barrier moving `resource` from `before` to `after`.
-fn moved(
+pub fn moved(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
@@ -255,7 +276,7 @@ fn moved(
 }
 
 /// A barrier waiting for every unordered access before it.
-fn all_written() -> D3D12_RESOURCE_BARRIER {
+pub fn all_written() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -265,6 +286,15 @@ fn all_written() -> D3D12_RESOURCE_BARRIER {
             }),
         },
     }
+}
+
+/// Where a list's passes of clamps write their records.
+#[derive(Debug)]
+struct Places {
+    /// The buffer.
+    buffer: Buffer,
+    /// Whether it is readable as arguments now; else common.
+    readable: bool,
 }
 
 /// A PC list's indirect state, spec 06 2.6: the budget its clamps charge
@@ -287,6 +317,14 @@ pub struct ListIndirect {
     readable: bool,
     /// The host pipelines the list's draws bound, kept until it has run.
     pipelines: Vec<Arc<HostPipeline>>,
+    /// The pass of clamps open in this recording, with the title calls
+    /// the list had counted when it opened.
+    batch: Option<(batch::JobList, u64)>,
+    /// Where passes write their clamped records, made at the first.
+    places: Option<Places>,
+    /// The card addresses of the argument copies executions read lately,
+    /// newest first, which a new pass reads.
+    recent: Vec<u64>,
     /// Whether the list closed since it last kept a pipeline.
     closed: bool,
 }
@@ -428,6 +466,68 @@ impl ListIndirect {
         Some(scratch.gpu)
     }
 
+    /// The card resource and byte an execution of the record of `kind` at
+    /// byte `offset` of the argument copy at card address `copy` reads:
+    /// clamped by the open pass while the list's title calls are still
+    /// `calls` and it takes the record, else by a pass recorded on `list`
+    /// now, of `host`'s device, its table in `scratch`. None, recording
+    /// nothing, when no pass can be made or take the record.
+    pub fn batched(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        scratch: &mut Scratch,
+        (copy, offset, kind, calls): (u64, u64, u32, u64),
+    ) -> Option<(ID3D12Resource, u64)> {
+        self.recent.retain(|&kept| kept != copy);
+        self.recent.insert(0, copy);
+        self.recent.truncate(batch::COPIES);
+        if let Some((table, opened)) = self.batch.as_mut()
+            && *opened == calls
+            && let Some(place) = table.slot_of(copy, offset, kind)
+        {
+            let places = self.places.as_ref()?;
+            return Some((places.buffer.resource.clone(), u64::from(place)));
+        }
+        self.batch = None;
+        let clamp = batch::shared(host)?;
+        let budget = self.budget(host, list)?;
+        let piece = scratch.take(host, batch::JOB_LIST_BYTES)?;
+        if self.places.is_none() {
+            self.places = Some(Places {
+                buffer: factory::make(host, Kind::Unordered, batch::DESTINATION_BYTES)?,
+                readable: false,
+            });
+        }
+        let mut copies = [copy; batch::COPIES];
+        for (kept, recent) in copies.iter_mut().zip(&self.recent) {
+            *kept = *recent;
+        }
+        let places = self.places.as_mut()?;
+        let before = if places.readable {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        batch::record(
+            list,
+            clamp,
+            (&places.buffer.resource, before),
+            (copies, piece.gpu, budget),
+        );
+        places.readable = true;
+        let resource = places.buffer.resource.clone();
+        let mut table = unsafe { batch::JobList::new(piece.cpu, copies) };
+        let place = table.slot_of(copy, offset, kind)?;
+        self.batch = Some((table, calls));
+        Some((resource, u64::from(place)))
+    }
+
+    /// Closes the open pass, as what follows may write what it read.
+    pub fn close_batch(&mut self) {
+        self.batch = None;
+    }
+
     /// The scratch the last clamp wrote, readable as arguments.
     pub fn scratch(&self) -> Option<&ID3D12Resource> {
         self.scratch.as_ref().map(|scratch| &scratch.resource)
@@ -464,6 +564,17 @@ impl ListIndirect {
             }
         }
         self.readable = false;
+        if let Some(places) = self.places.as_mut().filter(|places| places.readable) {
+            unsafe {
+                list.ResourceBarrier(&[moved(
+                    &places.buffer.resource,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            places.readable = false;
+        }
+        self.batch = None;
         if let (true, Some(card), Some(mapped)) = (self.zeroed, &self.card, &self.mapped) {
             unsafe {
                 list.ResourceBarrier(&[moved(

@@ -9,6 +9,7 @@
 //! modules main's audio crate serves.
 
 pub mod audio;
+pub mod bvh;
 pub mod com;
 pub mod d3d12x;
 pub mod diag;

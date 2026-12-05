@@ -43,8 +43,8 @@ static NO_SLOTS_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether a table too wide to make afresh was said.
 static TOO_WIDE_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Whether a call dropped for a root unordered view naming no memory was
-/// said.
+/// Whether a call dropped for a root shader-resource or unordered view
+/// with no copy behind it was said.
 static NOWHERE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether a call dropped for want of descriptor heaps was said.
@@ -319,11 +319,12 @@ pub fn table_of(
 }
 
 /// Binds the root view `view` of `kind`: a table of one view when it is
-/// tabled, else a root descriptor where a copy holds its address, and
-/// where none does, or the title set none, zeros for a constant or
-/// shader-resource view, so no program reads an unset root view. False
-/// when no slot is free for its table, there are no zeros, or a root
-/// unordered view names no memory, said once.
+/// tabled, else a root descriptor as `buffers::root_view` finds it. A
+/// constant view the title set none for, or that no copy or fill holds,
+/// reads 64 KiB of zeros, all a constant view can read. Nothing bounds
+/// what a root shader-resource or unordered view reads, so one with no
+/// copy behind it drops the call, said once. False when no slot is free
+/// for its table, there are no zeros, or the call is dropped.
 fn bind_view(
     view: &RootView,
     kind: ViewKind,
@@ -351,17 +352,17 @@ fn bind_view(
         .and_then(|address| buffers::root_view(address, kind == ViewKind::Cbv, None, &mut *heaps));
     let gpu = match (found, kind) {
         (Some(gpu), _) => gpu,
-        (None, ViewKind::Uav) => {
-            if !NOWHERE_SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(target: "d3d12", slot = view.slot, "a call whose root unordered view names no memory is dropped");
-            }
-            return false;
-        }
-        (None, _) => {
+        (None, ViewKind::Cbv) => {
             let Some(zeros) = heaps.zeros() else {
                 return false;
             };
             zeros
+        }
+        (None, _) => {
+            if !NOWHERE_SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "d3d12", slot = view.slot, "a call whose root shader-resource or unordered view has no copy behind it is dropped, as nothing bounds what it reads");
+            }
+            return false;
         }
     };
     recorder.bind(

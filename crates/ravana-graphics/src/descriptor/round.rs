@@ -1,22 +1,35 @@
-//! The title's own writes into its placed shader-visible descriptor heaps
-//! (spec 05 3.23 at its plainest). The title copies descriptor records
-//! into a heap placed in its own memory as bytes, with no call, so the
-//! card side never hears of them. Before each submission's lists run, a
-//! round asks the write log which pages of every such heap with a card
-//! side were written since the round before, and makes again on the card
-//! the slots on them: a slot made from the same record is left as it is,
-//! and one holding no record that shows nothing is passed by. A run of
-//! pages that cannot be read is left for the round after its next write.
-//! Memory the write log cannot answer for is looked at whole every round,
-//! said once.
+//! The title's own writes into its placed shader-visible descriptor heaps,
+//! spec 05 3.23. The title copies descriptor records into a heap placed in
+//! its own memory as bytes, with no call, so the card side never hears of
+//! them. Before each submission's lists run, a round asks the write log
+//! which pages of every such heap with a card side were written since the
+//! round before, and compares each slot's record on them with the one it
+//! held when last looked at; only a record that changed is looked at
+//! further. A record that went is made null where its slot shows one. A
+//! new record is made again on the card, over up to six threads, except
+//! where draws make it: a slot a draw read through a table within 8 frames
+//! is left to the draws (spec 05 3.16), as the title builds each draw's
+//! tables by copying records, tens of thousands a frame, and a draw makes
+//! each slot it reads whose record is not the one it shows; and a constant
+//! or placed view waits 4 frames for a draw, after which a round makes it
+//! unless a draw reads it through a table by then. A run of pages that
+//! cannot be read is left for the round after its next write, and memory
+//! the write log cannot answer for is looked at whole every round, said
+//! once. Each second the meter is told, a frame, the pages and slots looked
+//! at, the slots made, left to the draws, put to wait and made after it,
+//! and the time spent asking, comparing and making.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use super::heap::{self, DescriptorHeap};
 use super::pc::{self, PcHeap};
 use super::record::VIEW_TAG;
+use crate::draw::heap_pass;
+use crate::draw::stamps::{READ, Stamps, now};
 use crate::host::Host;
-use crate::memory::copy::Notes;
+use crate::memory::copy::{Notes, PAGE as NOTE_PAGE};
 
 /// Whether a heap the write log cannot answer for was said.
 static UNWATCHED_SAID: AtomicBool = AtomicBool::new(false);
@@ -24,15 +37,111 @@ static UNWATCHED_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether the first slot a round made again was said.
 static FIRST_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether the rounds' line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
 /// Slots rounds looked at.
 static LOOKED: AtomicU64 = AtomicU64::new(0);
 
-/// Slots rounds made again on the card, or found made from the same
-/// record.
+/// Slots rounds made again on the card.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
-/// What rounds keep of one heap: the pages last looked at, and whether
-/// the write log cannot answer for the heap's memory.
+/// What rounds counted since the meter last spoke, in the order of
+/// [`Told`].
+static TOLD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Microseconds rounds spent since the meter last spoke, in the order of
+/// [`Spent`].
+static SPENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// What a round counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// Pages of 64 KiB looked at.
+    Pages,
+    /// Slots looked at.
+    Looked,
+    /// Slots made again.
+    Made,
+    /// Slots left to the draws.
+    Left,
+    /// Slots put to wait for a draw.
+    Waiting,
+    /// Slots made after waiting.
+    WaitedMade,
+}
+
+/// Where a round's time goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spent {
+    /// Asking the write log.
+    Asking,
+    /// Reading the records and comparing them.
+    Comparing,
+    /// Making slots and leaving them to the draws.
+    Making,
+}
+
+/// The frames after a draw's read through a table that a new record of
+/// its slot is left to the draws.
+const LEFT_FRAMES: u32 = 8;
+
+/// The frames a constant or placed view's new record waits for a draw
+/// before a round makes it.
+const WAIT_FRAMES: u64 = 4;
+
+/// Adds `count` to what a round told of `told`.
+fn tell(told: Told, count: u64) {
+    if count != 0 {
+        TOLD[told as usize].fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// Adds the time since `since` to what rounds spent on `spent`.
+fn spend(spent: Spent, since: Instant) {
+    let micros = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    SPENT[spent as usize].fetch_add(micros, Ordering::Relaxed);
+}
+
+/// Tells, a frame over the second's `frames`, what rounds looked at, made,
+/// left to the draws and put to wait, and the time they spent, when any
+/// round looked at anything.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's slots and microseconds are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
+    let told = TOLD
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    let spent = SPENT
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if told.iter().all(|&count| count == 0) {
+        return;
+    }
+    let frames = frames.max(1) as f64;
+    let per = |count: u64| count as f64 / frames;
+    let ms = |micros: u64| micros as f64 / 1_000.0 / frames;
+    tracing::info!(
+        target: "d3d12",
+        pages = format_args!("{:.1}", per(told[Told::Pages as usize])),
+        looked = format_args!("{:.0}", per(told[Told::Looked as usize])),
+        made = format_args!("{:.1}", per(told[Told::Made as usize])),
+        left_to_draws = format_args!("{:.1}", per(told[Told::Left as usize])),
+        waiting = format_args!("{:.1}", per(told[Told::Waiting as usize])),
+        made_after_waiting = format_args!("{:.1}", per(told[Told::WaitedMade as usize])),
+        asking_ms = format_args!("{:.2}", ms(spent[Spent::Asking as usize])),
+        comparing_ms = format_args!("{:.2}", ms(spent[Spent::Comparing as usize])),
+        making_ms = format_args!("{:.2}", ms(spent[Spent::Making as usize])),
+        "records the title copied into its placed descriptor heaps, a frame"
+    );
+}
+
+/// What rounds keep of one heap: the pages last looked at, whether the
+/// write log cannot answer for the heap's memory, the record each mirrored
+/// slot held when last looked at, and the slots whose new record was left
+/// to the draws, each with the frame it was found in, oldest first.
 #[derive(Debug, Default)]
 pub struct Seen {
     /// Per page of the heap: the write log's stamp it was last looked at
@@ -40,6 +149,12 @@ pub struct Seen {
     notes: Notes,
     /// Whether the write log cannot answer for the heap's memory.
     unwatched: bool,
+    /// Per mirrored slot, the key of the record it held when last looked
+    /// at; 0 for none.
+    last: Vec<u64>,
+    /// The slots of constant and placed views whose new records wait for a
+    /// draw, by the frame they were found in, oldest first.
+    waiting: VecDeque<(u64, Vec<u32>)>,
 }
 
 impl Seen {
@@ -55,12 +170,7 @@ impl Seen {
                 &mut written,
             );
             if let Some(now) = asked {
-                return self
-                    .notes
-                    .stale(from, (from, to), &written, now, false)
-                    .iter()
-                    .map(|run| (run.from, run.to))
-                    .collect();
+                return self.written_since((from, to), &written, now);
             }
             self.unwatched = true;
             if !UNWATCHED_SAID.swap(true, Ordering::Relaxed) {
@@ -68,6 +178,66 @@ impl Seen {
             }
         }
         vec![(from, to)]
+    }
+
+    /// The runs of the heap's range `[from, to)` whose pages the write
+    /// log's stamps `written` (page, stamp), answered at `now`, show
+    /// written since they were last looked at, those pages then noted
+    /// looked at; the notes hold every page of the range from first use, so
+    /// a page no write touched since stays out.
+    pub fn written_since(
+        &mut self,
+        (from, to): (u64, u64),
+        written: &[(u64, u64)],
+        now: u64,
+    ) -> Vec<(u64, u64)> {
+        if from >= to {
+            return Vec::new();
+        }
+        let pages = usize::try_from((to - 1) / NOTE_PAGE - from / NOTE_PAGE + 1).unwrap_or(0);
+        if self.notes.taken.len() < pages {
+            self.notes.taken.resize(pages, 0);
+        }
+        self.notes
+            .stale(from, (from, to), written, now, false)
+            .iter()
+            .map(|run| (run.from, run.to))
+            .collect()
+    }
+
+    /// The slots of `shape` from `first` whose record in `bytes`, which
+    /// hold those slots whole from `first` on, is not the one last seen,
+    /// with the new record's key, 0 for none; the last seen ones become
+    /// these, made room for on first use.
+    pub fn changed(&mut self, shape: Shape, first: u32, bytes: &[u8]) -> Vec<(u32, u64)> {
+        let count = usize::try_from(shape.count).unwrap_or(0);
+        if self.last.len() < count {
+            self.last.resize(count, 0);
+        }
+        changed_records(shape, first, bytes, &mut self.last)
+    }
+
+    /// Puts `slots`, found in `frame`, to wait for a draw.
+    pub fn wait(&mut self, frame: u64, slots: Vec<u32>) {
+        self.waiting.push_back((frame, slots));
+    }
+
+    /// Takes the slots that have waited 4 frames or more by `frame`, in
+    /// order, each once.
+    pub fn take_waited(&mut self, frame: u64) -> Vec<u32> {
+        let mut done = Vec::new();
+        while self
+            .waiting
+            .front()
+            .is_some_and(|&(found, _)| found + WAIT_FRAMES <= frame)
+        {
+            if let Some((_, slots)) = self.waiting.pop_front() {
+                done.extend(slots);
+            }
+        }
+        done.sort_unstable();
+        done.dedup();
+        done
     }
 }
 
@@ -120,9 +290,111 @@ pub fn with_records(shape: Shape, first: u32, bytes: &[u8]) -> Vec<(u32, bool)> 
         .collect()
 }
 
-/// Makes again on `card` the slots of `title` on the pages written since
-/// the round before, on `host`: whether any was asked.
-fn round_of(host: &Host, title: &DescriptorHeap, card: &PcHeap) -> bool {
+/// The key of the record a slot's bytes `words` hold, as a slot made from
+/// it keeps it: `g` above `i`; 0 when they hold none.
+fn key_of(words: &[u8]) -> u64 {
+    let word = |at: usize| {
+        words
+            .get(at..at + 4)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    if word(0) == VIEW_TAG {
+        u64::from(word(8)) << 32 | u64::from(word(4))
+    } else {
+        0
+    }
+}
+
+/// The slots of `shape` from `first`, read from `bytes`, whose record's
+/// words are not those `last` holds for them, spec 05 3.23 step 5.2, with
+/// the new record's key, 0 for none; `last` takes the new keys. A slot past
+/// `last` is passed by.
+pub fn changed_records(
+    shape: Shape,
+    first: u32,
+    bytes: &[u8],
+    last: &mut [u64],
+) -> Vec<(u32, u64)> {
+    let step = usize::try_from(shape.step).unwrap_or(0).max(12);
+    let mut changed = Vec::new();
+    for (slot, words) in (first..).zip(bytes.chunks_exact(step)) {
+        let Some(seen) = usize::try_from(slot)
+            .ok()
+            .and_then(|slot| last.get_mut(slot))
+        else {
+            break;
+        };
+        let key = key_of(words);
+        if key != *seen {
+            *seen = key;
+            changed.push((slot, key));
+        }
+    }
+    changed
+}
+
+/// Whether a new record of `slot` is left to the draws in `frame`: a draw
+/// made or read it through a table within 8 frames, spec 05 3.16.
+pub fn left_to_draws(stamps: &Stamps, slot: u32, frame: u64) -> bool {
+    let stamp = stamps.of(slot);
+    stamp != 0 && now(frame).wrapping_sub(stamp & !READ) & !READ <= LEFT_FRAMES
+}
+
+/// Whether a record's key names a constant or a placed view, which waits
+/// for a draw.
+const fn waits_for_a_draw(key: u64) -> bool {
+    matches!(key >> 62, 1 | 2)
+}
+
+/// The threads that make a round's slots, with the round's own.
+const MAKERS: usize = 6;
+
+/// The slots a thread makes at a time.
+const MAKE_BATCH: usize = 256;
+
+/// Makes `slots` of `title` again on `card`, on `host`, not for a draw,
+/// in batches of 256 over up to six threads with this one.
+fn make_all(host: &Host, title: &DescriptorHeap, card: &PcHeap, slots: &[u32]) {
+    let batches = slots.len().div_ceil(MAKE_BATCH);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let batch = next.fetch_add(1, Ordering::Relaxed);
+            let start = batch.saturating_mul(MAKE_BATCH);
+            let Some(chunk) = slots.get(start..(start + MAKE_BATCH).min(slots.len())) else {
+                break;
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            for &slot in chunk {
+                pc::rebuild_slot(host, card, title, slot, false);
+            }
+        }
+    };
+    let helpers = batches.min(MAKERS).saturating_sub(1);
+    if helpers == 0 {
+        work();
+        return;
+    }
+    std::thread::scope(|scope| {
+        for _ in 0..helpers {
+            let _ = std::thread::Builder::new()
+                .name(String::from("ravana-heap-make"))
+                .spawn_scoped(scope, work);
+        }
+        work();
+    });
+}
+
+/// Looks at the slots of `title` on the pages written since the round
+/// before, in `frame`, on `host`, spec 05 3.23: each record not the one
+/// last seen is made again on `card`, unless it is a draw's table's,
+/// which the draw makes, or a constant or placed view's, which waits 4
+/// frames for a draw; then made, with those that waited, unless a draw
+/// reads them through a table by then. Whether any was made.
+fn round_of(host: &Host, title: &DescriptorHeap, card: &PcHeap, frame: u64) -> bool {
     let shape = Shape {
         start: title.start() as u64,
         step: u64::from(title.increment()),
@@ -131,43 +403,99 @@ fn round_of(host: &Host, title: &DescriptorHeap, card: &PcHeap) -> bool {
     if shape.step == 0 || shape.count == 0 {
         return false;
     }
-    let runs = title.seen().stale((shape.start, shape.end()));
-    let mut asked = false;
+    let state = heap_pass::state_of(title);
+    let tabled = |slot: u32| {
+        state
+            .as_ref()
+            .is_some_and(|state| left_to_draws(&state.stamps, slot, frame))
+    };
+    let asking = Instant::now();
+    let (runs, waited) = {
+        let mut seen = title.seen();
+        (
+            seen.stale((shape.start, shape.end())),
+            seen.take_waited(frame),
+        )
+    };
+    spend(Spent::Asking, asking);
+    let mut make = Vec::new();
+    for slot in waited.into_iter().filter(|&slot| slot < shape.count) {
+        if tabled(slot) {
+            tell(Told::Left, 1);
+        } else {
+            make.push(slot);
+            tell(Told::WaitedMade, 1);
+        }
+    }
+    let mut waiting = Vec::new();
+    let comparing = Instant::now();
     for run in runs {
         let (first, last) = shape.slots(run);
         if first >= last {
             continue;
         }
+        tell(Told::Pages, (run.1 - run.0).div_ceil(NOTE_PAGE));
         let at = shape.start + u64::from(first) * shape.step;
         let length = usize::try_from(u64::from(last - first) * shape.step).unwrap_or(0);
         let mut bytes = vec![0_u8; length];
         if !ravana_sys::safe::read(usize::try_from(at).unwrap_or(0), &mut bytes) {
             continue;
         }
-        let slots = with_records(shape, first, &bytes);
-        LOOKED.fetch_add(slots.len() as u64, Ordering::Relaxed);
-        for (slot, record) in slots {
-            if record || card.shows(slot) {
-                pc::rebuild_slot(host, card, title, slot, false);
-                ASKED.fetch_add(1, Ordering::Relaxed);
-                asked = true;
+        let changed = title.seen().changed(shape, first, &bytes);
+        tell(Told::Looked, u64::from(last - first));
+        LOOKED.fetch_add(u64::from(last - first), Ordering::Relaxed);
+        for (slot, key) in changed {
+            if state.is_some() && key != 0 {
+                if tabled(slot) {
+                    tell(Told::Left, 1);
+                    continue;
+                }
+                if waits_for_a_draw(key) {
+                    waiting.push(slot);
+                    continue;
+                }
             }
+            if key == 0 && !card.shows(slot) {
+                continue;
+            }
+            make.push(slot);
+            tell(Told::Made, 1);
         }
     }
-    asked
+    spend(Spent::Comparing, comparing);
+    tell(
+        Told::Waiting,
+        u64::try_from(waiting.len()).unwrap_or(u64::MAX),
+    );
+    if !waiting.is_empty() {
+        title.seen().wait(frame, waiting);
+    }
+    let making = Instant::now();
+    make_all(host, title, card, &make);
+    spend(Spent::Making, making);
+    ASKED.fetch_add(
+        u64::try_from(make.len()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    !make.is_empty()
 }
 
 /// Runs a round on `host` over every placed shader-visible heap with a
-/// card side, before a submission's lists run; the first slot asked for
-/// is said once, with the slots looked at so far.
+/// card side, before a submission's lists run; the first slot made is
+/// said once, with the slots looked at so far, and the rounds' line is
+/// given to the meter.
 pub fn round(host: &Host) {
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    let frame = crate::frames_begun();
     let mut asked = false;
     heap::each_visible(|title| {
         if !title.placed() {
             return;
         }
         if let Some(card) = title.made_card_side() {
-            asked |= round_of(host, title, &card);
+            asked |= round_of(host, title, &card, frame);
         }
     });
     if asked && !FIRST_SAID.swap(true, Ordering::Relaxed) {
@@ -180,7 +508,7 @@ pub fn round(host: &Host) {
     }
 }
 
-/// Slots rounds looked at, and slots they asked the card side to make.
+/// Slots rounds looked at, and slots they made again on the card.
 pub fn counts() -> (u64, u64) {
     (
         LOOKED.load(Ordering::Relaxed),

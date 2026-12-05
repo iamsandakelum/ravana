@@ -5,8 +5,9 @@
 //! state as the lists submitted so far leave it. Lists ask for uploads of
 //! the textures they read; at submission an upload is due the first time,
 //! when the write log says the texture's pages were written since, or,
-//! where the log cannot answer, when the bytes' digest changed, and never
-//! once the card wrote the copy. A depth texture shaders also write gets
+//! where the log cannot answer, when the bytes' digest changed, looked at
+//! once a frame and a video's taken as changing unread, and never once the
+//! card wrote the copy. A depth texture shaders also write gets
 //! a colour twin beside its copy, spec 07 3.6 for the 32- and 16-bit
 //! depth formats without stencil: unordered views show the twin, and the
 //! lists keep the two in step.
@@ -94,6 +95,8 @@ pub struct PcTexture {
     /// The digest of the bytes its last upload read where the write log
     /// could not answer.
     digest: AtomicU64,
+    /// What is known of those bytes from frame to frame.
+    unwatched: Mutex<Unwatched>,
     /// Whether the card wrote it: title memory is no longer uploaded over
     /// it.
     written: AtomicBool,
@@ -639,6 +642,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             format,
             taken: AtomicU64::new(0),
             digest: AtomicU64::new(0),
+            unwatched: Mutex::new(Unwatched::new()),
             written: AtomicBool::new(false),
             uploads: AtomicU32::new(0),
             uploaded_in: AtomicU64::new(0),
@@ -871,6 +875,7 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
         format,
         taken: AtomicU64::new(0),
         digest: AtomicU64::new(0),
+        unwatched: Mutex::new(Unwatched::new()),
         written: AtomicBool::new(true),
         uploads: AtomicU32::new(0),
         uploaded_in: AtomicU64::new(0),
@@ -1355,17 +1360,131 @@ unsafe fn ask(list: &mut HostList, resource: usize, now: bool) -> bool {
     true
 }
 
+/// Uploads counted since the meter last spoke: of copies that held a
+/// picture already, left for a later window, uploaded unread as a video's,
+/// and left out as their bytes were the same or looked at this frame.
+static UPLOAD_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Where [`UPLOAD_COUNTS`] counts uploads again.
+const AGAIN: usize = 0;
+
+/// Where it counts uploads left for a later window.
+const LEFT: usize = 1;
+
+/// Where it counts uploads of a video's bytes unread.
+const UNREAD: usize = 2;
+
+/// Where it counts uploads left out.
+const LEFT_OUT: usize = 3;
+
+/// Whether the uploads' line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Counts one upload at `at` of [`UPLOAD_COUNTS`], the line given to the
+/// meter the first time.
+fn count_upload(at: usize) {
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    UPLOAD_COUNTS[at].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Tells the uploads of the last second when there were any: those of
+/// copies that held a picture already, those left for a later window,
+/// those of a video's bytes unread, and those left out.
+fn speak(_frames: u64, _long: bool) {
+    let [again, left, unread, left_out] = UPLOAD_COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if again + left + unread + left_out > 0 {
+        tracing::info!(target: "d3d12", again, left, unread, left_out, "texture uploads in the last second");
+    }
+}
+
+/// Changes found in a row after which a copy's bytes are taken as a
+/// video's.
+const VIDEO_STREAK: u32 = 4;
+
+/// The frames a video's bytes are then taken as changing, unread.
+const VIDEO_FRAMES: u64 = 30;
+
+/// What is known, from frame to frame, of the bytes of a copy the write
+/// log cannot answer for, spec 07 3.8 step 11: the frame they were last
+/// looked at in, the changes their digest found in a row, and the frame
+/// until which they are taken as a video's, changing every frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unwatched {
+    /// The frame they were last looked at in, plus one; 0 before.
+    looked: u64,
+    /// Changes found in a row.
+    streak: u32,
+    /// Before this frame they are taken as changing, unread.
+    until: u64,
+}
+
+/// What a look at such bytes does in a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// Leaves them: they were looked at in this frame already.
+    Looked,
+    /// Uploads them unread, a video's.
+    Changing,
+    /// Digests them and compares the digest with the last upload's.
+    Digest,
+}
+
+impl Unwatched {
+    /// Nothing known.
+    pub const fn new() -> Self {
+        Self {
+            looked: 0,
+            streak: 0,
+            until: 0,
+        }
+    }
+
+    /// What looking at the bytes in `frame` does, the look noted: at most
+    /// one look a frame, and none of a video's bytes' digest.
+    pub const fn look(&mut self, frame: u64) -> Look {
+        if self.looked == frame + 1 {
+            return Look::Looked;
+        }
+        self.looked = frame + 1;
+        if frame < self.until {
+            Look::Changing
+        } else {
+            Look::Digest
+        }
+    }
+
+    /// Notes what the digest found in `frame`: four changes in a row take
+    /// the bytes as a video's for the next 30 frames, and bytes found the
+    /// same end the run.
+    pub const fn found(&mut self, frame: u64, changed: bool) {
+        if !changed {
+            self.streak = 0;
+            return;
+        }
+        self.streak = self.streak.saturating_add(1);
+        if self.streak >= VIDEO_STREAK {
+            self.until = frame + 1 + VIDEO_FRAMES;
+        }
+    }
+}
+
 /// The upload `upload` when it is due, its title memory read without
 /// faulting and every subresource of the copy detiled into a staging
 /// buffer at the host's footprints: due the first time, then when the
 /// write log says pages of the texture were written since the last
 /// upload, or, where the log cannot answer, when the bytes' digest differs
-/// from the last upload's. A copy holding the levels from its base on
-/// reads and watches only the bytes those levels lie in, spec 07 3.5, as
-/// the rest is other textures' memory. None as well where the upload is
-/// given up for good, for a texture without a console layout (said once)
-/// or a detile that fails, the copy noted as uploaded so that views show it
-/// as it is; and when the host gives no staging memory.
+/// from the last upload's. While the title presents frames, such bytes are
+/// looked at once a frame, and a video's are uploaded unread, as
+/// [`Unwatched`] says. A copy holding the levels from its base on reads
+/// and watches only the bytes those levels lie in, spec 07 3.5, as the
+/// rest is other textures' memory. None as well where the upload is given
+/// up for good, for a texture without a console layout (said once) or a
+/// detile that fails, the copy noted as uploaded so that views show it as
+/// it is; and when the host gives no staging memory.
 pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
     let description = &upload.description;
@@ -1384,14 +1503,36 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let size = usize::try_from(held.min(texture.size)).ok()?;
     let from = usize::try_from(upload.address).ok()?;
     let (stamp, watched) = due(copy, from, from.checked_add(size)?)?;
+    let frame = crate::queue::presenting().then(crate::queue::presents);
+    let unwatched = || {
+        copy.unwatched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    let look = match frame {
+        Some(frame) if !watched => unwatched().look(frame),
+        _ => Look::Digest,
+    };
+    if look == Look::Looked {
+        count_upload(LEFT_OUT);
+        return None;
+    }
     let mut title = vec![0_u8; size];
     crate::memory::copy::read_title(from, &mut title);
     let digest = if watched {
         0
+    } else if look == Look::Changing {
+        count_upload(UNREAD);
+        0
     } else {
         let digest = digest_of(&title);
-        if copy.taken.load(Ordering::Acquire) != 0 && copy.digest.load(Ordering::Acquire) == digest
-        {
+        let changed = copy.taken.load(Ordering::Acquire) == 0
+            || copy.digest.load(Ordering::Acquire) != digest;
+        if let Some(frame) = frame {
+            unwatched().found(frame, changed);
+        }
+        if !changed {
+            count_upload(LEFT_OUT);
             return None;
         }
         digest
@@ -1437,7 +1578,9 @@ pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
         &staged.buffer.resource,
         &staged.placed,
     );
-    copy.taken.store(staged.stamp, Ordering::Release);
+    if copy.taken.swap(staged.stamp, Ordering::AcqRel) != 0 {
+        count_upload(AGAIN);
+    }
     copy.digest.store(staged.digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
     list.hold_pooled(staged.buffer);
@@ -1583,8 +1726,9 @@ static CARRIED: Mutex<Vec<Upload>> = Mutex::new(Vec::new());
 const MOST_CARRIED: usize = 4_096;
 
 /// Leaves `upload` for a later submission, once for its copy, while fewer
-/// than 4,096 wait.
+/// than 4,096 wait; counted.
 pub fn carry(upload: &Upload) {
+    count_upload(LEFT);
     let mut carried = CARRIED.lock().unwrap_or_else(PoisonError::into_inner);
     if carried.len() < MOST_CARRIED
         && !carried

@@ -441,7 +441,7 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
         }
         let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
         for (waits, run) in entries {
-            held.extend(waits.into_iter().map(Held::Memory));
+            held.extend(waits.into_iter().map(fallback::memory));
             if !run.is_empty() {
                 held.push(Held::Run(run));
             }

@@ -49,6 +49,29 @@ pub struct ResourceDescription {
     pub flags: u32,
 }
 
+/// `D3D12_RESOURCE_DIMENSION_TEXTURE2D`.
+pub const TEXTURE_2D: u32 = 3;
+
+/// The layout field of a linear texture.
+pub const LINEAR_LAYOUT: u32 = 1;
+
+/// `DXGI_FORMAT_R8_UNORM`, a video plane's format.
+const R8_UNORM: u32 = 61;
+
+impl ResourceDescription {
+    /// Whether it is a plane the processor writes a video's frames into,
+    /// spec 07 3.8 step 11: a linear 2D texture of one level, one slice and
+    /// one sample in `R8_UNORM`.
+    pub const fn is_plane(&self) -> bool {
+        self.dimension == TEXTURE_2D
+            && self.layout == LINEAR_LAYOUT
+            && self.mips == 1
+            && self.depth_or_array == 1
+            && self.samples <= 1
+            && self.format == R8_UNORM
+    }
+}
+
 /// The bytes of an element of `format` and the texels on a side of one,
 /// for the formats sized without a layout; `None` for formats of unknown
 /// size (1-bit, video).

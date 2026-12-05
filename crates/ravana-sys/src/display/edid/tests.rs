@@ -46,6 +46,26 @@ fn amd(lowest: u8, highest: u8) -> Vec<u8> {
     vec![0x60 | 0x08, 0x1A, 0x00, 0x00, 2, 1, lowest, highest, 0]
 }
 
+/// AMD's block of version 3 giving `lowest` to `highest` in ten bits,
+/// FreeSync supported when `supported`.
+fn amd_wide(lowest: u8, highest: u16, supported: bool) -> Vec<u8> {
+    let narrow = u8::try_from(highest.min(255)).unwrap();
+    let mut block = vec![
+        0x60 | 0x0F,
+        0x1A,
+        0x00,
+        0x00,
+        3,
+        u8::from(supported),
+        lowest,
+        narrow,
+    ];
+    block.extend([0; 6]);
+    block.push(u8::try_from(highest & 0xFF).unwrap());
+    block.push(u8::try_from(highest >> 8).unwrap());
+    block
+}
+
 /// The HDMI Forum's block giving `lowest` to `highest`.
 fn hdmi_forum(lowest: u16, highest: u16) -> Vec<u8> {
     let packed = u8::try_from((lowest & 0x3F) | ((highest >> 8) << 6)).unwrap();
@@ -148,6 +168,26 @@ fn cta_blocks() {
     );
 }
 
+/// AMD's block counts only where its feature byte says FreeSync is
+/// supported, and from version 3 its highest rate takes ten bits: 48 to
+/// 300 Hz.
+#[test]
+fn amd_blocks_by_version() {
+    let limits = (0x0C, 48, 100);
+    assert_eq!(
+        evidence(&[base(4, 0, limits, 1), cta(&[amd_wide(48, 300, true)])])[0],
+        found(Evidence::FreeSync, 48, 300)
+    );
+    assert_eq!(
+        evidence(&[base(4, 0, limits, 1), cta(&[amd_wide(48, 144, true)])])[0],
+        found(Evidence::FreeSync, 48, 144)
+    );
+    assert_eq!(
+        evidence(&[base(4, 0, limits, 1), cta(&[amd_wide(48, 300, false)])]),
+        [found(Evidence::RangeOnly, 48, 100)]
+    );
+}
+
 /// Case 68: a DisplayID 2.0 extension with an Adaptive-Sync block gives
 /// its range as Adaptive-Sync, its highest one more than its fourth byte
 /// over its fifth's low bits; a DisplayID 1.3 section is not read for it.
@@ -194,11 +234,11 @@ fn ranges_past_255() {
 fn connectors() {
     assert_eq!(Connector::of(10), Connector::DisplayPort);
     assert_eq!(Connector::of(18), Connector::DisplayPort);
-    for panel in [6, 11, 13, 0x8000_0000] {
+    for panel in [11, 13, 0x8000_0000] {
         assert_eq!(Connector::of(panel), Connector::Panel);
     }
     assert_eq!(Connector::of(5), Connector::Hdmi);
-    for other in [0, 4, 15, 16, 0xFFFF_FFFF] {
+    for other in [0, 4, 6, 15, 16, 0xFFFF_FFFF] {
         assert_eq!(Connector::of(other), Connector::Other);
     }
 }

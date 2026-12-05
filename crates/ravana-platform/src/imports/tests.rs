@@ -2,8 +2,30 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
-use super::{PassThrough, Provenance, classify, resolve, table};
+use ravana_core::graphics::RayTracing;
+
+use super::{PassThrough, Provenance, classify, modules, resolve, table};
 use crate::host;
+
+/// Case 12 of spec 15, the table's part: where ray tracing runs off or on
+/// the card's own cores the `bvh` module serves the console's structure
+/// builder, so its library is never mapped; in software none serves it
+/// and the library maps.
+#[test]
+fn the_builder_is_served_unless_in_software() {
+    for (rays, served) in [
+        (RayTracing::Off, Some("bvh")),
+        (RayTracing::Hardware, Some("bvh")),
+        (RayTracing::Software, None),
+    ] {
+        let modules = modules(rays);
+        let serving = modules
+            .iter()
+            .find(|module| module.serves("XboxBvhBuilder.dll"))
+            .map(|module| module.name);
+        assert_eq!(serving, served, "{rays}");
+    }
+}
 
 /// Cases 8.1.2 and 8.1.3: a DLL nothing serves is missing with no list;
 /// with the default list a Windows API set passes through, while a console

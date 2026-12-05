@@ -66,6 +66,9 @@ pub struct Record {
     scene_input: bool,
     /// Why it is left out by choice, spec 09 3.18; none for one to make.
     left_out: Option<&'static str>,
+    /// Whether it is one of the ray-tracing structure builder's, spec 09
+    /// 3.18.
+    builds: bool,
     /// Where it stands in the build queue.
     queued: AtomicU8,
     /// Whether a worker took it from the list of slow pipelines.
@@ -107,6 +110,7 @@ impl Record {
         let mesh = stages.iter().any(|shader| shader.stage == "mesh");
         let screen_pass = state.as_ref().is_some_and(GraphicsState::screen_pass);
         let left_out = super::left_out::reason(&stages);
+        let builds = super::builder::of_builder(&stages);
         Self {
             key,
             stages,
@@ -114,6 +118,7 @@ impl Record {
             screen: (screen_pass && !mesh) || scene_input,
             scene_input,
             left_out,
+            builds,
             queued: AtomicU8::new(NOT_QUEUED),
             from_slow: AtomicBool::new(false),
             result: OnceLock::new(),
@@ -171,6 +176,12 @@ impl Record {
     /// Why it is left out by choice, spec 09 3.18; none for one to make.
     pub const fn left_out(&self) -> Option<&'static str> {
         self.left_out
+    }
+
+    /// Whether it is one of the ray-tracing structure builder's, spec 09
+    /// 3.18.
+    pub const fn builds(&self) -> bool {
+        self.builds
     }
 
     /// Where it stands in the build queue.
