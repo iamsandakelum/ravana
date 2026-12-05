@@ -16,6 +16,7 @@ pub mod pending;
 pub mod placed;
 pub mod query;
 pub mod record;
+pub mod send;
 pub mod state;
 pub mod thin;
 pub mod twins;

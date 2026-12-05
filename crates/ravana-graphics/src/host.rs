@@ -161,24 +161,84 @@ impl Host {
     /// submission waited for among it, runs behind them and the card's
     /// implicit states of their resources decay between the two.
     pub fn queue_lists(&self, lists: &[Option<ID3D12CommandList>]) {
-        let _turn = self
-            .submitted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        if crate::list::send::collect(lists) {
+            return;
+        }
+        let _turn = self.turn();
         unsafe { self.queue.ExecuteCommandLists(lists) };
     }
 
+    /// The submission lock, once every submission published to be sent
+    /// apart has been sent, spec 03 3.11: the look is made under the lock,
+    /// so nothing of another thread's goes to the queue between a
+    /// submission's publishing and its sending, and what is put there now
+    /// gets a higher value of the submit fence than any published. The
+    /// sender itself never waits.
+    fn turn(&self) -> std::sync::MutexGuard<'_, u64> {
+        loop {
+            let turn = self
+                .submitted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !crate::list::send::must_wait() {
+                return turn;
+            }
+            drop(turn);
+            crate::list::send::wait_sent();
+        }
+    }
+
+    /// Publishes a submission prepared to be sent apart, spec 03 3.11: the
+    /// next value of the submit fence is taken for it under the submission
+    /// lock, and what `sending` makes of that value goes to the sender
+    /// before the lock is let go, so every other submission to the queue
+    /// comes after it. The value, which the sender signals behind the
+    /// submission's lists.
+    pub fn publish(&self, sending: impl FnOnce(u64) -> crate::list::send::Sending) -> u64 {
+        let mut submitted = self
+            .submitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *submitted += 1;
+        let value = *submitted;
+        crate::list::send::push(sending(value));
+        value
+    }
+
+    /// Signals the submit fence to `value`, a published submission's, behind
+    /// what is on the queue, under the submission lock.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Call`] when the queue refuses the signal.
+    pub fn signal_value(&self, value: u64) -> Result<(), GraphicsError> {
+        let _turn = self.turn();
+        check("Signal", unsafe {
+            self.queue.Signal(&self.submit_fence, value)
+        })
+    }
+
     /// Signals the submit fence with the next value behind what is on the
-    /// queue, under the submission lock, and does not wait: the value.
+    /// queue, under the submission lock, and does not wait: the value. On a
+    /// thread collecting a submission to be sent apart the value is taken
+    /// and its signal collected, to go out behind what was collected before
+    /// it.
     ///
     /// # Errors
     ///
     /// [`GraphicsError::Call`] when the queue refuses the signal.
     pub fn signal_next(&self) -> Result<u64, GraphicsError> {
-        let mut submitted = self
-            .submitted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        if crate::list::send::collecting() {
+            let mut submitted = self
+                .submitted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *submitted += 1;
+            let value = *submitted;
+            crate::list::send::collect_signal(value);
+            return Ok(value);
+        }
+        let mut submitted = self.turn();
         *submitted += 1;
         let value = *submitted;
         check("Signal", unsafe {
@@ -214,10 +274,7 @@ impl Host {
     ///
     /// [`GraphicsError::Call`] when the fence or its event refuses.
     pub fn run_now(&self, lists: &[Option<ID3D12CommandList>]) -> Result<(), GraphicsError> {
-        let mut submitted = self
-            .submitted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut submitted = self.turn();
         let started = Instant::now();
         *submitted += 1;
         let value = *submitted;

@@ -295,6 +295,7 @@ fn waits_met_by_a_flight_in_the_air() {
     };
     let blocker: ID3D12Fence =
         unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    crate::list::send::wait_sent();
     unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
     let value = host.signal_next().unwrap();
     flights::force(true);
@@ -333,6 +334,7 @@ fn presents_wait_for_no_flight_at_stage_three() {
     };
     let blocker: ID3D12Fence =
         unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    crate::list::send::wait_sent();
     unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
     let value = host.signal_next().unwrap();
     flights::force_stage(3);
@@ -365,6 +367,7 @@ fn mappings_wait_for_the_flights_writing_there() {
     let destination = 0x000C_0000_0000;
     let blocker: ID3D12Fence =
         unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    crate::list::send::wait_sent();
     unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
     let value = host.signal_next().unwrap();
     flights::force(true);

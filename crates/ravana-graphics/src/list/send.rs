@@ -1,0 +1,391 @@
+//! Split sending, spec 03 3.11: with flights on and the landing's fetches
+//! on a copy queue of their own, a submission is prepared on the line's
+//! thread and sent by a thread of its own, `ravana-send`, so the next one
+//! is prepared meanwhile. While it prepares, the line's thread collects
+//! every call that would put lists on the queue, in order, and the
+//! constant views its steps on the card point at; then it publishes the
+//! submission under the host's submission lock with the value of the
+//! submit fence taken for it, and puts its flight in the landing line at
+//! once, so whatever is prepared next finds it in the air. The sender, in
+//! the order published, writes those constant views
+//! (`RAVANA_OFF_LINE`), waits for the submission's record round, makes
+//! again the slots that waited for textures, puts the collected calls on
+//! the queue one by one and signals the value. Every other submission to
+//! the queue first waits, under the same lock, until every published one
+//! is sent, so it comes after them with a higher value. A submission
+//! prepared within the one collected goes with it: its lists among the
+//! calls and its signal after them, every other submission waiting for
+//! that value as for a published one. The sender never takes the
+//! submissions' turn nor waits for a landing, so a holder of the turn may
+//! wait for published flights to land.
+//! `RAVANA_SUBMIT_SPLIT=0` prepares and sends on one thread.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use ravana_core::switches::{Flag, Rule};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12CommandList,
+};
+
+use crate::descriptor::aside::Ticket;
+use crate::host::Host;
+
+/// Whether submissions are sent apart while flights are on:
+/// `RAVANA_SUBMIT_SPLIT`, on unless 0.
+static SPLIT: Flag = Flag::new("RAVANA_SUBMIT_SPLIT", Rule::OnUnlessZero);
+
+/// Whether the constant views the steps on the card point at are written
+/// by the sender, with split sending: `RAVANA_OFF_LINE`, on unless 0.
+static OFF_LINE: Flag = Flag::new("RAVANA_OFF_LINE", Rule::OnUnlessZero);
+
+thread_local! {
+    /// Whether this thread is the sender.
+    static SENDER: Cell<bool> = const { Cell::new(false) };
+
+    /// What this thread collects in place of putting it on the queue while
+    /// it prepares a submission to be sent apart.
+    static COLLECTED: RefCell<Option<Collected>> = const { RefCell::new(None) };
+}
+
+/// What a submission prepared to be sent apart puts on the queue and
+/// points at, in order.
+#[derive(Debug, Default)]
+pub struct Collected {
+    /// What would have gone on the queue, in order.
+    puts: Vec<Put>,
+    /// The constant views its steps on the card point at: each slot's
+    /// processor handle, the bytes' card address and their size.
+    views: Vec<(usize, u64, u32)>,
+    /// The values of the submit fence taken meanwhile for signals of its
+    /// own, among `puts`.
+    signals: u64,
+}
+
+/// One thing that would have gone on the queue.
+#[derive(Debug)]
+enum Put {
+    /// A call putting lists on it.
+    Lists(Vec<Option<ID3D12CommandList>>),
+    /// A signal of the submit fence to a value taken for a submission
+    /// prepared within this one, which goes with it.
+    Signal(u64),
+}
+
+/// A submission published, for the sender.
+#[derive(Debug)]
+pub struct Sending {
+    /// The value of the submit fence signalled behind its lists.
+    value: u64,
+    /// The record round its lists wait for.
+    round: Ticket,
+    /// What it puts on the queue and points at.
+    collected: Collected,
+}
+
+/// SAFETY: Direct3D 12's objects are free-threaded; a submission is
+/// touched by the thread that publishes it, then by the sender alone.
+unsafe impl Send for Sending {}
+
+impl Sending {
+    /// A submission published with `value`, waiting for `round` and
+    /// putting `collected` on the queue.
+    pub fn new(value: u64, round: Ticket, collected: Collected) -> Self {
+        Self {
+            value,
+            round,
+            collected,
+        }
+    }
+
+    /// Sends it on `host`, spec 03 3.11: the constant views written, its
+    /// record round waited for, the slots that waited for textures made
+    /// again, the calls put on the queue in order, the value signalled.
+    fn send(self, host: &Host) {
+        let device = host.device();
+        for (slot, address, size) in self.collected.views {
+            let description = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: address,
+                SizeInBytes: size,
+            };
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slot };
+            unsafe { device.CreateConstantBufferView(Some(&raw const description), handle) };
+        }
+        let waiting = Instant::now();
+        self.round.wait();
+        tally(Count::RoundMicros, waiting);
+        super::handoff::remake_slots(host);
+        for put in &self.collected.puts {
+            match put {
+                Put::Lists(lists) => host.queue_lists(lists),
+                Put::Signal(value) => {
+                    if let Err(error) = host.signal_value(*value) {
+                        crate::failure::fail(&format!("a published submission's signal: {error}"));
+                    }
+                    signaled();
+                }
+            }
+        }
+        crate::output::keepalive::submitted();
+        if let Err(error) = host.signal_value(self.value) {
+            crate::failure::fail(&format!("a published submission's signal: {error}"));
+        }
+    }
+}
+
+/// What the sender counts.
+#[derive(Debug, Clone, Copy)]
+enum Count {
+    /// Submissions sent.
+    Sent,
+    /// Microseconds it worked.
+    Micros,
+    /// Microseconds of them it waited for record rounds.
+    RoundMicros,
+    /// Microseconds other submissions waited for it.
+    WaitedMicros,
+}
+
+/// What the sender counted since its last line, in the order of
+/// [`Count`].
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The submissions published and not yet sent, oldest first, how many
+/// were published and how many sent.
+#[derive(Debug)]
+struct Sends {
+    /// Those waiting for the sender.
+    waiting: VecDeque<Sending>,
+    /// Published so far.
+    published: u64,
+    /// Sent so far.
+    sent: u64,
+}
+
+/// The sends.
+static SENDS: Mutex<Sends> = Mutex::new(Sends {
+    waiting: VecDeque::new(),
+    published: 0,
+    sent: 0,
+});
+
+/// Told when a submission is published or sent.
+static MOVED: Condvar = Condvar::new();
+
+/// Whether anything was ever published: until then nothing waits for the
+/// sender and the sends are never locked.
+static EVER: AtomicBool = AtomicBool::new(false);
+
+/// Whether the sender's thread started.
+static STARTED: OnceLock<bool> = OnceLock::new();
+
+/// Adds the microseconds since `since` to what the sender counted of
+/// `kind`.
+fn tally(kind: Count, since: Instant) {
+    let micros = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    COUNTS[kind as usize].fetch_add(micros, Ordering::Relaxed);
+}
+
+/// Whether submissions prepared on `host` now are sent apart: with
+/// `RAVANA_SUBMIT_SPLIT`, flights on and the landing's fetches on a copy
+/// queue of their own, which keeps them off the queue the published wait
+/// to reach.
+pub fn on(host: &Host) -> bool {
+    SPLIT.on() && super::flights::on() && crate::memory::fetch::own_queue(host)
+}
+
+/// Begins collecting on this thread for a submission prepared on `host`
+/// to be sent apart; false, collecting nothing, when they are not sent
+/// apart or this thread collects already, as a submission prepared within
+/// another is sent with it.
+pub fn begin(host: &Host) -> bool {
+    if !on(host) {
+        return false;
+    }
+    COLLECTED.with_borrow_mut(|collected| {
+        if collected.is_some() {
+            return false;
+        }
+        *collected = Some(Collected::default());
+        true
+    })
+}
+
+/// Collects `lists` in place of putting them on the queue, when this
+/// thread collects; whether it did.
+pub fn collect(lists: &[Option<ID3D12CommandList>]) -> bool {
+    COLLECTED.with_borrow_mut(|collected| {
+        collected.as_mut().is_some_and(|collected| {
+            collected.puts.push(Put::Lists(lists.to_vec()));
+            true
+        })
+    })
+}
+
+/// Whether this thread collects.
+pub fn collecting() -> bool {
+    COLLECTED.with_borrow(Option::is_some)
+}
+
+/// Collects the signal of `value`, taken under the host's submission lock
+/// for a submission prepared within the one this thread collects for, so
+/// it goes after the lists collected before it; every other submission to
+/// the queue waits for it as for one published. Called under that lock.
+pub fn collect_signal(value: u64) {
+    COLLECTED.with_borrow_mut(|collected| {
+        if let Some(collected) = collected.as_mut() {
+            collected.puts.push(Put::Signal(value));
+            collected.signals += 1;
+        }
+    });
+    SENDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .published += 1;
+    EVER.store(true, Ordering::Release);
+}
+
+/// Collects the constant view of `size` bytes at card address `address`
+/// for the slot at processor handle `slot`, for the sender to write, when
+/// this thread collects and `RAVANA_OFF_LINE` is on; whether it did.
+pub fn collect_view(slot: usize, address: u64, size: u32) -> bool {
+    OFF_LINE.on()
+        && COLLECTED.with_borrow_mut(|collected| {
+            collected.as_mut().is_some_and(|collected| {
+                collected.views.push((slot, address, size));
+                true
+            })
+        })
+}
+
+/// What this thread collected, collecting no more.
+pub fn finish() -> Collected {
+    COLLECTED.with_borrow_mut(Option::take).unwrap_or_default()
+}
+
+/// Whether a submission to the queue from this thread waits for the
+/// published ones to be sent first: not on the sender, and not while none
+/// waits but the signals this thread collected, which go out only once it
+/// publishes.
+pub fn must_wait() -> bool {
+    if SENDER.get() || !EVER.load(Ordering::Acquire) {
+        return false;
+    }
+    let own = COLLECTED
+        .with_borrow(|collected| collected.as_ref().map_or(0, |collected| collected.signals));
+    let sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
+    sends.published - sends.sent > own
+}
+
+/// Waits until every submission published so far is sent, but the
+/// signals this thread collected, the wait counted.
+pub fn wait_sent() {
+    if !EVER.load(Ordering::Acquire) {
+        return;
+    }
+    let own = COLLECTED
+        .with_borrow(|collected| collected.as_ref().map_or(0, |collected| collected.signals));
+    let started = Instant::now();
+    let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
+    while sends.published - sends.sent > own {
+        sends = MOVED.wait(sends).unwrap_or_else(PoisonError::into_inner);
+    }
+    drop(sends);
+    tally(Count::WaitedMicros, started);
+}
+
+/// Counts one value signalled by the sender, those waiting told.
+fn signaled() {
+    SENDS.lock().unwrap_or_else(PoisonError::into_inner).sent += 1;
+    MOVED.notify_all();
+}
+
+/// Hands `sending` to the sender, its thread started the first time;
+/// called under the host's submission lock.
+pub fn push(sending: Sending) {
+    if !*STARTED.get_or_init(start) {
+        crate::failure::fail("no thread to send prepared submissions (RAVANA_SUBMIT_SPLIT)");
+    }
+    let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
+    sends.waiting.push_back(sending);
+    sends.published += 1;
+    EVER.store(true, Ordering::Release);
+    drop(sends);
+    MOVED.notify_all();
+}
+
+/// Starts the sender's thread, said; whether it started.
+fn start() -> bool {
+    let started = std::thread::Builder::new()
+        .name(String::from("ravana-send"))
+        .spawn(serve)
+        .is_ok();
+    if started {
+        crate::output::meter::add_speaker(speak);
+        tracing::info!(target: "host", "submissions are sent by a thread of their own, the next prepared meanwhile (RAVANA_SUBMIT_SPLIT)");
+    }
+    started
+}
+
+/// The sender's life: each published submission sent in order, on the
+/// process's host; a panic ends the run, as a published submission is sent
+/// or the host fails.
+fn serve() {
+    SENDER.set(true);
+    ravana_watch::place_helper();
+    let Some(host) = crate::host::made() else {
+        return;
+    };
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            let sending = {
+                let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(sending) = sends.waiting.pop_front() {
+                        break sending;
+                    }
+                    sends = MOVED.wait(sends).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let working = Instant::now();
+            sending.send(host);
+            tally(Count::Micros, working);
+            COUNTS[Count::Sent as usize].fetch_add(1, Ordering::Relaxed);
+            signaled();
+        }
+    }));
+    if ended.is_err() {
+        crate::failure::fail(
+            "the thread that sends prepared submissions panicked (RAVANA_SUBMIT_SPLIT)",
+        );
+    }
+}
+
+/// The submissions sent so far.
+#[cfg(test)]
+pub fn sent() -> u64 {
+    SENDS.lock().unwrap_or_else(PoisonError::into_inner).sent
+}
+
+/// Tells, a frame over `frames`, what the sender did: submissions sent,
+/// the milliseconds it worked and of them waited for record rounds, and
+/// the milliseconds other submissions waited for it; nothing when it sent
+/// nothing.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts and microseconds are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
+    let [sent, micros, rounds, waited] = COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if sent == 0 && waited == 0 {
+        return;
+    }
+    let frames = frames.max(1) as f64;
+    let ms = |micros: u64| format!("{:.1}", micros as f64 / 1_000.0 / frames);
+    tracing::info!(target: "host", sent = format!("{:.1}", sent as f64 / frames), working_ms = ms(micros), rounds_ms = ms(rounds), waited_for_ms = ms(waited), "submissions sent apart per frame (RAVANA_SUBMIT_SPLIT)");
+}
