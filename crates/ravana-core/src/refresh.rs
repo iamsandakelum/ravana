@@ -170,14 +170,15 @@ pub struct Advice {
     pub short: &'static str,
 }
 
-/// The advice for a card of PCI vendor `vendor`: G-SYNC in NVIDIA's
-/// Control Panel, FreeSync in AMD Software, Adaptive Sync in Intel's
-/// settings, the card's settings for any other maker.
+/// The advice for a card of PCI vendor `vendor`: G-SYNC in the NVIDIA
+/// app, where NVIDIA's drivers keep it from release 610.47, FreeSync in
+/// AMD Software, Adaptive Sync in Intel's settings, the card's settings
+/// for any other maker.
 pub const fn advice(vendor: u32) -> Advice {
     match vendor {
         NVIDIA => Advice {
-            full: "turn on G-SYNC for this display in the NVIDIA Control Panel, under Display, Set up G-SYNC",
-            short: "turn on G-SYNC in the NVIDIA Control Panel",
+            full: "turn on G-SYNC for this display in the NVIDIA app",
+            short: "turn on G-SYNC in the NVIDIA app",
         },
         AMD => Advice {
             full: "turn on FreeSync for this display in AMD Software",

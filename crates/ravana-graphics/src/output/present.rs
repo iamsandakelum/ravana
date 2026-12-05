@@ -61,6 +61,10 @@ use crate::resource::objects::description_at;
 /// Buffers in the swap chain.
 const BUFFERS: u32 = 2;
 
+/// Presents between refreshes refused in a row after which none is asked
+/// for again.
+const REFUSALS: u32 = 3;
+
 /// Whether presents may ask to go out between refreshes.
 static TEARING: Flag = Flag::new("RAVANA_TEARING", Rule::OnUnlessZero);
 
@@ -144,6 +148,8 @@ struct Presenter {
     choice: Option<Choice>,
     /// The variable refresh setting and the last choice said.
     refresh: Refresh,
+    /// Presents between refreshes refused in a row.
+    refusals: u32,
     /// Presents so far.
     presents: u64,
     /// The composer for the swap chain's format, once made.
@@ -264,6 +270,7 @@ impl Presenter {
             tearing,
             choice: None,
             refresh: Refresh::default(),
+            refusals: 0,
             presents: 0,
             composer: None,
             splash: Splash::new(host.device(), usize::try_from(BUFFERS).unwrap_or(0)),
@@ -526,21 +533,28 @@ impl Presenter {
         }
     }
 
-    /// Presents the back buffer as the choice says; a present refused
-    /// while asking to tear stops presents asking for good.
+    /// Presents the back buffer as the choice says. A present between
+    /// refreshes that DXGI refuses goes at the refresh instead, and three
+    /// refused in a row stop presents asking for good, said once, as
+    /// DXGI's reasons are its own and need not pass.
     fn present(&mut self) {
-        let mut choice = self.choice.unwrap_or(Choice::Uneven);
+        let choice = self.choice.unwrap_or(Choice::Uneven);
         if choice.tears() && self.tearing == Tearing::Allowed {
             if unsafe { self.chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.is_ok() {
+                self.refusals = 0;
                 if let Some(choice) = self.refresh.presented(&self.chain) {
                     self.choice = Some(choice);
                 }
                 return;
             }
-            vrr::refused();
-            self.tearing = Tearing::Refused;
-            choice = Choice::Uneven;
-            self.choice = Some(choice);
+            self.refusals += 1;
+            if self.refusals >= REFUSALS {
+                vrr::refused(self.refusals);
+                self.tearing = Tearing::Refused;
+                self.choice = Some(Choice::Uneven);
+            }
+            let _ = unsafe { self.chain.Present(1, DXGI_PRESENT(0)) };
+            return;
         }
         let _ = unsafe { self.chain.Present(choice.sync_interval(), DXGI_PRESENT(0)) };
     }

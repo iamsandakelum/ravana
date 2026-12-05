@@ -186,7 +186,7 @@ pub enum RayTracing {
     /// the node tests the console makes on its ray accelerators.
     #[default]
     Software,
-    /// The same rays on the card's ray-tracing cores.
+    /// The same rays on the card's ray-tracing hardware, through DXR 1.1.
     Hardware,
 }
 
@@ -394,7 +394,9 @@ impl Upscaling {
     /// The size the game draws its scene at for an output of `output`
     /// pixels, spec 15 3.6.2: each side times the mode's scale in 32-bit
     /// floats, truncated, as the game works it out; none for the game's
-    /// own.
+    /// own. DLSS's own answer for a mode rounds instead, 1707x960 for
+    /// Quality at 2560x1440, and its context takes any size within the
+    /// range it answers.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -458,7 +460,9 @@ pub enum FrameKind {
 }
 
 /// Frames made between the game's own, spec 15 3.1.1: none, or a kind and
-/// how many frames are shown for each the game draws.
+/// how many frames are shown for each the game draws. DLSS shows two on
+/// RTX 40 and 50 cards, three to six and a number of its own choosing
+/// only on RTX 50, each capped by what the card answers; FSR shows two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "FramesText")]
 pub enum FrameGeneration {
@@ -471,6 +475,13 @@ pub enum FrameGeneration {
     Dlss3x,
     /// DLSS shows four for each drawn.
     Dlss4x,
+    /// DLSS shows five for each drawn.
+    Dlss5x,
+    /// DLSS shows six for each drawn.
+    Dlss6x,
+    /// DLSS chooses how many to show for each drawn, up to six, as the
+    /// display's refresh calls for.
+    DlssDynamic,
     /// FSR shows two for each drawn.
     Fsr2x,
 }
@@ -501,11 +512,14 @@ impl TryFrom<FramesText> for FrameGeneration {
 
 impl FrameGeneration {
     /// Every setting, in the order they are offered.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Off,
         Self::Dlss2x,
         Self::Dlss3x,
         Self::Dlss4x,
+        Self::Dlss5x,
+        Self::Dlss6x,
+        Self::DlssDynamic,
         Self::Fsr2x,
     ];
 
@@ -516,6 +530,9 @@ impl FrameGeneration {
             Self::Dlss2x => "dlss-2x",
             Self::Dlss3x => "dlss-3x",
             Self::Dlss4x => "dlss-4x",
+            Self::Dlss5x => "dlss-5x",
+            Self::Dlss6x => "dlss-6x",
+            Self::DlssDynamic => "dlss-dynamic",
             Self::Fsr2x => "fsr-2x",
         }
     }
@@ -524,19 +541,32 @@ impl FrameGeneration {
     pub const fn kind(self) -> Option<FrameKind> {
         match self {
             Self::Off => None,
-            Self::Dlss2x | Self::Dlss3x | Self::Dlss4x => Some(FrameKind::Dlss),
+            Self::Dlss2x
+            | Self::Dlss3x
+            | Self::Dlss4x
+            | Self::Dlss5x
+            | Self::Dlss6x
+            | Self::DlssDynamic => Some(FrameKind::Dlss),
             Self::Fsr2x => Some(FrameKind::Fsr),
         }
     }
 
-    /// The frames shown for each the game draws: 1 when off.
+    /// The frames shown for each the game draws: 1 when off, and the most
+    /// DLSS may show when it chooses.
     pub const fn count(self) -> u32 {
         match self {
             Self::Off => 1,
             Self::Dlss2x | Self::Fsr2x => 2,
             Self::Dlss3x => 3,
             Self::Dlss4x => 4,
+            Self::Dlss5x => 5,
+            Self::Dlss6x | Self::DlssDynamic => 6,
         }
+    }
+
+    /// Whether DLSS chooses how many frames to show for each drawn.
+    pub const fn dynamic(self) -> bool {
+        matches!(self, Self::DlssDynamic)
     }
 }
 
@@ -777,6 +807,24 @@ mod tests {
                 FrameGeneration::Fsr2x.count()
             ),
             (Some(FrameKind::Fsr), 2)
+        );
+        assert_eq!(
+            read("frame_generation = \"DLSS-6x\"")
+                .unwrap()
+                .frame_generation,
+            FrameGeneration::Dlss6x
+        );
+        let dynamic = read("frame_generation = \"dlss-dynamic\"")
+            .unwrap()
+            .frame_generation;
+        assert!(dynamic.dynamic() && !FrameGeneration::Dlss5x.dynamic());
+        assert_eq!(
+            (
+                dynamic.kind(),
+                dynamic.count(),
+                FrameGeneration::Dlss5x.count()
+            ),
+            (Some(FrameKind::Dlss), 6, 5)
         );
         assert_eq!(Graphics::default().frame_generation, FrameGeneration::Off);
     }

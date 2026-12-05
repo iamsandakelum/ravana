@@ -157,7 +157,10 @@ pub enum Vrr {
     Auto,
     /// Wherever the display has it.
     On,
-    /// Never: each frame waits for a refresh.
+    /// Never presented between refreshes: each frame waits for one. Where
+    /// the driver has variable refresh on, frames waiting for the refresh
+    /// still go out at a variable refresh; a fixed refresh needs it off
+    /// in the driver as well.
     Off,
 }
 

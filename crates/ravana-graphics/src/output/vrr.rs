@@ -264,10 +264,12 @@ fn intervals(statistics: &[(u32, i64)], frequency: i64) -> Vec<f64> {
         .collect()
 }
 
-/// Says that the card refused a frame shown at once, so frames wait for
-/// the refresh from now on.
-pub fn refused() {
-    tracing::warn!(target: "d3d12", "vrr: off, the card refused a frame shown at once");
+/// Says that DXGI refused `count` presents between refreshes in a row, so
+/// frames wait for the refresh from now on. DXGI refuses one for reasons
+/// of its own, a swap chain made without tearing among them, never for
+/// the display's variable refresh.
+pub fn refused(count: u32) {
+    tracing::warn!(target: "d3d12", count, "vrr: tearing refused; DXGI refused {count} presents between refreshes in a row, so frames wait for each refresh from now on");
 }
 
 /// A line about a choice.

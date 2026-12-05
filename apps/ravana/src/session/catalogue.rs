@@ -114,8 +114,8 @@ pub(crate) const KEYS: [(&str, &str, Match, Meaning); 24] = [
     ("d3d12", "presented through: ", Match::Start, Meaning::Route),
     (
         "d3d12",
-        "vrr: off, the card refused a frame shown at once",
-        Match::Whole,
+        "vrr: tearing refused; ",
+        Match::Start,
         Meaning::VrrRefused,
     ),
     (
@@ -216,7 +216,7 @@ pub(crate) const fn row(meaning: Meaning) -> Option<(Mark, &'static str)> {
         Meaning::BootstrapFailed => (Mark::Failed, "Ravana could not start the game"),
         Meaning::VrrRefused => (
             Mark::Warning,
-            "the card refused variable refresh: frames wait for each refresh",
+            "presents between refreshes refused: frames wait for each refresh",
         ),
         Meaning::FirstFrame => (Mark::Done, "the game's first frame is on screen"),
         Meaning::SignedIn => (Mark::Done, "signed in, offline"),
@@ -428,7 +428,7 @@ mod tests {
             meaning(&event(
                 "d3d12",
                 Level::WARN,
-                "vrr: off, the card refused a frame shown at once"
+                "vrr: tearing refused; DXGI refused 3 presents between refreshes in a row, so frames wait for each refresh from now on"
             )),
             Some(Meaning::VrrRefused)
         );

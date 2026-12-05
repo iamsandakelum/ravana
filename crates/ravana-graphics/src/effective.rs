@@ -113,6 +113,9 @@ const fn frames(asked: FrameGeneration) -> Outcome<FrameGeneration> {
         FrameGeneration::Dlss2x
         | FrameGeneration::Dlss3x
         | FrameGeneration::Dlss4x
+        | FrameGeneration::Dlss5x
+        | FrameGeneration::Dlss6x
+        | FrameGeneration::DlssDynamic
         | FrameGeneration::Fsr2x => Outcome::instead(asked, FrameGeneration::Off, NOT_BUILT),
     }
 }
@@ -152,7 +155,7 @@ struct Line {
     warns: bool,
     /// The message.
     message: String,
-    /// Whose upscaler or frame generation was asked for, `DLSS` or `FSR`,
+    /// Whose upscaler or frame generation was asked for, `DLSS` or `AMD FSR`,
     /// for the run's panel; none when the line names neither.
     kind: Option<&'static str>,
     /// Why what runs is not what was asked for, for the run's panel.
@@ -187,7 +190,7 @@ const fn upscaler_kind(upscaling: Upscaling) -> Option<&'static str> {
     match upscaling {
         Upscaling::Game => None,
         Upscaling::Dlss(_) => Some("DLSS"),
-        Upscaling::Fsr(_) => Some("FSR"),
+        Upscaling::Fsr(_) => Some("AMD FSR"),
     }
 }
 
@@ -196,7 +199,7 @@ const fn frames_kind(frames: FrameGeneration) -> Option<&'static str> {
     match frames.kind() {
         None => None,
         Some(FrameKind::Dlss) => Some("DLSS"),
-        Some(FrameKind::Fsr) => Some("FSR"),
+        Some(FrameKind::Fsr) => Some("AMD FSR"),
     }
 }
 
@@ -297,7 +300,7 @@ mod tests {
         assert_eq!(off.ray_tracing.runs, RayTracing::Software);
         let told = lines(&off);
         assert_eq!(told.len(), 2);
-        assert!(told.iter().all(|line| line.kind == Some("FSR")));
+        assert!(told.iter().all(|line| line.kind == Some("AMD FSR")));
     }
 
     /// The defaults run as asked for: one line, the game's own upscaler,

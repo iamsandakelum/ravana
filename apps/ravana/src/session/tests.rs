@@ -736,7 +736,7 @@ fn phases_move_forward() {
 fn start_lines_read_as_rows() {
     let mut model = Model::new(header(), None);
     model.happened(Step::Started, at(0.0));
-    let why = [("kind", "FSR"), ("reason", "not in this build yet")];
+    let why = [("kind", "AMD FSR"), ("reason", "not in this build yet")];
     model.event(
         &event(
             10,
@@ -779,11 +779,11 @@ fn start_lines_read_as_rows() {
         [
             (
                 Mark::Warning,
-                "FSR frame generation runs off: not in this build yet"
+                "AMD FSR frame generation runs off: not in this build yet"
             ),
             (
                 Mark::Warning,
-                "FSR can't run, the game's own upscales: not in this build yet"
+                "AMD FSR can't run, the game's own upscales: not in this build yet"
             ),
             (Mark::Info, "the game's own upscaler, as the console"),
         ]
@@ -829,7 +829,7 @@ fn variable_refresh_reads_as_rows() {
             Level::WARN,
             "vrr: not in use; built-in panel has variable refresh but it is off: turn on G-SYNC for this display",
             [
-                ("advice", "turn on G-SYNC in the NVIDIA Control Panel"),
+                ("advice", "turn on G-SYNC in the NVIDIA app"),
                 ("median_ms", "4.17"),
                 ("hdmi", "false"),
             ],
@@ -849,7 +849,7 @@ fn variable_refresh_reads_as_rows() {
         [
             (
                 Mark::Warning,
-                "variable refresh off: turn on G-SYNC in the NVIDIA Control Panel"
+                "variable refresh off: turn on G-SYNC in the NVIDIA app"
             ),
             (
                 Mark::Warning,

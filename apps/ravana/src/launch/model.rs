@@ -249,18 +249,22 @@ fn upscaling_words(upscaling: Upscaling) -> String {
         Upscaling::Game => String::from("the game's own"),
         Upscaling::Dlss(DlssMode::Dlaa) => String::from("DLAA"),
         Upscaling::Dlss(mode) => format!("DLSS {}", mode.name()),
-        Upscaling::Fsr(mode) => format!("FSR {}", mode.name()),
+        Upscaling::Fsr(mode) => format!("AMD FSR {}", mode.name()),
     }
 }
 
 /// `frames` in words: off, or the kind and how many frames are shown for
-/// each the game draws, such as `DLSS 4x`.
+/// each the game draws, such as `DLSS 4x`, or `DLSS dynamic` where DLSS
+/// chooses.
 fn frames_words(frames: FrameGeneration) -> String {
     let kind = match frames.kind() {
         None => return String::from("off"),
         Some(FrameKind::Dlss) => "DLSS",
-        Some(FrameKind::Fsr) => "FSR",
+        Some(FrameKind::Fsr) => "AMD FSR",
     };
+    if frames.dynamic() {
+        return format!("{kind} dynamic");
+    }
     format!("{kind} {}x", frames.count())
 }
 
