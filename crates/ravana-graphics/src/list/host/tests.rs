@@ -83,13 +83,13 @@ fn resets_wait_only_for_submissions_on_the_queue() {
     let unfinished = || EARLY_EVER[UNFINISHED].load(Ordering::Relaxed);
     let mut recorded = HostList::fresh(host).unwrap();
     let before = unfinished();
-    assert!(recorded.close_for_submission().is_ok());
+    assert!(recorded.close_for_submission("a test's list").is_ok());
     assert_eq!(unfinished(), before + 1);
-    assert!(recorded.close_for_submission().is_ok());
+    assert!(recorded.close_for_submission("a test's list").is_ok());
     assert_eq!(unfinished(), before + 1);
     let mut left = HostList::fresh(host).unwrap();
     assert!(left.leave_open().is_ok());
-    assert!(left.close_for_submission().is_ok());
+    assert!(left.close_for_submission("a test's list").is_ok());
     assert_eq!(unfinished(), before + 1);
     assert!(
         host.run_now(&[recorded.command_list(), left.command_list()])

@@ -2168,13 +2168,54 @@ pub fn carried_spans() -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// What a copy held and the state it was tracked in as a lead-in recorded
+/// an upload into it, to put back should that lead-in never go to the
+/// queue: nothing of the upload then reaches the card.
+#[derive(Debug)]
+pub struct Before {
+    /// The copy.
+    copy: Arc<PcTexture>,
+    /// Its tracked state.
+    state: u32,
+    /// The write log's stamp it held.
+    taken: u64,
+    /// The digest of the bytes it held.
+    digest: u64,
+    /// Its uploads.
+    uploads: u32,
+}
+
+impl Before {
+    /// What `copy` holds and how it stands now.
+    fn of(copy: &Arc<PcTexture>) -> Self {
+        Self {
+            copy: Arc::clone(copy),
+            state: copy.state(),
+            taken: copy.taken.load(Ordering::Acquire),
+            digest: copy.digest.load(Ordering::Acquire),
+            uploads: copy.uploads.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Puts it all back, so the copy is asked again as though the upload
+    /// had never been recorded.
+    pub fn put_back(self) {
+        self.copy.swap_state(self.state);
+        self.copy.taken.store(self.taken, Ordering::Release);
+        self.copy.digest.store(self.digest, Ordering::Release);
+        self.copy.uploads.store(self.uploads, Ordering::Relaxed);
+    }
+}
+
 /// Records into `list` the upload `staged` into `copy`: a first upload of a
 /// copy cut from a block of the card's memory after the aliasing barrier
 /// its piece takes, as the reference records one; the copy moved from its
 /// tracked state to copy-dest, which it is then, every subresource copied
 /// from the staging buffer, which the list holds, and what the copy holds
-/// noted.
-pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
+/// noted. What it held and how it stood before, to put back should the
+/// list never go to the queue.
+pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged) -> Before {
+    let before = Before::of(copy);
     if copy.taken.load(Ordering::Acquire) == 0 && super::pool::in_card_block(copy.texture()) {
         super::pool::begin_use(list.list(), copy.texture());
     }
@@ -2194,6 +2235,7 @@ pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
     copy.digest.store(staged.digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
     list.hold_pooled(staged.buffer);
+    before
 }
 
 /// Records into the copy queue's `list` the upload `staged` into `copy`,

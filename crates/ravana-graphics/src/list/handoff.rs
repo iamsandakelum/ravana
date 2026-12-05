@@ -13,7 +13,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -337,9 +337,13 @@ impl Run {
             if parts.contains(&position) {
                 made.cuts.push(made.lists.len());
             }
-            if let Some(lead) = lead_in(host, side, staged, &mut made.firsts) {
-                made.lists.push(lead.command_list());
-                made.leads.push(lead);
+            match lead_in(host, side, staged, &mut made.firsts) {
+                Lead::Made(lead) => {
+                    made.lists.push(lead.command_list());
+                    made.leads.push(*lead);
+                }
+                Lead::Unneeded => {}
+                Lead::LeftOut => continue,
             }
             made.lists.push(side.command_list());
         }
@@ -1034,53 +1038,97 @@ fn stage_wide(named: Vec<ListUpload>) -> Vec<(ListUpload, Option<Staged>)> {
         .collect()
 }
 
+/// What a list's lead-in came to.
+enum Lead {
+    /// Nothing to upload, bring up or move: the list goes alone.
+    Unneeded,
+    /// The lead-in, closed, to go in front of the list.
+    Made(Box<HostList>),
+    /// The lead-in that would move the list's copies to the states it takes
+    /// them in could not be made or closed: the list stays out of the
+    /// submission, as its barriers start from states the copies are not in.
+    LeftOut,
+}
+
+/// Lists left out of their submissions since the start, as their lead-ins
+/// could not be made.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
 /// The lead-in list of the PC list `side`, spec 03 and spec 07 3.8: a
 /// fresh PC list, closed, recording first the uploads `staged` for it,
 /// each copy moved to copy-dest for it; then the sides of depth copies with
 /// twins that `side` takes as it finds them and the lists submitted
 /// before it left behind, each given the other side's texels, spec 03
 /// 3.6; then moving each copy `side` names from the state the lists
-/// submitted before it leave it in to the state `side` takes it in. None
-/// when nothing is uploaded, brought up or moved, or, said once, when no
-/// list could be made. Each named copy's tracked state is then the state
-/// `side` leaves it in, and the copies whose first upload it records join
-/// `firsts`.
+/// submitted before it leave it in to the state `side` takes it in. Once
+/// it is made and closed, or none is needed, each named copy's tracked
+/// state is the state `side` leaves it in and the copies whose first
+/// upload it records join `firsts`. When it cannot be made or closed what
+/// its recording noted is put back, the twins' states and the uploaded
+/// copies' states, stamps, digests and uploads, as it never goes to the
+/// queue and the copies are asked again; said once when the list still
+/// goes, its uploads and twins left for later, and told as an error, the
+/// list left out, when its copies needed moving.
 fn lead_in(
     host: &Host,
     side: &HostList,
     staged: Vec<(copies::Upload, Staged)>,
     firsts: &mut Vec<Arc<PcTexture>>,
-) -> Option<HostList> {
+) -> Lead {
     let noted = side.noted();
     let brought = side.twins_at_submission();
-    let lead = if staged.is_empty()
-        && brought.is_empty()
-        && noted.iter().all(|noted| noted.copy.state() == noted.start)
-    {
-        None
-    } else {
-        let made = HostList::fresh(host).ok().and_then(|mut lead| {
-            for (upload, staged) in staged {
-                if !upload.copy.filled() {
-                    firsts.push(Arc::clone(&upload.copy));
-                }
-                copies::record_staged(&mut lead, &upload.copy, staged);
+    let moving = noted.iter().any(|noted| noted.copy.state() != noted.start);
+    if staged.is_empty() && brought.is_empty() && !moving {
+        settle(noted);
+        return Lead::Unneeded;
+    }
+    let mut uploaded: Vec<copies::Before> = Vec::new();
+    let mut moved: Vec<(Arc<PcTexture>, u32)> = Vec::new();
+    let mut first = Vec::new();
+    let made = HostList::fresh(host).ok().and_then(|mut lead| {
+        for (upload, staged) in staged {
+            if !upload.copy.filled() {
+                first.push(Arc::clone(&upload.copy));
             }
-            for (depth, into_twins) in &brought {
-                lead.bring_twins(depth, *into_twins);
-            }
-            moves(&lead, noted);
-            lead.close().ok().map(|()| lead)
-        });
-        if made.is_none() && !LEAD_REFUSED_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", "a lead-in list could not be made: copies are left where the lists before left them");
+            uploaded.push(copies::record_staged(&mut lead, &upload.copy, staged));
         }
-        made
-    };
+        for (depth, into_twins) in &brought {
+            moved.extend(lead.bring_twins(depth, *into_twins));
+        }
+        moves(&lead, noted);
+        lead.close().ok().map(|()| lead)
+    });
+    if let Some(lead) = made {
+        firsts.extend(first);
+        settle(noted);
+        return Lead::Made(Box::new(lead));
+    }
+    for (texture, state) in moved.into_iter().rev() {
+        texture.swap_state(state);
+    }
+    for before in uploaded.into_iter().rev() {
+        before.put_back();
+    }
+    if moving {
+        let count = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 16 || count.is_power_of_two() {
+            tracing::error!(target: "d3d12", count, list = side.number(), "a list is left out of its submission: the lead-in that moves its copies to the states it takes them in could not be made");
+        }
+        return Lead::LeftOut;
+    }
+    if !LEAD_REFUSED_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "a lead-in list could not be made: its uploads and twins are left for a later submission");
+    }
+    settle(noted);
+    Lead::Unneeded
+}
+
+/// Notes each `noted` copy's tracked state as the state its list leaves it
+/// in, as the list goes to the queue.
+fn settle(noted: &[Noted]) {
     for noted in noted {
         noted.copy.swap_state(noted.end);
     }
-    lead
 }
 
 /// Records into `lead` the move of each `noted` copy from its tracked
@@ -1094,16 +1142,16 @@ fn moves(lead: &HostList, noted: &[Noted]) {
     }
 }
 
-/// Swaps a fresh PC list, left open, for the list's current one, closing
-/// the current one when it is open, left so itself (a list submitted again
-/// without a reset) or still recorded: the current one, or `None` without
-/// a PC list or a fresh one.
-fn swap_out(current: &mut Option<HostList>, host: &Host) -> Option<HostList> {
+/// Swaps a fresh PC list, left open, for the list's current one, taken
+/// as `what`, closing the current one when it is open, left so itself (a
+/// list submitted again without a reset) or still recorded: the current
+/// one, or `None` without a PC list or a fresh one.
+fn swap_out(current: &mut Option<HostList>, host: &Host, what: &str) -> Option<HostList> {
     let held = current.as_mut()?;
     let mut fresh = HostList::fresh(host).ok()?;
     fresh.leave_open().ok()?;
     let mut taken = std::mem::replace(held, fresh);
-    if taken.close_for_submission().is_err() {
+    if taken.close_for_submission(what).is_err() {
         return None;
     }
     Some(taken)
@@ -1120,7 +1168,7 @@ pub fn is_cut(list: &List) -> bool {
 /// one put in its place; `None` when it has no PC list or none is fresh.
 pub fn detach(list: &List, host: &Host) -> Option<Side> {
     let mut state = list.lock();
-    let taken = swap_out(&mut state.host, host)?;
+    let taken = swap_out(&mut state.host, host, "a title list taken whole")?;
     let uploads = std::mem::take(&mut state.uploads);
     Some(Side {
         host: taken,
@@ -1146,7 +1194,7 @@ pub fn detach_parts(list: &List, host: &Host) -> Vec<(Vec<ValueWait>, Side)> {
         .collect();
     let gate = std::mem::take(&mut state.gate);
     let uploads = std::mem::take(&mut state.uploads);
-    if let Some(taken) = swap_out(&mut state.host, host) {
+    if let Some(taken) = swap_out(&mut state.host, host, "a title list's last part") {
         parts.push((
             gate,
             Side {

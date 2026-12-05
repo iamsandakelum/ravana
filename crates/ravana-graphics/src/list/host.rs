@@ -620,21 +620,29 @@ impl HostList {
     /// `HostList::bring` does, the twins given the depth side's texels
     /// when `into_twins`: each texture moved from the state the lists
     /// submitted before leave it in to its copy state, which it is then
-    /// known to be in.
-    pub fn bring_twins(&mut self, depth: &Arc<PcTexture>, into_twins: bool) {
+    /// known to be in. Each texture moved, with the state it was known in
+    /// before, to put back should the lead-in never go to the queue.
+    pub fn bring_twins(
+        &mut self,
+        depth: &Arc<PcTexture>,
+        into_twins: bool,
+    ) -> Vec<(Arc<PcTexture>, u32)> {
         let (from, to) = sides(depth, into_twins);
-        let moves = from
-            .iter()
+        let wanted = from
+            .into_iter()
             .map(|texture| (texture, COPY_SOURCE))
-            .chain(to.iter().map(|texture| (texture, COPY_DEST)));
-        for (texture, state) in moves {
+            .chain(to.into_iter().map(|texture| (texture, COPY_DEST)));
+        let mut moved = Vec::new();
+        for (texture, state) in wanted {
             let known = texture.swap_state(state);
             if known != state {
                 transition(&self.list, texture.texture(), known, state);
             }
+            moved.push((texture, known));
         }
         record_copies(&self.list, depth, into_twins);
         self.worked = true;
+        moved
     }
 
     /// Records now the copy of one side of the depth copy `depth` into the
@@ -1174,22 +1182,23 @@ impl HostList {
         self.left_open != (0, 0)
     }
 
-    /// Closes it as it is taken for a submission, when it is open: left
-    /// open for the title's next reset with nothing recorded since, or
-    /// else still recorded, the title's close not come, which the queue
-    /// would refuse as an invalid call, told as an error and counted.
+    /// Closes it as it is taken for a submission as `what`, when it is
+    /// open: left open for the title's next reset with nothing recorded
+    /// since, or else still recorded, the title's close not come, whose
+    /// call the queue would drop, told as an error naming the list and
+    /// `what` it is, and counted.
     ///
     /// # Errors
     ///
     /// As [`HostList::close`].
-    pub fn close_for_submission(&mut self) -> Result<(), GraphicsError> {
+    pub fn close_for_submission(&mut self, what: &str) -> Result<(), GraphicsError> {
         if !self.open {
             return Ok(());
         }
         if !self.is_left_open() {
             let count = early_reset(UNFINISHED);
             if told(count) {
-                tracing::error!(target: "d3d12", count, list = self.number, calls = self.title_calls, "a list is taken for a submission while it is still recorded: it is closed first");
+                tracing::error!(target: "d3d12", count, list = self.number, what, calls = self.title_calls, "a list is taken for a submission while it is still recorded: it is closed first");
             }
         }
         self.close()
