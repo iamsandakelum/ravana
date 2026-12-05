@@ -755,8 +755,8 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_ASK_ONCE` | `0` | on | Every range a submission's refreshes cover is asked of the write log in one query, before its lists are prepared. `0` lets each refresh ask the kernel itself, at 30 to 70 µs a call |
 | `RAVANA_ASK_FIRST` | `0` | on | Begins a submission's query on a thread of its own; `0` runs it on the submitting thread. Only the bench tool and tests reach it so far |
 | `RAVANA_ASK_HOLD_ALL` | `1` | off | Each query of the write log holds all memory against other queries rather than only its pages, so queries run one at a time. For diagnosis |
-| `RAVANA_HELPER_PRIORITY` | -2 to 2 | 1: above normal | The priority the write watch's helper threads take. Only the bench tool and tests start one so far |
-| `RAVANA_FAST_CORES` | 0 to 3 | 2 | From 1 up, the thread serving the submission line keeps to the performance cores of a hybrid processor; from 2 up, the write watch's helper threads too |
+| `RAVANA_HELPER_PRIORITY` | -2 to 2 | 1: above normal | The priority Ravana's helper threads take: those that share a submission's preparing, a record round's or a landing's work, and those applying the game's list calls |
+| `RAVANA_FAST_CORES` | 0 to 3 | 2 | From 1 up, the threads serving the submission line and the record rounds keep to the performance cores of a hybrid processor; from 2 up, the helper threads too |
 
 **Descriptors**
 
@@ -768,6 +768,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_PLACED_NORMAL` | `0` | on | Views of placed memory are cleared of stray bytes, so views of one buffer ring at many offsets count as one. `0` keeps them as given, and the view table grows without end |
 | `RAVANA_HEAP_SYNC_ASIDE` | `0` | on | The views the game copies into its placed descriptor heaps are made on a thread of their own while a submission is prepared. `0` makes them on the submitting thread |
 | `RAVANA_HEAP_SYNC_AT_SUBMIT` | `0` | on | Each submission asks for those views to be made as the game submits it, so they are made while it waits its turn, and waits only for that, or for a later pass where something it waited on or an earlier submission changed the heaps. `0` asks as it is prepared, as before |
+| `RAVANA_SYNC_FINE` | `0` | on | The passes over the views the game copies into its heaps read two pages and make 64 views a job, so a pass of a dozen pages spreads over all its threads. `0` reads eight pages and makes 256 views a job |
 | `RAVANA_HEAP_SYNC_EARLY` | milliseconds; `0` turns it off | 4 | While submissions come, that thread also makes what the game copied in after this long idle, so a submission's own turn finds less |
 | `RAVANA_KEEP_VIEWS` | `0` | on | A descriptor the game rewrites with a texture view that cannot be made yet goes on showing what it showed until the new view is made, as the console's card would still read the texture there. `0` shows nothing in the meantime |
 | `RAVANA_KEEP_SHOWN` | `0`, `1`, `2` | `1` | How alike the new view must be for the old one to stay: `1` a view of the same texture, of one of the same description placed elsewhere, or of the same format and shape in another size, as the game streams a texture with more or fewer levels; `2` any view of the same dimension; `0` only the same texture |

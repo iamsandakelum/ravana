@@ -12,6 +12,9 @@
 //! written since; a submission keeps such rounds off while its own copies
 //! may write records, and while copies grown for more levels are shown.
 //! `RAVANA_HEAP_SYNC_ASIDE=0` runs every round on the submitting thread.
+//! The round thread runs above normal on the fast cores, as the line's
+//! thread does, and its helpers at the helper priority, on the fast cores
+//! from `RAVANA_FAST_CORES=2`.
 //!
 //! With `RAVANA_HEAP_SYNC_AT_SUBMIT` (on unless 0) the round is asked as
 //! the title submits, before the line takes the submission, spec 05's
@@ -353,6 +356,7 @@ fn round(host: &Host) {
 /// unasked one while idle unless they are kept off; a round that panics
 /// still counts as run.
 fn serve(host: &'static Host) {
+    crate::queue::jobs::place();
     loop {
         let Some(asked) = next() else {
             let calm = match IDLE.try_lock() {
