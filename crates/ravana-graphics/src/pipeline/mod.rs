@@ -21,6 +21,7 @@ use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, Table, unwritten_
 pub mod admission;
 pub mod book;
 pub mod build_queue;
+pub mod builder;
 pub mod history;
 pub mod host_build;
 pub mod left_out;
@@ -189,6 +190,7 @@ unsafe fn give(
 ) -> i32 {
     let record = Arc::new(Record::new(stages.clone(), state));
     book::note(&record);
+    builder::note(&record);
     build_queue::created(&record);
     let pipeline = Pipeline {
         packet: [0; 4],

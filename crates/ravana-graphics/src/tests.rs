@@ -2,6 +2,7 @@
 //! DXGI cases, each with values of its own.
 
 mod address;
+mod aside;
 mod bake;
 mod copies;
 mod copy_slots;
@@ -22,10 +23,13 @@ mod pacing;
 mod pages;
 mod pipeline;
 mod queue;
+mod rays;
 mod removal;
 mod resource;
+mod root_views;
 mod rounds;
 mod samplers;
+mod standin;
 mod starts;
 mod steps;
 mod targets;

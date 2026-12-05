@@ -214,14 +214,19 @@ impl WaveLocal {
 }
 
 /// Which programs the ladder takes branches of by the whole console wave.
+/// Widening is exact, but every branch a console wave takes as one costs
+/// the two host waves a vote through the memory the group shares between
+/// two barriers, so a loop of such branches runs dozens of barriers a
+/// round: the light atlas of the particles' sprites, widened, ran one
+/// group past the card's two seconds in the story.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaveWide {
     /// Every program in console waves of 64 on a host of 32 that is stuck
-    /// otherwise: widening takes the branches as the console does, so it
-    /// is exact, only slower, where a refusal drops the dispatch.
+    /// otherwise.
     Every,
     /// The scene kernels, the compiler's wave loops of programs it made
-    /// natively, and programs reading a lane mask as data.
+    /// natively, and programs reading a lane mask as data: the others in
+    /// local waves.
     Scenes,
     /// None.
     Never,
@@ -230,13 +235,13 @@ pub enum WaveWide {
 }
 
 impl WaveWide {
-    /// The setting `text` makes: unset or `1` every program, `scenes` the
-    /// scene kernels, `0` none, and anything else only programs reading a
+    /// The setting `text` makes: unset or `scenes` the scene kernels, `1`
+    /// every program, `0` none, and anything else only programs reading a
     /// lane mask as data.
     pub fn parse(text: Option<&str>) -> Self {
         match text {
-            None | Some("1") => Self::Every,
-            Some("scenes") => Self::Scenes,
+            Some("1") => Self::Every,
+            None | Some("scenes") => Self::Scenes,
             Some("0") => Self::Never,
             Some(_) => Self::MaskOnly,
         }
@@ -283,7 +288,7 @@ impl Default for LadderSwitches {
     fn default() -> Self {
         Self {
             local: WaveLocal::On,
-            wide: WaveWide::Every,
+            wide: WaveWide::Scenes,
             deep_skips: true,
             loops: LoopsWave::Halves,
         }
@@ -475,16 +480,17 @@ mod tests {
     }
 
     /// Spec 12 5.1: local waves are off at `0` and only proven at `idiom`;
-    /// widening is unset, every program at `1`, none at `0`, else lane
-    /// masks only; the loop-wide retry never at `0`, every compute program
-    /// at `2`, else those in halves.
+    /// widening is for the scene kernels unset or at `scenes`, every
+    /// program at `1`, none at `0`, else lane masks only; the loop-wide
+    /// retry never at `0`, every compute program at `2`, else those in
+    /// halves.
     #[test]
     fn reads_the_ladder_switches() {
         assert_eq!(WaveLocal::parse(None), WaveLocal::On);
         assert_eq!(WaveLocal::parse(Some("0")), WaveLocal::Off);
         assert_eq!(WaveLocal::parse(Some("idiom")), WaveLocal::Idiom);
         assert_eq!(WaveLocal::parse(Some("1")), WaveLocal::On);
-        assert_eq!(WaveWide::parse(None), WaveWide::Every);
+        assert_eq!(WaveWide::parse(None), WaveWide::Scenes);
         assert_eq!(WaveWide::parse(Some("1")), WaveWide::Every);
         assert_eq!(WaveWide::parse(Some("scenes")), WaveWide::Scenes);
         assert_eq!(WaveWide::parse(Some("0")), WaveWide::Never);

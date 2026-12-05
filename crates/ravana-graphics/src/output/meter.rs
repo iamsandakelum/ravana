@@ -1,8 +1,9 @@
 //! The frame meter (spec 03 3.16, spec 04 3.11.7). Each present is counted
 //! with the milliseconds since the one before. Once a second has passed
 //! the meter speaks: the frames presented with their rate and times, what
-//! a frame cost, then the line each other part of the runtime gives for
-//! the second, with its longer line every five seconds; and the window's
+//! a frame cost, its preparing in parts, then the line each other part of
+//! the runtime gives for the second, with its longer line every five
+//! seconds; and the window's
 //! caption follows the frame rate. The lines are written as the old
 //! runtime's heartbeat is, a message and named figures. Every present the
 //! title makes is counted, whether a picture shows or not, so the frame
@@ -12,6 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::caption;
+use super::costs::{PARTS, Part};
 
 /// Room kept for a second's intervals.
 const ROOM: usize = 512;
@@ -49,6 +51,23 @@ pub struct Figures {
     pub dropped: (f64, f64),
     /// Indirect draws.
     pub indirect: f64,
+    /// Milliseconds frames were held: by the staging of uploads, by
+    /// queues for signals, and by draws and dispatches for pipelines.
+    pub held: (f64, f64, f64),
+    /// Milliseconds of each part of preparing, in the order of [`Part`].
+    pub parts: [f64; PARTS],
+}
+
+impl Figures {
+    /// Milliseconds of preparing's `part`.
+    pub fn part(&self, part: Part) -> f64 {
+        self.parts[part as usize]
+    }
+
+    /// Milliseconds of preparing in none of its parts.
+    pub fn unparted(&self) -> f64 {
+        (self.preparing - self.parts.iter().sum::<f64>()).max(0.0)
+    }
 }
 
 /// What gives [`Figures`] for a second of `frames` frames.
@@ -292,8 +311,9 @@ fn times(intervals: &mut [f64]) -> Times {
 }
 
 /// Speaks `second`: its frame times and frame rate with what its
-/// submissions cost a frame, then every other part's line, and parks the
-/// caption of `window` (an address; 0 for none).
+/// submissions cost a frame and their preparing in parts, then every other
+/// part's line, and parks the caption of `window` (an address; 0 for
+/// none).
 pub fn speak(second: &Second, window: usize) {
     let mut figures = FIGURES
         .lock()
@@ -329,7 +349,28 @@ pub fn speak(second: &Second, window: usize) {
         dropped = format_args!("{:.0}", figures.dropped.0),
         dropped_being_made = format_args!("{:.0}", figures.dropped.1),
         indirect = format_args!("{:.0}", figures.indirect),
+        held_uploads_ms = format_args!("{:.1}", figures.held.0),
+        held_signals_ms = format_args!("{:.1}", figures.held.1),
+        held_pipelines_ms = format_args!("{:.1}", figures.held.2),
         "frame costs"
+    );
+    let ms = |part| figures.part(part);
+    tracing::info!(
+        target: "host",
+        preparing_ms = format_args!("{:.1}", figures.preparing),
+        sweep_ms = format_args!("{:.1}", ms(Part::Sweep)),
+        watch_ask_ms = format_args!("{:.1}", ms(Part::WatchAsk)),
+        refresh_ms = format_args!("{:.1}", ms(Part::Refresh)),
+        title_copies_ms = format_args!("{:.1}", ms(Part::TitleCopies)),
+        fills_ms = format_args!("{:.1}", ms(Part::Fills)),
+        round_wait_ms = format_args!("{:.1}", ms(Part::RoundWait)),
+        send_ms = format_args!("{:.1}", ms(Part::Send)),
+        rehash_ms = format_args!("{:.1}", ms(Part::Rehash)),
+        snapshots_ms = format_args!("{:.1}", ms(Part::Snapshots)),
+        lead_ins_ms = format_args!("{:.1}", ms(Part::LeadIns)),
+        remakes_ms = format_args!("{:.1}", ms(Part::Remakes)),
+        other_ms = format_args!("{:.1}", figures.unparted()),
+        "preparing per frame, the submitting thread"
     );
     let speakers = SPEAKERS
         .lock()

@@ -1,0 +1,238 @@
+// The indirect argument clamp of many executions in one pass: one thread a
+// job of the table the processor fills while the list is recorded, 64 a
+// group. A job names a record in one of four argument copies by its byte
+// there, its kind, the words of it the execution reads and how many
+// executions read it, and the byte in the destination its clamped record
+// goes to. Each record is bounded as the clamp of one execution bounds
+// it, charged to the list's budget once for every execution reading it, a
+// group at a time in lane order, and written whole, or empty past the
+// budget. Threads past the table's count do nothing. WIDEST comes as a
+// define.
+
+#ifndef WIDEST
+#define WIDEST 65535
+#endif
+
+#define BUDGET (1u << 27)
+#define MOST_DRAW (1u << 23)
+#define MOST_INSTANCES (1u << 26)
+#define GROUPS (1u << 20)
+#define LARGE (1u << 22)
+#define ASKED_MOST (1u << 24)
+#define MOST_SIDE 65535u
+#define MOST_JOBS 256u
+#define MOST_WORDS 5u
+
+#define SIGNATURE "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
+
+ByteAddressBuffer copy0 : register(t0);
+ByteAddressBuffer copy1 : register(t1);
+ByteAddressBuffer copy2 : register(t2);
+ByteAddressBuffer copy3 : register(t3);
+ByteAddressBuffer table : register(t4);
+RWByteAddressBuffer destination : register(u0);
+RWByteAddressBuffer budget : register(u1);
+
+groupshared uint costs[64];
+groupshared uint fits[64];
+groupshared uint asked_most;
+groupshared uint asked_sum;
+
+uint read_copy(uint copy, uint at)
+{
+    if (copy == 0)
+    {
+        return copy0.Load(at);
+    }
+    if (copy == 1)
+    {
+        return copy1.Load(at);
+    }
+    if (copy == 2)
+    {
+        return copy2.Load(at);
+    }
+    return copy3.Load(at);
+}
+
+[RootSignature(SIGNATURE)]
+[numthreads(64, 1, 1)]
+void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint count = min(table.Load(0), MOST_JOBS);
+    uint index = block.x * 64 + lane;
+    bool active = index < count;
+    uint4 job = uint4(0, 0, 0, 0);
+    uint kind = 0;
+    uint words = 0;
+    uint record[MOST_WORDS];
+    for (uint clear = 0; clear < MOST_WORDS; clear++)
+    {
+        record[clear] = 0;
+    }
+    uint cost = 0;
+    uint asked = 0;
+    if (lane == 0)
+    {
+        asked_most = 0;
+        asked_sum = 0;
+    }
+    if (active)
+    {
+        job = table.Load4(16 + index * 16);
+        kind = (job.x >> 4) & 15;
+        words = min((job.x >> 8) & 15, MOST_WORDS);
+        for (uint word = 0; word < words; word++)
+        {
+            record[word] = read_copy(job.x & 3, job.y + word * 4);
+        }
+        if (kind <= 1)
+        {
+            if (record[0] >= MOST_DRAW)
+            {
+                record[0] = 0;
+                record[1] = 0;
+            }
+            record[1] = min(record[1], MOST_INSTANCES / max(record[0], 1u));
+            cost = record[0] * record[1];
+        }
+        else if (kind == 2)
+        {
+            uint x = record[0];
+            uint y = min(record[1], MOST_SIDE);
+            uint z = min(record[2], MOST_SIDE);
+            if (x > WIDEST)
+            {
+                x = MOST_SIDE;
+            }
+            if ((y != 0 && x > GROUPS / y) || (z != 0 && x * y > GROUPS / z))
+            {
+                x = 0;
+                y = 0;
+                z = 0;
+            }
+            record[0] = x;
+            record[1] = y;
+            record[2] = z;
+            cost = x * y * z * 64;
+        }
+        else
+        {
+            if (record[0] > MOST_SIDE)
+            {
+                record[0] = 0;
+                record[1] = 0;
+                record[2] = 0;
+            }
+            else
+            {
+                asked = record[0];
+            }
+            record[1] = min(record[1], 1u);
+            record[2] = min(record[2], 1u);
+            cost = record[0] * record[1] * record[2] * 128;
+        }
+        cost *= job.x >> 16;
+    }
+    costs[lane] = cost;
+    GroupMemoryBarrierWithGroupSync();
+    if (asked != 0)
+    {
+        InterlockedMax(asked_most, asked);
+        InterlockedAdd(asked_sum, asked);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0 && block.x * 64 < count)
+    {
+        uint spent;
+        budget.InterlockedOr(0, 0, spent);
+        uint won = spent;
+        [allow_uav_condition] for (uint round = 0; round < 64; round++)
+        {
+            uint next = spent;
+            for (uint each = 0; each < 64; each++)
+            {
+                uint charge = costs[each];
+                if (charge == 0)
+                {
+                    continue;
+                }
+                if (next < BUDGET && BUDGET - next >= charge)
+                {
+                    next += charge;
+                }
+            }
+            won = spent;
+            if (next == spent)
+            {
+                break;
+            }
+            uint found;
+            budget.InterlockedCompareExchange(0, spent, next, found);
+            if (found == spent)
+            {
+                break;
+            }
+            spent = found;
+        }
+        uint running = won;
+        uint refused = 0;
+        uint largest = 0;
+        for (uint other = 0; other < 64; other++)
+        {
+            uint charge = costs[other];
+            bool fit = charge == 0 || (running < BUDGET && BUDGET - running >= charge);
+            if (fit)
+            {
+                running += charge;
+            }
+            else
+            {
+                refused++;
+                if (charge >= LARGE)
+                {
+                    largest = max(largest, charge);
+                }
+            }
+            fits[other] = fit ? 1 : 0;
+        }
+        if (refused != 0)
+        {
+            uint before;
+            budget.InterlockedAdd(12, refused, before);
+        }
+        if (largest != 0)
+        {
+            uint before;
+            budget.InterlockedMax(16, largest, before);
+        }
+        if (asked_sum != 0)
+        {
+            uint before;
+            budget.InterlockedMax(4, asked_most, before);
+            budget.InterlockedAdd(8, asked_sum, before);
+            if (before + asked_sum > ASKED_MOST)
+            {
+                budget.InterlockedMin(8, ASKED_MOST, before);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!active)
+    {
+        return;
+    }
+    if (fits[lane] == 0)
+    {
+        record[0] = 0;
+        record[1] = 0;
+        if (kind > 1)
+        {
+            record[2] = 0;
+        }
+    }
+    for (uint stored = 0; stored < words; stored++)
+    {
+        destination.Store(job.z + stored * 4, record[stored]);
+    }
+}

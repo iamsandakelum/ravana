@@ -931,6 +931,12 @@ impl Model {
                 self.feed
                     .push(Mark::Done, at, "graphics device ready", taken);
             }
+            Meaning::UpscalingRefused | Meaning::Upscaling | Meaning::FramesOff => {
+                self.ways(meaning, event, at);
+            }
+            Meaning::VrrNotNeeded | Meaning::VrrOn | Meaning::VrrOff | Meaning::VrrNotInUse => {
+                self.refresh(meaning, event, at);
+            }
             Meaning::Route => self.route(event, at),
             Meaning::FrameInterval => {
                 let interval = event
@@ -958,6 +964,94 @@ impl Model {
             Meaning::SuspendLate | Meaning::Ended => self.ended = true,
             _ => {}
         }
+    }
+
+    /// Takes a start line of spec 15 3.1.6, from `event` at `at`, which
+    /// means `meaning`: what upscales as asked, said as the line says it,
+    /// or the upscaler or frame generation asked for not running, with
+    /// whose it is and why from the line's fields.
+    fn ways(&mut self, meaning: Meaning, event: &Event, at: Duration) {
+        let kind = event.field("kind").filter(|kind| !kind.is_empty());
+        let reason = event
+            .field("reason")
+            .filter(|reason| !reason.is_empty())
+            .map_or_else(String::new, |reason| format!(": {reason}"));
+        let (mark, text) = match meaning {
+            Meaning::UpscalingRefused => (
+                Mark::Warning,
+                format!(
+                    "{} can't run, the game's own upscales{reason}",
+                    kind.unwrap_or("the upscaler asked for")
+                ),
+            ),
+            Meaning::FramesOff => (
+                Mark::Warning,
+                match kind {
+                    Some(kind) => format!("{kind} frame generation runs off{reason}"),
+                    None => format!("frame generation runs off{reason}"),
+                },
+            ),
+            Meaning::Upscaling => (
+                Mark::Info,
+                event
+                    .message
+                    .strip_prefix("upscaling: ")
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            _ => return,
+        };
+        if !text.is_empty() {
+            self.feed.push(mark, at, text, String::new());
+        }
+    }
+
+    /// Takes a variable refresh line of spec 15 3.9.1, from `event` at
+    /// `at`, which means `meaning`: frames waiting for whole refreshes,
+    /// with how many from the line's fields, the variable refresh pacing
+    /// them, or frames juddering, with what to do about it: a multiple of
+    /// the frame rate, or variable refresh turned on, or DisplayPort where
+    /// the display's variable refresh over HDMI needs an AMD card; or the
+    /// display's variable refresh off in the card's own settings, with
+    /// what to turn on.
+    fn refresh(&mut self, meaning: Meaning, event: &Event, at: Duration) {
+        let (mark, text) = match meaning {
+            Meaning::VrrNotNeeded => (
+                Mark::Info,
+                match event.field("times") {
+                    Some(times) => {
+                        format!("each frame shows for {times} refreshes: nothing to set")
+                    }
+                    None => String::from("each frame shows for whole refreshes: nothing to set"),
+                },
+            ),
+            Meaning::VrrOn => (
+                Mark::Info,
+                String::from("variable refresh paces every frame"),
+            ),
+            Meaning::VrrOff if event.field("hdmi") == Some("true") => (
+                Mark::Warning,
+                String::from("variable refresh over HDMI needs an AMD card: use DisplayPort"),
+            ),
+            Meaning::VrrOff => (
+                Mark::Warning,
+                match event.field("rate").filter(|rate| *rate != "0") {
+                    Some(rate) => format!(
+                        "frames judder: use a multiple of {rate} Hz or turn on variable refresh"
+                    ),
+                    None => String::from("frames judder: turn on variable refresh"),
+                },
+            ),
+            Meaning::VrrNotInUse => (
+                Mark::Warning,
+                match event.field("advice") {
+                    Some(advice) => format!("variable refresh off: {advice}"),
+                    None => String::from("variable refresh is off in the card's settings"),
+                },
+            ),
+            _ => return,
+        };
+        self.feed.push(mark, at, text, String::new());
     }
 
     /// Takes the game's imports bound, from `event` at `at`: every call it

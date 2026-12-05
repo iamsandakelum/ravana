@@ -9,7 +9,7 @@
 //! has nothing to undo; lists that have run are reset and kept for the
 //! next, at most 512, as making them cost tens of milliseconds a frame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -113,6 +113,8 @@ pub enum Step {
 /// A PC list.
 #[derive(Debug)]
 pub struct HostList {
+    /// Its number, which its name for the removal records holds.
+    number: u64,
     /// Its allocator.
     allocator: ID3D12CommandAllocator,
     /// The list.
@@ -155,6 +157,12 @@ pub struct HostList {
     /// Where the refresh of each copy asked since the last title copy lies
     /// among the steps, by the copy's serial.
     refreshing: HashMap<u64, usize>,
+    /// The ranges of copies its commands' shaders write, each declared
+    /// once since the last title copy, for its own submission alone.
+    declared: Vec<memory::back::Declared>,
+    /// The ranges declared since the last title copy, by copy serial and
+    /// offsets.
+    declaring: HashSet<(u64, u64, u64)>,
     /// The title textures it reads whose uploads are decided at
     /// submission, one for each copy.
     uploads: Vec<Upload>,
@@ -193,8 +201,9 @@ impl HostList {
         })?;
         let newest = list.cast().ok();
         let number = LISTS_MADE.fetch_add(1, Ordering::Relaxed);
-        crate::removal::name(&list, || format!("host list {number}"));
+        crate::removal::name(&list, || format!("{}{number}", crate::removal::LIST_NAME));
         Ok(Self {
+            number,
             allocator,
             list,
             newest,
@@ -212,6 +221,8 @@ impl HostList {
             tables: crate::draw::tables::FreshTables::default(),
             steps: Vec::new(),
             refreshing: HashMap::new(),
+            declared: Vec::new(),
+            declaring: HashSet::new(),
             uploads: Vec::new(),
             kept: Vec::new(),
             pooled: Vec::new(),
@@ -231,6 +242,12 @@ impl HostList {
     /// Counts a call of the title that may record into the list.
     pub fn title_call(&mut self) {
         self.title_calls += 1;
+    }
+
+    /// The calls of the title that may record into the list counted since
+    /// it was made.
+    pub const fn title_calls(&self) -> u64 {
+        self.title_calls
     }
 
     /// Defers a write until the list has run: something that does work.
@@ -362,6 +379,27 @@ impl HostList {
         });
     }
 
+    /// Declares `[address, address + length)` of `copy` written by its
+    /// commands' shaders, spec 01 3.11 step 3: once each between two title
+    /// copies, and taken by its own submission alone; nothing for a range
+    /// outside the copy.
+    pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
+        let Some(declared) = memory::back::declared(copy, address, length) else {
+            return;
+        };
+        if self
+            .declaring
+            .insert((copy.serial(), declared.1, declared.2))
+        {
+            self.declared.push(declared);
+        }
+    }
+
+    /// The ranges its commands' shaders write.
+    pub fn declared(&self) -> &[memory::back::Declared] {
+        &self.declared
+    }
+
     /// The card address of title `address` in the copy of title memory
     /// holding it, made now if there is none, with the bytes from
     /// `address` to the copy's end; `length` bytes from `address`, or all
@@ -426,6 +464,7 @@ impl HostList {
             return;
         }
         self.refreshing.clear();
+        self.declaring.clear();
         self.scratch.forget_fills();
         self.steps.push(Step::Copy { to, from, length });
     }
@@ -456,29 +495,11 @@ impl HostList {
     }
 
     /// Does at submission, before the list runs, what it asked of title
-    /// memory, in order: each refresh brings its range of its copy up to
-    /// date and each title copy is done by the processor. The bytes
-    /// refreshed and the bytes copied.
+    /// memory, in order, as [`super::pending::prepare`] does for a
+    /// submission of this list alone. The bytes refreshed and the bytes
+    /// copied.
     pub fn prepare(&self) -> (u64, u64) {
-        let mut done = (0, 0);
-        for step in &self.steps {
-            match step {
-                Step::Refresh { copy, from, to } => {
-                    done.0 +=
-                        copy.refresh(*from, to - from) + memory::exact::refresh_within(*from, *to);
-                }
-                Step::Copy { to, from, length } => {
-                    if memory::copy::copy_title(*to, *from, *length) {
-                        done.1 += length;
-                    }
-                }
-                Step::Expand(expansion) => expansion.run(),
-                Step::Fill { from, into, length } => {
-                    crate::draw::scratch::fill(*from, *into, *length);
-                }
-            }
-        }
-        done
+        super::pending::prepare(&[self])
     }
 
     /// Gives back every scratch slot the list took.
@@ -580,10 +601,12 @@ impl HostList {
             && self.states.is_empty()
             && self.slots.is_empty()
             && self.steps.is_empty()
+            && self.declared.is_empty()
             && self.uploads.is_empty()
             && self.kept.is_empty()
             && self.pooled.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
+        crate::draw::trail::forget(self.number);
         self.deferred.clear();
         self.held.clear();
         self.scratch.reset();
@@ -591,6 +614,8 @@ impl HostList {
         self.states.clear();
         self.steps.clear();
         self.refreshing.clear();
+        self.declared.clear();
+        self.declaring.clear();
         self.uploads.clear();
         self.kept.clear();
         self.give_back_pooled();
@@ -612,6 +637,11 @@ impl HostList {
     /// The list, to record into.
     pub fn list(&self) -> &ID3D12GraphicsCommandList {
         &self.list
+    }
+
+    /// Its number, which its name for the removal records holds.
+    pub const fn number(&self) -> u64 {
+        self.number
     }
 
     /// The list's newest interface, when the driver has it.

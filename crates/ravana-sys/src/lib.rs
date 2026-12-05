@@ -15,6 +15,7 @@ pub mod library;
 pub mod machine;
 pub mod memory;
 pub mod net;
+pub mod nvapi;
 pub mod os;
 pub mod patch;
 pub mod power;

@@ -686,13 +686,19 @@ fn fetched(thread: u32, wave: u32) -> [u32; 4] {
 }
 
 /// A permlane across rows fetching inactive lanes inside a branch the
-/// lanes below 16 take is refused as lowered, its block needed; the
-/// ladder takes it, in console waves of 64 by dropping the execz skip or
-/// widening the branch skipped on SCC, in console waves of 32 by widening
-/// it for the fetch; every lane below 16 then stores the value of the lane
-/// the selectors pick in the other row, where no lane runs the branch.
+/// lanes below 16 take is refused as lowered, its block needed; with every
+/// stuck program widened the ladder takes it, in console waves of 64 by
+/// dropping the execz skip or widening the branch skipped on SCC, in
+/// console waves of 32 by widening it for the fetch; every lane below 16
+/// then stores the value of the lane the selectors pick in the other row,
+/// where no lane runs the branch. By default, as none of them is a scene
+/// kernel, none is widened.
 #[test]
 fn fetches_inactive_lanes_in_a_branch_taken_whole() {
+    let every = LadderSwitches {
+        wide: WaveWide::Every,
+        ..LadderSwitches::default()
+    };
     for (wave64, on_scc, rung) in [
         (true, false, Rung::Skips),
         (true, true, Rung::Widened),
@@ -715,7 +721,12 @@ fn fetches_inactive_lanes_in_a_branch_taken_whole() {
         let refusal = lowered.outcome.unwrap_err();
         assert!(refusal.outside_branch(), "{case}: {}", refusal.reason);
         assert!(!lowered.needs.is_empty(), "{case}");
-        let (made, got) = laddered(&native, LadderSwitches::default());
+        let (_, by_default) = laddered(&native, LadderSwitches::default());
+        assert!(
+            !matches!(by_default, Rung::Widened | Rung::FetchWidened),
+            "{case}: {by_default:?}"
+        );
+        let (made, got) = laddered(&native, every);
         assert_eq!(got, rung, "{case}");
         let made = made.unwrap();
         assert_eq!(made.finished.wave_size, Some(32), "{case}");

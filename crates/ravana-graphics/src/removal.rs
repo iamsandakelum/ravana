@@ -5,7 +5,11 @@
 //! They are turned on before the device is made, unless `RAVANA_DRED=0`;
 //! the queue, the lists and the card copies of the title's memory and
 //! textures are named for them, and a failure that finds the device lost
-//! reads them once into its report.
+//! reads them once into its report. Indirect executions and dispatches
+//! are marked in their lists, and the report tells a stopped operation by
+//! the note of the last marked one before it, found by counting the
+//! markers the records keep in its list, `draw::trail`, with what the
+//! clamp of the last indirect execution the card ran let run.
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -23,6 +27,12 @@ static KEPT: Flag = Flag::new("RAVANA_DRED", Rule::OnUnlessZero);
 
 /// Operations shown on each side of the one a list stopped at.
 const AROUND: usize = 4;
+
+/// What a PC list's name for the records says before its number.
+pub const LIST_NAME: &str = "host list ";
+
+/// The number the records give a marker.
+const SET_MARKER: i32 = 0;
 
 /// Lists, and objects of each kind at a faulting page, a report names at
 /// most.
@@ -81,6 +91,11 @@ const OPERATIONS: [&str; 49] = [
     "SetProgram",
 ];
 
+/// Whether the records are kept.
+pub fn kept() -> bool {
+    KEPT.on()
+}
+
 /// Turns the records on for the devices made after, when they are kept:
 /// every operation with its context, and the objects at faulting pages.
 /// Whether they are on.
@@ -116,9 +131,10 @@ pub fn name(object: &ID3D12Object, text: impl FnOnce() -> String) {
 /// What the records of the lost `device` say, a line each: the state the
 /// runtime gives it; each list the card began and did not finish, with
 /// the operations around where it stopped, or the first it had not begun
-/// when none stopped part way; the count of each; and the page it faulted
-/// on, with the objects there and those let go there just before. Empty
-/// when the records are off.
+/// when none stopped part way; the count of each; the page it faulted
+/// on, with the objects there and those let go there just before; and
+/// the last indirect execution the card clamped. Empty when the records
+/// are off.
 pub fn report(device: &ID3D12Device) -> Vec<String> {
     let mut lines = Vec::new();
     if !KEPT.on() {
@@ -141,6 +157,7 @@ pub fn report(device: &ID3D12Device) -> Vec<String> {
     if let Ok(output) = unsafe { records.GetPageFaultAllocationOutput1() } {
         lines.extend(unsafe { page(&output) });
     }
+    lines.extend(crate::draw::trail::last_clamped());
     lines
 }
 
@@ -201,7 +218,9 @@ pub unsafe fn lists(head: *const D3D12_AUTO_BREADCRUMB_NODE1) -> Vec<String> {
 
 /// The line for the list of `entry` at operation `reached`: its name, its
 /// queue's, the operations around it with the one reached in brackets,
-/// and the context the records keep for it.
+/// the context the records keep for it, a marked number told by its
+/// note, and for a PC list the note of the last marked operation before
+/// it, as the markers before it count.
 fn stopped_at(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32, how: &str) -> String {
     let named = text(entry.pCommandListDebugNameW).unwrap_or_else(|| String::from("a list"));
     let queue = text(entry.pCommandQueueDebugNameW).unwrap_or_else(|| String::from("a queue"));
@@ -234,10 +253,23 @@ fn stopped_at(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32, how: &str) -> S
             }
         })
         .collect();
-    let context = context_of(entry, reached)
-        .map_or_else(String::new, |context| format!(", within {context}"));
+    let context = context_of(entry, reached).map_or_else(String::new, |context| {
+        format!(", within {}", crate::draw::trail::told(&context))
+    });
+    let markers = history
+        .iter()
+        .take(at)
+        .filter(|operation| operation.0 == SET_MARKER)
+        .count();
+    let marked = named
+        .strip_prefix(LIST_NAME)
+        .and_then(|number| number.parse::<u64>().ok())
+        .and_then(|list| crate::draw::trail::told_marker(list, markers))
+        .map_or_else(String::new, |told| {
+            format!("; the last marked operation before it: {told}")
+        });
     format!(
-        "{named} on {queue} {how} operation {reached} of {count}: {}{context}",
+        "{named} on {queue} {how} operation {reached} of {count}: {}{context}{marked}",
         shown.join(", ")
     )
 }

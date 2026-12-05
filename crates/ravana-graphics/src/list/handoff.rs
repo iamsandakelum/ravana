@@ -18,7 +18,7 @@ use super::object::List;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::host::Host;
-use crate::output::costs::{self, Cost};
+use crate::output::costs::{self, Cost, Part};
 use crate::resource::copies::{self, PcTexture, Staged, transition};
 
 /// The turn of submissions: one runs at a time, from its lists' steps to
@@ -65,11 +65,13 @@ impl Run {
     /// write log is asked once about everything they bring up to date,
     /// spec 01 3.22's submission query, which stands while they do; each
     /// first does what it asked of title memory, the title's own writes
-    /// into its placed descriptor heaps are followed, the copies' changes
-    /// are sent, each list runs behind its lead-in, and what shaders wrote is
-    /// brought back after them; then each does the writes it deferred,
-    /// gives its upload memory back and goes to the pool, and the slots of
-    /// copies grown copies replaced are made again once those are filled.
+    /// into its placed descriptor heaps are followed by a round run aside
+    /// while the copies' changes are sent and the lead-ins staged, and
+    /// waited for before the lists run, each behind its lead-in; what
+    /// shaders wrote is brought back after them; then each does the writes
+    /// it deferred, gives its upload memory back and goes to the pool, and
+    /// the slots of copies grown copies replaced are made again once those
+    /// are filled, rounds kept off meanwhile.
     /// A signal or event the card refuses is logged and the submission goes
     /// on, as nothing waits for it then.
     pub fn run(self, host: &Host) {
@@ -83,44 +85,63 @@ impl Run {
         INSIDE.with(|inside| inside.set(false));
     }
 
-    /// Runs the lists as [`Run::run`] says, the turn of submissions held.
+    /// Runs the lists as [`Run::run`] says, the turn of submissions held,
+    /// each part of its preparing counted.
     fn run_in_turn(self, host: &Host) {
         let started = Instant::now();
-        crate::resource::room::sweep(host);
+        let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
+        costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
         let refreshing = Instant::now();
-        let mut ranges = Vec::new();
-        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            side.host.refresh_ranges(&mut ranges);
-        }
-        ravana_watch::ask::more(&ranges);
-        let mut brought = 0;
-        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            let (refreshed, copied) = side.host.prepare();
-            brought += refreshed + copied;
-        }
-        ravana_watch::ask::end_standing();
+        costs::timed(Part::WatchAsk, || {
+            let mut ranges = Vec::new();
+            for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+                side.host.refresh_ranges(&mut ranges);
+            }
+            ravana_watch::ask::more(&ranges);
+        });
+        let lists: Vec<&HostList> = self
+            .order
+            .iter()
+            .filter_map(|&index| self.sides.get(index))
+            .map(|side| &side.host)
+            .collect();
+        let (refreshed, copied) = super::pending::prepare(&lists);
+        let brought = refreshed + copied;
+        costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
-        crate::descriptor::round::round(host);
-        crate::descriptor::waits::release();
-        let plan = crate::memory::back::before(host);
+        drop(calm);
+        let round = costs::timed(Part::RoundWait, || crate::descriptor::aside::ask(host));
+        let declared = self
+            .sides
+            .iter()
+            .flat_map(|side| side.host.declared().iter().cloned())
+            .collect();
+        let plan = crate::memory::back::before(host, declared);
         for side in &self.sides {
             side.host.submitting();
         }
         let mut leads = Vec::new();
         let mut lists = Vec::new();
-        let mut carried = copies::carried();
         let mut firsts = Vec::new();
-        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            if let Some(lead) = lead_in(host, &side.host, &carried, &mut firsts) {
-                lists.push(lead.command_list());
-                leads.push(lead);
+        costs::timed(Part::LeadIns, || {
+            let mut carried = copies::carried();
+            for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+                if let Some(lead) = lead_in(host, &side.host, &carried, &mut firsts) {
+                    lists.push(lead.command_list());
+                    leads.push(lead);
+                }
+                carried.clear();
+                lists.push(side.host.command_list());
             }
-            carried.clear();
-            lists.push(side.host.command_list());
-        }
-        for upload in &carried {
-            copies::carry(upload);
-        }
+            for upload in &carried {
+                copies::carry(upload);
+            }
+        });
+        costs::timed(Part::RoundWait, || round.wait());
+        costs::timed(Part::Remakes, || {
+            crate::descriptor::waits::release();
+            crate::descriptor::standin::swap(host);
+        });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         let running = Instant::now();
         if let Err(error) = host.run_now(&lists) {
@@ -135,7 +156,7 @@ impl Run {
             lead.recycle();
         }
         let bringing_back = Instant::now();
-        crate::memory::back::after(host, &plan);
+        crate::memory::back::after(host, plan);
         costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {
@@ -148,7 +169,9 @@ impl Run {
             }
             side.host.recycle();
         }
+        let calm = crate::descriptor::aside::hold_off();
         crate::resource::levels::settle(host);
+        drop(calm);
     }
 }
 

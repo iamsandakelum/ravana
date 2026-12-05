@@ -31,10 +31,16 @@ const VENDOR_BLOCK: u8 = 3;
 /// AMD's IEEE id, 00-00-1A, as a maker's block holds it, lowest byte first.
 const AMD_ID: [u8; 3] = [0x1A, 0x00, 0x00];
 
+/// The bit of AMD's block's feature byte that says FreeSync is supported.
+const FREESYNC_SUPPORTED: u8 = 1;
+
+/// The first version of AMD's block whose highest rate may take ten bits.
+const AMD_WIDE: u8 = 3;
+
 /// The HDMI Forum's IEEE id, C4-5D-D8, as a maker's block holds it.
 const HDMI_FORUM_ID: [u8; 3] = [0xD8, 0x5D, 0xC4];
 
-/// The DisplayID 2.0 tag of an Adaptive-Sync block.
+/// The DisplayID 2.x tag of an Adaptive-Sync block.
 const ADAPTIVE_SYNC: u8 = 0x2B;
 
 /// The first DisplayID version, 2.0, with Adaptive-Sync blocks.
@@ -48,7 +54,7 @@ pub const NVIDIA: u32 = 0x10DE;
 
 /// What a display's variable refresh over HDMI needs when only AMD's
 /// protocol carries it there.
-const HDMI_ONLY_AMD: &str = "this display's variable refresh over HDMI works only with AMD cards: connect it by DisplayPort, or set a refresh that is a multiple of 30";
+const HDMI_ONLY_AMD: &str = "this display's variable refresh over HDMI works only with AMD cards: connect it by DisplayPort, or set a refresh that is a multiple of the frame rate";
 
 /// What says a display waits for frames within a range, strongest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -139,11 +145,12 @@ impl Connector {
     /// The connector of Windows' output technology `technology`
     /// (`DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY`): DisplayPort outside (10)
     /// or in a USB tunnel (18); the PC's own panel embedded by DisplayPort
-    /// (11) or UDI (13), by LVDS (6), or internal; HDMI (5); else other.
+    /// (11) or UDI (13), or internal; HDMI (5); else other, LVDS (6) among
+    /// them, as a panel's variable refresh is embedded DisplayPort's.
     pub const fn of(technology: u32) -> Self {
         match technology {
             10 | 18 => Self::DisplayPort,
-            6 | 11 | 13 | 0x8000_0000 => Self::Panel,
+            11 | 13 | 0x8000_0000 => Self::Panel,
             5 => Self::Hdmi,
             _ => Self::Other,
         }
@@ -283,14 +290,34 @@ fn read_cta(block: &[u8; BLOCK], found: &mut Vec<Found>) {
     }
 }
 
-/// Takes the range of a maker's block `payload` into `found`: AMD's, its
-/// two version bytes after the id, then the lowest and highest rates in
-/// hertz; the HDMI Forum's, its lowest rate in the low 6 bits of its
-/// ninth byte and its highest in that byte's top 2 bits over the tenth.
+/// The highest rate in AMD's block `payload` of `version`, whose seventh
+/// byte gives it in eight bits: from version 3, ten bits from its
+/// fourteenth byte and the low two of its fifteenth, where they give one.
+fn amd_highest(payload: &[u8], version: u8, highest: u8) -> u32 {
+    match payload.get(13..15) {
+        Some(&[low, high]) if version >= AMD_WIDE && (low != 0 || high & 3 != 0) => {
+            (u32::from(high & 3) << 8) | u32::from(low)
+        }
+        _ => u32::from(highest),
+    }
+}
+
+/// Takes the range of a maker's block `payload` into `found`: AMD's, after
+/// the id its version and its feature byte, whose lowest bit must say
+/// FreeSync is supported, then the lowest and highest rates in hertz, the
+/// highest in ten bits from version 3; the HDMI Forum's, its lowest rate
+/// in the low 6 bits of its ninth byte and its highest in that byte's top
+/// 2 bits over the tenth.
 fn read_vendor(payload: &[u8], found: &mut Vec<Found>) {
     let range = match payload {
-        [a, b, c, _, _, lowest, highest, ..] if [*a, *b, *c] == AMD_ID => {
-            Some((Evidence::FreeSync, u32::from(*lowest), u32::from(*highest)))
+        [a, b, c, version, features, lowest, highest, ..]
+            if [*a, *b, *c] == AMD_ID && features & FREESYNC_SUPPORTED != 0 =>
+        {
+            Some((
+                Evidence::FreeSync,
+                u32::from(*lowest),
+                amd_highest(payload, *version, *highest),
+            ))
         }
         [a, b, c, _, _, _, _, _, packed, low, ..] if [*a, *b, *c] == HDMI_FORUM_ID => Some((
             Evidence::HdmiVrr,

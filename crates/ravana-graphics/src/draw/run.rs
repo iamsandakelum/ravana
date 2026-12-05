@@ -25,22 +25,24 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER,
     D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, D3D12_VERTEX_BUFFER_VIEW,
-    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
-    ID3D12RootSignature,
+    ID3D12CommandSignature, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState,
+    ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
 use super::bake::{self, Ahead};
 use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
-use super::buffers::Copies;
+use super::buffers::{Copies, Held};
 use super::clamp::Records;
 use super::dispatch::{counts_threads, cut_groups, groups, mesh_groups};
+use super::drops::{self, Why};
 use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
 use super::primitive::{Element, Expansion};
 use super::stand_ins;
 use super::tables::{FreshKey, RECORD_BYTES, records_hash};
+use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
 use crate::descriptor::pc::{
@@ -59,6 +61,7 @@ use crate::memory::table;
 use crate::object::Object;
 use crate::pipeline::Pipeline;
 use crate::pipeline::build_queue;
+use crate::pipeline::builder;
 use crate::pipeline::host_build::HostPipeline;
 use crate::pipeline::root::{self, ViewKind};
 
@@ -284,11 +287,16 @@ impl Copies for CardHeaps<'_> {
         self.list.find(self.host, address, length)
     }
 
-    fn locate(&mut self, address: u64) -> Option<(u64, u64)> {
+    fn locate(&mut self, address: u64) -> Option<Held> {
         let copy = table::find(self.host, address, 1)?;
         let gpu = copy.gpu_at(address)?;
         let (start, bytes) = copy.range();
-        Some((gpu, (start + bytes).checked_sub(address)?))
+        let buffer = copy.shader_buffer();
+        Some(Held {
+            gpu,
+            rest: (start + bytes).checked_sub(address)?,
+            room: (buffer.gpu + buffer.size).checked_sub(gpu)?,
+        })
     }
 
     fn fill(&mut self, address: u64, length: u64) -> Option<u64> {
@@ -498,9 +506,10 @@ impl HostWords for DrawWords {
     }
 }
 
-/// Counts a call dropped.
-fn dropped() {
+/// Counts a call dropped for `why`.
+fn dropped(why: Why) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
+    drops::count(why);
 }
 
 /// Binds `made` for `call` on `pc`, of `host`'s device, from the list's
@@ -554,11 +563,29 @@ fn bind_call(
             || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder))
 }
 
+/// The host pipeline of `pipeline` for a call, and whether it is the
+/// ray-tracing structure builder's; none, the call dropped and counted,
+/// while the builder does not run or the pipeline has no host pipeline.
+fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
+    let builds = pipeline.record().builds();
+    if builds && !builder::runs(crate::frames_begun()) {
+        dropped(Why::Builder);
+        return None;
+    }
+    let Some(made) = build_queue::ask(pipeline.record()) else {
+        dropped(Why::Unmade);
+        return None;
+    };
+    Some((made, builds))
+}
+
 /// Runs `call` on the list at `this`: the bound pipeline's host pipeline
 /// asked for, bound with the list's state, a draw's buffers bound for an
 /// `indexed` one or not, the call recorded by `record`, the dispatch
 /// threads word holding `threads`; dropped and counted when anything is
-/// missing.
+/// missing, or when the pipeline is the ray-tracing structure builder's
+/// and the builder does not run, which a call of it that cannot be bound
+/// rests.
 ///
 /// # Safety
 ///
@@ -567,7 +594,7 @@ unsafe fn run(
     this: *mut c_void,
     call: Call,
     (indexed, threads): (bool, u32),
-    record: impl FnOnce(&mut HostList, &DrawState, Option<u32>, &HostPipeline) -> bool,
+    record: impl FnOnce(&mut HostList, &DrawState, Option<u32>, &Arc<HostPipeline>) -> bool,
 ) {
     let Some(host) = crate::host::made() else {
         return;
@@ -585,25 +612,30 @@ unsafe fn run(
         return;
     };
     if state.pipeline == 0 {
-        dropped();
+        dropped(Why::NoPipeline);
         return;
     }
     let pipeline = unsafe {
         Object::<Pipeline>::state(std::ptr::with_exposed_provenance::<c_void>(state.pipeline))
     };
-    let Some(made) = build_queue::ask(pipeline.record()) else {
-        dropped();
+    let Some((made, builds)) = asked(pipeline) else {
         return;
     };
     if !binder::fits(&made, call) {
         if !MISFIT_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", ?call, compute = made.compute, mesh = made.mesh, "a call whose pipeline does not fit it is dropped");
         }
-        dropped();
+        dropped(Why::Misfit);
         return;
     }
     if !bind_call(host, pc, (state, *heaps), &made, (call, indexed, threads)) {
-        dropped();
+        if builds {
+            builder::rest(
+                crate::frames_begun(),
+                "a dispatch of it found nothing to bind",
+            );
+        }
+        dropped(Why::Unbound);
         return;
     }
     pc.indirect.keep(Arc::clone(&made));
@@ -611,8 +643,96 @@ unsafe fn run(
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
     } else {
-        dropped();
+        dropped(Why::Unrecorded);
     }
+    if matches!(call, Call::Dispatch) || stores(&made) {
+        pc.indirect.close_batch();
+    }
+}
+
+/// Whether a program of `made` can store to buffer memory, which what
+/// later indirect executions read may lie in.
+fn stores(made: &HostPipeline) -> bool {
+    made.stages.iter().any(|stage| stage.translation.stores.any)
+}
+
+/// Where an indirect execution reads its records and its count, and how
+/// many it may run.
+struct Reading {
+    /// The buffer of its records.
+    arguments: ID3D12Resource,
+    /// The byte of the first record.
+    offset: u64,
+    /// The most records it runs.
+    most: u32,
+    /// The buffer of its count and the count's byte; none for an execution
+    /// that runs the most.
+    count: Option<(ID3D12Resource, u64)>,
+}
+
+/// Where the execution of `records` reads them, clamped alone into the
+/// list's scratch on `recording`, with the count the clamp wrote after
+/// them; none, recording nothing more, when they cannot be.
+fn clamped(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    records: &Records,
+) -> Option<Reading> {
+    pc.indirect.clamp(host, recording, records)?;
+    let scratch = pc.indirect.scratch().cloned()?;
+    Some(Reading {
+        arguments: scratch.clone(),
+        offset: 0,
+        most: records.most,
+        count: Some((scratch, super::clamp::count_place(records))),
+    })
+}
+
+/// Records on `pc` the indirect execution by `signature` of what
+/// `reading` says.
+fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading) {
+    let (count_in, count_at) = reading
+        .count
+        .as_ref()
+        .map_or((None, 0), |(buffer, at)| (Some(buffer), *at));
+    unsafe {
+        pc.list().ExecuteIndirect(
+            signature,
+            reading.most,
+            &reading.arguments,
+            reading.offset,
+            count_in,
+            count_at,
+        );
+    }
+}
+
+/// Where the execution of the one record of `kind` at title `arguments`,
+/// at card address `source` in its copy, reads it clamped by the list's
+/// pass of many executions, recorded on `recording` when one opens; none
+/// when the copy's buffer cannot be had or no pass takes it.
+fn batched(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    (arguments, source, kind): (u64, u64, u32),
+) -> Option<Reading> {
+    let base = table::find(host, arguments, 1)?.shader_buffer().gpu;
+    let offset = source.checked_sub(base)?;
+    let calls = pc.title_calls();
+    let (places, at) = pc.indirect.batched(
+        host,
+        recording,
+        &mut pc.scratch,
+        (base, offset, kind, calls),
+    )?;
+    Some(Reading {
+        arguments: places,
+        offset: at,
+        most: 1,
+        count: None,
+    })
 }
 
 /// Records on `pc` a draw of the rectangles of `vertices` from
@@ -708,7 +828,7 @@ pub unsafe extern "system" fn draw_instanced(
 ) {
     unsafe { crate::list::state::draw(this) };
     let record =
-        |pc: &mut HostList, state: &DrawState, topology: Option<u32>, made: &HostPipeline| {
+        |pc: &mut HostList, state: &DrawState, topology: Option<u32>, made: &Arc<HostPipeline>| {
             if topology == Some(RECTANGLE_LIST) && !made.rectangles {
                 let drawn = (vertices, instances, first_vertex, first_instance);
                 return expand_rectangles(pc, state, made, drawn);
@@ -737,21 +857,22 @@ pub unsafe extern "system" fn draw_indexed(
     first_instance: u32,
 ) {
     unsafe { crate::list::state::draw(this) };
-    let record = |pc: &mut HostList, _: &DrawState, topology: Option<u32>, made: &HostPipeline| {
-        if topology == Some(RECTANGLE_LIST) && !made.rectangles {
-            return refuse_rectangles();
-        }
-        unsafe {
-            pc.list().DrawIndexedInstanced(
-                indices,
-                instances,
-                first_index,
-                base_vertex,
-                first_instance,
-            );
-        }
-        true
-    };
+    let record =
+        |pc: &mut HostList, _: &DrawState, topology: Option<u32>, made: &Arc<HostPipeline>| {
+            if topology == Some(RECTANGLE_LIST) && !made.rectangles {
+                return refuse_rectangles();
+            }
+            unsafe {
+                pc.list().DrawIndexedInstanced(
+                    indices,
+                    instances,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                );
+            }
+            true
+        };
     unsafe { run(this, Call::Draw, (true, 0), record) };
 }
 
@@ -765,7 +886,8 @@ pub unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32
 }
 
 /// `DispatchX(x, y, z, flags)`: counted in threads when `flags` carries
-/// the console's bit for it and `RAVANA_THREAD_DIMENSIONS` is not `0`.
+/// the console's bit for it and `RAVANA_THREAD_DIMENSIONS` is not `0`,
+/// numbered and noted for the report of a lost device.
 ///
 /// # Safety
 ///
@@ -773,7 +895,7 @@ pub unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32
 pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
     unsafe { crate::list::state::dispatch(this) };
     let threads = counts_threads(flags, !THREAD_DIMENSIONS.on());
-    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, made: &HostPipeline| {
+    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, made: &Arc<HostPipeline>| {
         let asked = if threads {
             let group = made
                 .stages
@@ -787,6 +909,14 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
         if cut && !CUT_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", ?asked, "a dispatch of more than 65,535 groups along an axis, which the card refuses, is cut there");
         }
+        trail::note(
+            pc,
+            Note {
+                what: What::Dispatch { groups: [x, y, z] },
+                pipeline: Some(Arc::clone(made)),
+                record: None,
+            },
+        );
         unsafe { pc.list().Dispatch(x, y, z) };
         true
     };
@@ -803,7 +933,7 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
 ///
 /// `this` is a live list.
 unsafe fn mesh(this: *mut c_void, x: u32) {
-    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, _: &HostPipeline| {
+    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, _: &Arc<HostPipeline>| {
         let Some(newest) = pc.newest() else {
             return false;
         };
@@ -842,18 +972,10 @@ pub unsafe extern "system" fn dispatch_mesh_x(
         if !INDIRECT_MESH_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", "indirect mesh dispatches are dropped");
         }
-        dropped();
+        dropped(Why::IndirectMesh);
         return;
     }
     unsafe { mesh(this, x) };
-}
-
-/// The resource and byte offset of the PC copy holding title `address`.
-fn copy_at(host: &Host, address: u64) -> Option<(ID3D12Resource, u64)> {
-    let copy = table::find(host, address, 1)?;
-    let buffer = copy.shader_buffer();
-    let offset = copy.gpu_at(address)?.checked_sub(buffer.gpu)?;
-    Some((buffer.resource.clone(), offset))
 }
 
 /// The title address of the buffer `resource` at byte `offset`, none for
@@ -872,9 +994,15 @@ unsafe fn title_address(resource: *mut c_void, offset: u64) -> Option<u64> {
 
 /// Runs the indirect execution of up to `most` records of argument
 /// `kind` at `stride` from title `arguments`, bounded by the count at
-/// title `count` when given, on the list at `this`: clamped into the
-/// list's scratch, bound as a draw, mesh dispatch or dispatch, and
-/// executed from the scratch with the count's PC copy.
+/// title `count` when given and by the records the copy of the arguments
+/// holds, on the list at `this`: clamped into the list's scratch, bound as
+/// a draw, mesh dispatch or dispatch, and executed from the scratch with
+/// the count the clamp wrote there, so the execution reads no title
+/// memory and no record the clamp did not write. It is numbered and noted
+/// first, and its clamp writes what it let run in the trail, for the
+/// report of a lost device. One of the ray-tracing structure builder's is
+/// dropped while the builder does not run, and rests it when it cannot be
+/// bound.
 ///
 /// # Safety
 ///
@@ -905,28 +1033,47 @@ unsafe fn run_indirect(
         return;
     };
     if state.pipeline == 0 {
-        dropped();
+        dropped(Why::NoPipeline);
         return;
     }
     let pipeline = unsafe {
         Object::<Pipeline>::state(std::ptr::with_exposed_provenance::<c_void>(state.pipeline))
     };
-    let Some(made) = build_queue::ask(pipeline.record()) else {
-        dropped();
+    let Some((made, builds)) = asked(pipeline) else {
         return;
     };
     let bytes = u64::from(stride) * u64::from(most.max(1));
-    let source = pc.find(host, arguments, bytes).map(|(gpu, _)| gpu);
+    let found = pc.find(host, arguments, bytes);
     let counted = count.map(|count| pc.find(host, count, 4).map(|(gpu, _)| gpu));
     let made_signature = signature(host.device(), kind, stride);
-    let (Some(source), Some(made_signature)) = (source, made_signature) else {
-        dropped();
+    let (Some((source, rest)), Some(made_signature)) = (found, made_signature) else {
+        dropped(Why::Uncopied);
         return;
     };
-    if !binder::fits(&made, call) || counted == Some(None) {
-        dropped();
+    let most = most.min(u32::try_from(rest / u64::from(stride.max(1))).unwrap_or(u32::MAX));
+    if most == 0 {
         return;
     }
+    if !binder::fits(&made, call) {
+        dropped(Why::Misfit);
+        return;
+    }
+    if counted == Some(None) {
+        dropped(Why::Uncopied);
+        return;
+    }
+    let recording = pc.list().clone();
+    let number = trail::note(
+        pc,
+        Note {
+            what: What::Indirect { kind, stride, most },
+            pipeline: Some(Arc::clone(&made)),
+            record: Some(Arc::clone(pipeline.record())),
+        },
+    );
+    let batched = (most == 1 && count.is_none() && super::batch::TOGETHER.on())
+        .then(|| batched(host, pc, &recording, (arguments, source, kind)))
+        .flatten();
     let records = Records {
         kind,
         stride,
@@ -935,33 +1082,26 @@ unsafe fn run_indirect(
         offset: 0,
         count: counted.flatten().map(|gpu| (gpu, 0)),
         ahead: false,
+        trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
     };
-    let recording = pc.list().clone();
-    if pc.indirect.clamp(host, &recording, &records).is_none() {
-        dropped();
+    let Some(reading) = batched.or_else(|| clamped(host, pc, &recording, &records)) else {
+        dropped(Why::Unclamped);
         return;
-    }
+    };
     pc.note_work();
     if !bind_call(host, pc, (state, *heaps), &made, (call, kind == INDEXED, 0)) {
-        dropped();
+        if builds {
+            builder::rest(
+                crate::frames_begun(),
+                "an indirect execution of it found nothing to bind",
+            );
+        }
+        dropped(Why::Unbound);
         return;
     }
-    let Some(scratch) = pc.indirect.scratch().cloned() else {
-        dropped();
-        return;
-    };
-    let count_copy = count.and_then(|count| copy_at(host, count));
-    let (count_resource, count_offset) =
-        count_copy.map_or((None, 0), |(resource, offset)| (Some(resource), offset));
-    unsafe {
-        pc.list().ExecuteIndirect(
-            made_signature,
-            most,
-            &scratch,
-            0,
-            count_resource.as_ref(),
-            count_offset,
-        );
+    execute(pc, made_signature, &reading);
+    if kind == DISPATCH || stores(&made) {
+        pc.indirect.close_batch();
     }
     pc.indirect.keep(Arc::clone(&made));
     RAN.fetch_add(1, Ordering::Relaxed);
@@ -1003,7 +1143,7 @@ pub unsafe extern "system" fn execute_indirect(
         if !SIGNATURE_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", stride, arguments = kinds.len(), "an indirect execution of a signature Ravana does not run is dropped");
         }
-        dropped();
+        dropped(Why::Unsigned);
         return;
     };
     let counted = unsafe { title_address(count, count_offset) };

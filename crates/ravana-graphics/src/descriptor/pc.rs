@@ -32,6 +32,7 @@ use super::VIEWS;
 use super::heap::DescriptorHeap;
 use super::record::{self, VIEW_TAG};
 use super::sampler::pc_sampler;
+use super::standin;
 use super::view::TitleView;
 use super::write::view_at;
 use crate::host::Host;
@@ -753,8 +754,10 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         return;
     }
     levels::take_interim();
+    standin::take_noted();
     let made = make_slot_in(host, pc, heap, slot, slot, for_draw);
     let interim = levels::take_interim();
+    let standing = standin::take_noted();
     let view = unsafe { view_at(handle) };
     if !made
         && !for_draw
@@ -763,6 +766,9 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         super::waits::note_view(view, handle);
     }
     built.store(if made && !interim { key } else { 0 }, Ordering::Release);
+    if let Some(copy) = standing {
+        standin::wait(handle, copy);
+    }
     drop(gate);
     for stale in crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw) {
         null_slot(host, pc, stale);
@@ -1019,8 +1025,11 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
         Some(TitleView::Constant { address, size }) => {
             list.find(host, address, u64::from(size));
         }
-        Some(TitleView::Resource { resource, .. }) => unsafe {
-            read_resource(host, list, resource, None, None);
+        Some(TitleView::Resource {
+            resource,
+            description,
+        }) => unsafe {
+            read_resource(host, list, resource, description, None);
         },
         Some(TitleView::Unordered {
             resource,
@@ -1104,13 +1113,47 @@ unsafe fn read_resource(
     }
 }
 
-/// Makes the `width` bytes of title memory at `address` behind a buffer
-/// view readable by the commands of `list`, as [`readable`] says: asked
-/// of the copy holding them; and for an unordered view that stores,
-/// declared written in the copy it writes, spec 01 3.5: an exact copy of
-/// its own bytes where the view `description` gives starts on no element
-/// of that copy, which the copy's refresh brings up to date with it.
-fn read_buffer(
+/// The bytes of the `width` bytes of title memory at `address` a buffer
+/// view described by `description` covers, an unordered one's when
+/// `unordered`: from its first element, its elements each as long as its
+/// stride, a raw view's word or its format's element; the whole width for
+/// a view of no buffer, of no elements or of no size, or one reaching past
+/// the width.
+fn view_bytes(
+    (address, width): (u64, u64),
+    description: Option<&[u32; 10]>,
+    unordered: bool,
+) -> (u64, u64) {
+    let whole = (address, width);
+    let Some(words) = description.filter(|words| words[1] == 1) else {
+        return whole;
+    };
+    let view = BufferView::of(words, unordered);
+    let element = view.element();
+    let begin = view
+        .first
+        .checked_mul(element)
+        .and_then(|offset| address.checked_add(offset));
+    let bytes = u64::from(view.count).checked_mul(element);
+    match (begin, bytes) {
+        (Some(begin), Some(bytes))
+            if bytes > 0 && begin.saturating_add(bytes) <= address.saturating_add(width) =>
+        {
+            (begin, bytes)
+        }
+        _ => whole,
+    }
+}
+
+/// Makes the bytes of the `width` bytes of title memory at `address` that
+/// a buffer view covers readable by the commands of `list`, as
+/// [`readable`] says: the view's own range, from its first element and
+/// its count in its `description`, asked of the copy holding them; and
+/// for an unordered view that stores, that range declared written in the
+/// copy it writes, spec 01 3.5: an exact copy of its own bytes where the
+/// view starts on no element of that copy, which the copy's refresh
+/// brings up to date with it.
+pub(crate) fn read_buffer(
     host: &Host,
     list: &mut HostList,
     (address, width): (u64, u64),
@@ -1120,7 +1163,8 @@ fn read_buffer(
     let Some(copy) = crate::memory::table::find(host, address, width) else {
         return;
     };
-    list.refresh(&copy, address, width);
+    let (from, length) = view_bytes((address, width), description.as_ref(), unordered.is_some());
+    list.refresh(&copy, from, length);
     if unordered != Some(true) {
         return;
     }
@@ -1132,9 +1176,9 @@ fn read_buffer(
     match exact {
         Some(exact) => {
             let (start, length) = exact.range();
-            crate::memory::back::declare(&exact, start, length);
+            list.declare_written(&exact, start, length);
         }
-        None => crate::memory::back::declare(&copy, address, width),
+        None => list.declare_written(&copy, from, length),
     }
 }
 
@@ -1639,6 +1683,18 @@ fn texture_view(
         },
         _ => return unfit(copy.format(), asked, unordered),
     };
+    if !unordered && standin::stands_in(&copy) {
+        let view = words.or_else(|| {
+            title
+                .zip(format)
+                .and_then(|(title, format)| undescribed(&title, format, false))
+        });
+        if view.is_some_and(|view| standin::show(device, at, &view)) {
+            levels::note_interim(true);
+            standin::note(&copy);
+            return Some(shows);
+        }
+    }
     let Some(words) = words else {
         if unordered {
             unsafe { device.CreateUnorderedAccessView(copy.texture(), None, None, at) };

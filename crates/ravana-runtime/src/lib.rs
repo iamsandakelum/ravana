@@ -305,6 +305,7 @@ fn bootstrap() -> Result<u32, String> {
     let console = console();
     ravana_platform::xmem::budget::set_console(console);
     ravana_graphics::set_console(console);
+    ravana_graphics::effective::start();
     let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
     let image = LoadedImage::new(module.0.addr());
     let boot = image.boot_record()?;
@@ -325,6 +326,7 @@ fn bootstrap() -> Result<u32, String> {
     ravana_graphics::output::meter::set_figures(figures);
     ravana_graphics::output::caption::set_setter(window::set_caption);
     ravana_watch::hooks::listen(ravana_graphics::draw::notices::told);
+    ravana_graphics::descriptor::standin::set_by_switch();
     let places = Places {
         game: game.clone(),
         images: images_folder()?,

@@ -5,12 +5,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::caption::{self, caption};
-use super::costs::{self, Cost, Taken};
+use super::costs::{self, Cost, Part, Taken};
 use super::fit::{Place, fit, whole};
 use super::formats::{self, Plane, swap_family, swap_format, view_format};
 use super::hold::{Hold, LONGEST};
 use super::meter::{Figures, Meter};
-use super::pacing::{Pacing, pacing};
 use super::plan::{CANNOT_PRESENT, Composer, Given, Overlay, Path, plan};
 
 /// Spec 04 3.11.5: a picture is scaled to the largest size of its shape
@@ -198,23 +197,6 @@ fn picks_the_formats_shown() {
     );
 }
 
-/// PLAN decision 6.1.4: a display refreshing a whole number of times a
-/// frame waits for the refresh each frame; otherwise with a variable range
-/// and frames allowed between refreshes each goes out at once, else waits
-/// for an uneven number of refreshes.
-#[test]
-fn paces_frames_to_the_display() {
-    assert_eq!(pacing(30.0, 240, Some((48, 240)), true), Pacing::Whole(8));
-    assert_eq!(pacing(59.98, 120, None, false), Pacing::Whole(2));
-    assert_eq!(pacing(45.0, 240, Some((48, 240)), true), Pacing::AtOnce);
-    assert_eq!(pacing(45.0, 240, Some((48, 240)), false), Pacing::Uneven);
-    assert_eq!(pacing(45.0, 100, None, true), Pacing::Uneven);
-    assert_eq!(Pacing::AtOnce.sync_interval(), 0);
-    assert!(Pacing::AtOnce.tears());
-    assert_eq!(Pacing::Whole(4).sync_interval(), 1);
-    assert!(!Pacing::Uneven.tears());
-}
-
 /// What a single 1600x900 bytes picture on a 2560x1600 client is given.
 fn given() -> Given {
     Given {
@@ -330,15 +312,57 @@ fn holds_frames_on_a_first_start() {
     assert!(!long.keeps(Some(500), start + LONGEST + Duration::from_secs(1)));
 }
 
+/// Preparing's parts come out a frame each, in the order of [`Part`];
+/// what none of them holds is told apart, never below nothing, and over
+/// no frames every part is nothing.
+#[test]
+fn preparing_comes_out_in_parts() {
+    let mut parts = [0; costs::PARTS];
+    parts[Part::Sweep as usize] = 3_000;
+    parts[Part::Refresh as usize] = 1_500;
+    parts[Part::RoundWait as usize] = 6_000;
+    let taken = Taken {
+        micros: [12_000, 0, 0, 0, 0, 0, 0],
+        parts,
+        ..Taken::default()
+    };
+    let mut figures = Figures::default();
+    taken.fill(&mut figures, 3);
+    let mut expected = [0.0; costs::PARTS];
+    expected[Part::Sweep as usize] = 1.0;
+    expected[Part::Refresh as usize] = 0.5;
+    expected[Part::RoundWait as usize] = 2.0;
+    assert_eq!(figures.parts, expected);
+    assert_eq!(
+        (
+            figures.preparing,
+            figures.part(Part::RoundWait),
+            figures.unparted()
+        ),
+        (4.0, 2.0, 0.5)
+    );
+    taken.fill(&mut figures, 0);
+    assert_eq!(figures.parts, [0.0; costs::PARTS]);
+    let over = Figures {
+        preparing: 1.0,
+        parts: [1.0; costs::PARTS],
+        ..Figures::default()
+    };
+    assert!(over.unparted().abs() < f64::EPSILON);
+}
+
 /// What submissions cost comes out a frame: microseconds as milliseconds
 /// and bytes as megabytes over the second's frames, nothing over none,
 /// filling the frame line's preparing, copies, textures, card and copying
-/// back; what is counted is taken once.
+/// back, and what held its frames: uploads by their staging, signals and
+/// pipelines; what is counted is taken once, a part of preparing too, and
+/// a timed part counts the time of its work and gives its result.
 #[test]
 fn costs_come_out_a_frame() {
     let taken = Taken {
-        micros: [6_000, 1_500, 750, 27_000, 3_000],
-        bytes: [0, 3 << 20, 1 << 20, 0, 6 << 20],
+        micros: [6_000, 1_500, 750, 27_000, 3_000, 12_000, 1_500],
+        bytes: [0, 3 << 20, 1 << 20, 0, 6 << 20, 0, 0],
+        parts: [0; costs::PARTS],
         indirect: 6,
     };
     assert_eq!(taken.per_frame(Cost::Copies, 3), (0.5, 1.0));
@@ -358,10 +382,19 @@ fn costs_come_out_a_frame() {
             copying_back: (1.0, 2.0),
             draws: 40.0,
             indirect: 2.0,
+            held: (0.25, 4.0, 0.5),
             ..Figures::default()
         }
     );
     costs::add(Cost::Textures, Duration::from_micros(250), 4_096);
+    costs::add_part(Part::LeadIns, Duration::from_micros(250));
+    let given = costs::timed(Part::Snapshots, || {
+        std::thread::sleep(Duration::from_millis(2));
+        7
+    });
+    assert_eq!(given, 7);
     let first = costs::take();
     assert!(first.micros[2] >= 250 && first.bytes[2] >= 4_096);
+    assert!(first.parts[Part::LeadIns as usize] >= 250);
+    assert!(first.parts[Part::Snapshots as usize] >= 2_000);
 }
