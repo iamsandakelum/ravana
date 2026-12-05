@@ -26,7 +26,7 @@
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Number, Rule};
@@ -38,7 +38,7 @@ use super::pages::Mapping;
 use super::present::Present;
 use crate::fence;
 use crate::host::Host;
-use crate::list::handoff::{self, Run};
+use crate::list::handoff::{self, Gathered, Gathering, Run};
 use crate::list::object::List;
 use crate::list::wait::ValueWait;
 use crate::output::costs::{self, Cost};
@@ -171,6 +171,14 @@ enum Work {
     Map(Mapping),
     /// A present for the output.
     Present(Present),
+    /// A submission whose lists' calls are still being applied, which
+    /// becomes its runs and waits once they are.
+    Lists {
+        /// What its lists give.
+        gathering: Gathering,
+        /// When it was put in.
+        put: Instant,
+    },
 }
 
 /// What a job stands at.
@@ -180,6 +188,8 @@ pub enum Stand {
     Fence(FenceHold, u64),
     /// Memory holding a value that meets a wait.
     Memory(ValueWait),
+    /// A submission's lists giving what they give.
+    Lists(Arc<Gathered>),
 }
 
 impl LineJob {
@@ -198,9 +208,37 @@ impl Work {
             Self::Fence { put, .. } | Self::Memory { put, .. } => {
                 Some(last.map_or(*put, |last| last.max(*put)))
             }
-            Self::Run(_) | Self::Signal { .. } | Self::Map(_) | Self::Present(_) => None,
+            Self::Run(_)
+            | Self::Signal { .. }
+            | Self::Map(_)
+            | Self::Present(_)
+            | Self::Lists { .. } => None,
         }
     }
+}
+
+/// The jobs of a submission to the queue at `queue` made of `run`, the
+/// lists before the first one cut at a wait, and `parts`, the rest part by
+/// part, each behind its waits, which were put in at `put`.
+fn jobs_of(
+    queue: usize,
+    (run, parts): (Run, Vec<(Vec<ValueWait>, Run)>),
+    put: Instant,
+) -> Vec<LineJob> {
+    let mut jobs = Vec::new();
+    if !run.is_empty() {
+        jobs.push(LineJob::new(queue, Work::Run(run)));
+    }
+    for (waits, run) in parts {
+        let waiting = waits
+            .into_iter()
+            .map(|wait| LineJob::new(queue, Work::Memory { wait, put }));
+        jobs.extend(waiting);
+        if !run.is_empty() {
+            jobs.push(LineJob::new(queue, Work::Run(run)));
+        }
+    }
+    jobs
 }
 
 impl LineWork for LineJob {
@@ -210,6 +248,7 @@ impl LineWork for LineJob {
         match &self.work {
             Work::Fence { fence, value, .. } => Some(Stand::Fence(fence.clone(), *value)),
             Work::Memory { wait, .. } => Some(Stand::Memory(*wait)),
+            Work::Lists { gathering, .. } => Some(Stand::Lists(Arc::clone(&gathering.gathered))),
             Work::Run(_) | Work::Signal { .. } | Work::Map(_) | Work::Present(_) => None,
         }
     }
@@ -218,6 +257,7 @@ impl LineWork for LineJob {
         match condition {
             Stand::Fence(fence, value) => fence.value() >= *value,
             Stand::Memory(wait) => wait.met_or_ahead(),
+            Stand::Lists(gathered) => gathered.done(),
         }
     }
 
@@ -226,10 +266,41 @@ impl LineWork for LineJob {
     }
 
     fn is_submission(&self) -> bool {
-        matches!(self.work, Work::Run(_))
+        matches!(self.work, Work::Run(_) | Work::Lists { .. })
+    }
+
+    fn is_placeholder(&self) -> bool {
+        matches!(self.work, Work::Lists { .. })
+    }
+
+    fn expand(self) -> Vec<Self> {
+        let Self { queue, work } = self;
+        let Work::Lists { gathering, put } = work else {
+            return vec![Self { queue, work }];
+        };
+        let jobs = jobs_of(queue, gathering.runs(), put);
+        let runs = jobs.iter().filter(|job| job.is_submission()).count();
+        let runs = u64::try_from(runs).unwrap_or(u64::MAX);
+        UNDONE.fetch_add(runs, Ordering::AcqRel);
+        UNDONE.fetch_sub(1, Ordering::AcqRel);
+        tally(Count::Submissions, runs);
+        jobs
+    }
+
+    fn wait_until_free(condition: &Stand) {
+        if let Stand::Lists(gathered) = condition {
+            gathered.wait();
+        }
     }
 
     fn run(self, forced: bool) {
+        if let Work::Lists { gathering, .. } = &self.work {
+            gathering.gathered.wait();
+            for job in self.expand() {
+                job.run(forced);
+            }
+            return;
+        }
         let began = Instant::now();
         let Self { queue, work } = self;
         if forced {
@@ -237,7 +308,7 @@ impl LineWork for LineJob {
         }
         let holding = work.holding_since(last_done(queue));
         match work {
-            Work::Fence { .. } | Work::Memory { .. } => {}
+            Work::Fence { .. } | Work::Memory { .. } | Work::Lists { .. } => {}
             Work::Run(run) => {
                 if let Some(host) = crate::host::made() {
                     run.run(host);
@@ -322,7 +393,11 @@ fn passed_by_force(work: &Work) {
         Work::Memory { wait, .. } => {
             tracing::warn!(target: "d3d12", forced, address = format_args!("{:#x}", wait.address), wanted = wait.reference, "the line passed a queue's wait at a present: memory never held the value");
         }
-        Work::Run(_) | Work::Signal { .. } | Work::Map(_) | Work::Present(_) => {}
+        Work::Run(_)
+        | Work::Signal { .. }
+        | Work::Map(_)
+        | Work::Present(_)
+        | Work::Lists { .. } => {}
     }
 }
 
@@ -436,30 +511,22 @@ pub(crate) fn submit(queue: usize, titles: &[&List], host: &Host) {
         .iter()
         .position(|list| handoff::is_cut(list))
         .unwrap_or(titles.len());
-    let mut jobs = Vec::new();
-    if first > 0 {
-        let run = handoff::whole(&titles[..first], host);
-        if !run.is_empty() {
-            jobs.push(LineJob::new(queue, Work::Run(run)));
-        }
+    let put = Instant::now();
+    let run = if first > 0 {
+        handoff::whole(&titles[..first], host)
+    } else {
+        Run::default()
+    };
+    let parts = if first < titles.len() {
+        handoff::in_parts(&titles[first..], host)
+    } else {
+        Vec::new()
+    };
+    if !parts.is_empty() && PARTS_LOGGED.fetch_add(1, Ordering::Relaxed) < PARTS_TOLD {
+        let waits: usize = parts.iter().map(|(waits, _)| waits.len()).sum();
+        tracing::debug!(target: "d3d12", lists = titles.len() - first, parts = parts.len(), waits, "a submission goes into the line part by part");
     }
-    if first < titles.len() {
-        let put = Instant::now();
-        let parts = handoff::in_parts(&titles[first..], host);
-        if PARTS_LOGGED.fetch_add(1, Ordering::Relaxed) < PARTS_TOLD {
-            let waits: usize = parts.iter().map(|(waits, _)| waits.len()).sum();
-            tracing::debug!(target: "d3d12", lists = titles.len() - first, parts = parts.len(), waits, "a submission goes into the line part by part");
-        }
-        for (waits, run) in parts {
-            let waiting = waits
-                .into_iter()
-                .map(|wait| LineJob::new(queue, Work::Memory { wait, put }));
-            jobs.extend(waiting);
-            if !run.is_empty() {
-                jobs.push(LineJob::new(queue, Work::Run(run)));
-            }
-        }
-    }
+    let jobs = jobs_of(queue, (run, parts), put);
     if jobs.is_empty() {
         return;
     }
@@ -471,6 +538,31 @@ pub(crate) fn submit(queue: usize, titles: &[&List], host: &Host) {
     COUNTED[Count::Deepest as usize].fetch_max(before + runs, Ordering::Relaxed);
     line.put(queue, jobs);
     room(line, before + runs);
+}
+
+/// Puts into the line, for the queue at `queue`, a submission of the
+/// lists at `lists`, by address, whose calls are written down: each list's
+/// stream gives its PC side once the calls before are applied, on `host`,
+/// and the line holds the submission until every one has, counted as one
+/// submission until then; then waits for room as [`submit`] does.
+///
+/// # Safety
+///
+/// Each of `lists` is a live list.
+pub(crate) unsafe fn submit_written(queue: usize, lists: &[usize], host: &'static Host) {
+    let Some(line) = line() else {
+        return;
+    };
+    let gathering = unsafe { handoff::gather(lists, host) };
+    let put = Instant::now();
+    let before = UNDONE.fetch_add(1, Ordering::AcqRel);
+    tally(Count::Depth, before);
+    COUNTED[Count::Deepest as usize].fetch_max(before + 1, Ordering::Relaxed);
+    line.put(
+        queue,
+        vec![LineJob::new(queue, Work::Lists { gathering, put })],
+    );
+    room(line, before + 1);
 }
 
 /// Waits for room once `queued` submissions and presents are in the line,
@@ -560,7 +652,8 @@ pub(crate) fn present(queue: usize, given: Present) {
 }
 
 /// Has the line looked at again, when its thread runs: a fence or a value
-/// its waits stand at may have moved.
+/// its waits stand at may have moved, or a submission's lists may have
+/// given what they give.
 pub(crate) fn wake() {
     if let Some(line) = running() {
         line.wake();

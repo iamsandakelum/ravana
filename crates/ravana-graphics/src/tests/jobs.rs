@@ -10,7 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList,
 };
 use windows::core::Interface;
 
@@ -34,6 +34,9 @@ type Wait = unsafe extern "system" fn(*mut c_void, u64, u32, u64) -> i32;
 
 /// A list's `Close`.
 type Close = unsafe extern "system" fn(*mut c_void) -> i32;
+
+/// A list's `Reset`.
+type Reset = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
 
 /// `Release`.
 type Release = unsafe extern "system" fn(*mut c_void) -> u32;
@@ -330,6 +333,77 @@ fn page_mappings_keep_their_place_in_the_line() {
     assert!(soon(|| mapped(held)), "the signal let the line make them");
     assert!(line_empties());
     for object in [first, second, fence] {
+        release(object);
+    }
+}
+
+/// With `RAVANA_THIN` a submission does not wait for its list's calls:
+/// while the list's stream is held the line holds the submission, and a
+/// reset, a second recording and its submission after it keep their
+/// order; once the calls are applied both recordings run. Without the
+/// switch both run as before.
+#[test]
+fn submissions_wait_in_the_line_for_their_calls() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    if crate::host::host().is_none() || jobs::line().is_none() {
+        return;
+    }
+    let words: &'static mut [u64; 2] = Box::leak(Box::new([0; 2]));
+    let at = words.as_mut_ptr();
+    let base = at.expose_provenance() as u64;
+    let read = |index: usize| unsafe { at.wrapping_add(index).read_volatile() };
+    let queue = lined_queue(0);
+    let thin = crate::list::thin::THIN.on();
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let list = title_list(|list| {
+        if thin {
+            let hold = move |_| {
+                let _ = gate.recv();
+            };
+            unsafe { crate::list::thin::write(list, hold) };
+        }
+        write_after(list, base, 77);
+    });
+    submit(queue, list);
+    let mut allocator = std::ptr::null_mut();
+    let id = ID3D12CommandAllocator::IID;
+    let made = unsafe {
+        crate::list::object::create_allocator(
+            std::ptr::null_mut(),
+            0,
+            &raw const id,
+            &raw mut allocator,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let reset: Reset = list_method(list, methods::slot::RESET);
+    assert_eq!(
+        unsafe { reset(list, allocator, std::ptr::null_mut()) },
+        S_OK
+    );
+    write_after(list, base + 8, 88);
+    let close: Close = list_method(list, methods::slot::CLOSE);
+    assert_eq!(unsafe { close(list) }, S_OK);
+    submit(queue, list);
+    if thin {
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!((read(0), read(1)), (0, 0), "the list's calls are held");
+        assert_eq!(
+            jobs::line().map(queue::line::SubmitLine::counts),
+            Some((0, 2, 2)),
+            "both submissions wait in the line"
+        );
+    }
+    let _ = open.send(());
+    assert!(
+        soon(|| read(0) == 77 && read(1) == 88),
+        "both recordings ran"
+    );
+    assert!(line_empties());
+    for object in [list, queue, allocator] {
         release(object);
     }
 }

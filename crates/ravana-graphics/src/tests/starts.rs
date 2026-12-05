@@ -96,8 +96,10 @@ fn title_pipeline(fill: u8) -> (Vec<u8>, *mut c_void) {
     (container, out)
 }
 
-/// The pipeline the list at `list` binds, as an address.
+/// The pipeline the list at `list` binds, as an address, once its calls
+/// written down are applied.
 fn bound(list: *mut c_void) -> usize {
+    unsafe { crate::list::thin::settle(list) };
     unsafe { Object::<List>::state(list) }.lock().state.pipeline
 }
 
@@ -275,6 +277,7 @@ fn record_paint(
 fn close_and_run(host: &Host, list: *mut c_void) {
     let close: Close = unsafe { method(list, slot::CLOSE * 8) };
     assert_eq!(unsafe { close(list) }, S_OK);
+    unsafe { crate::list::thin::settle(list) };
     let state = unsafe { Object::<List>::state(list) };
     handoff::whole(&[state], host).run(host);
 }

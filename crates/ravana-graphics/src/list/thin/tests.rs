@@ -1,7 +1,8 @@
 //! The streams of list calls: each applies its calls in the order they
 //! were written down, many streams side by side keep each its own order,
-//! settling waits for a call a thread is still applying, and abandoning
-//! drops the calls behind it.
+//! settling waits for a call a thread is still applying, abandoning drops
+//! the calls behind it, and dropping what no submission named keeps the
+//! calls of submitted recordings.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -105,4 +106,31 @@ fn abandoning_drops_the_calls_behind_the_one_applied() {
     assert!(done.load(Ordering::Acquire));
     stream.settle();
     assert_eq!(*seen.lock().unwrap_or_else(PoisonError::into_inner), []);
+}
+
+/// The calls up to a submission's last are applied though the calls after
+/// it are dropped, as a reset drops what no submission named.
+#[test]
+fn dropping_keeps_the_calls_submitted() {
+    let stream = Arc::new(Stream::default());
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    stream.defer(Box::new(move || {
+        let _ = gate.recv();
+    }));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    write_down(&stream, &seen, 3);
+    let last = Arc::clone(&seen);
+    stream.defer_submitted(Box::new(move || {
+        last.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(100);
+    }));
+    write_down(&stream, &seen, 5);
+    stream.drop_unsubmitted();
+    let _ = open.send(());
+    stream.settle();
+    assert_eq!(
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        [0, 1, 2, 100]
+    );
 }

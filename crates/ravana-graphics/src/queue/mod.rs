@@ -490,9 +490,12 @@ static CUT_SUBMISSIONS_LOGGED: AtomicU32 = AtomicU32::new(0);
 /// How many submissions cut at waits are logged.
 const CUT_SUBMISSIONS_TOLD: u32 = 8;
 
-/// `ExecuteCommandLists(count, lists)`, once the lists' calls written down
-/// are applied. On a queue on the line the lists' PC sides are taken now
-/// and put into the line, for its thread to run.
+/// `ExecuteCommandLists(count, lists)`. On a queue on the line with
+/// `RAVANA_THIN` each list's stream takes its PC side out once the calls
+/// before are applied, the line holding the submission until they have;
+/// otherwise once the lists' calls written down are applied. On a queue on
+/// the line the lists' PC sides are taken now and put into the line, for
+/// its thread to run.
 /// With the line off and lists cut at their waits: when the queue holds
 /// nothing, the lists before the first one cut at a wait run at once and
 /// are waited for; the rest go behind what the queue holds, part by part,
@@ -515,6 +518,16 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
     };
     let length = usize::try_from(count).unwrap_or(0);
     let pointers = unsafe { std::slice::from_raw_parts(lists, length) };
+    if crate::list::thin::THIN.on() && unsafe { lined(this) } {
+        let written: Vec<usize> = pointers
+            .iter()
+            .filter(|pointer| !pointer.is_null())
+            .map(|pointer| pointer.expose_provenance())
+            .collect();
+        unsafe { jobs::submit_written(this.addr(), &written, host) };
+        crate::memory::tell(host);
+        return;
+    }
     let titles: Vec<&List> = pointers
         .iter()
         .filter(|pointer| !pointer.is_null())
