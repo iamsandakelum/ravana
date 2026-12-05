@@ -1508,6 +1508,7 @@ impl Model {
         if let Some(busy) = glances.iter().find(|glance| glance.mark == Mark::Busy) {
             let text = match busy.name {
                 crate::warm::SHADERS => "translating shaders ahead of play",
+                crate::warm::RECORD => "recording the book of pipelines",
                 crate::warm::BOOK => "reading the book of pipelines",
                 _ => "building pipelines ahead of play",
             };

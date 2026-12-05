@@ -19,10 +19,12 @@
 //! record with no count, nearly all of the title's, are clamped together
 //! instead by a pass of the list's, `draw::batch`, from the first of them
 //! until anything may write what they read: a dispatch, a draw whose
-//! program stores, another call of the title that records, or a pass that
-//! cannot take the next record; each reads its record in the pass's
-//! places, which go back to common at the list's close as the scratch
-//! does.
+//! program stores, a copy or clear of the title's, or a pass that cannot
+//! take the next record, as the spec's pass does; the title's barriers and
+//! the state it sets leave the pass open. Each reads its record in the
+//! pass's places, which go back to common at the list's close as the
+//! scratch does. How each execution was clamped is counted for a line a
+//! second, `draw::clamped`.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +44,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+use super::clamped::{self, Closed, How};
 use super::scratch::Scratch;
 use super::{batch, indirect};
 use crate::host::Host;
@@ -317,9 +320,11 @@ pub struct ListIndirect {
     readable: bool,
     /// The host pipelines the list's draws bound, kept until it has run.
     pipelines: Vec<Arc<HostPipeline>>,
-    /// The pass of clamps open in this recording, with the title calls
-    /// the list had counted when it opened.
+    /// The pass of clamps open in this recording, with the title's copies
+    /// and clears the list had counted when it opened.
     batch: Option<(batch::JobList, u64)>,
+    /// What closed the last pass of this recording.
+    ended_by: Closed,
     /// Where passes write their clamped records, made at the first.
     places: Option<Places>,
     /// The card addresses of the argument copies executions read lately,
@@ -341,7 +346,9 @@ impl ListIndirect {
         records: &Records,
     ) -> Option<u64> {
         let clamp = shared(host)?;
-        self.clamp_with(host, list, clamp, records)
+        let place = self.clamp_with(host, list, clamp, records)?;
+        clamped::count(How::Alone);
+        Some(place)
     }
 
     /// As [`ListIndirect::clamp`], with `clamp`.
@@ -468,27 +475,34 @@ impl ListIndirect {
 
     /// The card resource and byte an execution of the record of `kind` at
     /// byte `offset` of the argument copy at card address `copy` reads:
-    /// clamped by the open pass while the list's title calls are still
-    /// `calls` and it takes the record, else by a pass recorded on `list`
-    /// now, of `host`'s device, its table in `scratch`. None, recording
-    /// nothing, when no pass can be made or take the record.
+    /// clamped by the open pass while the title's copies and clears the
+    /// list counted are still `writes` and it takes the record, else by a
+    /// pass recorded on `list` now, of `host`'s device, its table in
+    /// `scratch`. None, recording nothing, when no pass can be made or take
+    /// the record.
     pub fn batched(
         &mut self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         scratch: &mut Scratch,
-        (copy, offset, kind, calls): (u64, u64, u32, u64),
+        (copy, offset, kind, writes): (u64, u64, u32, u64),
     ) -> Option<(ID3D12Resource, u64)> {
         self.recent.retain(|&kept| kept != copy);
         self.recent.insert(0, copy);
         self.recent.truncate(batch::COPIES);
         if let Some((table, opened)) = self.batch.as_mut()
-            && *opened == calls
+            && *opened == writes
             && let Some(place) = table.slot_of(copy, offset, kind)
         {
             let places = self.places.as_ref()?;
+            clamped::count(How::Joined);
             return Some((places.buffer.resource.clone(), u64::from(place)));
         }
+        let how = match &self.batch {
+            None => How::Opened(self.ended_by),
+            Some((_, opened)) if *opened != writes => How::Opened(Closed::Write),
+            Some(_) => How::Untaken,
+        };
         self.batch = None;
         let clamp = batch::shared(host)?;
         let budget = self.budget(host, list)?;
@@ -519,13 +533,17 @@ impl ListIndirect {
         let resource = places.buffer.resource.clone();
         let mut table = unsafe { batch::JobList::new(piece.cpu, copies) };
         let place = table.slot_of(copy, offset, kind)?;
-        self.batch = Some((table, calls));
+        self.batch = Some((table, writes));
+        clamped::count(how);
         Some((resource, u64::from(place)))
     }
 
-    /// Closes the open pass, as what follows may write what it read.
-    pub fn close_batch(&mut self) {
-        self.batch = None;
+    /// Closes the open pass, as what follows, which `why` names, may write
+    /// what it read.
+    pub fn close_batch(&mut self, why: Closed) {
+        if self.batch.take().is_some() {
+            self.ended_by = why;
+        }
     }
 
     /// The scratch the last clamp wrote, readable as arguments.
@@ -575,6 +593,7 @@ impl ListIndirect {
             places.readable = false;
         }
         self.batch = None;
+        self.ended_by = Closed::Nothing;
         if let (true, Some(card), Some(mapped)) = (self.zeroed, &self.card, &self.mapped) {
             unsafe {
                 list.ResourceBarrier(&[moved(

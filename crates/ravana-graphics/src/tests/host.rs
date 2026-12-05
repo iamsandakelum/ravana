@@ -861,8 +861,9 @@ fn the_host_device_writes_back_copies_without_card_sides() {
 /// Spec 01 3.11 step 3 on the card: a list's declarations go with it. List
 /// A declares a range of a copy without a card side twice, kept once, and
 /// is held back while list B's submission runs, which takes nothing of
-/// A's, so A's range stays pending; A's own submission then snapshots it,
-/// and a "shader" write to the copy reaches title memory after it.
+/// A's and leaves nothing pending, a range being pending only once its
+/// submission declares it; A's own submission then snapshots it, and a
+/// "shader" write to the copy reaches title memory after it.
 #[test]
 fn declarations_go_with_their_lists() {
     let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -886,8 +887,9 @@ fn declarations_go_with_their_lists() {
     assert_eq!(first.declared().len(), 1);
     let plan = crate::memory::back::before(host, second.declared().to_vec());
     crate::memory::back::after(host, plan);
-    assert_eq!(copy.pending(), [(4096, 4352)]);
+    assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
     let plan = crate::memory::back::before(host, first.declared().to_vec());
+    assert_eq!(copy.pending(), [(4096, 4352)]);
     let shader = std::ptr::with_exposed_provenance_mut::<u8>(copy.buffer().cpu + 4200);
     unsafe { shader.write_bytes(0xAB, 4) };
     crate::memory::back::after(host, plan);
@@ -1077,4 +1079,133 @@ fn mapping_waits_share_runs() {
     let (asked, covered) = host.mapped().counts();
     assert!(asked >= 32 || !residency::wanted());
     assert_eq!(covered, asked);
+}
+
+/// Spec 01 3.12 with flights' order, on the card: two submissions' compares
+/// queued one after the other before either's results are read each fill
+/// results of their own. The first declares 64 KiB and its "shader" writes
+/// in its first piece; the second declares 256 KiB and writes 200 KiB in,
+/// its first piece left as it was; both writes reach title memory, where
+/// shared results would have had the first read the second's.
+#[test]
+fn each_compare_keeps_its_results() {
+    use crate::memory::factory::{Kind, make};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 4_usize << 20;
+    let first_title = vec![0x21_u8; length];
+    let second_title = vec![0x42_u8; length];
+    let starts = [
+        first_title.as_ptr().expose_provenance() as u64,
+        second_title.as_ptr().expose_provenance() as u64,
+    ];
+    let objects = [0x5150_0071_usize, 0x5150_0072_usize];
+    let mut copies = Vec::new();
+    for (&start, &object) in starts.iter().zip(&objects) {
+        crate::memory::table::register(start, length as u64, object);
+        let Some(copy) = crate::memory::table::find(host, start, 64) else {
+            panic!("no copy of a buffer object");
+        };
+        if copy.card().is_none() {
+            for (&start, &object) in starts.iter().zip(&objects) {
+                crate::memory::table::unregister(start, object);
+            }
+            return;
+        }
+        assert_eq!(copy.refresh(start, length as u64), length as u64);
+        copies.push(copy);
+    }
+    let offsets = [1_u64 << 20, 3_u64 << 20];
+    let spans = [64_u64 << 10, 256 << 10];
+    let places = [16_u64, 200 << 10];
+    let mut plans = Vec::new();
+    for (((copy, &start), &offset), &span) in copies.iter().zip(&starts).zip(&offsets).zip(&spans) {
+        let declared = crate::memory::back::declared(copy, start + offset, span);
+        plans.push(crate::memory::back::before(
+            host,
+            declared.into_iter().collect(),
+        ));
+    }
+    let Some(upload) = make(host, Kind::Upload, 16) else {
+        panic!("no upload buffer");
+    };
+    let written = [0x9D_u8; 16];
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { at.copy_from_nonoverlapping(written.as_ptr(), 16) };
+    for ((copy, &offset), &place) in copies.iter().zip(&offsets).zip(&places) {
+        let card = copy.card().unwrap();
+        run_on_card(host, |list| unsafe {
+            list.CopyBufferRegion(&card.card.resource, offset + place, &upload.resource, 0, 16);
+        });
+    }
+    for plan in &mut plans {
+        crate::memory::back::queue_compare(host, plan);
+    }
+    assert!(host.run_now(&[]).is_ok());
+    for plan in plans {
+        crate::memory::back::after(host, plan);
+    }
+    for ((title, &offset), &place) in [&first_title, &second_title]
+        .into_iter()
+        .zip(&offsets)
+        .zip(&places)
+    {
+        let at = usize::try_from(offset + place).unwrap_or(0);
+        assert_eq!(title[at..at + 16], written);
+    }
+    for (&start, &object) in starts.iter().zip(&objects) {
+        crate::memory::table::unregister(start, object);
+    }
+    drop(copies);
+}
+
+/// Spec 03 3.10 on the card, with flights on for this thread: the pieces a
+/// compare flags are fetched on the copy queue of the landing's own, and a
+/// "shader" write to the card side reaches title memory as on the queue
+/// that draws, the title's bytes beside it kept.
+#[test]
+fn fetches_go_on_a_copy_queue_while_flying() {
+    use crate::memory::factory::{Kind, make};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 2_usize << 20;
+    let title = vec![0x5A_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0073_usize;
+    crate::memory::table::register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    let Some(card) = copy.card() else {
+        crate::memory::table::unregister(start, object);
+        return;
+    };
+    crate::list::flights::force(true);
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    let offset = 1_u64 << 20;
+    let declared = crate::memory::back::declared(&copy, start + offset, 64 << 10);
+    let mut plan = crate::memory::back::before(host, declared.into_iter().collect());
+    let Some(upload) = make(host, Kind::Upload, 16) else {
+        panic!("no upload buffer");
+    };
+    let written = [0x3C_u8; 16];
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { at.copy_from_nonoverlapping(written.as_ptr(), 16) };
+    run_on_card(host, |list| unsafe {
+        list.CopyBufferRegion(&card.card.resource, offset + 300, &upload.resource, 0, 16);
+    });
+    crate::memory::back::queue_compare(host, &mut plan);
+    assert!(host.run_now(&[]).is_ok());
+    crate::memory::back::after(host, plan);
+    crate::list::flights::force(false);
+    let place = usize::try_from(offset).unwrap_or(0) + 300;
+    assert_eq!(title[place..place + 16], written);
+    assert_eq!((title[place - 1], title[place + 16]), (0x5A, 0x5A));
+    crate::memory::table::unregister(start, object);
 }

@@ -50,7 +50,7 @@ use ravana_platform::process::{manifest, record};
 use ravana_platform::{lifecycle, loader, window};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::ExitProcess;
+use windows::Win32::System::Threading::{ExitProcess, GetCurrentProcess, TerminateProcess};
 
 use crate::image::LoadedImage;
 use crate::libraries::Places;
@@ -91,6 +91,15 @@ pub extern "system" fn rv_bootstrap() -> u32 {
 pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
     notices::thread(reason);
     1
+}
+
+/// Ends a run that recorded the book once the book is recorded: the last
+/// lines handed to the launcher, then the process ended with 0 at once,
+/// the title told nothing, as nothing of it is kept.
+fn end_recording() {
+    relay::flush(RELAY_DEADLINE);
+    let process = unsafe { GetCurrentProcess() };
+    let _ = unsafe { TerminateProcess(process, 0) };
 }
 
 /// Starts logging to the file the launcher named, if any, and to the
@@ -280,6 +289,7 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// started.
 fn bootstrap() -> Result<u32, String> {
     init_logging();
+    ravana_graphics::pipeline::book::end_when_recorded(end_recording);
     if let Some(spec) = WARM.get() {
         ravana_graphics::set_console(console());
         return Ok(ravana_graphics::pipeline::warm::run(spec));

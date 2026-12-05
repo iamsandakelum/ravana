@@ -1,11 +1,13 @@
 //! Copies and merges of memory that may vanish under them: the game's
 //! memory, which another thread may unmap, decommit or make read-only at
-//! any moment. Each routine that touches such memory is a small leaf in
-//! assembly whose instructions lie between two known labels; a fault there
-//! is sent to the routine's failure exit, which reports it instead of
-//! ending the process. The process's fault handler does the sending
-//! ([`resume_failed`]); [`install`] puts a plain one in place for programs
-//! and tests that have no other.
+//! any moment, and among which Windows places thread stacks, each with a
+//! guard page below. Each routine that touches such memory is a small leaf
+//! in assembly whose instructions lie between two known labels; a fault
+//! there is sent to the routine's failure exit, which reports it instead
+//! of ending the process, and a guard page it set off is guarded again.
+//! The process's fault handler does the sending ([`resume_failed`]);
+//! [`install`] puts a plain one in place for programs and tests that have
+//! no other.
 //!
 //! The merge kernel has an AVX2 form and a scalar one; the scalar one runs
 //! where the processor lacks AVX2.
@@ -196,18 +198,27 @@ pub fn routine_at(at: usize) -> Option<Routine> {
 }
 
 /// Sends a fault inside one of the routines to that routine's failure
-/// exit; false, with nothing changed, for a fault anywhere else.
+/// exit; false, with nothing changed, for a fault anywhere else. A guard
+/// page the routine set off is guarded again first, as the touch took the
+/// guard off and the page's owner counts on it: a stack whose guard is
+/// gone no longer grows, and its thread faults past its last page.
 pub fn resume_failed(fault: &mut Fault<'_>) -> bool {
     let Some(routine) = routine_at(fault.instruction()) else {
         return false;
     };
+    if fault.is_guard_page()
+        && let Some(address) = fault.address()
+    {
+        crate::vm::guard_again(address);
+    }
     fault.set_instruction(routine.failed);
     true
 }
 
 /// The plain handler: a fault inside a routine resumes at its failure
 /// exit, except a write fault whose page is writable by now, which runs
-/// again.
+/// again; a guard page's alarm is no write fault, so its page is guarded
+/// again and the routine fails.
 fn plain(fault: &mut Fault<'_>) -> Verdict {
     if routine_at(fault.instruction()).is_none() {
         return Verdict::Pass;

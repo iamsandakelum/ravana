@@ -1,0 +1,151 @@
+//! How the title's indirect executions were clamped, spec 06 3.10.2: in
+//! the list's open pass of many, by a pass opened for them, with what
+//! closed the one before, or alone. Each second with any, a line after the
+//! frame line says how many a frame went each way, so how many passes and
+//! how many waits on the card a frame takes can be read beside the
+//! executions.
+
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// What closed a list's last pass of clamps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Closed {
+    /// Nothing: no pass was open yet in this recording.
+    #[default]
+    Nothing,
+    /// A dispatch, whose programs may write what later executions read.
+    Dispatch,
+    /// A draw whose program may store.
+    Store,
+    /// A call of the title that may write buffer memory: a copy or a clear.
+    Write,
+}
+
+/// How one execution was clamped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// In the list's open pass.
+    Joined,
+    /// By a pass opened for it, after what closed the one before.
+    Opened(Closed),
+    /// By a pass opened for it as the open one could not take its record:
+    /// a fifth argument copy, or a full table.
+    Untaken,
+    /// Alone: more records than one, a count, or passes turned off.
+    Alone,
+}
+
+/// The ways counted here.
+const WAYS: usize = 7;
+
+/// The executions clamped each way so far, in the order of [`How::index`].
+static COUNTS: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
+
+impl How {
+    /// Its place among the counts.
+    const fn index(self) -> usize {
+        match self {
+            Self::Joined => 0,
+            Self::Opened(Closed::Nothing) => 1,
+            Self::Opened(Closed::Dispatch) => 2,
+            Self::Opened(Closed::Store) => 3,
+            Self::Opened(Closed::Write) => 4,
+            Self::Untaken => 5,
+            Self::Alone => 6,
+        }
+    }
+}
+
+/// Counts an execution clamped as `how`, the speaker added at the first.
+pub fn count(how: How) {
+    static SPEAKER: Once = Once::new();
+    SPEAKER.call_once(|| crate::output::meter::add_speaker(speak));
+    COUNTS[how.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The executions clamped each way so far, in the order of [`How::index`].
+fn totals() -> [u64; WAYS] {
+    std::array::from_fn(|index| COUNTS[index].load(Ordering::Relaxed))
+}
+
+/// Each of `totals` a frame over the `frames` since the counts in `last`
+/// were taken, which become `totals`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "executions and frames in a second are far below 2^52"
+)]
+fn per_frame(totals: [u64; WAYS], last: &[AtomicU64; WAYS], frames: u64) -> [f64; WAYS] {
+    std::array::from_fn(|index| {
+        let since =
+            totals[index].saturating_sub(last[index].swap(totals[index], Ordering::Relaxed));
+        if frames == 0 {
+            0.0
+        } else {
+            since as f64 / frames as f64
+        }
+    })
+}
+
+/// Says after the frame line, for a second of `frames` frames, how many
+/// executions a frame joined an open pass, the passes opened, what closed
+/// the pass before each, those opened as the open one could not take a
+/// record, and those clamped alone; nothing for a second with none.
+fn speak(frames: u64, _long: bool) {
+    static LAST: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
+    let rates = per_frame(totals(), &LAST, frames);
+    if rates.iter().all(|&rate| rate == 0.0) {
+        return;
+    }
+    let [joined, first, dispatch, store, write, untaken, alone] = rates;
+    tracing::info!(
+        target: "d3d12",
+        joined = format_args!("{joined:.1}"),
+        passes = format_args!("{:.1}", first + dispatch + store + write + untaken),
+        first_in_list = format_args!("{first:.1}"),
+        after_a_dispatch = format_args!("{dispatch:.1}"),
+        after_a_storing_draw = format_args!("{store:.1}"),
+        after_a_copy_or_clear = format_args!("{write:.1}"),
+        record_not_taken = format_args!("{untaken:.1}"),
+        alone = format_args!("{alone:.1}"),
+        "indirect executions' clamps, a frame"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::{Closed, How, WAYS, per_frame};
+
+    /// Each way has a place of its own.
+    #[test]
+    fn each_way_has_a_place() {
+        let ways = [
+            How::Joined,
+            How::Opened(Closed::Nothing),
+            How::Opened(Closed::Dispatch),
+            How::Opened(Closed::Store),
+            How::Opened(Closed::Write),
+            How::Untaken,
+            How::Alone,
+        ];
+        let mut places: Vec<usize> = ways.iter().map(|how| how.index()).collect();
+        places.sort_unstable();
+        places.dedup();
+        assert_eq!(places, (0..WAYS).collect::<Vec<_>>());
+    }
+
+    /// A second's counts come a frame each, what came since the last
+    /// reading shared by its frames, and nothing for a second without
+    /// frames.
+    #[test]
+    fn counts_come_a_frame_each() {
+        let last: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
+        let first = per_frame([40, 4, 2, 0, 0, 0, 6], &last, 2);
+        assert_eq!(first, [20.0, 2.0, 1.0, 0.0, 0.0, 0.0, 3.0]);
+        let second = per_frame([100, 4, 2, 0, 0, 0, 6], &last, 3);
+        assert_eq!(second, [20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(per_frame([110, 4, 2, 0, 0, 0, 6], &last, 0), [0.0; WAYS]);
+    }
+}

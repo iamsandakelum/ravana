@@ -13,8 +13,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
+
+use super::flights::Why;
 use super::host::{HostList, Noted, Step};
 use super::object::List;
+use super::pending::Phase;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::descriptor::aside::Ticket;
@@ -72,7 +76,9 @@ impl Run {
     /// sends are taken, what the copies the card does at their place put
     /// into title memory goes to what their copies are compared with after
     /// the lists, and the round is waited for before the lists run, each
-    /// behind its lead-in; what shaders wrote is brought back after them;
+    /// behind its lead-in, with the card clock's stamps in front of them
+    /// and behind their compare when `RAVANA_CARD_STAMPS` is 1; what
+    /// shaders wrote is brought back after them;
     /// then each does the writes it deferred, gives its upload memory back
     /// and goes to the pool, and the slots of copies grown copies replaced
     /// are made again once those are filled, rounds kept off meanwhile.
@@ -111,43 +117,32 @@ impl Run {
     fn run_in_turn(self, host: &Host, early: Option<Ticket>) {
         let started = Instant::now();
         let flying = super::flights::on();
-        if flying {
-            self.clear_the_way(host);
-        }
-        let awake = crate::memory::wide::hot();
-        let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
-        costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
-        let refreshing = Instant::now();
         let lists: Vec<&HostList> = self
             .order
             .iter()
             .filter_map(|&index| self.sides.get(index))
             .map(|side| &side.host)
             .collect();
-        costs::timed(Part::WatchAsk, || {
-            ravana_watch::ask::more(&super::pending::asked(&lists));
-            let mut ranges = Vec::new();
-            for list in &lists {
-                list.refresh_ranges(&mut ranges);
-            }
-            ravana_watch::guards::guard_batch(&ranges);
-        });
+        let begun =
+            flying.then(|| ravana_watch::ask::begin_submission(super::pending::asked(&lists)));
+        let drained = flying && self.clear_the_way(host);
+        let awake = crate::memory::wide::hot();
+        let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
+        sweep(host, flying);
+        let refreshing = Instant::now();
+        ask_write_log(&lists, begun, drained);
+        if flying && under_flights(&lists) {
+            costs::timed(Part::WatchAsk, || {
+                ravana_watch::ask::submission(&super::pending::asked(&lists));
+            });
+        }
         let mut handed = Vec::new();
         let (refreshed, copied) = super::pending::prepare_handing(&lists, &mut handed);
         let brought = refreshed + copied;
         costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         drop(calm);
-        let round = match early {
-            Some(early) if !self.copies_wrote_heaps() => early,
-            early => {
-                let fresh = costs::timed(Part::RoundWait, || crate::descriptor::aside::ask(host));
-                match early {
-                    Some(early) => early.superseded(fresh),
-                    None => fresh,
-                }
-            }
-        };
+        let round = self.round_for(host, early);
         let declared = self
             .sides
             .iter()
@@ -193,11 +188,10 @@ impl Run {
             order: self.order,
             leads,
             firsts,
-            plan,
+            plan: Some(plan),
         };
         let running = Instant::now();
-        host.queue_lists(&lists);
-        crate::memory::back::queue_compare(host, &mut landing.plan);
+        queue_stamped(host, &mut lists, &mut landing);
         if flying {
             landing.fly(host);
             return;
@@ -209,31 +203,56 @@ impl Run {
         landing.land(host);
     }
 
+    /// The record round the submission waits on: `early`, asked as the
+    /// submission came, unless its own copies wrote the memory of a placed
+    /// heap, when a fresh one is asked in its place.
+    fn round_for(&self, host: &Host, early: Option<Ticket>) -> Ticket {
+        match early {
+            Some(early) if !self.copies_wrote_heaps() => early,
+            early => {
+                let fresh = costs::timed(Part::RoundWait, || crate::descriptor::aside::ask(host));
+                match early {
+                    Some(early) => early.superseded(fresh),
+                    None => fresh,
+                }
+            }
+        }
+    }
+
     /// Clears the way for a submission while flights are on, spec 03 3.9:
     /// the slots of grown copies the relay left due made again, rounds kept
-    /// off meanwhile; then, when a sweep is due or its lists reach title
-    /// memory flights in the air may write, the line waited for until it
-    /// has landed.
-    fn clear_the_way(&self, host: &Host) {
+    /// off meanwhile; then, while its lists reach title memory flights in
+    /// the air may write, the line waited for until the flights that may
+    /// write it have landed, those after them left in the air, spec 03 3.7
+    /// step 7. Whether it waited, as what landed meanwhile is title memory
+    /// written.
+    fn clear_the_way(&self, host: &Host) -> bool {
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
             drop(calm);
         }
-        if crate::resource::room::sweep_due() || super::flights::touches(&self.reach()) {
-            super::flights::drain();
-        }
+        let reach = self.reach();
+        super::flights::settle(Why::Read, || super::flights::touches(&reach))
     }
 
-    /// The title memory its lists read or write at submission and on the
-    /// card: what their steps bring up, copy, fill or expand, and what
-    /// their shaders are declared to write.
+    /// The title memory its lists read or write at submission, or whose
+    /// bytes their shaders' writes are compared with, spec 03 3.9 point 2:
+    /// what their steps copy, fill or expand, and what their shaders are
+    /// declared to write into copies without a card side, which take a
+    /// snapshot at submission that a flight's shaders writing the same
+    /// bytes would leave stale. Refreshes are left out: they leave alone
+    /// what flights may write (spec 01 3.9 step 3), and are looked at after
+    /// the submission's question to the write log instead; so are writes
+    /// declared into copies with a card side, whose compare on the card
+    /// flags only what changed since the compare before it, however many
+    /// flights write the same bytes.
     fn reach(&self) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
         for side in &self.sides {
             for step in side.host.steps() {
                 match step {
-                    Step::Refresh { from, to, .. } => out.push((*from, *to)),
+                    Step::Refresh { .. } => {}
                     Step::Copy { to, from, length } => {
                         out.push((*to, to + length));
                         out.push((*from, from + length));
@@ -249,9 +268,130 @@ impl Run {
                     }
                 }
             }
-            out.extend(written_by(&side.host));
+            out.extend(snapshotted_by(&side.host));
         }
         out
+    }
+}
+
+/// Asks the write log what the submission's `lists` reach, and puts their
+/// guards on: through the question `begun` as the submission came, asked
+/// again whole when the way was cleared, `drained`; asked as before when
+/// none was begun.
+fn ask_write_log(lists: &[&HostList], begun: Option<ravana_watch::ask::Early>, drained: bool) {
+    costs::timed(Part::WatchAsk, || {
+        super::pending::timed(Phase::Question, || {
+            let asked = super::pending::asked(lists);
+            match begun {
+                Some(begun) => {
+                    begun.wait();
+                    if drained {
+                        ravana_watch::ask::submission(&asked);
+                    } else {
+                        ravana_watch::ask::more(&asked);
+                    }
+                }
+                None => {
+                    ravana_watch::ask::more(&asked);
+                }
+            }
+        });
+        super::pending::timed(Phase::Guards, || {
+            ravana_watch::guards::guard_batch(&super::pending::guarded(lists));
+        });
+    });
+}
+
+/// Sweeps idle memory on `host`, spec 03 3.7 step 11, unless submissions
+/// fly, `flying`, and some are in the air, as the sweep may let go of what
+/// they use; the next submission after a present's wait for the line
+/// sweeps then.
+fn sweep(host: &Host, flying: bool) {
+    if !flying || super::flights::idle() {
+        costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
+    }
+}
+
+/// The most changed runs a submission merges under flights' writes, spec
+/// 03 3.9's budget, as each goes to the card side as a copy of its own.
+const UNDER_BUDGET: usize = 4096;
+
+/// Spec 03 3.9 point 3, for the refreshes of `lists` reaching what flights
+/// may write: at stage 1, while one would leave stale bytes under a
+/// flight's writes, the line waited for until the flights writing them
+/// have landed; at stage 2 the game's bytes merged under the writes
+/// instead, spec 01 3.14, over one span a copy with a budget of changed
+/// runs for the submission, and the line waited for only where that
+/// cannot be done, until no flight in the air may write those spans.
+/// Whether it waited, as what landed meanwhile is title memory written.
+fn under_flights(lists: &[&HostList]) -> bool {
+    if super::flights::stage() < 2 {
+        return super::flights::settle(Why::Stale, || stale_under_flights(lists));
+    }
+    let mut spans = super::pending::Pending::default();
+    for step in lists.iter().flat_map(|list| list.steps()) {
+        if let Step::Refresh { copy, from, to } = step
+            && copy.pending_overlaps(*from, *to)
+        {
+            spans.join(copy, *from, *to);
+        }
+    }
+    let mut budget = UNDER_BUDGET;
+    let waiting: Vec<_> = spans
+        .spans()
+        .iter()
+        .filter(|(copy, from, to)| copy.merge_under_writes(*from, *to, &mut budget).is_some())
+        .collect();
+    !waiting.is_empty()
+        && super::flights::settle(Why::Stale, || {
+            waiting
+                .iter()
+                .any(|(copy, from, to)| copy.pending_overlaps(*from, *to))
+        })
+}
+
+/// Whether a refresh of `lists` would leave stale bytes for their shaders,
+/// spec 03 3.9 point 3 at stage 1: it reaches a range of a copy that the
+/// shaders of a flight may write, which the refresh leaves alone, and the
+/// title wrote there since the copy took it.
+fn stale_under_flights(lists: &[&HostList]) -> bool {
+    let reading = ravana_watch::reading();
+    lists.iter().flat_map(|list| list.steps()).any(|step| {
+        let Step::Refresh { copy, from, to } = step else {
+            return false;
+        };
+        let start = copy.range().0;
+        copy.pending().iter().any(|&(low, high)| {
+            let (low, high) = ((start + low).max(*from), (start + high).min(*to));
+            low < high && copy.written_since_taken(&reading, low, high)
+        })
+    })
+}
+
+/// The title memory the shaders of `list` are declared to write into
+/// copies without a card side, whose bytes are snapshotted at submission.
+fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
+    list.declared()
+        .iter()
+        .filter(|(copy, _, _)| copy.card().is_none())
+        .map(|(copy, from, to)| {
+            let start = copy.range().0;
+            (start + from, start + to)
+        })
+}
+
+/// Puts a submission's `lists` on `host`'s queue and then the compare of
+/// `landing`, with the card clock's pair in front of the lists and behind the
+/// compare when `RAVANA_CARD_STAMPS` asks for it.
+fn queue_stamped(host: &Host, lists: &mut Vec<Option<ID3D12CommandList>>, landing: &mut Landing) {
+    let stamps = crate::output::card_clock::pair(host);
+    if let Some([front, _]) = &stamps {
+        lists.insert(0, Some(front.clone()));
+    }
+    host.queue_lists(lists);
+    landing.queue_compare(host);
+    if let Some([_, back]) = stamps {
+        host.queue_lists(&[Some(back)]);
     }
 }
 
@@ -276,8 +416,23 @@ struct Landing {
     leads: Vec<HostList>,
     /// The copies whose first upload a lead-in recorded.
     firsts: Vec<Arc<PcTexture>>,
-    /// What shaders wrote, to compare after the lists.
-    plan: crate::memory::back::Plan,
+    /// What shaders wrote, to compare after the lists, until the relay
+    /// takes it for its batch.
+    plan: Option<crate::memory::back::Plan>,
+}
+
+impl super::flights::Lands for Landing {
+    /// The plan of what its shaders wrote, taken out for the relay's batch.
+    fn plan(&mut self) -> Option<crate::memory::back::Plan> {
+        self.plan.take()
+    }
+
+    /// Lands the rest once its batch's plans are merged, the slots of grown
+    /// copies left due for the submitting side.
+    fn land(self: Box<Self>, host: &Host) {
+        self.land_parts(host);
+        super::flights::levels_due();
+    }
 }
 
 impl Landing {
@@ -290,19 +445,21 @@ impl Landing {
         match host.signal_next() {
             Ok(value) => {
                 let written = self.written();
-                super::flights::fly(
-                    value,
-                    &written,
-                    Box::new(move |host: &Host| {
-                        self.land_parts(host);
-                        super::flights::levels_due();
-                    }),
-                );
+                let lists = self.leads.len() + self.order.len();
+                super::flights::fly(value, &written, lists, Box::new(self));
             }
             Err(error) => {
                 tracing::warn!(target: "d3d12", %error, "a flight's signal was refused");
                 self.land(host);
             }
+        }
+    }
+
+    /// Puts on the queue, right after its lists, the compare on the card of
+    /// what their shaders are declared to write.
+    fn queue_compare(&mut self, host: &Host) {
+        if let Some(plan) = self.plan.as_mut() {
+            crate::memory::back::queue_compare(host, plan);
         }
     }
 
@@ -327,9 +484,9 @@ impl Landing {
 
     /// Lands the submission on `host` once the card has run it: the first
     /// uploads noted finished, the lead-ins recycled, what shaders wrote
-    /// brought back, each list's deferred writes done in the order the
-    /// lists ran, their upload memory given back and the lists to the
-    /// pool.
+    /// brought back unless the relay took its plan for its batch, each
+    /// list's deferred writes done in the order the lists ran, their upload
+    /// memory given back and the lists to the pool.
     fn land_parts(self, host: &Host) {
         let finished = host.finished();
         for copy in self.firsts {
@@ -338,9 +495,11 @@ impl Landing {
         for lead in self.leads {
             lead.recycle();
         }
-        let bringing_back = Instant::now();
-        crate::memory::back::after(host, self.plan);
-        costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
+        if let Some(plan) = self.plan {
+            let bringing_back = Instant::now();
+            crate::memory::back::after(host, plan);
+            costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
+        }
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {
                 side.host.finish();

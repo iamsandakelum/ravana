@@ -78,6 +78,7 @@ unsafe fn recording(this: *mut c_void, record: impl FnOnce(&mut HostList)) {
     let ListState { host, .. } = &mut *fields;
     if let Some(host) = host.as_mut() {
         host.title_call();
+        host.title_write();
         record(host);
     }
 }
