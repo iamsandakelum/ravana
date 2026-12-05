@@ -163,8 +163,7 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     {
         uint spent;
         budget.InterlockedOr(0, 0, spent);
-        uint won = spent;
-        [allow_uav_condition] for (uint round = 0; round < 64; round++)
+        [allow_uav_condition] while (spent < BUDGET)
         {
             uint next = spent;
             for (uint each = 0; each < 64; each++)
@@ -179,7 +178,6 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
                     next += charge;
                 }
             }
-            won = spent;
             if (next == spent)
             {
                 break;
@@ -192,7 +190,7 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
             }
             spent = found;
         }
-        uint running = won;
+        uint running = spent;
         uint refused = 0;
         uint largest = 0;
         for (uint other = 0; other < 64; other++)

@@ -6,25 +6,29 @@
 //! just before an execution reads them, the title's arguments and counts
 //! untouched. Each list has a budget of 2^27 vertex instances or threads,
 //! zeroed in the list before its first clamp, past which records run
-//! empty. The records past a count are written empty, and the count the
-//! execution reads is the clamp's own, the records' number bounded by the
-//! most there may be, kept in the scratch after the last record, so an
-//! execution reads nothing of the title's memory and never a record the
-//! clamp did not write. The scratch stays readable as arguments between clamps, so draws
-//! reading records clamped together follow one another with nothing
-//! between, and goes back to common once, at the list's close, when the
-//! budget's words go to memory the processor reads at the next submission.
-//! A clamp given a trail writes there what it let run, which the processor
-//! can read after the card is lost, `draw::trail`. Executions of one
-//! record with no count, nearly all of the title's, are clamped together
-//! instead by a pass of the list's, `draw::batch`, from the first of them
-//! until anything may write what they read: a dispatch, a draw whose
-//! program stores, a copy or clear of the title's, or a pass that cannot
-//! take the next record, as the spec's pass does; the title's barriers and
-//! the state it sets leave the pass open. Each reads its record in the
-//! pass's places, which go back to common at the list's close as the
-//! scratch does. How each execution was clamped is counted for a line a
-//! second, `draw::clamped`.
+//! empty, the charge landing however many groups race for it. The count
+//! the execution reads is the clamp's own, the records' number bounded by
+//! the most there may be, kept in the scratch after the last record there
+//! may be, so an execution reads nothing of the title's memory and no
+//! record past the count, which is left as it was. The scratch stays
+//! readable as arguments between clamps, so draws reading records clamped
+//! together follow one another with nothing between, and goes back to
+//! common once, at the list's close, when the budget's words go to memory
+//! the processor reads at the next submission. A clamp given a trail
+//! writes there what it let run, which the processor can read after the
+//! card is lost, `draw::trail`. Executions of one record with no count,
+//! nearly all of the title's, are clamped together instead by a pass of
+//! the list's, `draw::batch`, from the first of them until anything may
+//! have written what they read: after a dispatch, a wait of the title's, a
+//! barrier or a pipeline sync, or an indirect draw, as what a dispatch
+//! writes is not there for later commands before such a wait
+//! (`RAVANA_CLAMP_PAST_DISPATCHES=0` closes it at the dispatch); a draw
+//! whose program stores; a copy or clear of the title's; or a pass that
+//! cannot take the next record, as the spec's pass does. The state the
+//! title sets leaves the pass open. Each reads its record in the pass's
+//! places, which go back to common at the list's close as the scratch
+//! does. How each execution was clamped is counted for a line a second,
+//! `draw::clamped`.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -339,6 +343,10 @@ struct Places {
 /// they write, kept across resets, and whether the scratch is readable as
 /// arguments in this recording.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent states of the list's recording, each one setting"
+)]
 pub struct ListIndirect {
     /// The budget on the card.
     card: Option<Buffer>,
@@ -359,6 +367,8 @@ pub struct ListIndirect {
     batch: Option<(batch::JobList, u64)>,
     /// What closed the last pass of this recording.
     ended_by: Closed,
+    /// Whether a dispatch was recorded since the open pass opened.
+    dispatched: bool,
     /// Where passes write their clamped records, made at the first.
     places: Option<Places>,
     /// The card addresses of the argument copies executions read lately,
@@ -521,6 +531,9 @@ impl ListIndirect {
         scratch: &mut Scratch,
         (copy, offset, kind, writes): (u64, u64, u32, u64),
     ) -> Option<(ID3D12Resource, u64)> {
+        if kind != indirect::DISPATCH && kind != fold::FOLDED {
+            self.waited();
+        }
         self.recent.retain(|&kept| kept != copy);
         self.recent.insert(0, copy);
         self.recent.truncate(batch::COPIES);
@@ -568,6 +581,7 @@ impl ListIndirect {
         let mut table = unsafe { batch::JobList::new(piece.cpu, copies) };
         let place = table.slot_of(copy, offset, kind)?;
         self.batch = Some((table, writes));
+        self.dispatched = false;
         clamped::count(how);
         Some((resource, u64::from(place)))
     }
@@ -575,8 +589,28 @@ impl ListIndirect {
     /// Closes the open pass, as what follows, which `why` names, may write
     /// what it read.
     pub fn close_batch(&mut self, why: Closed) {
+        self.dispatched = false;
         if self.batch.take().is_some() {
             self.ended_by = why;
+        }
+    }
+
+    /// A dispatch was recorded: the open pass stays open until the title
+    /// waits, as what the dispatch writes is not there for later commands
+    /// before then, or closes now with `RAVANA_CLAMP_PAST_DISPATCHES=0`.
+    pub fn dispatched(&mut self) {
+        if batch::PAST_DISPATCHES.on() {
+            self.dispatched = self.batch.is_some();
+        } else {
+            self.close_batch(Closed::Dispatch);
+        }
+    }
+
+    /// The title waited, by a barrier, a pipeline sync or an indirect draw:
+    /// the open pass closes when a dispatch was recorded since it opened.
+    pub fn waited(&mut self) {
+        if self.dispatched {
+            self.close_batch(Closed::Wait);
         }
     }
 
@@ -627,6 +661,7 @@ impl ListIndirect {
             places.readable = false;
         }
         self.batch = None;
+        self.dispatched = false;
         self.ended_by = Closed::Nothing;
         if let (true, Some(card), Some(mapped)) = (self.zeroed, &self.card, &self.mapped) {
             unsafe {

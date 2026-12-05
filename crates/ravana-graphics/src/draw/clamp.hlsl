@@ -1,10 +1,10 @@
 // The indirect argument clamp: one thread a record, 64 a group. Each
 // active record is read from the title's arguments, bounded, charged to
 // the list's budget a group at a time and written to the scratch buffer,
-// where the execution reads it; the records past the count are written
-// empty, and the count the execution reads, the records' number bounded
-// by the most there may be, goes after the last record, so the execution
-// reads the scratch alone. With a trail, the first thread writes at the
+// where the execution reads it; the count the execution reads, the
+// records' number bounded by the most there may be, goes after the last
+// record there may be, so the execution reads the scratch alone and no
+// record past the count, which is left as it was. With a trail, the first thread writes at the
 // mark's place what the clamp let run, for a report of a lost device: the
 // mark, the title's count, the count kept, the most records, and the
 // first record's first three words as asked and as kept. With FOLD, a
@@ -175,8 +175,7 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     {
         uint spent;
         budget.InterlockedOr(0, 0, spent);
-        uint won = spent;
-        [allow_uav_condition] for (uint round = 0; round < 64; round++)
+        [allow_uav_condition] while (spent < BUDGET)
         {
             uint next = spent;
             for (uint each = 0; each < 64; each++)
@@ -191,7 +190,6 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
                     next += charge;
                 }
             }
-            won = spent;
             if (next == spent)
             {
                 break;
@@ -204,7 +202,7 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
             }
             spent = found;
         }
-        uint running = won;
+        uint running = spent;
         uint refused = 0;
         uint largest = 0;
         for (uint other = 0; other < 64; other++)
@@ -249,13 +247,6 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     if (!active)
     {
-        if (index < records)
-        {
-            for (uint empty = 0; empty < written; empty += 4)
-            {
-                destination.Store(index * written + empty, 0);
-            }
-        }
         return;
     }
     if (fits[lane] == 0)

@@ -718,7 +718,7 @@ unsafe fn run(
         dropped(Why::Unrecorded);
     }
     if matches!(call, Call::Dispatch) {
-        pc.indirect.close_batch(Closed::Dispatch);
+        pc.indirect.dispatched();
     } else if stores(&made) {
         pc.indirect.close_batch(Closed::Store);
     }
@@ -1306,7 +1306,7 @@ fn after_indirect(
     kind: u32,
 ) {
     if kind == DISPATCH {
-        pc.indirect.close_batch(Closed::Dispatch);
+        pc.indirect.dispatched();
     } else if stores(made) {
         pc.indirect.close_batch(Closed::Store);
     }
