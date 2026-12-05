@@ -46,6 +46,9 @@ const COPY_DEST: u32 = 0x400;
 /// The copy-source state.
 const COPY_SOURCE: u32 = 0x800;
 
+/// The common state, which a buffer is promoted out of on its next use.
+const COMMON: u32 = 0;
+
 /// What the title's buffer copies were since the last line.
 #[derive(Debug, Clone, Copy)]
 enum Count {
@@ -160,6 +163,7 @@ impl Placed {
         ravana_watch::ask::our_writes(to, bytes);
         memory::feed::layer_wrote(to, bytes);
         memory::finals::written(to, bytes, false);
+        memory::uploaded::our_write(to, bytes);
         let mut there = vec![0_u8; bytes];
         (written && ravana_sys::safe::read(to, &mut there) && there == read).then_some(read)
     }
@@ -172,6 +176,7 @@ pub fn copy(list: &mut HostList, to: u64, from: u64, length: u64) {
     if length == 0 {
         return;
     }
+    memory::uploaded::destination(to, length);
     if !place(list, to, from, length) {
         count(Count::Left, 1);
         list.defer_copy(to, from, length);
@@ -182,7 +187,11 @@ pub fn copy(list: &mut HostList, to: u64, from: u64, length: u64) {
 /// steps 1 to 10: the destination's range brought up to date and a wait
 /// for everything before; out of the source's copy where shaders write
 /// it, brought up to date too, through a buffer of the list's own when
-/// both are one copy, else out of a piece of the list's scratch; a wait
+/// both are one copy, the copy's buffer moved from the read the first copy
+/// promoted it to to a copy's destination between the two, else out of a
+/// piece of the list's scratch; the destination's buffer moved back to the
+/// common state, so a shader reading it later in the list or the call
+/// finds it promoted again rather than still a copy's destination; a wait
 /// for everything before again; the destination's range declared written
 /// and the processor's part asked at submission. False, recording
 /// nothing, where copies are not done in place, there is no host, no copy
@@ -244,6 +253,7 @@ fn place(list: &mut HostList, to: u64, from: u64, length: u64) -> bool {
         if let Some(between) = between {
             unsafe { commands.CopyBufferRegion(&between.resource, 0, out, source_at, length) };
             transition(commands, &between.resource, COPY_DEST, COPY_SOURCE);
+            transition(commands, out, COPY_SOURCE, COPY_DEST);
             super::barrier::everything(device, commands);
             unsafe { commands.CopyBufferRegion(into, target_at, &between.resource, 0, length) };
             list.hold(between);
@@ -262,6 +272,12 @@ fn place(list: &mut HostList, to: u64, from: u64, length: u64) -> bool {
         }
         piece.cpu
     });
+    transition(
+        list.list(),
+        &target.shader_buffer().resource,
+        COPY_DEST,
+        COMMON,
+    );
     super::barrier::everything(device, list.list());
     count(Count::Placed, 1);
     count(Count::Bytes, length);
