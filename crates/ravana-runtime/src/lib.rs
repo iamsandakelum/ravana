@@ -309,6 +309,7 @@ fn bootstrap() -> Result<u32, String> {
     mount(&game, &home)?;
     install_handlers(&home);
     lifecycle::watch_console();
+    lifecycle::on_end(ravana_graphics::pipeline::build_queue::save_now);
     window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
     ravana_input::on_press(left_start_screen);

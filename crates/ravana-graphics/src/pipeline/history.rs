@@ -4,14 +4,19 @@
 //! them before its frames ask; and the slow list, the pipelines whose
 //! making took a second or more, a few of which are made at once. Both are
 //! files beside the pipeline library, read at their first use and written
-//! when the build queue drains. A run whose early list is empty when first
-//! read is a cold start, whose first frames the output holds while many
-//! pipelines wait.
+//! whenever they changed: every 2 s by a thread of their own from the
+//! workers' start, when the build queue drains and at the run's end, so a
+//! run that ends without a word, as when the card is lost, still leaves the
+//! next start what it asked for. Each is written whole beside its file and
+//! then put in its place, so a run ended while writing leaves the last list
+//! whole. A run whose early list is empty when first read is a cold start,
+//! whose first frames the output holds while many pipelines wait.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, Once, PoisonError};
+use std::time::Duration;
 
 use super::library;
 use super::translation;
@@ -22,11 +27,17 @@ const EARLY: &str = "early-pipelines.txt";
 /// The slow list's file.
 const SLOW: &str = "slow-pipelines.txt";
 
+/// The extension of a list being written beside its file.
+const WRITING: &str = "writing";
+
 /// The most keys the early list keeps.
 const MOST_EARLY: usize = 100_000;
 
 /// A making that took this many milliseconds or more is slow.
 const SLOW_MS: u64 = 1000;
+
+/// How often the writer looks for changes to write.
+const WRITE_EVERY: Duration = Duration::from_secs(2);
 
 /// The lists, read at first use.
 #[derive(Debug, Default)]
@@ -46,6 +57,10 @@ struct Lists {
 
 /// The lists.
 static LISTS: LazyLock<Mutex<Lists>> = LazyLock::new(|| Mutex::new(Lists::default()));
+
+/// Held by a save from taking the lists' texts to writing them, so saves
+/// on two threads never put an older list over a newer one.
+static SAVING: Mutex<()> = Mutex::new(());
 
 /// The keys of an early list's `text`, one a line, blank lines left out.
 pub fn early_keys(text: &str) -> HashSet<String> {
@@ -153,36 +168,147 @@ pub fn note_made(key: &str, ms: u64) {
     }
 }
 
-/// Writes the lists when they changed, said when they cannot be.
-pub fn save() {
-    let mut lists = lists();
-    if !lists.changed {
-        return;
+/// The early list's text of `early`: a key a line, in key order.
+fn early_text(early: &HashSet<String>) -> String {
+    let mut keys: Vec<&String> = early.iter().collect();
+    keys.sort_unstable();
+    keys.iter().fold(String::new(), |mut text, key| {
+        let _ = writeln!(text, "{key}");
+        text
+    })
+}
+
+/// Writes `text` as the file `name` in `folder` whole: to a file beside it
+/// named for this process first, then put in its place, the file beside it
+/// removed when either step fails.
+fn write_whole(folder: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    let beside = folder.join(format!("{name}.{}.{WRITING}", std::process::id()));
+    let written =
+        std::fs::write(&beside, text).and_then(|()| std::fs::rename(&beside, folder.join(name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
     }
+    written
+}
+
+/// Writes the lists when they changed, the slow list first, each whole,
+/// said when they cannot be; the lists are held only while their texts
+/// are taken, so draws noting a first ask never wait on the disk. Lists
+/// never read cannot have changed, and are not read for it.
+pub fn save() {
+    let _one = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let (early, slow) = {
+        let mut lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+        if !lists.changed {
+            return;
+        }
+        lists.changed = false;
+        (early_text(&lists.early), slow_text(&lists.slow))
+    };
     let Some(folder) = folder() else {
         return;
     };
-    let mut early: Vec<&String> = lists.early.iter().collect();
-    early.sort_unstable();
-    let early = early.iter().fold(String::new(), |mut text, key| {
-        let _ = writeln!(text, "{key}");
-        text
-    });
-    let slow = slow_text(&lists.slow);
     let written = std::fs::create_dir_all(&folder)
-        .and_then(|()| std::fs::write(folder.join(EARLY), early))
-        .and_then(|()| std::fs::write(folder.join(SLOW), slow));
-    match written {
-        Ok(()) => lists.changed = false,
-        Err(error) => {
-            tracing::warn!(target: "pipelines", %error, "the pipelines' play history could not be written");
-        }
+        .and_then(|()| write_whole(&folder, SLOW, &slow))
+        .and_then(|()| write_whole(&folder, EARLY, &early));
+    if let Err(error) = written {
+        lists().changed = true;
+        tracing::warn!(target: "pipelines", %error, "the pipelines' play history could not be written");
     }
+}
+
+/// Starts, once, the thread that writes the lists every 2 s when they
+/// changed; without it they are written when the queue drains and at the
+/// run's end.
+pub fn keep_written() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name(String::from("ravana pipeline history"))
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(WRITE_EVERY);
+                    save();
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(target: "pipelines", %error, "no writer for the pipelines' play history: it is written when the queue drains and at the end");
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{early_keys, slow_keys, slow_text};
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        EARLY, WRITING, early_keys, early_text, folder, keep_written, note_used, slow_keys,
+        slow_text, write_whole,
+    };
+
+    /// A key a draw asked for is in the early list's file within seconds of
+    /// the writer starting, with no drain of the queue or end of the run to
+    /// write it.
+    #[test]
+    fn the_writer_keeps_the_early_list_current() {
+        let Some(file) = folder().map(|folder| folder.join(EARLY)) else {
+            return;
+        };
+        let key = format!("{:016x}{:016x}", std::process::id(), 0x0be7_7e12_u64);
+        note_used(&key);
+        keep_written();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut found = false;
+        while !found && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+            found = std::fs::read_to_string(&file)
+                .is_ok_and(|text| text.lines().any(|line| line == key));
+        }
+        assert!(found, "{key} is not in {}", file.display());
+    }
+
+    /// The early list's text holds a key a line in key order, and reads
+    /// back as the same keys.
+    #[test]
+    fn writes_early_keys_in_order() {
+        let early: HashSet<String> = ["cc33", "aa11", "bb22"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let text = early_text(&early);
+        assert_eq!(text, "aa11\nbb22\ncc33\n");
+        assert_eq!(early_keys(&text), early);
+        assert_eq!(early_text(&HashSet::new()), "");
+    }
+
+    /// A list written whole replaces the one before it, and no file is
+    /// left beside it; one whose folder is gone is not written and leaves
+    /// nothing either.
+    #[test]
+    fn writes_lists_whole() {
+        let folder =
+            std::env::temp_dir().join(format!("ravana-pipeline-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        write_whole(&folder, "early-pipelines.txt", "aa11\n").unwrap();
+        write_whole(&folder, "early-pipelines.txt", "aa11\nbb22\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("early-pipelines.txt")).unwrap(),
+            "aa11\nbb22\n"
+        );
+        let left: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["early-pipelines.txt"]);
+        assert!(!left.iter().any(|name| name.ends_with(WRITING)));
+        let gone = folder.join("gone");
+        assert!(write_whole(&gone, "early-pipelines.txt", "aa11\n").is_err());
+        assert!(!gone.exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     /// An early list's keys, a line each, blank lines and spaces left out;
     /// a slow list's later line of a key standing, a warm's memory kept

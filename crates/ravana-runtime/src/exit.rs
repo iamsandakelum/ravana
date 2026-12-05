@@ -2,7 +2,8 @@
 //! loaded itself. The title's `exit` reaches the C runtime's, which runs
 //! the handlers registered for the process's end, Ravana's among them:
 //! that one takes the attached images out of the notice list, stops thread
-//! notices, ends every other thread under a five-second watchdog, then
+//! notices, saves the pipeline library and play history for the next
+//! start and ends every other thread under a five-second watchdog, then
 //! tells the images the process is going, the DLLs last attached first and
 //! then the executable. Images that do not finish in time are abandoned.
 
@@ -49,11 +50,14 @@ pub(crate) fn register() {
     });
 }
 
-/// Ravana's handler for the process's end: the images are told as
-/// `ExitProcess` would tell them, once every other thread is ended.
+/// Ravana's handler for the process's end: the pipeline library and play
+/// history are saved while every thread still runs, as one ended may hold
+/// their locks, then the images are told as `ExitProcess` would tell them,
+/// once every other thread is ended.
 extern "C" fn at_exit() {
     let images = notices::take_all_for_exit();
     start_watchdog();
+    ravana_graphics::pipeline::build_queue::save_now();
     stop_every_other_thread(&[]);
     detach_for_exit(&images);
 }
