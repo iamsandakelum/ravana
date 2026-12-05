@@ -1602,11 +1602,13 @@ fn landings_in_flight_leave_the_copy_alone() {
 
 /// On the card, spec 01 3.14 with values of our own: game bytes written
 /// into a range a flight may be writing go into the PC side and are
-/// marked for the card side, a dword run taken from the budget, while
-/// those outside it are left to the refresh; the page merged whole is
-/// noted taken, so the range is no longer stale. With no runs left in the
-/// budget the merge asks for the wait and merges nothing, and a copy with
-/// no card side always asks for it.
+/// marked for the card side, while those outside it are left to the
+/// refresh; the page merged whole is noted taken, so the range is no
+/// longer stale. A short dword run, which a send stores as pairs of one
+/// dispatch, is not taken from the budget, as the spec sends these bytes
+/// by whole words; a run past 256 bytes is, and with no runs left the
+/// merge asks for the wait and merges nothing. A copy with no card side
+/// always asks for it.
 #[test]
 fn game_bytes_merge_under_flights_writes() {
     use crate::memory::copy::Unmerged;
@@ -1647,7 +1649,8 @@ fn game_bytes_merge_under_flights_writes() {
             copy.merge_under_writes(base, base + length, &mut budget),
             None
         );
-        assert_eq!(budget, 4095);
+        let pairs = crate::memory::own::pairs_on();
+        assert_eq!(budget, if pairs { 4096 } else { 4095 });
         assert_eq!(copy.held(70_000, 70_016), [5; 16]);
         assert_eq!(copy.held(10_000, 10_004), [3; 4]);
         assert_eq!(copy.take_changes(), [(70_000, 70_016)]);
@@ -1656,7 +1659,7 @@ fn game_bytes_merge_under_flights_writes() {
         drop(reading);
         assert!(!stale, "the merged page is still stale");
         ravana_watch::ask::end_standing();
-        assert!(ravana_sys::safe::write(memory + 80_000, &[7; 4]));
+        assert!(ravana_sys::safe::write(memory + 80_000, &[7; 512]));
         ravana_watch::ask::submission(&range);
         let mut spent = 0;
         let refused = copy.merge_under_writes(base, base + length, &mut spent);

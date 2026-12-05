@@ -169,6 +169,12 @@ fn build(device: &ID3D12Device) -> Result<Program, String> {
     Ok((root, pipeline))
 }
 
+/// Whether sends take short runs as pairs of offset and word, in memory
+/// of their own: `RAVANA_SEND_OWN`, on unless 0.
+pub fn pairs_on() -> bool {
+    SEND_OWN.on()
+}
+
 /// Whether a run of `length` bytes at offset `at` of a copy goes as pairs:
 /// 256 bytes or less, on the dword lines.
 pub const fn short(at: u64, length: u64) -> bool {
