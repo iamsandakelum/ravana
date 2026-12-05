@@ -86,6 +86,16 @@ fn class_rows() -> Vec<u8> {
     .concat()
 }
 
+/// The rows of classes one more than [`class`] gives, then the rows of
+/// masks, as a second pass writing the twins leaves them.
+fn next_class_rows() -> Vec<u8> {
+    [
+        rows(SIZE, |x, _| (class(x) + 1).to_le_bytes()),
+        rows(SIZE, |_, y| [mask(y)]),
+    ]
+    .concat()
+}
+
 /// Records on `list` the classes into the depth plane's twin `plane` and
 /// the masks into the stencil plane's twin `stencil`, each taken for
 /// unordered access as a title's view of it is, from the rows of
@@ -384,6 +394,70 @@ fn twins_written_are_tested_by_the_next_draw() {
     assert_eq!(
         passed,
         each(|x, y| class(x) == TESTED.0 && mask(y) == TESTED.1)
+    );
+    drop((draw, copy, stencil, plane));
+    release(texture);
+}
+
+/// On the card, as the console sees two passes writing a depth texture
+/// in one list: the twins written, then a draw testing depth and stencil
+/// "equal", the twins written again with every class one more, then the
+/// same draw again. Each draw finds the planes as the pass before it left
+/// them, the depth plane drawn from its twin again after the second write,
+/// so the second draw lights the texels the second classes put at the
+/// tested class.
+#[test]
+fn twins_written_again_are_tested_by_the_draw_after() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (texture, copy) = depth_texture(0x7765_0000_0000, 118);
+    let stencil = copy.twin().cloned().unwrap();
+    let plane = copy.plane().cloned().unwrap();
+    let first = staged(host, &class_rows());
+    let second = staged(host, &next_class_rows());
+    let backs = [
+        make(host, Kind::ReadBack, PLANE as u64).unwrap(),
+        make(host, Kind::ReadBack, PLANE as u64).unwrap(),
+    ];
+    let draw = TestDraw::new(host, &copy);
+    let mut list = HostList::fresh(host).unwrap();
+    for (staging, back) in [&first, &second].into_iter().zip(&backs) {
+        write_classes(&mut list, (&plane, &stencil), staging);
+        assert!(list.twins_pending());
+        assert!(list.give_twins_back());
+        assert!(!list.twins_pending());
+        list.want(&copy, DEPTH_READ);
+        draw.record(&list);
+        transition(list.list(), &draw.target, RENDER_TARGET, COPY_SOURCE);
+        copy_rows(
+            &list,
+            (&draw.target, 0, (0, 0)),
+            (&back.resource, footprint(28, SIZE, 0)),
+            false,
+        );
+        transition(list.list(), &draw.target, COPY_SOURCE, RENDER_TARGET);
+    }
+    list.hold(first);
+    list.hold(second);
+    run(host, list);
+    let passed = |back: &Buffer| -> Vec<bool> {
+        texels(back, PITCH)
+            .into_iter()
+            .map(|texel| texel == [u8::MAX; 4])
+            .collect()
+    };
+    assert_eq!(
+        passed(&backs[0]),
+        each(|x, y| class(x) == TESTED.0 && mask(y) == TESTED.1)
+    );
+    assert_eq!(
+        passed(&backs[1]),
+        each(|x, y| class(x) + 1 == TESTED.0 && mask(y) == TESTED.1)
     );
     drop((draw, copy, stencil, plane));
     release(texture);
