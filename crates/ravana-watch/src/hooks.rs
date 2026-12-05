@@ -113,6 +113,17 @@ pub fn book_runs(at: usize, len: usize, out: &mut Vec<(usize, usize)>) {
     }
 }
 
+/// Whether `[at, at + len)` holds memory the game mapped: book views
+/// show any of it, though Windows has only a placeholder there, or, with
+/// lazily mapped views made real first, Windows has all of it readable.
+pub fn mapped(at: usize, len: usize) -> bool {
+    if book_view_in(at, len) {
+        return true;
+    }
+    make_lazy_real(at, len);
+    ravana_sys::vm::readable(at, len.max(1))
+}
+
 /// Whether a book view shows any of `[at, at + len)`.
 pub(crate) fn book_view_in(at: usize, len: usize) -> bool {
     BOOKS.get().is_some_and(|books| {
