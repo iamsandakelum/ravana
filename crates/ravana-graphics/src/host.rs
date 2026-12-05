@@ -372,14 +372,18 @@ impl Host {
             .map_or(0, |description| description.VendorId);
         tracing::info!(target: "d3d12", least = waves.0, most = waves.1, vendor = format_args!("{vendor:#06x}"), "the card's wave lanes");
         let views = views::probe(&device);
-        crate::upscale::device_made(&device);
-        let direct = D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
+        let queue = match crate::upscale::device_made(&device) {
+            Some(queue) => queue,
+            None => {
+                let direct = D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                };
+                check("CreateCommandQueue", unsafe {
+                    device.CreateCommandQueue(&raw const direct)
+                })?
+            }
         };
-        let queue: ID3D12CommandQueue = check("CreateCommandQueue", unsafe {
-            device.CreateCommandQueue(&raw const direct)
-        })?;
         crate::removal::name(&queue, || String::from("the host queue"));
         let submit_fence = check("CreateFence", unsafe {
             device.CreateFence(0, D3D12_FENCE_FLAG_NONE)

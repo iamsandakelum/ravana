@@ -625,7 +625,9 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// its compare, and the card clock's pair in front of the lists and behind
 /// the compare when `RAVANA_CARD_STAMPS` asks for it, the card kept awake
 /// from then on: the lists from each place in `cuts` on, where a part of
-/// submissions prepared together begins, go in a call of their own.
+/// submissions prepared together begins, go in a call of their own. The
+/// upscalings frame generation noted from the lists are submitted with
+/// them.
 fn queue_stamped(
     host: &Host,
     lists: &mut Vec<Option<ID3D12CommandList>>,
@@ -653,6 +655,11 @@ fn queue_stamped(
     }
     if from < lists.len() {
         host.queue_lists(&lists[from..]);
+    }
+    for side in &landing.sides {
+        if let Some(number) = side.host.upscale() {
+            crate::upscale::generation::submitted(number);
+        }
     }
     crate::output::keepalive::submitted();
 }

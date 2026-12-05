@@ -513,6 +513,211 @@ impl DlssSizes {
     }
 }
 
+/// `sl::DLSSGOptions`.
+pub const KIND_GENERATION_OPTIONS: Kind = Kind::written(0xFAC5_F1CB_2DFD_4F36_A1E6_3A9E_8652_56C5);
+
+/// `sl::DLSSGState`.
+pub const KIND_GENERATION_STATE: Kind = Kind::written(0xCC8A_C8E1_A179_44F5_97FA_E741_12F9_BC61);
+
+/// `sl::ReflexOptions`.
+pub const KIND_REFLEX_OPTIONS: Kind = Kind::written(0xF03A_F81A_6D0B_4902_A651_C496_5E21_5434);
+
+/// `sl::kFeatureReflex`.
+pub const REFLEX: u32 = 3;
+
+/// `sl::kFeaturePCL`, the latency markers.
+pub const MARKERS: u32 = 4;
+
+/// `sl::kFeatureDLSS_G`.
+pub const GENERATION: u32 = 1000;
+
+/// `sl::kBufferTypeHUDLessColor`.
+pub const HUDLESS_BUFFER: u32 = 2;
+
+/// `sl::kBufferTypeUIColorAndAlpha`.
+pub const INTERFACE_BUFFER: u32 = 23;
+
+/// `sl::kBufferTypeBackbuffer`: tagged with no resource, its extent the part
+/// of the back buffer the picture fills; frame generation copies the rest
+/// to generated frames unchanged.
+pub const BACK_BUFFER: u32 = 53;
+
+/// `sl::ResourceLifecycle::eValidUntilPresent`.
+pub const UNTIL_PRESENT: u32 = 1;
+
+/// `sl::DLSSGMode::eOff`.
+pub const GENERATION_OFF: u32 = 0;
+
+/// `sl::DLSSGMode::eOn`.
+pub const GENERATION_ON: u32 = 1;
+
+/// `sl::DLSSGFlags::eRetainResourcesWhenOff`.
+pub const GENERATION_KEEPS_WHEN_OFF: u32 = 1 << 3;
+
+/// `sl::ReflexMode::eLowLatency`.
+pub const REFLEX_LOW_LATENCY: u32 = 1;
+
+/// `sl::PCLMarker::eSimulationStart`.
+pub const SIMULATION_START: u32 = 0;
+
+/// `sl::PCLMarker::eSimulationEnd`.
+pub const SIMULATION_END: u32 = 1;
+
+/// `sl::PCLMarker::eRenderSubmitStart`.
+pub const RENDER_SUBMIT_START: u32 = 2;
+
+/// `sl::PCLMarker::eRenderSubmitEnd`.
+pub const RENDER_SUBMIT_END: u32 = 3;
+
+/// `sl::PCLMarker::ePresentStart`.
+pub const PRESENT_START: u32 = 4;
+
+/// `sl::PCLMarker::ePresentEnd`.
+pub const PRESENT_END: u32 = 5;
+
+/// `sl::Boolean::eInvalid`.
+pub const UNSET: u8 = 2;
+
+/// `PFunOnAPIErrorCallback`: what a present returned, passed by reference.
+pub type PresentFailed = unsafe extern "C" fn(*const i32);
+
+/// `sl::DLSSGOptions`, version 5.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GenerationOptions {
+    /// The chain's opening.
+    pub head: Head,
+    /// The mode.
+    pub mode: u32,
+    /// Frames generated for each rendered one.
+    pub generated: u32,
+    /// The flags.
+    pub flags: u32,
+    /// The dynamic resolution's width and height, none.
+    pub dynamic: [u32; 2],
+    /// The swap chain's back buffers.
+    pub back_buffers: u32,
+    /// The motion vectors' and depth's width and height, asked of their
+    /// tags when 0.
+    pub inputs: [u32; 2],
+    /// The colour's width and height.
+    pub colour: [u32; 2],
+    /// The colour's, motion vectors', depth's, frame without its interface's
+    /// and interface's formats, asked of their tags when 0.
+    pub formats: [u32; 5],
+    /// Told what a present that failed returned.
+    pub failed: Option<PresentFailed>,
+    /// Whether the camera's matrices come from Reflex, unset.
+    pub reflex_matrices: u8,
+    /// How the generation's work shares the queue.
+    pub parallelism: u32,
+    /// Whether the interface is put back over generated frames.
+    pub recompose: u8,
+    /// The frame rate dynamic generation aims at, none.
+    pub target_rate: f32,
+}
+
+impl GenerationOptions {
+    /// Mode `mode`, one frame generated, the rest as the header's defaults.
+    pub const fn of(mode: u32) -> Self {
+        Self {
+            head: Head::of(KIND_GENERATION_OPTIONS, 5),
+            mode,
+            generated: 1,
+            flags: 0,
+            dynamic: [0; 2],
+            back_buffers: 0,
+            inputs: [0; 2],
+            colour: [0; 2],
+            formats: [0; 5],
+            failed: None,
+            reflex_matrices: UNSET,
+            parallelism: 0,
+            recompose: NO,
+            target_rate: 0.0,
+        }
+    }
+}
+
+/// `sl::DLSSGState`, version 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GenerationState {
+    /// The chain's opening.
+    pub head: Head,
+    /// The card memory it estimates it takes, in bytes.
+    pub card_bytes: u64,
+    /// Its status flags, 0 when all is well.
+    pub status: u32,
+    /// The least width or height it runs at.
+    pub least_side: u32,
+    /// Frames it presented since it was last asked.
+    pub presented: u32,
+    /// The most frames it generates for each rendered one.
+    pub most_generated: u32,
+    /// Room kept.
+    pub kept: u8,
+    /// Whether vertical sync can run with it.
+    pub vsync: u8,
+    /// The fence its processing of a present's inputs signals.
+    pub inputs_fence: *mut c_void,
+    /// The value it signalled for the last present.
+    pub inputs_value: u64,
+    /// Whether dynamic generation runs here.
+    pub dynamic: u8,
+}
+
+impl GenerationState {
+    /// Empty, to be filled.
+    pub const fn empty() -> Self {
+        Self {
+            head: Head::of(KIND_GENERATION_STATE, 4),
+            card_bytes: 0,
+            status: 0,
+            least_side: 0,
+            presented: 0,
+            most_generated: 0,
+            kept: 0,
+            vsync: 0,
+            inputs_fence: std::ptr::null_mut(),
+            inputs_value: 0,
+            dynamic: 0,
+        }
+    }
+}
+
+/// `sl::ReflexOptions`, version 1.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ReflexOptions {
+    /// The chain's opening.
+    pub head: Head,
+    /// The mode.
+    pub mode: u32,
+    /// A frame limit in microseconds, none.
+    pub limit_us: u32,
+    /// Whether the markers tune it.
+    pub tune_by_markers: bool,
+    /// The key its latency flash watches, none.
+    pub key: u16,
+    /// The thread that sends that key, none.
+    pub thread: u32,
+}
+
+impl ReflexOptions {
+    /// Low latency on, nothing else.
+    pub const fn low_latency() -> Self {
+        Self {
+            head: Head::of(KIND_REFLEX_OPTIONS, 1),
+            mode: REFLEX_LOW_LATENCY,
+            limit_us: 0,
+            tune_by_markers: false,
+            key: 0,
+            thread: 0,
+        }
+    }
+}
+
 /// An `sl::FrameToken`, which only the library reads.
 pub type Token = c_void;
 

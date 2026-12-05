@@ -275,9 +275,26 @@ impl Presenter {
             Flags: u32::try_from(chain_flags(tearing).0).unwrap_or(0),
         };
         let handle = HWND(std::ptr::with_exposed_provenance_mut(window));
-        let made = check("CreateSwapChainForHwnd", unsafe {
-            factory.CreateSwapChainForHwnd(host.queue(), handle, &raw const description, None, None)
-        })?;
+        let through =
+            crate::upscale::generation::swap_chain_factory(&factory).and_then(|(proxy, queue)| {
+                let made = unsafe {
+                    proxy.CreateSwapChainForHwnd(&queue, handle, &raw const description, None, None)
+                };
+                crate::upscale::generation::swap_chain_made(made.is_ok(), made.as_ref().err());
+                made.ok()
+            });
+        let made = match through {
+            Some(made) => made,
+            None => check("CreateSwapChainForHwnd", unsafe {
+                factory.CreateSwapChainForHwnd(
+                    host.queue(),
+                    handle,
+                    &raw const description,
+                    None,
+                    None,
+                )
+            })?,
+        };
         let chain: IDXGISwapChain3 = check("a swap chain's newer interface", made.cast())?;
         let shown = crate::upscale::presenting(&chain);
         if let Err(error) = unsafe { factory.MakeWindowAssociation(handle, DXGI_MWA_NO_ALT_ENTER) }
@@ -368,6 +385,7 @@ impl Presenter {
     /// The call that refused.
     fn resize(&mut self, host: &Host, size: (u32, u32), format: u32) -> Result<(), GraphicsError> {
         host.run_now(&[])?;
+        crate::upscale::generation::resizing();
         check("ResizeBuffers", unsafe {
             self.chain.ResizeBuffers(
                 BUFFERS,
@@ -487,7 +505,14 @@ impl Presenter {
         }
         self.choose_pacing(host);
         if !self.hold.keeps(hold::waiting(), Instant::now()) {
+            let place = planned.place;
+            let presenting = crate::upscale::generation::present_begins(
+                number,
+                [self.size.0, self.size.1],
+                [place.top, place.left, place.width, place.height],
+            );
             self.present();
+            crate::upscale::generation::present_ends(presenting);
         }
         self.note_draws(number);
         true

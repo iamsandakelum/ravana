@@ -145,15 +145,16 @@ impl Row {
     }
 
     /// Whether a start honours the setting: the runtime takes DLSS
-    /// upscaling, but neither frame generation nor the presets built on it
-    /// count yet, nor the textures' setting; dark areas get the share of
-    /// the light estimate asked for, and pipelines are built before play
-    /// from the book of those the game made. A download's row fetches in
-    /// this build.
+    /// upscaling and DLSS's frame generation with it, but neither the
+    /// presets nor the textures' setting count yet; dark areas get the
+    /// share of the light estimate asked for, and pipelines are built
+    /// before play from the book of those the game made. A download's row
+    /// fetches in this build.
     pub(crate) const fn honoured(self) -> bool {
         match self {
-            Self::Preset | Self::FrameGeneration | Self::Textures => false,
-            Self::Upscaling
+            Self::Preset | Self::Textures => false,
+            Self::FrameGeneration
+            | Self::Upscaling
             | Self::FrameRate
             | Self::Display
             | Self::Output
@@ -288,12 +289,28 @@ fn frames_words(frames: FrameGeneration) -> String {
     format!("{kind} {}x", frames.count())
 }
 
+/// The frame generation this build offers: none, and DLSS showing two to
+/// six frames for each the game draws, capped by what the card answers.
+fn frame_choices() -> [FrameGeneration; 6] {
+    [
+        FrameGeneration::Off,
+        FrameGeneration::Dlss2x,
+        FrameGeneration::Dlss3x,
+        FrameGeneration::Dlss4x,
+        FrameGeneration::Dlss5x,
+        FrameGeneration::Dlss6x,
+    ]
+}
+
 /// How `row` reads with `config` where `here` says: what this build cannot
-/// honour yet reads so in place of its note, FSR upscaling among it.
+/// honour yet reads so in place of its note, FSR upscaling, FSR's frame
+/// generation and DLSS choosing its frames among it.
 pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
     let mut shown = value(row, config, here);
     let fsr = row == Row::Upscaling && matches!(config.graphics.upscaling, Upscaling::Fsr(_));
-    if !row.honoured() || fsr {
+    let frames =
+        row == Row::FrameGeneration && !frame_choices().contains(&config.graphics.frame_generation);
+    if !row.honoured() || fsr || frames {
         NOT_YET.clone_into(&mut shown.note);
     }
     shown
@@ -500,7 +517,10 @@ pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) ->
     }
     let graphics = &mut config.graphics;
     let moved = match row {
-        Row::Preset | Row::FrameGeneration | Row::Get(_) => false,
+        Row::Preset | Row::Get(_) => false,
+        Row::FrameGeneration => stepped(&frame_choices(), graphics.frame_generation, back)
+            .map(|next| graphics.frame_generation = next)
+            .is_some(),
         Row::Upscaling => stepped(&upscaling_choices(), graphics.upscaling, back)
             .map(|next| graphics.upscaling = next)
             .is_some(),
@@ -558,7 +578,8 @@ pub(crate) fn reset(config: &mut Config) -> Vec<Change> {
     let rows: Vec<Row> = Row::ALL.into_iter().filter(|row| row.honoured()).collect();
     for &row in &rows {
         match row {
-            Row::Preset | Row::FrameGeneration | Row::Get(_) => {}
+            Row::Preset | Row::Get(_) => {}
+            Row::FrameGeneration => config.graphics.frame_generation = FrameGeneration::default(),
             Row::Upscaling => config.graphics.upscaling = Upscaling::default(),
             Row::FrameRate => config.frame_rate = FrameRate::default(),
             Row::Display => config.display = DisplayMode::default(),
@@ -731,7 +752,7 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 8);
+        assert_eq!(reset(&mut config).len(), 9);
     }
 
     /// The presets read back from the three settings they set; any other
@@ -832,7 +853,10 @@ pub(crate) mod tests {
         assert_eq!(shown(Row::Upscaling, &fsr, at).note, NOT_YET);
         let frames = shown(Row::FrameGeneration, &config, at);
         assert_eq!(frames.value, "DLSS 4x");
-        assert_eq!(frames.note, NOT_YET);
+        assert_eq!(frames.note, "");
+        let mut fsr_frames = config.clone();
+        fsr_frames.graphics.frame_generation = FrameGeneration::Fsr2x;
+        assert_eq!(shown(Row::FrameGeneration, &fsr_frames, at).note, NOT_YET);
         assert_eq!(shown(Row::FrameRate, &config, at).note, "as the console");
         assert_eq!(shown(Row::Textures, &config, at).note, NOT_YET);
         assert_eq!(shown(Row::DarkAreas, &config, at).note, "Ravana's default");
@@ -844,9 +868,7 @@ pub(crate) mod tests {
             ("built before play", "")
         );
         let before = config.clone();
-        for row in [Row::FrameGeneration, Row::Textures] {
-            assert_eq!(step(row, &mut config, at, false), NONE, "{row:?}");
-        }
+        assert_eq!(step(Row::Textures, &mut config, at, false), NONE);
         assert_eq!(config, before);
         let changes = step(Row::DarkAreas, &mut config, at, true);
         assert_eq!(changes[0].value.as_deref(), Some("0.7"));
@@ -981,9 +1003,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Reset puts back what this build honours, the dark areas' light and
-    /// pipelines built before play among them, and keeps the rest as the
-    /// file holds it.
+    /// Reset puts back what this build honours, the dark areas' light,
+    /// frame generation and pipelines built before play among them, and
+    /// keeps the rest as the file holds it.
     #[test]
     fn reset_keeps_what_this_build_lacks() {
         let mut config = config(PathBuf::from("home"));
@@ -996,10 +1018,10 @@ pub(crate) mod tests {
         config.warm = false;
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 8);
+        assert_eq!(cleared.len(), 9);
         assert_eq!(config.graphics.dark_areas, None);
         assert_eq!(config.graphics.upscaling, Upscaling::Game);
-        assert_eq!(config.graphics.frame_generation, FrameGeneration::Dlss4x);
+        assert_eq!(config.graphics.frame_generation, FrameGeneration::Off);
         assert_eq!(config.frame_rate, FrameRate::Thirty);
         assert_eq!(config.graphics.texture_detail, TextureDetail::All);
         assert_eq!(config.console, Console::SeriesX);
