@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+use windows::core::Interface;
 
 use super::bake::{self, Ahead};
 use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
@@ -55,7 +56,7 @@ use crate::descriptor::pc::{
 use crate::descriptor::standin;
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
-use crate::list::host::{HostList, Standing};
+use crate::list::host::{HostList, OneView, Standing};
 use crate::list::object::{List, ListState};
 use crate::list::record::RECTANGLE_LIST;
 use crate::list::state::DrawState;
@@ -350,8 +351,6 @@ impl Heaps for CardHeaps<'_> {
             return None;
         }
         let pc = unsafe { heap_of(views) }?;
-        let slot = self.list.take_slots(&pc, 1)?;
-        let at = pc.cpu(slot);
         let device = self.host.device();
         let range = address.and_then(|address| self.raw_range(address, writes));
         let range = range.filter(|(resource, _, _)| {
@@ -368,6 +367,21 @@ impl Heaps for CardHeaps<'_> {
                 u32::try_from(rest / 4).unwrap_or(u32::MAX),
             )
         });
+        let view = OneView {
+            heap: Arc::as_ptr(&pc).addr(),
+            address: address.unwrap_or(0),
+            writes,
+            resource: resource
+                .as_ref()
+                .map_or(0, |resource| resource.as_raw().addr()),
+            first,
+            elements,
+        };
+        if let Some(slot) = self.list.one_view(&view) {
+            return Some(pc.gpu(slot));
+        }
+        let slot = self.list.take_slots(&pc, 1)?;
+        let at = pc.cpu(slot);
         if writes {
             let description = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
@@ -412,6 +426,7 @@ impl Heaps for CardHeaps<'_> {
                 );
             }
         }
+        self.list.keep_one_view(view, slot, resource);
         Some(pc.gpu(slot))
     }
 
