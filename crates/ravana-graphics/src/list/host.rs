@@ -741,8 +741,12 @@ impl HostList {
     /// `copy` to be brought up to date at submission, before the list
     /// runs, spec 03 3.13: what one copy is asked for between two title
     /// copies joins into one range, from the lowest address asked to the
-    /// highest end.
+    /// highest end. Nothing for the title's graphics heap fed on the card,
+    /// which the title's statements feed.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
+        if copy.is_fed() {
+            return;
+        }
         let end = address.saturating_add(length);
         if let Some(&index) = self.refreshing.get(&copy.serial())
             && let Some(Step::Refresh { from, to, .. }) = self.steps.get_mut(index)
@@ -762,8 +766,12 @@ impl HostList {
     /// Declares `[address, address + length)` of `copy` written by its
     /// commands' shaders, spec 01 3.11 step 3: once each between two title
     /// copies, and taken by its own submission alone; nothing for a range
-    /// outside the copy.
+    /// outside the copy, nor for the title's graphics heap fed on the card,
+    /// where what shaders write stays.
     pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
+        if copy.is_fed() {
+            return;
+        }
         let Some(declared) = memory::back::declared(copy, address, length) else {
             return;
         };

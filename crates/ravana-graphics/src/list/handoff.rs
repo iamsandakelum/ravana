@@ -269,6 +269,7 @@ impl Run {
         for side in &self.sides {
             crate::draw::clamped::budget(side.host.submitting());
         }
+        crate::memory::feed::send(host);
         let LeadIns {
             leads,
             mut lists,
