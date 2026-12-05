@@ -89,6 +89,7 @@ fn slot_of<F: Copy>(list: *mut c_void, index: usize) -> F {
 fn close_and_run(host: &Host, (list, allocator): (*mut c_void, *mut c_void)) {
     let close: Close = slot_of(list, slot::CLOSE);
     assert_eq!(unsafe { close(list) }, S_OK);
+    unsafe { crate::list::thin::settle(list) };
     let state = unsafe { Object::<List>::state(list) };
     handoff::whole(&[state], host).run(host);
     assert_eq!((release(list), release(allocator)), (0, 0));

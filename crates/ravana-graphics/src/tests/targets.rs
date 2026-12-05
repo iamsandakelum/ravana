@@ -300,6 +300,7 @@ fn title_clears_reach_the_copies() {
     unsafe { clear_target(list, at(2), &raw const shade, 0, none) };
     let close: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(list, 0x48) };
     assert_eq!(unsafe { close(list) }, S_OK);
+    unsafe { crate::list::thin::settle(list) };
     let state = unsafe { Object::<List>::state(list) };
     crate::list::handoff::whole(&[state], host).run(host);
     let (copy, _) = unsafe { copy_of(colour.expose_provenance(), Ask::Peek) }.unwrap();
@@ -368,6 +369,7 @@ fn title_barriers_move_copies() {
     assert_eq!(unsafe { resource_barrier(list, 3, barriers.as_ptr()) }, 0);
     let close: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(list, 0x48) };
     assert_eq!(unsafe { close(list) }, S_OK);
+    unsafe { crate::list::thin::settle(list) };
     let state = unsafe { Object::<List>::state(list) };
     crate::list::handoff::whole(&[state], host).run(host);
     let after: Vec<u32> = copies.iter().map(|copy| copy.state()).collect();

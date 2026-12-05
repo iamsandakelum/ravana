@@ -5,10 +5,13 @@
 //! writes a few words that the card reads when the list runs. A call given
 //! to [`write()`] keeps what it reads at the call, joins its list's [`Stream`]
 //! behind the calls before it, and a thread applies the stream in order,
-//! several lists at once, the call returning at once. A list's close and
-//! a submission of it wait until its stream is applied first; a reset or a
-//! release drops what is left of it, as it will not run. Off by default
-//! until a run has measured it.
+//! several lists at once, the call returning at once. A submission writes
+//! its own last call into each list's stream, which takes the list's PC
+//! side out once the calls before it are applied, and the submission waits
+//! in the line until every one has; on a queue off the line it waits for
+//! the streams at once. A reset or a release drops the calls written down
+//! for no submission, as they will not run. Off by default until a run has
+//! measured it.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -37,19 +40,17 @@ const MOST_THREADS: usize = 32;
 /// One call written down: what it does to its list, applied later.
 pub type Call = Box<dyn FnOnce() + Send>;
 
-/// A list's calls not applied yet, in order, whether a thread has them to
-/// apply, and whether it is inside one now.
+/// A list's calls not applied yet, in order, how many of the first belong
+/// to submitted recordings, and whether a thread has them to apply.
 #[derive(Default)]
 struct Pending {
     /// The calls not applied yet.
     calls: VecDeque<Call>,
+    /// How many of the first calls belong to submitted recordings, which
+    /// run whatever the list does after.
+    submitted: usize,
     /// Whether a thread has them to apply.
     busy: bool,
-    /// Whether a thread is inside one of them now.
-    applying: bool,
-    /// Whether the list waits for the call being applied, its stream
-    /// abandoned.
-    abandoning: bool,
 }
 
 /// A list's stream: its calls not applied yet, and the wake of those that
@@ -58,8 +59,7 @@ struct Pending {
 pub struct Stream {
     /// The calls and whether they are being applied.
     pending: Mutex<Pending>,
-    /// Woken as the stream empties, and as a call ends while the list
-    /// abandons the stream.
+    /// Woken as the stream empties.
     applied: Condvar,
 }
 
@@ -77,8 +77,23 @@ impl std::fmt::Debug for Stream {
 impl Stream {
     /// Writes `call` down behind the calls before it, for a thread to apply.
     pub fn defer(self: &Arc<Self>, call: Call) {
+        self.put(call, false);
+    }
+
+    /// As [`Stream::defer`], for the last call of a submitted recording: it
+    /// and every call before it are applied whatever the list does after.
+    pub fn defer_submitted(self: &Arc<Self>, call: Call) {
+        self.put(call, true);
+    }
+
+    /// Writes `call` down, the last call of a submitted recording when
+    /// `submitted`, and hands the stream to a thread when none has it.
+    fn put(self: &Arc<Self>, call: Call, submitted: bool) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.calls.push_back(call);
+        if submitted {
+            pending.submitted = pending.calls.len();
+        }
         if !pending.busy {
             pending.busy = true;
             drop(pending);
@@ -97,33 +112,31 @@ impl Stream {
         }
     }
 
-    /// Drops the calls not applied yet, those of a recording that will not
-    /// run, and waits for the one being applied, if any.
-    pub fn abandon(&self) {
+    /// Drops the calls not applied yet that belong to no submitted
+    /// recording, as they will not run.
+    pub fn drop_unsubmitted(&self) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.calls.clear();
-        pending.abandoning = true;
-        while pending.applying {
-            pending = self
-                .applied
-                .wait(pending)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        pending.abandoning = false;
+        let kept = pending.submitted;
+        let dropped: Vec<Call> = pending.calls.drain(kept..).collect();
+        drop(pending);
+        drop(dropped);
+    }
+
+    /// Drops the calls of no submitted recording and waits until the rest
+    /// are applied: those of a list let go of.
+    pub fn abandon(&self) {
+        self.drop_unsubmitted();
+        self.settle();
     }
 
     /// Applies the calls written down, in order, until none is left.
     fn apply(&self) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(call) = pending.calls.pop_front() {
-            pending.applying = true;
+            pending.submitted = pending.submitted.saturating_sub(1);
             drop(pending);
             call();
             pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            pending.applying = false;
-            if pending.abandoning {
-                self.applied.notify_all();
-            }
         }
         pending.busy = false;
         self.applied.notify_all();
@@ -212,15 +225,59 @@ fn workers() -> &'static Workers {
 /// `this` is a live list, alive until its stream is applied, as its
 /// release waits for that.
 pub unsafe fn write(this: *mut c_void, call: impl FnOnce(*mut c_void) + Send + 'static) {
+    unsafe { written(this, call, false) };
+}
+
+/// As [`write()`], for the last call of a submitted recording of the list
+/// at `this`: it and every call before it are applied whatever the list
+/// does after.
+///
+/// # Safety
+///
+/// As [`write()`].
+pub unsafe fn write_submitted(this: *mut c_void, call: impl FnOnce(*mut c_void) + Send + 'static) {
+    unsafe { written(this, call, true) };
+}
+
+/// [`write()`], the call the last of a submitted recording when
+/// `submitted`.
+///
+/// # Safety
+///
+/// As [`write()`].
+unsafe fn written(
+    this: *mut c_void,
+    call: impl FnOnce(*mut c_void) + Send + 'static,
+    submitted: bool,
+) {
     if !THIN.on() {
         call(this);
         return;
     }
     let at = this.expose_provenance();
     let list = unsafe { Object::<List>::state(this) };
-    list.stream().defer(Box::new(move || {
+    let call: Call = Box::new(move || {
         call(std::ptr::with_exposed_provenance_mut::<c_void>(at));
-    }));
+    });
+    if submitted {
+        list.stream().defer_submitted(call);
+    } else {
+        list.stream().defer(call);
+    }
+}
+
+/// Drops the calls of the list at `this` written down for no submitted
+/// recording, as they will not run: what a reset leaves behind.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe fn drop_unsubmitted(this: *mut c_void) {
+    if THIN.on() {
+        unsafe { Object::<List>::state(this) }
+            .stream()
+            .drop_unsubmitted();
+    }
 }
 
 /// As [`write()`], for a call that reads `given` too, a run of the title's:
