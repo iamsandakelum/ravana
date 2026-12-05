@@ -228,7 +228,10 @@ impl Worker {
 
     /// Stages `batch`, copies it on the queue as the fence's `value`, waits
     /// for it, and notes each texture filled; an upload with nothing staged
-    /// lands unfilled, and one the queue refused too.
+    /// of a copy never filled is recorded as zeros, as the reference's job
+    /// records its staging buffer whatever it read, and lands unfilled,
+    /// showing zeros rather than what its memory held before; one the
+    /// queue refused lands unfilled too.
     fn run(&self, batch: &[Job], value: u64) {
         let Some(host) = crate::host::made() else {
             land(batch);
@@ -239,9 +242,12 @@ impl Worker {
         let mut recorded = Vec::new();
         if opened {
             for (upload, _, _) in batch {
-                if let Some(staged) = copies::staged(host, upload) {
+                let staged = copies::staged(host, upload)
+                    .map(|staged| (staged, true))
+                    .or_else(|| copies::staged_zeros(host, upload).map(|staged| (staged, false)));
+                if let Some((staged, filled)) = staged {
                     let (buffer, held) = copies::record_ahead(&self.list, &upload.copy, staged);
-                    recorded.push((Arc::clone(&upload.copy), buffer, held));
+                    recorded.push((Arc::clone(&upload.copy), buffer, held, filled));
                 }
             }
         }
@@ -256,8 +262,8 @@ impl Worker {
         if ran {
             let _ = unsafe { WaitForSingleObject(self.event.0, INFINITE) };
         }
-        for (copy, buffer, held) in recorded {
-            if ran {
+        for (copy, buffer, held, filled) in recorded {
+            if ran && filled {
                 copies::note_ahead(&copy, held);
             }
             factory::give_back(buffer);
