@@ -201,63 +201,6 @@ impl<W: LineWork> State<W> {
             self.entries.insert(index + offset, entry);
         }
     }
-
-    /// Takes along into `work`, the submission of `queue` being done, the
-    /// entries of that queue below `limit` that follow it, one by one, until
-    /// one is given back; a translation that is done is turned into its
-    /// parts first, and one that is not stops the taking. The highest of
-    /// `mark` and the marks taken, and the submissions taken along.
-    fn join(&mut self, queue: usize, limit: u64, work: &mut W, mut mark: u64) -> (u64, usize) {
-        let mut submissions = 0;
-        while let Some(next) = self
-            .entries
-            .iter()
-            .position(|entry| entry.queue == queue && entry.number < limit)
-        {
-            let Some(entry) = self.entries.remove(next) else {
-                break;
-            };
-            if entry.work.is_placeholder() {
-                let done = entry
-                    .work
-                    .condition()
-                    .is_some_and(|condition| W::is_met(&condition));
-                if !done {
-                    self.entries.insert(next, entry);
-                    break;
-                }
-                self.expand_at(next, entry);
-                continue;
-            }
-            let Entry {
-                number,
-                work: taken,
-                mark: taken_mark,
-                ..
-            } = entry;
-            let raises = taken.condition().is_some() && taken.raises();
-            match work.take_along(taken) {
-                Ok(took_submission) => {
-                    mark = mark.max(taken_mark);
-                    submissions += usize::from(took_submission);
-                    if raises {
-                        self.raise(queue, W::mark_later());
-                    }
-                }
-                Err(back) => {
-                    let entry = Entry {
-                        number,
-                        queue,
-                        work: back,
-                        mark: taken_mark,
-                    };
-                    self.entries.insert(next, entry);
-                    break;
-                }
-            }
-        }
-        (mark, submissions)
-    }
 }
 
 /// The line, its lock and the two conditions threads wait on.
@@ -364,6 +307,76 @@ impl<W: LineWork> SubmitLine<W> {
         if !state.entries.is_empty() {
             self.ask(state);
         }
+    }
+
+    /// Takes along into `work`, the submission of `queue` being done, the
+    /// entries of that queue below `limit` that follow it, one by one, until
+    /// one is given back: each taken out under the lock `state` and offered
+    /// to `work` with it let go, so the title's threads may put work
+    /// meanwhile, and put back where it was when it is given back, as only
+    /// this thread takes entries out; a translation that is done is turned
+    /// into its parts first, and one that is not stops the taking. The lock
+    /// again, the highest of `mark` and the marks taken, and the submissions
+    /// taken along.
+    fn join<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State<W>>,
+        (queue, limit): (usize, u64),
+        work: &mut W,
+        mut mark: u64,
+    ) -> (MutexGuard<'a, State<W>>, u64, usize) {
+        let mut submissions = 0;
+        while let Some(next) = state
+            .entries
+            .iter()
+            .position(|entry| entry.queue == queue && entry.number < limit)
+        {
+            let Some(entry) = state.entries.remove(next) else {
+                break;
+            };
+            if entry.work.is_placeholder() {
+                let done = entry
+                    .work
+                    .condition()
+                    .is_some_and(|condition| W::is_met(&condition));
+                if !done {
+                    state.entries.insert(next, entry);
+                    break;
+                }
+                state.expand_at(next, entry);
+                continue;
+            }
+            let Entry {
+                number,
+                work: taken,
+                mark: taken_mark,
+                ..
+            } = entry;
+            let raises = taken.condition().is_some() && taken.raises();
+            drop(state);
+            let outcome = work.take_along(taken);
+            state = self.lock();
+            match outcome {
+                Ok(took_submission) => {
+                    mark = mark.max(taken_mark);
+                    submissions += usize::from(took_submission);
+                    if raises {
+                        state.raise(queue, W::mark_later());
+                    }
+                }
+                Err(back) => {
+                    let entry = Entry {
+                        number,
+                        queue,
+                        work: back,
+                        mark: taken_mark,
+                    };
+                    state.entries.insert(next, entry);
+                    break;
+                }
+            }
+        }
+        (state, mark, submissions)
     }
 
     /// Waits until everything in the line that is free to run has been
@@ -521,10 +534,10 @@ impl<W: LineWork> SubmitLine<W> {
         if work.condition().is_some() && work.raises() {
             state.raise(queue, W::mark_later());
         }
-        let (mark, joined) = if work.is_submission() && !forced {
-            state.join(queue, limit, &mut work, mark)
+        let (state, mark, joined) = if work.is_submission() && !forced {
+            self.join(state, (queue, limit), &mut work, mark)
         } else {
-            (mark, 0)
+            (state, mark, 0)
         };
         let submissions = usize::from(work.is_submission()) + joined;
         let floor = state.floor(queue);
