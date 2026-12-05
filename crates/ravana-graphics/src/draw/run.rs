@@ -61,6 +61,7 @@ use crate::memory::address::{self, Ready, ReadyInputs};
 use crate::memory::copy::read_title;
 use crate::memory::table;
 use crate::object::Object;
+use crate::output::capture::views;
 use crate::pipeline::Pipeline;
 use crate::pipeline::build_queue;
 use crate::pipeline::builder;
@@ -405,6 +406,7 @@ impl Heaps for CardHeaps<'_> {
             }
             readable(self.host, self.list, heap, slot, stores);
             heap_pass::table_slot(heap, slot, true);
+            unsafe { views::slot(self.list.number(), address) };
             return;
         }
     }
@@ -457,6 +459,11 @@ impl Heaps for CardHeaps<'_> {
             };
             if table.reads(number) && !constant() {
                 readable(self.host, self.list, heap, slot, table.stores);
+            }
+            if table.reads(number)
+                && let Some(handle) = heap.handle(slot)
+            {
+                unsafe { views::slot(self.list.number(), handle) };
             }
         }
         first.checked_mul(DESCRIPTOR_BYTES)
@@ -546,6 +553,7 @@ fn bind_call(
         compute,
         direct: root::direct(),
     };
+    views::roots(pc.number(), inputs.roots);
     if !compute {
         let mut ahead = Ahead {
             host,

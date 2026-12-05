@@ -15,6 +15,7 @@ mod pixels;
 pub mod targets;
 #[cfg(test)]
 mod tests;
+pub mod views;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};

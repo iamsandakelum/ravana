@@ -34,12 +34,29 @@ const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
 /// The most textures one kept frame keeps.
 const MOST: usize = 512;
 
-/// The most lines of the order of calls and first writes a kept frame keeps.
-const MOST_OPS: usize = 40_000;
+/// The most lines of the order of calls, first writes and views read a
+/// kept frame keeps.
+const MOST_OPS: usize = 250_000;
 
-/// The order of calls and first writes of kept frames not presented yet:
-/// the frame and the line.
-static OPS: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+/// The order of calls, first writes and views read of kept frames not
+/// presented yet.
+static OPS: Mutex<Ops> = Mutex::new(Ops {
+    lines: Vec::new(),
+    frame: 0,
+    count: 0,
+});
+
+/// The lines of kept frames not presented yet, each with its frame, and
+/// how many the newest frame given one has.
+#[derive(Debug)]
+struct Ops {
+    /// The lines, each with its frame.
+    lines: Vec<(u64, String)>,
+    /// The newest frame given a line.
+    frame: u64,
+    /// The lines it has.
+    count: usize,
+}
 
 /// A texture a kept frame wrote: the frame, the copy, the state it was
 /// first wanted in and the number of the list that first wanted it so.
@@ -50,7 +67,7 @@ static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 
 /// Whether textures a list wants are noted for the frame being built:
 /// the switch is on and `RAVANA_CAPTURE` keeps that frame.
-fn noting(frame: u64) -> bool {
+pub(super) fn noting(frame: u64) -> bool {
     TARGETS.on() && super::wanted(frame)
 }
 
@@ -86,10 +103,22 @@ pub fn note(copy: &Arc<PcTexture>, state: u32, list: u64) {
 
 /// Adds `line` to the order of calls and first writes of `frame`, within
 /// the most a frame keeps.
-fn add_op(frame: u64, line: String) {
+pub(super) fn add_op(frame: u64, line: String) {
     let mut ops = OPS.lock().unwrap_or_else(PoisonError::into_inner);
-    if ops.iter().filter(|(at, _)| *at == frame).count() < MOST_OPS {
-        ops.push((frame, line));
+    let count = match frame.cmp(&ops.frame) {
+        std::cmp::Ordering::Equal => ops.count,
+        std::cmp::Ordering::Greater => {
+            ops.frame = frame;
+            ops.count = 0;
+            0
+        }
+        std::cmp::Ordering::Less => ops.lines.iter().filter(|(at, _)| *at == frame).count(),
+    };
+    if count < MOST_OPS {
+        ops.lines.push((frame, line));
+        if frame == ops.frame {
+            ops.count += 1;
+        }
     }
 }
 
@@ -109,8 +138,8 @@ pub fn op(list: u64, what: impl FnOnce() -> String) {
 fn write_ops(number: u64) {
     let lines: Vec<String> = {
         let mut ops = OPS.lock().unwrap_or_else(PoisonError::into_inner);
-        let (now, later): (Vec<_>, Vec<_>) = ops.drain(..).partition(|(at, _)| *at <= number);
-        *ops = later;
+        let (now, later): (Vec<_>, Vec<_>) = ops.lines.drain(..).partition(|(at, _)| *at <= number);
+        ops.lines = later;
         now.into_iter()
             .filter(|(at, _)| *at == number)
             .map(|(_, line)| line)
