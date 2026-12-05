@@ -113,17 +113,94 @@ impl Run {
     /// A signal or event the card refuses is logged and the submission goes
     /// on, as nothing waits for it then.
     pub fn run(self, host: &Host) {
+        self.run_parts(host, &[]);
+    }
+
+    /// Runs the lists as [`Run::run`] does, submissions prepared together
+    /// as one, spec 03's joined parts: another begins at each place of
+    /// `order` in `parts`, and each part's lists go to the queue in a call
+    /// of their own, in order; the round waited for is the one the line's
+    /// mark for them names, the highest of the parts'.
+    pub fn run_parts(self, host: &Host, parts: &[usize]) {
         let mark = MARK.with(|mark| mark.replace(0));
         let early =
             crate::descriptor::aside::after(mark).or_else(crate::descriptor::aside::ask_early);
         if INSIDE.with(Cell::get) {
-            self.run_in_turn(host, early);
+            self.run_in_turn(host, early, parts);
             return;
         }
         let _turn = SUBMITTING.lock().unwrap_or_else(PoisonError::into_inner);
         INSIDE.with(|inside| inside.set(true));
-        self.run_in_turn(host, early);
+        self.run_in_turn(host, early, parts);
         INSIDE.with(|inside| inside.set(false));
+    }
+
+    /// Joins `more`, the next submission of the same queue, behind its
+    /// lists, to be prepared with them as one: where in `order` it begins.
+    pub fn join(&mut self, more: Self) -> usize {
+        let begins = self.order.len();
+        let offset = self.sides.len();
+        self.order
+            .extend(more.order.into_iter().map(|index| index + offset));
+        self.sides.extend(more.sides);
+        begins
+    }
+
+    /// Whether `next`, the following submission of the same queue, may be
+    /// prepared together with this one, spec 03's joined parts: it does no
+    /// title copy on the processor, and nothing it reaches in title memory
+    /// at submission is written by this one's shaders or by the values
+    /// written behind its lists, which come only once those have run.
+    pub fn joins(&self, next: &Self) -> bool {
+        let copies = next.sides.iter().any(|side| {
+            side.host
+                .steps()
+                .iter()
+                .any(|step| matches!(step, Step::Copy { .. }))
+        });
+        if copies {
+            return false;
+        }
+        let mut written: Vec<(u64, u64)> = Vec::new();
+        for side in &self.sides {
+            written.extend(written_by(&side.host));
+            written.extend(side.host.deferred().iter().map(|write| {
+                let from = u64::try_from(write.address).unwrap_or(u64::MAX);
+                (
+                    from,
+                    from.saturating_add(u64::try_from(write.bytes).unwrap_or(0)),
+                )
+            }));
+        }
+        let written = crate::memory::pieces::join_ranges(&written);
+        !next.reach().iter().any(|&(_, (from, to))| {
+            let at = written.partition_point(|&(_, end)| end <= from);
+            from < to && written.get(at).is_some_and(|&(start, _)| start < to)
+        })
+    }
+
+    /// Whether `wait`, standing between this run and the work behind it,
+    /// is met once this run's lists have run: the last value they write
+    /// over its place decides; not when their shaders may write the place;
+    /// else as memory, or the flights in the air once landed, meet it.
+    pub fn meets_behind(&self, wait: &ValueWait) -> bool {
+        let width = if wait.wide { 8 } else { 4 };
+        let place = (wait.address, wait.address.saturating_add(width));
+        let shaders = self
+            .sides
+            .iter()
+            .flat_map(|side| written_by(&side.host))
+            .any(|(from, to)| from < place.1 && place.0 < to);
+        if shaders {
+            return false;
+        }
+        let values: Vec<super::host::Deferred> = self
+            .order
+            .iter()
+            .filter_map(|&index| self.sides.get(index))
+            .flat_map(|side| side.host.deferred().iter().copied())
+            .collect();
+        wait.left_by(&values).unwrap_or_else(|| wait.met_or_ahead())
     }
 
     /// Whether a list's own copies of title memory wrote the memory of a
@@ -143,8 +220,9 @@ impl Run {
 
     /// Runs the lists as [`Run::run`] says, the turn of submissions held,
     /// with the round `early` asked as the submission came, each part of
-    /// its preparing counted.
-    fn run_in_turn(mut self, host: &Host, early: Option<Ticket>) {
+    /// its preparing counted, a part of submissions prepared together
+    /// beginning at each place of `order` in `parts`.
+    fn run_in_turn(mut self, host: &Host, early: Option<Ticket>, parts: &[usize]) {
         let started = Instant::now();
         let flying = super::flights::on();
         let begun = flying
@@ -191,16 +269,21 @@ impl Run {
         }
         let mut leads = Vec::new();
         let mut lists = Vec::new();
+        let mut cuts = Vec::new();
         let mut firsts = Vec::new();
         costs::timed(Part::LeadIns, || {
-            let running: Vec<&HostList> = self
+            let placed: Vec<(usize, &HostList)> = self
                 .order
                 .iter()
-                .filter_map(|&index| self.sides.get(index))
-                .map(|side| &side.host)
+                .enumerate()
+                .filter_map(|(position, &index)| Some((position, &self.sides.get(index)?.host)))
                 .collect();
+            let running: Vec<&HostList> = placed.iter().map(|&(_, side)| side).collect();
             let staged = stage_once(host, copies::carried(), &running);
-            for (side, staged) in running.iter().zip(staged) {
+            for (&(position, side), staged) in placed.iter().zip(staged) {
+                if parts.contains(&position) {
+                    cuts.push(lists.len());
+                }
                 if let Some(lead) = lead_in(host, side, staged, &mut firsts) {
                     lists.push(lead.command_list());
                     leads.push(lead);
@@ -230,7 +313,7 @@ impl Run {
             steps,
         };
         let running = Instant::now();
-        queue_stamped(host, &mut lists, &mut landing);
+        queue_stamped(host, &mut lists, &cuts, &mut landing);
         if flying {
             landing.fly(host);
             return;
@@ -514,13 +597,30 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// Puts a submission's `lists` on `host`'s queue and then the compare of
 /// `landing`, with the card clock's pair in front of the lists and behind the
 /// compare when `RAVANA_CARD_STAMPS` asks for it, the card kept awake from
-/// then on.
-fn queue_stamped(host: &Host, lists: &mut Vec<Option<ID3D12CommandList>>, landing: &mut Landing) {
+/// then on: the lists from each place in `cuts` on, where a part of
+/// submissions prepared together begins, go in a call of their own.
+fn queue_stamped(
+    host: &Host,
+    lists: &mut Vec<Option<ID3D12CommandList>>,
+    cuts: &[usize],
+    landing: &mut Landing,
+) {
     let stamps = crate::output::card_clock::pair(host);
     if let Some([front, _]) = &stamps {
         lists.insert(0, Some(front.clone()));
     }
-    host.queue_lists(lists);
+    let shift = usize::from(stamps.is_some());
+    let mut from = 0;
+    for &cut in cuts {
+        let at = (cut + shift).min(lists.len());
+        if at > from {
+            host.queue_lists(&lists[from..at]);
+            from = at;
+        }
+    }
+    if from < lists.len() {
+        host.queue_lists(&lists[from..]);
+    }
     crate::output::keepalive::submitted();
     landing.queue_compare(host);
     if let Some([_, back]) = stamps {

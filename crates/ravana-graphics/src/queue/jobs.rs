@@ -19,9 +19,15 @@
 //! are in the line and it still has something it can do, at a present
 //! until no more than `RAVANA_SUBMIT_FRAMES` presents (1) are in it, and
 //! before they block on a fence, until everything free in it has been
-//! done. The line runs while `RAVANA_SUBMIT_LINE` is not 0 and waits are
-//! honoured and cut at; otherwise the title's threads run their work,
-//! holding it behind waits queue by queue.
+//! done. While flights are on, a submission takes along what follows it of
+//! its queue, spec 03's joined parts: waits its lists or memory meet,
+//! fence waits met already or by a signal taken along, signals, set once
+//! it has run, and submissions that read nothing it writes, up to
+//! `RAVANA_JOIN_PARTS` submissions (8) and `RAVANA_JOIN_LISTS` lists (48),
+//! prepared as one and each still sent in a call of its own. The line
+//! runs while `RAVANA_SUBMIT_LINE` is not 0 and waits are honoured and cut
+//! at; otherwise the title's threads run their work, holding it behind
+//! waits queue by queue.
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -61,6 +67,21 @@ static FRAMES: Number = Number::new("RAVANA_SUBMIT_FRAMES");
 /// [`FRAMES`] when unset: the present before was shown, this one may not
 /// be.
 const FRAMES_DEFAULT: usize = 1;
+
+/// How many of one queue's submissions, with the waits and signals between
+/// them, are prepared as one while flights are on, spec 03's joined parts:
+/// `RAVANA_JOIN_PARTS`, 8 unless set, 1 none.
+static JOIN_PARTS: Number = Number::new("RAVANA_JOIN_PARTS");
+
+/// [`JOIN_PARTS`] when unset.
+const JOIN_PARTS_DEFAULT: usize = 8;
+
+/// The most lists submissions prepared as one hold: `RAVANA_JOIN_LISTS`,
+/// 48 unless set.
+static JOIN_LISTS: Number = Number::new("RAVANA_JOIN_LISTS");
+
+/// [`JOIN_LISTS`] when unset.
+const JOIN_LISTS_DEFAULT: usize = 48;
 
 /// Which of Ravana's threads keep to the fast cores of a processor that
 /// mixes core kinds: `RAVANA_FAST_CORES`.
@@ -121,10 +142,15 @@ enum Count {
     Drains,
     /// Waits passed by force at presents.
     Passed,
+    /// Submissions prepared together with the one before them.
+    Joined,
+    /// Submissions others were prepared together with, the first of each
+    /// group.
+    Groups,
 }
 
 /// The kinds counted.
-const COUNTS: usize = 10;
+const COUNTS: usize = 12;
 
 /// What the line counted since its last line, in the order of [`Count`].
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
@@ -160,6 +186,17 @@ enum Work {
     },
     /// PC lists to run in order.
     Run(Run),
+    /// Submissions of one queue prepared as one, spec 03's joined parts:
+    /// their lists, where in their order each part after the first begins,
+    /// and the signals taken along, set once they have run.
+    Joined {
+        /// The lists.
+        run: Run,
+        /// Where each part after the first begins.
+        parts: Vec<usize>,
+        /// The signals taken along.
+        signals: Vec<(FenceHold, u64)>,
+    },
     /// A signal of a fence to a value.
     Signal {
         /// The fence.
@@ -209,12 +246,66 @@ impl Work {
                 Some(last.map_or(*put, |last| last.max(*put)))
             }
             Self::Run(_)
+            | Self::Joined { .. }
             | Self::Signal { .. }
             | Self::Map(_)
             | Self::Present(_)
             | Self::Lists { .. } => None,
         }
     }
+
+    /// Whether `next`, the following work of the same queue, may be taken
+    /// along into this submission, spec 03's joined parts, at most `most`
+    /// parts and `most_lists` lists: a memory wait this one's lists meet
+    /// once they have run, or memory and flights meet already; a fence
+    /// wait met already or by a signal taken along; a signal; a submission
+    /// this one may be prepared with. Nothing for anything else.
+    fn takes(&self, next: &Self, (most, most_lists): (usize, usize)) -> bool {
+        let (run, parts, signals): (&Run, usize, &[(FenceHold, u64)]) = match self {
+            Self::Run(run) => (run, 0, &[]),
+            Self::Joined {
+                run,
+                parts,
+                signals,
+            } => (run, parts.len(), signals),
+            _ => return false,
+        };
+        match next {
+            Self::Memory { wait, .. } => run.meets_behind(wait),
+            Self::Fence { fence, value, .. } => {
+                fence.value() >= *value
+                    || signals
+                        .iter()
+                        .any(|(held, to)| held.at() == fence.at() && to >= value)
+            }
+            Self::Signal { .. } => true,
+            Self::Run(more) => {
+                parts + 1 < most
+                    && run.order.len() + more.order.len() <= most_lists
+                    && run.joins(more)
+            }
+            Self::Joined { .. } | Self::Map(_) | Self::Present(_) | Self::Lists { .. } => false,
+        }
+    }
+}
+
+/// How many of one queue's submissions are prepared as one at most, and
+/// the most lists they hold: none joined unless flights are on.
+fn joins() -> (usize, usize) {
+    if !crate::list::flights::on() {
+        return (1, 1);
+    }
+    let read = |number: &Number, unset: usize| {
+        number
+            .get()
+            .and_then(|asked| usize::try_from(asked).ok())
+            .unwrap_or(unset)
+            .max(1)
+    };
+    (
+        read(&JOIN_PARTS, JOIN_PARTS_DEFAULT),
+        read(&JOIN_LISTS, JOIN_LISTS_DEFAULT),
+    )
 }
 
 /// The jobs of a submission to the queue at `queue` made of `run`, the
@@ -249,7 +340,11 @@ impl LineWork for LineJob {
             Work::Fence { fence, value, .. } => Some(Stand::Fence(fence.clone(), *value)),
             Work::Memory { wait, .. } => Some(Stand::Memory(*wait)),
             Work::Lists { gathering, .. } => Some(Stand::Lists(Arc::clone(&gathering.gathered))),
-            Work::Run(_) | Work::Signal { .. } | Work::Map(_) | Work::Present(_) => None,
+            Work::Run(_)
+            | Work::Joined { .. }
+            | Work::Signal { .. }
+            | Work::Map(_)
+            | Work::Present(_) => None,
         }
     }
 
@@ -266,7 +361,52 @@ impl LineWork for LineJob {
     }
 
     fn is_submission(&self) -> bool {
-        matches!(self.work, Work::Run(_) | Work::Lists { .. })
+        matches!(
+            self.work,
+            Work::Run(_) | Work::Joined { .. } | Work::Lists { .. }
+        )
+    }
+
+    fn take_along(&mut self, next: Self) -> Result<bool, Self> {
+        let most = joins();
+        if most.0 < 2 || next.queue != self.queue || !self.work.takes(&next.work, most) {
+            return Err(next);
+        }
+        if matches!(self.work, Work::Run(_)) {
+            let placeholder = Work::Joined {
+                run: Run::default(),
+                parts: Vec::new(),
+                signals: Vec::new(),
+            };
+            if let Work::Run(run) = std::mem::replace(&mut self.work, placeholder) {
+                self.work = Work::Joined {
+                    run,
+                    parts: Vec::new(),
+                    signals: Vec::new(),
+                };
+            }
+        }
+        let Work::Joined {
+            run,
+            parts,
+            signals,
+        } = &mut self.work
+        else {
+            return Err(next);
+        };
+        match next.work {
+            Work::Run(more) => {
+                parts.push(run.join(more));
+                tally(Count::Joined, 1);
+                Ok(true)
+            }
+            Work::Signal { fence, value } => {
+                signals.push((fence, value));
+                Ok(false)
+            }
+            Work::Fence { .. } | Work::Memory { .. } => Ok(false),
+            work => Err(Self::new(next.queue, work)),
+        }
     }
 
     fn is_placeholder(&self) -> bool {
@@ -333,6 +473,23 @@ impl LineWork for LineJob {
                     run.run(host);
                 }
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
+            }
+            Work::Joined {
+                run,
+                parts,
+                signals,
+            } => {
+                if let Some(host) = crate::host::made() {
+                    run.run_parts(host, &parts);
+                }
+                if !parts.is_empty() {
+                    tally(Count::Groups, 1);
+                }
+                let joined = u64::try_from(parts.len()).unwrap_or(u64::MAX);
+                UNDONE.fetch_sub(joined.saturating_add(1), Ordering::AcqRel);
+                for (held, value) in signals {
+                    unsafe { fence::set(held.at(), value) };
+                }
             }
             Work::Signal { fence: held, value } => unsafe { fence::set(held.at(), value) },
             Work::Map(mapping) => mapping.map(),
@@ -413,6 +570,7 @@ fn passed_by_force(work: &Work) {
             tracing::warn!(target: "d3d12", forced, address = format_args!("{:#x}", wait.address), wanted = wait.reference, "the line passed a queue's wait at a present: memory never held the value");
         }
         Work::Run(_)
+        | Work::Joined { .. }
         | Work::Signal { .. }
         | Work::Map(_)
         | Work::Present(_)
@@ -699,7 +857,9 @@ pub(crate) fn drain() {
 /// submissions and presents put in, the line's depth at each put on
 /// average and at its most, the time its thread worked, the time the
 /// title's threads waited for room, at presents and in drains, the
-/// drains, and the waits passed at presents; nothing when nothing went.
+/// drains, the waits passed at presents, and the submissions prepared
+/// alone, those others were joined to and those joined to them; nothing
+/// when nothing went.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -728,6 +888,18 @@ fn speak(frames: u64, _long: bool) {
         drains_ms = format_args!("{:.1}", ms(Count::Draining)),
         drains = format_args!("{:.1}", per(Count::Drains)),
         passed = format_args!("{:.2}", per(Count::Passed)),
+        alone = format_args!(
+            "{:.1}",
+            of(Count::Submissions)
+                .saturating_sub(of(Count::Joined))
+                .saturating_sub(of(Count::Groups)) as f64
+                / frames
+        ),
+        groups = format_args!("{:.1}", per(Count::Groups)),
+        joined = format_args!("{:.1}", per(Count::Joined)),
         "the submission line, a frame"
     );
 }
+
+#[cfg(test)]
+mod tests;
