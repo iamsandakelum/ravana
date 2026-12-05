@@ -413,6 +413,42 @@ pub fn map_view(section: HANDLE, address: usize, offset: u64, size: usize) -> Sy
     Ok(())
 }
 
+/// Maps `size` bytes of `section` from byte `offset` read-write anywhere
+/// within `placement`. Returns the view's start address.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the view.
+pub fn map_read_write(
+    section: HANDLE,
+    offset: u64,
+    size: usize,
+    placement: Placement,
+) -> SysResult<usize> {
+    let process = unsafe { GetCurrentProcess() };
+    let mut requirements = requirements(placement);
+    let mut parameters = [address_parameter(&mut requirements)];
+    let view = unsafe {
+        MapViewOfFile3(
+            section,
+            Some(process),
+            None,
+            offset,
+            size,
+            VIRTUAL_ALLOCATION_TYPE(0),
+            windows::Win32::System::Memory::PAGE_READWRITE.0,
+            Some(&mut parameters),
+        )
+    };
+    if view.Value.is_null() {
+        return Err(SysError::new(
+            "MapViewOfFile3",
+            windows::core::Error::from_thread(),
+        ));
+    }
+    Ok(view.Value as usize)
+}
+
 /// Maps all of the read-only file mapping `mapping` anywhere within
 /// `placement`. Returns the view's start address.
 ///
