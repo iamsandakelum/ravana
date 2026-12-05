@@ -28,6 +28,12 @@ pub fn never_drain_here() {
     NEVER_DRAIN.set(true);
 }
 
+/// Whether the calling thread may wait for the line: not the line's own
+/// thread, nor one the line waits for.
+pub fn drains_here() -> bool {
+    !NEVER_DRAIN.get()
+}
+
 /// What the line needs of the work it holds.
 pub trait LineWork: Send + Sized {
     /// What a job may stand at: a fence and a value, a memory wait, or

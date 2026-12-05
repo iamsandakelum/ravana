@@ -1,19 +1,24 @@
-//! The D3D12 pipeline library, spec 09 3.15 in the form of decision 20:
-//! host pipelines whose making took at least 100 ms
-//! (`RAVANA_LIBRARY_KEEP_MS`) are kept across runs, up to 512 MiB
-//! (`RAVANA_LIBRARY_MIB`), so a later run loads them at once where the
-//! driver's own cache let them go. The library lives as numbered files in
-//! the cache's `host-pipelines` folder: the newest is loaded through a
+//! The D3D12 pipeline library, spec 09 3.15: every host pipeline a run
+//! makes through it is kept across runs, so a later run loads it at once
+//! instead of asking the driver again. The library lives as numbered files
+//! in the cache's `pipelines` folder: the newest is loaded through a
 //! read-only mapping the library holds for its life, and a save writes the
 //! next number, so a file a run maps is never replaced under it; older
 //! files go at the next start, and a folder kept for another translator
 //! fingerprint is cleared. A pipeline is named by a hash of its kind, root
 //! signature, programs and state. Loads of one name never overlap, as the
 //! library does not order them itself; stores share a lock a save takes
-//! alone, so the size a save asks for is the size it writes. A thread
-//! making a pipeline whose root signature holds static samplers does not
-//! use the library, as the card's table of static samplers follows the
-//! order each process makes them in.
+//! alone, so the size a save asks for is the size it writes. A save writes
+//! only when pipelines were added: when the build queue drains, at most
+//! every 20 s, or every 10 minutes while the PC is short of memory, as the
+//! serialized library passes through it; from a worker while pipelines are
+//! still queued, at most every 3 minutes (`RAVANA_LIBRARY_SAVE_BUSY_S`), as
+//! a save holds every store up while it writes, and a burst of new
+//! pipelines is when stores come thickest; and at the run's end whatever
+//! the time. A thread making a pipeline
+//! whose root signature holds static samplers does not use the library, as
+//! the card's table of static samplers follows the order each process makes
+//! them in, and the driver's own cache keeps those.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -32,24 +37,35 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR};
 
-/// The least time a making must take for its pipeline to be kept, in
-/// milliseconds.
-static KEEP_MS: Number = Number::new("RAVANA_LIBRARY_KEEP_MS");
-
-/// The most the library may grow to, in mebibytes.
-static MOST_MIB: Number = Number::new("RAVANA_LIBRARY_MIB");
+/// The seconds between saves from workers while pipelines are still
+/// queued.
+static SAVE_BUSY_S: Number = Number::new("RAVANA_LIBRARY_SAVE_BUSY_S");
 
 /// Whether this process leaves the library alone, as a warm child does.
 static OFF: AtomicBool = AtomicBool::new(false);
 
-/// The least time kept by default.
-const KEEP: Duration = Duration::from_millis(100);
+/// The run's library, once opened.
+static SHARED: OnceLock<Option<Library>> = OnceLock::new();
 
-/// The most bytes by default.
-const MOST: u64 = 512 << 20;
+/// The shortest time between two saves but the last, with memory to
+/// spare.
+const SAVE_EVERY: Duration = Duration::from_secs(20);
 
-/// The shortest time between two saves but the last.
-const SAVE_EVERY: Duration = Duration::from_secs(60);
+/// The shortest time between two saves but the last while the PC is short
+/// of memory.
+const SAVE_EVERY_SHORT: Duration = Duration::from_secs(600);
+
+/// The time between saves from workers while pipelines are still queued,
+/// by default.
+const SAVE_BUSY: Duration = Duration::from_secs(180);
+
+/// Free physical memory and free commit, in bytes, at or under either of
+/// which the PC turns short of memory.
+const SHORT_UNDER: (u64, u64) = (3 << 30, 4 << 30);
+
+/// Free physical memory and free commit, in bytes, both of which the PC
+/// must reach again to be no longer short of memory.
+const SHORT_UNTIL: (u64, u64) = (5 << 30, 6 << 30);
 
 /// The folder of the library's files, under the cache.
 pub const FOLDER: &str = "pipelines";
@@ -83,11 +99,49 @@ thread_local! {
     static SAMPLERS_MARK: Cell<bool> = const { Cell::new(false) };
 }
 
+/// A clock that lets a step through at most once an interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gate {
+    /// When it last let the step through or started, none before.
+    last: Option<Instant>,
+}
+
+impl Gate {
+    /// Whether the step goes ahead at `now`, at least `interval` after the
+    /// last that did, the clock then set to `now`; the first ask goes ahead
+    /// when `first_goes`, else it only starts the clock.
+    pub fn pass(&mut self, now: Instant, interval: Duration, first_goes: bool) -> bool {
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) < interval => false,
+            Some(_) => {
+                self.last = Some(now);
+                true
+            }
+            None => {
+                self.last = Some(now);
+                first_goes
+            }
+        }
+    }
+}
+
+/// Whether the PC is short of memory with `free_ram` bytes of physical
+/// memory and `free_commit` bytes of commit free, when it was at the last
+/// look, `was_short`: it turns short at or under 3 GiB or 4 GiB of them,
+/// and stays so until it has 5 GiB and 6 GiB again.
+pub const fn short_of_memory(was_short: bool, free_ram: u64, free_commit: u64) -> bool {
+    if was_short {
+        free_ram < SHORT_UNTIL.0 || free_commit < SHORT_UNTIL.1
+    } else {
+        free_ram <= SHORT_UNDER.0 || free_commit <= SHORT_UNDER.1
+    }
+}
+
 /// What the run's saves did.
 #[derive(Debug)]
 struct Saved {
-    /// When a save last ran, none before the first.
-    at: Option<Instant>,
+    /// The interval between saves but the last.
+    gate: Gate,
     /// Pipelines added when it last saved.
     added: u64,
     /// The newest file's number.
@@ -118,16 +172,17 @@ pub struct Library {
     _blob: Option<MappedFile>,
     /// The folder of its files.
     folder: PathBuf,
-    /// The least making time kept.
-    keep: Duration,
-    /// The most bytes it may grow to.
-    most: u64,
     /// Taken shared by stores, alone by a save.
     stores: RwLock<()>,
     /// One of which each load holds, chosen by the name.
     loads: [Mutex<()>; LOAD_LOCKS],
     /// What the saves did.
     saved: Mutex<Saved>,
+    /// The interval between saves from workers while pipelines are still
+    /// queued.
+    busy: Mutex<Gate>,
+    /// Whether the PC was short of memory at the last look.
+    short: AtomicBool,
     /// Pipelines loaded.
     loaded: AtomicU64,
     /// Pipelines made.
@@ -268,16 +323,9 @@ impl Library {
     /// The library of `device` kept in `folder` for translations of
     /// `fingerprint`: the newest numbered file's, or an empty one where
     /// there is none or the driver refuses it, as made by another card or
-    /// driver. Pipelines whose making took `keep` or longer are kept up to
-    /// `most` bytes. None when the folder cannot be readied or the driver
-    /// makes no library.
-    pub fn open(
-        device: &ID3D12Device,
-        folder: &Path,
-        fingerprint: &str,
-        keep: Duration,
-        most: u64,
-    ) -> Option<Self> {
+    /// driver. None when the folder cannot be readied or the driver makes
+    /// no library.
+    pub fn open(device: &ID3D12Device, folder: &Path, fingerprint: &str) -> Option<Self> {
         let device: ID3D12Device1 = device.cast().ok()?;
         if let Err(error) = tidy(folder, fingerprint) {
             tracing::warn!(target: "pipelines", %error, "the pipeline library's folder cannot be readied: pipelines are not kept");
@@ -307,16 +355,16 @@ impl Library {
             driver,
             _blob: blob,
             folder: folder.to_path_buf(),
-            keep,
-            most,
             stores: RwLock::new(()),
             loads: std::array::from_fn(|_| Mutex::new(())),
             saved: Mutex::new(Saved {
-                at: None,
+                gate: Gate::default(),
                 added: 0,
                 number,
                 ours: None,
             }),
+            busy: Mutex::new(Gate::default()),
+            short: AtomicBool::new(false),
             loaded: AtomicU64::new(0),
             made: AtomicU64::new(0),
             added: AtomicU64::new(0),
@@ -343,9 +391,8 @@ impl Library {
     }
 
     /// The pipeline `name` of the stream `stream` on `device`: loaded from
-    /// the library, else made, then kept when its making took long enough
-    /// and the library has room; made at once when this thread is marked
-    /// as making one with static samplers.
+    /// the library, else made and kept in it; made at once when this
+    /// thread is marked as making one with static samplers.
     ///
     /// # Errors
     ///
@@ -372,41 +419,74 @@ impl Library {
             self.loaded.fetch_add(1, Ordering::Relaxed);
             return Ok(pipeline);
         }
-        let started = Instant::now();
         let made: ID3D12PipelineState = unsafe { device.CreatePipelineState(stream) }?;
         self.made.fetch_add(1, Ordering::Relaxed);
-        self.keep_made(&wide, &made, started.elapsed());
+        self.keep(&wide, &made);
         Ok(made)
     }
 
-    /// Keeps `pipeline` as `name` when its making took `took`, long enough
-    /// to keep, and the library has room; a refused store is let be.
-    fn keep_made(&self, name: &HSTRING, pipeline: &ID3D12PipelineState, took: Duration) {
-        if took < self.keep {
-            return;
-        }
+    /// Keeps `pipeline` as `name` for later runs; a refused store, as of a
+    /// name the library holds with another description, is let be.
+    fn keep(&self, name: &HSTRING, pipeline: &ID3D12PipelineState) {
         let _shared = self.stores.read().unwrap_or_else(PoisonError::into_inner);
-        let size = unsafe { self.driver.GetSerializedSize() } as u64;
-        if size >= self.most {
-            return;
-        }
         if unsafe { self.driver.StorePipeline(PCWSTR(name.as_ptr()), pipeline) }.is_ok() {
             self.added.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Saves the library when pipelines were added since the last save, at
-    /// most every minute but when `now`: as the next numbered file, the
-    /// one this run saved before then removed. Whether a file was written.
+    /// The time between saves but the last now: 10 minutes while the PC is
+    /// short of memory, as the last look and the figures now say, else
+    /// 20 s.
+    fn save_interval(&self) -> Duration {
+        let before = self.short.load(Ordering::Relaxed);
+        let short = ravana_sys::memory::status().map_or(before, |status| {
+            short_of_memory(before, status.available_physical, status.commit_available)
+        });
+        if short != before {
+            self.short.store(short, Ordering::Relaxed);
+            tracing::info!(target: "pipelines", short, "the pipeline library's saves follow the PC's free memory");
+        }
+        if short { SAVE_EVERY_SHORT } else { SAVE_EVERY }
+    }
+
+    /// Saves the library from a worker while pipelines are still queued:
+    /// the first call only starts the clock, and after it a save is tried
+    /// at most once every `RAVANA_LIBRARY_SAVE_BUSY_S` seconds, 180 by
+    /// default, under [`Library::save`]'s own interval. Whether a file was
+    /// written.
+    pub fn save_while_queued(&self) -> bool {
+        let interval = SAVE_BUSY_S
+            .get()
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .map_or(SAVE_BUSY, Duration::from_secs);
+        let due = self
+            .busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pass(Instant::now(), interval, false);
+        due && self.save(false)
+    }
+
+    /// Saves the library when pipelines were added since the last save: at
+    /// most once an interval, 20 s, or 10 minutes while the PC is short of
+    /// memory, which a try past it starts again whether or not anything was
+    /// added, but at once when `now`; as the next numbered file, the one
+    /// this run saved before then removed. Whether a file was written.
     pub fn save(&self, now: bool) -> bool {
-        let added = self.added.load(Ordering::Relaxed);
+        let interval = self.save_interval();
         let mut saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
-        let early = saved.at.is_some_and(|at| at.elapsed() < SAVE_EVERY && !now);
-        if saved.added == added || early {
+        let started = Instant::now();
+        let due = saved.gate.pass(started, interval, true);
+        if !due && !now {
             return false;
         }
-        let started = Instant::now();
-        saved.at = Some(started);
+        saved.gate = Gate {
+            last: Some(started),
+        };
+        let added = self.added.load(Ordering::Relaxed);
+        if saved.added == added {
+            return false;
+        }
         let bytes = {
             let _alone = self.stores.write().unwrap_or_else(PoisonError::into_inner);
             let size = unsafe { self.driver.GetSerializedSize() };
@@ -464,32 +544,71 @@ pub fn turn_off() {
 /// cache's folder for translations of `fingerprint`; none without a
 /// device, a cache or a library from the driver, or once it is turned off.
 pub fn shared(fingerprint: &str) -> Option<&'static Library> {
-    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     if OFF.load(Ordering::Relaxed) {
         return None;
     }
-    LIBRARY
+    SHARED
         .get_or_init(|| {
             let host = crate::host::host()?;
             let folder = super::translation::cache_root()?.join(FOLDER);
-            let keep = KEEP_MS
-                .get()
-                .and_then(|ms| u64::try_from(ms).ok())
-                .map_or(KEEP, Duration::from_millis);
-            let most = MOST_MIB
-                .get()
-                .and_then(|mib| u64::try_from(mib).ok())
-                .map_or(MOST, |mib| mib << 20);
-            Library::open(host.device(), &folder, fingerprint, keep, most)
+            Library::open(host.device(), &folder, fingerprint)
         })
         .as_ref()
+}
+
+/// The run's library when a pipeline opened it already; none before, so
+/// asking makes no device, translator or library.
+pub fn opened() -> Option<&'static Library> {
+    SHARED.get().and_then(Option::as_ref)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
-    use super::{FOLDER, MARK, marked, name, numbered, samplers_marked, tidy};
+    use super::{
+        FOLDER, Gate, MARK, marked, name, numbered, samplers_marked, short_of_memory, tidy,
+    };
+
+    /// Spec 09 3.15.4 and 3.15.5: a save gate lets its first try through
+    /// and then one 20 s after the last, a try past the interval starting
+    /// it again; the busy gate's first try only starts its clock, and the
+    /// next goes 180 s after it, not 179 s.
+    #[test]
+    fn saves_keep_their_intervals() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let drained = Duration::from_secs(20);
+        let mut gate = Gate::default();
+        assert!(gate.pass(at(0), drained, true));
+        assert!(!gate.pass(at(19), drained, true));
+        assert!(gate.pass(at(20), drained, true));
+        assert!(!gate.pass(at(39), drained, true));
+        assert!(gate.pass(at(41), drained, true));
+        let queued = Duration::from_secs(180);
+        let mut busy = Gate::default();
+        assert!(!busy.pass(at(3), queued, false));
+        assert!(!busy.pass(at(182), queued, false));
+        assert!(busy.pass(at(183), queued, false));
+        assert!(!busy.pass(at(300), queued, false));
+        assert!(busy.pass(at(363), queued, false));
+    }
+
+    /// Spec 09 3.15.4's memory pressure: the PC turns short of memory with
+    /// 3 GiB of free physical memory or 4 GiB of free commit, not with a
+    /// byte more of each, and stays short until it has 5 GiB and 6 GiB
+    /// again.
+    #[test]
+    fn memory_runs_short_and_eases() {
+        let gib = |count: u64| count << 30;
+        assert!(!short_of_memory(false, gib(3) + 1, gib(4) + 1));
+        assert!(short_of_memory(false, gib(3), gib(12)));
+        assert!(short_of_memory(false, gib(12), gib(4)));
+        assert!(short_of_memory(true, gib(5) - 1, gib(12)));
+        assert!(short_of_memory(true, gib(12), gib(6) - 1));
+        assert!(!short_of_memory(true, gib(5), gib(6)));
+    }
 
     /// A folder of this test's own under the system's temporary folder.
     fn folder(label: &str) -> std::path::PathBuf {

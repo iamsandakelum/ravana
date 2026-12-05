@@ -2,24 +2,30 @@
 //! binds on the PC list, run on the card. So far the parts that stand on
 //! their own: rectangle lists expanded on the CPU, thread-counted and mesh
 //! dispatches, table plans of translated shaders, the pieces of tables
-//! made afresh, indirect layouts with their command signatures, and the
-//! clamp that bounds indirect arguments on the card, the user data a
+//! made afresh, indirect layouts with their command signatures, the
+//! clamp that bounds indirect arguments on the card and its pass that
+//! bounds many executions' at once, the user data a
 //! stage is given, the binder that sets them, render targets, the draws
 //! and dispatches run on the card through them, the texture passes ahead
 //! of draws, the scratch memory of PC lists the processor fills, and the
 //! pick backlog of slots shaders may pick by index with its table stamps,
 //! footprints and heap texture pass, the memory notices that make its
 //! slots due and texture memory away from them, what a bind sets where
-//! the title gave nothing, and the trail of numbered operations a lost
-//! device is told by.
+//! the title gave nothing, the trail of numbered operations a lost
+//! device is told by, the calls dropped, counted by why, and the fill
+//! light for the bounced light the title's rays find nothing for while
+//! no structure is built for them.
 
 pub mod away;
 pub mod backlog;
 pub mod bake;
+pub mod batch;
 pub mod binder;
 pub mod buffers;
 pub mod clamp;
 pub mod dispatch;
+pub mod drops;
+pub mod fill_light;
 pub mod footprints;
 pub mod heap_pass;
 pub mod indirect;

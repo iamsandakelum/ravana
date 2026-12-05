@@ -1,13 +1,14 @@
 //! Spec 03's scratch memory on WARP: pieces cut on 256 bytes from a first
-//! chunk of 256 KiB and later ones of 4 MiB, a piece past 4 MiB in a
-//! buffer of its own, fills remembered until title memory is written, and
-//! a PC list's fills done at submission in the order asked.
+//! chunk of 256 KiB and later ones of 4 MiB, each chunk's buffer 64 KiB
+//! longer, a piece past 4 MiB in a buffer of its own, fills remembered
+//! until title memory is written, and a PC list's fills done at
+//! submission in the order asked.
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
 };
 
-use super::{ALIGNMENT, CHUNK, FIRST_CHUNK, Scratch};
+use super::{ALIGNMENT, CHUNK, FIRST_CHUNK, GUARD, Scratch};
 use crate::host::Host;
 use crate::list::host::{HostList, Step};
 
@@ -29,7 +30,8 @@ fn bytes_at(at: usize, count: usize) -> Vec<u8> {
 }
 
 /// Pieces follow one another on 256 bytes in a first chunk of 256 KiB; a
-/// piece that does not fit what is left starts a chunk of 4 MiB; one past
+/// piece that does not fit what is left starts a chunk of 4 MiB; each
+/// chunk's buffer runs 64 KiB past the last piece it can hold; one past
 /// 4 MiB is a buffer of its own while later pieces go on in the chunk;
 /// fills are found by address and bytes until forgotten; after a reset
 /// the next piece starts a chunk.
@@ -48,11 +50,13 @@ fn cuts_pieces() {
     assert_eq!(third.gpu, first.gpu + 768);
     let fourth = scratch.take(&host, 16).unwrap();
     assert_eq!(fourth.gpu % BUFFER_ALIGNMENT, 0);
-    assert!(fourth.gpu < first.gpu || fourth.gpu >= first.gpu + FIRST_CHUNK);
+    assert!(fourth.gpu < first.gpu || fourth.gpu >= first.gpu + FIRST_CHUNK + GUARD);
     let own = scratch.take(&host, CHUNK + 1).unwrap();
     assert!(own.gpu < fourth.gpu || own.gpu >= fourth.gpu + CHUNK);
     let fifth = scratch.take(&host, 256).unwrap();
     assert_eq!(fifth.gpu, fourth.gpu + ALIGNMENT);
+    let sizes: Vec<u64> = scratch.chunks.iter().map(|chunk| chunk.size).collect();
+    assert_eq!(sizes, [FIRST_CHUNK + GUARD, CHUNK + GUARD]);
     scratch.note_fill(0x1000, 64, fifth.gpu);
     assert_eq!(scratch.filled(0x1000, 64), Some(fifth.gpu));
     assert_eq!(scratch.filled(0x1000, 32), None);

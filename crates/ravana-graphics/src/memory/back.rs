@@ -192,6 +192,15 @@ pub struct Plan {
     /// Each joined range declared of a copy without one, from its offset,
     /// with the bytes it held before the lists.
     snapshots: Vec<(Arc<Copy>, u64, Vec<u8>)>,
+    /// The lists put on the queue around the submission's, the sends and
+    /// the hashing anew ahead of them, the compare and the copy of its
+    /// results after them, kept until the card has run them.
+    ahead: Vec<HostList>,
+    /// The compare's passes queued after the lists: each copy, its run of
+    /// pieces and the first result word; empty when none was queued.
+    passes: Vec<(Arc<Copy>, (u64, u64), u64)>,
+    /// The result words the passes fill.
+    words: u64,
 }
 
 impl Plan {
@@ -200,6 +209,24 @@ impl Plan {
     pub fn snapshots(&self) -> usize {
         self.snapshots.len()
     }
+}
+
+/// Records `record` on a fresh PC list and puts it on the queue without
+/// waiting for it, ahead of what is run after it: the list, kept until the
+/// card has run it; none when no list could be had.
+fn queue_on_card(host: &Host, record: impl FnOnce(&HostList)) -> Option<HostList> {
+    let Ok(mut list) = HostList::fresh(host) else {
+        tracing::warn!(target: "d3d12", "no PC list for the copies' work on the card");
+        return None;
+    };
+    record(&list);
+    if let Err(error) = list.close() {
+        crate::failure::fail(&format!(
+            "the copies' work on the card was refused: {error}"
+        ));
+    }
+    host.queue_lists(&[list.command_list()]);
+    Some(list)
 }
 
 /// Bytes a title copy done on the card at its place in a submission's
@@ -288,9 +315,11 @@ fn pass(copy: &Copy, mode: u32, (first, count): (u64, u64), result: u64) -> Pass
 /// Before a submission's lists, with the ranges `declared` written by
 /// those lists and no others: the touched copies' changes sent, their
 /// pieces hashed anew, and the copies first declared written given
-/// hashes and hashed whole; the plan of what to compare after the lists.
-/// The send, the hashing and the snapshots are each counted as their
-/// part of preparing.
+/// hashes and hashed whole, each put on the queue ahead of the lists and
+/// not waited for, spec 01 3.8 step 13; the plan of what to compare after
+/// the lists, which keeps those lists until the card has run them. The
+/// send, the hashing and the snapshots are each counted as their part of
+/// preparing.
 pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
@@ -308,7 +337,8 @@ pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
     }
     costs::add_part(Part::Rehash, hashing.elapsed());
     let sending = Instant::now();
-    let sent = super::card::send(host);
+    let (sent, sends) = super::card::send(host);
+    let mut ahead: Vec<HostList> = sends.into_iter().collect();
     costs::add(Cost::Copies, sending.elapsed(), 0);
     costs::add_part(Part::Send, sending.elapsed());
     let rehashing = Instant::now();
@@ -327,7 +357,7 @@ pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
     if let Some(kit) = compare::kit(host)
         && !rehash.is_empty()
     {
-        run_on_card(host, |list| {
+        ahead.extend(queue_on_card(host, |list| {
             for (copy, runs) in &rehash {
                 let (Some(card), Some(hashes)) = (copy.card(), copy.hash_buffer_made()) else {
                     continue;
@@ -337,10 +367,13 @@ pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
                     unsafe { compare::record(kit, list.list(), pass(copy, 0, run, 0), addresses) };
                 }
             }
-        });
+        }));
     }
     costs::add_part(Part::Rehash, rehashing.elapsed());
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        ahead,
+        ..Plan::default()
+    };
     let (sided, alone): (Vec<_>, Vec<_>) = declared
         .into_iter()
         .partition(|(copy, _, _)| copy.card().is_some());
@@ -397,43 +430,35 @@ fn area(host: &Host, fetch: u64) -> Option<(Buffer, Buffer, Buffer)> {
     Some((card, back, area.fetch.clone()?))
 }
 
-/// After a submission's lists: each snapshot compared piece by piece with
-/// what its copy holds now, only the pieces that differ merged and
-/// counted as copied back, the snapshot kept for the next; the declared
-/// ranges with card sides compared on the card, the pieces whose hashes
-/// changed fetched and merged; and the copies done with their ranges.
-pub fn after(host: &Host, plan: Plan) {
-    let Plan {
-        declared,
-        snapshots,
-    } = plan;
-    for (copy, from, before) in snapshots {
-        merge_snapshot(&copy, from, &before);
-        give_back_snapshot(before);
-    }
-    if declared.is_empty() {
+/// Puts on the queue, right after a submission's lists, the compare on
+/// the card of the ranges they declared with card sides, and the copy of
+/// its results to where the processor reads them, spec 01 3.8 step 13:
+/// each a list in a call of its own, not waited for, which the plan keeps
+/// with the passes; nothing when there is none to compare or no compare.
+pub fn queue_compare(host: &Host, plan: &mut Plan) {
+    if plan.declared.is_empty() {
         return;
     }
     let Some(kit) = compare::kit(host) else {
         return;
     };
-    let mut jobs: Vec<(Arc<Copy>, (u64, u64), u64)> = Vec::new();
+    let mut passes: Vec<(Arc<Copy>, (u64, u64), u64)> = Vec::new();
     let mut words = 0_u64;
-    for (copy, ranges) in &declared {
+    for (copy, ranges) in &plan.declared {
         let (start, length) = copy.range();
         for run in pieces::piece_runs(start, length, ranges) {
             if (words + run.1) * 4 > RESULTS {
                 break;
             }
-            jobs.push((Arc::clone(copy), run, words));
+            passes.push((Arc::clone(copy), run, words));
             words += run.1;
         }
     }
     let Some((results, back, _)) = area(host, FETCH_STEP) else {
         return;
     };
-    run_on_card(host, |list| {
-        for (copy, run, word) in &jobs {
+    let compared = queue_on_card(host, |list| {
+        for (copy, run, word) in &passes {
             let (Some(card), Some(hashes)) = (copy.card(), copy.hash_buffer_made()) else {
                 continue;
             };
@@ -441,10 +466,46 @@ pub fn after(host: &Host, plan: Plan) {
             unsafe { compare::record(kit, list.list(), pass(copy, 1, *run, *word), addresses) };
         }
     });
-    run_on_card(host, |list| unsafe {
+    let Some(compared) = compared else {
+        return;
+    };
+    plan.ahead.push(compared);
+    plan.ahead.extend(queue_on_card(host, |list| unsafe {
         list.list()
             .CopyBufferRegion(&back.resource, 0, &results.resource, 0, words * 4);
-    });
+    }));
+    plan.passes = passes;
+    plan.words = words;
+}
+
+/// After a submission's lists, the card having run them: the lists put on
+/// the queue around them recycled; each snapshot compared piece by piece
+/// with what its copy holds now, only the pieces that differ merged and
+/// counted as copied back, the snapshot kept for the next; the results of
+/// the compare queued after them read, the pieces whose hashes changed
+/// fetched and merged; and the copies done with their ranges.
+pub fn after(host: &Host, plan: Plan) {
+    let Plan {
+        declared,
+        snapshots,
+        ahead,
+        passes,
+        words,
+    } = plan;
+    for list in ahead {
+        list.recycle();
+    }
+    for (copy, from, before) in snapshots {
+        merge_snapshot(&copy, from, &before);
+        give_back_snapshot(before);
+    }
+    if declared.is_empty() || passes.is_empty() {
+        return;
+    }
+    let Some((_, back, _)) = area(host, FETCH_STEP) else {
+        return;
+    };
+    let jobs = passes;
     let flags = std::ptr::with_exposed_provenance::<u32>(back.cpu);
     let mut flagged: Vec<(Arc<Copy>, u64)> = Vec::new();
     for (copy, (first, count), word) in &jobs {

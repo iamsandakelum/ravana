@@ -110,6 +110,10 @@ impl Run {
     /// its preparing counted.
     fn run_in_turn(self, host: &Host, early: Option<Ticket>) {
         let started = Instant::now();
+        let flying = super::flights::on();
+        if flying {
+            self.clear_the_way(host);
+        }
         let awake = crate::memory::wide::hot();
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
         costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
@@ -178,20 +182,158 @@ impl Run {
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         drop(awake);
+        let mut landing = Landing {
+            sides: self.sides,
+            order: self.order,
+            leads,
+            firsts,
+            plan,
+        };
         let running = Instant::now();
-        if let Err(error) = host.run_now(&lists) {
+        host.queue_lists(&lists);
+        crate::memory::back::queue_compare(host, &mut landing.plan);
+        if flying {
+            landing.fly(host);
+            return;
+        }
+        if let Err(error) = host.run_now(&[]) {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");
         }
         costs::add(Cost::Card, running.elapsed(), 0);
+        landing.land(host);
+    }
+
+    /// Clears the way for a submission while flights are on, spec 03 3.9:
+    /// the slots of grown copies the relay left due made again, rounds kept
+    /// off meanwhile; then, when a sweep is due or its lists reach title
+    /// memory flights in the air may write, the line waited for until it
+    /// has landed.
+    fn clear_the_way(&self, host: &Host) {
+        if super::flights::take_levels_due() {
+            let calm = crate::descriptor::aside::hold_off();
+            crate::resource::levels::settle(host);
+            drop(calm);
+        }
+        if crate::resource::room::sweep_due() || super::flights::touches(&self.reach()) {
+            super::flights::drain();
+        }
+    }
+
+    /// The title memory its lists read or write at submission and on the
+    /// card: what their steps bring up, copy, fill or expand, and what
+    /// their shaders are declared to write.
+    fn reach(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for side in &self.sides {
+            for step in side.host.steps() {
+                match step {
+                    Step::Refresh { from, to, .. } => out.push((*from, *to)),
+                    Step::Copy { to, from, length } => {
+                        out.push((*to, to + length));
+                        out.push((*from, from + length));
+                    }
+                    Step::Placed(placed) => {
+                        out.push((placed.to, placed.to + placed.length));
+                        out.push((placed.from, placed.from + placed.length));
+                    }
+                    Step::Fill { from, length, .. } => out.push((*from, from + length)),
+                    Step::Expand(expansion) => {
+                        let bytes = expansion.rectangles * 3 * expansion.stride;
+                        out.push((expansion.from, expansion.from + bytes as u64));
+                    }
+                }
+            }
+            out.extend(written_by(&side.host));
+        }
+        out
+    }
+}
+
+/// The title memory the shaders of `list` are declared to write.
+fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
+    list.declared().iter().map(|(copy, from, to)| {
+        let start = copy.range().0;
+        (start + from, start + to)
+    })
+}
+
+/// What a submission does once the card has run its lists, spec 03 3.10's
+/// landing: its PC lists with the order they ran in, the lead-ins recorded
+/// ahead of them, the texture copies whose first upload those carry, and
+/// the plan of what shaders wrote to compare.
+struct Landing {
+    /// The sides, given back once they have run.
+    sides: Vec<Side>,
+    /// The order they ran in, by index.
+    order: Vec<usize>,
+    /// The lead-in lists.
+    leads: Vec<HostList>,
+    /// The copies whose first upload a lead-in recorded.
+    firsts: Vec<Arc<PcTexture>>,
+    /// What shaders wrote, to compare after the lists.
+    plan: crate::memory::back::Plan,
+}
+
+impl Landing {
+    /// Sends the submission, its lists on the queue, into the flights'
+    /// line behind the next value of the host's fence, landed by the relay
+    /// once the card has run it, the slots of grown copies left due for
+    /// the submitting side; landed at once when the queue refuses the
+    /// signal.
+    fn fly(self, host: &Host) {
+        match host.signal_next() {
+            Ok(value) => {
+                let written = self.written();
+                super::flights::fly(
+                    value,
+                    &written,
+                    Box::new(move |host: &Host| {
+                        self.land_parts(host);
+                        super::flights::levels_due();
+                    }),
+                );
+            }
+            Err(error) => {
+                tracing::warn!(target: "d3d12", %error, "a flight's signal was refused");
+                self.land(host);
+            }
+        }
+    }
+
+    /// The title memory its lists' shaders are declared to write.
+    fn written(&self) -> Vec<(u64, u64)> {
+        self.sides
+            .iter()
+            .flat_map(|side| written_by(&side.host))
+            .collect()
+    }
+
+    /// Lands the submission on `host` once the card has run it, as
+    /// [`Landing::land_parts`] does, then makes again the slots of copies
+    /// grown copies replaced once those are filled, rounds kept off
+    /// meanwhile.
+    fn land(self, host: &Host) {
+        self.land_parts(host);
+        let calm = crate::descriptor::aside::hold_off();
+        crate::resource::levels::settle(host);
+        drop(calm);
+    }
+
+    /// Lands the submission on `host` once the card has run it: the first
+    /// uploads noted finished, the lead-ins recycled, what shaders wrote
+    /// brought back, each list's deferred writes done in the order the
+    /// lists ran, their upload memory given back and the lists to the
+    /// pool.
+    fn land_parts(self, host: &Host) {
         let finished = host.finished();
-        for copy in firsts {
+        for copy in self.firsts {
             copy.note_uploaded(finished);
         }
-        for lead in leads {
+        for lead in self.leads {
             lead.recycle();
         }
         let bringing_back = Instant::now();
-        crate::memory::back::after(host, plan);
+        crate::memory::back::after(host, self.plan);
         costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {
@@ -204,9 +346,6 @@ impl Run {
             }
             side.host.recycle();
         }
-        let calm = crate::descriptor::aside::hold_off();
-        crate::resource::levels::settle(host);
-        drop(calm);
     }
 }
 

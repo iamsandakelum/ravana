@@ -3,14 +3,16 @@
 //! constant view may lie on any of them, from chunks the list holds until
 //! it is reset. A list's first chunk is 256 KiB when what it first asks
 //! fits, later ones 4 MiB, and a piece of more than 4 MiB is a buffer of
-//! its own. Chunks are shared through spare ones, the last given back
-//! handed out first, at most 128 MiB kept, and go back when the list is
-//! reset; `RAVANA_SCRATCH_POOL=0` keeps a list's chunks for its life
-//! instead. They lie in write-back memory, so the processor's fills hit
-//! its cache, or in the upload heap with `RAVANA_SCRATCH_WB=0` or where
-//! write-back memory is refused. The list remembers what it filled from
-//! title memory, so the same bytes are filled once until it next writes
-//! title memory.
+//! its own. Each chunk's buffer runs 64 KiB past what is cut from it, so
+//! a constant view on any piece, which may read 64 KiB however few bytes
+//! were filled, reads memory there. Chunks are shared through spare ones,
+//! the last given back handed out first, at most 128 MiB kept, and go
+//! back when the list is reset; `RAVANA_SCRATCH_POOL=0` keeps a list's
+//! chunks for its life instead. They lie in write-back memory, so the
+//! processor's fills hit its cache, or in the upload heap with
+//! `RAVANA_SCRATCH_WB=0` or where write-back memory is refused. The list
+//! remembers what it filled from title memory, so the same bytes are
+//! filled once until it next writes title memory.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -30,6 +32,10 @@ const FIRST_CHUNK: u64 = 256 << 10;
 
 /// Every other chunk; a piece of more is a buffer of its own.
 const CHUNK: u64 = 4 << 20;
+
+/// The bytes each chunk's buffer runs past what is cut from it: what a
+/// constant view can read.
+const GUARD: u64 = 64 << 10;
 
 /// The most bytes of spare chunks kept.
 const MOST_SPARE: u64 = 128 << 20;
@@ -138,9 +144,10 @@ fn give_back(device: usize, chunk: Buffer) {
 
 impl Scratch {
     /// A piece of `bytes`, rounded up to 256 and at least 256, on `host`,
-    /// held until the list is reset: cut from the chunk in use, else from
-    /// the next the list holds, else from a chunk taken; a buffer of its
-    /// own past 4 MiB. None when no memory can be had.
+    /// held until the list is reset, with at least 64 KiB of memory after
+    /// its start: cut from the chunk in use, else from the next the list
+    /// holds, else from a chunk taken; a buffer of its own past 4 MiB. None
+    /// when no memory can be had.
     pub fn take(&mut self, host: &Host, bytes: u64) -> Option<Piece> {
         let length = bytes.max(1).checked_next_multiple_of(ALIGNMENT)?;
         self.device = device_of(host);
@@ -154,7 +161,7 @@ impl Scratch {
             return Some(piece);
         }
         while let Some(chunk) = self.chunks.get(self.current) {
-            if chunk.size - self.used >= length {
+            if chunk.size.saturating_sub(GUARD + self.used) >= length {
                 let piece = Piece {
                     gpu: chunk.gpu + self.used,
                     cpu: chunk.cpu + usize::try_from(self.used).ok()?,
@@ -170,7 +177,7 @@ impl Scratch {
         } else {
             CHUNK
         };
-        let chunk = chunk_of(host, size)?;
+        let chunk = chunk_of(host, size + GUARD)?;
         let piece = Piece {
             gpu: chunk.gpu,
             cpu: chunk.cpu,

@@ -25,16 +25,18 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER,
     D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, D3D12_VERTEX_BUFFER_VIEW,
-    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
-    ID3D12RootSignature,
+    ID3D12CommandSignature, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState,
+    ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
 use super::bake::{self, Ahead};
 use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
-use super::buffers::Copies;
+use super::buffers::{Copies, Held};
 use super::clamp::Records;
 use super::dispatch::{counts_threads, cut_groups, groups, mesh_groups};
+use super::drops::{self, Why};
+use super::fill_light;
 use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
@@ -286,11 +288,16 @@ impl Copies for CardHeaps<'_> {
         self.list.find(self.host, address, length)
     }
 
-    fn locate(&mut self, address: u64) -> Option<(u64, u64)> {
+    fn locate(&mut self, address: u64) -> Option<Held> {
         let copy = table::find(self.host, address, 1)?;
         let gpu = copy.gpu_at(address)?;
         let (start, bytes) = copy.range();
-        Some((gpu, (start + bytes).checked_sub(address)?))
+        let buffer = copy.shader_buffer();
+        Some(Held {
+            gpu,
+            rest: (start + bytes).checked_sub(address)?,
+            room: (buffer.gpu + buffer.size).checked_sub(gpu)?,
+        })
     }
 
     fn fill(&mut self, address: u64, length: u64) -> Option<u64> {
@@ -427,6 +434,7 @@ impl Heaps for CardHeaps<'_> {
             self.list.tables.insert(key, first);
             first
         };
+        self.list.tables.took(table.plan.slot, first, table.count);
         for number in 0..table.count {
             let slot = first_title + number;
             if table.count <= TABLED_WHOLE || table.plan.entry(number).is_some() {
@@ -498,9 +506,10 @@ impl HostWords for DrawWords {
     }
 }
 
-/// Counts a call dropped.
-fn dropped() {
+/// Counts a call dropped for `why`.
+fn dropped(why: Why) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
+    drops::count(why);
 }
 
 /// Binds `made` for `call` on `pc`, of `host`'s device, from the list's
@@ -515,6 +524,7 @@ fn bind_call(
     (call, indexed, threads): (Call, bool, u32),
 ) -> bool {
     let compute = call == Call::Dispatch;
+    pc.tables.begin_bind();
     let inputs = Inputs {
         roots: if compute {
             &state.compute
@@ -560,11 +570,11 @@ fn bind_call(
 fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
     let builds = pipeline.record().builds();
     if builds && !builder::runs(crate::frames_begun()) {
-        dropped();
+        dropped(Why::Builder);
         return None;
     }
     let Some(made) = build_queue::ask(pipeline.record()) else {
-        dropped();
+        dropped(Why::Unmade);
         return None;
     };
     Some((made, builds))
@@ -603,7 +613,7 @@ unsafe fn run(
         return;
     };
     if state.pipeline == 0 {
-        dropped();
+        dropped(Why::NoPipeline);
         return;
     }
     let pipeline = unsafe {
@@ -616,7 +626,7 @@ unsafe fn run(
         if !MISFIT_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", ?call, compute = made.compute, mesh = made.mesh, "a call whose pipeline does not fit it is dropped");
         }
-        dropped();
+        dropped(Why::Misfit);
         return;
     }
     if !bind_call(host, pc, (state, *heaps), &made, (call, indexed, threads)) {
@@ -626,16 +636,107 @@ unsafe fn run(
                 "a dispatch of it found nothing to bind",
             );
         }
-        dropped();
+        dropped(Why::Unbound);
         return;
     }
     pc.indirect.keep(Arc::clone(&made));
     if record(pc, state, recorded.topology, &made) {
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
+        if call == Call::Dispatch {
+            fill_light::after_dispatch(host, pc, (state, *heaps), &made, false);
+        }
     } else {
-        dropped();
+        dropped(Why::Unrecorded);
     }
+    if matches!(call, Call::Dispatch) || stores(&made) {
+        pc.indirect.close_batch();
+    }
+}
+
+/// Whether a program of `made` can store to buffer memory, which what
+/// later indirect executions read may lie in.
+fn stores(made: &HostPipeline) -> bool {
+    made.stages.iter().any(|stage| stage.translation.stores.any)
+}
+
+/// Where an indirect execution reads its records and its count, and how
+/// many it may run.
+struct Reading {
+    /// The buffer of its records.
+    arguments: ID3D12Resource,
+    /// The byte of the first record.
+    offset: u64,
+    /// The most records it runs.
+    most: u32,
+    /// The buffer of its count and the count's byte; none for an execution
+    /// that runs the most.
+    count: Option<(ID3D12Resource, u64)>,
+}
+
+/// Where the execution of `records` reads them, clamped alone into the
+/// list's scratch on `recording`, with the count the clamp wrote after
+/// them; none, recording nothing more, when they cannot be.
+fn clamped(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    records: &Records,
+) -> Option<Reading> {
+    pc.indirect.clamp(host, recording, records)?;
+    let scratch = pc.indirect.scratch().cloned()?;
+    Some(Reading {
+        arguments: scratch.clone(),
+        offset: 0,
+        most: records.most,
+        count: Some((scratch, super::clamp::count_place(records))),
+    })
+}
+
+/// Records on `pc` the indirect execution by `signature` of what
+/// `reading` says.
+fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading) {
+    let (count_in, count_at) = reading
+        .count
+        .as_ref()
+        .map_or((None, 0), |(buffer, at)| (Some(buffer), *at));
+    unsafe {
+        pc.list().ExecuteIndirect(
+            signature,
+            reading.most,
+            &reading.arguments,
+            reading.offset,
+            count_in,
+            count_at,
+        );
+    }
+}
+
+/// Where the execution of the one record of `kind` at title `arguments`,
+/// at card address `source` in its copy, reads it clamped by the list's
+/// pass of many executions, recorded on `recording` when one opens; none
+/// when the copy's buffer cannot be had or no pass takes it.
+fn batched(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    (arguments, source, kind): (u64, u64, u32),
+) -> Option<Reading> {
+    let base = table::find(host, arguments, 1)?.shader_buffer().gpu;
+    let offset = source.checked_sub(base)?;
+    let calls = pc.title_calls();
+    let (places, at) = pc.indirect.batched(
+        host,
+        recording,
+        &mut pc.scratch,
+        (base, offset, kind, calls),
+    )?;
+    Some(Reading {
+        arguments: places,
+        offset: at,
+        most: 1,
+        count: None,
+    })
 }
 
 /// Records on `pc` a draw of the rectangles of `vertices` from
@@ -875,7 +976,7 @@ pub unsafe extern "system" fn dispatch_mesh_x(
         if !INDIRECT_MESH_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", "indirect mesh dispatches are dropped");
         }
-        dropped();
+        dropped(Why::IndirectMesh);
         return;
     }
     unsafe { mesh(this, x) };
@@ -936,7 +1037,7 @@ unsafe fn run_indirect(
         return;
     };
     if state.pipeline == 0 {
-        dropped();
+        dropped(Why::NoPipeline);
         return;
     }
     let pipeline = unsafe {
@@ -950,15 +1051,19 @@ unsafe fn run_indirect(
     let counted = count.map(|count| pc.find(host, count, 4).map(|(gpu, _)| gpu));
     let made_signature = signature(host.device(), kind, stride);
     let (Some((source, rest)), Some(made_signature)) = (found, made_signature) else {
-        dropped();
+        dropped(Why::Uncopied);
         return;
     };
     let most = most.min(u32::try_from(rest / u64::from(stride.max(1))).unwrap_or(u32::MAX));
     if most == 0 {
         return;
     }
-    if !binder::fits(&made, call) || counted == Some(None) {
-        dropped();
+    if !binder::fits(&made, call) {
+        dropped(Why::Misfit);
+        return;
+    }
+    if counted == Some(None) {
+        dropped(Why::Uncopied);
         return;
     }
     let recording = pc.list().clone();
@@ -970,6 +1075,9 @@ unsafe fn run_indirect(
             record: Some(Arc::clone(pipeline.record())),
         },
     );
+    let batched = (most == 1 && count.is_none() && super::batch::TOGETHER.on())
+        .then(|| batched(host, pc, &recording, (arguments, source, kind)))
+        .flatten();
     let records = Records {
         kind,
         stride,
@@ -980,10 +1088,10 @@ unsafe fn run_indirect(
         ahead: false,
         trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
     };
-    if pc.indirect.clamp(host, &recording, &records).is_none() {
-        dropped();
+    let Some(reading) = batched.or_else(|| clamped(host, pc, &recording, &records)) else {
+        dropped(Why::Unclamped);
         return;
-    }
+    };
     pc.note_work();
     if !bind_call(host, pc, (state, *heaps), &made, (call, kind == INDEXED, 0)) {
         if builds {
@@ -992,26 +1100,19 @@ unsafe fn run_indirect(
                 "an indirect execution of it found nothing to bind",
             );
         }
-        dropped();
+        dropped(Why::Unbound);
         return;
     }
-    let Some(scratch) = pc.indirect.scratch().cloned() else {
-        dropped();
-        return;
-    };
-    unsafe {
-        pc.list().ExecuteIndirect(
-            made_signature,
-            most,
-            &scratch,
-            0,
-            &scratch,
-            super::clamp::count_place(&records),
-        );
+    execute(pc, made_signature, &reading);
+    if kind == DISPATCH || stores(&made) {
+        pc.indirect.close_batch();
     }
     pc.indirect.keep(Arc::clone(&made));
     RAN.fetch_add(1, Ordering::Relaxed);
     INDIRECT.fetch_add(1, Ordering::Relaxed);
+    if kind == DISPATCH {
+        fill_light::after_dispatch(host, pc, (state, *heaps), &made, true);
+    }
 }
 
 /// `ExecuteIndirect(signature, most, arguments, offset, count, count
@@ -1049,7 +1150,7 @@ pub unsafe extern "system" fn execute_indirect(
         if !SIGNATURE_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", stride, arguments = kinds.len(), "an indirect execution of a signature Ravana does not run is dropped");
         }
-        dropped();
+        dropped(Why::Unsigned);
         return;
     };
     let counted = unsafe { title_address(count, count_offset) };

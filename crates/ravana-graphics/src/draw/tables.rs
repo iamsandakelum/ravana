@@ -5,7 +5,8 @@
 //! of the recording threads; the readers a table was made ready for at a
 //! list's epoch, at most 16; and the tables a list made afresh, found
 //! again by their records, so draws that read the same table share its
-//! scratch slots.
+//! scratch slots, with those its latest bind took by root slot, where the
+//! fill light finds what a dispatch read.
 
 use std::collections::HashMap;
 
@@ -139,6 +140,9 @@ pub struct FreshKey {
 pub struct FreshTables {
     /// The first slot of each, by key.
     made: HashMap<FreshKey, u32>,
+    /// The tables the latest bind took, made or found again: root slot,
+    /// first slot and how many.
+    latest: Vec<(u8, u32, u32)>,
 }
 
 impl FreshTables {
@@ -155,6 +159,27 @@ impl FreshTables {
     /// Forgets them all, as the list's slots are given back.
     pub fn reset(&mut self) {
         self.made.clear();
+        self.latest.clear();
+    }
+
+    /// Begins a bind: no table taken yet.
+    pub fn begin_bind(&mut self) {
+        self.latest.clear();
+    }
+
+    /// Notes that the bind took the table of root slot `slot`, `count`
+    /// slots from `first`.
+    pub fn took(&mut self, slot: u8, first: u32, count: u32) {
+        self.latest.push((slot, first, count));
+    }
+
+    /// The first slot and count of the table of root slot `slot` the
+    /// latest bind took, when it took one.
+    pub fn taken(&self, slot: u8) -> Option<(u32, u32)> {
+        self.latest
+            .iter()
+            .find(|&&(root, _, _)| root == slot)
+            .map(|&(_, first, count)| (first, count))
     }
 }
 
@@ -262,7 +287,7 @@ impl Ready {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{Inline, RECORD_BYTES, Reader, Ready, records_hash};
+    use super::{FreshKey, FreshTables, Inline, RECORD_BYTES, Reader, Ready, records_hash};
 
     /// Spec 06 case 22: order is kept for 0 to 9 items across the inline
     /// room; sorting; dedup inline and spilled, moving back inline when
@@ -403,5 +428,32 @@ mod tests {
         assert_eq!(ready.find(2, &reader), None);
         assert_eq!(ready.capacity(), room);
         assert_eq!(ready.find(1, &fresh), None);
+    }
+
+    /// The tables a bind took are found by root slot until the next bind
+    /// begins or the list is reset, and the tables made stay found by
+    /// their records across binds.
+    #[test]
+    fn tables_taken_by_a_bind() {
+        let key = FreshKey {
+            handle: 0x4000,
+            count: 9,
+            hash: 77,
+            written: 0,
+        };
+        let mut tables = FreshTables::default();
+        tables.begin_bind();
+        tables.insert(key, 640);
+        tables.took(2, 640, 9);
+        tables.took(0, 700, 3);
+        assert_eq!(tables.taken(2), Some((640, 9)));
+        assert_eq!(tables.taken(0), Some((700, 3)));
+        assert_eq!(tables.taken(1), None);
+        tables.begin_bind();
+        assert_eq!(tables.taken(2), None);
+        assert_eq!(tables.get(&key), Some(640));
+        tables.took(2, 640, 9);
+        tables.reset();
+        assert_eq!((tables.taken(2), tables.get(&key)), (None, None));
     }
 }

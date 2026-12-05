@@ -1090,3 +1090,93 @@ fn landings_are_not_sent_again() {
     unregister(base, object);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
+
+/// On the card, spec 03 3.9 and 3.10 with flights on: a submission whose
+/// list writes into an exact copy goes to the card without a wait, a
+/// fence a queue signals after it goes behind it, and once the line has
+/// landed title memory holds what the list wrote, the bytes beside it the
+/// title's own, and the fence its value.
+#[test]
+fn flights_land_what_their_lists_wrote() {
+    use crate::descriptor::heap::DescriptorHeap;
+    use crate::descriptor::pc::{buffer_source, readable};
+    use crate::descriptor::write::placed_unordered;
+    use crate::list::flights;
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use crate::memory::factory::{self, Kind};
+    use crate::object::Object;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+    use windows::core::Interface;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    let mut memory = vec![0x33_u8; 256 << 10];
+    let base = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0061_usize;
+    register(base, 256 << 10, object);
+    let views = super::levels::view_heap(4);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let words: [u32; 10] = [2, 1, 0, 0, 4, 0, 0, 0, 0, 0];
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    resource[4] = 64;
+    let mut view = [0_u32; 16];
+    view[..10].copy_from_slice(&words);
+    view[10] = u32::try_from((base + 24) & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from((base + 24) >> 32).unwrap();
+    let at = state.handle(0).unwrap();
+    unsafe {
+        placed_unordered(
+            std::ptr::null_mut(),
+            &raw const resource,
+            &raw const view,
+            at,
+        );
+    }
+    let mut list = HostList::fresh(host).unwrap();
+    readable(host, &mut list, state, 0, true);
+    let (exact, _) = buffer_source(host, base + 24, 64, &words, true).unwrap();
+    let upload = factory::make(host, Kind::Upload, 256).unwrap();
+    let values: Vec<u8> = (0..64_u8)
+        .map(|at| at.wrapping_mul(3).wrapping_add(9))
+        .collect();
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { into.copy_from_nonoverlapping(values.as_ptr(), 64) };
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&exact.buffer().resource, 0, &upload.resource, 0, 64);
+    }
+    assert!(list.close().is_ok());
+    let mut fence = std::ptr::null_mut();
+    let id = ID3D12Fence::IID;
+    let made =
+        unsafe { crate::fence::create(std::ptr::null_mut(), 0, 0, &raw const id, &raw mut fence) };
+    assert_eq!(made, crate::object::S_OK);
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    unsafe { crate::fence::set(fence, 3) };
+    flights::drain();
+    flights::force(false);
+    assert_eq!(&memory[24..88], &values[..]);
+    assert_eq!((memory[23], memory[88]), (0x33, 0x33));
+    assert_eq!(unsafe { crate::fence::value(fence) }, 3);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { super::method(fence, 0x10) };
+    assert_eq!(unsafe { release(fence) }, 0);
+    drop((exact, upload));
+    unregister(base, object);
+    super::levels::release(views);
+    drop(memory);
+}

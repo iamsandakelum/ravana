@@ -248,6 +248,12 @@ impl HostList {
         self.title_calls += 1;
     }
 
+    /// The calls of the title that may record into the list counted since
+    /// it was made.
+    pub const fn title_calls(&self) -> u64 {
+        self.title_calls
+    }
+
     /// Defers a write until the list has run: something that does work.
     pub fn defer(&mut self, write: Deferred) {
         self.worked = true;

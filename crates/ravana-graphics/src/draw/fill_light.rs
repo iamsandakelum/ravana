@@ -1,0 +1,627 @@
+//! The fill light for dark areas, spec 09 3.19 and spec 06 3.21: what the
+//! bounced light the title traces rays for would have been, put in where
+//! those rays found nothing. While the ray-tracing structure builder does
+//! not run, the program resolving the screen probes' diffuse light leaves
+//! the sky's light outdoors, black indoors wherever no lamp or sun reaches,
+//! and in blocks of tiles whatever the probes' memory held. Right after it
+//! the light is raised to an estimate taken from the frame, and what the
+//! program left is held under a few times that estimate.
+//!
+//! The estimate begins from the light the visible surfaces send out, which
+//! the title keeps for its screen traces: the frame before is sampled in 64
+//! by 36 tiles, with a slow mean of the last seconds so that turning into a
+//! dark corner is not black at once; each point of a 160 by 90 grid takes
+//! every tile, weighted by the share of its surroundings the tile covers,
+//! as a mean and a first moment by direction; and each texel takes the
+//! grid's four points around it by depth, along the normal the depth gives,
+//! shaded in creases. What lies off screen is taken to send out what is on
+//! it, and nothing occludes but the creases.
+//!
+//! It follows four programs of the title's, known by the length and FNV-1a
+//! 64 of names their containers hold: the diffuse resolve; the keeper of the
+//! light visible surfaces send out, after which the frame's light is
+//! sampled; the last pass over the light the air scatters, which without
+//! rays fills a room's air with the sky's light too, a dull orange haze
+//! indoors at dusk, held under `RAVANA_AMBIENT_AIR` times the light around;
+//! and the miss program of the reflection rays, whose rays of opaque and
+//! alpha surfaces get `RAVANA_AMBIENT_SPECULAR` of the estimate along the
+//! reflected direction in place of the sky's cube maps, before the
+//! screen-space resolve writes what it found over them.
+//!
+//! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
+//! share of the estimate, or `constant:` and a level for an even light
+//! shaded in creases; the launcher gives it from `[graphics] dark_areas`.
+//! `RAVANA_AMBIENT_SHADE=<strength>,<metres>` sets the creases,
+//! `RAVANA_AMBIENT_ONCE=1` keeps the fill light's own light, sent back by
+//! the surfaces it lit, out of the next estimate, and
+//! `RAVANA_AMBIENT_SPECULAR_ALPHA=0` leaves the alpha layer's reflections
+//! as the title made them.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use ravana_core::switches::{Flag, Rule, Text};
+use ravana_programs::native::{Binding, RootKind};
+use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::list::state::{DrawState, Root};
+use crate::pipeline::builder;
+use crate::pipeline::host_build::HostPipeline;
+use crate::pipeline::left_out::{Named, names, places};
+
+pub mod find;
+pub mod passes;
+
+/// How much light the fill light gives.
+static AMOUNT: Text = Text::new("RAVANA_AMBIENT");
+
+/// The most the air scatters, as a multiple of the light around.
+static HAZE: Text = Text::new("RAVANA_AMBIENT_AIR");
+
+/// What reflection rays that found nothing get.
+static REFLECTED: Text = Text::new("RAVANA_AMBIENT_SPECULAR");
+
+/// Whether the alpha layer's reflections are followed too: unless `0`.
+static ALPHA_LAYER: Text = Text::new("RAVANA_AMBIENT_SPECULAR_ALPHA");
+
+/// The creases' strength and reach.
+static CREASES: Text = Text::new("RAVANA_AMBIENT_SHADE");
+
+/// Whether the estimate leaves the fill light's own light out.
+static OWN_ONLY: Flag = Flag::new("RAVANA_AMBIENT_ONCE", Rule::OnlyIfOne);
+
+/// The creases' strength and reach in metres where `RAVANA_AMBIENT_SHADE`
+/// gives neither.
+pub const CREASES_UNSET: [f32; 2] = [1.0, 0.6];
+
+/// The reflection rays of opaque surfaces, as the miss program's first root
+/// constant says.
+pub const OPAQUE_LAYER: u32 = 0;
+
+/// The reflection rays of the alpha layer.
+pub const ALPHA_LAYER_RAYS: u32 = 1;
+
+/// Whether the light of a frame has been sampled, which every estimate
+/// begins from.
+static SAMPLED: AtomicBool = AtomicBool::new(false);
+
+/// Programs followed so far.
+static FOLLOWED: AtomicU32 = AtomicU32::new(0);
+
+/// The programs followed first that are told.
+const FOLLOWED_TOLD: u32 = 5;
+
+/// Whether a program whose tables held no image or depth was said.
+static UNFOUND_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a program whose image or depth did not suit was said.
+static UNSUITED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The reflections' programs whose views were told for want of an image
+/// or depth.
+static UNFOUND_TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The most reflections' programs whose views are told.
+const UNFOUND_TOLD_MOST: usize = 16;
+
+/// The seconds between the reflections' tally lines.
+const TALLY_SECONDS: f32 = 10.0;
+
+/// A title program the fill light follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    /// The resolve of the screen probes' diffuse light.
+    Diffuse,
+    /// The keeper of the light visible surfaces send out.
+    Emitted,
+    /// The last pass over the light the air scatters before it is summed
+    /// along the view.
+    Haze,
+    /// The miss program of the reflection rays, not the volumetric or the
+    /// screen probes' one.
+    Reflections,
+}
+
+/// The names the fill light knows its programs by.
+#[derive(Debug, Clone, Copy)]
+pub struct Known {
+    /// The diffuse resolve's.
+    pub diffuse: Named,
+    /// The keeper's.
+    pub emitted: Named,
+    /// The haze pass's.
+    pub haze: Named,
+    /// The reflections' miss program's, which its containers follow with
+    /// the eight hex digits of a variant and `_`.
+    pub reflections: Named,
+}
+
+/// The title's names.
+const TITLE: Known = Known {
+    diffuse: Named {
+        length: 31,
+        hash: 0x29db_9b1e_7101_035a,
+    },
+    emitted: Named {
+        length: 27,
+        hash: 0xbf86_bed2_7f1e_1975,
+    },
+    haze: Named {
+        length: 41,
+        hash: 0x5e42_4180_d956_b43c,
+    },
+    reflections: Named {
+        length: 11,
+        hash: 0x7471_fc99_f17a_0d35,
+    },
+};
+
+/// The program a compute container is, among those the fill light
+/// follows.
+pub fn program(container: &[u8]) -> Option<Program> {
+    program_among(container, &TITLE)
+}
+
+/// The program of `known` a container is: the first whose name it holds,
+/// in the order the diffuse resolve, the keeper, the haze pass, then the
+/// reflections' miss program followed by a variant.
+pub fn program_among(container: &[u8], known: &Known) -> Option<Program> {
+    if names(container, known.diffuse) {
+        Some(Program::Diffuse)
+    } else if names(container, known.emitted) {
+        Some(Program::Emitted)
+    } else if names(container, known.haze) {
+        Some(Program::Haze)
+    } else if names_variant(container, known.reflections) {
+        Some(Program::Reflections)
+    } else {
+        None
+    }
+}
+
+/// Whether `container` holds the name of `named` followed by eight hex
+/// digits and `_`.
+fn names_variant(container: &[u8], named: Named) -> bool {
+    places(container, named).any(|at| {
+        let from = at + named.length;
+        container
+            .get(from..from + 9)
+            .is_some_and(|tail| tail[..8].iter().all(u8::is_ascii_hexdigit) && tail[8] == b'_')
+    })
+}
+
+/// How much light the fill light gives where the title's rays found
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Amount {
+    /// None: the title's own light.
+    Off,
+    /// This share of the estimate.
+    Estimate(f32),
+    /// An even light of this level, shaded in creases.
+    Even(f32),
+}
+
+/// A finite number above zero that `text` holds, spaces around it allowed.
+fn above_zero(text: &str) -> Option<f32> {
+    text.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+/// The amount `text` asks for: `constant:` and a level for an even light,
+/// a share of the estimate, off for anything else, zero and below among
+/// them.
+pub fn read_amount(text: &str) -> Amount {
+    let text = text.trim();
+    match text.strip_prefix("constant:") {
+        Some(level) => above_zero(level).map_or(Amount::Off, Amount::Even),
+        None => above_zero(text).map_or(Amount::Off, Amount::Estimate),
+    }
+}
+
+/// What reflection rays that found nothing get.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reflected {
+    /// The share of the estimate along the reflected direction.
+    pub share: f32,
+    /// The share of the title's sky kept, 0 to 1, made no brighter than
+    /// the estimate.
+    pub sky: f32,
+}
+
+/// What `text` asks of reflections, `<share>[,<sky>]`: none unless the
+/// share is a finite number above zero; a sky out of 0 to 1 is cut to it,
+/// one that is no number or missing is 0.
+pub fn read_reflected(text: &str) -> Option<Reflected> {
+    let mut parts = text.split(',').map(|part| {
+        part.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite())
+    });
+    let share = parts.next().flatten().filter(|share| *share > 0.0)?;
+    let sky = parts
+        .next()
+        .flatten()
+        .map_or(0.0, |sky| sky.clamp(0.0, 1.0));
+    Some(Reflected { share, sky })
+}
+
+/// The haze ceiling `text` gives: a finite number above zero, else 0,
+/// which leaves the haze as the title made it.
+pub fn read_haze(text: &str) -> f32 {
+    above_zero(text).unwrap_or(0.0)
+}
+
+/// The creases' strength and reach `text` gives, `<strength>,<metres>`:
+/// each that reads as a number in place of [`CREASES_UNSET`]'s.
+pub fn read_creases(text: &str) -> [f32; 2] {
+    let mut creases = CREASES_UNSET;
+    for (kept, part) in creases.iter_mut().zip(text.split(',')) {
+        if let Ok(value) = part.trim().parse() {
+            *kept = value;
+        }
+    }
+    creases
+}
+
+/// The fill light's settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    /// How much light dark areas get.
+    pub amount: Amount,
+    /// What reflection rays that found nothing get; none for the sky.
+    pub reflected: Option<Reflected>,
+    /// The most the air scatters as a multiple of the light around; 0 for
+    /// what the title has.
+    pub haze: f32,
+    /// The creases' strength and reach in metres.
+    pub creases: [f32; 2],
+    /// Whether the estimate leaves the fill light's own light out.
+    pub own_only: bool,
+    /// Whether the alpha layer's reflections are followed.
+    pub alpha_too: bool,
+}
+
+impl Settings {
+    /// The settings the switches give.
+    fn read() -> Self {
+        Self {
+            amount: AMOUNT.get().map_or(Amount::Off, read_amount),
+            reflected: REFLECTED.get().and_then(read_reflected),
+            haze: HAZE.get().map_or(0.0, read_haze),
+            creases: CREASES.get().map_or(CREASES_UNSET, read_creases),
+            own_only: OWN_ONLY.on(),
+            alpha_too: ALPHA_LAYER.get().is_none_or(|text| text.trim() != "0"),
+        }
+    }
+
+    /// Whether anything is asked of the fill light: light for dark areas
+    /// or for reflections.
+    pub fn asked(&self) -> bool {
+        self.amount != Amount::Off || self.reflected.is_some()
+    }
+
+    /// Whether the fill light follows reflection rays of `layer`: the
+    /// opaque layer's, and the alpha layer's unless left out.
+    pub fn follows_layer(&self, layer: u32) -> bool {
+        layer == OPAQUE_LAYER || (self.alpha_too && layer == ALPHA_LAYER_RAYS)
+    }
+}
+
+/// The settings, read the first time.
+pub fn settings() -> &'static Settings {
+    static SETTINGS: OnceLock<Settings> = OnceLock::new();
+    SETTINGS.get_or_init(Settings::read)
+}
+
+/// Why the fill light leaves a program's output as the title made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// Nothing is asked of it after this program.
+    Unasked,
+    /// No frame's light has been sampled yet for an estimate.
+    Early,
+    /// The haze is left as it is: no ceiling, or an even light.
+    Haze,
+}
+
+/// The share of the estimate and the even level the fill light gives
+/// after `program` with `settings`, a frame's light `sampled` or not yet:
+/// the reflections take theirs, the keeper samples even when only the
+/// reflections ask, and the rest take the amount; an estimate waits for a
+/// frame's light, and the haze for a ceiling and no even light.
+///
+/// # Errors
+///
+/// Returns why the program's output is left as it is.
+pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32, f32), Left> {
+    let (share, even) = match (program, settings.amount, settings.reflected) {
+        (Program::Reflections, _, reflected) => {
+            let reflected = reflected.ok_or(Left::Unasked)?;
+            (reflected.share, reflected.sky)
+        }
+        (Program::Emitted, Amount::Off, Some(_)) => (0.0, 0.0),
+        (_, Amount::Off, _) => return Err(Left::Unasked),
+        (_, Amount::Estimate(share), _) => (share, 0.0),
+        (_, Amount::Even(level), _) => (0.0, level),
+    };
+    let estimates = program == Program::Reflections || even <= 0.0;
+    if program != Program::Emitted && estimates && !sampled {
+        return Err(Left::Early);
+    }
+    if program == Program::Haze && (even > 0.0 || settings.haze <= 0.0) {
+        return Err(Left::Haze);
+    }
+    Ok((share, even))
+}
+
+/// What the passes after a program read and write: PC descriptor handles
+/// in the view heap the list has set, and the sizes of their copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Targets {
+    /// The image the program wrote.
+    pub image: u64,
+    /// The picture's depth; the image again after a program the passes
+    /// read no depth for.
+    pub depth: u64,
+    /// The image's width and height.
+    pub size: [u32; 2],
+    /// The image's depth as a volume, else its layers.
+    pub layers: u32,
+    /// The depth's width and height.
+    pub depth_size: [u32; 2],
+}
+
+/// Whether the ray-tracing structure builder runs, so the title's rays
+/// find what they hit.
+fn builder_runs() -> bool {
+    builder::on() && builder::runs(crate::frames_begun())
+}
+
+/// The layer the reflection rays of a dispatch are of: the first word of
+/// the first root constants the program reads, from `roots`; `u32::MAX`
+/// where it reads none.
+pub fn layer(roots: &[Root], resources: &[Binding]) -> u32 {
+    resources
+        .iter()
+        .find(|binding| binding.root == RootKind::Constants)
+        .and_then(|binding| match roots.get(usize::from(binding.slot)) {
+            Some(Root::Constants(words)) => words.first().copied(),
+            _ => None,
+        })
+        .unwrap_or(u32::MAX)
+}
+
+/// After a dispatch of `made` recorded on `pc` of `host`, with the list's
+/// `state` and title `heaps`: the fill light's passes when the program is
+/// one it follows, an `indirect` dispatch only for the reflections, while
+/// anything is asked of it and the structure builder does not run. The
+/// image and depth are found in the program's tables and judged before the
+/// estimate is planned, and only then readied and bound; whatever is
+/// missing leaves the program's output as the title made it.
+pub(crate) fn after_dispatch(
+    host: &Host,
+    pc: &mut HostList,
+    (state, heaps): (&DrawState, [usize; 2]),
+    made: &HostPipeline,
+    indirect: bool,
+) {
+    let Some(first_stage) = made.stages.first() else {
+        return;
+    };
+    let Some(program) = first_stage.shader.fill_light else {
+        return;
+    };
+    let settings = settings();
+    if (indirect && program != Program::Reflections) || !settings.asked() || builder_runs() {
+        return;
+    }
+    let roots = state.compute.as_slice();
+    let resources = first_stage.translation.resources.as_slice();
+    let rays = layer(roots, resources);
+    if program == Program::Reflections && !settings.follows_layer(rays) {
+        tally(Outcome::Water, settings);
+        return;
+    }
+    if heaps[0] == 0 {
+        return;
+    }
+    let view_heap = unsafe { find::title_heap(heaps[0]) };
+    let tables = find::Tables::new(roots, view_heap, resources);
+    let (image, depth) = tables.look(program);
+    let (Some(image), Some(depth)) = (image, depth) else {
+        unfound(program, &tables, &made.name, settings);
+        return;
+    };
+    if !find::suits(program, &image.shape, &depth.shape) {
+        if !UNSUITED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(target: "d3d12", ?program, format = image.shape.format, "the fill light leaves a program as it is: its image or depth is not of the format or size it takes");
+        }
+        early(program, settings);
+        return;
+    }
+    let Some(passes) = passes::shared(host) else {
+        return;
+    };
+    let (share, even) = match plan(program, settings, SAMPLED.load(Ordering::Relaxed)) {
+        Ok(planned) => planned,
+        Err(Left::Early) => {
+            early(program, settings);
+            return;
+        }
+        Err(Left::Unasked | Left::Haze) => return,
+    };
+    let Some(targets) = find::bound(host, pc, (roots, heaps), (image, depth)) else {
+        unfound(program, &tables, &made.name, settings);
+        return;
+    };
+    follow(pc.list(), passes, program, &targets, (share, even));
+    if program == Program::Reflections {
+        tally(Outcome::Ran(rays), settings);
+    }
+}
+
+/// Records on `list` the passes after `program` over `targets`, giving
+/// `share` of the estimate or an `even` level, the first five told; after
+/// the keeper, a frame's light is sampled.
+fn follow(
+    list: &ID3D12GraphicsCommandList,
+    passes: &passes::Passes,
+    program: Program,
+    targets: &Targets,
+    (share, even): (f32, f32),
+) {
+    if FOLLOWED.fetch_add(1, Ordering::Relaxed) < FOLLOWED_TOLD {
+        tracing::info!(target: "d3d12", ?program, size = ?targets.size, share, even, "the fill light follows a program of the title's");
+    }
+    let constants = passes::constants((share, even), targets, settings());
+    let steps = passes::steps(program, targets, even > 0.0);
+    passes::record(list, passes, targets, &constants, &steps);
+    if program == Program::Emitted {
+        SAMPLED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Counts a reflections' dispatch left as it is for want of a frame's
+/// light or of what the passes need.
+fn early(program: Program, settings: &Settings) {
+    if program == Program::Reflections {
+        tally(Outcome::Early, settings);
+    }
+}
+
+/// Says once that a program's tables held no image or depth the passes
+/// take, counts a reflections' dispatch left as it is, and for the first
+/// [`UNFOUND_TOLD_MOST`] reflections' programs met so tells the views
+/// their tables hold.
+fn unfound(program: Program, tables: &find::Tables<'_>, name: &str, settings: &Settings) {
+    if !UNFOUND_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(target: "d3d12", ?program, "the fill light leaves a program as it is: its tables hold no image or depth it takes");
+    }
+    if program != Program::Reflections {
+        return;
+    }
+    tally(Outcome::Early, settings);
+    let mut told = UNFOUND_TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if told.len() < UNFOUND_TOLD_MOST && !told.iter().any(|seen| seen == name) {
+        told.push(name.to_owned());
+        drop(told);
+        tracing::info!(target: "d3d12", pipeline = name, views = %tables.described(), "the fill light found no image or depth among a reflections program's views");
+    }
+}
+
+/// What came of a dispatch of the reflections' miss program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The fill light ran after it, for rays of this layer.
+    Ran(u32),
+    /// Left as the title made it: rays of water, or of a layer left out.
+    Water,
+    /// Left as the title made it: before a frame's light was sampled, or
+    /// with no image or depth the passes take.
+    Early,
+}
+
+/// The reflections' counts since the last line.
+#[derive(Debug)]
+struct Tally {
+    /// Dispatches the fill light ran after.
+    ran: AtomicU64,
+    /// Frames it ran in.
+    frames: AtomicU64,
+    /// Dispatches of water or of a layer left out.
+    water: AtomicU64,
+    /// Dispatches before a frame's light, or with nothing to take.
+    early: AtomicU64,
+    /// The frame of the last it ran after.
+    last_frame: AtomicU64,
+    /// The layers it ran for: bit 0 opaque, 1 alpha, 2 water, 3 others.
+    layers: AtomicU64,
+}
+
+/// The reflections' tally.
+static TALLY: Tally = Tally {
+    ran: AtomicU64::new(0),
+    frames: AtomicU64::new(0),
+    water: AtomicU64::new(0),
+    early: AtomicU64::new(0),
+    last_frame: AtomicU64::new(u64::MAX),
+    layers: AtomicU64::new(0),
+};
+
+/// When the last tally line was told; none before the first count.
+static TALLY_TOLD: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The layers bits `layers` names, opaque, alpha, water and others, as a
+/// list; `none` for none.
+pub fn layer_names(layers: u64) -> String {
+    let named: Vec<&str> = [(1, "opaque"), (2, "alpha"), (4, "water"), (8, "other")]
+        .into_iter()
+        .filter(|(bit, _)| layers & bit != 0)
+        .map(|(_, name)| name)
+        .collect();
+    if named.is_empty() {
+        String::from("none")
+    } else {
+        named.join(", ")
+    }
+}
+
+/// Counts `outcome` while the reflections are asked for; once ten seconds
+/// have passed since the first count or the last line, an info line tells
+/// the counts, so a run shows the fill light ran after the reflections and
+/// for which layers.
+fn tally(outcome: Outcome, settings: &Settings) {
+    let Some(reflected) = settings.reflected else {
+        return;
+    };
+    let counts = &TALLY;
+    match outcome {
+        Outcome::Ran(layer) => {
+            counts.ran.fetch_add(1, Ordering::Relaxed);
+            counts.layers.fetch_or(1 << layer.min(3), Ordering::Relaxed);
+            let frame = crate::frames_begun();
+            if counts.last_frame.swap(frame, Ordering::Relaxed) != frame {
+                counts.frames.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Outcome::Water => {
+            counts.water.fetch_add(1, Ordering::Relaxed);
+        }
+        Outcome::Early => {
+            counts.early.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let now = Instant::now();
+    let mut told = TALLY_TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(since) = *told else {
+        *told = Some(now);
+        return;
+    };
+    let seconds = now.duration_since(since).as_secs_f32();
+    if seconds < TALLY_SECONDS {
+        return;
+    }
+    *told = Some(now);
+    drop(told);
+    tracing::info!(
+        target: "d3d12",
+        share = reflected.share,
+        sky = reflected.sky,
+        "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames, layers {}, each followed before the screen-space resolve; {} of water or a layer left out and {} early or without their views left as they were",
+        counts.ran.swap(0, Ordering::Relaxed),
+        counts.frames.swap(0, Ordering::Relaxed),
+        layer_names(counts.layers.swap(0, Ordering::Relaxed)),
+        counts.water.swap(0, Ordering::Relaxed),
+        counts.early.swap(0, Ordering::Relaxed),
+    );
+}
+
+#[cfg(test)]
+mod tests;

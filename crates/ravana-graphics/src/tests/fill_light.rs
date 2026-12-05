@@ -1,0 +1,635 @@
+//! Spec 09 3.19's fill light on WARP and the card: its passes build, and
+//! over a wall 10 metres away facing the eye in a room whose surfaces send
+//! out an even 0.5, the keeper's sample and the resolve's lift give dark
+//! texels 0.8 of it, leave lit ones, drop the probes' magenta and hold
+//! stale brightness under four times the estimate; the haze is held under
+//! 1.5 times the light around; and reflection rays that found nothing take
+//! the estimate in place of the sky.
+
+use std::mem::ManuallyDrop;
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER, D3D12_SUBRESOURCE_FOOTPRINT,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList,
+    ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+};
+
+use crate::draw::fill_light::passes::{self, Passes};
+use crate::draw::fill_light::{Amount, Program, Reflected, Settings, Targets, plan};
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::memory::factory::{self, Buffer, Kind};
+
+/// The picture's width and height in the tests: the depth's and the
+/// diffuse light's.
+const PICTURE: [u32; 2] = [128, 72];
+
+/// The half-size images': the light surfaces send out and the
+/// reflections'.
+const HALF: [u32; 2] = [64, 36];
+
+/// The depth of a wall 10 metres away, reversed about a near plane of 0.1.
+const WALL_DEPTH: f32 = 0.01;
+
+/// The light every surface of the room sends out.
+const ROOM: f32 = 0.5;
+
+/// The bytes between rows of a texture copied out.
+const ROW_PITCH: u32 = 512;
+
+/// How far a part read back from R9G9B9E5 may lie from what is wanted:
+/// past a step of its nine-bit mantissa at the values the tests read.
+const SHARED_MARGIN: f32 = 0.01;
+
+/// How far a part read back from R11G11B10 may lie from what is wanted:
+/// past a step of blue's five-bit mantissa below 1, which the card may
+/// round towards zero.
+const PACKED_MARGIN: f32 = 0.03;
+
+/// Hosts on WARP and on the card when there is one.
+fn hosts() -> Vec<Host> {
+    let factory: Option<IDXGIFactory4> =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
+    let warp: Option<IDXGIAdapter1> =
+        factory.and_then(|factory| unsafe { factory.EnumWarpAdapter() }.ok());
+    let card = crate::adapter::chosen().map(|card| card.adapter);
+    let hosts: Vec<Host> = [warp, card]
+        .into_iter()
+        .flatten()
+        .filter_map(|adapter| Host::on(Some(&adapter)).ok())
+        .collect();
+    assert!(!hosts.is_empty());
+    hosts
+}
+
+/// The launcher's settings, an estimate of `share` and reflections of
+/// `reflected`.
+fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
+    Settings {
+        amount: Amount::Estimate(share),
+        reflected,
+        haze: 1.5,
+        creases: [1.0, 0.6],
+        own_only: false,
+        alpha_too: true,
+    }
+}
+
+/// `value`, a small whole number, as a float.
+fn whole(value: u32) -> f32 {
+    f32::from(u16::try_from(value).unwrap())
+}
+
+/// `light` as R9G9B9E5 in 32 bits, as the resolve writes it: the shared
+/// exponent from the brightest part, each part's nine bits rounded.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the exponent is clamped to 0 to 31 and each mantissa to 0 to 511 before"
+)]
+fn shared_exponent(light: [f32; 3]) -> u32 {
+    let top = light.iter().copied().fold(0.0_f32, f32::max);
+    let mut exponent = (top.max(1e-9).log2().floor() + 16.0).clamp(0.0, 31.0);
+    if top * (24.0 - exponent).exp2() >= 511.5 {
+        exponent = (exponent + 1.0).min(31.0);
+    }
+    let scale = (24.0 - exponent).exp2();
+    let [red, green, blue] = light.map(|part| (part * scale + 0.5).clamp(0.0, 511.0) as u32);
+    red | green << 9 | blue << 18 | (exponent as u32) << 27
+}
+
+/// The light an R9G9B9E5 word holds.
+fn light_of(word: u32) -> [f32; 3] {
+    let scale = (whole(word >> 27) - 24.0).exp2();
+    [word, word >> 9, word >> 18].map(|part| whole(part & 511) * scale)
+}
+
+/// The light an R11G11B10 word holds: two parts of six mantissa bits and
+/// one of five, each with five bits of exponent over a bias of 15.
+fn packed_light(word: u32) -> [f32; 3] {
+    let part = |bits: u32, mantissa_bits: u32| {
+        let fraction = whole(bits & ((1 << mantissa_bits) - 1)) / whole(1 << mantissa_bits);
+        let exponent = bits >> mantissa_bits;
+        if exponent == 0 {
+            fraction * (-14.0_f32).exp2()
+        } else {
+            (1.0 + fraction) * (whole(exponent) - 15.0).exp2()
+        }
+    };
+    [
+        part(word & 0x7FF, 6),
+        part((word >> 11) & 0x7FF, 6),
+        part(word >> 22, 5),
+    ]
+}
+
+/// A texture of `format`, `size` texels and `depth` slices in the card's
+/// memory, written through unordered access to begin with.
+fn texture(host: &Host, format: DXGI_FORMAT, size: [u32; 2], depth: u16) -> ID3D12Resource {
+    let description = D3D12_RESOURCE_DESC {
+        Dimension: if depth > 1 {
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        } else {
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        },
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: depth,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    unsafe {
+        host.device().CreateCommittedResource(
+            &raw const heap,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const description,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            None,
+            &raw mut made,
+        )
+    }
+    .unwrap();
+    made.unwrap()
+}
+
+/// The views the tests bind and clear by: a heap the passes see and a
+/// heap of the same views the clears take theirs from.
+struct Views {
+    /// The heap the passes see.
+    seen: ID3D12DescriptorHeap,
+    /// The heap the clears' views come from.
+    plain: ID3D12DescriptorHeap,
+    /// The bytes between views.
+    step: u32,
+}
+
+impl Views {
+    /// Eight views of each heap on `device`.
+    fn new(device: &ID3D12Device) -> Self {
+        let heap = |flags| {
+            let description = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 8,
+                Flags: flags,
+                NodeMask: 0,
+            };
+            unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&raw const description) }
+                .unwrap()
+        };
+        Self {
+            seen: heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE),
+            plain: heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE),
+            step: unsafe {
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            },
+        }
+    }
+
+    /// The processor handle of view `at` of `heap`.
+    fn cpu(&self, heap: &ID3D12DescriptorHeap, at: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + usize::try_from(at * self.step).unwrap(),
+        }
+    }
+
+    /// The card handle of view `at` of the heap the passes see.
+    fn gpu(&self, at: u32) -> u64 {
+        let start = unsafe { self.seen.GetGPUDescriptorHandleForHeapStart() };
+        start.ptr + u64::from(at * self.step)
+    }
+
+    /// Makes view `at` of both heaps an unordered view of `resource`.
+    fn unordered(&self, device: &ID3D12Device, resource: &ID3D12Resource, at: u32) {
+        for heap in [&self.seen, &self.plain] {
+            unsafe {
+                device.CreateUnorderedAccessView(resource, None, None, self.cpu(heap, at));
+            }
+        }
+    }
+
+    /// Makes view `at` of the heap the passes see a shader view of
+    /// `resource`.
+    fn shader(&self, device: &ID3D12Device, resource: &ID3D12Resource, at: u32) {
+        unsafe { device.CreateShaderResourceView(resource, None, self.cpu(&self.seen, at)) };
+    }
+
+    /// Clears view `at`, of `resource`, to `value` in `rect`.
+    fn clear(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        (resource, at): (&ID3D12Resource, u32),
+        value: [u32; 4],
+        rect: Option<RECT>,
+    ) {
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu(at) };
+        let cpu = self.cpu(&self.plain, at);
+        let rects: Vec<RECT> = rect.into_iter().collect();
+        unsafe { list.ClearUnorderedAccessViewUint(gpu, cpu, resource, &value, &rects) };
+    }
+
+    /// Clears view `at`, of `resource`, to the float `value`.
+    fn clear_float(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        (resource, at): (&ID3D12Resource, u32),
+        value: f32,
+    ) {
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu(at) };
+        let cpu = self.cpu(&self.plain, at);
+        let values = [value, value, value, 0.0];
+        unsafe { list.ClearUnorderedAccessViewFloat(gpu, cpu, resource, &values, &[]) };
+    }
+}
+
+/// A barrier moving `resource` from `before` to `after`.
+fn moved(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// A barrier waiting for every unordered access before it.
+fn written() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// Records on `list` a copy of `texture`, of `format`, `size` texels and
+/// `depth` slices, into the read-back buffer `back` at [`ROW_PITCH`].
+fn copy_out(
+    list: &ID3D12GraphicsCommandList,
+    (texture, format): (&ID3D12Resource, DXGI_FORMAT),
+    (size, depth): ([u32; 2], u32),
+    back: &Buffer,
+) {
+    let target = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(back.resource.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: format,
+                    Width: size[0],
+                    Height: size[1],
+                    Depth: depth,
+                    RowPitch: ROW_PITCH,
+                },
+            },
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(texture.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    unsafe { list.CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None) };
+    drop(ManuallyDrop::into_inner(target.pResource));
+    drop(ManuallyDrop::into_inner(source.pResource));
+}
+
+/// The word at `x`, `y` of slice `z` of `back`, `height` rows a slice.
+fn word_at(back: &Buffer, (x, y, z): (u32, u32, u32), height: u32) -> u32 {
+    let at = (z * height + y) * ROW_PITCH + x * 4;
+    let place = std::ptr::with_exposed_provenance::<u32>(back.cpu + usize::try_from(at).unwrap());
+    unsafe { place.read_volatile() }
+}
+
+/// The room on one host: the wall's depth and its shader view, the light
+/// surfaces send out, and the passes.
+struct Room {
+    /// The passes.
+    passes: Passes,
+    /// The views.
+    views: Views,
+    /// The wall's depth.
+    depth: ID3D12Resource,
+    /// The light surfaces send out, half the picture's size.
+    emitted: ID3D12Resource,
+}
+
+/// The depth's unordered view, which clears it.
+const DEPTH_WRITE: u32 = 0;
+
+/// The depth's shader view.
+const DEPTH_READ: u32 = 1;
+
+/// The emitted light's view.
+const EMITTED: u32 = 2;
+
+/// The view of the image a test's program wrote.
+const IMAGE: u32 = 3;
+
+impl Room {
+    /// The room on `host`.
+    fn new(host: &Host) -> Self {
+        let device = host.device();
+        let room = Self {
+            passes: Passes::new(host).unwrap(),
+            views: Views::new(device),
+            depth: texture(host, DXGI_FORMAT_R32_FLOAT, PICTURE, 1),
+            emitted: texture(host, DXGI_FORMAT_R11G11B10_FLOAT, HALF, 1),
+        };
+        room.views.unordered(device, &room.depth, DEPTH_WRITE);
+        room.views.shader(device, &room.depth, DEPTH_READ);
+        room.views.unordered(device, &room.emitted, EMITTED);
+        room
+    }
+
+    /// Records on `list` the room lit: the wall's depth and the emitted
+    /// light cleared, the depth made readable, and the keeper's passes,
+    /// so a frame's light is sampled.
+    fn light(&self, list: &ID3D12GraphicsCommandList, settings: &Settings) {
+        let heaps = [Some(self.views.seen.clone())];
+        unsafe { list.SetDescriptorHeaps(&heaps) };
+        self.views
+            .clear_float(list, (&self.depth, DEPTH_WRITE), WALL_DEPTH);
+        self.views.clear_float(list, (&self.emitted, EMITTED), ROOM);
+        let barriers = [
+            written(),
+            moved(
+                &self.depth,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+        ];
+        unsafe { list.ResourceBarrier(&barriers) };
+        let kept = Targets {
+            image: self.views.gpu(EMITTED),
+            depth: self.views.gpu(EMITTED),
+            size: HALF,
+            layers: 1,
+            depth_size: HALF,
+        };
+        self.follow(list, Program::Emitted, &kept, settings);
+    }
+
+    /// Records on `list` the passes after `program` over `targets`.
+    fn follow(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        program: Program,
+        targets: &Targets,
+        settings: &Settings,
+    ) {
+        let (share, even) = plan(program, settings, true).unwrap();
+        let constants = passes::constants((share, even), targets, settings);
+        let steps = passes::steps(program, targets, even > 0.0);
+        passes::record(list, &self.passes, targets, &constants, &steps);
+    }
+}
+
+/// Closes `list` and runs it on `host`, waiting for it.
+fn ran(host: &Host, list: &mut HostList) {
+    list.close().unwrap();
+    host.run_now(&[list.command_list()]).unwrap();
+}
+
+/// Whether `light` is `wanted` in each part, within `margin`.
+fn near(light: [f32; 3], wanted: f32, margin: f32) -> bool {
+    light.iter().all(|part| (part - wanted).abs() <= margin)
+}
+
+/// Spec 09 case 34: each pass compiles with the system's compiler, the
+/// device takes the root signature and pipelines, and the tiles and grid
+/// are made.
+#[test]
+fn passes_build() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for host in hosts() {
+        Passes::new(&host).unwrap();
+    }
+}
+
+/// The resolve's light after the lift, quarter by quarter: black and the
+/// probes' magenta take 0.8 of the room's 0.5, a lit 0.9 stays, and a
+/// stale 10 is held at four times the estimate.
+#[test]
+fn lifts_dark_texels() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let quarters = [
+        ([0.0, 0.0, 0.0], 0.4),
+        ([1.0, 0.0, 1.0], 0.4),
+        ([10.0, 10.0, 10.0], 1.6),
+        ([0.9, 0.9, 0.9], 0.9),
+    ];
+    for host in hosts() {
+        let room = Room::new(&host);
+        let device = host.device();
+        let light = texture(&host, DXGI_FORMAT_R32_UINT, PICTURE, 1);
+        room.views.unordered(device, &light, IMAGE);
+        let settings = settings(0.8, None);
+        let mut list = HostList::make(&host).unwrap();
+        let pc = list.list().clone();
+        room.light(&pc, &settings);
+        let [width, height] = PICTURE;
+        for (index, (left, _)) in quarters.iter().enumerate() {
+            let column = i32::try_from(index % 2).unwrap();
+            let row = i32::try_from(index / 2).unwrap();
+            let half = [
+                i32::try_from(width / 2).unwrap(),
+                i32::try_from(height / 2).unwrap(),
+            ];
+            let rect = RECT {
+                left: column * half[0],
+                top: row * half[1],
+                right: (column + 1) * half[0],
+                bottom: (row + 1) * half[1],
+            };
+            let word = shared_exponent(*left);
+            room.views
+                .clear(&pc, (&light, IMAGE), [word; 4], Some(rect));
+        }
+        unsafe { pc.ResourceBarrier(&[written()]) };
+        let lifted = Targets {
+            image: room.views.gpu(IMAGE),
+            depth: room.views.gpu(DEPTH_READ),
+            size: PICTURE,
+            layers: 1,
+            depth_size: PICTURE,
+        };
+        room.follow(&pc, Program::Diffuse, &lifted, &settings);
+        let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
+        let barrier = [moved(
+            &light,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        unsafe { pc.ResourceBarrier(&barrier) };
+        copy_out(&pc, (&light, DXGI_FORMAT_R32_UINT), (PICTURE, 1), &back);
+        ran(&host, &mut list);
+        for (index, (_, wanted)) in quarters.iter().enumerate() {
+            let x = (u32::try_from(index % 2).unwrap() * 2 + 1) * width / 4;
+            let y = (u32::try_from(index / 2).unwrap() * 2 + 1) * height / 4;
+            let now = light_of(word_at(&back, (x, y, 0), height));
+            assert!(
+                near(now, *wanted, SHARED_MARGIN),
+                "quarter {index}: {now:?}"
+            );
+        }
+    }
+}
+
+/// The haze, 5 everywhere, is held at 1.5 times the room's light all the
+/// way back, as the grid sees the room as its slow mean does.
+#[test]
+fn caps_the_haze() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let volume = [32_u32, 18];
+    let slices = 4_u16;
+    for host in hosts() {
+        let room = Room::new(&host);
+        let device = host.device();
+        let light = texture(&host, DXGI_FORMAT_R32_UINT, PICTURE, 1);
+        room.views.unordered(device, &light, IMAGE);
+        let haze = texture(&host, DXGI_FORMAT_R11G11B10_FLOAT, volume, slices);
+        room.views.unordered(device, &haze, IMAGE + 1);
+        let settings = settings(0.8, None);
+        let mut list = HostList::make(&host).unwrap();
+        let pc = list.list().clone();
+        room.light(&pc, &settings);
+        room.views.clear(&pc, (&light, IMAGE), [0; 4], None);
+        room.views.clear_float(&pc, (&haze, IMAGE + 1), 5.0);
+        unsafe { pc.ResourceBarrier(&[written()]) };
+        let lifted = Targets {
+            image: room.views.gpu(IMAGE),
+            depth: room.views.gpu(DEPTH_READ),
+            size: PICTURE,
+            layers: 1,
+            depth_size: PICTURE,
+        };
+        room.follow(&pc, Program::Diffuse, &lifted, &settings);
+        let capped = Targets {
+            image: room.views.gpu(IMAGE + 1),
+            depth: room.views.gpu(IMAGE + 1),
+            size: volume,
+            layers: u32::from(slices),
+            depth_size: volume,
+        };
+        room.follow(&pc, Program::Haze, &capped, &settings);
+        let rows = volume[1] * u32::from(slices);
+        let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * rows)).unwrap();
+        let barrier = [moved(
+            &haze,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        unsafe { pc.ResourceBarrier(&barrier) };
+        let format = DXGI_FORMAT_R11G11B10_FLOAT;
+        copy_out(&pc, (&haze, format), (volume, u32::from(slices)), &back);
+        ran(&host, &mut list);
+        for z in 0..u32::from(slices) {
+            let now = packed_light(word_at(&back, (17, 9, z), volume[1]));
+            assert!(near(now, 0.75, PACKED_MARGIN), "slice {z}: {now:?}");
+        }
+    }
+}
+
+/// Reflections whose rays found nothing take the estimate along the
+/// reflected direction, the whole room's light at a share of 1, the sky
+/// they held made no brighter than that and kept at a quarter.
+#[test]
+fn fills_reflections() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for host in hosts() {
+        let room = Room::new(&host);
+        let device = host.device();
+        let reflections = texture(&host, DXGI_FORMAT_R11G11B10_FLOAT, HALF, 1);
+        room.views.unordered(device, &reflections, IMAGE);
+        let mirrors = Reflected {
+            share: 1.0,
+            sky: 0.25,
+        };
+        let settings = settings(0.8, Some(mirrors));
+        let mut list = HostList::make(&host).unwrap();
+        let pc = list.list().clone();
+        room.light(&pc, &settings);
+        room.views.clear_float(&pc, (&reflections, IMAGE), 20.0);
+        unsafe { pc.ResourceBarrier(&[written()]) };
+        let filled = Targets {
+            image: room.views.gpu(IMAGE),
+            depth: room.views.gpu(DEPTH_READ),
+            size: HALF,
+            layers: 1,
+            depth_size: PICTURE,
+        };
+        room.follow(&pc, Program::Reflections, &filled, &settings);
+        let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * HALF[1])).unwrap();
+        let barrier = [moved(
+            &reflections,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        unsafe { pc.ResourceBarrier(&barrier) };
+        let format = DXGI_FORMAT_R11G11B10_FLOAT;
+        copy_out(&pc, (&reflections, format), (HALF, 1), &back);
+        ran(&host, &mut list);
+        for (x, y) in [(5, 5), (40, 20), (63, 35)] {
+            let now = packed_light(word_at(&back, (x, y, 0), HALF[1]));
+            assert!(near(now, ROOM, PACKED_MARGIN), "{x},{y}: {now:?}");
+        }
+    }
+}

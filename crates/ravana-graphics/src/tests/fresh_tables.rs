@@ -52,8 +52,9 @@ fn fills(list: &HostList) -> Vec<(u64, usize, u64)> {
 
 /// A table of a constant buffer 16 bytes into title memory and a slot
 /// with nothing in it is made in two scratch slots, its constants filled
-/// at submission; asked again it is the same table; after the list wrote
-/// title memory it is made again, with its own fill.
+/// at submission, and the list notes them as its root slot's for the
+/// bind; asked again it is the same table; after the list wrote title
+/// memory it is made again, with its own fill.
 #[test]
 fn makes_tables_afresh_on_the_card() {
     let _turn = super::host::CARD
@@ -112,6 +113,10 @@ fn makes_tables_afresh_on_the_card() {
     };
     let offset = card.fresh(&table).unwrap();
     assert_eq!(card.fresh(&table), Some(offset));
+    assert_eq!(
+        card.list.tables.taken(1),
+        Some((offset / DESCRIPTOR_BYTES, 2))
+    );
     let pc = unsafe { heap_of(title_heaps[0]) }.unwrap();
     assert!(offset / DESCRIPTOR_BYTES >= pc.sizing().mirrored);
     assert_eq!(pc.stride(offset / DESCRIPTOR_BYTES), 0);

@@ -69,6 +69,9 @@ pub struct Shader {
     pub bytes: Vec<u8>,
     /// Its translation, once made.
     pub translation: translation::Slot,
+    /// The title program it is, for a compute container the fill light
+    /// follows.
+    pub fill_light: Option<crate::draw::fill_light::Program>,
 }
 
 /// The shaders by the BLAKE3 hash of their containers.
@@ -76,17 +79,22 @@ static SHADERS: LazyLock<Mutex<HashMap<[u8; 32], Arc<Shader>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The shader of `stage` whose container is `bytes`: the one already met
-/// with the same bytes, else a new one.
+/// with the same bytes, else a new one, a compute container known by the
+/// program names the fill light looks for.
 pub fn intern(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let hash = *blake3::hash(bytes).as_bytes();
     let mut shaders = SHADERS.lock().unwrap_or_else(PoisonError::into_inner);
     let shader = shaders.entry(hash).or_insert_with(|| {
         let short = blake3::Hash::from_bytes(hash).to_hex()[..16].to_string();
+        let fill_light = (stage == "compute")
+            .then(|| crate::draw::fill_light::program(bytes))
+            .flatten();
         Arc::new(Shader {
             stage,
             short,
             bytes: bytes.to_vec(),
             translation: translation::Slot::default(),
+            fill_light,
         })
     });
     Arc::clone(shader)

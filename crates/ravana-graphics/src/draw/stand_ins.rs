@@ -1,8 +1,8 @@
 //! What a bind binds where the title gave nothing, so no program reads an
-//! unset root view: for each device, 64 KiB of zeros a root constant or
-//! shader-resource view reads where the title's root argument names no
-//! memory. The descriptor heaps' stand-ins are the PC heap's, through
-//! `descriptor::pc::heaps_for`.
+//! unset root view: for each device, 64 KiB of zeros, all a root constant
+//! view can read, where the title's root argument names no memory or
+//! nothing can hold what it names. The descriptor heaps' stand-ins are the
+//! PC heap's, through `descriptor::pc::heaps_for`.
 
 use std::sync::{Mutex, PoisonError};
 

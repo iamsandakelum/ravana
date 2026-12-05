@@ -470,15 +470,16 @@ frame_rate = 30                   # or 40, 60, "unlimited"; the new runtime only
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
+dark_areas = 0.8                  # light for places ray tracing would reach, 0 to 4
 ```
 
 | Graphics setting | What it does |
 |---|---|
 | `vram_limit` | How much of the card's memory Ravana plans for. `auto` takes what Windows reports for your card. Set it lower if other programs need the card too |
+| `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors |
 
-`texture_detail` and `dark_areas` are still read, so files that set them keep
-working, but this build does not use them yet; the launch screen shows them as
-not in this build yet.
+`texture_detail` is still read, so files that set it keep working, but this
+build does not use it yet; the launch screen shows it as not in this build yet.
 
 Unknown keys are refused with a clear message rather than silently ignored.
 When the same setting is given in more than one place, the most specific
@@ -491,6 +492,7 @@ place wins:
 | Console | `--console` | `RAVANA_CONSOLE` | `[game] console` |
 | Output size | | `RAVANA_OUTPUT` | `[game] output` |
 | Card memory to plan for | | `RAVANA_VRAM_BUDGET_MB`, in MB (6144 for 6 GB) | `[graphics] vram_limit`, in GB |
+| Light in dark areas | | `RAVANA_AMBIENT` | `[graphics] dark_areas` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail, when a bug report asks for it | | `RAVANA_LOG` | |
 | Start in a window | | `RAVANA_WINDOWED=1` | `[game] display = "windowed"` |
@@ -555,8 +557,6 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_PIPELINE_WORKERS` | 1 to 64 | first runtime: half the efficiency cores, 2 to 4; new runtime: two thirds of the logical processors, 2 to 16, or three quarters, 2 to 8, with 32 GiB of memory or less | How many background threads build pipelines, besides one for urgent builds on the first runtime and two for passes over the whole screen on the new one. Lower it if building makes the game stutter |
 | `RAVANA_SCREEN_WAIT_MS` | milliseconds | 10000 | How long a frame waits in all for passes over the whole screen whose pipelines are still building, as the game may draw such a pass only once. |
 | `RAVANA_COMPUTE_WAIT_MS` | milliseconds | 3000 | How long a frame's dispatches wait in all for pipelines still building, as the game may run a compute pass only once; `0` never waits. |
-| `RAVANA_LIBRARY_KEEP_MS` | milliseconds | 100 | Pipelines that took at least this long to build are kept in Ravana's pipeline library, so later runs load them at once; quicker ones come from the driver's own cache |
-| `RAVANA_LIBRARY_MIB` | MiB | 512 | The most the pipeline library may grow to |
 
 **Stability and reports**
 
@@ -665,6 +665,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_RESIDENCY_LIMITED` | `1`, `0` | on with 32 GiB of memory or less | Forces the rules of a PC with little memory on or off: how many pipeline workers run, and texture uploads held to 128 MiB a window (`RAVANA_UPLOAD_STAGE_MB`) |
 | `RAVANA_EARLY_ALL` | `1` | off | Starts building every pipeline as the game creates it, not only those earlier runs drew with |
 | `RAVANA_LIBRARY_STATIC_SAMPLERS` | `1` | off | Lets pipelines whose root signatures hold static samplers into the pipeline library. They are left out as the driver numbers such samplers in the order each process makes them |
+| `RAVANA_LIBRARY_SAVE_BUSY_S` | seconds | 180 | How often the pipeline library is saved while pipelines are still waiting to be built. It is also saved when they are all built, at most every 20 s, and when the game ends. A save holds up the pipelines being kept while it writes |
 | `RAVANA_SAMPLER_ORDER` | `0` | on | Every process makes static samplers in the order kept in `static-samplers.txt`, so the driver's cache finds the pipelines `ravana warm` built. `0` turns this off; `ravana warm` reads it too |
 | `RAVANA_LEAVE_OUT` | short hashes of programs, 16 hex digits each, comma-separated; empty or `none` for none | `02384a60fda6f2d0,731a39171b568298` | Pipelines with a program the list names are never built, and their draws and dispatches are dropped, in place of the default two: a heap-compaction pass that costs 11.85 ms of the card's time a frame, and a heat-haze pass that reads distances the glass pass spoils. List the defaults too to keep them out |
 | `RAVANA_RT_RESOLVE` | anything but `0` | off | Keeps the programs that resolve the hits of traced rays, left out while the ray-tracing structure builder is off |
@@ -672,7 +673,22 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_ACTIVATE_RAYS` | `0` | on | `0` leaves out the pass that activates the screen probes' rays, its dispatches dropped |
 | `RAVANA_WARM_LIBRARY` | `1` | off | A `ravana warm` process keeps the pipelines it builds in the pipeline library and saves it when it ends, so a start loads them from there. For the one process that fills the library |
 | `RAVANA_D3D12_BACKGROUND` | `0` | the driver's choice | `0` turns off the driver's background shader compiling, to measure frame times without it |
-| `RAVANA_ROOT_SRV_DIRECT` | any value | off | Binds the game's root shader-resource and unordered-access views as root views instead of tables of one view; reads past a buffer's end then no longer give zeros. For diagnosis |
+| `RAVANA_ROOT_SRV_DIRECT` | any value | off | Binds the game's root shader-resource and unordered-access views as root views instead of tables of one view; reads past a buffer's end then no longer give zeros, and a draw or dispatch whose view has no copy is dropped. For diagnosis |
+
+**Light**
+
+While the game's ray-tracing structure builder is off, the game's rays find
+nothing, and the light they would have brought is filled in from an estimate
+Ravana works out from the light the visible surfaces send out.
+
+| Switch | Values | Default | What it does |
+|---|---|---|---|
+| `RAVANA_AMBIENT` | a share above 0; `0` or `off`; `constant:` and a level | `[graphics] dark_areas`, else 0.8; off when nothing sets it | The share of the estimate places get where the game's traced light found nothing, raised after the game resolves it, or an even light of that level shaded in creases; `off` leaves the game's own light. The launcher sets it from the file |
+| `RAVANA_AMBIENT_AIR` | a multiple above 0 | 1.5 from the launcher; off when nothing sets it | Holds the light the air scatters under that multiple of the light around, as without traced rays the air of a room takes the sky's light |
+| `RAVANA_AMBIENT_SPECULAR` | `<share>` or `<share>,<sky>`, the sky 0 to 1 | 1 from the launcher; off when nothing sets it | Reflections whose rays found nothing take that share of the estimate along the reflected direction in place of the sky; `<sky>` keeps that much of the sky's light, made no brighter than the estimate |
+| `RAVANA_AMBIENT_SPECULAR_ALPHA` | `0` | on | `0` leaves the reflections of see-through surfaces as the game made them |
+| `RAVANA_AMBIENT_SHADE` | `<strength>,<metres>` | `1,0.6` | How dark the estimate makes creases and how far around a point it looks for them; a strength of 0 leaves creases out |
+| `RAVANA_AMBIENT_ONCE` | `1` | off | The estimate counts only the game's own light, not the estimate's own light that lit surfaces send back, which brightens pale rooms |
 
 **Copies of the game's memory for the card**
 
@@ -691,6 +707,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_WIDE_SPIN` | microseconds | 0 | How long a helper thread, and a thread waiting for the helpers, stays awake looking for work before it sleeps |
 | `RAVANA_PASSES_HOT` | microseconds; `0` for never | 1 | Each submission wakes the helper threads as its preparing begins, and an idle helper stays awake this long after its last work while it lasts |
 | `RAVANA_LAND_ECHO` | `0` | on | What shaders wrote, once put into the game's memory, is not sent up to the card again: a refresh compares the pages it landed in and takes only those the game changed too. `0` takes and sends them like any other written page |
+| `RAVANA_LATE_WAIT` | `1` | off: each submission waited for | `1` sends the game's submissions to the card without a wait for each; a thread of their own brings back what their shaders wrote as the card finishes them, the game's fence signals given meanwhile are set behind them, and a present, a sweep or a submission reaching memory they may write first waits until they have landed. Off while it settles |
 | `RAVANA_SEND_CHANGED` | any value but `0` | off | Every copy with a card buffer takes and sends up only the dwords the game changed, as copies that shaders store into by address always do. Off, the others send up whole the pages the game wrote |
 | `RAVANA_COPIES_IN_PLACE` | `0` | on | The game's buffer copies run on the card at their place in its command lists, so a copy of what a shader wrote earlier in the same submission takes what the shader wrote, and draws before and after it read the bytes as they stand there. `0` does every buffer copy on the processor before the submission's lists run, as before |
 | `RAVANA_SCRATCH_POOL` | `0` | on | Command lists share their scratch memory through up to 128 MiB of spare chunks, given back when a list is reset. `0` lets each list keep its own, which takes more memory |
@@ -739,7 +756,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_ASK_FIRST` | `0` | on | Begins a submission's query on a thread of its own; `0` runs it on the submitting thread. Only the bench tool and tests reach it so far |
 | `RAVANA_ASK_HOLD_ALL` | `1` | off | Each query of the write log holds all memory against other queries rather than only its pages, so queries run one at a time. For diagnosis |
 | `RAVANA_HELPER_PRIORITY` | -2 to 2 | 1: above normal | The priority the write watch's helper threads take. Only the bench tool and tests start one so far |
-| `RAVANA_FAST_CORES` | 0 to 3 | 2 | From 2 up, the write watch's helper threads keep to the performance cores of a hybrid processor |
+| `RAVANA_FAST_CORES` | 0 to 3 | 2 | From 1 up, the thread serving the submission line keeps to the performance cores of a hybrid processor; from 2 up, the write watch's helper threads too |
 
 **Descriptors**
 
@@ -788,6 +805,7 @@ setting in `ravana.toml` that does the same thing.
 |---|---|---|---|
 | `RAVANA_THREAD_DIMENSIONS` | `0` | on | A dispatch the game counts in threads is turned into thread groups by the program's group size. `0` takes the counts as groups |
 | `RAVANA_INDIRECT_WIDE` | `0` | on, on AMD cards | The check that bounds indirect draw arguments runs up to 1,048,576 thread groups in one dispatch. `0` holds it to 65,535, as on other cards |
+| `RAVANA_CLAMP_TOGETHER` | `0` | on | The check that bounds indirect draw arguments takes the game's executions of one record together, in one pass from the first until anything may write what they read, where `0` checks each alone, a pass and two waits on the card for every execution |
 | `RAVANA_SCISSOR_TEST` | `full` | the game's scissors | Widens every scissor to the whole target, to tell geometry that is clipped from geometry never drawn |
 | `RAVANA_LIST_POOL` | `0` | on | Command lists that have run are reset and kept, up to 512. `0` makes a new one every time, which costs tens of milliseconds a frame |
 | `RAVANA_FRESH_OPEN` | `0` | on | Each submission leaves a game list's fresh card list open and empty for the game's next reset. `0` closes it at once |
@@ -795,6 +813,9 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_SPLIT_WAITS` | `0` | on | A submission's lists are split at their memory waits. `0` drops the waits |
 | `RAVANA_CUT_WAITS` | `0` | on | Lists are cut into parts at their memory waits. `0` drops the waits |
 | `RAVANA_WAIT_FORCE` | `0` | on | At each present, queue waits that nothing has met are passed, as waits are not kept across frames. `0` keeps them, which can stall the picture |
+| `RAVANA_SUBMIT_LINE` | `0` | on | The game's queues put their submissions, signals, waits and presents into one line, which a thread of Ravana's works through in order, so the game's threads never stand behind a wait or a card's run. `0` has the game's threads run their work themselves, holding a queue's work behind its waits |
+| `RAVANA_SUBMIT_DEPTH` | a number, 1 or more | 64 | How many submissions may stand in the line when a submission returns. Past it the game's thread waits for room, unless everything in the line stands at a wait |
+| `RAVANA_SUBMIT_FRAMES` | a number | 1 | How many presents may stand in the line when a present returns: with 1 the frame before must have been shown, with 0 this one too |
 | `RAVANA_WAIT_ASK` | `1` | off | A list's wait on memory that is not committed counts as met, asking Windows each time. For a list that waits on memory the game has freed |
 
 **Streaming**
@@ -1248,6 +1269,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Texture copies on the card, with the game's clears and barriers, kept within the card's and the PC's room
 - [x] Pipelines built by background workers, and ahead of play by `ravana warm` from the book of those the game made
 - [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
+- [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
 - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
 
 </details>

@@ -1,0 +1,545 @@
+//! Where the passes after a program find what they work on, spec 09 3.19.3:
+//! among the views of the tables its dispatch bound. The image is the one
+//! the program writes at its place, or for the reflections the first
+//! R11G11B10 image of the program's own views. The depth is the one it
+//! reads at its place unless that view shows a stencil plane; else, for the
+//! diffuse resolve, the first depth among its own views of the image's
+//! size, and for the reflections the first 32-bit depth among them of twice
+//! the image's size, then the first of twice its size among the first 200
+//! views of the frame's table, the one in root parameter 0, a depth with
+//! stencil before one without. The keeper and the haze pass read no depth.
+//! Each view is the title's, judged by its PC copy's description; the two
+//! the passes bind are bound by the scratch slots the dispatch's bind made
+//! their table in, where it made it afresh, as the title's heap may hold
+//! more views than the PC's mirrors, else by their mirrored PC slots,
+//! readied as a draw readies its table's entries.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ravana_programs::native::{Binding, ResourceKind, RootKind};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+};
+
+use super::{Program, Targets};
+use crate::descriptor::heap::DescriptorHeap;
+use crate::descriptor::pc::readable;
+use crate::descriptor::view::{TitleView, placed_address};
+use crate::descriptor::write::view_at;
+use crate::draw::binder::Heaps;
+use crate::draw::heap_pass;
+use crate::draw::plan::DESCRIPTOR_DWORDS;
+use crate::draw::run::CardHeaps;
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::list::state::Root;
+use crate::object::Object;
+use crate::resource::copies::{Ask, copy_of};
+use crate::resource::formats::pc_format;
+use crate::resource::placed::placed_texture;
+
+/// The DXGI format of the diffuse light: R9G9B9E5 as 32-bit integers.
+pub const DIFFUSE_FORMAT: u32 = 42;
+
+/// The DXGI format of the other images: R11G11B10 floats.
+pub const PACKED_FORMAT: u32 = 26;
+
+/// The 32-bit depth formats with stencil: typeless, and depth.
+const DEPTH_STENCIL_32: [u32; 2] = [19, 20];
+
+/// The 32-bit depth formats without stencil: typeless, and depth.
+const DEPTH_32: [u32; 2] = [39, 40];
+
+/// The 24-bit depth formats with stencil: typeless, and depth.
+const DEPTH_STENCIL_24: [u32; 2] = [44, 45];
+
+/// A 32-bit float, as the reflections' depth may be read.
+const FLOAT_32: u32 = 41;
+
+/// The formats that read only a depth's stencil plane.
+const STENCIL_READS: [u32; 2] = [22, 47];
+
+/// A 2D view's dimension in a view description.
+const VIEW_2D: u32 = 4;
+
+/// The views of the frame's table the reflections' last look covers, from
+/// its first.
+const FRAME_TABLE_VIEWS: u32 = 200;
+
+/// Whether a depth place showing a stencil plane was said.
+static STENCIL_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a depth taken from the frame's table was said.
+static FRAME_DEPTH_SAID: AtomicBool = AtomicBool::new(false);
+
+/// A descriptor in a table: the title root parameter holding the table and
+/// the dword the descriptor starts at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    /// The root parameter.
+    pub slot: u8,
+    /// The dword in the table.
+    pub dword: u32,
+}
+
+/// Where the diffuse resolve writes its light.
+pub const DIFFUSE_LIGHT: Place = Place {
+    slot: 1,
+    dword: 176,
+};
+
+/// Where it reads the picture's depth.
+pub const DIFFUSE_DEPTH: Place = Place {
+    slot: 0,
+    dword: 464,
+};
+
+/// Where the keeper writes the light visible surfaces send out.
+pub const EMITTED_LIGHT: Place = Place { slot: 1, dword: 16 };
+
+/// Where the haze pass keeps the light the air scatters.
+pub const HAZE_LIGHT: Place = Place { slot: 1, dword: 32 };
+
+/// Where the miss program writes the reflected light, half the picture's
+/// size.
+pub const REFLECTED_LIGHT: Place = Place {
+    slot: 1,
+    dword: 104,
+};
+
+/// Where it reads the depth it is given, the picture's size.
+pub const REFLECTED_DEPTH: Place = Place {
+    slot: 0,
+    dword: 1000,
+};
+
+/// The place `program` writes its image at.
+pub const fn light_place(program: Program) -> Place {
+    match program {
+        Program::Diffuse => DIFFUSE_LIGHT,
+        Program::Emitted => EMITTED_LIGHT,
+        Program::Haze => HAZE_LIGHT,
+        Program::Reflections => REFLECTED_LIGHT,
+    }
+}
+
+/// A copy as the passes judge it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    /// Its D3D12 resource dimension.
+    pub dimension: i32,
+    /// Its width.
+    pub width: u64,
+    /// Its height.
+    pub height: u32,
+    /// Its depth as a volume, else its layers.
+    pub layers: u16,
+    /// Its DXGI format.
+    pub format: u32,
+}
+
+impl Shape {
+    /// The shape `description` gives.
+    pub fn of(description: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: description.Dimension.0,
+            width: description.Width,
+            height: description.Height,
+            layers: description.DepthOrArraySize,
+            format: u32::try_from(description.Format.0).unwrap_or(0),
+        }
+    }
+
+    /// Whether it is a 2D texture.
+    pub fn flat(&self) -> bool {
+        self.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+    }
+
+    /// Whether it is a volume.
+    pub fn volume(&self) -> bool {
+        self.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0
+    }
+}
+
+/// A view found: where it is and what its copy is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hit {
+    /// Its place.
+    pub place: Place,
+    /// Its copy's shape.
+    pub shape: Shape,
+}
+
+/// Whether `shape` is a 2D depth of 32 bits with or without stencil, or
+/// of 24 with it.
+pub fn depth_like(shape: &Shape) -> bool {
+    shape.flat()
+        && (DEPTH_STENCIL_32.contains(&shape.format)
+            || DEPTH_32.contains(&shape.format)
+            || DEPTH_STENCIL_24.contains(&shape.format))
+}
+
+/// Whether `format` is a 32-bit depth, with stencil or without.
+pub fn depth_32(format: u32) -> bool {
+    DEPTH_STENCIL_32.contains(&format) || DEPTH_32.contains(&format)
+}
+
+/// Whether `depth` is twice `image`'s width and height, a texel either way.
+pub fn twice(depth: &Shape, image: &Shape) -> bool {
+    depth.width.abs_diff(image.width.saturating_mul(2)) <= 1
+        && u64::from(depth.height).abs_diff(u64::from(image.height) * 2) <= 1
+}
+
+/// Whether the image and depth found suit the passes after `program`: the
+/// diffuse light's format for the resolve and R11G11B10 for the rest; a
+/// volume for the haze pass alone; the depth the image's size, or for the
+/// reflections a 32-bit depth or float from the image's size to four times
+/// its width.
+pub fn suits(program: Program, image: &Shape, depth: &Shape) -> bool {
+    let format = if program == Program::Diffuse {
+        DIFFUSE_FORMAT
+    } else {
+        PACKED_FORMAT
+    };
+    let sizes = match program {
+        Program::Reflections => {
+            (depth_32(depth.format) || depth.format == FLOAT_32)
+                && depth.width >= image.width
+                && depth.height >= image.height
+                && depth.width <= image.width.saturating_mul(4)
+        }
+        _ => (depth.width, depth.height) == (image.width, image.height),
+    };
+    image.format == format && sizes && image.volume() == (program == Program::Haze)
+}
+
+/// Whether `view` reads only a depth's stencil plane: a described shader
+/// view, a placed one among them, of a stencil format, or a 2D one of
+/// plane 1.
+pub fn stencil_plane(view: &TitleView) -> bool {
+    let words = match view {
+        TitleView::Resource {
+            description: Some(words),
+            ..
+        } => words.as_slice(),
+        TitleView::Placed {
+            unordered: false,
+            resource,
+            view: placed,
+        } if resource[0] != 1 => &placed[..10],
+        _ => return false,
+    };
+    STENCIL_READS.contains(&pc_format(words[0])) || (words[1] == VIEW_2D && words[6] == 1)
+}
+
+/// The title texture `view` shows, and whether through unordered access: a
+/// resource object's, or the object standing for a placed texture a shader
+/// view shows; none for anything else.
+fn texture_of(view: &TitleView) -> Option<(usize, bool)> {
+    match view {
+        TitleView::Resource { resource, .. } => Some((*resource, false)),
+        TitleView::Unordered { resource, .. } => Some((*resource, true)),
+        TitleView::Placed {
+            unordered: false,
+            resource,
+            view: placed,
+        } => placed_texture(placed_address(placed), resource).map(|object| (object, false)),
+        _ => None,
+    }
+}
+
+/// The shape of the copy of the title texture at `resource`, when it has
+/// one.
+fn copy_shape(resource: usize) -> Option<Shape> {
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }?;
+    let description = unsafe { copy.texture().GetDesc() };
+    Some(Shape::of(&description))
+}
+
+/// The title heap object at `heap`.
+///
+/// # Safety
+///
+/// `heap` is a live title descriptor heap.
+pub unsafe fn title_heap<'a>(heap: usize) -> &'a DescriptorHeap {
+    unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance::<c_void>(heap)) }
+}
+
+/// The tables a dispatch bound, as the passes after it look in them.
+#[derive(Debug)]
+pub struct Tables<'a> {
+    /// The compute root arguments.
+    roots: &'a [Root],
+    /// The title view heap bound.
+    heap: &'a DescriptorHeap,
+    /// The descriptors the program reads.
+    resources: &'a [Binding],
+}
+
+impl<'a> Tables<'a> {
+    /// The tables of `roots` in `heap` for a program reading `resources`.
+    pub fn new(roots: &'a [Root], heap: &'a DescriptorHeap, resources: &'a [Binding]) -> Self {
+        Self {
+            roots,
+            heap,
+            resources,
+        }
+    }
+
+    /// The title handle of the descriptor at `place`, when its root
+    /// argument is a table.
+    fn handle(&self, place: Place) -> Option<u64> {
+        match self.roots.get(usize::from(place.slot)) {
+            Some(Root::Table(table)) => table.checked_add(u64::from(place.dword) * 4),
+            _ => None,
+        }
+    }
+
+    /// The view at `place`, when the view heap holds it.
+    fn view(&self, place: Place) -> Option<TitleView> {
+        let handle = usize::try_from(self.handle(place)?).ok()?;
+        self.heap.slot(handle)?;
+        unsafe { view_at(handle) }
+    }
+
+    /// Whether the program reads a descriptor of `kind` from a table at
+    /// `place`.
+    fn declares(&self, kind: ResourceKind, place: Place) -> bool {
+        self.resources.iter().any(|binding| {
+            binding.kind == kind
+                && binding.root == RootKind::Table
+                && (binding.slot, binding.table_offset) == (place.slot, place.dword)
+        })
+    }
+
+    /// The program's own descriptor of `kind` at `place`, a shader or
+    /// unordered view of a texture with a copy.
+    pub fn entry(&self, kind: ResourceKind, place: Place) -> Option<Hit> {
+        if !self.declares(kind, place) {
+            return None;
+        }
+        let (resource, _) = texture_of(&self.view(place)?)?;
+        Some(Hit {
+            place,
+            shape: copy_shape(resource)?,
+        })
+    }
+
+    /// Whether the view at `place` reads only a stencil plane.
+    fn stencil_at(&self, place: Place) -> bool {
+        self.view(place).is_some_and(|view| stencil_plane(&view))
+    }
+
+    /// The first of the program's own table descriptors of `kind`, as it
+    /// declares them, whose copy `fits`; shader views of a stencil plane
+    /// passed over.
+    fn scan(&self, kind: ResourceKind, fits: impl Fn(&Shape) -> bool) -> Option<Hit> {
+        self.resources
+            .iter()
+            .filter(|binding| binding.kind == kind && binding.root == RootKind::Table)
+            .map(|binding| Place {
+                slot: binding.slot,
+                dword: binding.table_offset,
+            })
+            .filter(|&place| kind != ResourceKind::Srv || !self.stencil_at(place))
+            .filter_map(|place| self.entry(kind, place))
+            .find(|hit| fits(&hit.shape))
+    }
+
+    /// The depth the program reads at `place`, unless that view shows a
+    /// stencil plane, said once.
+    fn usual_depth(&self, program: Program, place: Place) -> Option<Hit> {
+        if self.stencil_at(place) {
+            if !STENCIL_SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!(target: "d3d12", ?program, slot = place.slot, dword = place.dword, "the fill light takes another depth: the depth's place shows a stencil plane");
+            }
+            return None;
+        }
+        self.entry(ResourceKind::Srv, place)
+    }
+
+    /// Among the first 200 views of the frame's table, the first shader
+    /// view of a 2D texture twice `image`'s size: a 32-bit depth with
+    /// stencil at once, said once, else the first without; stencil planes
+    /// passed over.
+    fn frame_depth(&self, image: &Shape) -> Option<Hit> {
+        let mut plain = None;
+        for number in 0..FRAME_TABLE_VIEWS {
+            let dword = number * DESCRIPTOR_DWORDS;
+            let place = Place { slot: 0, dword };
+            let Some(view) = self.view(place) else {
+                continue;
+            };
+            if stencil_plane(&view) {
+                continue;
+            }
+            let Some((resource, false)) = texture_of(&view) else {
+                continue;
+            };
+            let Some(shape) = copy_shape(resource) else {
+                continue;
+            };
+            if !(shape.flat() && twice(&shape, image)) {
+                continue;
+            }
+            let hit = Hit { place, shape };
+            if DEPTH_STENCIL_32.contains(&shape.format) {
+                if !FRAME_DEPTH_SAID.swap(true, Ordering::Relaxed) {
+                    tracing::info!(target: "d3d12", dword, "the fill light takes the reflections' depth from the frame's table, a view the miss program does not read");
+                }
+                return Some(hit);
+            }
+            if plain.is_none() && DEPTH_32.contains(&shape.format) {
+                plain = Some(hit);
+            }
+        }
+        plain
+    }
+
+    /// The image the passes after `program` work on.
+    fn image(&self, program: Program) -> Option<Hit> {
+        let found = self.entry(ResourceKind::Uav, light_place(program));
+        if program != Program::Reflections {
+            return found;
+        }
+        found.or_else(|| {
+            self.scan(ResourceKind::Uav, |shape| {
+                shape.flat() && shape.format == PACKED_FORMAT
+            })
+        })
+    }
+
+    /// The depth the passes after `program` read, with its `image`.
+    fn depth(&self, program: Program, image: Option<Hit>) -> Option<Hit> {
+        let image = image.map(|hit| hit.shape);
+        match program {
+            Program::Emitted | Program::Haze => None,
+            Program::Diffuse => self.usual_depth(program, DIFFUSE_DEPTH).or_else(|| {
+                let size = image.map(|shape| (shape.width, shape.height));
+                self.scan(ResourceKind::Srv, |shape| {
+                    depth_like(shape) && size == Some((shape.width, shape.height))
+                })
+            }),
+            Program::Reflections => {
+                let image = image?;
+                self.usual_depth(program, REFLECTED_DEPTH)
+                    .filter(|hit| twice(&hit.shape, &image))
+                    .or_else(|| {
+                        self.scan(ResourceKind::Srv, |shape| {
+                            depth_like(shape) && depth_32(shape.format) && twice(shape, &image)
+                        })
+                    })
+                    .or_else(|| self.frame_depth(&image))
+            }
+        }
+    }
+
+    /// The image and the depth the passes after `program` take, the image
+    /// standing for the depth where they read none.
+    pub fn look(&self, program: Program) -> (Option<Hit>, Option<Hit>) {
+        let image = self.image(program);
+        let depth = match program {
+            Program::Emitted | Program::Haze => image,
+            Program::Diffuse | Program::Reflections => self.depth(program, image),
+        };
+        (image, depth)
+    }
+
+    /// The table views the program reads, each with its copy's shape, for
+    /// the line telling of a program whose image or depth was not found.
+    pub fn described(&self) -> String {
+        self.resources
+            .iter()
+            .filter(|binding| {
+                binding.root == RootKind::Table
+                    && matches!(binding.kind, ResourceKind::Uav | ResourceKind::Srv)
+            })
+            .map(|binding| {
+                let place = Place {
+                    slot: binding.slot,
+                    dword: binding.table_offset,
+                };
+                let at = format!("{:?} {}:{}", binding.kind, place.slot, place.dword);
+                match self.entry(binding.kind, place) {
+                    Some(hit) => format!(
+                        "{at} {}x{} format {} dimension {}{}",
+                        hit.shape.width,
+                        hit.shape.height,
+                        hit.shape.format,
+                        hit.shape.dimension,
+                        if self.stencil_at(place) {
+                            " stencil plane"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None => format!("{at} nothing"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// Readies the view at `place` of `roots` on the list of `card` for the
+/// passes, written by them when `writes`: the PC handle they bind it by.
+/// Where the dispatch's bind made its table afresh and the table reaches
+/// the view, the scratch slot it was made in, its copy made readable as
+/// the bind makes its own entries; else its mirrored slot, readied as a
+/// draw readies its table's entries, when the slot shows it.
+fn readied(
+    card: &mut CardHeaps<'_>,
+    roots: &[Root],
+    heap: &DescriptorHeap,
+    place: Place,
+    writes: bool,
+) -> Option<u64> {
+    let Some(Root::Table(table)) = roots.get(usize::from(place.slot)) else {
+        return None;
+    };
+    let handle = usize::try_from(table.checked_add(u64::from(place.dword) * 4)?).ok()?;
+    let slot = heap.slot(handle)?;
+    let pc = heap.card_side()?;
+    let number = place.dword / DESCRIPTOR_DWORDS;
+    if let Some((first, count)) = card.list.tables.taken(place.slot)
+        && number < count
+    {
+        readable(card.host, card.list, heap, slot, writes);
+        heap_pass::table_slot(heap, slot, true);
+        return Some(pc.gpu(first + number));
+    }
+    card.ready(*table, place.dword, writes);
+    (slot < pc.sizing().mirrored && pc.shows(slot)).then(|| pc.gpu(slot))
+}
+
+/// The targets of the passes over `image` and `depth`, found in the
+/// tables of `roots` with the title `heaps` bound, readied on `pc` of
+/// `host`: the image for writing and the depth for reading, once when the
+/// image stands for it; none when either slot does not show its view.
+pub fn bound(
+    host: &Host,
+    pc: &mut HostList,
+    (roots, heaps): (&[Root], [usize; 2]),
+    (image, depth): (Hit, Hit),
+) -> Option<Targets> {
+    let view_heap = unsafe { title_heap(heaps[0]) };
+    let mut card = CardHeaps {
+        host,
+        list: pc,
+        title: heaps,
+    };
+    let image_slot = readied(&mut card, roots, view_heap, image.place, true)?;
+    let depth_slot = if depth.place == image.place {
+        image_slot
+    } else {
+        readied(&mut card, roots, view_heap, depth.place, false)?
+    };
+    Some(Targets {
+        image: image_slot,
+        depth: depth_slot,
+        size: [u32::try_from(image.shape.width).ok()?, image.shape.height],
+        layers: u32::from(image.shape.layers),
+        depth_size: [u32::try_from(depth.shape.width).ok()?, depth.shape.height],
+    })
+}

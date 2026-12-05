@@ -735,7 +735,7 @@ mod tests {
 │   output              auto                        2560x1440 for this display │
 │   textures            auto                             not in this build yet │
 │   card memory         auto                                 8 GB on this card │
-│   dark areas          0.8                              not in this build yet │
+│   dark areas          0.8                                   Ravana's default │
 │   console             Xbox Series X                                          │
 │   pipelines           built before play                                      │
 ├──────────────────────────────────────────────────────────────────────────────┤

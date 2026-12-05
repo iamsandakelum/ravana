@@ -4,9 +4,12 @@
 //! device made as `ID3D12Device11` take the newer layout, with two console
 //! methods right before `Signal` and every slot from the old `Signal` on
 //! two further; both tables have 160 slots. Every live queue is noted in
-//! the registry of kinds. Also here: what queues hold while their waits
-//! stand, the page mappings, the values written when lists have run, and
-//! the submission line, generic over its work.
+//! the registry of kinds. A queue made while the submission line runs puts
+//! its submissions, signals, waits and presents into it, for the line's
+//! thread to do; otherwise the title's threads do them, holding a queue's
+//! work behind its waits. Also here: the line, generic over its work, and
+//! its work; what queues hold while their waits stand with the line off;
+//! the page mappings; and the values written when lists have run.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -24,6 +27,7 @@ use crate::object::{
 };
 
 pub mod fallback;
+pub mod jobs;
 pub mod line;
 pub mod pages;
 pub mod present;
@@ -121,8 +125,11 @@ pub struct Queue {
     list_type: u32,
     /// Its description in the PC's form.
     description: Description,
-    /// What it holds while a wait of its stands, in order.
+    /// What it holds while a wait of its stands, in order, with the line
+    /// off.
     held: Mutex<Vec<Held>>,
+    /// Whether its work goes into the submission line.
+    lined: bool,
 }
 
 impl Answers for Queue {
@@ -136,12 +143,15 @@ impl Answers for Queue {
 }
 
 impl Drop for Queue {
-    /// Takes the queue out of the waiting set and forgets its kind once it
-    /// is let go; what it still holds is dropped, signals never set.
+    /// Takes the queue out of the waiting set and forgets its kind and
+    /// its last job in the line once it is let go; what it still holds is
+    /// dropped, signals never set, while its work in the line is still
+    /// done.
     fn drop(&mut self) {
         let address = Object::<Self>::address_of(self);
         fallback::remove(address);
         registry::forget(address);
+        jobs::forget(address);
     }
 }
 
@@ -185,8 +195,9 @@ pub unsafe fn has_newer_layout(this: *const c_void) -> bool {
 }
 
 /// Makes a queue of `description`, in the newer layout when `newer`, and
-/// hands it to the title as `iid`; a queue handed out is noted in the
-/// registry of kinds.
+/// hands it to the title as `iid`; its work goes into the submission line
+/// when the line is wanted. A queue handed out is noted in the registry of
+/// kinds.
 ///
 /// # Safety
 ///
@@ -197,11 +208,46 @@ pub unsafe fn make(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
+    unsafe { make_queue(description, newer, jobs::wanted(), iid, out) }
+}
+
+/// As [`make`], the queue's work going into the submission line whenever
+/// the line's thread runs, whatever its switch: for the tests of the
+/// line's work.
+///
+/// # Safety
+///
+/// As [`make`].
+#[cfg(test)]
+pub(crate) unsafe fn make_lined(
+    description: Description,
+    newer: bool,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let lined = jobs::line().is_some();
+    unsafe { make_queue(description, newer, lined, iid, out) }
+}
+
+/// As [`make`], the queue's work going into the submission line when
+/// `lined`.
+///
+/// # Safety
+///
+/// As [`make`].
+unsafe fn make_queue(
+    description: Description,
+    newer: bool,
+    lined: bool,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
     let table = if newer { &NEWER } else { &OLD };
     let queue = Queue {
         list_type: description.list_type,
         description,
         held: Mutex::new(Vec::new()),
+        lined,
     };
     let made = Object::boxed(table, queue);
     let result = unsafe { object::give::<Queue>(made, iid, out) };
@@ -303,8 +349,25 @@ static WAITS_LOGGED: AtomicU32 = AtomicU32::new(0);
 /// How many waits are logged.
 const WAITS_TOLD: u32 = 8;
 
-/// `Signal(fence, value)`: held behind what the queue holds, else the
-/// fence set now and the queues let release what they hold.
+/// Whether presents pass waits nothing meets: `RAVANA_WAIT_FORCE`, on
+/// unless 0.
+pub(crate) fn forces() -> bool {
+    WAIT_FORCE.on()
+}
+
+/// Whether the queue at `this` puts its work into the submission line.
+///
+/// # Safety
+///
+/// `this` is null or a live queue.
+unsafe fn lined(this: *mut c_void) -> bool {
+    !this.is_null() && unsafe { Object::<Queue>::state(this) }.lined
+}
+
+/// `Signal(fence, value)`: on a queue on the line, put behind what the
+/// queue has in it, or set now when that is nothing; otherwise held
+/// behind what the queue holds, else the fence set now and the queues let
+/// release what they hold.
 ///
 /// # Safety
 ///
@@ -312,6 +375,10 @@ const WAITS_TOLD: u32 = 8;
 unsafe extern "system" fn signal(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
     if fence.is_null() {
         return E_INVALIDARG;
+    }
+    if unsafe { lined(this) } {
+        unsafe { jobs::signal(this.addr(), fence, value) };
+        return S_OK;
     }
     let queue = unsafe { Object::<Queue>::state(this) };
     {
@@ -344,9 +411,11 @@ unsafe extern "system" fn signal_2(
 
 /// `Wait(fence, value)`: on the console a queue runs nothing it is given
 /// until the fence reaches the value, which is how the title orders work
-/// between its queues. A queue holding anything, or a fence below the
-/// value, holds the wait, unless waits are not honoured; a wait for a
-/// value reached, with nothing held, is nothing.
+/// between its queues. On a queue on the line the wait keeps the queue's
+/// place in it, whatever comes after it standing there with it and
+/// nothing else; otherwise a queue holding anything, or a fence below the
+/// value, holds the wait, unless waits are not honoured. A wait for a
+/// value reached, with nothing in the line or held, is nothing.
 ///
 /// # Safety
 ///
@@ -355,8 +424,15 @@ unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    let queue = unsafe { Object::<Queue>::state(this) };
     let reached = unsafe { crate::fence::value(fence) };
+    if unsafe { lined(this) } {
+        let kept = unsafe { jobs::wait(this.addr(), fence, value) };
+        if kept && WAITS_LOGGED.fetch_add(1, Ordering::Relaxed) < WAITS_TOLD {
+            tracing::debug!(target: "d3d12", queue = format_args!("{:#x}", this.addr()), value, reached, "a queue's wait keeps its place in the line");
+        }
+        return S_OK;
+    }
+    let queue = unsafe { Object::<Queue>::state(this) };
     let honoured = fallback::waits_honoured();
     let behind = {
         let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -385,12 +461,13 @@ static CUT_SUBMISSIONS_LOGGED: AtomicU32 = AtomicU32::new(0);
 /// How many submissions cut at waits are logged.
 const CUT_SUBMISSIONS_TOLD: u32 = 8;
 
-/// `ExecuteCommandLists(count, lists)`, with the line off and lists cut at
-/// their waits: when the queue holds nothing, the lists before the first
-/// one cut at a wait run at once and are waited for; the rest go behind
-/// what the queue holds, part by part, each part behind its waits, and the
-/// queues release what they hold. Without a host device nothing runs, said
-/// once.
+/// `ExecuteCommandLists(count, lists)`. On a queue on the line the lists'
+/// PC sides are taken now and put into the line, for its thread to run.
+/// With the line off and lists cut at their waits: when the queue holds
+/// nothing, the lists before the first one cut at a wait run at once and
+/// are waited for; the rest go behind what the queue holds, part by part,
+/// each part behind its waits, and the queues release what they hold.
+/// Without a host device nothing runs, said once.
 ///
 /// # Safety
 ///
@@ -413,6 +490,11 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
         .filter(|pointer| !pointer.is_null())
         .map(|&pointer| unsafe { Object::<List>::state(pointer) })
         .collect();
+    if unsafe { lined(this) } {
+        jobs::submit(this.addr(), &titles, host);
+        crate::memory::tell(host);
+        return;
+    }
     let queue = unsafe { Object::<Queue>::state(this) };
     let holds = !queue
         .held
@@ -511,31 +593,48 @@ pub const fn presenting_at(presents: u64, last: u64, now: u64) -> bool {
     presents >= 2 && now.saturating_sub(last) <= PRESENTING_GAP_MS
 }
 
-/// `PresentX(planes, plane parameters, parameters)`, with the line off:
-/// what the queues hold is released, forced past waits nothing meets
-/// unless `RAVANA_WAIT_FORCE=0`, as waits are not kept across frames; the
-/// present is counted and its time noted, told at frames that are powers
-/// of two, and given with its planes to the output once one is set. While
-/// no output shows the picture, that is said once.
+/// `PresentX(planes, plane parameters, parameters)`: the present is
+/// counted and its time noted, told at frames that are powers of two, and
+/// its planes read now. On a queue on the line it goes behind everything
+/// given before it, in every queue, for the line's thread to give to the
+/// output, the call returning once no more presents than the line allows
+/// are in it; the line passes waits nothing meets itself. With the line
+/// off, what the queues hold is released first, forced past waits nothing
+/// meets unless `RAVANA_WAIT_FORCE=0`, as waits are not kept across
+/// frames, and the present goes to the output at once.
 ///
 /// # Safety
 ///
-/// `this` is a live queue.
+/// `this` is null or a live queue.
 unsafe extern "system" fn present_x(
-    _this: *mut c_void,
+    this: *mut c_void,
     planes: u32,
     plane_parameters: *const c_void,
     parameters: *const c_void,
 ) -> i32 {
-    fallback::release(WAIT_FORCE.on());
+    let on_line = unsafe { lined(this) };
+    if !on_line {
+        fallback::release(WAIT_FORCE.on());
+        crate::list::flights::drain();
+    }
     LAST_PRESENT_MS.store(crate::resource::room::now_ms(), Ordering::Relaxed);
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         tracing::info!(target: "d3d12", frame, "the title presents");
     }
     let given = present::read(frame, planes, plane_parameters.addr(), parameters.addr());
-    if !present::show(&given) && !UNSHOWN_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "the title presents, but the output that shows its picture is not written yet");
+    if on_line {
+        jobs::present(this.addr(), given);
+    } else {
+        show(&given);
     }
     S_OK
+}
+
+/// Gives the present `given` to the output once one is set; while no
+/// output shows the picture, that is said once.
+fn show(given: &Present) {
+    if !present::show(given) && !UNSHOWN_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "the title presents, but the output that shows its picture is not written yet");
+    }
 }
