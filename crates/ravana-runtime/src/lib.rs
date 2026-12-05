@@ -18,6 +18,7 @@ mod changes;
 mod cpu;
 mod crash;
 mod exit;
+mod heap;
 mod image;
 mod libraries;
 mod lock;
@@ -353,6 +354,7 @@ fn bootstrap() -> Result<u32, String> {
     ravana_input::install(image.base_address(), BUILD.get());
     ravana_prompts::install(image.base_address(), BUILD.get());
     pager::install(image.base_address(), BUILD.get())?;
+    heap::install(image.base_address(), BUILD.get());
     output::apply(image, console);
     upscaler::apply(image, console);
     changes::write_sites(image);

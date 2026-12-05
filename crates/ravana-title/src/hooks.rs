@@ -5,8 +5,10 @@
 
 use crate::identity;
 
+mod combined;
 mod heap;
 
+pub use combined::WriteCombinedWrites;
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 
 /// A function of the game's that Ravana's code takes the place of.
@@ -117,6 +119,8 @@ pub struct Hooks {
     pub stream_pager: StreamPager,
     /// The statements that a range of the graphics heap is written.
     pub heap_events: HeapEvents,
+    /// The writes into the write-combined heap.
+    pub write_combined: WriteCombinedWrites,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -189,6 +193,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
         window_b: 0x9E1_DAD0,
     },
     heap_events: heap::HEAP_EVENTS_1_0_2_1,
+    write_combined: combined::WRITE_COMBINED_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -317,6 +322,25 @@ mod tests {
         assert_eq!(
             heap.verify(base, |address, _| address != kick),
             Some(heap.kick.offset)
+        );
+    }
+
+    /// The write-combined heap's functions lie in the code with a start a
+    /// jump fits in, and its check names the first whose start differs.
+    #[test]
+    fn the_write_combined_functions_lie_in_the_code() {
+        let writes = &HOOKS_1_0_2_1.write_combined;
+        for (_, function) in writes.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let base = 0x1_4000_0000;
+        assert_eq!(writes.verify(base, |_, _| true), None);
+        let release = base + writes.release.offset;
+        assert_eq!(
+            writes.verify(base, |address, _| address != release),
+            Some(writes.release.offset)
         );
     }
 
