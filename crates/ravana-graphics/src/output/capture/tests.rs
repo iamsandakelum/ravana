@@ -77,7 +77,7 @@ fn names_and_judges_frames() {
 
 /// A texture a kept frame drew is named by its tag and saved scaled to
 /// show what it holds: single floats over their range, 24-bit depth over
-/// its range, colours over their largest finite channel with infinities
+/// its range, colours over the 99.5th hundredth of their channels with infinities
 /// as zero, and formats read neither way left out.
 #[test]
 fn drawn_textures_scale_to_what_they_hold() {

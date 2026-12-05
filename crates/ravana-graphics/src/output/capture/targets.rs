@@ -6,10 +6,12 @@
 //! frame shows. At that frame's present each is copied back beside the
 //! frame, its first level, and saved as
 //! `frame-<process>-<frame>-t<order>-f<format>-<width>x<height>.png`,
-//! floats scaled by the largest value they hold and depth by its range,
-//! so a pass whose output went wrong shows in what it wrote; a line names
-//! each with the state and the list it was first wanted in. Copying many textures
-//! back stalls the frame it keeps.
+//! colours scaled by the 99.5th hundredth of what they hold and depth by
+//! its range, so a pass whose output went wrong shows in what it wrote; a
+//! line names each with the state and the list it was first wanted in,
+//! and `frame-<process>-<frame>-calls.txt` keeps the order of the frame's
+//! calls, each with its list and its stages' short hashes, and of the first
+//! writes among them. Copying many textures back stalls the frame it keeps.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -30,7 +32,14 @@ static TARGETS: Flag = Flag::new("RAVANA_CAPTURE_TARGETS", Rule::SetNotZero);
 const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
 
 /// The most textures one kept frame keeps.
-const MOST: usize = 256;
+const MOST: usize = 512;
+
+/// The most lines of the order of calls and first writes a kept frame keeps.
+const MOST_OPS: usize = 40_000;
+
+/// The order of calls and first writes of kept frames not presented yet:
+/// the frame and the line.
+static OPS: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
 
 /// A texture a kept frame wrote: the frame, the copy, the state it was
 /// first wanted in and the number of the list that first wanted it so.
@@ -63,6 +72,66 @@ pub fn note(copy: &Arc<PcTexture>, state: u32, list: u64) {
     let count = noted.iter().filter(|(at, _, _, _)| *at == frame).count();
     if !known && count < MOST {
         noted.push((frame, Arc::clone(copy), state, list));
+        drop(noted);
+        let shape = unsafe { copy.texture().GetDesc() };
+        let line = format!(
+            "list {list} writes t{count:03} f{} {}x{} in state {state:#x}",
+            copy.format(),
+            shape.Width,
+            shape.Height
+        );
+        add_op(frame, line);
+    }
+}
+
+/// Adds `line` to the order of calls and first writes of `frame`, within
+/// the most a frame keeps.
+fn add_op(frame: u64, line: String) {
+    let mut ops = OPS.lock().unwrap_or_else(PoisonError::into_inner);
+    if ops.iter().filter(|(at, _)| *at == frame).count() < MOST_OPS {
+        ops.push((frame, line));
+    }
+}
+
+/// Adds a call list number `list` records, as `what` tells it, to the
+/// order of calls and first writes of the frame being built when it is one
+/// kept with its textures.
+pub fn op(list: u64, what: impl FnOnce() -> String) {
+    let frame = crate::queue::presents() + 1;
+    if noting(frame) {
+        add_op(frame, format!("list {list} {}", what()));
+    }
+}
+
+/// Writes the order of calls and first writes of frame `number` beside its
+/// pictures, as `frame-<process>-<frame>-calls.txt`, those of earlier
+/// frames let go.
+fn write_ops(number: u64) {
+    let lines: Vec<String> = {
+        let mut ops = OPS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (now, later): (Vec<_>, Vec<_>) = ops.drain(..).partition(|(at, _)| *at <= number);
+        *ops = later;
+        now.into_iter()
+            .filter(|(at, _)| *at == number)
+            .map(|(_, line)| line)
+            .collect()
+    };
+    if lines.is_empty() {
+        return;
+    }
+    let Ok(config) = ravana_core::Config::load(&ravana_core::ConfigOverrides::default()) else {
+        return;
+    };
+    let name = format!("frame-{}-{number}-calls.txt", std::process::id());
+    let path = config.logs_dir().join(name);
+    if let Err(error) = std::fs::write(
+        &path,
+        lines.join(
+            "
+",
+        ),
+    ) {
+        tracing::warn!(target: "host", %error, "the calls of a kept frame could not be written");
     }
 }
 
@@ -80,6 +149,7 @@ pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u
             .filter(|(at, _, _, _)| *at == number)
             .collect()
     };
+    write_ops(number);
     let mut copies = Vec::with_capacity(taken.len());
     for (order, (_, copy, first, writer)) in taken.iter().enumerate() {
         let state = D3D12_RESOURCE_STATES(copy.state().cast_signed());

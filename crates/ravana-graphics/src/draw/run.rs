@@ -651,6 +651,7 @@ unsafe fn run(
         return;
     }
     pc.indirect.keep(Arc::clone(&made));
+    note_call(pc, pipeline, || format!("{call:?}"));
     if record(pc, state, recorded.topology, &made) {
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
@@ -663,6 +664,20 @@ unsafe fn run(
     if matches!(call, Call::Dispatch) || stores(&made) {
         pc.indirect.close_batch();
     }
+}
+
+/// Adds the call `what` tells, of `pipeline`, that `pc` records to the
+/// order of calls of a frame kept with its textures, with its stages'
+/// short hashes.
+fn note_call(pc: &HostList, pipeline: &Pipeline, what: impl FnOnce() -> String) {
+    crate::output::capture::targets::op(pc.number(), || {
+        let stages: Vec<String> = pipeline
+            .stages()
+            .iter()
+            .map(|shader| format!("{} {}", shader.stage, shader.short))
+            .collect();
+        format!("{} [{}]", what(), stages.join(", "))
+    });
 }
 
 /// Whether a program of `made` can store to buffer memory, which what
@@ -1114,6 +1129,7 @@ unsafe fn run_indirect(
         dropped(Why::Unbound);
         return;
     }
+    note_call(pc, pipeline, || format!("indirect {call:?} most {most}"));
     execute(pc, made_signature, &reading);
     if kind == DISPATCH || stores(&made) {
         pc.indirect.close_batch();

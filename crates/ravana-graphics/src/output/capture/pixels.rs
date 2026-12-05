@@ -232,15 +232,34 @@ const fn finite(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
 
-/// `values` as grey 8-bit pixels over their range, from the least to the
-/// largest finite one.
+/// The values at shares `low` and `high` of the way through `values`
+/// sorted, finite ones only, from a sample of at most 65,536 of them; a
+/// few bright values then do not leave the rest black.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "shares are within [0, 1] and samples far below 2^24"
+)]
+fn bounds(values: impl Iterator<Item = f32>, (low, high): (f32, f32)) -> (f32, f32) {
+    let all: Vec<f32> = values.map(finite).collect();
+    let step = (all.len() / 65_536).max(1);
+    let mut sample: Vec<f32> = all.iter().step_by(step).copied().collect();
+    sample.sort_by(f32::total_cmp);
+    let at = |share: f32| {
+        let last = sample.len().saturating_sub(1);
+        sample
+            .get(((last as f32) * share).round() as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    (at(low), at(high))
+}
+
+/// `values` as grey 8-bit pixels over their range, from the 0.5th to the
+/// 99.5th hundredth of the finite ones.
 fn over_range(values: &[f32]) -> Vec<u8> {
-    let (low, high) = values
-        .iter()
-        .map(|&value| finite(value))
-        .fold((f32::MAX, f32::MIN), |(low, high), value| {
-            (low.min(value), high.max(value))
-        });
+    let (low, high) = bounds(values.iter().copied(), (0.005, 0.995));
     let span = (high - low).max(f32::MIN_POSITIVE);
     values
         .iter()
@@ -250,7 +269,8 @@ fn over_range(values: &[f32]) -> Vec<u8> {
 
 /// The pixels of `frame`, a texture a kept frame drew, as 8-bit red,
 /// green and blue scaled to show what it holds: depth and other single
-/// values over their range, colours over the largest finite channel,
+/// values over their range, colours over the 99.5th hundredth of their
+/// finite channels,
 /// infinities and NaNs as zero; `None` for formats read neither here nor
 /// by [`texel`].
 #[expect(
@@ -278,11 +298,12 @@ pub(super) fn scaled(frame: &Frame) -> Option<Vec<u8>> {
         let values: Vec<f32> = texels.iter().map(|(texel, _)| texel[0]).collect();
         return Some(over_range(&values));
     }
-    let high = texels
-        .iter()
-        .flat_map(|(texel, _)| texel[..3].iter().copied())
-        .map(finite)
-        .fold(0.0_f32, f32::max);
+    let (_, high) = bounds(
+        texels
+            .iter()
+            .flat_map(|(texel, _)| texel[..3].iter().copied()),
+        (0.0, 0.995),
+    );
     let scale = if high > 0.0 { 1.0 / high } else { 1.0 };
     Some(
         texels
