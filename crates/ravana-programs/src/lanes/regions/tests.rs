@@ -101,7 +101,7 @@ fn a_branch_the_whole_wave_takes_has_a_region_only_for_groups() {
     assert!(wave.every_lane(1));
     let group = Variant {
         group: true,
-        pairs: false,
+        ..Variant::default()
     };
     let groups = Regions::of(&program, &lanes, group).unwrap();
     assert!(!groups.every_lane(1));
@@ -116,12 +116,48 @@ fn a_loops_latch_lies_in_its_region_with_pairs() {
     let plain_regions = Regions::of(&program, &lanes, Variant::default()).unwrap();
     assert!(plain_regions.every_lane(1));
     let pairs = Variant {
-        group: false,
         pairs: true,
+        ..Variant::default()
     };
     let paired = Regions::of(&program, &lanes, pairs).unwrap();
     assert!(!paired.every_lane(1) && paired.every_lane(2));
     assert_eq!(loop_branches(&program, &lanes), [1]);
     let taken = LaneForm::of(&program, &BTreeSet::new(), &BTreeSet::from([1])).unwrap();
     assert_eq!(loop_branches(&program, &taken), []);
+}
+
+/// A block past the join of a branch some lanes skip, in an arm of a
+/// branch on an SCC there, lies in the first branch's region as reached
+/// from it, the join post-dominating the branch but the arm not; with
+/// regions ending at the join, the last resort's, every lane runs it.
+#[test]
+fn bounded_regions_end_where_the_lanes_join() {
+    let program = built(
+        &[
+            vopc("v_cmp_gt_u32", int(16), 0),
+            sop1("s_and_saveexec_b64", 22, VCC),
+            sopp("s_cbranch_execz", 1),
+            vop1("v_mov_b32", 1, int(5)),
+            sop2("s_or_b64", EXEC, EXEC, 22),
+            sopc("s_cmp_eq_u32", 0, int(0)),
+            sopp("s_cbranch_scc1", 1),
+            vop1("v_mov_b32", 2, int(5)),
+            sopp("s_endpgm", 0),
+        ],
+        true,
+        8,
+    );
+    let lanes = plain(&program);
+    let every = |variant| {
+        let regions = Regions::of(&program, &lanes, variant).unwrap();
+        (0..5)
+            .map(|block| regions.every_lane(block))
+            .collect::<Vec<bool>>()
+    };
+    assert_eq!(every(Variant::default()), [true, false, true, false, true]);
+    let bounded = Variant {
+        bounded: true,
+        ..Variant::default()
+    };
+    assert_eq!(every(bounded), [true, false, true, true, true]);
 }

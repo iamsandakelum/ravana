@@ -6,8 +6,9 @@
 //! row masks pick rows by the console lane. A read of a lane the console
 //! holds inactive is invalid unless the instruction fetches inactive
 //! lanes, which it may only where every lane of the console wave runs the
-//! block: a host lane on another path cannot be read. An invalid read
-//! gives 0 with bound control; else the lane keeps its value.
+//! block: a host lane on another path cannot be read, though in the last
+//! resort a DPP read takes what the host holds there, named inexact. An
+//! invalid read gives 0 with bound control; else the lane keeps its value.
 
 use super::attempt::{Attempt, Form};
 use super::scalar::field;
@@ -23,6 +24,12 @@ const PATTERN: &str = "a DPP lane pattern";
 
 /// Why a read of inactive lanes some host lanes cannot give is refused.
 pub(super) const OUTSIDE_BRANCH: &str = "a permlane fetch from lanes outside the host branch";
+
+/// What a DPP read of inactive lanes, where not every lane runs the block,
+/// gives in the last resort: each lane read as the host holds it, which
+/// for a lane on another path need not be what the console holds there.
+pub(super) const FETCH_ELSEWHERE: &str =
+    "a DPP read of inactive lanes on other paths, as the host holds them";
 
 /// Why a compare reading another lane is refused.
 const SHUFFLED_COMPARE: &str = "a DPP compare";
@@ -70,6 +77,10 @@ pub(super) struct Read {
     pub(super) fetch_inactive: bool,
     /// Whether an invalid read gives 0.
     pub(super) zero: bool,
+    /// Whether inactive lanes fetched where not every lane runs the block
+    /// are read as the host holds them, named inexact, rather than
+    /// refused: a DPP read in the last resort.
+    pub(super) held: bool,
 }
 
 impl Attempt<'_> {
@@ -131,6 +142,7 @@ impl Attempt<'_> {
                     bounded,
                     fetch_inactive,
                     zero: bound_ctrl,
+                    held: self.modes.last_resort,
                 };
                 (read, [row_mask, bank_mask])
             }
@@ -144,6 +156,7 @@ impl Attempt<'_> {
                     bounded: None,
                     fetch_inactive,
                     zero: true,
+                    held: self.modes.last_resort,
                 };
                 (read, [EVERY; 2])
             }
@@ -229,6 +242,7 @@ impl Attempt<'_> {
             bounded: None,
             fetch_inactive: modifiers.opsel & 1 != 0,
             zero: modifiers.opsel & 2 != 0,
+            held: false,
         };
         let Some(Field::Vector { register, .. }) = op.fields.destination else {
             return Err(op.machine.name());
@@ -251,13 +265,15 @@ impl Attempt<'_> {
     /// block, and whether the read is valid, none where it always is: the
     /// lane must be in bounds, and active on the console unless inactive
     /// lanes are fetched. An invalid read reads the lane `lane` itself and
-    /// gives 0 where `read` says so.
+    /// gives 0 where `read` says so. A fetch of inactive lanes where not
+    /// every lane of the wave runs the block reads them as the host holds
+    /// them, named inexact, where `read` says so.
     ///
     /// # Errors
     ///
-    /// Refuses a fetch of inactive lanes where not every lane of the wave
-    /// runs the block, the block then needing every lane, and returns why
-    /// the guard is missing.
+    /// Refuses any other fetch of inactive lanes where not every lane of
+    /// the wave runs the block, the block then needing every lane, and
+    /// returns why the guard is missing.
     pub(super) fn read_valid(
         &mut self,
         value: dxil::Value,
@@ -267,7 +283,10 @@ impl Attempt<'_> {
         let active = if read.fetch_inactive {
             let block = self.site.block;
             if !self.every_lane(block) {
-                return Err(self.need(block, OUTSIDE_BRANCH));
+                if !read.held {
+                    return Err(self.need(block, OUTSIDE_BRANCH));
+                }
+                self.out.inexact.insert(FETCH_ELSEWHERE);
             }
             None
         } else {

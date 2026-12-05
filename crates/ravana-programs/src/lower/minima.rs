@@ -3,33 +3,77 @@
 //! work in the lanes whose key that is, using the minimum as a scalar
 //! there; a minimum of all ones says no lane holds a key. Run per host
 //! wave, each lane meets its keys in the same order and does the same
-//! work with each, only in another round, so long as the minimum and every
-//! scalar made from it reach nothing but the lanes whose key it is and the
-//! test for all ones, the section's own working reaches no lane that reads
-//! it, every value a lane carries from round to round is a mask or changes
-//! only in the rounds that take it or with what keeps its state, and
-//! nothing in the loop reads other lanes, reads a mask as a number,
-//! branches on such a scalar or writes memory. Under the match the minimum
-//! is the reading lane's own key, so what is made from it there keeps each
-//! lane's state too. Where that is proven, a mesh program's minimum there
-//! may be its host wave's own, and its halves need not meet.
+//! work with each, only in another round, so long as a round in which a
+//! lane only waits changes nothing it reads later. So the minimum, every
+//! scalar made from it and every mask the match makes reach nothing but
+//! the lanes whose key it is; what a round makes before the match is made
+//! again at its start in every lane it runs and read only up to the match
+//! and under it; after the match only state changed under it alone is
+//! read; the loop writes no memory, reads no other lane, reads no mask as
+//! a number, branches on no such scalar nor on what other lanes of a round
+//! hold, leaves for one block and only where no lane is left, where the
+//! minimum is all ones or, before the match, on what held before the loop,
+//! and no scalar it writes is read past it; the lanes wait in one
+//! mask besides EXEC, which rounds only clear and EXEC holds as each round
+//! starts, a lane leaving it outside the match only by a test of its state
+//! that no lane passes as it enters; and the section's own working, kept by
+//! the section's later steps, reaches no lane that reads it, followed
+//! through joins and every write over it in the loop or after it. Under
+//! the match the minimum is the reading lane's own key, so what is made
+//! from it there keeps each lane's state too. Where that is proven, a mesh
+//! program's minimum there may be its host wave's own, and its halves need
+//! not meet.
+
+mod entry;
+mod waiting;
 
 use std::collections::BTreeSet;
 
+use self::waiting::Waiting;
 use super::attempt::{Attempt, has_effect};
 use super::ballot::reads_mask_number;
-use super::cross::reads_lanes;
-use super::operand::inline;
+use super::cross::{keeps_old, reads_lanes};
+use super::operand::{inline, loop_nests, within};
 use super::section::{Reduction, Simulated, section_end_in, simulated, starts_section};
 use crate::front::graph::{dominates, dominators, reverse_postorder};
-use crate::front::ir::{Def, Op, Phi, Program, Site, Value};
-use crate::isa::effects::Register;
-use crate::isa::fields::{EXEC, Field};
-use crate::lanes::bdd::Atom;
-use crate::lanes::form::{LaneExit, LaneForm};
+use crate::front::ir::{Def, Exit, Op, Phi, Program, Site, Value};
+use crate::isa::effects::{Register, effects};
+use crate::isa::fields::{Dpp, EXEC, Field};
+use crate::lanes::bdd::{Atom, Node};
+use crate::lanes::form::{Key, LaneExit, LaneForm};
 
 /// The key no lane holds: all ones, the unsigned minimum's identity.
 const NO_KEY: u32 = u32::MAX;
+
+/// The SGPR code of EXEC's high dword.
+const EXEC_HIGH: u8 = EXEC + 1;
+
+/// The sub-dword destination selection of the whole dword; those below it
+/// write a byte or a word.
+const WHOLE_DWORD: u8 = 6;
+
+/// A DPP row or bank mask that writes every row or bank.
+const EVERY_ROW: u8 = 0xF;
+
+/// The scalar operations that set SCC just where the dwords they write are
+/// not all zero, by name's start: the bitwise ones, saves of EXEC among
+/// them.
+const NONZERO_SCC: [&str; 11] = [
+    "s_and_", "s_or_", "s_xor_", "s_andn1_", "s_andn2_", "s_orn1_", "s_orn2_", "s_nand_", "s_nor_",
+    "s_xnor_", "s_not_",
+];
+
+/// The vector instructions that keep part of a register they write in
+/// lanes they run, or move its old value elsewhere: a lane write, a
+/// permlane, an M0-relative move, a swap, and the second step of an
+/// interpolation, which adds into it.
+const KEEPING: [&str; 5] = [
+    "v_writelane",
+    "v_permlane",
+    "v_movrel",
+    "v_swap",
+    "v_interp_p2",
+];
 
 /// Where a value is read: by an instruction, or as an argument of a join.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,45 +110,883 @@ pub(super) fn waterfall_minimum(
     start: usize,
     end: usize,
 ) -> bool {
-    let reads = reads_of(program);
-    let Some((key, minima, leftovers)) = section_minima(program, lanes, &reads, block, start, end)
-    else {
-        return false;
-    };
-    let (order, place) = reverse_postorder(program);
-    let dominator = dominators(program, &order, &place);
-    let Some((header, body)) = innermost_loop(program, &place, &dominator, block) else {
-        return false;
-    };
-    let section = |site: Site| site.block == block && site.op >= start && site.op <= end;
-    if !quiet(program, lanes, &body, &section) {
-        return false;
+    Waterfall::of(program, lanes, (block, start, end)).is_some_and(|waterfall| waterfall.proven())
+}
+
+/// A whole-wave section taking a minimum, and the loop around it, as the
+/// proof reads them.
+struct Waterfall<'a> {
+    /// The program.
+    program: &'a Program,
+    /// Its lane form.
+    lanes: &'a LaneForm,
+    /// Each value's reads, by value number.
+    reads: Vec<Vec<Read>>,
+    /// What defines each value.
+    defs: Vec<Def>,
+    /// The values some instruction reads, and the arguments of the joins
+    /// among them, in turn.
+    live: BTreeSet<Value>,
+    /// The section's block, first instruction and last.
+    section: (usize, usize, usize),
+    /// The key the section takes the minimum of.
+    key: Value,
+    /// The minima it leaves.
+    minima: Vec<Value>,
+    /// The vector values of its working it leaves.
+    leftovers: Vec<Value>,
+    /// The loop's header.
+    header: usize,
+    /// The loop's blocks.
+    body: BTreeSet<usize>,
+    /// The blocks of the loop a round may pass before it reaches the
+    /// match's block, that block among them.
+    ahead: BTreeSet<usize>,
+    /// The headers of the loops each block lies in, by block.
+    nests: Vec<BTreeSet<usize>>,
+    /// The match: the compare that takes the lanes whose key is the
+    /// minimum.
+    matched: Site,
+    /// The instructions that run under the match.
+    under: BTreeSet<Site>,
+}
+
+impl<'a> Waterfall<'a> {
+    /// The waterfall around the section of `program`, whose lane form is
+    /// `lanes`, from instruction `start` to `end` of `block`: none where
+    /// the section leaves no single minimum of one key, lies in no loop,
+    /// the loop is not quiet, or it has no single match or one inside a
+    /// loop of its own, which would run more than once a round.
+    fn of(
+        program: &'a Program,
+        lanes: &'a LaneForm,
+        (block, start, end): (usize, usize, usize),
+    ) -> Option<Self> {
+        let reads = reads_of(program);
+        let (key, minima, leftovers) = section_minima(program, lanes, &reads, block, start, end)?;
+        let (order, place) = reverse_postorder(program);
+        let dominator = dominators(program, &order, &place);
+        let (header, body) = innermost_loop(program, &place, &dominator, block)?;
+        let in_section = |site: Site| site.block == block && site.op >= start && site.op <= end;
+        if !quiet(program, lanes, &body, &in_section) {
+            return None;
+        }
+        let matched = match_site(program, &reads, &body, &minima, key)?;
+        let nests = loop_nests(program, &place);
+        if nests.get(matched.block) != nests.get(header) {
+            return None;
+        }
+        let under = under_match(program, &body, matched);
+        Some(Self {
+            program,
+            lanes,
+            defs: program.defs(),
+            live: live_values(program),
+            ahead: ahead_of(program, &body, header, matched.block),
+            nests,
+            reads,
+            section: (block, start, end),
+            key,
+            minima,
+            leftovers,
+            header,
+            body,
+            matched,
+            under,
+        })
     }
-    let Some(matched) = match_site(program, &reads, &body, &minima, key) else {
-        return false;
-    };
-    let under = under_match(program, &body, matched);
-    if !overwritten(program, &reads, (&section, &under), &leftovers) {
-        return false;
+
+    /// Whether the section's minimum is a minimum waterfall's, as the
+    /// module says.
+    fn proven(&self) -> bool {
+        let Some(waiting) = self.waiting() else {
+            return false;
+        };
+        if !self.overwritten()
+            || self.escapes()
+            || !self.one_exit()
+            || !self.writes_kept()
+            || !self.branches_kept(&waiting)
+            || !self.waits_kept(&waiting)
+        {
+            return false;
+        }
+        let Some(derived) = derived(
+            self.program,
+            (self.lanes, &self.reads, &self.live),
+            &self.body,
+            &self.minima,
+            self.matched,
+            &self.under,
+        ) else {
+            return false;
+        };
+        let (round, stale) = self.round_values();
+        self.masks_kept(&round, &stale)
+            && self.carried()
+            && !branches_on(self.lanes, &self.body, &derived)
     }
-    let live = live_values(program);
-    let Some(derived) = derived(
-        program,
-        (lanes, &reads, &live),
-        &body,
-        &minima,
-        matched,
-        &under,
-    ) else {
-        return false;
-    };
-    carried(
-        program,
-        lanes,
-        (header, &body),
-        (&section, &under, &derived),
-        &live,
-    ) && !branches_on(lanes, &body, &derived)
+
+    /// Whether the instruction at `site` lies in the section.
+    fn in_section(&self, site: Site) -> bool {
+        let (block, start, end) = self.section;
+        site.block == block && site.op >= start && site.op <= end
+    }
+
+    /// The reads of `value`.
+    fn readers(&self, value: Value) -> &[Read] {
+        self.reads.get(value.0 as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `value` is defined outside the loop.
+    fn outside(&self, value: Value) -> bool {
+        match self.defs.get(value.0 as usize) {
+            Some(&Def::Phi { block, .. }) => !self.body.contains(&block),
+            Some(&Def::Op { site, .. }) => !self.body.contains(&site.block),
+            _ => true,
+        }
+    }
+
+    /// Whether the instruction at `site` runs before the match in a round:
+    /// it is the match, or comes before it in its block, or lies in a block
+    /// a round may pass before it reaches the match's.
+    fn before_match(&self, site: Site) -> bool {
+        let matched = self.matched;
+        if site.block == matched.block {
+            site.op <= matched.op
+        } else {
+            self.ahead.contains(&site.block)
+        }
+    }
+
+    /// Whether the instruction at `site` runs at the start of every round
+    /// in every lane the round runs: in the header, before the section
+    /// where the section lies there, and before any instruction there that
+    /// writes EXEC.
+    fn renews(&self, site: Site) -> bool {
+        let (block, start, _) = self.section;
+        site.block == self.header
+            && (block != self.header || site.op < start)
+            && !self.program.blocks[self.header]
+                .ops
+                .iter()
+                .take(site.op)
+                .any(writes_exec)
+    }
+
+    /// Whether the vector values the section leaves of its working, which
+    /// differ from the console's in every lane, reach no lane that reads
+    /// them. Each is followed, as one that may hold the working in any lane,
+    /// through joins anywhere and every instruction outside the section
+    /// that writes its register over it, in the loop or after it: one that
+    /// writes all of the register in each lane it runs leaves a value that
+    /// holds the working only in the lanes it left alone. Any other read
+    /// outside the section takes only such a value and reads only its own
+    /// lane, in no lane that write left alone, as [`Waterfall::covers`]
+    /// decides, and what it writes to the register in turn holds the
+    /// working where that value did. Inside the section only its own later
+    /// steps read the working, and the old value of a register it writes.
+    fn overwritten(&self) -> bool {
+        let mut seen: BTreeSet<(Value, Option<Site>)> = BTreeSet::new();
+        let mut waiting: Vec<(Value, Option<Site>)> =
+            self.leftovers.iter().map(|&value| (value, None)).collect();
+        while let Some((value, writer)) = waiting.pop() {
+            if !seen.insert((value, writer)) {
+                continue;
+            }
+            for read in self.readers(value) {
+                let site = match *read {
+                    Read::Join(block) => {
+                        waiting.extend(
+                            self.program.blocks[block]
+                                .phis
+                                .iter()
+                                .filter(|phi| phi.arguments.contains(&value))
+                                .map(|phi| (phi.value, None)),
+                        );
+                        continue;
+                    }
+                    Read::Op(site) => site,
+                };
+                let op = self.program.op(site);
+                let Some(register) = op
+                    .reads
+                    .iter()
+                    .find(|&&(_, read)| read == value)
+                    .map(|&(register, _)| register)
+                else {
+                    continue;
+                };
+                if self.in_section(site) {
+                    if old_read(op, register) || self.leftovers.contains(&value) {
+                        continue;
+                    }
+                    return false;
+                }
+                let kept = if overwrites(self.program, op, register) {
+                    site
+                } else {
+                    match writer {
+                        Some(written) if !reads_other_lanes(op) && self.covers(written, site) => {
+                            written
+                        }
+                        _ => return false,
+                    }
+                };
+                waiting.extend(
+                    op.writes
+                        .iter()
+                        .filter(|&&(written, _)| written == register)
+                        .map(|&(_, written)| (written, Some(kept))),
+                );
+            }
+        }
+        true
+    }
+
+    /// Whether every lane that runs the instruction at `reader` ran the one
+    /// at `writer`. The writer dominates the reader, so every lane reaching
+    /// the reader passed it, in the same round of each loop the writer lies
+    /// in where the reader lies in all of them; and the reader reads the
+    /// same EXEC, or the lane form's mask of its EXEC lies within that of
+    /// the writer's, as [`within`] decides, both made of lane compares,
+    /// SCCs and constants alone, each of which names one mask.
+    fn covers(&self, writer: Site, reader: Site) -> bool {
+        let nested = self
+            .nests
+            .get(writer.block)
+            .zip(self.nests.get(reader.block))
+            .is_some_and(|(outer, inner)| outer.is_subset(inner));
+        let (Some(written), Some(read)) = (self.exec_key(writer), self.exec_key(reader)) else {
+            return false;
+        };
+        if !nested || written == read {
+            return nested;
+        }
+        let store = &self.lanes.store;
+        let named = |key: Key| {
+            let node = if self.program.wave64 {
+                self.lanes.pairs.get(&key)
+            } else {
+                self.lanes.masks.get(&key.0)
+            };
+            node.copied().filter(|&node| {
+                store.support(node).into_iter().all(|variable| {
+                    matches!(
+                        store.atom_of(variable),
+                        Some((Atom::Lane(_) | Atom::Uniform(_) | Atom::Constant(_), _))
+                    )
+                })
+            })
+        };
+        match (named(read), named(written)) {
+            (Some(inner), Some(outer)) => !store.overflowed() && within(store, inner, outer),
+            _ => false,
+        }
+    }
+
+    /// The dwords of EXEC the instruction at `site` reads, by value; its
+    /// one dword twice in a wave of 32 lanes.
+    fn exec_key(&self, site: Site) -> Option<Key> {
+        let op = self.program.op(site);
+        let low = op.read(Register::scalar(u16::from(EXEC)))?;
+        let high = if self.program.wave64 {
+            op.read(Register::scalar(u16::from(EXEC_HIGH)))?
+        } else {
+            low
+        };
+        Some((low, high))
+    }
+
+    /// Whether some scalar value the loop makes, a mask, SCC, EXEC or
+    /// another SGPR, joined or written there, is read past it: by an
+    /// instruction outside the loop, or by a join outside it whose value is
+    /// read. Such a value holds the host wave's last round, not the console
+    /// wave's.
+    fn escapes(&self) -> bool {
+        self.body.iter().any(|&block| {
+            let code = &self.program.blocks[block];
+            let joined = code
+                .phis
+                .iter()
+                .filter(|phi| !phi.register.is_vector())
+                .map(|phi| phi.value);
+            let written = code.ops.iter().flat_map(|op| {
+                op.writes
+                    .iter()
+                    .filter(|&&(register, _)| !register.is_vector())
+                    .map(|&(_, value)| value)
+            });
+            joined.chain(written).any(|value| self.leaves(value))
+        })
+    }
+
+    /// Whether every way out of the loop goes to one block, so that what
+    /// runs after it is the same whichever test a host wave left it by.
+    fn one_exit(&self) -> bool {
+        let mut exits = self
+            .body
+            .iter()
+            .flat_map(|&block| self.program.blocks[block].exit.successors())
+            .filter(|to| !self.body.contains(to));
+        exits
+            .next()
+            .is_some_and(|first| exits.all(|to| to == first))
+    }
+
+    /// Whether the branch ending `block` leaves the loop just where what it
+    /// tests holds: by its taken way where `taken_leaves`, by the other
+    /// otherwise, the remaining way staying in the loop.
+    fn leaves_on(&self, block: usize, taken_leaves: bool) -> bool {
+        let Exit::Branch { taken, not_taken } = self.program.blocks[block].exit else {
+            return false;
+        };
+        let (leaving, staying) = if taken_leaves {
+            (taken, not_taken)
+        } else {
+            (not_taken, taken)
+        };
+        !self.body.contains(&leaving) && self.body.contains(&staying)
+    }
+
+    /// Whether `value` is read outside the loop, by an instruction or by a
+    /// join whose value is read.
+    fn leaves(&self, value: Value) -> bool {
+        self.readers(value).iter().any(|read| match *read {
+            Read::Op(site) => !self.body.contains(&site.block),
+            Read::Join(block) => {
+                !self.body.contains(&block)
+                    && self.program.blocks[block]
+                        .phis
+                        .iter()
+                        .any(|phi| phi.arguments.contains(&value) && self.live.contains(&phi.value))
+            }
+        })
+    }
+
+    /// Whether, outside the section and the match, the loop writes VGPRs
+    /// only at the start of a round, as [`Waterfall::renews`] says, and
+    /// before the match writes EXEC only to narrow it, so that what a
+    /// round's start makes holds in every lane that runs up to the match.
+    fn writes_kept(&self) -> bool {
+        self.body.iter().all(|&block| {
+            self.program.blocks[block]
+                .ops
+                .iter()
+                .enumerate()
+                .all(|(op, instruction)| {
+                    let site = Site { block, op };
+                    if self.in_section(site) || self.under.contains(&site) || site == self.matched {
+                        return true;
+                    }
+                    let vector = instruction
+                        .writes
+                        .iter()
+                        .any(|&(register, _)| register.is_vector());
+                    let widens = self.before_match(site)
+                        && writes_exec(instruction)
+                        && !narrows(instruction);
+                    (!vector || self.renews(site)) && !widens
+                })
+        })
+    }
+
+    /// Whether each branch of the loop outside the section is one a host
+    /// wave takes for its own lanes as the console wave would: on EXEC, or
+    /// on the SCC of a bitwise scalar write of all of EXEC, which says
+    /// whether it holds a lane, leaving the loop only on EXEC as it goes
+    /// along a back edge, the waiting set's lanes; the test of the minimum
+    /// for all ones; on an SCC made only from values from before the loop,
+    /// leaving it only before the match; or, leaving the loop, on the SCC of
+    /// an update of the waiting set `waiting`. A branch leaving the loop on
+    /// EXEC or on an update leaves it just where no lane is left, and one on
+    /// the test just where the minimum is all ones, so each host wave
+    /// leaves after the same round of each of its lanes as the console
+    /// wave. A branch on VCC or on another SCC would let what other lanes
+    /// of the round hold choose a lane's path, or a scalar or mask it
+    /// reads.
+    fn branches_kept(&self, waiting: &Waiting) -> bool {
+        self.body.iter().all(|&block| {
+            let code = &self.program.blocks[block];
+            if matches!(code.exit, Exit::Indirect) {
+                return false;
+            }
+            let (Exit::Branch { .. }, Some(last)) = (code.exit, code.ops.last()) else {
+                return true;
+            };
+            let site = Site {
+                block,
+                op: code.ops.len() - 1,
+            };
+            if self.in_section(site) {
+                return true;
+            }
+            let leaves = code.exit.successors().any(|to| !self.body.contains(&to));
+            let name = last.machine.name();
+            match name {
+                "s_cbranch_execz" | "s_cbranch_execnz" => {
+                    let read: Vec<Value> = self
+                        .exec_dwords()
+                        .into_iter()
+                        .filter_map(|register| last.read(register))
+                        .collect();
+                    !leaves
+                        || (self.rounds_end(&read)
+                            && self.leaves_on(block, name == "s_cbranch_execz"))
+                }
+                "s_cbranch_scc0" | "s_cbranch_scc1" => self.alike_scc(site, last, leaves, waiting),
+                _ => false,
+            }
+        })
+    }
+
+    /// Whether the SCC the branch `branch` at `at` reads is one each round
+    /// makes alike in every lane's view, as [`Waterfall::branches_kept`]
+    /// says, `leaves` saying whether the branch leaves the loop, `waiting`
+    /// the waiting set.
+    fn alike_scc(&self, at: Site, branch: &Op, leaves: bool, waiting: &Waiting) -> bool {
+        let Some(scc) = branch.read(Register::SCC) else {
+            return false;
+        };
+        let early = !leaves || self.before_match(at);
+        let Some(&Def::Op { site, .. }) = self.defs.get(scc.0 as usize) else {
+            return self.outside(scc) && early;
+        };
+        let maker = self.program.op(site);
+        let on_clear = branch.machine.name() == "s_cbranch_scc0";
+        let tested = maker
+            .reads
+            .iter()
+            .any(|&(_, value)| self.minima.contains(&value));
+        let no_key = tested
+            && no_key_test(self.program, self.lanes, &self.reads, &self.body, site)
+            && self.leaves_on(
+                at.block,
+                (maker.machine.name() == "s_cmp_eq_u32") != on_clear,
+            );
+        let before = early && maker.reads.iter().all(|&(_, value)| self.outside(value));
+        let emptied = self.leaves_on(at.block, on_clear);
+        let exec: Vec<Value> = maker
+            .writes
+            .iter()
+            .filter(|&&(register, _)| is_exec(register))
+            .map(|&(_, value)| value)
+            .collect();
+        let bitwise = NONZERO_SCC
+            .iter()
+            .any(|prefix| maker.machine.name().starts_with(prefix));
+        let whole = exec.len() == self.exec_dwords().len()
+            && bitwise
+            && (!leaves || (self.rounds_end(&exec) && emptied));
+        no_key || before || whole || (leaves && emptied && waiting.updates.contains(&site))
+    }
+
+    /// The registers of EXEC's dwords, the high one in a wave of 64 lanes.
+    fn exec_dwords(&self) -> Vec<Register> {
+        let dwords: u16 = if self.program.wave64 { 2 } else { 1 };
+        (0..dwords)
+            .map(|dword| Register::scalar(u16::from(EXEC) + dword))
+            .collect()
+    }
+
+    /// EXEC's dwords' joins at the header.
+    fn exec_joins(&self) -> Option<Vec<&Phi>> {
+        let phis = &self.program.blocks[self.header].phis;
+        self.exec_dwords()
+            .into_iter()
+            .map(|register| phis.iter().find(|phi| phi.register == register))
+            .collect()
+    }
+
+    /// The lane form's diagram of the mask whose dwords are `key`'s.
+    fn mask_node(&self, key: Key) -> Option<Node> {
+        if self.program.wave64 {
+            self.lanes.pairs.get(&key).copied()
+        } else {
+            self.lanes.masks.get(&key.0).copied()
+        }
+    }
+
+    /// The mask of dwords `values`, a wave of 32 lanes naming its one
+    /// dword twice.
+    fn key_of(values: &[Value]) -> Option<Key> {
+        Some((*values.first()?, *values.last()?))
+    }
+
+    /// The scalar values of the loop that may hold which lanes a round's
+    /// match took, and of those the ones carried from an earlier round.
+    /// The first are what the match writes; what an instruction under it
+    /// writes, but for one that writes EXEC without narrowing it and an
+    /// update of a mask in the lanes EXEC holds alone ([`lane_update`]),
+    /// which holds such lanes only where the mask did; what any instruction
+    /// reading such a value writes; and the joins of such values. The
+    /// second are the header's joins among them and the joins of those.
+    fn round_values(&self) -> (BTreeSet<Value>, BTreeSet<Value>) {
+        let mut round: BTreeSet<Value> = BTreeSet::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &block in &self.body {
+                let code = &self.program.blocks[block];
+                for phi in code.phis.iter().filter(|phi| !phi.register.is_vector()) {
+                    if phi
+                        .arguments
+                        .iter()
+                        .any(|argument| round.contains(argument))
+                    {
+                        changed |= round.insert(phi.value);
+                    }
+                }
+                for (op, instruction) in code.ops.iter().enumerate() {
+                    let site = Site { block, op };
+                    let under = self.under.contains(&site);
+                    let makes = if under && lane_update(instruction) {
+                        instruction
+                            .reads
+                            .iter()
+                            .any(|&(register, value)| !is_exec(register) && round.contains(&value))
+                    } else {
+                        let ending = writes_exec(instruction) && !narrows(instruction);
+                        site == self.matched
+                            || (under && !ending)
+                            || instruction
+                                .reads
+                                .iter()
+                                .any(|(_, value)| round.contains(value))
+                    };
+                    if makes {
+                        for &(register, value) in &instruction.writes {
+                            if !register.is_vector() {
+                                changed |= round.insert(value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut stale: BTreeSet<Value> = self.program.blocks[self.header]
+            .phis
+            .iter()
+            .map(|phi| phi.value)
+            .filter(|value| round.contains(value))
+            .collect();
+        let mut grown = true;
+        while grown {
+            grown = false;
+            for &block in &self.body {
+                for phi in &self.program.blocks[block].phis {
+                    if phi
+                        .arguments
+                        .iter()
+                        .any(|argument| stale.contains(argument))
+                    {
+                        grown |= stale.insert(phi.value);
+                    }
+                }
+            }
+        }
+        (round, stale)
+    }
+
+    /// Whether the masks and scalars of a round's match, `round`, are read
+    /// only under the match: no instruction outside it reads one; under it
+    /// none reads one of an earlier round (in `stale`), and no branch reads
+    /// one but EXEC.
+    fn masks_kept(&self, round: &BTreeSet<Value>, stale: &BTreeSet<Value>) -> bool {
+        self.body.iter().all(|&block| {
+            self.program.blocks[block]
+                .ops
+                .iter()
+                .enumerate()
+                .all(|(op, instruction)| {
+                    let reads_any = |values: &BTreeSet<Value>| {
+                        instruction
+                            .reads
+                            .iter()
+                            .any(|(_, value)| values.contains(value))
+                    };
+                    if !self.under.contains(&Site { block, op }) {
+                        return !reads_any(round);
+                    }
+                    let name = instruction.machine.name();
+                    let branch =
+                        name.starts_with("s_cbranch_scc") || name.starts_with("s_cbranch_vcc");
+                    !(reads_any(stale) || (branch && reads_any(round)))
+                })
+        })
+    }
+
+    /// Whether every value the loop's header joins and something reads,
+    /// masks aside, keeps each lane's state from round to round: a scalar
+    /// the same each round; the section's working, read only by the
+    /// section as the old value of a register it writes; a value made
+    /// again at the start of each round, read only as the old value of a
+    /// register written there in full; or state that changes only under
+    /// the match ([`Waterfall::steady`]). And every vector value read is
+    /// one its place in the round may take ([`Waterfall::reads_kept`]).
+    fn carried(&self) -> bool {
+        let joins = &self.program.blocks[self.header].phis;
+        let mut steady = BTreeSet::new();
+        for phi in joins
+            .iter()
+            .filter(|phi| self.live.contains(&phi.value) && !is_mask(self.lanes, phi.value))
+        {
+            if !phi.register.is_vector() {
+                if !self.traced(phi, |_| false) {
+                    return false;
+                }
+            } else if !self.working(phi) && !self.renewed(phi) {
+                steady.insert(phi.value);
+            }
+        }
+        let classes = self.classes(&steady);
+        joins
+            .iter()
+            .filter(|phi| steady.contains(&phi.value))
+            .all(|phi| self.steady(phi, &classes, &steady))
+            && self.reads_kept(&classes, &steady)
+    }
+
+    /// The values `phi` takes along the back edges.
+    fn back(&self, phi: &Phi) -> Vec<Value> {
+        self.program.blocks[self.header]
+            .predecessors
+            .iter()
+            .zip(&phi.arguments)
+            .filter(|&(from, _)| self.body.contains(from))
+            .map(|(_, &argument)| argument)
+            .collect()
+    }
+
+    /// The values `phi` takes on entry.
+    fn entering(&self, phi: &Phi) -> BTreeSet<Value> {
+        self.program.blocks[self.header]
+            .predecessors
+            .iter()
+            .zip(&phi.arguments)
+            .filter(|&(from, _)| !self.body.contains(from))
+            .map(|(_, &argument)| argument)
+            .collect()
+    }
+
+    /// Whether the values `phi` takes along the back edges, followed
+    /// through joins of the body, end at `phi`, at what it takes on entry,
+    /// or at values `ends` takes.
+    fn traced(&self, phi: &Phi, ends: impl Fn(Value) -> bool) -> bool {
+        let entering = self.entering(phi);
+        let mut seen = BTreeSet::new();
+        let mut waiting = self.back(phi);
+        while let Some(at) = waiting.pop() {
+            if at == phi.value || entering.contains(&at) || !seen.insert(at) {
+                continue;
+            }
+            match self.defs.get(at.0 as usize) {
+                Some(&Def::Phi { block, index }) if self.body.contains(&block) => {
+                    waiting.extend(
+                        self.program.blocks[block].phis[index]
+                            .arguments
+                            .iter()
+                            .copied(),
+                    );
+                }
+                _ if ends(at) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether `phi` holds the section's working: a vector value no join
+    /// takes, read only by the section's instructions, each as the old
+    /// value of the register it writes, naming it as no source.
+    fn working(&self, phi: &Phi) -> bool {
+        self.readers(phi.value).iter().all(|read| match *read {
+            Read::Op(site) => {
+                self.in_section(site) && old_read(self.program.op(site), phi.register)
+            }
+            Read::Join(_) => false,
+        })
+    }
+
+    /// Whether `phi` holds a value made again at the start of each round:
+    /// no join takes it, and it is read only by instructions at a round's
+    /// start ([`Waterfall::renews`]) that write all of its register in
+    /// each lane they run, so that no lane the round runs reads it.
+    fn renewed(&self, phi: &Phi) -> bool {
+        self.readers(phi.value).iter().all(|read| match *read {
+            Read::Op(site) => {
+                self.renews(site) && overwrites(self.program, self.program.op(site), phi.register)
+            }
+            Read::Join(_) => false,
+        })
+    }
+
+    /// Whether the steady join `phi` keeps each lane's state: every value
+    /// it takes along a back edge is itself, or one a read after the match
+    /// may take, as `classes` holds them with the joins in `steady`.
+    fn steady(&self, phi: &Phi, classes: &Classes, steady: &BTreeSet<Value>) -> bool {
+        self.back(phi)
+            .into_iter()
+            .all(|value| value == phi.value || self.held(&classes.after, steady, value))
+    }
+
+    /// Whether `value` lies in `set`, among the joins in `steady` or
+    /// outside the loop.
+    fn held(&self, set: &BTreeSet<Value>, steady: &BTreeSet<Value>, value: Value) -> bool {
+        set.contains(&value) || steady.contains(&value) || self.outside(value)
+    }
+
+    /// What a read before, under or after the match may take, the joins in
+    /// `steady` holding each lane's state: values from outside the loop and
+    /// those joins anywhere; before the match, what a round's start makes
+    /// from values a read there may take; under it, also what the match's
+    /// lanes make from values a read there may take; after it, what they
+    /// make over a value a read after the match may take, the old value
+    /// staying in the lanes the match left alone; and the joins of the
+    /// body whose every argument a read there may take.
+    fn classes(&self, steady: &BTreeSet<Value>) -> Classes {
+        let mut classes = Classes::default();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &block in &self.body {
+                let code = &self.program.blocks[block];
+                if block != self.header {
+                    for phi in code.phis.iter().filter(|phi| phi.register.is_vector()) {
+                        let joined = |set: &BTreeSet<Value>| {
+                            phi.arguments
+                                .iter()
+                                .all(|&argument| self.held(set, steady, argument))
+                        };
+                        let (before, after) = (joined(&classes.before), joined(&classes.after));
+                        let under = joined(&classes.under);
+                        if before {
+                            changed |= classes.before.insert(phi.value);
+                        }
+                        if after {
+                            changed |= classes.after.insert(phi.value);
+                        }
+                        if under || before || after {
+                            changed |= classes.under.insert(phi.value);
+                        }
+                    }
+                }
+                for (op, instruction) in code.ops.iter().enumerate() {
+                    let site = Site { block, op };
+                    if self.in_section(site) {
+                        continue;
+                    }
+                    changed |= self.classify(site, instruction, steady, &mut classes);
+                }
+            }
+        }
+        classes
+    }
+
+    /// Adds what the instruction `instruction` at `site` writes to the
+    /// classes it belongs to, as [`Waterfall::classes`] says; whether any
+    /// grew.
+    fn classify(
+        &self,
+        site: Site,
+        instruction: &Op,
+        steady: &BTreeSet<Value>,
+        classes: &mut Classes,
+    ) -> bool {
+        let mut changed = false;
+        let written = || {
+            instruction
+                .writes
+                .iter()
+                .filter(|&&(register, _)| register.is_vector())
+        };
+        if self.under.contains(&site) {
+            let sources = self
+                .sources(instruction)
+                .all(|value| self.held(&classes.under, steady, value));
+            if sources {
+                for &(register, value) in written() {
+                    changed |= classes.under.insert(value);
+                    let kept = instruction
+                        .read(register)
+                        .is_some_and(|old| self.held(&classes.after, steady, old));
+                    if kept {
+                        changed |= classes.after.insert(value);
+                    }
+                }
+            }
+        } else if self.renews(site)
+            && self
+                .sources(instruction)
+                .all(|value| self.held(&classes.before, steady, value))
+        {
+            for &(_, value) in written() {
+                changed |= classes.before.insert(value);
+                changed |= classes.under.insert(value);
+            }
+        }
+        changed
+    }
+
+    /// The vector values `instruction` reads as sources: every VGPR it
+    /// reads but the old value of a register it writes in full in the
+    /// lanes it runs.
+    fn sources<'b>(&'b self, instruction: &'b Op) -> impl Iterator<Item = Value> + 'b {
+        instruction
+            .reads
+            .iter()
+            .filter(move |&&(register, _)| {
+                register.is_vector() && !overwrites(self.program, instruction, register)
+            })
+            .map(|&(_, value)| value)
+    }
+
+    /// Whether every vector value the loop reads as a source outside the
+    /// section is one its place in the round may take, as `classes` holds
+    /// them with the joins in `steady`: under the match, what a read under
+    /// it may take; elsewhere before the match, what a read before it may
+    /// take; after it, what a read after it may take; and the key is made
+    /// before the match.
+    fn reads_kept(&self, classes: &Classes, steady: &BTreeSet<Value>) -> bool {
+        if !self.held(&classes.before, steady, self.key) {
+            return false;
+        }
+        self.body.iter().all(|&block| {
+            self.program.blocks[block]
+                .ops
+                .iter()
+                .enumerate()
+                .all(|(op, instruction)| {
+                    let site = Site { block, op };
+                    if self.in_section(site) {
+                        return true;
+                    }
+                    let class = if self.under.contains(&site) {
+                        &classes.under
+                    } else if self.before_match(site) {
+                        &classes.before
+                    } else {
+                        &classes.after
+                    };
+                    self.sources(instruction)
+                        .all(|value| self.held(class, steady, value))
+                })
+        })
+    }
+}
+
+/// What a read may take where it runs in a round, by value, beside values
+/// from outside the loop and the joins of the header that keep each lane's
+/// state.
+#[derive(Debug, Default)]
+struct Classes {
+    /// Before the match: what the round's start makes from the state the
+    /// round starts with.
+    before: BTreeSet<Value>,
+    /// Under the match: those, and what the match's lanes make.
+    under: BTreeSet<Value>,
+    /// After the match: the state as the round leaves it.
+    after: BTreeSet<Value>,
 }
 
 /// Each value's reads in `program`, by value number.
@@ -187,74 +1069,6 @@ fn section_minima(
     Some((key?, minima, leftovers))
 }
 
-/// Whether the vector values `leftovers` the section `section` names left,
-/// its working in every lane, reach no lane that reads them past the
-/// section: each is read, beside by the section's own later steps, only as
-/// the old value of the register an instruction of the section, or one
-/// under the match `under` says, writes, or joined into values read so;
-/// what an instruction under the match writes over one keeps it only in the
-/// lanes it left alone, so later instructions under the match may read it
-/// as a source; `reads` gives each value's reads.
-fn overwritten(
-    program: &Program,
-    reads: &[Vec<Read>],
-    (section, under): (&impl Fn(Site) -> bool, &BTreeSet<Site>),
-    leftovers: &[Value],
-) -> bool {
-    let mut seen: BTreeSet<(Value, bool)> = BTreeSet::new();
-    let mut waiting: Vec<(Value, bool)> = leftovers.iter().map(|&value| (value, true)).collect();
-    while let Some((value, every)) = waiting.pop() {
-        if !seen.insert((value, every)) {
-            continue;
-        }
-        for read in reads.get(value.0 as usize).into_iter().flatten() {
-            match *read {
-                Read::Join(block) => {
-                    for phi in program.blocks[block]
-                        .phis
-                        .iter()
-                        .filter(|phi| phi.arguments.contains(&value))
-                    {
-                        waiting.push((phi.value, true));
-                    }
-                }
-                Read::Op(site) => {
-                    let op = program.op(site);
-                    let Some(register) = op
-                        .reads
-                        .iter()
-                        .find(|&&(_, read)| read == value)
-                        .map(|&(register, _)| register)
-                    else {
-                        continue;
-                    };
-                    let old = old_read(op, register);
-                    if section(site) {
-                        if old || leftovers.contains(&value) {
-                            continue;
-                        }
-                        return false;
-                    }
-                    if !under.contains(&site) {
-                        return false;
-                    }
-                    if old {
-                        waiting.extend(
-                            op.writes
-                                .iter()
-                                .filter(|&&(written, _)| written == register)
-                                .map(|&(_, written)| (written, false)),
-                        );
-                    } else if every {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
-}
-
 /// Whether `value` is a dword of a lane mask the lane form follows.
 fn is_mask(lanes: &LaneForm, value: Value) -> bool {
     lanes.masks.contains_key(&value) || lanes.highs.contains_key(&value)
@@ -307,9 +1121,9 @@ fn natural_loop(program: &Program, header: usize, latch: usize) -> BTreeSet<usiz
     body
 }
 
-/// Whether nothing in `body` writes memory, and nothing outside the section
-/// `section` names starts another section, reads other lanes or reads a
-/// mask as a number.
+/// Whether nothing in `body` writes memory or other state beyond its
+/// registers, and nothing outside the section `section` names starts
+/// another section, reads other lanes or reads a mask as a number.
 fn quiet(
     program: &Program,
     lanes: &LaneForm,
@@ -324,16 +1138,51 @@ fn quiet(
             .all(|(op, instruction)| {
                 let inside = section(Site { block, op });
                 !has_effect(instruction)
+                    && !signals(instruction)
                     && (inside
                         || !(starts_section(instruction)
-                            || reads_lanes(instruction)
-                            || reads_mask_number(instruction, lanes)
-                            || matches!(
-                                instruction.machine.name(),
-                                "v_readfirstlane_b32" | "v_readlane_b32" | "v_writelane_b32"
-                            )))
+                            || reads_other_lanes(instruction)
+                            || reads_mask_number(instruction, lanes)))
             })
     })
+}
+
+/// Whether `op` changes state beyond its registers that [`has_effect`] does
+/// not name, so that it may not run a different number of times per host
+/// wave: a message to the hardware, a write of a mode, or a buffer load
+/// into the local data share.
+fn signals(op: &Op) -> bool {
+    let name = op.machine.name();
+    name.starts_with("s_sendmsg")
+        || name.starts_with("s_setreg")
+        || matches!(name, "s_round_mode" | "s_denorm_mode")
+        || op.fields.memory.is_some_and(|memory| memory.flags.lds)
+}
+
+/// The blocks of the loop `body` with header `header` a round may pass
+/// before it reaches `block`: those reaching it without passing the
+/// header, the header and `block` among them.
+fn ahead_of(
+    program: &Program,
+    body: &BTreeSet<usize>,
+    header: usize,
+    block: usize,
+) -> BTreeSet<usize> {
+    let mut ahead = BTreeSet::new();
+    let mut waiting = vec![block];
+    while let Some(at) = waiting.pop() {
+        if !ahead.insert(at) || at == header {
+            continue;
+        }
+        waiting.extend(
+            program.blocks[at]
+                .predecessors
+                .iter()
+                .copied()
+                .filter(|from| body.contains(from)),
+        );
+    }
+    ahead
 }
 
 /// The one compare in `body` of a minimum of `minima` with `key` that
@@ -408,28 +1257,55 @@ fn under_match(program: &Program, body: &BTreeSet<usize>, matched: Site) -> BTre
     under
 }
 
-/// Whether `op` writes EXEC.
+/// Whether `register` is a dword of EXEC, the high one included.
+fn is_exec(register: Register) -> bool {
+    register == Register::scalar(u16::from(EXEC))
+        || register == Register::scalar(u16::from(EXEC_HIGH))
+}
+
+/// Whether `op` writes a dword of EXEC.
 fn writes_exec(op: &Op) -> bool {
-    op.writes
-        .iter()
-        .any(|&(register, _)| register == Register::scalar(u16::from(EXEC)))
+    op.writes.iter().any(|&(register, _)| is_exec(register))
 }
 
 /// Whether `op`, writing EXEC, keeps only some of its lanes: a compare that
-/// sets EXEC, or EXEC and-ed with a mask, saved first or not.
+/// sets EXEC, `s_and_saveexec`, or the EXEC dwords it writes and-ed with a
+/// mask, or and-ed with a mask's complement, those dwords the first
+/// source.
 fn narrows(op: &Op) -> bool {
     let name = op.machine.name();
-    let reads_exec = op
-        .reads
-        .iter()
-        .any(|&(register, _)| register == Register::scalar(u16::from(EXEC)));
-    name.starts_with("v_cmpx_")
-        || matches!(name, "s_and_saveexec_b64" | "s_and_saveexec_b32")
-        || (reads_exec
-            && matches!(
-                name,
-                "s_and_b64" | "s_and_b32" | "s_andn2_b64" | "s_andn2_b32"
-            ))
+    if name.starts_with("v_cmpx_") || matches!(name, "s_and_saveexec_b64" | "s_and_saveexec_b32") {
+        return true;
+    }
+    let fields = &op.fields;
+    let Some(destination @ Field::Scalar { code, .. }) = fields.destination else {
+        return false;
+    };
+    let same = |place: usize| fields.sources[place] == Some(destination);
+    let exec = code == EXEC || code == EXEC_HIGH;
+    exec && match name {
+        "s_and_b64" | "s_and_b32" => same(0) || same(1),
+        "s_andn2_b64" | "s_andn2_b32" => same(0),
+        _ => false,
+    }
+}
+
+/// Whether `op` changes a mask only in the lanes EXEC holds, the others
+/// keeping their bits: `s_andn2` or `s_or` of the mask, then EXEC of its
+/// width, written back to the mask.
+fn lane_update(op: &Op) -> bool {
+    let fields = &op.fields;
+    let Some(destination @ Field::Scalar { code, dwords }) = fields.destination else {
+        return false;
+    };
+    let exec = Field::Scalar { code: EXEC, dwords };
+    matches!(
+        op.machine.name(),
+        "s_andn2_b64" | "s_andn2_b32" | "s_or_b64" | "s_or_b32"
+    ) && code != EXEC
+        && code != EXEC_HIGH
+        && fields.sources[0] == Some(destination)
+        && fields.sources[1] == Some(exec)
 }
 
 /// The values made from `minima`: the minima, and what each instruction
@@ -547,225 +1423,6 @@ fn constant(field: Field) -> Option<u32> {
     }
 }
 
-/// Whether every value the loop with header `header` and body `body`
-/// carries round its back edges and `live` holds is a mask or keeps each
-/// lane's state from round to round, as [`Carried`] says, `section` naming
-/// the instructions of the minimum's section, `under` those under the
-/// match and `derived` the scalars made from the minimum.
-fn carried(
-    program: &Program,
-    lanes: &LaneForm,
-    (header, body): (usize, &BTreeSet<usize>),
-    (section, under, derived): (&impl Fn(Site) -> bool, &BTreeSet<Site>, &BTreeSet<Value>),
-    live: &BTreeSet<Value>,
-) -> bool {
-    let joins = &program.blocks[header];
-    let wanted: Vec<&Phi> = joins
-        .phis
-        .iter()
-        .filter(|phi| live.contains(&phi.value) && !is_mask(lanes, phi.value))
-        .collect();
-    let carried = Carried {
-        program,
-        lanes,
-        header,
-        body,
-        defs: program.defs(),
-    };
-    let mut kept: BTreeSet<Value> = wanted
-        .iter()
-        .filter(|phi| carried.steady(phi, under) || carried.overwritten(phi, section))
-        .map(|phi| phi.value)
-        .collect();
-    loop {
-        let stable = carried.stable(section, (under, derived), &kept);
-        let more: Vec<Value> = wanted
-            .iter()
-            .filter(|phi| !kept.contains(&phi.value))
-            .filter(|phi| phi.register.is_vector() && carried.remade(phi, &stable))
-            .map(|phi| phi.value)
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        kept.extend(more);
-    }
-    wanted.iter().all(|phi| kept.contains(&phi.value))
-}
-
-/// What the loop with header `header` and body `body` of `program`, whose
-/// lane form is `lanes`, carries from round to round. A join of the
-/// header keeps each lane's state when the value it takes along each back
-/// edge is itself, what it takes on entry, or a vector value written under
-/// the match (steady); when only its section's own instructions read it,
-/// as the old value of the register they write in every lane
-/// (overwritten); or, for a vector value, when that value is made anew
-/// each round from values that keep their state (remade).
-struct Carried<'a> {
-    /// The program.
-    program: &'a Program,
-    /// Its lane form.
-    lanes: &'a LaneForm,
-    /// The loop's header.
-    header: usize,
-    /// The loop's body.
-    body: &'a BTreeSet<usize>,
-    /// What defines each value.
-    defs: Vec<Def>,
-}
-
-impl Carried<'_> {
-    /// The values `phi` takes along the back edges.
-    fn back(&self, phi: &Phi) -> Vec<Value> {
-        self.program.blocks[self.header]
-            .predecessors
-            .iter()
-            .zip(&phi.arguments)
-            .filter(|&(from, _)| self.body.contains(from))
-            .map(|(_, &argument)| argument)
-            .collect()
-    }
-
-    /// The values `phi` takes on entry.
-    fn entering(&self, phi: &Phi) -> BTreeSet<Value> {
-        self.program.blocks[self.header]
-            .predecessors
-            .iter()
-            .zip(&phi.arguments)
-            .filter(|&(from, _)| !self.body.contains(from))
-            .map(|(_, &argument)| argument)
-            .collect()
-    }
-
-    /// Whether every value `phi` takes along a back edge comes, through
-    /// joins of the body, from `phi` itself, what it takes on entry, or,
-    /// for a vector value, a write under the match `under` says.
-    fn steady(&self, phi: &Phi, under: &BTreeSet<Site>) -> bool {
-        let entering = self.entering(phi);
-        let vector = phi.register.is_vector();
-        self.traced(phi, &entering, |at| match self.defs.get(at.0 as usize) {
-            Some(&Def::Op { site, .. }) => vector && under.contains(&site),
-            _ => false,
-        })
-    }
-
-    /// Whether `phi` holds a vector value only instructions of the section
-    /// `section` names read, each as the old value of the register it
-    /// writes without naming it as a source.
-    fn overwritten(&self, phi: &Phi, section: &impl Fn(Site) -> bool) -> bool {
-        phi.register.is_vector()
-            && self.program.blocks.iter().enumerate().all(|(block, body)| {
-                body.phis
-                    .iter()
-                    .all(|other| !other.arguments.contains(&phi.value))
-                    && body.ops.iter().enumerate().all(|(op, instruction)| {
-                        !instruction
-                            .reads
-                            .iter()
-                            .any(|&(_, value)| value == phi.value)
-                            || (section(Site { block, op }) && old_read(instruction, phi.register))
-                    })
-            })
-    }
-
-    /// Whether every value `phi` takes along a back edge comes, through
-    /// joins of the body, from `phi` itself, what it takes on entry, or a
-    /// value `stable` holds.
-    fn remade(&self, phi: &Phi, stable: &BTreeSet<Value>) -> bool {
-        let entering = self.entering(phi);
-        self.traced(phi, &entering, |at| stable.contains(&at))
-    }
-
-    /// Whether the values `phi` takes along the back edges, followed
-    /// through joins of the body, end at `phi`, at `entering`, or at
-    /// values `ends` takes.
-    fn traced(&self, phi: &Phi, entering: &BTreeSet<Value>, ends: impl Fn(Value) -> bool) -> bool {
-        let mut seen = BTreeSet::new();
-        let mut waiting = self.back(phi);
-        while let Some(at) = waiting.pop() {
-            if at == phi.value || entering.contains(&at) || !seen.insert(at) {
-                continue;
-            }
-            match self.defs.get(at.0 as usize) {
-                Some(&Def::Phi { block, index }) if self.body.contains(&block) => {
-                    waiting.extend(
-                        self.program.blocks[block].phis[index]
-                            .arguments
-                            .iter()
-                            .copied(),
-                    );
-                }
-                _ if ends(at) => {}
-                _ => return false,
-            }
-        }
-        true
-    }
-
-    /// The values that keep each lane's state each round: those defined
-    /// outside the body, the joins of the header in `kept`, joins of the
-    /// body of such values, and what an instruction of the body outside the
-    /// section `section` names writes from such values, masks and the old
-    /// value of the register it writes aside; an instruction under the
-    /// match `under` says may also read the scalars `derived` from the
-    /// minimum, which there is the reading lane's own key.
-    fn stable(
-        &self,
-        section: &impl Fn(Site) -> bool,
-        (under, derived): (&BTreeSet<Site>, &BTreeSet<Value>),
-        kept: &BTreeSet<Value>,
-    ) -> BTreeSet<Value> {
-        let mut stable: BTreeSet<Value> = kept.clone();
-        let outside = |value: Value| match self.defs.get(value.0 as usize) {
-            Some(&Def::Phi { block, .. }) => !self.body.contains(&block),
-            Some(&Def::Op { site, .. }) => !self.body.contains(&site.block),
-            _ => true,
-        };
-        let holds =
-            |stable: &BTreeSet<Value>, value: Value| stable.contains(&value) || outside(value);
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &block in self.body {
-                let code = &self.program.blocks[block];
-                if block != self.header {
-                    for phi in &code.phis {
-                        if !stable.contains(&phi.value)
-                            && phi
-                                .arguments
-                                .iter()
-                                .all(|&argument| holds(&stable, argument))
-                        {
-                            stable.insert(phi.value);
-                            changed = true;
-                        }
-                    }
-                }
-                for (op, instruction) in code.ops.iter().enumerate() {
-                    let site = Site { block, op };
-                    if section(site) {
-                        continue;
-                    }
-                    let matched = under.contains(&site);
-                    let sources = instruction.reads.iter().all(|&(register, value)| {
-                        is_mask(self.lanes, value)
-                            || old_read(instruction, register)
-                            || holds(&stable, value)
-                            || (matched && derived.contains(&value))
-                    });
-                    if !sources {
-                        continue;
-                    }
-                    for &(_, value) in &instruction.writes {
-                        changed |= stable.insert(value);
-                    }
-                }
-            }
-        }
-        stable
-    }
-}
-
 /// Whether `op` reads `register` only as the old value of a register it
 /// writes, naming it as no source.
 fn old_read(op: &Op, register: Register) -> bool {
@@ -777,6 +1434,67 @@ fn old_read(op: &Op, register: Register) -> bool {
         .flatten()
         .any(|&field| names(field, register));
     writes && !named
+}
+
+/// Whether `op`, an instruction of `program`, writes all of `register` in
+/// every lane it runs and reads the register's old value only for the lanes
+/// it leaves alone: it writes the register and reads it through no field;
+/// it adds into none of it, writes no half or byte of it and moves its old
+/// value nowhere ([`keeps_old`], [`KEEPING`]); no DPP leaves a lane it runs
+/// unwritten; and no load writes a status into it or 16-bit halves.
+fn overwrites(program: &Program, op: &Op, register: Register) -> bool {
+    let name = op.machine.name();
+    let modifiers = &op.fields.modifiers;
+    let part = modifiers
+        .sdwa
+        .is_some_and(|sdwa| sdwa.dst_sel < WHOLE_DWORD);
+    let keeps_lanes = match modifiers.dpp {
+        Some(Dpp::Rows {
+            bound_ctrl,
+            bank_mask,
+            row_mask,
+            ..
+        }) => !bound_ctrl || bank_mask != EVERY_ROW || row_mask != EVERY_ROW,
+        Some(Dpp::Eights { .. }) => true,
+        None => false,
+    };
+    let status = op
+        .fields
+        .memory
+        .is_some_and(|memory| memory.flags.tfe || memory.flags.lwe || memory.flags.d16);
+    let named = match effects(&op.machine, &op.fields, program.wave64, program.vgprs) {
+        Ok(Some(access)) => access.reads.contains(&register),
+        _ => true,
+    };
+    op.writes.iter().any(|&(written, _)| written == register)
+        && !named
+        && !keeps_old(name)
+        && !KEEPING.iter().any(|prefix| name.starts_with(prefix))
+        && !part
+        && !keeps_lanes
+        && !status
+}
+
+/// Whether `op` reads lanes other than its own: a cross-lane operation, a
+/// DPP read, a permute through the data share, or an image instruction
+/// that takes derivatives from its quad.
+fn reads_other_lanes(op: &Op) -> bool {
+    let name = op.machine.name();
+    reads_lanes(op) || name.contains("permute") || derivatives(name)
+}
+
+/// Whether the image instruction `name` takes derivatives from its quad:
+/// a sample, a gather or a level-of-detail query that names no level and
+/// no derivatives.
+fn derivatives(name: &str) -> bool {
+    let sampling = name.starts_with("image_sample")
+        || name.starts_with("image_gather4")
+        || name == "image_get_lod";
+    sampling
+        && !name
+            .split('_')
+            .skip(2)
+            .any(|part| matches!(part, "l" | "lz" | "d" | "cd"))
 }
 
 /// Whether the source `field` names `register`.

@@ -623,6 +623,7 @@ impl Attempt<'_> {
             bounded: None,
             fetch_inactive: false,
             zero: true,
+            held: false,
         };
         let (made, _) = self.read_valid(value, lane, read)?;
         let Some(Field::Vector { register, .. }) = op.fields.destination else {
