@@ -531,12 +531,15 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// `carried` from submissions before and then those of the title textures
 /// `side` reads, each staged while the staging budget allows, or always
 /// when it may not wait, the rest carried to the next submission, each
-/// copy moved to copy-dest for it; then moving each copy `side` names
-/// from the state the lists submitted before it leave it in to the state
-/// `side` takes it in. None when nothing is uploaded or moved, or, said
-/// once, when no list could be made. Each named copy's tracked state is
-/// then the state `side` leaves it in, and the copies whose first upload
-/// it records join `firsts`.
+/// copy moved to copy-dest for it; then the sides of depth copies with
+/// twins that `side` takes as it finds them and the lists submitted
+/// before it left behind, each given the other side's texels, spec 03
+/// 3.6; then moving each copy `side` names from the state the lists
+/// submitted before it leave it in to the state `side` takes it in. None
+/// when nothing is uploaded, brought up or moved, or, said once, when no
+/// list could be made. Each named copy's tracked state is then the state
+/// `side` leaves it in, and the copies whose first upload it records join
+/// `firsts`.
 fn lead_in(
     host: &Host,
     side: &HostList,
@@ -559,7 +562,11 @@ fn lead_in(
     let bytes = staged.iter().map(|(_, staged)| staged.buffer.size).sum();
     costs::add(Cost::Textures, staging.elapsed(), bytes);
     let noted = side.noted();
-    let lead = if staged.is_empty() && noted.iter().all(|noted| noted.copy.state() == noted.start) {
+    let brought = side.twins_at_submission();
+    let lead = if staged.is_empty()
+        && brought.is_empty()
+        && noted.iter().all(|noted| noted.copy.state() == noted.start)
+    {
         None
     } else {
         let made = HostList::fresh(host).ok().and_then(|mut lead| {
@@ -568,6 +575,9 @@ fn lead_in(
                     firsts.push(Arc::clone(&upload.copy));
                 }
                 copies::record_staged(&mut lead, &upload.copy, staged);
+            }
+            for (depth, into_twins) in &brought {
+                lead.bring_twins(depth, *into_twins);
             }
             moves(&lead, noted);
             lead.close().ok().map(|()| lead)

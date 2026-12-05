@@ -25,7 +25,7 @@ use crate::list::methods::{in_layout, slot};
 use crate::list::object::{List, create_allocator, make_list};
 use crate::memory::factory::{Kind, make};
 use crate::object::{Object, S_OK};
-use crate::resource::copies::{Ask, DEPTH_BEHIND, DEPTH_STENCIL, PcTexture, UNORDERED, copy_of};
+use crate::resource::copies::{Ask, DEPTH_STENCIL, PcTexture, UNORDERED, copy_of};
 use crate::resource::formats::{self, ResourceDescription};
 use crate::resource::objects::create_at;
 
@@ -472,10 +472,10 @@ fn read_floats(host: &Host, copy: &Arc<PcTexture>) -> Vec<u8> {
 /// On the card: the title's copy of the depth plane of a 32-bit float
 /// depth texture with 8-bit stencil into a 32-bit float texture, one plane
 /// of the one into a texture of the other's texels, runs plane by plane,
-/// read from the depth plane's twin while the list that wrote the twin
-/// has not given it to the plane, and from the plane once the list's
-/// close drew it there: each copy read back holds the floats written into
-/// the twin.
+/// in the list that wrote the depth plane's twin once the list has given
+/// the twin back to the plane by a copy, and in a later list from the
+/// plane as it was left: each copy read back holds the floats written
+/// into the twin.
 #[test]
 fn depth_planes_copy_into_colour_textures() {
     let _turn = super::host::CARD
@@ -503,9 +503,9 @@ fn depth_planes_copy_into_colour_textures() {
         let pc = fields.host.as_mut().unwrap();
         pc.want(&plane, 0x400);
         copy_floats(pc, (plane.texture(), &staging.resource), false);
+        pc.twins_written();
         pc.hold(staging);
     }
-    assert_ne!(copy.behind() & DEPTH_BEHIND, 0);
     let region: CopyRegion = slot_of(made.0, in_layout(slot::COPY_TEXTURE_REGION_X, true));
     let (to, from) = (whole_subresource(colour), whole_subresource(depth));
     unsafe {
@@ -527,7 +527,7 @@ fn depth_planes_copy_into_colour_textures() {
             .unwrap()
     };
     assert_eq!(read_floats(host, &copy_at(colour)), floats);
-    assert_eq!(copy.behind() & DEPTH_BEHIND, 0);
+    assert_eq!(copy.behind(), 0);
     let made = open_list();
     let (to, from) = (whole_subresource(later), whole_subresource(depth));
     unsafe {

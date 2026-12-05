@@ -2,11 +2,13 @@
 //! with its twins, spec 07 3.6: the stencil plane and its 8-bit twin are
 //! copied into each other through the copy's buffer, a level and slice at
 //! a time, as the host copies between a buffer and one plane but not
-//! between a colour and a depth-stencil texture; and the depth plane's
-//! twin is drawn into the plane by a pass of ours, one triangle over each
-//! level of each slice whose pixel program writes the twin's texel as the
-//! depth, the test "always" and the stencil untouched, as no colour
-//! format holds a 24-bit depth plane's bits.
+//! between a colour and a depth-stencil texture; a 32-bit float depth
+//! plane and its twin are copied into each other a level and slice at a
+//! time; and a 24-bit depth plane's twin is drawn into the plane by a pass
+//! of ours, one triangle over each level of each slice whose pixel
+//! program writes the twin's texel as the depth, the test "always" and
+//! the stencil untouched, as no colour format holds a 24-bit plane's bits
+//! and no copy reaches them.
 //!
 //! A 16-bit twin holds whole steps of 1/65535, and the depth written is
 //! the step times the float nearest 1/65535 (`0x37800080`): the title's
@@ -168,8 +170,8 @@ impl Pass {
 /// Builds the pass's root signature and pipeline for a twin of 16-bit
 /// `steps` or floats and a depth plane of `format`.
 fn build(device: &ID3D12Device, steps: bool, format: u32) -> Result<Pipeline, String> {
-    let vertex =
-        ravana_d3d::compile_hlsl(CORNERS, "whole_target", "vs_5_1").map_err(|error| error.to_string())?;
+    let vertex = ravana_d3d::compile_hlsl(CORNERS, "whole_target", "vs_5_1")
+        .map_err(|error| error.to_string())?;
     let pixel = ravana_d3d::compile_hlsl(if steps { STEPS } else { FLOATS }, "plane", "ps_5_1")
         .map_err(|error| error.to_string())?;
     let root: ID3D12RootSignature =
@@ -356,13 +358,6 @@ pub fn copy_stencil(
     } else {
         (stencil, 0, depth, planes)
     };
-    let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
-        pResource: ManuallyDrop::new(Some(texture.clone())),
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: index,
-        },
-    };
     let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(through.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -376,14 +371,14 @@ pub fn copy_stencil(
     transition(list, through, common, dest);
     for (index, row) in (0..).zip(&rows) {
         let target = placed(row);
-        let origin = subresource(from, from_first + index);
+        let origin = level(from, from_first + index);
         unsafe { list.CopyTextureRegion(&raw const target, 0, 0, 0, &raw const origin, None) };
         drop(ManuallyDrop::into_inner(target.pResource));
         drop(ManuallyDrop::into_inner(origin.pResource));
     }
     transition(list, through, dest, source);
     for (index, row) in (0..).zip(&rows) {
-        let target = subresource(to, to_first + index);
+        let target = level(to, to_first + index);
         let origin = placed(row);
         unsafe { list.CopyTextureRegion(&raw const target, 0, 0, 0, &raw const origin, None) };
         drop(ManuallyDrop::into_inner(target.pResource));
@@ -391,6 +386,43 @@ pub fn copy_stencil(
     }
     transition(list, through, source, common);
     DONE[usize::from(!into_twin)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records on `list` the copy of the 32-bit float depth plane of the
+/// depth-stencil copy `depth` into its twin `plane` when `into_twin`, else
+/// of the twin into the plane, a level and slice at a time, the two in
+/// their copy states.
+pub fn copy_plane(
+    list: &ID3D12GraphicsCommandList,
+    (depth, plane): (&ID3D12Resource, &ID3D12Resource),
+    into_twin: bool,
+) {
+    let shape = unsafe { depth.GetDesc() };
+    let planes = u32::from(shape.MipLevels) * u32::from(shape.DepthOrArraySize);
+    let (from, to) = if into_twin {
+        (depth, plane)
+    } else {
+        (plane, depth)
+    };
+    for index in 0..planes {
+        let target = level(to, index);
+        let origin = level(from, index);
+        unsafe { list.CopyTextureRegion(&raw const target, 0, 0, 0, &raw const origin, None) };
+        drop(ManuallyDrop::into_inner(target.pResource));
+        drop(ManuallyDrop::into_inner(origin.pResource));
+    }
+}
+
+/// Subresource `index` of `texture` as a copy names it, holding a
+/// reference the caller lets go.
+fn level(texture: &ID3D12Resource, index: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(texture.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index,
+        },
+    }
 }
 
 /// Stencil planes copied into twins, twins copied into stencil planes, and

@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use super::host::HostList;
 use super::object::{List, ListState};
 use crate::object::Object;
-use crate::resource::copies::{self, Ask, DEPTH_BEHIND, PcTexture};
+use crate::resource::copies::{self, Ask, PcTexture};
 use crate::resource::formats::{ResourceDescription, element, family};
 use crate::resource::objects::{buffer_memory_at, description_at};
 
@@ -310,29 +310,12 @@ fn pc_subresource(at: &Location, copy: &PcTexture) -> Option<u32> {
     host_index(index, levels(&description), copy.base())
 }
 
-/// Where a copy reads subresource `index` of the copy `from`: the twin of
-/// its depth plane, at the same index, when `from` is a depth copy with a
-/// stencil plane whose twins this list wrote since it was last given them
-/// and the index lies in its depth plane, as the pass draws that plane
-/// only when the list closes; else `from` itself.
-fn plane_source(from: Arc<PcTexture>, index: u32) -> (Arc<PcTexture>, u32) {
-    let Some(plane) = from.plane().cloned() else {
-        return (from, index);
-    };
-    let shape = unsafe { from.texture().GetDesc() };
-    let planes = u32::from(shape.MipLevels) * u32::from(shape.DepthOrArraySize);
-    if from.behind() & DEPTH_BEHIND != 0 && index < planes {
-        (plane, index)
-    } else {
-        (from, index)
-    }
-}
-
 /// `CopyTextureRegion(destination, x, y, z, source, region)`, list slot
 /// 16: between two texture subresources on the card, at the title's
 /// corner and box, between their PC copies, a plane of a depth-stencil
-/// copy and a colour copy of its texels plane by plane, a depth plane its
-/// twin is ahead of read from the twin; between a subresource and a placed
+/// copy and a colour copy of its texels plane by plane, a depth copy
+/// whose twins this list wrote given them first; between a subresource
+/// and a placed
 /// footprint of a title buffer through the buffer's copy on the card, as
 /// [`footprint_copy`] says, a footprint the host cannot place dropped, said
 /// once.
@@ -378,7 +361,6 @@ pub unsafe extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let (from, from_sub) = plane_source(from, from_sub);
         copy_textures(host, (&to, &from), pair, true, |host| {
             let (target, origin) = (
                 subresource(to.texture(), to_sub),
