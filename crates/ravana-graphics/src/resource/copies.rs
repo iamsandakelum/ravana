@@ -739,17 +739,19 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
 /// The level a new copy of the texture `state` describes starts at, spec
 /// 07 3.4 step 4: with held levels on, for a placed texture that is no
 /// alias of a texture the card writes, the base level for the lowest first
-/// level its views asked for; else 0.
+/// level its views asked for or the view heaps' placed views of its memory
+/// show, so a copy made before any of its views is made starts there too;
+/// else 0.
 fn held_base(state: &Resource, side: &PcSide) -> u32 {
-    let wanted = side.wanted.load(Ordering::Acquire);
-    if wanted == u32::MAX
-        || !super::levels::on()
-        || !state.placed()
-        || super::alias::has_writer(state.address())
-    {
+    if !super::levels::on() || !state.placed() || super::alias::has_writer(state.address()) {
         return 0;
     }
-    super::levels::base_level(state.description(), wanted)
+    let viewed = crate::draw::heap_pass::first_viewed(state.address()).unwrap_or(u32::MAX);
+    let first = side.wanted.load(Ordering::Acquire).min(viewed);
+    if first == u32::MAX {
+        return 0;
+    }
+    super::levels::base_level(state.description(), first)
 }
 
 /// Asks the title texture at `resource` for views from level `first`, spec

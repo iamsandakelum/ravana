@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use ravana_core::switches::{Flag, Number, Rule};
 
 use super::backlog::{Backlog, Census, Due, Print, Shadow, Verdict, serve};
-use super::footprints::{Footprints, Rule as Staleness};
+use super::footprints::{Footprints, Levels, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
 use super::{away, notices};
 use crate::descriptor::VIEWS;
@@ -617,6 +617,44 @@ fn placed_span(view: &TitleView) -> Option<(u64, u64)> {
     Some((start, start.checked_add(bytes)?))
 }
 
+/// What the placed texture view `view`, its texture at `start`, reads,
+/// spec 05 2.13: the first level a 2D view shows, 0 for any other view,
+/// and the end of the memory the level title memory is read from for it
+/// and the smaller ones take; none for a texture without a console layout.
+fn placed_levels(view: &TitleView, start: u64) -> Option<Levels> {
+    let TitleView::Placed { resource, view, .. } = view else {
+        return None;
+    };
+    let first = if view[1] == 4 {
+        view[4].min(crate::resource::levels::MOST_FIRST)
+    } else {
+        0
+    };
+    let texture = crate::resource::formats::layout(&description_of(resource))?;
+    let plane = texture.planes.first()?;
+    let read = crate::resource::levels::read_from(&plane.layout, first);
+    let end = start
+        .checked_add(plane.offset)?
+        .checked_add(plane.layout.bytes_from(read))?;
+    Some(Levels { first, end })
+}
+
+/// The lowest first level the placed views of the texture at `start` in
+/// the view heaps' slots show, spec 05 2.13, the level a copy of it may
+/// start at; none where no noted slot views it.
+pub fn first_viewed(start: u64) -> Option<u32> {
+    let states: Vec<Arc<HeapState>> = STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    states
+        .iter()
+        .filter_map(|state| state.footprints().lowest_level_at(start))
+        .min()
+}
+
 /// The texture object `view` shows: its resource, or the one standing for
 /// the placed texture it views.
 fn texture_object(view: &TitleView) -> Option<usize> {
@@ -685,7 +723,11 @@ pub fn slot_made(
             .unwrap_or_else(PoisonError::into_inner);
         if let Some((start, end)) = span {
             state.mark_spanned(slot, true);
-            footprints.note(slot, start, end, !seen)
+            let outdated = footprints.note(slot, start, end, !seen);
+            if let Some(levels) = view.and_then(|view| placed_levels(view, start)) {
+                footprints.note_levels(slot, levels);
+            }
+            outdated
         } else {
             footprints.forget(slot);
             state.mark_spanned(slot, false);
