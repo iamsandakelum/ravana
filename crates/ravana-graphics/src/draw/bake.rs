@@ -10,15 +10,18 @@
 //! lead-in, before the draw runs. The first graphics draw of each frame
 //! runs the heap texture pass as the early pass, and a bake runs it again
 //! within what is left of the frame's bake time, both on the draw's own
-//! list, whose lead-in lands their uploads before the draw runs.
+//! list, whose lead-in lands their uploads before the draw runs; the first
+//! bind of a frame of a view heap's stride table runs it as the frame's own
+//! pass, with the frame's staging bytes, sharing the frame's time with the
+//! early pass.
 //! A bake never reads its own targets, nor a texture the title denies
 //! shader reads of, and one whose colour targets are not all on the card
 //! is dropped, as its outputs would go nowhere or into the wrong targets.
-//! `RAVANA_EARLY_TEXTURES_MS` (12) and `RAVANA_BAKE_TEXTURES_MS` (1,500)
-//! give their budgets, 0 turning each off; with `RAVANA_BAKE_EXACT` (on)
-//! a bake's pass runs marked as baking, and after the frame's first draw
-//! only when the texture news changed since a pass last served every due
-//! slot.
+//! `RAVANA_EARLY_TEXTURES_MS` (12), `RAVANA_FRAME_TEXTURES_MS` (16) and
+//! `RAVANA_BAKE_TEXTURES_MS` (1,500) give their budgets, 0 turning each
+//! off; with `RAVANA_BAKE_EXACT` (on) a bake's pass runs marked as baking,
+//! and after the frame's first draw only when the texture news changed
+//! since a pass last served every due slot.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -52,11 +55,17 @@ static EARLY: Number = Number::new("RAVANA_EARLY_TEXTURES_MS");
 /// The bake passes' budget in milliseconds a frame.
 static BAKE: Number = Number::new("RAVANA_BAKE_TEXTURES_MS");
 
+/// The frame's own pass's budget in milliseconds.
+static FRAME_PASS: Number = Number::new("RAVANA_FRAME_TEXTURES_MS");
+
 /// The early pass's budget when the switch is unset.
 const EARLY_DEFAULT: i64 = 12;
 
 /// The bake passes' budget when the switch is unset.
 const BAKE_DEFAULT: i64 = 1_500;
+
+/// The frame's own pass's budget when the switch is unset.
+const FRAME_DEFAULT: i64 = 16;
 
 /// Whether a bake's pass runs marked as baking, and after the frame's
 /// first draw only on texture news: `RAVANA_BAKE_EXACT`, on unless 0.
@@ -139,6 +148,9 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Early passes run.
 static EARLY_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// The frame's own passes run.
+static FRAME_PASSES: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes the passes ahead of draws asked uploads of.
 static PASS_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -474,10 +486,37 @@ pub unsafe fn early_pass(host: &Host, list: &mut HostList, view_heap: usize, ear
         milliseconds: millis(early.saturating_mul(1_000)),
         bytes: EARLY_BYTES,
         bake: false,
+        frame: false,
     };
     let served = unsafe { texture_pass(host, list, view_heap, budget, None) };
     if served.ran {
         count(&EARLY_PASSES, served, false);
+    }
+    served
+}
+
+/// The frame's own pass, at the first bind of a frame of the stride table
+/// of the title view heap at `view_heap`, as the buffer pass over it runs:
+/// the heap texture pass on `list` with `RAVANA_FRAME_TEXTURES_MS` and the
+/// frame's staging bytes, what the frame's other passes asked counted in.
+///
+/// # Safety
+///
+/// `view_heap` is 0 or a live title descriptor heap.
+pub unsafe fn frame_pass(host: &Host, list: &mut HostList, view_heap: usize) -> Served {
+    let milliseconds = budget(&FRAME_PASS, FRAME_DEFAULT);
+    if milliseconds == 0 {
+        return Served::default();
+    }
+    let budget = Budget {
+        milliseconds: millis(milliseconds.saturating_mul(1_000)),
+        bytes: copies::window_bytes(),
+        bake: false,
+        frame: true,
+    };
+    let served = unsafe { texture_pass(host, list, view_heap, budget, None) };
+    if served.ran {
+        count(&FRAME_PASSES, served, false);
     }
     served
 }
@@ -527,6 +566,7 @@ pub unsafe fn bake_pass(
             milliseconds: millis(left),
             bytes: BAKE_BYTES,
             bake: true,
+            frame: false,
         };
         served = unsafe { texture_pass(host, list, view_heap, budget, Some(&mut publish)) };
         publish.show(host);

@@ -1,7 +1,9 @@
 //! Spec 06 3.6.2 step 3 on the card: a table holding a constant buffer
 //! off 256 bytes made afresh in scratch slots of the view heap's PC heap,
 //! its constants filled into the list's scratch at submission, found
-//! again by its records until the list writes title memory.
+//! again by its records until the list writes title memory; and spec 05
+//! 3.16 through such a table: only the entries its program reads leave
+//! the pick backlog.
 
 use std::ffi::c_void;
 
@@ -11,8 +13,10 @@ use windows::core::Interface;
 
 use super::method;
 use crate::descriptor::heap::{DescriptorHeap, create, heap_of};
+use crate::descriptor::view::TitleView;
 use crate::descriptor::write::constant;
 use crate::draw::binder::{DESCRIPTOR_BYTES, Fresh, Heaps};
+use crate::draw::heap_pass::{forget_heap, slot_made, state_of};
 use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::run::CardHeaps;
 use crate::list::host::{HostList, Step};
@@ -37,6 +41,31 @@ fn view_heap(count: u32) -> *mut c_void {
     };
     assert_eq!(made, S_OK);
     out
+}
+
+/// A shader-resource view of a placed 2D texture of 64 by 32 texels of
+/// eight-bit RGBA at `address`.
+fn placed(address: u64) -> TitleView {
+    let mut resource = [0; 14];
+    resource[0] = 3;
+    resource[4] = 64;
+    resource[6] = 32;
+    resource[7] = 1 | 1 << 16;
+    resource[8] = 28;
+    resource[9] = 1;
+    let mut view = [0; 16];
+    view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(address >> 32).unwrap();
+    TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    }
+}
+
+/// Whether `slot` of `heap` waits in its pick backlog.
+fn queued(heap: &DescriptorHeap, slot: u32) -> bool {
+    state_of(heap).unwrap().backlog.lock().unwrap().queued(slot)
 }
 
 /// The fills a list asked for: title address, processor address, bytes.
@@ -145,4 +174,64 @@ fn makes_tables_afresh_on_the_card() {
     drop(list);
     assert_eq!(unsafe { release(views) }, 0);
     drop(title);
+}
+
+/// Two title slots showing textures wait in the pick backlog; a table
+/// over both whose program reads only the first takes that one out, as
+/// the draw brings its texture up to date, and leaves the second for the
+/// texture pass, as another program may pick it by index; the same table
+/// with the second picked by a root constant takes it out too.
+#[test]
+fn tables_take_out_only_what_they_read() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(16);
+    let release: Count = unsafe { method(views, 0x10) };
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release(views) }, 0);
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    forget_heap(state);
+    slot_made(state, 4, Some(&placed(0x3_0000_0000)), false);
+    slot_made(state, 5, Some(&placed(0x3_0010_0000)), false);
+    assert!(queued(state, 4) && queued(state, 5));
+    let plan = SlotPlan {
+        slot: 1,
+        cbv: false,
+        uav: false,
+        highest: 0,
+        entries: vec![Entry {
+            offset: 0,
+            kind: ResourceKind::Srv,
+        }],
+        views: Vec::new(),
+        descriptors: vec![(0, 0)],
+    };
+    let table = Fresh {
+        handle: state.handle(4).unwrap() as u64,
+        count: 2,
+        plan: &plan,
+        selected: &[],
+        stores: false,
+    };
+    let mut list = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut list,
+        title: [views.expose_provenance(), 0],
+    };
+    assert!(card.fresh(&table).is_some());
+    assert!(!queued(state, 4));
+    assert!(queued(state, 5));
+    let picked = Fresh {
+        selected: &[1],
+        ..table
+    };
+    assert!(card.fresh(&picked).is_some());
+    assert!(!queued(state, 5));
+    drop(list);
+    forget_heap(state);
+    assert_eq!(unsafe { release(views) }, 0);
 }

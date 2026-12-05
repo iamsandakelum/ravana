@@ -116,10 +116,6 @@ static UNWRITABLE_SAID: AtomicBool = AtomicBool::new(false);
 /// The largest constant view a slot makes: what a shader can index.
 const MOST_CONSTANT: u32 = 65_536;
 
-/// The descriptors a table made afresh holds at most for all of them to
-/// count as read through it.
-const TABLED_WHOLE: u32 = 64;
-
 /// Declares the copy holding title `address` on `host` written by the
 /// shaders of `list` from `address` to its end, spec 01 3.7, as a root
 /// unordered view of a program that stores reaches all of it; nothing
@@ -490,36 +486,32 @@ impl Heaps for CardHeaps<'_> {
                         copy,
                     });
                 }
+                if !table.reads(number) {
+                    heap_pass::table_slot(heap, first_title + number, false);
+                }
             }
             self.list.tables.insert(key, first);
             first
         };
         self.list.tables.took(table.plan.slot, first, table.count);
-        for number in 0..table.count {
+        for number in (0..table.count).filter(|&number| table.reads(number)) {
             let slot = first_title + number;
-            if table.count <= TABLED_WHOLE || table.plan.entry(number).is_some() {
-                heap_pass::table_slot(heap, slot, true);
-            }
-            let constant = || {
-                heap.handle(slot)
-                    .is_some_and(|handle| unsafe { constant_view(handle) }.is_some())
+            heap_pass::table_slot(heap, slot, true);
+            let Some(handle) = heap.handle(slot) else {
+                continue;
             };
-            if table.reads(number) && !constant() {
+            if unsafe { constant_view(handle) }.is_none() {
                 readable(self.host, self.list, heap, slot, table.stores);
             }
-            if table.reads(number)
-                && let Some(handle) = heap.handle(slot)
-            {
-                unsafe { views::slot(self.list.number(), handle) };
-            }
+            unsafe { views::slot(self.list.number(), handle) };
         }
         first.checked_mul(DESCRIPTOR_BYTES)
     }
 
     fn strides(&mut self, sweep: bool) -> Option<u64> {
         let (heap, pc) = self.view_heap()?;
-        if sweep {
-            heap_pass::buffer_pass(self.host, self.list, heap);
+        if sweep && heap_pass::buffer_pass(self.host, self.list, heap) {
+            unsafe { bake::frame_pass(self.host, self.list, self.title[0]) };
         }
         pc.strides()
     }
