@@ -216,6 +216,13 @@ impl PcTexture {
         self.written.load(Ordering::Acquire)
     }
 
+    /// Takes it as never uploaded, so its next upload reads its memory
+    /// whole: the title placed the same texture again at an event, which
+    /// it fills anew.
+    pub fn refill(&self) {
+        self.taken.store(0, Ordering::Release);
+    }
+
     /// Its host resource flags.
     pub fn flags(&self) -> u32 {
         self.flags
@@ -2000,6 +2007,59 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     stage(host, upload, &texture, &title, (stamp, digest))
 }
 
+/// The slices a copy of a texture of `description` has: one for a
+/// volume, else its array size.
+fn slices_of(description: &ResourceDescription) -> u32 {
+    if description.dimension == 4 {
+        1
+    } else {
+        u32::from(description.depth_or_array.max(1))
+    }
+}
+
+/// The subresources of `upload`'s copy, laid out as `texture` from the
+/// copy's base level on: its planes, levels from the base and slices.
+fn parts_of(upload: &Upload, texture: &Texture) -> Option<u32> {
+    let planes = u32::try_from(texture.planes.len()).ok()?;
+    let levels = texture.mips.saturating_sub(upload.copy.base()).max(1);
+    Some(planes * levels * slices_of(&upload.description))
+}
+
+/// A staging buffer of zeros at the host's footprints of `upload`'s copy,
+/// for a copy no upload has filled whose upload staged nothing, as the
+/// reference's upload ahead records its staging buffer whatever it read:
+/// the copy then holds zeros, never what its memory held before. Stamp and
+/// digest 0, so the copy stays never taken and the next asking reads title
+/// memory again. None for a copy taken before, one the card writes, a
+/// video plane, a texture without a console layout, no footprints, or no
+/// staging memory now.
+pub fn staged_zeros(host: &Host, upload: &Upload) -> Option<Staged> {
+    let (copy, description) = (&upload.copy, &upload.description);
+    let written = copy.is_written()
+        || host_flags(description.flags) & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0;
+    if copy.taken.load(Ordering::Acquire) != 0 || written || description.is_plane() {
+        return None;
+    }
+    let texture = layout(description)?;
+    let count = parts_of(upload, &texture)?;
+    let (_, placed, total) = footprints_of(host, copy.texture(), count)?;
+    let buffer = factory::upload(host, total)?;
+    let length = usize::try_from(total).ok()?;
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu),
+            length,
+        )
+    };
+    bytes.fill(0);
+    Some(Staged {
+        buffer,
+        placed,
+        stamp: 0,
+        digest: 0,
+    })
+}
+
 /// `title`, the bytes of `upload`'s texture laid out as `texture` from the
 /// copy's base level on, detiled into a staging buffer at the host's
 /// footprints of the copy, with the write log's `stamp` and the bytes'
@@ -2016,13 +2076,8 @@ fn stage(
 ) -> Option<Staged> {
     let (copy, description) = (&upload.copy, &upload.description);
     let base = copy.base();
-    let slices = if description.dimension == 4 {
-        1
-    } else {
-        u32::from(description.depth_or_array.max(1))
-    };
-    let planes = u32::try_from(texture.planes.len()).ok()?;
-    let count = planes * texture.mips.saturating_sub(base).max(1) * slices;
+    let slices = slices_of(description);
+    let count = parts_of(upload, texture)?;
     let Some((footprints, placed, total)) = footprints_of(host, copy.texture(), count) else {
         if !NO_FOOTPRINTS_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", width = description.width, height = description.height, format = description.format, "the host gives no footprints of a texture's copy: its contents are not uploaded");

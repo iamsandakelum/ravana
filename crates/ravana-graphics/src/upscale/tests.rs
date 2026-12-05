@@ -8,7 +8,10 @@ use std::mem::{offset_of, size_of};
 
 use ravana_core::graphics::DlssMode;
 
-use super::abi::{self, Adapter, Constants, DlssOptions, DlssSizes, Head, Needs, Preferences};
+use super::abi::{
+    self, Adapter, Constants, DlssOptions, DlssSizes, GenerationOptions, GenerationState, Head,
+    Needs, Preferences, ReflexOptions,
+};
 use super::abi::{Resource, Tag, Versions, Viewport};
 use super::plan::{self, Lens, View};
 
@@ -48,6 +51,30 @@ fn structures_lay_out_as_the_sdk() {
     assert_eq!(size_of::<DlssOptions>(), 88);
     assert_eq!(offset_of!(DlssSizes, most), 52);
     assert_eq!(size_of::<DlssSizes>(), 64);
+    assert_eq!(offset_of!(GenerationOptions, back_buffers), 52);
+    assert_eq!(offset_of!(GenerationOptions, colour), 64);
+    assert_eq!(offset_of!(GenerationOptions, formats), 72);
+    assert_eq!(offset_of!(GenerationOptions, failed), 96);
+    assert_eq!(offset_of!(GenerationOptions, reflex_matrices), 104);
+    assert_eq!(offset_of!(GenerationOptions, parallelism), 108);
+    assert_eq!(offset_of!(GenerationOptions, recompose), 112);
+    assert_eq!(offset_of!(GenerationOptions, target_rate), 116);
+    assert_eq!(size_of::<GenerationOptions>(), 120);
+    assert_eq!(offset_of!(GenerationState, status), 40);
+    assert_eq!(offset_of!(GenerationState, presented), 48);
+    assert_eq!(offset_of!(GenerationState, most_generated), 52);
+    assert_eq!(offset_of!(GenerationState, inputs_fence), 64);
+    assert_eq!(offset_of!(GenerationState, dynamic), 80);
+    assert_eq!(size_of::<GenerationState>(), 88);
+    assert_eq!(offset_of!(ReflexOptions, tune_by_markers), 40);
+    assert_eq!(offset_of!(ReflexOptions, key), 42);
+    assert_eq!(offset_of!(ReflexOptions, thread), 44);
+    assert_eq!(size_of::<ReflexOptions>(), 48);
+    assert_eq!(abi::KIND_GENERATION_OPTIONS.first, 0xFAC5_F1CB);
+    assert_eq!(
+        abi::KIND_GENERATION_STATE.last,
+        [0x97, 0xFA, 0xE7, 0x41, 0x12, 0xF9, 0xBC, 0x61]
+    );
     assert_eq!(abi::KIND_TAG.first, 0x4C6A_5AAD);
     assert_eq!(
         abi::KIND_TAG.last,
@@ -279,7 +306,7 @@ fn dlss_runs_where_it_can() {
     let Some(folder) = fetched() else {
         return;
     };
-    match super::library::start(&folder) {
+    match super::library::start(&folder, false) {
         Ok(()) => {}
         Err(why) if why == super::library::NOT_HERE => return,
         Err(why) => panic!("Streamline did not start: {why}"),

@@ -55,6 +55,15 @@ static JITTER: Text = Text::new("RAVANA_DLSS_JITTER");
 /// What the motion vectors' scale is multiplied by: `RAVANA_DLSS_MV`.
 static MOTION_BY: Text = Text::new("RAVANA_DLSS_MV");
 
+/// What the jitter and the motion vectors' scale are multiplied by, as
+/// `RAVANA_DLSS_JITTER` and `RAVANA_DLSS_MV` ask.
+pub(super) fn multipliers() -> ([f32; 2], [f32; 2]) {
+    (
+        plan::multipliers(JITTER.get()),
+        plan::multipliers(MOTION_BY.get()),
+    )
+}
+
 /// Whether the reactive mask is given to DLSS: `RAVANA_DLSS_REACTIVE`, on
 /// unless 0.
 static GIVE_REACTIVE: Flag = Flag::new("RAVANA_DLSS_REACTIVE", Rule::OnUnlessZero);
@@ -432,10 +441,8 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
     if code != 0 || token.is_null() {
         return Err("Streamline gave no frame token".into());
     }
-    let constants = view.constants(
-        plan::multipliers(JITTER.get()),
-        plan::multipliers(MOTION_BY.get()),
-    );
+    let (jitter_by, motion_by) = multipliers();
+    let constants = view.constants(jitter_by, motion_by);
     let code = unsafe { (library.set_constants)(&raw const constants, token, &raw const viewport) };
     if code != 0 {
         tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the frame's constants");
@@ -444,6 +451,11 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
     run_tagged(library, list, token, &viewport, &textures, &view)?;
     if constants.offsets[0] != [0.0, 0.0] {
         JITTERED.fetch_add(1, Ordering::Relaxed);
+    }
+    if let (Some((depth, _)), Some((motion, _))) = (&textures[DEPTH], &textures[MOTION])
+        && let Some(number) = super::generation::note(depth, motion, view)
+    {
+        list.mark_upscale(number);
     }
     if asked.count == 1 || changed {
         tracing::info!(
