@@ -7,6 +7,7 @@
 //! and takes only the stale pages; memory the log cannot answer for is
 //! not watched, for good, and taken whole every time.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, Weak};
 
@@ -18,6 +19,16 @@ use super::factory::Buffer;
 /// Whether ranges a copy took whole stand for the pages they hold in
 /// part: `RAVANA_LIGHT_REFRESH`, on unless 0.
 static LIGHT_REFRESH: Flag = Flag::new("RAVANA_LIGHT_REFRESH", Rule::OnUnlessZero);
+
+/// Whether every copy with a card side takes only the dwords title memory
+/// changed, as copies that keep stores do: `RAVANA_SEND_CHANGED`, set to
+/// anything but 0; off, the others take whole runs.
+static SEND_CHANGED: Flag = Flag::new("RAVANA_SEND_CHANGED", Rule::SetNotZero);
+
+thread_local! {
+    /// Title memory read for a take of changes only, a piece at a time.
+    static PIECE_READ: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// The bytes of a page the write log keeps.
 pub const PAGE: u64 = 64 << 10;
@@ -34,6 +45,39 @@ const TAKE_PART: u64 = 256 << 10;
 /// unchanged and spread over the helpers.
 pub fn light() -> bool {
     LIGHT_REFRESH.on()
+}
+
+/// Puts into `runs` the byte runs of `title`, read from title address
+/// `at`, that differ from `held` by whole dwords of title memory: a dword
+/// with any byte changed goes whole, cut to the slices, and neighbours
+/// join.
+pub(crate) fn changed_dwords(at: u64, title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
+    let length = title.len().min(held.len());
+    let mut add = |from: usize, to: usize| match runs.last_mut() {
+        Some(last) if last.1 == from => last.1 = to,
+        _ => runs.push((from, to)),
+    };
+    let lead = usize::try_from((4 - at % 4) % 4).unwrap_or(0).min(length);
+    if title[..lead] != held[..lead] {
+        add(0, lead);
+    }
+    let mut position = lead;
+    while position + 4 <= length {
+        if position + 64 <= length
+            && title[position..position + 64] == held[position..position + 64]
+        {
+            position += 64;
+            continue;
+        }
+        if title[position..position + 4] != held[position..position + 4] {
+            add(position, position + 4);
+        }
+        position += 4;
+    }
+    if title[position..length] != held[position..length] {
+        add(position, length);
+    }
 }
 
 /// `run` cut into parts that each end at most [`TAKE_PART`] bytes past
@@ -197,6 +241,9 @@ pub struct Copy {
     /// Whether write-combined memory holds all of it: memory the game's
     /// processor writes and the card reads, never the other way.
     combined: bool,
+    /// Whether its card side takes only the dwords title memory changed:
+    /// shaders store into it where nothing declares, spec 01 3.6.
+    changes_only: AtomicBool,
     /// Whether it is on the touched list since its card side last sent.
     touched: AtomicBool,
     /// Whether its card side was ever sent to.
@@ -390,6 +437,7 @@ impl Copy {
                 usize::try_from(start).unwrap_or(usize::MAX),
                 usize::try_from(length).unwrap_or(usize::MAX),
             ),
+            changes_only: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             sent: AtomicBool::new(false),
             myself,
@@ -671,6 +719,75 @@ impl Copy {
         self.combined
     }
 
+    /// Switches it to changes only from now on, spec 01 3.6's keep stores:
+    /// shaders store into it where nothing declares, so its refreshes send
+    /// up only the dwords title memory changed and leave the card's other
+    /// bytes alone.
+    pub fn keep_stores(&self) {
+        if !self.changes_only.swap(true, Ordering::Relaxed) {
+            tracing::debug!(target: "d3d12", start = format_args!("{:#x}", self.start), bytes = self.length, "a copy keeps what shaders store in it: its refreshes send up only what title memory changed");
+        }
+    }
+
+    /// Takes the stale run `run` into the copy, spec 01 3.9's taking of
+    /// one run: a copy with a card side that keeps stores, or any with
+    /// `RAVANA_SEND_CHANGED`, takes the dwords that differ from its PC
+    /// side; any other takes the run whole.
+    fn take_run(&self, run: Run) {
+        match &self.card {
+            Some(card) if self.changes_only.load(Ordering::Relaxed) || SEND_CHANGED.on() => {
+                self.take_changed(card, run);
+            }
+            _ => self.take(run.from, run.to),
+        }
+    }
+
+    /// Takes into the PC side the dwords of `run` that title memory holds
+    /// otherwise, a 64 KiB page at a time, each run marked for the card
+    /// side; the whole run where the copy never held it and no shader
+    /// write was ever declared, as both sides then began as zeros together.
+    fn take_changed(&self, card: &CardSide, run: Run) {
+        if self.buffer.cpu == 0 {
+            return;
+        }
+        let whole = !run.known && self.hash_buffer_made().is_none();
+        let mut runs = Vec::new();
+        let mut marked = false;
+        PIECE_READ.with_borrow_mut(|read| {
+            let mut at = run.from;
+            while at < run.to {
+                let end = (at / PAGE * PAGE + PAGE).min(run.to);
+                let (Ok(offset), Ok(bytes), Ok(source)) = (
+                    usize::try_from(at - self.start),
+                    usize::try_from(end - at),
+                    usize::try_from(at),
+                ) else {
+                    return;
+                };
+                read.resize(bytes, 0);
+                read_title(source, read.as_mut_slice());
+                let place = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+                let held = unsafe { std::slice::from_raw_parts_mut(place, bytes) };
+                if whole {
+                    runs.clear();
+                    runs.push((0, bytes));
+                } else {
+                    changed_dwords(at, read, held, &mut runs);
+                }
+                for &(low, high) in &runs {
+                    held[low..high].copy_from_slice(&read[low..high]);
+                    let first = at - self.start + low as u64;
+                    card.changed(first, first + (high - low) as u64);
+                    marked = true;
+                }
+                at = end;
+            }
+        });
+        if marked && !self.touched.swap(true, Ordering::AcqRel) {
+            super::card::touch(self.myself.clone());
+        }
+    }
+
     /// Takes title memory `[from, to)` into the copy.
     fn take(&self, from: u64, to: u64) {
         let (Ok(offset), Ok(bytes)) = (
@@ -746,14 +863,14 @@ impl Copy {
         {
             let parts: Vec<Run> = runs.into_iter().flat_map(parts_of).collect();
             super::wide::each(parts.len(), move |index| {
-                if let Some(part) = parts.get(index) {
-                    copy.take(part.from, part.to);
+                if let Some(&part) = parts.get(index) {
+                    copy.take_run(part);
                 }
             });
             return bytes;
         }
         for run in runs {
-            self.take(run.from, run.to);
+            self.take_run(run);
         }
         bytes
     }
