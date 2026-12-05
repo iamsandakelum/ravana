@@ -916,8 +916,9 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// wait sent ahead of the lists on the copy queue when it may go, as the
 /// spec sends first uploads, its stand-ins then waiting for it to land,
 /// and else staged while the budget allows, the rest carried to the next
-/// submission, as all are when there is no list. Per list, its uploads
-/// with what was staged.
+/// submission, as all are when there is no list. With `RAVANA_PASS_LOOKS`
+/// at 0 a copy's first ask stands and nothing goes ahead from here, as
+/// before. Per list, its uploads with what was staged.
 fn stage_once(
     host: &Host,
     carried: Vec<copies::Upload>,
@@ -930,6 +931,7 @@ fn stage_once(
         return Vec::new();
     }
     let staging = Instant::now();
+    let looks = copies::pass_looks();
     let mut named: Vec<ListUpload> = Vec::new();
     let mut places: HashMap<usize, usize> = HashMap::new();
     let firsts = carried.into_iter().map(|upload| (0, upload));
@@ -941,7 +943,9 @@ fn stage_once(
     for (index, upload) in firsts.chain(rest) {
         let key = Arc::as_ptr(&upload.copy).addr();
         if let Some((_, known)) = places.get(&key).and_then(|&place| named.get_mut(place)) {
-            known.join(&upload);
+            if looks {
+                known.join(&upload);
+            }
         } else if !crate::resource::ahead::on_way(&upload.copy) {
             places.insert(key, named.len());
             named.push((index, upload));
@@ -951,7 +955,7 @@ fn stage_once(
         named.into_iter().partition(|(_, upload)| may_wait(upload));
     let waiting: Vec<ListUpload> = waiting
         .into_iter()
-        .filter(|(_, upload)| !went_ahead(upload))
+        .filter(|(_, upload)| !(looks && went_ahead(upload)))
         .collect();
     let mut staged: Vec<Vec<(copies::Upload, Staged)>> =
         std::iter::repeat_with(Vec::new).take(sides.len()).collect();

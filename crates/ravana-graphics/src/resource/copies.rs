@@ -1638,7 +1638,7 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
 /// ahead of the lists when it may, `super::ahead`, and else waits for the
 /// staging window, carried to a later submission while it is spent; one
 /// of a copy that holds a picture is asked only when `looked_in_pass`
-/// finds it due; whether it was asked.
+/// finds it due, unless `RAVANA_PASS_LOOKS` is 0; whether it was asked.
 ///
 /// # Safety
 ///
@@ -1700,9 +1700,11 @@ unsafe fn ask(
         if super::ahead::take(&upload) {
             return true;
         }
-        match looked_in_pass(&upload) {
-            Some(changed) => upload.changed = changed,
-            None => return false,
+        if pass_looks() {
+            match looked_in_pass(&upload) {
+                Some(changed) => upload.changed = changed,
+                None => return false,
+            }
         }
     }
     list.ask_upload(upload);
@@ -1821,6 +1823,32 @@ static TEXTURE_HOT: ravana_core::switches::Flag = ravana_core::switches::Flag::n
     ravana_core::switches::Rule::OnUnlessZero,
 );
 
+/// Whether the pass over textures picked by index looks at a copy that
+/// holds a picture as it asks its upload, a submission's lead-ins join one
+/// copy's asks and send first uploads that may wait ahead of the lists,
+/// and an upload the write log called for notes its digest:
+/// `RAVANA_PASS_LOOKS`, on unless 0, which asks every such upload of the
+/// list, lets the first ask of a copy stand and decides at submission, as
+/// before.
+static PASS_LOOKS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_PASS_LOOKS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// Whether the tests hold the pass's looks off whatever the switch says.
+#[cfg(test)]
+pub(crate) static LOOKS_HELD_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether the pass looks at the copies it asks uploads of, as
+/// `RAVANA_PASS_LOOKS` says, unless a test holds the looks off.
+pub fn pass_looks() -> bool {
+    #[cfg(test)]
+    if LOOKS_HELD_OFF.load(Ordering::Relaxed) {
+        return false;
+    }
+    PASS_LOOKS.on()
+}
+
 /// How an upload found due is checked before it is staged, spec 07 3.8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Check {
@@ -1914,7 +1942,9 @@ impl Unwatched {
 /// from the last upload's makes it due. One the pass found changed is
 /// due unread, its digest taken then. The digest of the bytes staged is
 /// noted with every upload but a video's taken unread, so that the pass
-/// can tell whether the copy still holds what memory holds. Memory found
+/// can tell whether the copy still holds what memory holds; with
+/// `RAVANA_PASS_LOOKS` at 0 none is noted for an upload the write log
+/// called for, as before. Memory found
 /// partly readable is read once every 30 frames, unless asked to go now,
 /// and a read of it
 /// that finds only zeros is not uploaded, the copy left as it was, so a
@@ -1988,7 +2018,9 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         super::unread::note(Why::Zeros, (from, size), description, base);
         return None;
     }
-    let digest = if look == Look::Changing {
+    let digest = if check == Check::Written && !pass_looks() {
+        0
+    } else if look == Look::Changing {
         count_upload(UNREAD);
         0
     } else {
