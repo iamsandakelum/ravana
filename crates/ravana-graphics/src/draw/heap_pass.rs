@@ -712,7 +712,7 @@ pub unsafe fn texture_pass(
         let ask = if baking {
             copies::ask_upload_now
         } else {
-            copies::ask_upload
+            copies::ask_upload_ahead
         };
         if unsafe { ask(list, resource) } {
             served.bytes += texture_bytes(resource);

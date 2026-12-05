@@ -301,6 +301,11 @@ pub fn set_on(on: bool) {
     ON.store(on, Ordering::Release);
 }
 
+/// Whether views of copies not filled yet show stand-ins.
+pub fn on() -> bool {
+    ON.load(Ordering::Acquire)
+}
+
 /// Turns stand-ins on as `RAVANA_SHOW_AFTER` says, as the runtime starts,
 /// and with them their line a second.
 pub fn set_by_switch() {

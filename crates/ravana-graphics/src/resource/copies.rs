@@ -1497,7 +1497,19 @@ pub struct Staged {
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
 pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
-    unsafe { ask(list, resource, false) }
+    unsafe { ask(list, resource, (false, false)) }
+}
+
+/// Asks `list` for an upload as [`ask_upload`] does, for a texture the
+/// pass over textures picked by index made a slot of: a first upload goes
+/// ahead of the lists when it may, `super::ahead`; whether it was asked.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn ask_upload_ahead(list: &mut HostList, resource: usize) -> bool {
+    unsafe { ask(list, resource, (false, true)) }
 }
 
 /// Asks `list` for an upload as [`ask_upload`] does, staged in the list's
@@ -1509,18 +1521,20 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
 pub unsafe fn ask_upload_now(list: &mut HostList, resource: usize) -> bool {
-    unsafe { ask(list, resource, true) }
+    unsafe { ask(list, resource, (true, false)) }
 }
 
 /// Asks `list` for an upload of the title texture at `resource`, staged
-/// in its own submission whatever the window has spent when `now`, as
-/// [`ask_upload`] and [`ask_upload_now`] say.
+/// in its own submission whatever the window has spent when `now`, after
+/// one on its way ahead of the lists, else going ahead itself when
+/// `ahead` and it may, as [`ask_upload`], [`ask_upload_now`] and
+/// [`ask_upload_ahead`] say.
 ///
 /// # Safety
 ///
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
-unsafe fn ask(list: &mut HostList, resource: usize, now: bool) -> bool {
+unsafe fn ask(list: &mut HostList, resource: usize, (now, ahead): (bool, bool)) -> bool {
     let Some((copy, _)) = (unsafe { copy_of(resource, Ask::Make) }) else {
         return false;
     };
@@ -1532,12 +1546,18 @@ unsafe fn ask(list: &mut HostList, resource: usize, now: bool) -> bool {
     {
         return false;
     }
-    list.ask_upload(Upload {
+    let upload = Upload {
         copy,
         address: state.address(),
         description,
         now,
-    });
+    };
+    if now {
+        super::ahead::wait_for(&upload.copy);
+    } else if ahead && super::ahead::take(&upload) {
+        return true;
+    }
+    list.ask_upload(upload);
     true
 }
 
@@ -1861,6 +1881,34 @@ pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
     copy.digest.store(staged.digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
     list.hold_pooled(staged.buffer);
+}
+
+/// Records into the copy queue's `list` the upload `staged` into `copy`,
+/// which is in the common state and is left in it, the queue taking it
+/// from there: the staging buffer, to keep until the list has run, and
+/// what the copy holds once it has, for [`note_ahead`].
+pub fn record_ahead(
+    list: &ID3D12GraphicsCommandList,
+    copy: &PcTexture,
+    staged: Staged,
+) -> (Buffer, (u64, u64)) {
+    record_upload(
+        list,
+        copy.texture(),
+        &staged.buffer.resource,
+        &staged.placed,
+    );
+    (staged.buffer, (staged.stamp, staged.digest))
+}
+
+/// Notes that an upload [`record_ahead`] recorded into `copy` has run,
+/// its stamp and digest `held`: the copy is filled.
+pub fn note_ahead(copy: &PcTexture, (stamp, digest): (u64, u64)) {
+    if copy.taken.swap(stamp.max(1), Ordering::AcqRel) != 0 {
+        count_upload(AGAIN);
+    }
+    copy.digest.store(digest, Ordering::Release);
+    copy.uploads.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `RAVANA_UPLOAD_STAGE_MB`: the bytes uploads may stage in a window, in

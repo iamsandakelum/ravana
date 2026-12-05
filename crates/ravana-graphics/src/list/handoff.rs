@@ -799,7 +799,8 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// What a submission's lead-ins upload, spec 07 3.8, staged once ahead of
 /// them: each upload the ones `carried` from submissions before and the
 /// lists of `sides`, in running order, name, once, for the first list
-/// that names it, as the lists behind it find the copy filled; those that
+/// that names it, as the lists behind it find the copy filled, none whose
+/// upload is on its way ahead of the lists; those that
 /// may not wait for the staging budget staged on the wide helpers
 /// together, a first upload while the budget allows, the rest carried to
 /// the next submission, as all are when there is no list. Per list, its
@@ -824,9 +825,10 @@ fn stage_once(
             .map(move |upload| (index, upload.clone()))
     });
     for (index, upload) in firsts.chain(rest) {
-        if !named
-            .iter()
-            .any(|(_, known)| Arc::ptr_eq(&known.copy, &upload.copy))
+        if !crate::resource::ahead::on_way(&upload.copy)
+            && !named
+                .iter()
+                .any(|(_, known)| Arc::ptr_eq(&known.copy, &upload.copy))
         {
             named.push((index, upload));
         }
