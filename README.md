@@ -729,7 +729,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_GUARD_HOLES` | `0` | on | When deciding whether a range is view memory, holes are passed over until a region decides. `0` lets a hole say no, leaving the range to the kernel's write watch |
 | `RAVANA_KNOWN_HOLES` | `0` | on, with `RAVANA_LIGHT_REFRESH` | Holes in placeholders, which only a mapping can fill, are remembered until Ravana allocates or commits there, instead of being asked about at every guarding. `0` asks every time |
 | `RAVANA_GUARD_ASK` | `1` | off | Asks Windows every time whether a range is view memory, rather than trusting the guard book, and turns the guard batch off |
-| `RAVANA_GUARD_BATCH` | `0` | on | Guards every range a submission refreshes under one hold of the guard lock. `0` guards each on its own. Only the bench tool and tests reach it so far |
+| `RAVANA_GUARD_BATCH` | `0` | on | Guards every range of view memory a submission refreshes under one hold of the guard lock, right after the submission's question to the write log. `0` guards each as its refresh asks |
 | `RAVANA_FAULT_UNLOCKED` | `0` | on | Write faults open their memory without the guard lock, the next holder of the lock settling them. `0` makes every fault take the lock |
 | `RAVANA_FAULT_ASK` | `1` | off | Faults ask Windows whether the address is writable, waiting up to 100 µs while another thread opens it, rather than trusting Ravana's own marks |
 | `RAVANA_PAGE_PARTS` | `0` | on | The write log keeps which 4 KiB parts of a 64 KiB page were written, so copies take only those. `0` keeps whole pages |

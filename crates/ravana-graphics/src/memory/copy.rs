@@ -54,6 +54,20 @@ pub fn changes_tally() -> [u64; 5] {
         .map(|count| count.swap(0, Ordering::Relaxed))
 }
 
+/// Since the last counts line: refreshes of memory the write log cannot
+/// answer for and the bytes they took whole, then the bytes of stale runs
+/// of pages the copy held and of pages it never held.
+static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What the refreshes took since the last call, the counts starting
+/// again: refreshes of memory not watched and their bytes, then bytes of
+/// stale runs held before and never held.
+pub fn taken_tally() -> [u64; 4] {
+    TAKEN
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
 thread_local! {
     /// Title memory read by the takes that compare, a piece at a time.
     static PIECE_READ: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -1075,6 +1089,8 @@ impl Copy {
             }
             self.unwatched.store(true, Ordering::Relaxed);
         }
+        TAKEN[0].fetch_add(1, Ordering::Relaxed);
+        TAKEN[1].fetch_add(to - from, Ordering::Relaxed);
         self.take(from, to);
         to - from
     }
@@ -1085,6 +1101,13 @@ impl Copy {
     /// at a time; otherwise one after another. The bytes taken.
     fn take_runs(&self, runs: Vec<Run>) -> u64 {
         let bytes = runs.iter().map(|run| run.to - run.from).sum();
+        let held: u64 = runs
+            .iter()
+            .filter(|run| run.known)
+            .map(|run| run.to - run.from)
+            .sum();
+        TAKEN[2].fetch_add(held, Ordering::Relaxed);
+        TAKEN[3].fetch_add(bytes - held, Ordering::Relaxed);
         if bytes >= LONG_TAKE
             && LIGHT_REFRESH.on()
             && let Some(copy) = self.myself.upgrade()
