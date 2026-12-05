@@ -444,8 +444,13 @@ pub const fn prefetch_most(bytes: u64, critical: bool, short: bool) -> u64 {
 /// second of a refused upload buffer, and the PC short of memory as the
 /// last sweep found it.
 pub fn prefetch_limit(bytes: u64) -> u64 {
-    let critical = uploads_refused() || commit_free() < CRITICAL_COMMIT;
-    prefetch_most(bytes, critical, short())
+    prefetch_most(bytes, critical(), short())
+}
+
+/// Whether the PC's commit is critical: an upload buffer refused in the
+/// last half second, or less commit free than the critical line.
+pub fn critical() -> bool {
+    uploads_refused() || commit_free() < CRITICAL_COMMIT
 }
 
 /// Whether the PC is short of memory after a reading of `physical` bytes of
@@ -561,11 +566,12 @@ pub fn room_at(used: u64, budget: u64, percent: Option<i64>) -> bool {
 }
 
 /// Whether the PC's memory the card reads has room for copies of the
-/// title's textures, spec 07 3.13's PC room: figures read, and its use
-/// with what copies took since under its line, the PC short of memory or
-/// not; no until a sweep has read them.
+/// title's textures, spec 07 3.13's PC room: figures read, its use with
+/// what copies took since under its line, and the PC not short of memory,
+/// as copies there take the very memory it lacks and a PC short of it
+/// stops making its buffers resident; no until a sweep has read them.
 pub fn pc_has_room() -> bool {
-    PC.line() > 0 && PC.has_room()
+    PC.line() > 0 && PC.has_room() && !short()
 }
 
 /// Whether `used` bytes of a shared `budget` leave the PC's memory room

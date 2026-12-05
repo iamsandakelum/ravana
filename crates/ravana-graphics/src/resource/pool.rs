@@ -14,9 +14,10 @@
 //! and is used again 2.5 seconds later, when nothing the card was told
 //! before is still running. Each sweep lets go of the empty blocks past
 //! those kept: 64 while the card uses under 85 % of its budget, else 2,
-//! and in the PC's memory at most 8, 1 while the PC is short. A copy the
-//! card has no room for takes free space in the card's blocks before the
-//! PC's memory. `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of
+//! and in the PC's memory at most 8, 1 while the PC is short and none
+//! while its commit is critical; no block is made in the PC's memory while
+//! upload buffers are refused. A copy the card has no room for takes free
+//! space in the card's blocks before the PC's memory. `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of
 //! its own again. The meter's longer line tells the blocks and what lies
 //! in them.
 
@@ -584,10 +585,11 @@ fn texture_in(
     let now = now_ms();
     let kept = if in_pc { &PC_SPARES } else { &SPARES }.load(Ordering::Relaxed);
     let size = lock(pool).block_size();
+    let grows = grow && !(in_pc && super::room::uploads_refused());
     let (piece, heap) = lock(pool).take(
         (info.SizeInBytes, info.Alignment.max(1)),
         (now, kept),
-        || grow.then(|| make_block(host, size, in_pc)).flatten(),
+        || grows.then(|| make_block(host, size, in_pc)).flatten(),
     )?;
     let mut made: Option<ID3D12Resource> = None;
     let created = unsafe {
@@ -651,7 +653,7 @@ pub fn texture_pc(
 /// sweep does once a second; a pool another thread holds is left for the
 /// next.
 pub fn sweep(card: Option<(u64, u64)>, short: bool) {
-    let (kept, pc_kept) = kept_for(card, short);
+    let (kept, pc_kept) = kept_for(card, short, super::room::critical());
     SPARES.store(kept, Ordering::Relaxed);
     PC_SPARES.store(pc_kept, Ordering::Relaxed);
     let now = now_ms();
@@ -664,15 +666,23 @@ pub fn sweep(card: Option<(u64, u64)>, short: bool) {
 }
 
 /// The empty blocks the card's pool and the PC's keep, by the card's use
-/// and budget when read and whether the PC is `short` of memory: the
-/// card 64 while it uses under 85 % of its budget, else 2; the PC as many
-/// up to 8, 1 while short.
-fn kept_for(card: Option<(u64, u64)>, short: bool) -> (usize, usize) {
+/// and budget when read, whether the PC is `short` of memory and whether
+/// its commit is `critical`: the card 64 while it uses under 85 % of its
+/// budget, else 2; the PC as many up to 8, 1 while short and none while
+/// critical.
+fn kept_for(card: Option<(u64, u64)>, short: bool, critical: bool) -> (usize, usize) {
     let kept = match card {
         Some((used, budget)) if u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     };
-    (kept, if short { 1 } else { PC_KEPT.min(kept) })
+    let pc_kept = if critical {
+        0
+    } else if short {
+        1
+    } else {
+        PC_KEPT.min(kept)
+    };
+    (kept, pc_kept)
 }
 
 /// Tells, on the meter's longer lines, each pool's blocks and the MiB its
