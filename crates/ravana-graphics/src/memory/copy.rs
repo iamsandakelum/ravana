@@ -358,6 +358,8 @@ pub struct Copy {
     landed_pages: Mutex<Vec<u64>>,
     /// Whether a landing was ever noted.
     landed_any: AtomicBool,
+    /// Whether shaders were ever declared to write it.
+    written: AtomicBool,
     /// When it was last asked for, in the sweep's milliseconds.
     used: AtomicU64,
     /// The frame it was last asked for in.
@@ -399,7 +401,7 @@ pub fn read_title(source: usize, out: &mut [u8]) {
 
 /// Reads title memory at `source` into `out` as [`read_title`] does;
 /// whether every byte was read.
-fn read_whole(source: usize, out: &mut [u8]) -> bool {
+pub fn read_whole(source: usize, out: &mut [u8]) -> bool {
     let mut runs = Vec::new();
     ravana_watch::hooks::book_runs(source, out.len(), &mut runs);
     let mut whole = true;
@@ -550,6 +552,7 @@ impl Copy {
             hashes: Mutex::new(None),
             landed_pages: Mutex::new(Vec::new()),
             landed_any: AtomicBool::new(false),
+            written: AtomicBool::new(false),
             used: AtomicU64::new(0),
             used_frame: AtomicU64::new(0),
         }
@@ -570,6 +573,50 @@ impl Copy {
             pending.push(range);
         }
         Some(range)
+    }
+
+    /// Notes that shaders are declared to write it, whether or not what
+    /// they write comes back.
+    pub fn note_written(&self) {
+        if !self.written.load(Ordering::Relaxed) {
+            self.written.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether what its card holds may not be what title memory holds:
+    /// shaders were ever declared to write it, or store into it where
+    /// nothing declares.
+    pub fn written(&self) -> bool {
+        self.written.load(Ordering::Relaxed) || self.changes_only.load(Ordering::Relaxed)
+    }
+
+    /// Takes `bytes`, which a title copy done on the card at its place in
+    /// a submission's lists put into title memory at `address` as the
+    /// submission was prepared, into the PC side, cut to the copy, once
+    /// its sends are taken, spec 04 3.4: the card side gets them from the
+    /// lists, so they are not marked for it, and they are noted as a
+    /// landing's, so a refresh leaves them while title memory holds them.
+    pub fn take_placed(&self, address: u64, bytes: &[u8]) {
+        let from = address.max(self.start);
+        let to = address
+            .saturating_add(bytes.len() as u64)
+            .min(self.start + self.length);
+        if from >= to || self.buffer.cpu == 0 {
+            return;
+        }
+        let (Ok(offset), Ok(skip), Ok(count)) = (
+            usize::try_from(from - self.start),
+            usize::try_from(from - address),
+            usize::try_from(to - from),
+        ) else {
+            return;
+        };
+        let Some(taken) = bytes.get(skip..skip + count) else {
+            return;
+        };
+        let place = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+        unsafe { std::ptr::copy_nonoverlapping(taken.as_ptr(), place, count) };
+        self.note_landed(from - self.start, to - self.start);
     }
 
     /// The offset ranges pending.

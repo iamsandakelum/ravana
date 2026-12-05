@@ -1,11 +1,12 @@
-//! The title's copies on its lists, spec 06 3.14 at its plainest:
-//! `CopyBufferRegion` and `CopyMemoryToMemoryX` copy title memory, done by
-//! the processor at submission in the order recorded together with the
-//! refreshes; `CopyResource` and `CopyTextureRegion` and their console
-//! forms copy textures on the card between their PC copies, the source
-//! brought up to date from title memory first and the destination marked
-//! written by the card. A copy between a texture and a buffer is not done
-//! yet, said once.
+//! The title's copies on its lists, spec 06 3.14: `CopyBufferRegion`,
+//! `CopyMemoryToMemoryX` and `CopyResource` of two buffers copy title
+//! memory, on the card at their place in the list where spec 04 3.4 can,
+//! else by the processor at submission in the order recorded together
+//! with the refreshes; `CopyResource` of two textures, `CopyTextureRegion`
+//! and their console forms copy textures on the card between their PC
+//! copies, the source brought up to date from title memory first and the
+//! destination marked written by the card. A copy between a texture and
+//! a buffer is not done yet, said once.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -89,7 +90,7 @@ fn buffer(resource: *mut c_void) -> Option<(u64, u64)> {
 
 /// `CopyBufferRegion(destination, offset, source, offset, length)`, list
 /// slot 15: both ranges inside their buffers' title memory, else dropped,
-/// said once; then a title copy at submission.
+/// said once; then a title copy, on the card at its place where it can.
 ///
 /// # Safety
 ///
@@ -109,7 +110,7 @@ pub unsafe extern "system" fn copy_buffer_region(
     };
     let ranges = inside(destination, destination_offset).zip(inside(source, source_offset));
     let record = |host: &mut HostList| match ranges {
-        Some((to, from)) => host.defer_copy(to, from, length),
+        Some((to, from)) => super::placed::copy(host, to, from, length),
         None => {
             if !OUTSIDE_SAID.swap(true, Ordering::Relaxed) {
                 tracing::warn!(target: "d3d12", length, "a buffer copy outside its buffers is dropped");
@@ -120,8 +121,8 @@ pub unsafe extern "system" fn copy_buffer_region(
 }
 
 /// `CopyMemoryToMemoryX(destination, source, length, flags)`, list slot
-/// 60 (62 in the newer layout): a title copy at submission when both
-/// addresses are given.
+/// 60 (62 in the newer layout): a title copy, on the card at its place
+/// where it can, when both addresses are given.
 ///
 /// # Safety
 ///
@@ -135,7 +136,7 @@ pub unsafe extern "system" fn copy_memory(
 ) {
     let record = |host: &mut HostList| {
         if destination != 0 && source != 0 {
-            host.defer_copy(destination, source, length);
+            super::placed::copy(host, destination, source, length);
         }
     };
     unsafe { recording(this, record) };
@@ -196,8 +197,8 @@ fn copy_textures(
 }
 
 /// `CopyResource(destination, source)`, list slot 17: two buffers copied
-/// in title memory at submission, the shorter length; two textures copied
-/// on the card between their PC copies.
+/// as a title copy, the shorter length, on the card at its place where it
+/// can; two textures copied on the card between their PC copies.
 ///
 /// # Safety
 ///
@@ -211,7 +212,7 @@ pub unsafe extern "system" fn copy_resource(
     let buffers = buffer(destination).zip(buffer(source));
     let record = |host: &mut HostList| {
         if let Some(((to, to_bytes), (from, from_bytes))) = buffers {
-            host.defer_copy(to, from, to_bytes.min(from_bytes));
+            super::placed::copy(host, to, from, to_bytes.min(from_bytes));
             return;
         }
         let Some((to, from)) = texture_pair(destination, source) else {

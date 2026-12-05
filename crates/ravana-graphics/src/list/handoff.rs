@@ -68,12 +68,14 @@ impl Run {
     /// turn; the write log is asked once about everything the lists bring
     /// up to date, spec 01 3.22's submission query, which stands while they
     /// do; each first does what it asked of title memory, a fresh round
-    /// asked only where those copies wrote a placed heap's memory, and the
-    /// round is waited for before the lists run, each behind its lead-in;
-    /// what shaders wrote is brought back after them; then each does the
-    /// writes it deferred, gives its upload memory back and goes to the
-    /// pool, and the slots of copies grown copies replaced are made again
-    /// once those are filled, rounds kept off meanwhile.
+    /// asked only where those copies wrote a placed heap's memory; once the
+    /// sends are taken, what the copies the card does at their place put
+    /// into title memory goes to what their copies are compared with after
+    /// the lists, and the round is waited for before the lists run, each
+    /// behind its lead-in; what shaders wrote is brought back after them;
+    /// then each does the writes it deferred, gives its upload memory back
+    /// and goes to the pool, and the slots of copies grown copies replaced
+    /// are made again once those are filled, rounds kept off meanwhile.
     /// A signal or event the card refuses is logged and the submission goes
     /// on, as nothing waits for it then.
     pub fn run(self, host: &Host) {
@@ -93,9 +95,12 @@ impl Run {
     /// have read half written.
     fn copies_wrote_heaps(&self) -> bool {
         self.sides.iter().any(|side| {
-            side.host.steps().iter().any(|step| {
-                matches!(step, Step::Copy { to, length, .. }
-                    if crate::descriptor::heap::in_placed(*to, *length))
+            side.host.steps().iter().any(|step| match step {
+                Step::Copy { to, length, .. } => crate::descriptor::heap::in_placed(*to, *length),
+                Step::Placed(placed) => {
+                    crate::descriptor::heap::in_placed(placed.to, placed.length)
+                }
+                _ => false,
             })
         })
     }
@@ -123,7 +128,8 @@ impl Run {
             }
             ravana_watch::guards::guard_batch(&ranges);
         });
-        let (refreshed, copied) = super::pending::prepare(&lists);
+        let mut handed = Vec::new();
+        let (refreshed, copied) = super::pending::prepare_handing(&lists, &mut handed);
         let brought = refreshed + copied;
         costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
@@ -143,7 +149,8 @@ impl Run {
             .iter()
             .flat_map(|side| side.host.declared().iter().cloned())
             .collect();
-        let plan = crate::memory::back::before(host, declared);
+        let mut plan = crate::memory::back::before(host, declared);
+        crate::memory::back::hand_on(&mut plan, handed);
         for side in &self.sides {
             side.host.submitting();
         }

@@ -138,6 +138,24 @@ pub fn peek(address: u64, length: u64) -> Option<Arc<Copy>> {
     buffers.get(&key).and_then(|entry| entry.copy.clone())
 }
 
+/// The copy [`find`] would give for `[address, address + length)` when
+/// one was made: inside a buffer object, that object's copy; outside, the
+/// window holding the range; never makes one.
+pub fn existing(address: u64, length: u64) -> Option<Arc<Copy>> {
+    let end = address.checked_add(length.max(1))?;
+    {
+        let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(key) = holder(&buffers, address, end) {
+            return buffers.get(&key).and_then(|entry| entry.copy.clone());
+        }
+    }
+    WINDOWS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&window_of(address, end))
+        .cloned()
+}
+
 /// The window holding `[address, end)` on the grid: its start and length.
 pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
     let from = address / WINDOW * WINDOW;

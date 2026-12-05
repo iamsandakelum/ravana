@@ -1,9 +1,10 @@
 //! The PC's lists the title's lists record into: a direct allocator with
 //! a graphics list on it, made open, what it asks of title memory at
 //! submission before it runs (refreshes of the copies of title memory its
-//! commands read, title copies done by the processor, fills of its
-//! scratch and rectangles expanded into it, and uploads of the title
-//! textures it reads), and what the list must do once it has run,
+//! commands read, title copies done by the processor and the processor's
+//! part of those the card does at their place, fills of its scratch and
+//! rectangles expanded into it, and uploads of the title textures it
+//! reads), and what the list must do once it has run,
 //! its bottom-of-pipe writes. A title list takes a fresh one at every
 //! submission, left open and empty for the title's next reset, which then
 //! has nothing to undo; lists that have run are reset and kept for the
@@ -108,6 +109,9 @@ pub enum Step {
         /// How many bytes.
         length: u64,
     },
+    /// A title copy the card does at its place in the list, and the
+    /// processor's part of it, spec 04 3.4.
+    Placed(super::placed::Placed),
 }
 
 /// A PC list.
@@ -461,6 +465,18 @@ impl HostList {
         self.declaring.clear();
         self.scratch.forget_fills();
         self.steps.push(Step::Copy { to, from, length });
+    }
+
+    /// Adds `placed`, a title copy recorded on the card at this place, to
+    /// what the list asks of title memory at submission, spec 04 3.4 step
+    /// 10: title memory counts as written here, so the refreshes,
+    /// declarations and fills asked after it are asked again.
+    pub fn place(&mut self, placed: super::placed::Placed) {
+        self.worked = true;
+        self.refreshing.clear();
+        self.declaring.clear();
+        self.scratch.forget_fills();
+        self.steps.push(Step::Placed(placed));
     }
 
     /// Asks for `upload` to be decided at submission and, when due,

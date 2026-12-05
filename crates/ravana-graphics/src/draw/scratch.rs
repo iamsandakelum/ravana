@@ -181,6 +181,18 @@ impl Scratch {
         Some(piece)
     }
 
+    /// A piece as [`Scratch::take`] cuts it, with the buffer it lies in and
+    /// its offset there, for a copy on the card to read from.
+    pub fn take_in(&mut self, host: &Host, bytes: u64) -> Option<(Piece, Buffer, u64)> {
+        let piece = self.take(host, bytes)?;
+        let holder = self
+            .chunks
+            .iter()
+            .chain(&self.own)
+            .find(|chunk| chunk.gpu <= piece.gpu && piece.gpu < chunk.gpu + chunk.size)?;
+        Some((piece, holder.clone(), piece.gpu - holder.gpu))
+    }
+
     /// The card address of the piece `bytes` of title memory at `from`
     /// were filled into, when they were since the list last wrote title
     /// memory.
