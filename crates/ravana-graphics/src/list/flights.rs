@@ -676,24 +676,51 @@ impl Writers {
     /// run: they write it through two copies, or a value behind a flight
     /// is written there, which reaches title memory alone as it lands.
     pub fn holder(&self, from: u64, to: u64) -> Result<Option<u64>, &'static str> {
+        let runs = self.runs(from, to)?;
+        match runs.first() {
+            None => Ok(None),
+            Some(&(serial, ..)) if runs.iter().all(|&(other, ..)| other == serial) => {
+                Ok(Some(serial))
+            }
+            Some(_) => Err("flights write it through two copies"),
+        }
+    }
+
+    /// The runs of `[from, to)` the flights write, each cut to it, in
+    /// address order, with the serial of the copy each is written through,
+    /// runs of one copy that meet joined.
+    ///
+    /// # Errors
+    ///
+    /// Why their bytes are not on the copies once the flights have run: a
+    /// value behind a flight is written there, which reaches title memory
+    /// alone as it lands, or the flights write a byte through two copies,
+    /// the first few of which are told with both copies.
+    pub fn runs(&self, from: u64, to: u64) -> Result<Vec<(u64, u64, u64)>, &'static str> {
         if touches_in(&self.values, &[(from, to)]) {
             return Err("a value behind a flight is written there");
         }
-        let mut found = None;
-        for &(serial, (low, high)) in &self.through {
-            if low < to && from < high {
-                match found {
-                    Some(other) if other != serial => {
-                        if TWO_TOLD.fetch_add(1, Ordering::Relaxed) < TWO_TOLD_MOST {
-                            tracing::info!(target: "d3d12", from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), first = %self.told(other), second = %self.told(serial), "a step on the card refused: the flights write what it reaches through two copies");
-                        }
-                        return Err("flights write it through two copies");
+        let mut met: Vec<(u64, u64, u64)> = self
+            .through
+            .iter()
+            .filter(|&&(_, (low, high))| low < to && from < high)
+            .map(|&(serial, (low, high))| (serial, low.max(from), high.min(to)))
+            .collect();
+        met.sort_unstable_by_key(|&(_, low, _)| low);
+        let mut runs: Vec<(u64, u64, u64)> = Vec::with_capacity(met.len());
+        for (serial, low, high) in met {
+            match runs.last_mut() {
+                Some(last) if last.0 == serial && low <= last.2 => last.2 = last.2.max(high),
+                Some(last) if low < last.2 => {
+                    if TWO_TOLD.fetch_add(1, Ordering::Relaxed) < TWO_TOLD_MOST {
+                        tracing::info!(target: "d3d12", from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), first = %self.told(last.0), second = %self.told(serial), "a step on the card refused: the flights write a byte of what it reaches through two copies");
                     }
-                    _ => found = Some(serial),
+                    return Err("flights write a byte through two copies");
                 }
+                _ => runs.push((serial, low, high)),
             }
         }
-        Ok(found)
+        Ok(runs)
     }
 }
 
@@ -1234,7 +1261,9 @@ mod tests {
     /// What holds bytes flights write, for the steps on the card: the copy
     /// they write them through, its ranges joined; none where no flight
     /// writes; refused where two copies or a value behind a flight write
-    /// them, a range only meeting another's end not counting.
+    /// them, a range only meeting another's end not counting, a byte two
+    /// copies write told apart from runs of two copies side by side, whose
+    /// runs are given each with its copy.
     #[test]
     fn the_copy_flights_write_through() {
         let writers = Writers::of(
@@ -1245,6 +1274,7 @@ mod tests {
                     (7, (0x1800, 0x3000)),
                     (9, (0x4000, 0x5000)),
                     (7, (0x4800, 0x4900)),
+                    (11, (0x5100, 0x5200)),
                 ],
                 Vec::new(),
             ),
@@ -1258,7 +1288,15 @@ mod tests {
         assert_eq!(writers.holder(0x4000, 0x4100), Ok(Some(9)));
         assert_eq!(
             writers.holder(0x4880, 0x4890),
+            Err("flights write a byte through two copies")
+        );
+        assert_eq!(
+            writers.holder(0x4F00, 0x5180),
             Err("flights write it through two copies")
+        );
+        assert_eq!(
+            writers.runs(0x4F00, 0x5180),
+            Ok(vec![(9, 0x4F00, 0x5000), (11, 0x5100, 0x5180)])
         );
         assert_eq!(
             writers.holder(0x2F00, 0x3000),
