@@ -11,6 +11,7 @@
 //! kept that is not all one colour is said. The copies are read and saved
 //! on a thread of their own.
 
+pub mod indirect;
 mod pixels;
 pub mod targets;
 #[cfg(test)]
@@ -290,8 +291,8 @@ impl Copy {
 }
 
 /// Reads `copies`, made by a list of the title's frame `number` that has
-/// run, and saves them on a thread of their own; a copy that cannot be
-/// read is said.
+/// run, and saves them on a thread of their own, the frame's indirect
+/// records first; a copy that cannot be read is said.
 pub fn keep(number: u64, copies: Vec<Copy>) {
     if copies.is_empty() {
         return;
@@ -299,6 +300,7 @@ pub fn keep(number: u64, copies: Vec<Copy>) {
     let spawned = std::thread::Builder::new()
         .name(String::from("ravana capture"))
         .spawn(move || {
+            indirect::write(number);
             for copy in &copies {
                 match copy.read(number) {
                     Ok(frame) => save(&frame),

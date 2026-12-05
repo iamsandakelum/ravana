@@ -697,6 +697,55 @@ fn stores(made: &HostPipeline) -> bool {
     made.stages.iter().any(|stage| stage.translation.stores.any)
 }
 
+/// The call an indirect execution of records of `kind` makes: a
+/// dispatch, a mesh dispatch, else a draw.
+const fn call_of(kind: u32) -> Call {
+    match kind {
+        DISPATCH => Call::Dispatch,
+        MESH => Call::Mesh,
+        _ => Call::Draw,
+    }
+}
+
+/// Numbers on `pc` the indirect execution of `made` for the title's
+/// `pipeline`, of records of `kind`, `stride` bytes apart, `most` at
+/// most, with its note kept for a lost device: the number.
+fn noted(
+    pc: &HostList,
+    pipeline: &Pipeline,
+    made: &Arc<HostPipeline>,
+    (kind, stride, most): (u32, u32, u32),
+) -> u64 {
+    trail::note(
+        pc,
+        Note {
+            what: What::Indirect { kind, stride, most },
+            pipeline: Some(Arc::clone(made)),
+            record: Some(Arc::clone(pipeline.record())),
+        },
+    )
+}
+
+/// Reads back for a kept frame the first record of the indirect
+/// execution of records of `kind`, `stride` bytes apart, numbered
+/// `number`, that `pc` just recorded from title address `arguments`,
+/// at card address `source`, through `reading`.
+fn read_back(
+    host: &Host,
+    pc: &HostList,
+    (number, kind, stride): (u64, u32, u32),
+    (arguments, source): (u64, u64),
+    reading: &Reading,
+) {
+    crate::output::capture::indirect::note(
+        host,
+        pc,
+        (number, kind, stride),
+        (arguments, source),
+        (&reading.arguments, reading.offset),
+    );
+}
+
 /// Where an indirect execution reads its records and its count, and how
 /// many it may run.
 struct Reading {
@@ -874,6 +923,9 @@ pub unsafe extern "system" fn draw_instanced(
     unsafe { crate::list::state::draw(this) };
     let record =
         |pc: &mut HostList, state: &DrawState, topology: Option<u32>, made: &Arc<HostPipeline>| {
+            crate::output::capture::targets::op(pc.number(), || {
+                format!("  vertices {vertices} x {instances} from {first_vertex}, {first_instance}")
+            });
             if topology == Some(RECTANGLE_LIST) && !made.rectangles {
                 let drawn = (vertices, instances, first_vertex, first_instance);
                 return expand_rectangles(pc, state, made, drawn);
@@ -902,22 +954,29 @@ pub unsafe extern "system" fn draw_indexed(
     first_instance: u32,
 ) {
     unsafe { crate::list::state::draw(this) };
-    let record =
-        |pc: &mut HostList, _: &DrawState, topology: Option<u32>, made: &Arc<HostPipeline>| {
-            if topology == Some(RECTANGLE_LIST) && !made.rectangles {
-                return refuse_rectangles();
-            }
-            unsafe {
-                pc.list().DrawIndexedInstanced(
-                    indices,
-                    instances,
-                    first_index,
-                    base_vertex,
-                    first_instance,
-                );
-            }
-            true
-        };
+    let record = |pc: &mut HostList,
+                  _: &DrawState,
+                  topology: Option<u32>,
+                  made: &Arc<HostPipeline>| {
+        crate::output::capture::targets::op(pc.number(), || {
+            format!(
+                "  indices {indices} x {instances} from {first_index}, {base_vertex}, {first_instance}"
+            )
+        });
+        if topology == Some(RECTANGLE_LIST) && !made.rectangles {
+            return refuse_rectangles();
+        }
+        unsafe {
+            pc.list().DrawIndexedInstanced(
+                indices,
+                instances,
+                first_index,
+                base_vertex,
+                first_instance,
+            );
+        }
+        true
+    };
     unsafe { run(this, Call::Draw, (true, 0), record) };
 }
 
@@ -1062,11 +1121,7 @@ unsafe fn run_indirect(
     let Some(host) = crate::host::made() else {
         return;
     };
-    let call = match kind {
-        DISPATCH => Call::Dispatch,
-        MESH => Call::Mesh,
-        _ => Call::Draw,
-    };
+    let call = call_of(kind);
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     let ListState {
@@ -1109,14 +1164,7 @@ unsafe fn run_indirect(
         return;
     }
     let recording = pc.list().clone();
-    let number = trail::note(
-        pc,
-        Note {
-            what: What::Indirect { kind, stride, most },
-            pipeline: Some(Arc::clone(&made)),
-            record: Some(Arc::clone(pipeline.record())),
-        },
-    );
+    let number = noted(pc, pipeline, &made, (kind, stride, most));
     let batched = (most == 1 && count.is_none() && super::batch::TOGETHER.on())
         .then(|| batched(host, pc, &recording, (arguments, source, kind)))
         .flatten();
@@ -1147,6 +1195,13 @@ unsafe fn run_indirect(
     }
     note_call(pc, pipeline, || format!("indirect {call:?} most {most}"));
     execute(pc, made_signature, &reading);
+    read_back(
+        host,
+        pc,
+        (number, kind, stride),
+        (arguments, source),
+        &reading,
+    );
     if kind == DISPATCH {
         pc.indirect.close_batch(Closed::Dispatch);
     } else if stores(&made) {

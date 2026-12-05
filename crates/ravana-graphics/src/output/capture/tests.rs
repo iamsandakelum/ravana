@@ -1,6 +1,7 @@
 //! The frames kept, apart from the card: the formats read, the PNG
 //! written, the names given and the one-colour check.
 
+use super::indirect::words;
 use super::pixels::{half_float, png, rgb, scaled, small_float, texel};
 use super::views::{covers, told};
 use super::{Frame, file_name, uniform};
@@ -185,4 +186,14 @@ fn views_read_are_told_by_what_they_cover() {
         }),
         "shader view f10 dimension 8 levels 1 from 0 of placed memory at 0x11b07400, texture f10 17x17x17 levels 1 layout 0x105"
     );
+}
+
+/// An indirect record kept is told word by word in hex, as far as the
+/// bytes kept of it go.
+#[test]
+fn indirect_records_are_told_word_by_word() {
+    let record = [6, 0, 0, 0, 1, 0, 0, 0, 0x10, 0x27, 0, 0, 9, 9, 9, 9];
+    assert_eq!(words(&record, 12), "6 1 2710");
+    assert_eq!(words(&record, 4), "6");
+    assert_eq!(words(&record, 64), "6 1 2710 9090909");
 }
