@@ -146,20 +146,58 @@ impl Run {
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         drop(awake);
+        let mut landing = Landing {
+            sides: self.sides,
+            order: self.order,
+            leads,
+            firsts,
+            plan,
+        };
         let running = Instant::now();
-        if let Err(error) = host.run_now(&lists) {
+        host.queue_lists(&lists);
+        crate::memory::back::queue_compare(host, &mut landing.plan);
+        if let Err(error) = host.run_now(&[]) {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");
         }
         costs::add(Cost::Card, running.elapsed(), 0);
+        landing.land(host);
+    }
+}
+
+/// What a submission does once the card has run its lists, spec 03 3.10's
+/// landing: its PC lists with the order they ran in, the lead-ins recorded
+/// ahead of them, the texture copies whose first upload those carry, and
+/// the plan of what shaders wrote to compare.
+struct Landing {
+    /// The sides, given back once they have run.
+    sides: Vec<Side>,
+    /// The order they ran in, by index.
+    order: Vec<usize>,
+    /// The lead-in lists.
+    leads: Vec<HostList>,
+    /// The copies whose first upload a lead-in recorded.
+    firsts: Vec<Arc<PcTexture>>,
+    /// What shaders wrote, to compare after the lists.
+    plan: crate::memory::back::Plan,
+}
+
+impl Landing {
+    /// Lands the submission on `host` once the card has run it: the first
+    /// uploads noted finished, the lead-ins recycled, what shaders wrote
+    /// brought back, each list's deferred writes done in the order the
+    /// lists ran, their upload memory given back and the lists to the
+    /// pool; then the slots of copies grown copies replaced are made again
+    /// once those are filled, rounds kept off meanwhile.
+    fn land(self, host: &Host) {
         let finished = host.finished();
-        for copy in firsts {
+        for copy in self.firsts {
             copy.note_uploaded(finished);
         }
-        for lead in leads {
+        for lead in self.leads {
             lead.recycle();
         }
         let bringing_back = Instant::now();
-        crate::memory::back::after(host, plan);
+        crate::memory::back::after(host, self.plan);
         costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {

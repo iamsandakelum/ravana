@@ -776,8 +776,9 @@ fn the_host_device_hashes_pieces_as_the_processor_does() {
 /// Spec 01 3.11 and 3.12 for copies with card sides, on the card: a
 /// declared range is hashed before the lists; a "shader" write to the
 /// card side and a title write beside it in the same piece meet after the
-/// lists, the piece is flagged and fetched, and title memory takes the
-/// card's bytes where the card changed them and keeps its own elsewhere.
+/// lists, the compare queued behind them flags the piece, which is fetched,
+/// and title memory takes the card's bytes where the card changed them and
+/// keeps its own elsewhere.
 #[test]
 fn the_host_device_writes_back_what_shaders_wrote() {
     use crate::memory::factory::{Kind, make};
@@ -801,7 +802,7 @@ fn the_host_device_writes_back_what_shaders_wrote() {
     assert_eq!(copy.refresh(start, length as u64), length as u64);
     let offset = 3_u64 << 20;
     let declared = crate::memory::back::declared(&copy, start + offset, 128 << 10);
-    let plan = crate::memory::back::before(host, declared.into_iter().collect());
+    let mut plan = crate::memory::back::before(host, declared.into_iter().collect());
     assert!(copy.hash_buffer_made().is_some());
     let Some(upload) = make(host, Kind::Upload, 16) else {
         panic!("no upload buffer");
@@ -814,6 +815,8 @@ fn the_host_device_writes_back_what_shaders_wrote() {
     });
     let near = usize::try_from(offset).unwrap_or(0) + 5000;
     title[near] = 0x77;
+    crate::memory::back::queue_compare(host, &mut plan);
+    assert!(host.run_now(&[]).is_ok());
     crate::memory::back::after(host, plan);
     let place = usize::try_from(offset).unwrap_or(0) + 1000;
     assert_eq!(title[place..place + 16], written);

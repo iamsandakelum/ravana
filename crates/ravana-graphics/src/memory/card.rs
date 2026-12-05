@@ -342,21 +342,24 @@ pub fn totals() -> (u64, u64, u64, u64) {
 }
 
 /// Sends what changed on the PC sides of the touched copies to their card
-/// sides, before a submission's lists: one copy of the buffer per run on a
-/// PC list of its own, run on the card and waited for; a copy sent for the
-/// first time is shown to the first-show meter. Card buffers stay common,
-/// so the copies need no barrier. The copies sent, with their runs.
-pub fn send(host: &Host) -> Vec<Ranges> {
+/// sides, before a submission's lists, spec 01 3.8 step 13: one copy of
+/// the buffer per run on a PC list of its own, put on the queue ahead of
+/// the lists and not waited for, so the card does it right before them; a
+/// copy sent for the first time is shown to the first-show meter. Card
+/// buffers stay common, and the list goes to the queue in a call of its
+/// own, so the copies need no barrier. The copies sent, with their runs,
+/// and the list, kept until the card has run it.
+pub fn send(host: &Host) -> (Vec<Ranges>, Option<HostList>) {
     let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(PoisonError::into_inner));
     if touched.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let mut copies: Vec<Arc<Copy>> = touched.iter().filter_map(Weak::upgrade).collect();
     copies.sort_by_key(|copy| Arc::as_ptr(copy).addr());
     copies.dedup_by_key(|copy| Arc::as_ptr(copy).addr());
     let Ok(mut list) = HostList::fresh(host) else {
         tracing::warn!(target: "d3d12", "no PC list to send copies to the card with");
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut sent = Vec::new();
     for copy in copies {
@@ -377,21 +380,18 @@ pub fn send(host: &Host) -> Vec<Ranges> {
     }
     if sent.is_empty() {
         list.recycle();
-        return sent;
+        return (sent, None);
     }
     if let Err(error) = list.close() {
         crate::failure::fail(&format!(
             "the copies sent to the card were refused: {error}"
         ));
     }
-    if let Err(error) = host.run_now(&[list.command_list()]) {
-        tracing::warn!(target: "d3d12", %error, "the copies sent to the card were not waited for");
-    }
-    list.recycle();
+    host.queue_lists(&[list.command_list()]);
     for (copy, _) in &sent {
         if copy.first_send() {
             super::meter::shown(copy.serial());
         }
     }
-    sent
+    (sent, Some(list))
 }
