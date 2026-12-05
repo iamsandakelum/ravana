@@ -198,6 +198,9 @@ static BEING_MADE_SAID: AtomicBool = AtomicBool::new(false);
 /// Calls dropped because their pipeline is left out by choice.
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
+/// Calls dropped because the PC refused their pipeline.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
 /// Host pipelines draws made themselves after waiting in vain.
 static RECOVERED: AtomicU64 = AtomicU64::new(0);
 
@@ -566,7 +569,11 @@ fn ask_patiently(
                 .then(|| recover(record, patience))
                 .flatten()
         })?;
-    made.as_ref().ok().map(Arc::clone)
+    let made = made.as_ref().ok().map(Arc::clone);
+    if made.is_none() {
+        REFUSED.fetch_add(1, Ordering::Relaxed);
+    }
+    made
 }
 
 /// The wait budget of `kind` a frame, as its switch or its default says.
@@ -674,6 +681,11 @@ fn recover(record: &Record, patience: Duration) -> Option<&super::record::Made> 
 /// Calls dropped so far because their pipeline is left out by choice.
 pub fn dropped_left_out() -> u64 {
     LEFT_OUT.load(Ordering::Relaxed)
+}
+
+/// Calls dropped so far because the PC refused their pipeline.
+pub fn dropped_refused() -> u64 {
+    REFUSED.load(Ordering::Relaxed)
 }
 
 /// Calls dropped so far because their pipeline was still being made.
