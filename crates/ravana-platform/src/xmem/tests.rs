@@ -347,6 +347,38 @@ fn the_commit_limit_report() {
     assert!(!memory.contains("System commit:"));
 }
 
+/// A request for game memory made while Ravana holds the game's address
+/// window waits until the window is let go, then is placed.
+#[test]
+fn requests_wait_while_the_window_is_held() {
+    let _serial = serial();
+    let gate = vm::WINDOW_GATE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (told, heard) = std::sync::mpsc::channel();
+    let request = std::thread::spawn(move || {
+        let at = unsafe {
+            virt::virtual_alloc(
+                std::ptr::null_mut(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        told.send(()).unwrap();
+        at.addr()
+    });
+    let waited = heard
+        .recv_timeout(std::time::Duration::from_millis(200))
+        .is_err();
+    drop(gate);
+    let at = request.join().unwrap();
+    assert!(waited, "a request went on while the window was held");
+    assert_ne!(at, 0);
+    unsafe { vm::free(at, 0, MEM_RELEASE) }.unwrap();
+}
+
 /// Case 8.4.6: a placeholder request that replaces a placeholder returns
 /// its base without asking Windows.
 #[test]

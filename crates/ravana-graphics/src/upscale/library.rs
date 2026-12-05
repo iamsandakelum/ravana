@@ -3,15 +3,21 @@
 //! without going online, started with manual hooking and no downloads,
 //! asked whether the chosen card runs DLSS, then handed the host device as
 //! it is made, when DLSS's own functions are fetched. Anything missing
-//! leaves the game's own upscaler, with the reason.
+//! leaves the game's own upscaler, with the reason. While Streamline takes
+//! the device, its driver reserves tens of gigabytes of address space,
+//! which landed between 4 GiB and 2^37, where the game's memory must lie
+//! for its programs to read it by address; the free gaps there are held
+//! meanwhile, the game's own requests waiting, so the driver's land
+//! above.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, PoisonError};
 
 use ravana_core::switches::Text;
+use ravana_sys::vm;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::core::Interface;
 
@@ -31,6 +37,10 @@ const PROJECT: &CStr = c"a51f3c8e-7d20-4b96-8e4a-1c0b9f62d7e5";
 
 /// The engine's version NGX is given.
 const ENGINE: &CStr = c"Ravana 1";
+
+/// The game's address window, `[4 GiB, 2^37)`, held while Streamline takes
+/// the device.
+const WINDOW: (usize, usize) = (1 << 32, 1 << 37);
 
 /// The folder of Streamline's files, when not Ravana's own:
 /// `RAVANA_STREAMLINE_DIR`.
@@ -363,7 +373,17 @@ pub fn device_made(device: &ID3D12Device) {
     let Some(library) = library() else {
         return;
     };
-    let code = unsafe { (library.set_device)(device.as_raw()) };
+    let code = {
+        let _gate = vm::WINDOW_GATE
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let held = vm::hold_free(WINDOW.0, WINDOW.1);
+        let code = unsafe { (library.set_device)(device.as_raw()) };
+        let (gaps, bytes) = held.held();
+        drop(held);
+        tracing::info!(target: "d3d12", gaps, gib = bytes >> 30, "the game's address window was held while Streamline took the device");
+        code
+    };
     if code != 0 {
         tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the device; the game's own upscaler runs");
         return;
