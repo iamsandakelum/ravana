@@ -62,8 +62,13 @@ const LAST_PAGE: u64 = ENTRIES - 1;
 /// What a program prepared from a root view reads: 64 KiB.
 const READ_REACH: u64 = 64 << 10;
 
-/// What a structure builder prepared from a root view reads: 256 KiB.
+/// What a program that stores by address prepared from a root view
+/// reads: 256 KiB.
 const BUILD_REACH: u64 = 256 << 10;
+
+/// What a program that stores by address prepared from a root view it
+/// stores to outside buffer objects reaches: 4 MiB.
+const WRITTEN_REACH: u64 = 4 << 20;
 
 /// Pages given places from faults in one frame at most.
 const FAULTS_PER_FRAME: usize = 128;
@@ -81,7 +86,7 @@ const BACK: u64 = 256 << 10;
 pub enum Use {
     /// It reads.
     Reads,
-    /// It stores by address as well.
+    /// It stores by address as well, and is readied as the builder is.
     Writes,
     /// It is the ray-tracing structure builder.
     Builds,
@@ -487,9 +492,9 @@ fn run(state: &mut State, host: &Host, heap: &Arc<PcHeap>) -> Option<u32> {
 }
 
 /// The 40-bit addresses in a slot's root constants: a pair of dwords, the
-/// low at least 64 KiB in and the high from 1 to 31; for the builder also
-/// a single dword in `[0x0100_0000, 0x2000_0000)`, an address in 256-byte
-/// units.
+/// low at least 64 KiB in and the high from 1 to 31; for a program that
+/// `builds`, storing by address, also a single dword in `[0x0100_0000,
+/// 0x2000_0000)`, an address in 256-byte units.
 pub fn constant_addresses(constants: &[u32], builds: bool) -> Vec<u64> {
     let mut found: Vec<u64> = constants
         .windows(2)
@@ -507,14 +512,26 @@ pub fn constant_addresses(constants: &[u32], builds: bool) -> Vec<u64> {
     found
 }
 
+/// What a program of `used` prepared from a root view reads, and whether
+/// single dwords of its constants count as addresses: 64 KiB and not for
+/// one that only reads; 256 KiB and so for one that stores by address,
+/// the builder or any other.
+pub const fn reach_of(used: Use) -> (u64, bool) {
+    match used {
+        Use::Reads => (READ_REACH, false),
+        Use::Writes | Use::Builds => (BUILD_REACH, true),
+    }
+}
+
 /// Readies a draw or dispatch of `list` whose program reads title memory
 /// by address, spec 02 3.7.5 at its plainest: the state made at first
 /// use, the faults taken once a frame, the pages that root constants,
 /// root views and the views of user words name given places and brought
-/// up to date at submission (64 KiB from each, 256 KiB from a builder's
-/// root views), and the run of copy views in `heap` written. What to
-/// bind; none when the state or the run cannot be had, and the call is
-/// then dropped.
+/// up to date at submission (a constant's own page, 64 KiB from each view
+/// and as [`reach_of`] says from root views, 4 MiB from a view a program
+/// that stores by address stores to outside buffer objects), and the run
+/// of copy views in `heap` written. What to bind; none when the state or
+/// the run cannot be had, and the call is then dropped.
 pub fn ready(
     host: &Host,
     list: &mut HostList,
@@ -529,18 +546,20 @@ pub fn ready(
         return None;
     };
     take_faults(state, host);
-    let builds = inputs.used == Use::Builds;
-    let reach = if builds { BUILD_REACH } else { READ_REACH };
-    if inputs.used != Use::Reads {
+    let (reach, builds) = reach_of(inputs.used);
+    if builds {
         for &address in inputs.written {
             if address >= LOWEST_PAGE * PAGE {
                 open(state, host, list, address);
+                if super::table::containing(address, 1).is_none() {
+                    prepare(state, host, list, address, WRITTEN_REACH);
+                }
             }
         }
     }
     for constants in inputs.constants {
         for address in constant_addresses(constants, builds) {
-            prepare(state, host, list, address, PAGE);
+            prepare(state, host, list, address, 1);
         }
     }
     for &address in inputs.roots.iter().chain(inputs.written) {
