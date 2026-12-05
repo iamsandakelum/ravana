@@ -9,7 +9,7 @@ mod combined;
 mod heap;
 mod structures;
 
-pub use combined::WriteCombinedWrites;
+pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use structures::StructureMemory;
 
