@@ -35,6 +35,7 @@ use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Re
 use super::buffers::{Copies, Held};
 use super::clamp::Records;
 use super::dispatch::{counts_threads, cut_groups, groups, mesh_groups};
+use super::drops::{self, Why};
 use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
@@ -505,9 +506,10 @@ impl HostWords for DrawWords {
     }
 }
 
-/// Counts a call dropped.
-fn dropped() {
+/// Counts a call dropped for `why`.
+fn dropped(why: Why) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
+    drops::count(why);
 }
 
 /// Binds `made` for `call` on `pc`, of `host`'s device, from the list's
@@ -567,11 +569,11 @@ fn bind_call(
 fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
     let builds = pipeline.record().builds();
     if builds && !builder::runs(crate::frames_begun()) {
-        dropped();
+        dropped(Why::Builder);
         return None;
     }
     let Some(made) = build_queue::ask(pipeline.record()) else {
-        dropped();
+        dropped(Why::Unmade);
         return None;
     };
     Some((made, builds))
@@ -610,7 +612,7 @@ unsafe fn run(
         return;
     };
     if state.pipeline == 0 {
-        dropped();
+        dropped(Why::NoPipeline);
         return;
     }
     let pipeline = unsafe {
@@ -623,7 +625,7 @@ unsafe fn run(
         if !MISFIT_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", ?call, compute = made.compute, mesh = made.mesh, "a call whose pipeline does not fit it is dropped");
         }
-        dropped();
+        dropped(Why::Misfit);
         return;
     }
     if !bind_call(host, pc, (state, *heaps), &made, (call, indexed, threads)) {
@@ -633,7 +635,7 @@ unsafe fn run(
                 "a dispatch of it found nothing to bind",
             );
         }
-        dropped();
+        dropped(Why::Unbound);
         return;
     }
     pc.indirect.keep(Arc::clone(&made));
@@ -641,7 +643,7 @@ unsafe fn run(
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
     } else {
-        dropped();
+        dropped(Why::Unrecorded);
     }
     if matches!(call, Call::Dispatch) || stores(&made) {
         pc.indirect.close_batch();
@@ -970,7 +972,7 @@ pub unsafe extern "system" fn dispatch_mesh_x(
         if !INDIRECT_MESH_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", "indirect mesh dispatches are dropped");
         }
-        dropped();
+        dropped(Why::IndirectMesh);
         return;
     }
     unsafe { mesh(this, x) };
@@ -1031,7 +1033,7 @@ unsafe fn run_indirect(
         return;
     };
     if state.pipeline == 0 {
-        dropped();
+        dropped(Why::NoPipeline);
         return;
     }
     let pipeline = unsafe {
@@ -1045,15 +1047,19 @@ unsafe fn run_indirect(
     let counted = count.map(|count| pc.find(host, count, 4).map(|(gpu, _)| gpu));
     let made_signature = signature(host.device(), kind, stride);
     let (Some((source, rest)), Some(made_signature)) = (found, made_signature) else {
-        dropped();
+        dropped(Why::Uncopied);
         return;
     };
     let most = most.min(u32::try_from(rest / u64::from(stride.max(1))).unwrap_or(u32::MAX));
     if most == 0 {
         return;
     }
-    if !binder::fits(&made, call) || counted == Some(None) {
-        dropped();
+    if !binder::fits(&made, call) {
+        dropped(Why::Misfit);
+        return;
+    }
+    if counted == Some(None) {
+        dropped(Why::Uncopied);
         return;
     }
     let recording = pc.list().clone();
@@ -1079,7 +1085,7 @@ unsafe fn run_indirect(
         trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
     };
     let Some(reading) = batched.or_else(|| clamped(host, pc, &recording, &records)) else {
-        dropped();
+        dropped(Why::Unclamped);
         return;
     };
     pc.note_work();
@@ -1090,7 +1096,7 @@ unsafe fn run_indirect(
                 "an indirect execution of it found nothing to bind",
             );
         }
-        dropped();
+        dropped(Why::Unbound);
         return;
     }
     execute(pc, made_signature, &reading);
@@ -1137,7 +1143,7 @@ pub unsafe extern "system" fn execute_indirect(
         if !SIGNATURE_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", stride, arguments = kinds.len(), "an indirect execution of a signature Ravana does not run is dropped");
         }
-        dropped();
+        dropped(Why::Unsigned);
         return;
     };
     let counted = unsafe { title_address(count, count_offset) };
