@@ -503,6 +503,91 @@ fn uploads_bring_title_bytes_to_the_card() {
     drop(title);
 }
 
+/// On the card, spec 07 3.8 staged once per submission: two lists of one
+/// submission that both ask for the upload of a texture never uploaded
+/// have it staged and uploaded once, in the first list's lead-in, and both
+/// read back the rows its title memory was tiled from.
+#[test]
+fn a_submission_uploads_a_texture_once() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let skip = base - title.as_ptr().expose_provenance();
+    let rows = pattern(64, 16, 5);
+    layer
+        .layout
+        .tile(&mut title[skip + start..], 0, 0, &rows, 256, 256 * 16)
+        .unwrap();
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    let backs = [
+        make(host, Kind::ReadBack, 256 * 16).unwrap(),
+        make(host, Kind::ReadBack, 256 * 16).unwrap(),
+    ];
+    let mut sides = Vec::new();
+    for back in &backs {
+        let mut list = HostList::fresh(host).unwrap();
+        assert!(unsafe { ask_upload(&mut list, resource) });
+        let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+        copy_out(&mut list, &copy, &back.resource);
+        assert!(list.close().is_ok());
+        sides.push(Side {
+            host: list,
+            uploads: Vec::new(),
+        });
+    }
+    let run = Run {
+        sides,
+        order: vec![0, 1],
+    };
+    run.run(host);
+    for back in &backs {
+        let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+        assert_eq!(unsafe { std::slice::from_raw_parts(read, 256 * 16) }, rows);
+    }
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(copy.uploads(), 1);
+    drop(copy);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    drop(title);
+}
+
 /// On the card, spec 07 3.4 step 9 and 3.14 step 7: a copy made while this
 /// thread asks for the PC's memory lies there, in a custom heap of the
 /// PC's pool, takes its upload and reads back as the rows its title memory
