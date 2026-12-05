@@ -8,7 +8,10 @@
 //! shaders first, so a pipeline never names a shader the file does not
 //! hold yet; the first note learns what the files hold and cuts a torn
 //! tail. A pipeline is read back by its number in the pipelines file, its
-//! shaders from the shaders file.
+//! shaders from the shaders file. A run started to record the book,
+//! `RAVANA_RECORD_BOOK=1`, ends itself once the book has taken nothing new
+//! for 20 s after the first frame, or after 4 minutes, the book appended
+//! first: the title makes nearly all its pipelines as it starts.
 //!
 //! ```text
 //! known-shaders.bin    stage u8, BLAKE3 [u8; 32], bytes u32, the container
@@ -24,8 +27,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -35,6 +39,31 @@ use super::{STAGES, Shader, intern, library, translation};
 
 /// Keeps the book: `RAVANA_PIPELINE_BOOK=1`.
 static PIPELINE_BOOK: Flag = Flag::new("RAVANA_PIPELINE_BOOK", Rule::OnlyIfOne);
+
+/// Records the book and ends the run once it is recorded:
+/// `RAVANA_RECORD_BOOK=1`, set by the warm that records an empty book by
+/// starting the game.
+static RECORD_BOOK: Flag = Flag::new("RAVANA_RECORD_BOOK", Rule::OnlyIfOne);
+
+/// How long a recording run's book must take nothing new, after the first
+/// frame, before the run ends.
+const QUIET: Duration = Duration::from_secs(20);
+
+/// The longest a recording run lasts.
+const MOST_RECORDING: Duration = Duration::from_secs(240);
+
+/// How often a recording run looks whether it is done.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+
+/// When the run's clocks for the book started.
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// When the book last took a pipeline new to it, in milliseconds since
+/// [`STARTED`].
+static LAST_NEW: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines this run added to the book.
+static ADDED: AtomicU64 = AtomicU64::new(0);
 
 /// The shaders' file.
 pub const SHADERS: &str = "known-shaders.bin";
@@ -284,6 +313,11 @@ fn note_in(open: &mut Open, key: [u8; 16], stages: &[Arc<Shader>], state: Option
     open.new_pipelines
         .extend(pipeline_record(key, &numbered, state.as_deref()));
     open.keys.insert(key);
+    ADDED.fetch_add(1, Ordering::Relaxed);
+    LAST_NEW.store(
+        u64::try_from(STARTED.elapsed().as_millis()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
 }
 
 /// The book's folder: the pipeline library's, under the cache.
@@ -316,6 +350,54 @@ pub fn note(record: &Record) {
     if let Book::Open(open) = &mut *book {
         note_in(open, record.key(), record.stages(), record.state());
     }
+}
+
+/// Appends what the book noted so far now, where the writer would every
+/// 2 s.
+pub fn flush_now() {
+    let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Book::Open(open) = &mut *book {
+        flush(open);
+    }
+}
+
+/// Whether a recording run is recorded `elapsed` into it: it has run 4
+/// minutes, or its book has taken nothing new for 20 s since the later of
+/// its first frame, `first_frame` into it, and its last new pipeline,
+/// `last_new` into it.
+pub fn recorded(elapsed: Duration, first_frame: Option<Duration>, last_new: Duration) -> bool {
+    elapsed >= MOST_RECORDING
+        || first_frame.is_some_and(|first| elapsed.saturating_sub(first.max(last_new)) >= QUIET)
+}
+
+/// Watches a recording run, `RAVANA_RECORD_BOOK=1`: once it is recorded,
+/// the book is appended to, said, and the run handed to `end`, which ends
+/// the process. Nothing without the switch.
+pub fn end_when_recorded(end: fn()) {
+    if !RECORD_BOOK.on() {
+        return;
+    }
+    LazyLock::force(&STARTED);
+    tracing::info!(target: "pipelines", "a run recording the book: it ends itself once the book has taken nothing new for 20 s after the first frame, or after 4 minutes");
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana book recording"))
+        .spawn(move || {
+            let mut first_frame = None;
+            loop {
+                std::thread::sleep(LOOK_EVERY);
+                let elapsed = STARTED.elapsed();
+                if first_frame.is_none() && crate::frames_begun() > 0 {
+                    first_frame = Some(elapsed);
+                }
+                let last_new = Duration::from_millis(LAST_NEW.load(Ordering::Relaxed));
+                if recorded(elapsed, first_frame, last_new) {
+                    flush_now();
+                    tracing::info!(target: "pipelines", added = ADDED.load(Ordering::Relaxed), seconds = elapsed.as_secs(), "the book is recorded: the run ends itself");
+                    end();
+                    return;
+                }
+            }
+        });
 }
 
 /// The book's writer: appends what was noted every 2 s.
