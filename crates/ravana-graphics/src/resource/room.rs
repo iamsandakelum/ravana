@@ -717,6 +717,7 @@ pub fn sweep(host: &Host) {
         )
     });
     let idle = if short { idle.min(SHORT_IDLE_MS) } else { idle };
+    super::pool::sweep(memory.map(|memory| (memory.used, memory.budget)), short);
     let (count, bytes) = sweep_with(now, frame, idle, cap);
     if count > 0 {
         let total = GONE[0].fetch_add(count, Ordering::Relaxed) + count;
