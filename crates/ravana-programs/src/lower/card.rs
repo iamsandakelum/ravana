@@ -116,6 +116,8 @@ pub(super) struct Bound<'a> {
     pub(super) reached: Option<Reached<'a>>,
     /// The groups dispatched along X; 0 for one.
     pub(super) groups: u32,
+    /// The groups dispatched along Y; 0 for one.
+    pub(super) rows: u32,
 }
 
 /// What the host binds for title memory a program reaches by address: the
@@ -457,6 +459,7 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
         samplers,
         reached,
         groups: _,
+        rows: _,
     } = bound;
     let mut parameters = vec![
         Root::Constants {
@@ -563,6 +566,7 @@ fn run(
         samplers,
         reached,
         groups,
+        rows,
     } = bound;
     let stride_table = strides.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
     let memory = reached.map(|reached| {
@@ -634,7 +638,7 @@ fn run(
             commands.root_srv(index, directory);
             commands.root_uav(index + 1, faults);
         }
-        commands.dispatch(groups.max(1), 1, 1);
+        commands.dispatch(groups.max(1), rows.max(1), 1);
     })
     .unwrap();
     let faults = memory.map_or_else(Vec::new, |(_, faults)| {
@@ -681,6 +685,26 @@ pub(super) fn group_ran_reaching(
     (views, reached): (&[HeapView<'_>], Reached<'_>),
 ) -> Vec<Vec<u32>> {
     groups_ran_reaching(gpu, output, user_data, (views, reached), 1)
+}
+
+/// The buffer's dwords after `output`'s program runs on `gpu` with
+/// `user_data` as its root constants and a buffer of `start`'s dwords as
+/// its root view, dispatched as `groups` groups along X and `rows` along
+/// Y.
+pub(super) fn rows_ran(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    start: &[u32],
+    (groups, rows): (u32, u32),
+) -> Vec<u32> {
+    let bound = Bound {
+        groups,
+        rows,
+        ..Bound::default()
+    };
+    let program = program_on(gpu, output, bound);
+    run(gpu, &program, user_data, start, bound).0
 }
 
 /// As [`group_ran_reaching`], with `groups` groups dispatched along X.
