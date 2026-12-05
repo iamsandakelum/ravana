@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_sys::vm::{self, Placement};
@@ -31,6 +32,13 @@ pub(crate) const MEM_RESERVE: u32 = 0x2000;
 
 /// `MEM_REPLACE_PLACEHOLDER`.
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+
+/// The end of the game's address window: translated programs read title
+/// memory by address below 2^37 alone.
+const WINDOW_END: usize = 1 << 37;
+
+/// Whether game memory placed past the window was warned of.
+static PAST_SAID: AtomicBool = AtomicBool::new(false);
 
 /// `MEM_RESERVE_PLACEHOLDER`.
 const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
@@ -116,6 +124,23 @@ pub fn range(flags: u64) -> (usize, usize) {
         1 << (47 - field)
     };
     (FOUR_GIB, top - 1)
+}
+
+/// Whether memory placed at `address` for `size` bytes, asked for with
+/// `flags` naming no more than 40 bits, ends past the game's address
+/// window, where translated programs read it by address as zeros.
+pub(crate) fn past_the_window(address: usize, size: usize, flags: u64) -> bool {
+    range(flags).1 < 1 << 40 && address.saturating_add(size) > WINDOW_END
+}
+
+/// Warns, the first time, of game memory placed past the window, with
+/// what holds the window.
+fn warn_past_the_window(address: usize, size: usize, flags: u64) {
+    if PAST_SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let holders = vm::holders(FOUR_GIB, WINDOW_END - 1);
+    tracing::warn!(target: "xmem", size, address = format_args!("{address:#x}"), flags = format_args!("{flags:#x}"), holders = ?holders.iter().take(8).collect::<Vec<_>>(), "game memory for 40-bit addresses lies past 2^37, where translated programs read it by address as zeros; what holds the room below");
 }
 
 /// What a 32-bit request no run below 4 GiB holds is refused with:
@@ -258,6 +283,9 @@ pub unsafe extern "system" fn virtual_alloc(
     };
     if constrained {
         tracing::debug!(target: "xmem", size, kind = format_args!("{host_kind:#x}"), flags = format_args!("{flags:#x}"), address = format_args!("{address:#x}"), "game memory placed");
+        if !below_4_gib && past_the_window(address, size, flags) {
+            warn_past_the_window(address, size, flags);
+        }
     }
     if !reserves_placeholder {
         notices::allocated(address, size);
