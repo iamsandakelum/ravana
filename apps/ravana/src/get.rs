@@ -4,9 +4,11 @@
 //! they are checked, the download's bar and a row for each file; the
 //! panel's last frame stays as the result. Every file is checked before it
 //! is kept: against a known SHA-256 where one is pinned, and always against
-//! its maker's code signature. The BCPack decoder tables, which streamed
-//! textures need, are imported from a file the user has, checked by
-//! SHA-256 and told on a sheet.
+//! its maker's code signature. The launch screen fetches the same downloads
+//! on the same panel, erased at its end so the screen comes back, and asks
+//! which are here. The BCPack decoder tables, which streamed textures need,
+//! are imported from a file the user has, checked by SHA-256 and told on a
+//! sheet.
 
 use std::fmt::Write as _;
 use std::os::windows::ffi::OsStrExt;
@@ -45,7 +47,7 @@ const STREAMLINE_FILES: [&str; 8] = [
     "nvngx_dlssg.dll",
 ];
 
-/// The FidelityFX SDK release with FSR 3.1.
+/// The AMD FSR SDK release, its upscaling and frame generation.
 const FIDELITYFX_TAG: &str = "v2.4.0";
 
 /// FidelityFX files and the SHA-256 of the copies Ravana knows, or `None`
@@ -67,6 +69,9 @@ const AGILITY_VERSION: &str = "1.614.1";
 
 /// SHA-256 of the Agility runtime's package on nuget.org.
 const AGILITY_PACKAGE: &str = "9880AA91602DD51DD6CF7911A2BCA7A2323513B15338573CDE014B3356EEAFF2";
+
+/// The Agility runtime's own file, the one its package is fetched for.
+const AGILITY_RUNTIME: &str = "D3D12Core.dll";
 
 /// SHA-256 of `D3D12Core.dll` from that package.
 const AGILITY_CORE: &str = "8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D";
@@ -154,6 +159,101 @@ enum Check {
 /// The work of fetching a download's files on its panel into a folder.
 type Fetch = fn(&mut Panel, &Path) -> Result<()>;
 
+/// A download `ravana get` fetches from its maker, which the launch screen
+/// offers too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Extra {
+    /// NVIDIA DLSS through Streamline.
+    Dlss,
+    /// AMD FSR from AMD's FSR SDK.
+    Fsr,
+    /// Microsoft's Direct3D 12 Agility runtime.
+    D3d12,
+}
+
+impl Extra {
+    /// Every download, in the order the launch screen lists them.
+    pub(crate) const ALL: [Self; 3] = [Self::Dlss, Self::Fsr, Self::D3d12];
+
+    /// Its name in words.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Dlss => "DLSS",
+            Self::Fsr => "FSR",
+            Self::D3d12 => "D3D12",
+        }
+    }
+
+    /// The release it fetches, as its maker names it.
+    pub(crate) fn release(self) -> String {
+        match self {
+            Self::Dlss => format!("Streamline {STREAMLINE_TAG}"),
+            Self::Fsr => format!("AMD FSR SDK {FIDELITYFX_TAG}"),
+            Self::D3d12 => format!("Agility SDK {AGILITY_VERSION}"),
+        }
+    }
+
+    /// About how many megabytes it fetches.
+    pub(crate) const fn megabytes(self) -> u32 {
+        match self {
+            Self::Dlss => 67,
+            Self::Fsr => 83,
+            Self::D3d12 => 3,
+        }
+    }
+
+    /// How its panel words it, and where its files go.
+    fn source(self) -> Source {
+        match self {
+            Self::Dlss => streamline_source(),
+            Self::Fsr => fidelityfx_source(),
+            Self::D3d12 => agility_source(),
+        }
+    }
+
+    /// The work that fetches its files.
+    fn work(self) -> Fetch {
+        match self {
+            Self::Dlss => streamline,
+            Self::Fsr => fidelityfx,
+            Self::D3d12 => agility,
+        }
+    }
+
+    /// The files it keeps that must all be there for it to be ready: every
+    /// Streamline file, the FidelityFX files whose hashes Ravana knows, as
+    /// the release may lack the other, and the Agility runtime.
+    fn needed(self) -> Vec<&'static str> {
+        match self {
+            Self::Dlss => STREAMLINE_FILES.to_vec(),
+            Self::Fsr => FIDELITYFX_FILES
+                .iter()
+                .filter(|(_, pinned)| pinned.is_some())
+                .map(|&(name, _)| name)
+                .collect(),
+            Self::D3d12 => vec![AGILITY_RUNTIME],
+        }
+    }
+
+    /// Whether every file it needs is in `config`'s extras. A file takes
+    /// its name only once its checks pass, so a file there was checked.
+    fn here(self, config: &Config) -> bool {
+        let folder = extras(config).join(self.source().folder);
+        self.needed()
+            .into_iter()
+            .all(|name| folder.join(name).is_file())
+    }
+}
+
+/// The downloads whose files are all in `config`'s extras, in the launch
+/// screen's order.
+pub(crate) fn kept(config: &Config) -> Vec<Extra> {
+    Extra::ALL
+        .into_iter()
+        .filter(|extra| extra.here(config))
+        .collect()
+}
+
 /// Fetches `what` into Ravana's data folder on a live panel, or imports
 /// it from `file` and prints its sheet; `plain` asks for lines. A failure
 /// a panel or sheet shows says that a key closes the window when Ravana
@@ -174,19 +274,38 @@ pub(crate) fn run(
         file.is_none() || what == Download::Bcpack,
         "only bcpack is imported from a file"
     );
-    let (source, fetch): (Source, Fetch) = match what {
+    let extra = match what {
         Download::Bcpack => return bcpack(config, file, plain, alone),
-        Download::Dlss => (streamline_source(), streamline),
-        Download::Fsr => (fidelityfx_source(), fidelityfx),
-        Download::D3d12 => (agility_source(), agility),
+        Download::Dlss => Extra::Dlss,
+        Download::Fsr => Extra::Fsr,
+        Download::D3d12 => Extra::D3d12,
     };
+    let source = extra.source();
     let target = folder(config, &source.folder)?;
     let surface = terminal::live(plain);
     let mut panel = Panel::start(&source, &target, surface, alone);
-    let outcome = fetch(&mut panel, &target);
+    let outcome = extra.work()(&mut panel, &target);
     let lines = panel.end(outcome)?;
     terminal::result(&lines, &surface, plain)?;
     Ok(())
+}
+
+/// Fetches `extra` into `config`'s extras for the launch screen, as
+/// `ravana get` does and on its panel on standard error, a console the
+/// screen has; the panel is erased once the work ends, so the screen comes
+/// back where it was. What was kept, in words.
+///
+/// # Errors
+///
+/// Returns an error when the folder cannot be made, the download fails or
+/// a file fails its checks.
+pub(crate) fn fetch(config: &Config, extra: Extra) -> Result<String> {
+    let source = extra.source();
+    let target = folder(config, &source.folder)?;
+    let surface = terminal::surface(Stream::Error, false);
+    let mut panel = Panel::start(&source, &target, surface, false);
+    let outcome = extra.work()(&mut panel, &target);
+    panel.close(outcome)
 }
 
 /// The folder downloads go into, each in a folder of its own.
@@ -301,6 +420,25 @@ fn footer(kept: u64, skipped: u64, took: Duration) -> Vec<Piece> {
         dot(),
         plain(last),
     ]
+}
+
+/// What a download kept, in words for a view's news: the files `kept`,
+/// each signed by `maker`, those the release does not have, `skipped`,
+/// and the maker's `licence` beside them when it was saved.
+fn kept_words(kept: u64, skipped: u64, maker: Maker, licence: Option<&str>) -> String {
+    let signed = if kept == 1 { "signed" } else { "each signed" };
+    let mut words = format!(
+        "{}, {signed} by {}",
+        panel::counted(kept, "file kept", "files kept"),
+        maker.name
+    );
+    if skipped > 0 {
+        let _ = write!(words, ", {} not in this release", panel::grouped(skipped));
+    }
+    if let Some(licence) = licence {
+        let _ = write!(words, "; {licence}");
+    }
+    words
 }
 
 /// The ending of a download that went well: the files' `rows`, the
@@ -535,6 +673,39 @@ impl Panel {
             }
         }
     }
+
+    /// Ends the panel as `outcome` says and erases it, for the view that
+    /// asked for the download to come back: the files kept, in words, with
+    /// the maker's licence when it was saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that stopped the download, for that view to tell.
+    fn close(self, outcome: Result<()>) -> Result<String> {
+        let Self {
+            progress,
+            stage,
+            kept,
+            skipped,
+            maker,
+            licence,
+            saved,
+            ..
+        } = self;
+        match outcome {
+            Ok(()) => {
+                stage.close();
+                stage.finish();
+                progress.clear();
+                Ok(kept_words(kept, skipped, maker, saved.then_some(licence)))
+            }
+            Err(error) => {
+                stage.fail();
+                progress.clear();
+                Err(error)
+            }
+        }
+    }
 }
 
 /// DLSS through Streamline, as its panel words it.
@@ -631,7 +802,7 @@ fn streamline(panel: &mut Panel, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// FSR from the FidelityFX SDK, as its panel words it.
+/// FSR from AMD's FSR SDK, as its panel words it.
 fn fidelityfx_source() -> Source {
     Source {
         words: "get fsr",
@@ -639,7 +810,7 @@ fn fidelityfx_source() -> Source {
         from: vec![
             plain("AMD's GitHub"),
             dot(),
-            plain(format!("FidelityFX SDK {FIDELITYFX_TAG}")),
+            plain(format!("AMD FSR SDK {FIDELITYFX_TAG}")),
         ],
         checks: "known SHA-256 hashes and AMD's signature",
         needed: None,
@@ -699,7 +870,7 @@ fn agility_source() -> Source {
         checks: "known SHA-256 hashes and Microsoft's signature",
         needed: Some("only where Windows' own Direct3D 12 is older; Windows 11 has a current one"),
         folder: format!("d3d12-agility-{AGILITY_VERSION}"),
-        files: vec![agility_package(), String::from("D3D12Core.dll")],
+        files: vec![agility_package(), String::from(AGILITY_RUNTIME)],
         maker: MICROSOFT,
         licence: "Microsoft's licence is saved beside it",
     }
@@ -745,8 +916,8 @@ fn agility(panel: &mut Panel, target: &Path) -> Result<()> {
         let header = usize::try_from(entry.header)?;
         zip::unpack(entry, package.get(header..).context("a damaged package")?)
     };
-    let core = take("build/native/bin/x64/D3D12Core.dll")?;
-    panel.keep(1, &target.join("D3D12Core.dll"), &core, Some(AGILITY_CORE))?;
+    let core = take(&format!("build/native/bin/x64/{AGILITY_RUNTIME}"))?;
+    panel.keep(1, &target.join(AGILITY_RUNTIME), &core, Some(AGILITY_CORE))?;
     if let Ok(licence) = take("LICENSE.txt") {
         panel.save(&target.join("microsoft-d3d12-license.txt"), &licence)?;
     }
@@ -921,22 +1092,120 @@ fn sha256(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
+    use ravana_core::display::{DisplayMode, FrameRate, Vrr};
+    use ravana_core::graphics::Graphics;
     use ravana_core::panel::{
         self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Piece, Tone, square_glyph, stray_glyphs,
         visible_width,
     };
     use ravana_core::progress::Ending;
     use ravana_core::sheet::{Row, Sheet};
+    use ravana_core::{Config, Console, Output};
     use ravana_formats::bcpack::TABLES_BYTES;
 
     use super::{
-        AMD, Check, KEY, MICROSOFT, NVIDIA, Source, agility_source, answered, busy, checked,
-        fidelityfx_source, finished, footer, header, imported, missing, refusal, refused, sha256,
-        stalled, stopped, streamline_source, waiting,
+        AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source, agility_source, answered, busy, checked,
+        extras, fidelityfx_source, finished, footer, header, imported, kept, kept_words, missing,
+        refusal, refused, sha256, stalled, stopped, streamline_source, waiting,
     };
     use crate::guard::WIDEST;
+
+    /// Settings with nothing chosen, Ravana's home in `home`.
+    fn config(home: &Path) -> Config {
+        Config {
+            game_dir: None,
+            game_from: None,
+            home: home.to_path_buf(),
+            source: None,
+            console: Console::SeriesX,
+            output: Output::Auto,
+            graphics: Graphics::default(),
+            display: DisplayMode::Fullscreen,
+            frame_rate: FrameRate::Thirty,
+            vrr: Vrr::Auto,
+            warm: true,
+        }
+    }
+
+    /// Puts a stand-in for each file `extra` needs where `config`'s extras
+    /// keep it, as a download whose checks passed leaves it; nothing is
+    /// fetched.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of making the folder or writing a file.
+    pub(crate) fn place(config: &Config, extra: Extra) -> std::io::Result<()> {
+        let folder = extras(config).join(extra.source().folder);
+        std::fs::create_dir_all(&folder)?;
+        for name in extra.needed() {
+            std::fs::write(folder.join(name), b"kept")?;
+        }
+        Ok(())
+    }
+
+    /// A download reads as here once every file it needs is in its folder
+    /// under the extras: all eight of Streamline's, the two FidelityFX files
+    /// whose hashes Ravana knows, without the upscaler the release may
+    /// lack, and the Agility runtime without its package; one file gone
+    /// and it is not. Each names its release and about what it fetches.
+    #[test]
+    fn reads_what_is_here() {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        assert_eq!(kept(&config), Vec::<Extra>::new());
+        place(&config, Extra::Fsr).unwrap();
+        assert_eq!(kept(&config), [Extra::Fsr]);
+        let fsr = extras(&config).join("amd-fidelityfx-v2.4.0");
+        assert!(fsr.join("amd_fidelityfx_loader_dx12.dll").is_file());
+        assert!(!fsr.join("amd_fidelityfx_upscaler_dx12.dll").exists());
+        place(&config, Extra::D3d12).unwrap();
+        place(&config, Extra::Dlss).unwrap();
+        assert_eq!(kept(&config), Extra::ALL);
+        let streamline = extras(&config).join("nvidia-streamline-v2.14.16");
+        assert_eq!(std::fs::read_dir(&streamline).unwrap().count(), 8);
+        std::fs::remove_file(streamline.join("nvngx_dlssg.dll")).unwrap();
+        assert_eq!(kept(&config), [Extra::Fsr, Extra::D3d12]);
+        assert!(
+            extras(&config)
+                .join("d3d12-agility-1.614.1")
+                .join("D3D12Core.dll")
+                .is_file()
+        );
+        let said: Vec<(&str, String, u32)> = Extra::ALL
+            .iter()
+            .map(|extra| (extra.name(), extra.release(), extra.megabytes()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("DLSS", String::from("Streamline v2.14.16"), 67),
+                ("FSR", String::from("AMD FSR SDK v2.4.0"), 83),
+                ("D3D12", String::from("Agility SDK 1.614.1"), 3),
+            ]
+        );
+    }
+
+    /// What a download kept reads, for the launch screen's news: the files
+    /// kept and whose signature each carries, those the release lacks, and
+    /// the licence when it was saved.
+    #[test]
+    fn words_what_was_kept() {
+        assert_eq!(
+            kept_words(8, 0, NVIDIA, Some(streamline_source().licence)),
+            "8 files kept, each signed by NVIDIA; NVIDIA's licences are saved beside them"
+        );
+        assert_eq!(
+            kept_words(2, 1, AMD, None),
+            "2 files kept, each signed by AMD, 1 not in this release"
+        );
+        assert_eq!(
+            kept_words(1, 0, MICROSOFT, Some(agility_source().licence)),
+            "1 file kept, signed by Microsoft; Microsoft's licence is saved beside it"
+        );
+    }
 
     /// The frame `ravana get dlss` leaves, as the mockup draws it: 80 columns
     /// wide, without colour, in the square set.
@@ -967,7 +1236,7 @@ pub(crate) mod tests {
     const FSR: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
 │ RAVANA 1.0.0 · get fsr                                           AMD FSR 3.1 │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ from      AMD's GitHub · FidelityFX SDK v2.4.0                               │
+│ from      AMD's GitHub · AMD FSR SDK v2.4.0                                  │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\amd-fidelityfx-v2.4.0            │
 │ checks    known SHA-256 hashes and AMD's signature                           │
 ├──────────────────────────────────────────────────────────────────────────────┤
