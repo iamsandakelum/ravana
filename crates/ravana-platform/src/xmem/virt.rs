@@ -235,6 +235,9 @@ pub unsafe extern "system" fn virtual_alloc(
         };
         low::place(size, alignment, at, no_room_below_4_gib)
     } else {
+        let _gate = vm::WINDOW_GATE
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         vm::allocate(given, size, host_kind, host_protect, placement)
     };
     let address = match placed {

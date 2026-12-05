@@ -27,6 +27,15 @@ const MEM_FREE_STATE: u32 = 0x1_0000;
 /// `VirtualQuery`'s state of committed memory.
 const MEM_COMMIT_STATE: u32 = 0x1000;
 
+/// The line reservations start on.
+const GRANULE: usize = 64 << 10;
+
+/// The game's requests for new address space take it to read while they
+/// are placed, and Ravana takes it to write while it holds the free gaps
+/// of the game's address window, so a request made meanwhile waits rather
+/// than finding no room.
+pub static WINDOW_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// `VirtualQuery`'s kind of private memory.
 const MEM_PRIVATE_KIND: u32 = 0x2_0000;
 
@@ -287,6 +296,65 @@ pub fn allocate(
         ));
     }
     Ok(address as usize)
+}
+
+/// Free address space Ravana holds, so what anyone asks for meanwhile
+/// lands elsewhere; given back when dropped.
+#[derive(Debug)]
+pub struct Held {
+    /// The reservations made, start and size.
+    reservations: Vec<(usize, usize)>,
+}
+
+impl Held {
+    /// How many gaps it holds and their bytes.
+    pub fn held(&self) -> (usize, usize) {
+        let bytes = self.reservations.iter().map(|&(_, size)| size).sum();
+        (self.reservations.len(), bytes)
+    }
+}
+
+impl Drop for Held {
+    /// Gives every reservation back.
+    fn drop(&mut self) {
+        for &(start, _) in &self.reservations {
+            let _ = unsafe { VirtualFree(start as *mut c_void, 0, MEM_RELEASE) };
+        }
+    }
+}
+
+/// Reserves every free gap of `[lowest, highest)`, each from the next
+/// 64 KiB line on, until the holder is dropped: what anyone reserves
+/// meanwhile without naming an address lands outside the range. A gap
+/// Windows refuses is left as it is.
+pub fn hold_free(lowest: usize, highest: usize) -> Held {
+    let mut reservations = Vec::new();
+    let mut at = lowest;
+    while at < highest {
+        let Ok(region) = query(at) else {
+            break;
+        };
+        let end = region.base.saturating_add(region.size).min(highest);
+        if region.state == MEM_FREE_STATE {
+            let start = at.next_multiple_of(GRANULE);
+            if start < end
+                && let Ok(made) = allocate(
+                    Some(start),
+                    end - start,
+                    MEM_RESERVE.0,
+                    PAGE_NOACCESS.0,
+                    Placement::ANYWHERE,
+                )
+            {
+                reservations.push((made, end - start));
+            }
+        }
+        if end <= at {
+            break;
+        }
+        at = end;
+    }
+    Held { reservations }
 }
 
 /// Reserves a placeholder of `size` bytes within `placement`, into which
@@ -659,14 +727,64 @@ pub fn protection(flags: u32) -> PAGE_PROTECTION_FLAGS {
 #[cfg(test)]
 mod tests {
     use super::{
-        Placement, WRITE_WATCH, allocate, coalesce_placeholders, free, holders, is_placeholder,
-        map_view, protect, query, readable, reserve_placeholder, split_placeholder, unmap_view,
-        writable, written_pages,
+        MEM_FREE_STATE, Placement, WRITE_WATCH, allocate, coalesce_placeholders, free, hold_free,
+        holders, is_placeholder, map_view, protect, query, readable, reserve_placeholder,
+        split_placeholder, unmap_view, writable, written_pages,
     };
     use crate::section::Section;
 
     /// Commits and reserves.
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
+
+    /// `MEM_RESERVE`.
+    const RESERVE: u32 = 0x2000;
+
+    /// `MEM_RELEASE`.
+    const RELEASE: u32 = 0x8000;
+
+    /// `PAGE_NOACCESS`.
+    const NO_ACCESS: u32 = 0x1;
+
+    /// Free gaps of a range are held until the holder goes: with two
+    /// reservations of our own inside 16 MiB, the three gaps around them
+    /// are reserved, so nothing asked for within the range fits, and once
+    /// the holder is dropped the range is free again around ours.
+    #[test]
+    fn free_gaps_are_held_until_dropped() {
+        let span = 16 << 20;
+        let range = Placement {
+            lowest: 1 << 33,
+            highest: (1 << 36) - 1,
+            alignment: 0,
+            top_down: false,
+        };
+        let at = allocate(None, span, RESERVE, NO_ACCESS, range).unwrap();
+        unsafe { free(at, 0, RELEASE) }.unwrap();
+        let ours = [(at + (4 << 20), 4 << 20), (at + (12 << 20), 1 << 20)];
+        for (start, size) in ours {
+            allocate(Some(start), size, RESERVE, NO_ACCESS, Placement::ANYWHERE).unwrap();
+        }
+        let held = hold_free(at, at + span);
+        let inside = Placement {
+            lowest: at,
+            highest: at + span - 1,
+            alignment: 0,
+            top_down: false,
+        };
+        let refused = allocate(None, 64 << 10, RESERVE, NO_ACCESS, inside).is_err();
+        let states = [at, at + (9 << 20), at + (14 << 20)]
+            .map(|address| query(address).map_or(0, |region| region.state));
+        let gaps = held.held();
+        drop(held);
+        let freed = query(at).map_or(0, |region| region.state);
+        for (start, _) in ours {
+            unsafe { free(start, 0, RELEASE) }.unwrap();
+        }
+        assert!(refused, "a reservation fitted in a held range");
+        assert_eq!(states, [RESERVE; 3]);
+        assert_eq!(gaps, (3, span - (5 << 20)));
+        assert_eq!(freed, MEM_FREE_STATE);
+    }
 
     /// Written pages of a write-watched reservation are told once each,
     /// and memory without write watch cannot be asked.
