@@ -354,6 +354,7 @@ impl Host {
             Some(device) => device,
             None => device_on(None)?,
         };
+        crate::removal::tell_kept(&device);
         let adapter = adapter_of(&device);
         let description = adapter
             .as_ref()
