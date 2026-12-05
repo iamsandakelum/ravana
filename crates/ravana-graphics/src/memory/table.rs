@@ -282,8 +282,9 @@ pub const fn idle_ms(available: u64) -> u64 {
 
 /// Lets go of the windows idle `idle` milliseconds and four frames at time
 /// `now` and frame `frame`, spec 01 3.18: those only the table holds, so no
-/// list not yet reset, no slot, pass or submission reads or writes them.
-/// The windows let go and their bytes; a game that presents no frames has
+/// list not yet reset, no slot, pass or submission reads or writes them,
+/// each dropped on the releasing thread. The windows let go and their
+/// bytes; a game that presents no frames has
 /// none idle, and none has stood idle `idle` milliseconds before the clock
 /// has run that long, a window asked for at its first millisecond among
 /// them.
@@ -304,7 +305,9 @@ pub fn sweep_windows(now: u64, frame: u64, idle: u64) -> (u64, u64) {
         gone
     };
     let bytes = gone.iter().map(|copy| copy.range().1).sum();
-    (u64::try_from(gone.len()).unwrap_or(u64::MAX), bytes)
+    let count = u64::try_from(gone.len()).unwrap_or(u64::MAX);
+    crate::resource::release::elsewhere(gone);
+    (count, bytes)
 }
 
 /// Whether a window holds title address `address`.

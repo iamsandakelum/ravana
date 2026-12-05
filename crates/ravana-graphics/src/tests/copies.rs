@@ -669,8 +669,8 @@ fn copies_wait_for_room() {
 
 /// The PC short of memory refuses no copy: with the PC's memory under its
 /// line and the PC short, the PC's memory has room and takes a copy, and
-/// past its line it refuses as before; the pool of upload buffers, which
-/// the sweep lets go while the PC is short, gives back the bytes it kept.
+/// past its line it refuses as before; the pool of upload buffers, trimmed
+/// to nothing, gives back the bytes it kept.
 #[test]
 fn short_memory_refuses_no_copy() {
     use crate::resource::room::{pc_has_room, read, take_pc};
@@ -690,8 +690,39 @@ fn short_memory_refuses_no_copy() {
         return;
     };
     crate::memory::factory::give_back(buffer);
-    assert!(crate::memory::factory::trim_uploads() >= 64 << 10);
-    assert_eq!(crate::memory::factory::trim_uploads(), 0);
+    assert!(crate::memory::factory::trim_uploads(0) >= 64 << 10);
+    assert_eq!(crate::memory::factory::trim_uploads(0), 0);
+}
+
+/// On the card, the sweep's trim while the PC is short of memory: the pool
+/// of upload buffers is trimmed to its 16 MiB floor, the largest buffers
+/// first, and keeps the rest for the sends to come.
+#[test]
+fn the_upload_pool_keeps_its_floor() {
+    use crate::memory::factory::{POOL_SHORT, give_back, trim_uploads, upload};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    trim_uploads(0);
+    let sizes = [8_u64 << 20, 8 << 20, 4 << 20, 64 << 10];
+    let made: Vec<_> = sizes
+        .iter()
+        .filter_map(|&size| upload(host, size))
+        .collect();
+    if made.len() < sizes.len() {
+        return;
+    }
+    for buffer in made {
+        give_back(buffer);
+    }
+    assert_eq!(trim_uploads(POOL_SHORT), 8 << 20);
+    assert_eq!(trim_uploads(POOL_SHORT), 0);
+    let kept = upload(host, 8 << 20).map(|buffer| buffer.size);
+    assert_eq!(kept, Some(8 << 20));
+    assert_eq!(trim_uploads(0), (4 << 20) + (64 << 10));
 }
 
 /// Spec 07 3.13's staging budget with values of our own: by the card's

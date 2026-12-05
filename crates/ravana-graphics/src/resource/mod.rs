@@ -13,6 +13,7 @@ pub mod formats;
 pub mod levels;
 pub mod objects;
 pub mod placed;
+pub mod release;
 pub mod room;
 pub mod sizes;
 pub mod targets;

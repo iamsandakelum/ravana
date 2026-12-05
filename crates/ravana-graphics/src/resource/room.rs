@@ -639,9 +639,10 @@ pub fn sweep(host: &Host) {
     }
     crate::memory::exact::trim(host, short);
     if short {
-        let freed = crate::memory::factory::trim_uploads();
+        let floor = crate::memory::factory::POOL_SHORT;
+        let freed = crate::memory::factory::trim_uploads(floor);
         if freed > 0 {
-            tracing::info!(target: "d3d12", mib = freed >> 20, "the pool of upload buffers let go while the PC is short of memory");
+            tracing::info!(target: "d3d12", mib = freed >> 20, kept_mib = floor >> 20, "the pool of upload buffers trimmed while the PC is short of memory");
         }
     }
     tell(now, short);
