@@ -112,8 +112,10 @@ impl LoopLimit {
 /// `RAVANA_EARLY_DEPTH`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN` on
 /// at `1`; `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops
 /// fenced unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; group ids taken from
-/// folded dispatches unless `RAVANA_INDIRECT_FOLD` is `0`. The loop limit
-/// keeps its default, as only a diagnostics build reads it.
+/// folded dispatches unless `RAVANA_INDIRECT_FOLD` is `0`; LDS a group's
+/// first thread sets up stored by it wherever its lane is unless
+/// `RAVANA_LDS_FIRST_THREAD` is `0`. The loop limit keeps its default, as
+/// only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     LowerSwitches {
@@ -127,6 +129,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         loop_atomics: read("RAVANA_LDS_LOOP_ATOMICS").as_deref() != Some("0"),
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
+        first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
         ..LowerSwitches::default()
     }
 }
@@ -399,8 +402,9 @@ mod tests {
     /// The lowering's switches read by name: the optimisation's number,
     /// strict joins and strict mesh outputs at any value, the 16-bit
     /// rounding, early depth, the hand filter and the host wave's own first
-    /// lane only at 1, the group sync as it reads, the atomics of loops
-    /// fenced but at 0; nothing set gives the defaults.
+    /// lane only at 1, the group sync as it reads, the atomics of loops,
+    /// folded dispatches and the first thread's LDS set-up on but at 0;
+    /// nothing set gives the defaults.
     #[test]
     fn reads_the_lowering_switches() {
         let none = lower_switches(|_| None);
@@ -421,8 +425,9 @@ mod tests {
         assert!(!other.f16_nearest && !other.early_depth && !other.filter_3d);
         assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
         assert_eq!(other.group_sync, GroupSync::Every);
+        assert!(set.fold_groups && set.first_thread_setup);
         let off = lower_switches(|_| Some(String::from("0")));
-        assert!(!off.loop_atomics);
+        assert!(!off.loop_atomics && !off.fold_groups && !off.first_thread_setup);
         assert_eq!(off.group_sync, GroupSync::Fences);
     }
 

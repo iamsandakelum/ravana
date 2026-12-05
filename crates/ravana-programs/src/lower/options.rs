@@ -79,6 +79,10 @@ pub struct LowerSwitches {
     /// the host word holding the groups asked for, and leaves the groups
     /// past them.
     pub fold_groups: bool,
+    /// Whether the constants a compute program's first thread alone stores
+    /// to fixed LDS dwords, under a test of its place in the group, are
+    /// stored by that thread whether its lane still runs there or not.
+    pub first_thread_setup: bool,
 }
 
 impl Default for LowerSwitches {
@@ -94,7 +98,8 @@ impl Default for LowerSwitches {
             group_sync: GroupSync::DEFAULT,
             loop_atomics: true,
             firstlane_own: false,
-            fold_groups: false,
+            fold_groups: true,
+            first_thread_setup: true,
         }
     }
 }
