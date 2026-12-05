@@ -10,8 +10,9 @@
 //! pick backlog of slots shaders may pick by index with its table stamps,
 //! footprints and heap texture pass, the memory notices that make its
 //! slots due and texture memory away from them, what a bind sets where
-//! the title gave nothing, and the trail of numbered operations a lost
-//! device is told by.
+//! the title gave nothing, the trail of numbered operations a lost device
+//! is told by, and the fill light for the bounced light the title's rays
+//! find nothing for while no structure is built for them.
 
 pub mod away;
 pub mod backlog;
@@ -20,6 +21,7 @@ pub mod binder;
 pub mod buffers;
 pub mod clamp;
 pub mod dispatch;
+pub mod fill_light;
 pub mod footprints;
 pub mod heap_pass;
 pub mod indirect;

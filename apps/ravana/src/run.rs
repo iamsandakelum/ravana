@@ -188,10 +188,19 @@ pub(crate) fn game_command(
     command
 }
 
+/// What the fill light for dark areas takes beside the dark areas' share:
+/// the haze held under 1.5 times the light around, and reflections whose
+/// rays found nothing given the whole estimate in place of the sky.
+const FILL_LIGHT: [(&str, &str); 2] = [
+    ("RAVANA_AMBIENT_AIR", "1.5"),
+    ("RAVANA_AMBIENT_SPECULAR", "1"),
+];
+
 /// The variables the game's process takes for `config`'s settings: the
 /// `[graphics]` settings, variable refresh, a window when one is asked for,
-/// the frame rate when it is not the game's own, and the book of created
-/// pipelines the runtime keeps for `ravana warm`.
+/// the frame rate when it is not the game's own, the book of created
+/// pipelines the runtime keeps for `ravana warm`, and the fill light's
+/// haze and reflections.
 pub(crate) fn settings_environment(config: &Config) -> Vec<(&'static str, String)> {
     let window = (config.display == DisplayMode::Windowed).then(|| String::from("1"));
     let rate = config.frame_rate.interval_ms().map(str::to_owned);
@@ -203,6 +212,11 @@ pub(crate) fn settings_environment(config: &Config) -> Vec<(&'static str, String
         .chain(window.map(|value| ("RAVANA_WINDOWED", value)))
         .chain(rate.map(|value| ("RAVANA_FRAME_INTERVAL_MS", value)))
         .chain([("RAVANA_PIPELINE_BOOK", String::from("1"))])
+        .chain(
+            FILL_LIGHT
+                .iter()
+                .map(|&(variable, value)| (variable, value.to_owned())),
+        )
         .collect()
 }
 
@@ -581,6 +595,42 @@ pub(crate) mod tests {
         let kept = unset(given.clone(), |variable| variable == "RAVANA_VRR");
         assert!(kept.iter().all(|(variable, _)| *variable != "RAVANA_VRR"));
         assert_eq!(kept.len(), given.len() - 1);
+    }
+
+    /// The fill light for dark areas takes `[graphics] dark_areas`, 0.8
+    /// when it is not set and off at 0, with the haze held under 1.5 times
+    /// the light around and reflections given the whole estimate either
+    /// way; a share set in Ravana's own environment wins over the file.
+    #[test]
+    fn tells_the_game_the_fill_light() {
+        let folder = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            let file = folder.path().join("ravana.toml");
+            std::fs::write(&file, text).unwrap();
+            ravana_core::Config::load(&ravana_core::ConfigOverrides {
+                config_file: Some(file),
+                home: Some(folder.path().to_path_buf()),
+                ..ravana_core::ConfigOverrides::default()
+            })
+            .unwrap()
+        };
+        let share = |given: &[(&str, String)]| {
+            given
+                .iter()
+                .find(|(variable, _)| *variable == "RAVANA_AMBIENT")
+                .map(|(_, value)| value.clone())
+        };
+        let given = settings_environment(&read(""));
+        assert_eq!(share(&given).as_deref(), Some("0.8"));
+        assert!(given.contains(&("RAVANA_AMBIENT_AIR", String::from("1.5"))));
+        assert!(given.contains(&("RAVANA_AMBIENT_SPECULAR", String::from("1"))));
+        let off = settings_environment(&read("[graphics]\ndark_areas = 0\n"));
+        assert_eq!(share(&off).as_deref(), Some("off"));
+        assert!(off.contains(&("RAVANA_AMBIENT_SPECULAR", String::from("1"))));
+        let brighter = settings_environment(&read("[graphics]\ndark_areas = 1.4\n"));
+        assert_eq!(share(&brighter).as_deref(), Some("1.4"));
+        let kept = unset(brighter, |variable| variable == "RAVANA_AMBIENT");
+        assert_eq!(share(&kept), None);
     }
 
     /// The sheet before the game's lines on the reference PC, for the

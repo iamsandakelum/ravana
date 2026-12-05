@@ -11,6 +11,7 @@ mod device;
 mod dxgi;
 mod features;
 mod fence;
+mod fill_light;
 mod fresh_tables;
 mod heap_buffers;
 mod host;

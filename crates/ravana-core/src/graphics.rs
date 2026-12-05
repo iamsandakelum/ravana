@@ -20,6 +20,10 @@ pub const VRAM_LIMIT_MOST: u32 = 24;
 /// The most of the indirect-light estimate [`Graphics::dark_areas`] takes.
 pub const DARK_AREAS_MOST: f32 = 4.0;
 
+/// The share of the indirect-light estimate dark areas get when
+/// [`Graphics::dark_areas`] is not set.
+pub const DARK_AREAS_UNSET: f32 = 0.8;
+
 /// The card memory from which [`TextureDetail::Auto`] keeps every texture
 /// whole, in bytes.
 pub const ALL_DETAIL_FROM: u64 = 12 << 30;
@@ -649,8 +653,8 @@ fn dark_share<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<f32>
 impl Graphics {
     /// The environment variables the game's process takes for these
     /// settings, with their values: the card's memory when it is limited,
-    /// and spec 15's three always, so the game never falls back on a
-    /// default of its own.
+    /// and spec 15's three and the dark areas' share always, so the game
+    /// never falls back on a default of its own.
     pub fn environment(&self) -> Vec<(&'static str, String)> {
         let mut variables: Vec<(&'static str, String)> = self
             .vram_limit
@@ -665,8 +669,18 @@ impl Graphics {
                 "RAVANA_FRAME_GENERATION",
                 self.frame_generation.key().to_owned(),
             ),
+            ("RAVANA_AMBIENT", self.dark_areas_value()),
         ]);
         variables
+    }
+
+    /// The share of the light estimate dark areas get as the game's
+    /// process takes it: `off` at zero, Ravana's default when unset.
+    fn dark_areas_value(&self) -> String {
+        match self.dark_areas.unwrap_or(DARK_AREAS_UNSET) {
+            share if share <= 0.0 => String::from("off"),
+            share => share.to_string(),
+        }
     }
 }
 
@@ -912,8 +926,9 @@ mod tests {
     }
 
     /// The game's process is told the card's memory when it is limited, and
-    /// the ray tracing, upscaling and frame generation asked, their defaults
-    /// too.
+    /// the ray tracing, upscaling, frame generation and dark areas' share
+    /// asked, their defaults too: a share of 0 turns the light estimate
+    /// off, and none set gives 0.8.
     #[test]
     fn tells_the_game() {
         let graphics = Graphics {
@@ -931,6 +946,7 @@ mod tests {
                 ("RAVANA_RAY_TRACING", String::from("hardware")),
                 ("RAVANA_UPSCALING", String::from("dlss-quality")),
                 ("RAVANA_FRAME_GENERATION", String::from("dlss-2x")),
+                ("RAVANA_AMBIENT", String::from("off")),
             ]
         );
         assert_eq!(
@@ -939,7 +955,17 @@ mod tests {
                 ("RAVANA_RAY_TRACING", String::from("software")),
                 ("RAVANA_UPSCALING", String::from("game")),
                 ("RAVANA_FRAME_GENERATION", String::from("off")),
+                ("RAVANA_AMBIENT", String::from("0.8")),
             ]
+        );
+        let brighter = Graphics {
+            dark_areas: Some(1.3),
+            ..Graphics::default()
+        };
+        assert!(
+            brighter
+                .environment()
+                .contains(&("RAVANA_AMBIENT", String::from("1.3")))
         );
     }
 }

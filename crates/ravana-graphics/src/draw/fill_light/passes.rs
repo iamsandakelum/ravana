@@ -1,0 +1,295 @@
+//! The fill light's passes on the card, spec 09 3.19.4 and 3.19.5: compiled
+//! from `passes.hlsl` the first time they are needed, a part at a time,
+//! over the root signature the first part declares, with the tiles and the
+//! grid they keep from frame to frame in the card's own memory, and
+//! recorded after a program in the order it needs, each waiting for the
+//! writes before it.
+
+use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_UAV_BARRIER, D3D12_SHADER_BYTECODE, ID3D12Device, ID3D12GraphicsCommandList,
+    ID3D12PipelineState, ID3D12RootSignature,
+};
+
+use super::{Program, Settings, Targets};
+use crate::host::Host;
+use crate::memory::factory::{self, Buffer, Kind};
+
+/// The passes' programs.
+const SOURCE: &str = include_str!("passes.hlsl");
+
+/// The tiles across and down the picture.
+pub const TILES: [u32; 2] = [64, 36];
+
+/// The grid's points across and down.
+pub const GRID: [u32; 2] = [160, 90];
+
+/// The tiles in all.
+const TILE_COUNT: u64 = 64 * 36;
+
+/// The tiles' bytes, a float4 each: every tile's light, the slow mean,
+/// every tile's point, and 25 marks a tile.
+pub const TILE_BYTES: u64 = (2 * TILE_COUNT + 1 + 25 * TILE_COUNT) * 16;
+
+/// The grid's bytes: three float4 a point.
+pub const GRID_BYTES: u64 = 160 * 90 * 3 * 16;
+
+/// The near plane the title's depth is reversed about, in metres.
+const NEAR_PLANE: f32 = 0.1;
+
+/// The tangent of half the title's vertical field of view.
+const HALF_HEIGHT: f32 = 0.45;
+
+/// How far a frame's mean moves the slow mean.
+const SETTLE_RATE: f32 = 0.04;
+
+/// How many times the estimate the light a program left may reach.
+const CEILING: f32 = 4.0;
+
+/// The root constants the passes take.
+const CONSTANTS: u32 = 12;
+
+/// A pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Samples the light visible surfaces send out into the tiles.
+    Sample,
+    /// Moves the slow mean towards the tiles' mean.
+    Settle,
+    /// Finds the point each tile's centre shows.
+    Locate,
+    /// Spreads the tiles' light over the grid.
+    Spread,
+    /// Raises the diffuse light to the estimate.
+    Lift,
+    /// Holds the haze under its ceiling.
+    Haze,
+    /// Puts the estimate into the reflections.
+    Reflect,
+}
+
+impl Step {
+    /// Every pass, in the order the pipelines are kept.
+    pub const ALL: [Self; 7] = [
+        Self::Sample,
+        Self::Settle,
+        Self::Locate,
+        Self::Spread,
+        Self::Lift,
+        Self::Haze,
+        Self::Reflect,
+    ];
+
+    /// The define its part of the source is compiled with, and its entry.
+    const fn part(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Sample => ("SAMPLE_PASS", "sample_tiles"),
+            Self::Settle => ("SETTLE_PASS", "settle_mean"),
+            Self::Locate => ("LOCATE_PASS", "locate_tiles"),
+            Self::Spread => ("SPREAD_PASS", "spread_grid"),
+            Self::Lift => ("LIFT_PASS", "lift_diffuse"),
+            Self::Haze => ("HAZE_PASS", "cap_haze"),
+            Self::Reflect => ("REFLECT_PASS", "fill_reflections"),
+        }
+    }
+}
+
+/// The passes on one device.
+#[derive(Debug)]
+pub struct Passes {
+    /// The root signature every pass declares.
+    root: ID3D12RootSignature,
+    /// A pipeline a pass, in [`Step::ALL`]'s order.
+    pipelines: Vec<ID3D12PipelineState>,
+    /// The tiles.
+    tiles: Buffer,
+    /// The grid.
+    grid: Buffer,
+}
+
+/// The compute pipeline of `code` over `root` on `device`.
+fn pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    code: &[u8],
+) -> Result<ID3D12PipelineState, String> {
+    let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: code.as_ptr().cast(),
+            BytecodeLength: code.len(),
+        },
+        ..Default::default()
+    };
+    let made = unsafe { device.CreateComputePipelineState(&raw const description) };
+    drop(ManuallyDrop::into_inner(description.pRootSignature));
+    made.map_err(|error| error.message())
+}
+
+impl Passes {
+    /// The passes made on `host`'s device: each part compiled, the root
+    /// signature from the first, and the tiles and grid in the card's own
+    /// memory, zeros to begin with.
+    ///
+    /// # Errors
+    ///
+    /// Returns the compiler's or the device's refusal.
+    pub fn new(host: &Host) -> Result<Self, String> {
+        let device = host.device();
+        let mut root: Option<ID3D12RootSignature> = None;
+        let mut pipelines = Vec::with_capacity(Step::ALL.len());
+        for step in Step::ALL {
+            let (define, entry) = step.part();
+            let source = format!("#define {define}\n{SOURCE}");
+            let code = ravana_d3d::compile_hlsl(&source, entry, "cs_5_1")
+                .map_err(|error| format!("{entry}: {error}"))?;
+            if root.is_none() {
+                let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }
+                    .map_err(|error| error.message())?;
+                root = Some(made);
+            }
+            let Some(signature) = root.as_ref() else {
+                return Err(String::from("no pass declared a root signature"));
+            };
+            pipelines.push(pipeline(device, signature, &code)?);
+        }
+        let root = root.ok_or_else(|| String::from("no pass declared a root signature"))?;
+        let buffer = |bytes| {
+            factory::make(host, Kind::Unordered, bytes)
+                .ok_or_else(|| format!("no buffer of {bytes} bytes"))
+        };
+        Ok(Self {
+            root,
+            pipelines,
+            tiles: buffer(TILE_BYTES)?,
+            grid: buffer(GRID_BYTES)?,
+        })
+    }
+
+    /// The pipeline of `step`.
+    fn pipeline(&self, step: Step) -> Option<&ID3D12PipelineState> {
+        let at = Step::ALL.iter().position(|&each| each == step)?;
+        self.pipelines.get(at)
+    }
+}
+
+/// The run's passes, made the first time on `host`'s device; none, said
+/// once, when they cannot be, and the fill light rests for the run.
+pub fn shared(host: &Host) -> Option<&'static Passes> {
+    static PASSES: OnceLock<Option<Passes>> = OnceLock::new();
+    PASSES
+        .get_or_init(|| {
+            Passes::new(host)
+                .inspect_err(|error| {
+                    tracing::warn!(target: "d3d12", %error, "the fill light's passes cannot be made: dark areas keep the game's own light");
+                })
+                .ok()
+        })
+        .as_ref()
+}
+
+/// The passes after `program` over `targets`, each with its groups: after
+/// the keeper, the sampling and the slow mean; after the haze pass, its
+/// ceiling over the volume; after the diffuse resolve, the lift over the
+/// image, behind the grid's making unless the light is `even`; after the
+/// reflections, the grid's making and the reflections over their image.
+pub fn steps(program: Program, targets: &Targets, even: bool) -> Vec<(Step, [u32; 3])> {
+    let tiles = [TILES[0] / 8, TILES[1] / 4, 1];
+    let grid = [GRID[0] / 8, GRID[1] / 2, 1];
+    let [width, height] = targets.size;
+    let over_image = [width.div_ceil(8), height.div_ceil(8), 1];
+    match program {
+        Program::Emitted => vec![(Step::Sample, tiles), (Step::Settle, [1, 1, 1])],
+        Program::Haze => vec![(
+            Step::Haze,
+            [
+                width.div_ceil(8),
+                height.div_ceil(8),
+                targets.layers.div_ceil(2),
+            ],
+        )],
+        Program::Diffuse if even => vec![(Step::Lift, over_image)],
+        Program::Diffuse => vec![
+            (Step::Locate, tiles),
+            (Step::Spread, grid),
+            (Step::Lift, over_image),
+        ],
+        Program::Reflections => vec![
+            (Step::Locate, tiles),
+            (Step::Spread, grid),
+            (Step::Reflect, over_image),
+        ],
+    }
+}
+
+/// The twelve root constants of passes giving `share` of the estimate or
+/// an `even` level over `targets` with `settings`: the depth's size, the
+/// share and level, the depth's near plane and field of view, the creases,
+/// the slow mean's rate, the ceiling, the haze's ceiling and whether the
+/// fill light's own light is left out.
+pub fn constants((share, even): (f32, f32), targets: &Targets, settings: &Settings) -> [u32; 12] {
+    let [strength, reach] = settings.creases;
+    let own_only = if settings.own_only { 1.0_f32 } else { 0.0 };
+    [
+        targets.depth_size[0],
+        targets.depth_size[1],
+        share.to_bits(),
+        even.to_bits(),
+        NEAR_PLANE.to_bits(),
+        HALF_HEIGHT.to_bits(),
+        strength.to_bits(),
+        reach.to_bits(),
+        SETTLE_RATE.to_bits(),
+        CEILING.to_bits(),
+        settings.haze.to_bits(),
+        own_only.to_bits(),
+    ]
+}
+
+/// A barrier waiting for every unordered access before it.
+fn writes_done() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// Records `steps` of `passes` on `list` over `targets` with `constants`,
+/// after the writes before them, each after the last: the passes' root
+/// signature and arguments replace the list's compute ones, which the next
+/// bind sets again.
+pub fn record(
+    list: &ID3D12GraphicsCommandList,
+    passes: &Passes,
+    targets: &Targets,
+    constants: &[u32; 12],
+    steps: &[(Step, [u32; 3])],
+) {
+    let done = [writes_done()];
+    unsafe { list.ResourceBarrier(&done) };
+    unsafe { list.SetComputeRootSignature(&passes.root) };
+    unsafe { list.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0) };
+    unsafe { list.SetComputeRootUnorderedAccessView(1, passes.tiles.gpu) };
+    unsafe { list.SetComputeRootUnorderedAccessView(2, passes.grid.gpu) };
+    let image = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: targets.image };
+    let depth = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: targets.depth };
+    unsafe { list.SetComputeRootDescriptorTable(3, image) };
+    unsafe { list.SetComputeRootDescriptorTable(4, depth) };
+    for &(step, [x, y, z]) in steps {
+        let Some(pipeline) = passes.pipeline(step) else {
+            continue;
+        };
+        unsafe { list.SetPipelineState(pipeline) };
+        unsafe { list.Dispatch(x, y, z) };
+        unsafe { list.ResourceBarrier(&done) };
+    }
+}

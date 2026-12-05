@@ -970,6 +970,7 @@ mod tests {
             short: String::from("61e54e90adccaf6a"),
             bytes: vec![0x61; 24],
             translation: Slot::default(),
+            fill_light: None,
         });
         let record = Arc::new(Record::new(vec![shader], None));
         assert!(record.scene_input() && record.screen());
@@ -988,6 +989,7 @@ mod tests {
             short: String::from(left_out::DEFAULT[0]),
             bytes: vec![0x02; 24],
             translation: Slot::default(),
+            fill_light: None,
         });
         let record = Arc::new(Record::new(vec![shader], None));
         assert!(record.left_out().is_some());
