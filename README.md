@@ -790,6 +790,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_QUEUE_MARKS` | `0` | on | The texture backlog keeps each slot's write number where it can be read without a lock. `0` makes every look take the lock, for diagnosis or measuring |
 | `RAVANA_TABLED_TEXTURES` | `1` | off | Keeps slots that draws read through their tables in the texture backlog too |
 | `RAVANA_TABLED_REREAD` | `0` | on | Takes a slot out of the texture backlog at every table read in a frame, not just the first, for slots the game writes again between draws. `0` takes it out at the first read only |
+| `RAVANA_SPANS_QUICK` | `0` | on | A view written into a slot that holds no placed texture view, and may hold none, leaves the lock of the heap's placed views alone. `0` takes it for every view written |
 | `RAVANA_HEAP_SPREAD` | `0` | on | The pass over buffers shaders pick by index looks at a sixteenth of them each frame, and at any new ones. `0` looks at all of them every frame |
 | `RAVANA_DEPTH_TWINS` | `0` | on | Depth textures that shaders also write get a colour twin for those writes; one with a stencil plane gets one for each plane, the stencil copied through a buffer, a 32-bit float depth plane copied and a 24-bit one drawn back from its twin when the list closes. Only the list that wrote a twin gives it back. `0` makes none |
 | `RAVANA_TEXTURE_GUARD` | `0` | on | Textures whose guarded memory saw no write are still checked for changes every 8 frames, as the game also writes them through other views of their pages. `0` checks them only when a write was seen |

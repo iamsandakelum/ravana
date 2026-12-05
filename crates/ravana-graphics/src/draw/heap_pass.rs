@@ -68,6 +68,13 @@ static QUEUE_HOST_TEXTURES: Flag = Flag::new("RAVANA_QUEUE_HOST_TEXTURES", Rule:
 /// Whether a bake is running, which takes more due slots.
 static BAKING: AtomicBool = AtomicBool::new(false);
 
+/// Whether a slot's write of no placed texture view leaves the footprints'
+/// lock alone when the slot may hold none there: `RAVANA_SPANS_QUICK`, on
+/// unless 0. Every view the record rounds made went by that one lock of
+/// the heap from all their threads, beside the title's own and the texture
+/// passes; forgetting a slot that is not there does nothing.
+static SPANS_QUICK: Flag = Flag::new("RAVANA_SPANS_QUICK", Rule::OnUnlessZero);
+
 /// Spreads the buffer pass's looks over passes: `RAVANA_HEAP_SPREAD`, on
 /// unless 0.
 static HEAP_SPREAD: Flag = Flag::new("RAVANA_HEAP_SPREAD", Rule::OnUnlessZero);
@@ -353,6 +360,11 @@ pub struct HeapState {
     buffers: Mutex<BufferSlots>,
     /// Where its placed texture views lie.
     footprints: Mutex<Footprints>,
+    /// The slots that may be noted in the footprints, a bit each: set
+    /// under their lock as a slot is noted there, cleared as it is
+    /// forgotten; a slot another's view made stale keeps its bit, so a set
+    /// bit says only that it may.
+    spanned: Box<[AtomicU64]>,
 }
 
 impl HeapState {
@@ -365,6 +377,32 @@ impl HeapState {
             stamps: Stamps::new(slots),
             buffers: Mutex::new(BufferSlots::default()),
             footprints: Mutex::new(Footprints::new(Staleness::chosen())),
+            spanned: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Whether slot `slot` may be noted in the footprints; a slot past the
+    /// heap may be.
+    fn spanned(&self, slot: u32) -> bool {
+        self.spanned
+            .get(usize::try_from(slot / 64).unwrap_or(usize::MAX))
+            .is_none_or(|word| word.load(Ordering::Acquire) & (1 << (slot % 64)) != 0)
+    }
+
+    /// Notes whether slot `slot` may be noted in the footprints, `noted`,
+    /// with their lock held.
+    fn mark_spanned(&self, slot: u32, noted: bool) {
+        let Some(word) = self
+            .spanned
+            .get(usize::try_from(slot / 64).unwrap_or(usize::MAX))
+        else {
+            return;
+        };
+        let bit = 1 << (slot % 64);
+        if noted {
+            word.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            word.fetch_and(!bit, Ordering::AcqRel);
         }
     }
 
@@ -613,15 +651,20 @@ pub fn slot_made(
     let span = view
         .and_then(placed_span)
         .filter(|_| !state.stamps.lately(slot, frame, switches));
-    let outdated = {
+    let quick = span.is_none() && SPANS_QUICK.on() && !state.spanned(slot);
+    let outdated = if quick {
+        Vec::new()
+    } else {
         let mut footprints = state
             .footprints
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some((start, end)) = span {
+            state.mark_spanned(slot, true);
             footprints.note(slot, start, end, !seen)
         } else {
             footprints.forget(slot);
+            state.mark_spanned(slot, false);
             Vec::new()
         }
     };
