@@ -336,6 +336,14 @@ impl Plan {
         self.ahead.len()
     }
 
+    /// The copies declared written.
+    pub fn copies_written(&self) -> Vec<Arc<Copy>> {
+        self.exact
+            .iter()
+            .map(|(copy, _)| Arc::clone(copy))
+            .collect()
+    }
+
     /// Each copy declared written, by serial, with each title range
     /// declared of it.
     pub fn writes_through(&self) -> Vec<crate::list::flights::Through> {

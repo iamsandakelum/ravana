@@ -733,6 +733,13 @@ impl super::flights::Lands for Landing {
             .map_or_else(Vec::new, crate::memory::back::Plan::writes_through)
     }
 
+    /// The copies its shaders are declared to write.
+    fn copies(&self) -> Vec<Arc<crate::memory::copy::Copy>> {
+        self.plan
+            .as_ref()
+            .map_or_else(Vec::new, crate::memory::back::Plan::copies_written)
+    }
+
     /// The title copies done on the card in front of its lists, by the
     /// destination copy's serial, with each range.
     fn copied(&self) -> Vec<super::flights::Through> {

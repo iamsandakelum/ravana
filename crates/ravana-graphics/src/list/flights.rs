@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Number, Rule};
@@ -24,6 +24,7 @@ use ravana_core::switches::{Flag, Number, Rule};
 use super::host::Deferred;
 use super::wait::{ValueWait, compares};
 use crate::host::Host;
+use crate::memory::copy::Copy;
 use crate::queue::values::Written;
 
 /// The stage of flights, spec 03 3.9: `RAVANA_LATE_WAIT`, 1 for flights
@@ -82,6 +83,12 @@ pub trait Lands: Send {
         Vec::new()
     }
 
+    /// The copies its shaders are declared to write, which [`Lands::through`]
+    /// names by serial; none unless it says.
+    fn copies(&self) -> Vec<Arc<Copy>> {
+        Vec::new()
+    }
+
     /// The title copies done on the card in front of its lists, by the
     /// destination copy's serial, with each title range; none unless it
     /// says.
@@ -111,6 +118,8 @@ struct Flown {
     values: Vec<Deferred>,
     /// The copies its shaders write through.
     through: Vec<Through>,
+    /// The copies themselves.
+    copies: Vec<Arc<Copy>>,
     /// The title copies done on the card in front of its lists.
     copied: Vec<Through>,
 }
@@ -141,6 +150,8 @@ struct Line {
     in_hand: Vec<Deferred>,
     /// The copies the flights being landed write through.
     in_hand_through: Vec<Through>,
+    /// The copies themselves.
+    in_hand_copies: Vec<Arc<Copy>>,
     /// The title copies done on the card of the flights being landed.
     in_hand_copied: Vec<Through>,
 }
@@ -154,6 +165,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landings: 0,
     in_hand: Vec::new(),
     in_hand_through: Vec::new(),
+    in_hand_copies: Vec::new(),
     in_hand_copied: Vec::new(),
 });
 
@@ -386,6 +398,7 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     start();
     let values = land.values();
     let through = land.through();
+    let written_through = land.copies();
     let copied = land.copied();
     {
         let mut line = line();
@@ -398,6 +411,7 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
             lists: lists.max(1),
             values,
             through,
+            copies: written_through,
             copied,
         }));
     }
@@ -577,18 +591,28 @@ pub struct Writers {
     written: Vec<(u64, u64)>,
     /// Each copy written through, by serial, with its ranges joined.
     through: Vec<Through>,
+    /// The copies written through, each once.
+    copies: Vec<Arc<Copy>>,
     /// The title memory the values behind them write: sorted, joined.
     values: Vec<(u64, u64)>,
 }
 
+/// Steps refused as two copies were written through, the first few told.
+static TWO_TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// The steps refused for two copies that are told with the copies.
+const TWO_TOLD_MOST: u64 = 8;
+
 impl Writers {
     /// What `through` and `values` write, `written` by shaders, sorted
-    /// and joined.
+    /// and joined, with the `copies` written through, each kept once.
     fn of(
         written: Vec<(u64, u64)>,
-        mut through: Vec<Through>,
+        (mut through, mut copies): (Vec<Through>, Vec<Arc<Copy>>),
         values: impl Iterator<Item = (u64, u64)>,
     ) -> Self {
+        copies.sort_unstable_by_key(|copy| copy.serial());
+        copies.dedup_by_key(|copy| copy.serial());
         through.sort_unstable();
         through.dedup_by(|next, kept| {
             if next.0 == kept.0 && next.1.0 <= kept.1.1 {
@@ -602,8 +626,40 @@ impl Writers {
         Self {
             written,
             through,
+            copies,
             values: joined,
         }
+    }
+
+    /// The copy of serial `serial` the flights write through, when it is
+    /// one.
+    pub fn copy(&self, serial: u64) -> Option<&Arc<Copy>> {
+        self.copies
+            .binary_search_by_key(&serial, |copy| copy.serial())
+            .ok()
+            .and_then(|at| self.copies.get(at))
+    }
+
+    /// The copy of serial `serial` as a refusal tells it: its title range,
+    /// what it is, and the buffer shaders write it in.
+    fn told(&self, serial: u64) -> String {
+        self.copy(serial).map_or_else(
+            || format!("copy {serial}, gone"),
+            |copy| {
+                let (start, length) = copy.range();
+                let kind = if copy.is_window() {
+                    "a window"
+                } else {
+                    "a buffer object's copy"
+                };
+                let side = if copy.card().is_some() {
+                    "with a card side"
+                } else {
+                    "in the PC's memory"
+                };
+                format!("copy {serial}, {kind} of {start:#x}+{length:#x}, {side}")
+            },
+        )
     }
 
     /// Whether the flights' shaders may write any of `[from, to)`.
@@ -628,6 +684,9 @@ impl Writers {
             if low < to && from < high {
                 match found {
                     Some(other) if other != serial => {
+                        if TWO_TOLD.fetch_add(1, Ordering::Relaxed) < TWO_TOLD_MOST {
+                            tracing::info!(target: "d3d12", from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), first = %self.told(other), second = %self.told(serial), "a step on the card refused: the flights write what it reaches through two copies");
+                        }
                         return Err("flights write it through two copies");
                     }
                     _ => found = Some(serial),
@@ -670,16 +729,18 @@ pub fn writers() -> Writers {
         Item::Signal(..) => None,
     });
     let mut through = line.in_hand_through.clone();
+    let mut copies = line.in_hand_copies.clone();
     let mut values: Vec<&Deferred> = line.in_hand.iter().collect();
     for flown in flown {
         through.extend_from_slice(&flown.through);
+        copies.extend(flown.copies.iter().cloned());
         values.extend(&flown.values);
     }
     let values = values.into_iter().map(|write| {
         let at = write.address as u64;
         (at, at.saturating_add(write.bytes as u64))
     });
-    Writers::of(line.written.clone(), through, values)
+    Writers::of(line.written.clone(), (through, copies), values)
 }
 
 /// Whether `values`, written in order once flights have landed, meet
@@ -806,6 +867,14 @@ fn relay() {
                     })
                     .copied()
                     .collect();
+                line.in_hand_copies = taken
+                    .iter()
+                    .flat_map(|item| match item {
+                        Item::Flight(flown) => flown.copies.as_slice(),
+                        Item::Signal(..) => &[],
+                    })
+                    .cloned()
+                    .collect();
                 line.in_hand_copied = taken
                     .iter()
                     .flat_map(|item| match item {
@@ -890,6 +959,7 @@ fn land(host: &Host, mut items: Vec<Item>) {
         line.landings = line.landings.wrapping_add(1);
         line.in_hand.clear();
         line.in_hand_through.clear();
+        line.in_hand_copies.clear();
         line.in_hand_copied.clear();
         let mut written = Vec::new();
         let mut lists = 0;
@@ -1029,6 +1099,7 @@ mod tests {
                         lists: 1,
                         values: Vec::new(),
                         through: Vec::new(),
+                        copies: Vec::new(),
                         copied: Vec::new(),
                     })
                 } else {
@@ -1168,12 +1239,15 @@ mod tests {
     fn the_copy_flights_write_through() {
         let writers = Writers::of(
             vec![(0x1000, 0x5000)],
-            vec![
-                (7, (0x1000, 0x2000)),
-                (7, (0x1800, 0x3000)),
-                (9, (0x4000, 0x5000)),
-                (7, (0x4800, 0x4900)),
-            ],
+            (
+                vec![
+                    (7, (0x1000, 0x2000)),
+                    (7, (0x1800, 0x3000)),
+                    (9, (0x4000, 0x5000)),
+                    (7, (0x4800, 0x4900)),
+                ],
+                Vec::new(),
+            ),
             [(0x2FFC, 0x3000), (0x6000, 0x6008)].into_iter(),
         );
         assert!(writers.touches(0x2000, 0x2100));
