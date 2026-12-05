@@ -49,6 +49,10 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Since the last counts line: the bytes exact copies over the spans took.
 static EXACT_TAKEN: AtomicU64 = AtomicU64::new(0);
 
+/// Since the last counts line: the title copies of submissions that wrote a
+/// texture an earlier list of the same submission reads.
+static AFTER_READS: AtomicU64 = AtomicU64::new(0);
+
 /// Since the last counts line, microseconds of the submitting thread: the
 /// nothing-new filter under one hold, the submission's question to the
 /// write log, and the guard batch.
@@ -91,8 +95,11 @@ fn per_frame(count: u64, frames: u64) -> f64 {
     count as f64 / frames.max(1) as f64
 }
 
-/// Tells, for a meter second of `frames` frames, beside preparing's
-/// parts, what the refreshes did a frame when there were any: the flushes,
+/// Tells, for a meter second of `frames` frames, the title copies a frame
+/// that wrote a texture an earlier list of their submission reads, which
+/// its lead-in reads only after every step, where the spec reads each at
+/// its place among them; and beside preparing's parts, what the refreshes
+/// did a frame when there were any: the flushes,
 /// the spans they brought up, those whose copies knew nothing was new,
 /// those spread over the helpers, the parts of long takes, and of takes of
 /// changes only the megabytes compared, found unchanged and taken, with
@@ -106,6 +113,10 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 /// pages they planned.
 pub fn tell_counts(frames: u64) {
     tell_questions(frames);
+    let after = AFTER_READS.swap(0, Ordering::Relaxed);
+    if frames > 0 {
+        tracing::info!(target: "host", copies = format_args!("{:.2}", per_frame(after, frames)), "title copies a frame writing a texture an earlier list of their submission reads, which its lead-in reads only after them");
+    }
     let [flushes, spans, known, spread] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
@@ -435,7 +446,12 @@ pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u
     let mut pending = Pending::default();
     let mut done = (0, 0);
     let mut spent = [Duration::ZERO; costs::PARTS];
-    for step in lists.iter().flat_map(|list| list.steps()) {
+    let read = textures_read(lists);
+    let steps = lists
+        .iter()
+        .enumerate()
+        .flat_map(|(index, list)| list.steps().iter().map(move |step| (index, step)));
+    for (index, step) in steps {
         let started = Instant::now();
         let part = match step {
             Step::Refresh { copy, from, to } => {
@@ -443,6 +459,9 @@ pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u
                 Part::Refresh
             }
             Step::Copy { to, from, length } => {
+                if writes_earlier_read(&read, index, *to, *length) {
+                    AFTER_READS.fetch_add(1, Ordering::Relaxed);
+                }
                 done.0 += pending.bring_up();
                 spent[Part::Refresh as usize] += started.elapsed();
                 let copying = Instant::now();
@@ -453,6 +472,9 @@ pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u
                 continue;
             }
             Step::Placed(placed) => {
+                if writes_earlier_read(&read, index, placed.to, placed.length) {
+                    AFTER_READS.fetch_add(1, Ordering::Relaxed);
+                }
                 done.0 += pending.bring_up();
                 spent[Part::Refresh as usize] += started.elapsed();
                 let copying = Instant::now();
@@ -483,9 +505,50 @@ pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u
     done
 }
 
+/// The title memory each of `lists` reads textures from, by list: the span
+/// of every texture it uploads.
+fn textures_read(lists: &[&HostList]) -> Vec<Vec<(u64, u64)>> {
+    lists
+        .iter()
+        .map(|list| {
+            list.uploads()
+                .iter()
+                .filter_map(|upload| {
+                    let bytes = crate::resource::formats::layout(&upload.description)?.size;
+                    Some((upload.address, upload.address.checked_add(bytes)?))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Whether a title copy of `length` bytes into `to`, made by the list at
+/// `index` of a submission whose lists read textures from `read`, writes a
+/// texture a list before it reads.
+fn writes_earlier_read(read: &[Vec<(u64, u64)>], index: usize, to: u64, length: u64) -> bool {
+    let end = to.saturating_add(length);
+    read.get(..index)
+        .unwrap_or(&[])
+        .iter()
+        .flatten()
+        .any(|&(start, stop)| start < end && to < stop)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{per_frame, spreading};
+    use super::{per_frame, spreading, writes_earlier_read};
+
+    /// A copy writes a texture an earlier list reads only where its bytes
+    /// meet that texture's and the list reading it comes first.
+    #[test]
+    fn copies_meet_textures_read_before() {
+        let read = vec![vec![(0x1000, 0x2000)], Vec::new(), vec![(0x8000, 0x9000)]];
+        assert!(writes_earlier_read(&read, 1, 0x1800, 0x10));
+        assert!(writes_earlier_read(&read, 2, 0x0F00, 0x101));
+        assert!(!writes_earlier_read(&read, 0, 0x1800, 0x10));
+        assert!(!writes_earlier_read(&read, 2, 0x2000, 0x100));
+        assert!(!writes_earlier_read(&read, 1, 0x8800, 0x10));
+    }
 
     /// The counts line's figures with values of our own: a count over a
     /// meter second's frames, and over one frame where none came.
