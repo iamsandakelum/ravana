@@ -96,15 +96,15 @@ pub fn shut_down() {
 }
 
 /// Tells, over `frames` frames, the upscalings DLSS recorded, those of them
-/// with the card over its budget, those it failed to record and scaled
-/// plainly, and those left to the game's own; nothing while DLSS does not
-/// run and none were left.
+/// with the scene jittered and with the card over its budget, those it
+/// failed to record and scaled plainly, and those left to the game's own;
+/// nothing while DLSS does not run and none were left.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of upscalings a few seconds long are exact in a float"
 )]
 pub fn line(frames: u64) {
-    let [taken, failed, scaled, over_budget] = record::counts_since();
+    let [taken, failed, scaled, over_budget, jittered] = record::counts_since();
     let left = fidelityfx::left_since();
     if started().is_err() && left == 0 {
         return;
@@ -113,6 +113,7 @@ pub fn line(frames: u64) {
     tracing::info!(
         target: "d3d12",
         by_dlss = format_args!("{:.2}", per(taken)),
+        jittered = format_args!("{:.2}", per(jittered)),
         over_budget = format_args!("{:.2}", per(over_budget)),
         failed = format_args!("{:.2}", per(failed)),
         scaled = format_args!("{:.2}", per(scaled)),
