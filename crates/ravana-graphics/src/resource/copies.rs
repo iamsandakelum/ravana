@@ -1971,11 +1971,16 @@ pub fn carried_spans() -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// Records into `list` the upload `staged` into `copy`: the copy moved
-/// from its tracked state to copy-dest, which it is then, every
-/// subresource copied from the staging buffer, which the list holds, and
-/// what the copy holds noted.
+/// Records into `list` the upload `staged` into `copy`: a first upload of a
+/// copy cut from a block of the card's memory after the aliasing barrier
+/// its piece takes, as the reference records one; the copy moved from its
+/// tracked state to copy-dest, which it is then, every subresource copied
+/// from the staging buffer, which the list holds, and what the copy holds
+/// noted.
 pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
+    if copy.taken.load(Ordering::Acquire) == 0 && super::pool::in_card_block(copy.texture()) {
+        super::pool::begin_use(list.list(), copy.texture());
+    }
     let real = copy.swap_state(COPY_DEST);
     if real != COPY_DEST {
         transition(list.list(), copy.texture(), real, COPY_DEST);

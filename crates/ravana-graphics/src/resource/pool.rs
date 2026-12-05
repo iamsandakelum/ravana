@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -29,8 +30,10 @@ use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_HEAP_DESC,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES,
-    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_ALIASING_BARRIER,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES,
+    ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -454,6 +457,35 @@ pub fn pooled(texture: &ID3D12Resource) -> bool {
 /// the pieces textures hold and of those resting before reuse.
 pub fn card_figures() -> (usize, u64, u64, u64) {
     lock(&CARD).figures()
+}
+
+/// Whether `texture` was cut from a block of the card's memory: placed in
+/// a heap of the card's own, not the PC's, and not an allocation of its
+/// own, on which the host refuses an aliasing barrier.
+pub fn in_card_block(texture: &ID3D12Resource) -> bool {
+    let mut properties = D3D12_HEAP_PROPERTIES::default();
+    pooled(texture)
+        && unsafe { texture.GetHeapProperties(Some(&raw mut properties), None) }
+            .is_ok_and(|()| properties.Type == D3D12_HEAP_TYPE_DEFAULT)
+}
+
+/// Records into `list` the aliasing barrier `texture`, cut from a block of
+/// the card's memory, takes before its first upload, as its piece may have
+/// held another texture before: that one is done with.
+pub fn begin_use(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: ManuallyDrop::new(None),
+                pResourceAfter: ManuallyDrop::new(Some(texture.clone())),
+            }),
+        },
+    };
+    unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+    let made = ManuallyDrop::into_inner(unsafe { barrier.Anonymous.Aliasing });
+    drop(ManuallyDrop::into_inner(made.pResourceAfter));
 }
 
 /// Whether copies are cut from blocks.
