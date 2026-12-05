@@ -11,8 +11,8 @@ use windows::core::Interface;
 use std::time::Duration;
 
 use super::{
-    Budget, forget_heap, frame_bytes, frame_cap, hold_back, nulled, refused, slot_made, span_left,
-    state_of, table_slot,
+    Budget, caught_up, forget_heap, frame_bytes, frame_cap, hold_back, nulled, refused, slot_made,
+    span_left, state_of, table_slot,
 };
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
@@ -197,4 +197,33 @@ fn frame_passes_share_their_time_and_bytes() {
     };
     assert_eq!(frame_bytes(early, 100 * mib), 164 * mib);
     assert_eq!(frame_bytes(whole, 100 * mib), 192 * mib);
+}
+
+/// A pass catches up with its switch on, 1,024 or more slots due, room
+/// for copies and the PC not short of memory: three times its time and
+/// bytes; not with fewer due, for a bake, without room, while short, or
+/// with the switch off.
+#[test]
+fn passes_catch_up_on_long_backlogs() {
+    let budget = Budget {
+        milliseconds: 16,
+        bytes: 192 << 20,
+        bake: false,
+        frame: true,
+    };
+    let caught = caught_up(budget, (true, false), 1_024, (false, true));
+    assert_eq!(caught.0.milliseconds, 48);
+    assert_eq!(caught.0.bytes, 576 << 20);
+    assert!(caught.1);
+    for (on, short, due, baking, room) in [
+        (true, false, 1_023, false, true),
+        (true, false, 4_096, true, true),
+        (true, false, 4_096, false, false),
+        (true, true, 4_096, false, true),
+        (false, false, 4_096, false, true),
+    ] {
+        let (kept, catching_up) = caught_up(budget, (on, short), due, (baking, room));
+        assert_eq!(kept, budget);
+        assert!(!catching_up);
+    }
 }

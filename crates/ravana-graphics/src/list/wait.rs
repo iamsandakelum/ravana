@@ -3,16 +3,14 @@
 //! that meets it, and runs on. A wait is met at address 0, at memory that
 //! cannot be read, or when the value there compares with the reference
 //! as asked (a 32-bit wait compares the low halves); an unknown
-//! comparison counts as met. With `RAVANA_WAIT_ASK=1`, memory that is not
-//! committed meets it too, asked of Windows first.
+//! comparison counts as met. With `RAVANA_WAIT_ASK=1`, memory the game
+//! has not mapped meets it too: none that book views show, nor any that
+//! Windows has readable.
 
 use ravana_core::switches::{Flag, Rule};
 
-/// Whether memory that is not committed meets a wait.
+/// Whether memory the game has not mapped meets a wait.
 static WAIT_ASK: Flag = Flag::new("RAVANA_WAIT_ASK", Rule::OnlyIfOne);
-
-/// `MEM_COMMIT`, a region's state.
-const COMMITTED: u32 = 0x1000;
 
 /// A wait for a value in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,9 +92,7 @@ impl ValueWait {
         if address == 0 {
             return true;
         }
-        if WAIT_ASK.on()
-            && ravana_sys::vm::query(address).is_ok_and(|region| region.state != COMMITTED)
-        {
+        if WAIT_ASK.on() && !ravana_watch::hooks::mapped(address, if self.wide { 8 } else { 4 }) {
             return true;
         }
         let value = if self.wide {
