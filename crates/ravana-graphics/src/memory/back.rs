@@ -40,6 +40,17 @@ const FETCH_STEP: u64 = 16 << 20;
 /// hold, spec 01 3.18.
 const SNAPSHOTS_KEPT: usize = 512 << 20;
 
+/// Whether the snapshots of what copies without a card side hold under
+/// their declared ranges are taken, and compared once the lists have run,
+/// on the helper threads in pieces of about [`WIDE_PIECE`] bytes:
+/// `RAVANA_WIDE_BACK`, on unless 0. One thread took and compared them range
+/// by range, bound by one core's memory speed, where the ranges left with
+/// the processor are many and small.
+static WIDE_BACK: Flag = Flag::new("RAVANA_WIDE_BACK", Rule::OnUnlessZero);
+
+/// The bytes of one piece of wide snapshot or compare work.
+const WIDE_PIECE: usize = 1 << 20;
+
 /// Snapshot buffers given back, for the next snapshots.
 static SNAPSHOTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -508,21 +519,7 @@ pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
         .into_iter()
         .partition(|(copy, _, _)| copy.card().is_some());
     let snapping = Instant::now();
-    let mut lone: Vec<Ranges> = Vec::new();
-    for (copy, from, to) in alone {
-        match lone.iter_mut().find(|(known, _)| Arc::ptr_eq(known, &copy)) {
-            Some((_, ranges)) => ranges.push((from, to)),
-            None => lone.push((copy, vec![(from, to)])),
-        }
-    }
-    for (copy, ranges) in lone {
-        for (from, to) in pieces::join_ranges(&ranges) {
-            let mut held = snapshot_buffer(usize::try_from(to - from).unwrap_or(0));
-            copy.hold_into(from, to, &mut held);
-            SNAPSHOTTED.fetch_add(to - from, Ordering::Relaxed);
-            plan.snapshots.push((Arc::clone(&copy), from, held));
-        }
-    }
+    plan.snapshots = snapshots_of(alone);
     costs::add_part(Part::Snapshots, snapping.elapsed());
     for (copy, from, to) in sided {
         match plan
@@ -735,9 +732,17 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
     }
     FETCHED.fetch_add(pieces_flagged, Ordering::Relaxed);
     fetch_and_merge(host, &cut, flying.then_some(behind));
-    for (copy, from, before) in held {
-        merge_snapshot(&copy, from, &before, flying);
-        give_back_snapshot(before);
+    if WIDE_BACK.on() {
+        let changed = changed_wide(&held);
+        for ((copy, from, before), pieces) in held.into_iter().zip(changed) {
+            merge_pieces(&copy, from, &before, &pieces, flying);
+            give_back_snapshot(before);
+        }
+    } else {
+        for (copy, from, before) in held {
+            merge_snapshot(&copy, from, &before, flying);
+            give_back_snapshot(before);
+        }
     }
     for declared in &done {
         for (copy, ranges) in declared {
@@ -833,6 +838,164 @@ fn merge_snapshot(copy: &Copy, from: u64, before: &[u8], flying: bool) {
     costs::add(Cost::CopyBack, Duration::ZERO, merged);
 }
 
+/// The snapshots of the ranges `alone` declares of copies without a card
+/// side, one for each joined range of a copy, its offset and the bytes its
+/// PC side holds there now; with `RAVANA_WIDE_BACK` taken on the helper
+/// threads together, each counted as snapshotted.
+fn snapshots_of(alone: Vec<Declared>) -> Vec<(Arc<Copy>, u64, Vec<u8>)> {
+    let mut lone: Vec<Ranges> = Vec::new();
+    for (copy, from, to) in alone {
+        match lone.iter_mut().find(|(known, _)| Arc::ptr_eq(known, &copy)) {
+            Some((_, ranges)) => ranges.push((from, to)),
+            None => lone.push((copy, vec![(from, to)])),
+        }
+    }
+    let mut snapshots: Vec<(Arc<Copy>, u64, Vec<u8>)> = Vec::new();
+    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut wide: Vec<(usize, usize)> = Vec::new();
+    for (copy, ranges) in lone {
+        for (from, to) in pieces::join_ranges(&ranges) {
+            let bytes = usize::try_from(to - from).unwrap_or(0);
+            let mut held = snapshot_buffer(bytes);
+            match copy.pc_at(from).filter(|_| WIDE_BACK.on()) {
+                Some(source) => {
+                    held.clear();
+                    held.reserve(bytes);
+                    moves.push((source, held.as_mut_ptr().expose_provenance(), bytes));
+                    wide.push((snapshots.len(), bytes));
+                }
+                None => copy.hold_into(from, to, &mut held),
+            }
+            SNAPSHOTTED.fetch_add(to - from, Ordering::Relaxed);
+            snapshots.push((Arc::clone(&copy), from, held));
+        }
+    }
+    move_wide(moves);
+    for (at, bytes) in wide {
+        if let Some((_, _, held)) = snapshots.get_mut(at) {
+            unsafe { held.set_len(bytes) };
+        }
+    }
+    snapshots
+}
+
+/// Copies each of `moves`, a source address, a destination address and
+/// bytes, on the helper threads, in jobs of about [`WIDE_PIECE`] bytes:
+/// long moves cut, short ones together; returns once all are done.
+fn move_wide(moves: Vec<(usize, usize, usize)>) {
+    let mut jobs: Vec<super::wide::Job> = Vec::new();
+    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+    let mut grouped = 0;
+    for (source, target, bytes) in moves {
+        let mut at = 0;
+        while at < bytes {
+            let take = (WIDE_PIECE - grouped).min(bytes - at);
+            group.push((source + at, target + at, take));
+            at += take;
+            grouped += take;
+            if grouped >= WIDE_PIECE {
+                jobs.push(move_job(std::mem::take(&mut group)));
+                grouped = 0;
+            }
+        }
+    }
+    if !group.is_empty() {
+        jobs.push(move_job(group));
+    }
+    super::wide::run(jobs);
+}
+
+/// A job copying each of `moves`, a source address, a destination address
+/// and bytes.
+fn move_job(moves: Vec<(usize, usize, usize)>) -> super::wide::Job {
+    Box::new(move || {
+        for (source, target, bytes) in moves {
+            let from = std::ptr::with_exposed_provenance::<u8>(source);
+            let into = std::ptr::with_exposed_provenance_mut::<u8>(target);
+            unsafe { into.copy_from_nonoverlapping(from, bytes) };
+        }
+    })
+}
+
+/// The pieces of `range` of a copy at `start` of `length` bytes, as
+/// offsets `(low, high)`, each cut to the range.
+fn pieces_of_range(start: u64, length: u64, (from, to): (u64, u64)) -> Vec<(u64, u64)> {
+    if from >= to {
+        return Vec::new();
+    }
+    let (first, last) = pieces::holding(start, from, to);
+    (first..=last)
+        .filter_map(|piece| {
+            let (low, high) = pieces::span(start, length, piece);
+            let (low, high) = (low.max(from), high.min(to));
+            (low < high).then_some((low, high))
+        })
+        .collect()
+}
+
+/// For each snapshot of `held`, a copy, the offset it starts at and the
+/// bytes it kept, the pieces whose bytes the copy changed since, compared
+/// on the helper threads in jobs of about [`WIDE_PIECE`] bytes, each
+/// counted as compared; none for a copy without a PC mapping.
+fn changed_wide(held: &[(Arc<Copy>, u64, Vec<u8>)]) -> Vec<Vec<(u64, u64)>> {
+    let mut found: Vec<Vec<(u64, u64)>> = vec![Vec::new(); held.len()];
+    let mut work: Vec<(usize, u64, u64, usize, usize)> = Vec::new();
+    for (index, (copy, from, before)) in held.iter().enumerate() {
+        let (start, length) = copy.range();
+        let to = from + before.len() as u64;
+        for (low, high) in pieces_of_range(start, length, (*from, to)) {
+            let (Some(now), Ok(offset)) = (copy.pc_at(low), usize::try_from(low - from)) else {
+                continue;
+            };
+            let then = before.as_ptr().expose_provenance() + offset;
+            COMPARED.fetch_add(high - low, Ordering::Relaxed);
+            work.push((index, low, high, now, then));
+        }
+    }
+    let flags: Arc<Vec<AtomicBool>> =
+        Arc::new(work.iter().map(|_| AtomicBool::new(false)).collect());
+    let shared = Arc::new(work);
+    let chunk = (WIDE_PIECE / usize::try_from(pieces::PIECE).unwrap_or(WIDE_PIECE)).max(1);
+    {
+        let (shared, flags) = (Arc::clone(&shared), Arc::clone(&flags));
+        super::wide::in_chunks(shared.len(), chunk, move |range| {
+            for at in range {
+                let (_, low, high, now, then) = shared[at];
+                let bytes = usize::try_from(high - low).unwrap_or(0);
+                let now = std::ptr::with_exposed_provenance::<u8>(now);
+                let then = std::ptr::with_exposed_provenance::<u8>(then);
+                let now = unsafe { std::slice::from_raw_parts(now, bytes) };
+                let then = unsafe { std::slice::from_raw_parts(then, bytes) };
+                if now != then {
+                    flags[at].store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    for (at, &(index, low, high, _, _)) in shared.iter().enumerate() {
+        if flags[at].load(Ordering::Relaxed) {
+            found[index].push((low, high));
+        }
+    }
+    found
+}
+
+/// Merges into title memory the `pieces` of the range of `copy` from offset
+/// `from` that `before` held, those the copy changed since, as
+/// [`merge_snapshot`] merges each piece it finds changed, counted as
+/// copied back by their bytes, the copy left as it is when `flying`.
+fn merge_pieces(copy: &Copy, from: u64, before: &[u8], pieces: &[(u64, u64)], flying: bool) {
+    let mut merged = 0;
+    for &(low, high) in pieces {
+        let range =
+            usize::try_from(low - from).unwrap_or(0)..usize::try_from(high - from).unwrap_or(0);
+        merged += high - low;
+        copy.merge_snapshot(low, &before[range], flying);
+    }
+    MERGED.fetch_add(merged, Ordering::Relaxed);
+    costs::add(Cost::CopyBack, Duration::ZERO, merged);
+}
+
 /// Brings the `flagged` parts of pieces, (copy, from, to) offsets, down
 /// from their card sides and merges each into its copy and title memory,
 /// by spec 01 3.13's rules for a fetch behind send `flying` when flights
@@ -906,3 +1069,6 @@ fn hold_landed(flagged: &[(Arc<Copy>, u64, u64)], landings: &mut ravana_watch::m
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
