@@ -1919,6 +1919,110 @@ fn a_batch_of_flights_fetches_once() {
     unregister(start, object);
 }
 
+/// Sends a flight over `copy` from title address `start` with flights on
+/// for this thread: its list declares the 64 KiB piece at `offset`
+/// written and copies 16 bytes of `byte` to `place` inside it; landed,
+/// the fetches made for it.
+fn fly_one(
+    host: &crate::host::Host,
+    copy: &std::sync::Arc<crate::memory::copy::Copy>,
+    start: u64,
+    (offset, place): (u64, u64),
+    byte: u8,
+) -> u64 {
+    use crate::list::flights;
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use crate::memory::factory::{Kind, make};
+    let Some(card) = copy.card() else {
+        panic!("no card side");
+    };
+    let before = crate::memory::back::fetches();
+    let mut list = HostList::fresh(host).unwrap();
+    list.declare_written(copy, start + offset, 64 << 10);
+    let Some(upload) = make(host, Kind::Upload, 16) else {
+        panic!("no upload buffer");
+    };
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { at.write_bytes(byte, 16) };
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&card.card.resource, offset + place, &upload.resource, 0, 16);
+    }
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    flights::drain();
+    drop(upload);
+    crate::memory::back::fetches() - before
+}
+
+/// On the card, spec 03 3.8's compare modes with flights on for this
+/// thread: a flight writing 16 bytes of a piece is landed with one fetch;
+/// a second writing the same bytes again finds the piece as the first's
+/// compare stored it and fetches nothing. Without storing, a flight
+/// writing other bytes is fetched, and the next one writing them again is
+/// fetched too, its compare finding the hash from before both; the title's
+/// memory holds the last bytes and the title's own beside them.
+#[test]
+fn flown_compares_store_their_hashes() {
+    use crate::list::flights;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 2_usize << 20;
+    let title = vec![0x5A_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_007D_usize;
+    register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    if copy.card().is_none() {
+        unregister(start, object);
+        return;
+    }
+    flights::force(true);
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    let piece = (1_u64 << 20, 300_u64);
+    crate::memory::back::force_compare_stores(Some(true));
+    let stored = [
+        fly_one(host, &copy, start, piece, 0x3C),
+        fly_one(host, &copy, start, piece, 0x3C),
+    ];
+    crate::memory::back::force_compare_stores(Some(false));
+    let flagged = [
+        fly_one(host, &copy, start, piece, 0x4D),
+        fly_one(host, &copy, start, piece, 0x4D),
+    ];
+    crate::memory::back::force_compare_stores(None);
+    flights::force(false);
+    assert_eq!(
+        stored,
+        [1, 0],
+        "storing: the second flight found its piece unchanged"
+    );
+    assert_eq!(
+        flagged,
+        [1, 1],
+        "flagging alone: the second flight's piece was fetched again"
+    );
+    let place = usize::try_from(piece.0 + piece.1).unwrap_or(0);
+    assert_eq!(title[place..place + 16], [0x4D; 16]);
+    assert_eq!((title[place - 1], title[place + 16]), (0x5A, 0x5A));
+    unregister(start, object);
+}
+
 /// On the card, spec 03 case 34 with values of our own and flights on for
 /// this thread: a queue's signal of a fence while a flight is held on the
 /// card behind another fence leaves the fence at its value until the
