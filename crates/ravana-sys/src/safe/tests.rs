@@ -13,6 +13,9 @@ const READ_ONLY: u32 = 0x02;
 /// `PAGE_READWRITE`.
 const READ_WRITE: u32 = 0x04;
 
+/// `PAGE_GUARD`.
+const GUARD: u32 = 0x100;
+
 /// `MEM_RELEASE`.
 const RELEASE: u32 = 0x8000;
 
@@ -104,6 +107,30 @@ fn copies_over_guarded_pages_fail_safely() {
     assert!(!read(reserved + 0x100, &mut out));
     assert!(!read(0x10, &mut out));
     unsafe { vm::free(reserved, 0, RELEASE) }.unwrap();
+}
+
+/// A copy that reaches a guard page, as a read of a thread's stack does,
+/// fails without ending the process and leaves the page guarded however
+/// often it is touched, from or to; the page before it reads as ever, and
+/// once its owner takes the guard off the page reads too, unchanged.
+#[test]
+fn guard_pages_fail_copies_and_stay_guarded() {
+    assert!(install());
+    let pages = Pages::new(3);
+    pages.fill(0, &[3; 64]);
+    pages.fill(PAGE, &[5; 64]);
+    unsafe { vm::protect(pages.base + PAGE, PAGE, READ_WRITE | GUARD) }.unwrap();
+    let guarded = || vm::query(pages.base + PAGE).unwrap().protect & GUARD != 0;
+    let mut out = vec![0_u8; 3 * PAGE];
+    for _ in 0..3 {
+        assert!(!read(pages.base, &mut out));
+        assert!(guarded());
+    }
+    assert!(!write(pages.base + PAGE + 8, &[1; 8]));
+    assert!(guarded());
+    assert_eq!(pages.bytes(0, 64), vec![3; 64]);
+    unsafe { vm::protect(pages.base + PAGE, PAGE, READ_WRITE) }.unwrap();
+    assert_eq!(pages.bytes(PAGE, 64), vec![5; 64]);
 }
 
 /// Only the routines' own instructions are theirs.

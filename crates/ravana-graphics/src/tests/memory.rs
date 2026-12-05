@@ -414,6 +414,46 @@ fn title_copies_go_through_the_safe_path() {
     assert_eq!(bytes[200..216], (200..216).collect::<Vec<u8>>()[..]);
 }
 
+/// Spec 01 3.28: reading title memory never faults, even over the top of
+/// a thread's stack, which Windows places among the title's memory where a
+/// window may hold it. The page reserved only and the guard page read as
+/// zeros, the committed pages whole, and the guard page keeps its guard
+/// after every read, so the stack can still grow.
+#[test]
+fn title_reads_pass_over_stack_guard_pages() {
+    use crate::memory::copy::read_title;
+    use ravana_sys::vm::{self, Placement};
+    const PAGE: usize = 0x1000;
+    const GUARD: u32 = 0x100;
+    ravana_watch::fault::install();
+    let base = vm::allocate(None, 4 * PAGE, 0x2000, 0x04, Placement::ANYWHERE).unwrap();
+    vm::allocate(
+        Some(base + PAGE),
+        PAGE,
+        0x1000,
+        0x04 | GUARD,
+        Placement::ANYWHERE,
+    )
+    .unwrap();
+    vm::allocate(
+        Some(base + 2 * PAGE),
+        2 * PAGE,
+        0x1000,
+        0x04,
+        Placement::ANYWHERE,
+    )
+    .unwrap();
+    assert!(ravana_sys::safe::write(base + 2 * PAGE, &[7; 2 * PAGE]));
+    for _ in 0..2 {
+        let mut out = vec![9_u8; 4 * PAGE];
+        read_title(base, &mut out);
+        assert!(out[..2 * PAGE].iter().all(|&byte| byte == 0));
+        assert!(out[2 * PAGE..].iter().all(|&byte| byte == 7));
+        assert_ne!(vm::query(base + PAGE).unwrap().protect & GUARD, 0);
+    }
+    unsafe { vm::free(base, 0, 0x8000) }.unwrap();
+}
+
 /// Spec 01 3.18's idle time for windows by the PC's free memory, with
 /// figures of our own: five minutes with 16 GiB free, ten seconds with 8,
 /// five with 3, two with 1.
@@ -460,6 +500,32 @@ fn idle_windows_go() {
     assert!(has_window(address));
     drop(again);
     sweep_windows(later, 1_000, 1_000);
+    drop(memory);
+}
+
+/// On the card, spec 01 3.18 at the clock's start: a window last asked
+/// for at the clock's first millisecond has not stood idle ten seconds
+/// while the clock reads less, so a sweep then lets it stay, and one at
+/// ten seconds lets it go.
+#[test]
+fn windows_stay_while_the_clock_is_young() {
+    use crate::memory::table::{find, has_window, sweep_windows};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let memory = vec![0_u8; 64 << 10];
+    let address = u64::try_from(memory.as_ptr().expose_provenance()).unwrap() + 16;
+    let window = find(host, address, 64).unwrap();
+    window.touch(0, 0);
+    drop(window);
+    assert_eq!(sweep_windows(9_999, 1_000, 10_000), (0, 0));
+    assert!(has_window(address));
+    let (count, _) = sweep_windows(10_000, 1_000, 10_000);
+    assert!(count >= 1);
+    assert!(!has_window(address));
     drop(memory);
 }
 

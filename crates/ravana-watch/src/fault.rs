@@ -1,5 +1,6 @@
 //! The one fault handler, first in the process's chain. It sends faults in
-//! Ravana's fault-tolerant routines to their failure exits, lets the
+//! Ravana's fault-tolerant routines to their failure exits, the alarm of a
+//! guard page they touch among them, with the guard put back, lets the
 //! platform make views kept in its books real, opens guarded blocks the
 //! game writes to (without the guard lock where it can), and waits for a
 //! mapping change to end where the game touched memory that went away
@@ -63,12 +64,15 @@ pub fn came_back() -> u64 {
     CAME_BACK.load(Ordering::Relaxed)
 }
 
-/// The handler.
+/// The handler. An exception in one of the fault-tolerant routines that is
+/// no access violation or in-page error, as when a copy over a window of
+/// title memory reads a thread's stack and sets off its guard page, fails
+/// the routine; anywhere else it goes on to the next handler.
 fn handle(fault: &mut Fault<'_>) -> Verdict {
-    if !fault.is_memory() {
-        return Verdict::Pass;
-    }
     let ours = ravana_sys::safe::routine_at(fault.instruction()).is_some();
+    if !fault.is_memory() {
+        return fail_or_pass(fault, ours);
+    }
     let Some(address) = fault.address() else {
         return fail_or_pass(fault, ours);
     };
@@ -219,3 +223,6 @@ fn comes_back(address: usize, write: bool) -> bool {
     }
     back
 }
+
+#[cfg(test)]
+mod tests;

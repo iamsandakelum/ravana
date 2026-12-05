@@ -6,7 +6,9 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use windows::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR};
+use windows::Win32::Foundation::{
+    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_GUARD_PAGE, EXCEPTION_IN_PAGE_ERROR,
+};
 use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD,
     GetXStateFeaturesMask, LocateXStateFeature, RemoveVectoredExceptionHandler,
@@ -99,6 +101,14 @@ impl Fault<'_> {
         self.record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
     }
 
+    /// Whether the exception is a guard page's alarm: the first touch of a
+    /// page with `PAGE_GUARD`, which takes the guard off the page. A
+    /// thread's stack grows by the guard below it, so another thread that
+    /// reads a stack can set one off.
+    pub(crate) fn is_guard_page(&self) -> bool {
+        self.record.ExceptionCode == EXCEPTION_GUARD_PAGE
+    }
+
     /// How memory was touched, for an access violation or an in-page error.
     pub fn access(&self) -> Option<Access> {
         if !self.is_memory() || self.record.NumberParameters < 2 {
@@ -111,9 +121,10 @@ impl Fault<'_> {
         })
     }
 
-    /// The address touched, for an access violation or an in-page error.
+    /// The address touched, for an access violation, an in-page error or a
+    /// guard page's alarm.
     pub fn address(&self) -> Option<usize> {
-        (self.is_memory() && self.record.NumberParameters >= 2)
+        ((self.is_memory() || self.is_guard_page()) && self.record.NumberParameters >= 2)
             .then_some(self.record.ExceptionInformation[1])
     }
 
