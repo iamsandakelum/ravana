@@ -667,7 +667,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_ACTIVATE_RAYS` | `0` | on | `0` leaves out the pass that activates the screen probes' rays, its dispatches dropped |
 | `RAVANA_WARM_LIBRARY` | `1` | off | A `ravana warm` process keeps the pipelines it builds in the pipeline library and saves it when it ends, so a start loads them from there. For the one process that fills the library |
 | `RAVANA_D3D12_BACKGROUND` | `0` | the driver's choice | `0` turns off the driver's background shader compiling, to measure frame times without it |
-| `RAVANA_ROOT_SRV_DIRECT` | any value | off | Binds the game's root shader-resource and unordered-access views as root views instead of tables of one view; reads past a buffer's end then no longer give zeros. For diagnosis |
+| `RAVANA_ROOT_SRV_DIRECT` | any value | off | Binds the game's root shader-resource and unordered-access views as root views instead of tables of one view; reads past a buffer's end then no longer give zeros, and a draw or dispatch whose view has no copy is dropped. For diagnosis |
 
 **Copies of the game's memory for the card**
 

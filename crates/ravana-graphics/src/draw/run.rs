@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
 use super::bake::{self, Ahead};
 use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
-use super::buffers::Copies;
+use super::buffers::{Copies, Held};
 use super::clamp::Records;
 use super::dispatch::{counts_threads, cut_groups, groups, mesh_groups};
 use super::heap_pass;
@@ -284,11 +284,16 @@ impl Copies for CardHeaps<'_> {
         self.list.find(self.host, address, length)
     }
 
-    fn locate(&mut self, address: u64) -> Option<(u64, u64)> {
+    fn locate(&mut self, address: u64) -> Option<Held> {
         let copy = table::find(self.host, address, 1)?;
         let gpu = copy.gpu_at(address)?;
         let (start, bytes) = copy.range();
-        Some((gpu, (start + bytes).checked_sub(address)?))
+        let buffer = copy.shader_buffer();
+        Some(Held {
+            gpu,
+            rest: (start + bytes).checked_sub(address)?,
+            room: (buffer.gpu + buffer.size).checked_sub(gpu)?,
+        })
     }
 
     fn fill(&mut self, address: u64, length: u64) -> Option<u64> {

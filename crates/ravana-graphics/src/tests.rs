@@ -25,6 +25,7 @@ mod pipeline;
 mod queue;
 mod removal;
 mod resource;
+mod root_views;
 mod rounds;
 mod samplers;
 mod standin;
