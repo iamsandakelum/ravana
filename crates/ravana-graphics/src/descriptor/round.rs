@@ -396,10 +396,27 @@ pub fn pieces(shape: Shape, runs: &[(u64, u64)], pages: u64) -> Vec<(u32, u32)> 
     pieces
 }
 
+/// Whether rounds read a piece's records where they lie, each once, the
+/// spec's `RAVANA_SYNC_IN_PLACE`: on unless 0. A copy of the piece first
+/// and a pass over the copy were each a pass over all of it while the
+/// submission waited for the round.
+static SYNC_IN_PLACE: Flag = Flag::new("RAVANA_SYNC_IN_PLACE", Rule::OnUnlessZero);
+
+/// The bytes of a view record a round reads in place.
+const RECORD_BYTES: u64 = 32;
+
 /// The keys of the records of slots `[first, last)` of `shape`, read from
-/// title memory; none where a page of them cannot be read.
+/// title memory: where they lie, each once, for records of 32 bytes with
+/// the switch on, those before a page that cannot be read kept; else from
+/// a copy of the piece, none where a page of it cannot be read.
 fn read_keys(shape: Shape, (first, last): (u32, u32)) -> Option<Vec<u64>> {
     let at = usize::try_from(shape.start + u64::from(first) * shape.step).ok()?;
+    if shape.step == RECORD_BYTES && SYNC_IN_PLACE.on() {
+        let mut keys = vec![0_u64; usize::try_from(last - first).ok()?];
+        let read = ravana_sys::safe::record_keys(at, VIEW_TAG, &mut keys);
+        keys.truncate(read);
+        return Some(keys);
+    }
     let length = usize::try_from(u64::from(last - first) * shape.step).ok()?;
     let mut bytes = vec![0_u8; length];
     ravana_sys::safe::read(at, &mut bytes).then(|| keys_of(shape, &bytes))
