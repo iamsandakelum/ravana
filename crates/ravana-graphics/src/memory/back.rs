@@ -213,6 +213,9 @@ pub struct Plan {
     /// The pair of results buffers the compare fills, held until its
     /// results are read after the lists.
     results: Option<(Buffer, Buffer)>,
+    /// The last send put on the queue before the lists, which a fetch after
+    /// them ran behind.
+    behind: u64,
 }
 
 impl Plan {
@@ -341,6 +344,7 @@ pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
     costs::add_part(Part::Rehash, rehashing.elapsed());
     let mut plan = Plan {
         ahead,
+        behind: super::card::sends(),
         ..Plan::default()
     };
     let (sided, alone): (Vec<_>, Vec<_>) = declared
@@ -473,7 +477,9 @@ pub fn queue_compare(host: &Host, plan: &mut Plan) {
 /// with what its copy holds now, only the pieces that differ merged and
 /// counted as copied back, the snapshot kept for the next; the results of
 /// the compare queued after them read, the pieces whose hashes changed
-/// fetched and merged; and the copies done with their ranges.
+/// fetched and merged; and the copies done with their ranges. With
+/// flights on the merges follow spec 01 3.13, and every fetch still to be
+/// merged is then known to have come after the plan's last send.
 pub fn after(host: &Host, plan: Plan) {
     let Plan {
         declared,
@@ -482,29 +488,41 @@ pub fn after(host: &Host, plan: Plan) {
         passes,
         words,
         results,
+        behind,
     } = plan;
+    let flying = crate::list::flights::on().then_some(behind);
     for list in ahead {
         list.recycle();
     }
     for (copy, from, before) in snapshots {
-        merge_snapshot(&copy, from, &before);
+        merge_snapshot(&copy, from, &before, flying.is_some());
         give_back_snapshot(before);
     }
     if let Some((card_results, back)) = results {
         if !passes.is_empty() {
-            compared(host, &passes, words, &back);
+            compared(host, &passes, words, &back, flying);
         }
         keep_results_pair((card_results, back));
     }
     for (copy, ranges) in &declared {
         copy.done(ranges);
     }
+    if flying.is_some() {
+        super::card::landed_behind(behind);
+    }
 }
 
 /// Reads what the compare queued after the lists left in `back` for
 /// `passes`, `words` result words, and fetches and merges the pieces whose
-/// hashes changed.
-fn compared(host: &Host, passes: &[(Arc<Copy>, (u64, u64), u64)], words: u64, back: &Buffer) {
+/// hashes changed, by spec 01 3.13's rules for a fetch behind send
+/// `flying` when flights are on.
+fn compared(
+    host: &Host,
+    passes: &[(Arc<Copy>, (u64, u64), u64)],
+    words: u64,
+    back: &Buffer,
+    flying: Option<u64>,
+) {
     let flags = std::ptr::with_exposed_provenance::<u32>(back.cpu);
     let mut flagged: Vec<(Arc<Copy>, u64)> = Vec::new();
     for (copy, (first, count), word) in passes {
@@ -518,15 +536,15 @@ fn compared(host: &Host, passes: &[(Arc<Copy>, (u64, u64), u64)], words: u64, ba
     }
     CARD_PIECES.fetch_add(words, Ordering::Relaxed);
     FETCHED.fetch_add(flagged.len() as u64, Ordering::Relaxed);
-    fetch_and_merge(host, &flagged);
+    fetch_and_merge(host, &flagged, flying);
 }
 
 /// Merges into title memory what shaders changed in the range of `copy`
 /// from offset `from` that `before` held before the lists: each piece of
 /// it compared whole with what the copy holds now and merged only where
-/// it differs, counted as copied back by those pieces' bytes; then the
-/// copy is done with the range.
-fn merge_snapshot(copy: &Copy, from: u64, before: &[u8]) {
+/// it differs, counted as copied back by those pieces' bytes, the copy
+/// left as it is when `flying`; then the copy is done with the range.
+fn merge_snapshot(copy: &Copy, from: u64, before: &[u8], flying: bool) {
     let (start, length) = copy.range();
     let to = from + before.len() as u64;
     if from >= to {
@@ -547,7 +565,7 @@ fn merge_snapshot(copy: &Copy, from: u64, before: &[u8]) {
             continue;
         }
         merged += high - low;
-        copy.merge_snapshot(low, &before[range]);
+        copy.merge_snapshot(low, &before[range], flying);
     }
     MERGED.fetch_add(merged, Ordering::Relaxed);
     costs::add(Cost::CopyBack, Duration::ZERO, merged);
@@ -555,8 +573,9 @@ fn merge_snapshot(copy: &Copy, from: u64, before: &[u8]) {
 }
 
 /// Brings the `flagged` pieces down from their card sides and merges each
-/// into its copy and title memory.
-fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)]) {
+/// into its copy and title memory, by spec 01 3.13's rules for a fetch
+/// behind send `flying` when flights are on.
+fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)], flying: Option<u64>) {
     if flagged.is_empty() {
         return;
     }
@@ -587,7 +606,7 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)]) {
             }
         }
     };
-    let aside = crate::list::flights::on() && super::fetch::run(host, record);
+    let aside = flying.is_some() && super::fetch::run(host, record);
     if !aside {
         run_on_card(host, |list| record(list.list()));
     }
@@ -597,6 +616,9 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)]) {
         let fetched = unsafe {
             std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(start), length)
         };
-        copy.merge(from, fetched);
+        match flying {
+            Some(behind) => copy.merge_in_flight(from, fetched, behind),
+            None => copy.merge(from, fetched),
+        }
     }
 }

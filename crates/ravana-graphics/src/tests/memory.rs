@@ -1091,6 +1091,128 @@ fn landings_are_not_sent_again() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
+/// On the card, spec 01 3.13 with values of our own: a landing in flight
+/// takes a byte the card changed for a shader write, but not where the PC
+/// side holds game bytes that have not gone up yet, nor those of a send
+/// after the one its fetch ran behind; it marks nothing to go back up.
+#[test]
+fn landings_in_flight_leave_out_bytes_not_sent() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 128 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1B_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0075_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if copy.card().is_some() {
+        crate::list::flights::force(true);
+        assert!(ravana_sys::safe::write(memory, &vec![3; size]));
+        let range = [(memory, memory + size)];
+        let refreshed = |copy: &crate::memory::copy::Copy| {
+            ravana_watch::ask::submission(&range);
+            let taken = copy.refresh(base, length);
+            ravana_watch::ask::end_standing();
+            taken
+        };
+        assert_eq!(refreshed(&copy), length);
+        let _ = copy.take_changes();
+        let title = |at: usize, count: usize| {
+            let mut out = vec![0_u8; count];
+            assert!(ravana_sys::safe::read(memory + at, &mut out));
+            out
+        };
+        assert!(ravana_sys::safe::write(memory + 71_632, &[5; 16]));
+        assert_eq!(refreshed(&copy), 4096);
+        let mut fetched = vec![3_u8; 8192];
+        fetched[100..116].fill(7);
+        let behind = crate::memory::card::sends();
+        copy.merge_in_flight(65_536, &fetched, behind);
+        assert_eq!(title(65_636, 16), [7; 16]);
+        assert_eq!(title(71_632, 16), [5; 16]);
+        assert_eq!(copy.held(65_636, 65_652), [7; 16]);
+        assert_eq!(copy.held(71_632, 71_648), [5; 16]);
+        let (_, list) = crate::memory::card::send(host);
+        assert!(host.run_now(&[]).is_ok());
+        if let Some(list) = list {
+            list.recycle();
+        }
+        assert_eq!(crate::memory::card::sends(), behind + 1);
+        assert!(ravana_sys::safe::write(memory + 65_700, &[8; 4]));
+        fetched[100..116].fill(9);
+        copy.merge_in_flight(65_536, &fetched, behind);
+        assert_eq!(title(65_636, 16), [9; 16]);
+        assert_eq!(title(65_700, 4), [8; 4]);
+        assert_eq!(title(71_632, 16), [5; 16]);
+        fetched[6096..6112].fill(5);
+        fetched[6000..6004].fill(6);
+        copy.merge_in_flight(65_536, &fetched, behind + 1);
+        assert_eq!(title(71_536, 4), [6; 4]);
+        assert_eq!(title(71_632, 16), [5; 16]);
+        assert_eq!(copy.take_changes(), []);
+        crate::list::flights::force(false);
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// Spec 01 3.13 for a copy with no card side, an exact copy, with values
+/// of our own: a landing in flight puts in title memory the bytes the copy
+/// changed while the title kept the snapshot's, keeps the title's own new
+/// bytes between them, and leaves the copy as it is; a waited landing has
+/// the copy take the title's bytes too.
+#[test]
+fn landings_in_flight_leave_the_copy_alone() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut memory = vec![3_u8; 16 << 10];
+    let base = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0076_usize;
+    register(base, 16 << 10, object);
+    let Some(copy) = crate::memory::exact::get_or_make(host, base + 64, 256) else {
+        unregister(base, object);
+        return;
+    };
+    assert!(copy.card().is_none());
+    assert_ne!(copy.buffer().cpu, 0);
+    assert_eq!(copy.refresh(base + 64, 256), 256);
+    let shader = std::ptr::with_exposed_provenance_mut::<u8>(copy.buffer().cpu);
+    for flying in [true, false] {
+        let before = copy.held(0, 64);
+        unsafe { shader.wrapping_add(10).write_bytes(9, 10) };
+        unsafe { shader.wrapping_add(40).write_bytes(9, 4) };
+        memory[94..98].fill(5);
+        copy.merge_snapshot(0, &before, flying);
+        assert_eq!(memory[74..84], [9; 10]);
+        assert_eq!(memory[104..108], [9; 4]);
+        assert_eq!(memory[94..98], [5; 4]);
+        assert_eq!(copy.held(30, 34), if flying { [3; 4] } else { [5; 4] });
+        memory[64..128].fill(3);
+        unsafe { shader.write_bytes(3, 64) };
+    }
+    drop(copy);
+    unregister(base, object);
+    drop(memory);
+}
+
 /// On the card, spec 03 3.9 and 3.10 with flights on: a submission whose
 /// list writes into an exact copy goes to the card without a wait, a
 /// fence a queue signals after it goes behind it, and once the line has

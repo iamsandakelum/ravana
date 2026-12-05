@@ -731,10 +731,12 @@ impl Copy {
     /// snapshot before the lists was `before`, with title memory: within
     /// the first and last byte the copy changed, a byte the copy changed
     /// while title memory still holds the snapshot's is the copy's, every
-    /// other the title's; the copy takes them and the runs differing from
-    /// title memory are put there. Title memory that cannot be read is
-    /// left as it is.
-    pub fn merge_snapshot(&self, from: u64, before: &[u8]) {
+    /// other the title's; the runs differing from title memory are put
+    /// there, and the copy takes the merged bytes unless `flying`, spec 01
+    /// 3.13: a later flight's shaders may be writing it then, and a store
+    /// there, even of a byte just read, could undo their write. Title
+    /// memory that cannot be read is left as it is.
+    pub fn merge_snapshot(&self, from: u64, before: &[u8], flying: bool) {
         let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
             return;
         };
@@ -763,7 +765,66 @@ impl Copy {
             })
             .collect();
         let _ = put_runs(title_at, &merged, &title);
-        held[stretch].copy_from_slice(&merged);
+        if !flying {
+            held[stretch].copy_from_slice(&merged);
+        }
+    }
+
+    /// Merges `fetched`, the card side's bytes from offset `from`, into the
+    /// PC side and title memory while flights are on, spec 01 3.13: the
+    /// fetch ran behind send `behind`, so where the PC side holds bytes not
+    /// sent yet, or sent later, the card's older bytes are not taken for
+    /// shader writes and those runs are left out; elsewhere each byte the
+    /// card changed goes into the PC side and title memory, every other
+    /// byte of both left to the refresh. The PC side is read before the
+    /// runs left out are asked, as a refresh marks its runs before it
+    /// writes them. Nothing goes back up: the card holds these bytes or a
+    /// later flight's.
+    pub fn merge_in_flight(&self, from: u64, fetched: &[u8], behind: u64) {
+        let (Ok(offset), true, Some(card)) = (
+            usize::try_from(from),
+            self.buffer.cpu != 0,
+            self.card.as_ref(),
+        ) else {
+            return;
+        };
+        let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+        let held = unsafe { std::slice::from_raw_parts_mut(at, fetched.len()) };
+        let was = held.to_vec();
+        let changed = |index: &usize| fetched[*index] != was[*index];
+        let Some(first) = (0..fetched.len()).find(changed) else {
+            return;
+        };
+        let last = (0..fetched.len()).rev().find(changed).unwrap_or(first);
+        let stretch = first..last + 1;
+        let low = from + first as u64;
+        let mut taken: Vec<bool> = stretch.clone().map(|index| changed(&index)).collect();
+        for (left, right) in card.left_out(low, from + stretch.end as u64, behind) {
+            let (Ok(left), Ok(right)) = (usize::try_from(left - low), usize::try_from(right - low))
+            else {
+                continue;
+            };
+            taken[left..right].fill(false);
+        }
+        if !taken.contains(&true) {
+            return;
+        }
+        let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
+        let mut title = vec![0_u8; stretch.len()];
+        if ravana_sys::safe::read(title_at, &mut title) {
+            let merged: Vec<u8> = stretch
+                .clone()
+                .zip(&title)
+                .zip(&taken)
+                .map(|((index, &old), &card)| if card { fetched[index] } else { old })
+                .collect();
+            if put_runs(title_at, &merged, &title) {
+                self.note_landed(low, from + stretch.end as u64);
+            }
+        }
+        for (index, _) in stretch.zip(&taken).filter(|&(_, &card)| card) {
+            held[index] = fetched[index];
+        }
     }
 
     /// Merges `fetched`, the card side's bytes from offset `from`, into the
@@ -836,8 +897,16 @@ impl Copy {
     /// Takes the PC side's runs changed since its card side last sent,
     /// leaving the touched list; none without a card side.
     pub fn take_changes(&self) -> Vec<(u64, u64)> {
+        self.take_changes_sent(None)
+    }
+
+    /// Takes the PC side's runs changed since its card side last sent, as
+    /// [`Copy::take_changes`] does, logged under send `number` when given.
+    pub fn take_changes_sent(&self, number: Option<u64>) -> Vec<(u64, u64)> {
         self.touched.store(false, Ordering::Release);
-        self.card.as_ref().map_or_else(Vec::new, CardSide::take)
+        self.card
+            .as_ref()
+            .map_or_else(Vec::new, |card| card.take(number))
     }
 
     /// Notes a send to its card side: true the first time.
@@ -1018,8 +1087,8 @@ impl Copy {
                         ECHOES[0].fetch_add(next - at, Ordering::Relaxed);
                     } else {
                         ECHOES[1].fetch_add(next - at, Ordering::Relaxed);
-                        held[range.clone()].copy_from_slice(&read[range]);
                         card.changed(at - self.start, next - self.start);
+                        held[range.clone()].copy_from_slice(&read[range]);
                         marked = true;
                     }
                     at = next;
@@ -1071,9 +1140,9 @@ impl Copy {
                 TAKES[3].fetch_add(taken as u64, Ordering::Relaxed);
                 TAKES[4].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 for &(low, high) in &runs {
-                    held[low..high].copy_from_slice(&read[low..high]);
                     let first = at - self.start + low as u64;
                     card.changed(first, first + (high - low) as u64);
+                    held[low..high].copy_from_slice(&read[low..high]);
                     marked = true;
                 }
                 at = end;
@@ -1084,7 +1153,9 @@ impl Copy {
         }
     }
 
-    /// Takes title memory `[from, to)` into the copy.
+    /// Takes title memory `[from, to)` into the copy, marked for its card
+    /// side first, so a landing merging meanwhile leaves the bytes out,
+    /// spec 01 3.13.
     fn take(&self, from: u64, to: u64) {
         let (Ok(offset), Ok(bytes)) = (
             usize::try_from(from - self.start),
@@ -1095,14 +1166,14 @@ impl Copy {
         if self.buffer.cpu == 0 {
             return;
         }
+        if let Some(card) = &self.card {
+            card.changed(from - self.start, to - self.start);
+        }
         let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
         let out = unsafe { std::slice::from_raw_parts_mut(at, bytes) };
         read_title(usize::try_from(from).unwrap_or(0), out);
-        if let Some(card) = &self.card {
-            card.changed(from - self.start, to - self.start);
-            if !self.touched.swap(true, Ordering::AcqRel) {
-                super::card::touch(self.myself.clone());
-            }
+        if self.card.is_some() && !self.touched.swap(true, Ordering::AcqRel) {
+            super::card::touch(self.myself.clone());
         }
     }
 
