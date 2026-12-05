@@ -461,13 +461,15 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 
 /// Puts a submission's `lists` on `host`'s queue and then the compare of
 /// `landing`, with the card clock's pair in front of the lists and behind the
-/// compare when `RAVANA_CARD_STAMPS` asks for it.
+/// compare when `RAVANA_CARD_STAMPS` asks for it, the card kept awake from
+/// then on.
 fn queue_stamped(host: &Host, lists: &mut Vec<Option<ID3D12CommandList>>, landing: &mut Landing) {
     let stamps = crate::output::card_clock::pair(host);
     if let Some([front, _]) = &stamps {
         lists.insert(0, Some(front.clone()));
     }
     host.queue_lists(lists);
+    crate::output::keepalive::submitted();
     landing.queue_compare(host);
     if let Some([_, back]) = stamps {
         host.queue_lists(&[Some(back)]);
