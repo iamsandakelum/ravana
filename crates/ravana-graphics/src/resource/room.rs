@@ -571,7 +571,7 @@ pub fn room_at(used: u64, budget: u64, percent: Option<i64>) -> bool {
 /// as copies there take the very memory it lacks and a PC short of it
 /// stops making its buffers resident; no until a sweep has read them.
 pub fn pc_has_room() -> bool {
-    PC.line() > 0 && PC.has_room() && !short()
+    PC.line() > 0 && PC.has_room() && !short() && !super::pool::pc_capped()
 }
 
 /// Whether `used` bytes of a shared `budget` leave the PC's memory room

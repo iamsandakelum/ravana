@@ -1,6 +1,6 @@
 //! The pool's free ranges and kept blocks, with values of its own.
 
-use super::{PC_KEPT, Ranges, SPARE, SPARE_KEPT, kept_for};
+use super::{PC_KEPT, Ranges, SPARE, SPARE_KEPT, kept_for, pc_grows};
 
 /// Ranges are cut at their alignment where least is left over, an exact
 /// fit first, counted, and join their neighbours again as they come back,
@@ -34,6 +34,17 @@ fn the_tightest_range_is_taken() {
     assert_eq!(ranges.take(100, 4), Some(500));
     ranges.give(500, 100);
     assert_eq!(ranges.take(120, 4), Some(500));
+}
+
+/// The PC's pool makes blocks up to 64, a GiB, and none while the PC is
+/// short of memory or upload buffers are refused.
+#[test]
+fn pc_blocks_stop_at_a_gib() {
+    assert!(pc_grows(0, false, false));
+    assert!(pc_grows(63, false, false));
+    assert!(!pc_grows(64, false, false));
+    assert!(!pc_grows(10, true, false));
+    assert!(!pc_grows(10, false, true));
 }
 
 /// The card keeps 64 empty blocks while it uses under 85 % of its budget,

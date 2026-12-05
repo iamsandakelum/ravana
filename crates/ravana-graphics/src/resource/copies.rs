@@ -1372,6 +1372,7 @@ fn make_texture(
         };
         created.and_then(|()| made.ok_or_else(windows::core::Error::empty))
     };
+    let in_pc = in_pc && !super::pool::pc_capped();
     let (texture, in_pc) = match in_pc.then(|| committed(true)) {
         Some(Ok(texture)) => (texture, true),
         tried => match committed(false) {
