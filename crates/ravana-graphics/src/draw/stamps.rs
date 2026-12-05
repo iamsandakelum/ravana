@@ -5,9 +5,11 @@
 //! frame into slots only tables read; a draw reading such a slot brings
 //! its texture up to date itself, so the slot leaves the pick backlog,
 //! and a write of it within 240 frames of a table's read waits 8 frames
-//! there. `RAVANA_TABLED_TEXTURES=1` keeps tabled slots queued;
-//! `RAVANA_TABLED_REREAD=1` takes a slot out again when a table reads it
-//! a second time in a frame.
+//! there. `RAVANA_TABLED_TEXTURES=1` keeps tabled slots queued. A slot a
+//! table reads again in a frame is taken out again, as the title writes
+//! tables' slots while it records and a slot written after the frame's
+//! first read is made by the draws that read it, not by the pass 8 frames
+//! later; `RAVANA_TABLED_REREAD=0` takes it out at the first read only.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -19,9 +21,9 @@ use super::backlog::{Backlog, Batch, Shadow};
 /// Keeps slots tables read in the backlog: `RAVANA_TABLED_TEXTURES=1`.
 static TABLED_TEXTURES: Flag = Flag::new("RAVANA_TABLED_TEXTURES", Rule::OnlyIfOne);
 
-/// Takes a slot read again in a frame out again:
-/// `RAVANA_TABLED_REREAD=1`.
-static TABLED_REREAD: Flag = Flag::new("RAVANA_TABLED_REREAD", Rule::OnlyIfOne);
+/// Takes a slot read again in a frame out again: `RAVANA_TABLED_REREAD`,
+/// on unless 0.
+static TABLED_REREAD: Flag = Flag::new("RAVANA_TABLED_REREAD", Rule::OnUnlessZero);
 
 /// The bit of a stamp that says a table read the slot in its frame.
 pub const READ: u32 = 0x8000_0000;
