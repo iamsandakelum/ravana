@@ -105,6 +105,10 @@ const MOST_REFUSED: (usize, usize) = (1024, 256);
 /// The bytes asked for between two looks at the card's room.
 const ROOM_EVERY: u64 = 32 << 20;
 
+/// The due slots a pass takes between two askings whether the PC's free
+/// commit still admits it.
+const ADMIT_EVERY: usize = 6;
+
 /// When the last texture pass ran, in milliseconds since the first.
 static LAST_PASS: AtomicU64 = AtomicU64::new(0);
 
@@ -651,6 +655,10 @@ pub unsafe fn texture_pass(
     };
     let frame = crate::frames_begun();
     let baking = budget.bake || BAKING.load(Ordering::Relaxed);
+    if !crate::resource::room::admit_texture_pass(baking) {
+        return Served::default();
+    }
+    let most_bytes = crate::resource::room::prefetch_limit(budget.bytes);
     let hold = hold_back(since_last_pass());
     let mut room = room_for_copies();
     if !room && NO_ROOM.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -671,8 +679,14 @@ pub unsafe fn texture_pass(
     } else {
         (false, MOST_REFUSED.1)
     };
-    for slot in &due {
-        if served.bytes >= budget.bytes || Instant::now() >= deadline || refusals >= most_refused {
+    for (taken, slot) in due.iter().enumerate() {
+        let admitted =
+            !taken.is_multiple_of(ADMIT_EVERY) || crate::resource::room::admit_texture_pass(baking);
+        if !admitted
+            || served.bytes >= most_bytes
+            || Instant::now() >= deadline
+            || refusals >= most_refused
+        {
             served.complete = false;
             break;
         }

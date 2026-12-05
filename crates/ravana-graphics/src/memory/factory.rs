@@ -165,6 +165,9 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
         (created, _) => {
             crate::failure::if_lost(|| format!("making a PC buffer of {size} bytes"));
             let error = created.err().map_or(0, |error| error.code().0);
+            if kind == Kind::Upload && error == windows::Win32::Foundation::E_OUTOFMEMORY.0 {
+                crate::resource::room::upload_memory_refused();
+            }
             tracing::warn!(target: "d3d12", ?kind, size, error = format_args!("{error:#010x}"), "a PC buffer could not be made");
             return None;
         }
