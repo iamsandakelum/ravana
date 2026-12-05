@@ -32,6 +32,13 @@ const MISMATCHED: &str = "a join of mismatched values";
 /// Why a lane mask read as a number is missing.
 pub(super) const MASK_AS_DATA: &str = "a lane mask read as data";
 
+/// What an SCC join takes, with the last resort's bounded regions, where
+/// lanes may come by an edge their console wave did not take, though no
+/// edge bringing an SCC saying some lane of a mask is set leaves a branch
+/// each lane takes its own way: each lane's SCC as its own way brings it.
+pub(super) const PARTED_SCC: &str =
+    "an SCC of some lane of a mask joined where the console wave may have come another way";
+
 impl Attempt<'_> {
     /// Gives a round counter to every loop header: a reached block that a
     /// reached block at or after it in reverse postorder goes to.
@@ -290,9 +297,11 @@ impl Attempt<'_> {
 
     /// Makes the SCCs saying some lane of a mask is set that the read SCC
     /// joins of a compute program take where every lane comes in by its
-    /// wave's own way ([`Attempt::whole_join`]), each in the block that wrote
-    /// it, so the lane booleans they need are made before any register join
-    /// is filled; why one cannot be made is kept for its edge to report.
+    /// wave's own way ([`Attempt::whole_join`]), or with bounded regions
+    /// where no way in that brings one leaves a branch each lane takes its
+    /// own way, each in the block that wrote it, so the lane booleans they
+    /// need are made before any register join is filled; why one cannot be
+    /// made is kept for its edge to report.
     fn some_lanes_first(&mut self) {
         if self.kind != Kind::Compute {
             return;
@@ -303,7 +312,7 @@ impl Attempt<'_> {
             let phi = &ir.blocks[join.block].phis[join.index];
             if !join.bit
                 || !read.contains(&phi.value)
-                || !self.whole_join(join.block, &phi.arguments)
+                || !self.joins_some_lanes(join.block, &phi.arguments)
             {
                 continue;
             }
@@ -436,7 +445,10 @@ impl Attempt<'_> {
     /// a missing argument no program reads as a number as 0; into a join
     /// not read anything else as 0 or false; into a read SCC join of a
     /// compute program an SCC saying some lane of a mask is set as
-    /// [`Attempt::some_lanes_first`] made it.
+    /// [`Attempt::some_lanes_first`] made it; and in the last resort, into a
+    /// read join of the dwords of a compute program in waves of 32 whose
+    /// host lanes are the console's, a lane mask's dword as its ballot word,
+    /// made where the mask was written.
     ///
     /// # Errors
     ///
@@ -465,6 +477,9 @@ impl Attempt<'_> {
         }
         let compute = self.kind == Kind::Compute;
         if unmade && !shape.bit && compute && self.followed_mask(value) {
+            if self.modes.last_resort && self.console_lanes && !self.ir.wave64 {
+                return self.ballot_of(value);
+            }
             return Err(MASK_AS_DATA);
         }
         if shape.bit && compute && self.lanes.some_lane.contains_key(&value) {
@@ -485,9 +500,11 @@ impl Attempt<'_> {
     /// Whether the SCC join of block `block`, whose arguments by edge are
     /// `arguments`, takes an SCC saying some lane of a mask is set where a
     /// lane may come by an edge its console wave did not take, or carry the
-    /// SCC of another round: unless [`Attempt::whole_join`] holds. If so,
-    /// every block coming into the join goes in the needs list, for the
-    /// driver to take the branches around them by the whole wave.
+    /// SCC of another round: unless [`Attempt::whole_join`] holds, or, with
+    /// bounded regions, no edge bringing such an SCC leaves a branch each
+    /// lane takes its own way, named inexact. If so, every block coming
+    /// into the join goes in the needs list, for the driver to take the
+    /// branches around them by the whole wave.
     fn parted_join(&mut self, block: usize, arguments: &[Value]) -> bool {
         let sources = self.sources(block);
         let some_lane = sources
@@ -496,8 +513,35 @@ impl Attempt<'_> {
         if !some_lane || self.whole_join(block, arguments) {
             return false;
         }
+        if self.modes.bounded && !self.some_lane_parted(block, arguments) {
+            self.out.inexact.insert(PARTED_SCC);
+            return false;
+        }
         self.needs.extend(sources.iter().map(|&(_, from)| from));
         true
+    }
+
+    /// Whether the SCC join of block `block`, whose arguments by edge are
+    /// `arguments`, takes the SCCs saying some lane of a mask is set that
+    /// its edges bring: where [`Attempt::whole_join`] holds, or with bounded
+    /// regions where no edge bringing one leaves a branch each lane takes
+    /// its own way.
+    fn joins_some_lanes(&self, block: usize, arguments: &[Value]) -> bool {
+        self.whole_join(block, arguments)
+            || (self.modes.bounded && !self.some_lane_parted(block, arguments))
+    }
+
+    /// Whether an edge into the SCC join of block `block`, whose arguments
+    /// by edge are `arguments`, that brings an SCC saying some lane of a
+    /// mask is set leaves a block ending in a branch each lane takes its own
+    /// way; so too where a block leaves by an address in registers.
+    fn some_lane_parted(&self, block: usize, arguments: &[Value]) -> bool {
+        let Some(regions) = self.lane_regions() else {
+            return true;
+        };
+        self.sources(block).into_iter().any(|(edge, from)| {
+            self.lanes.some_lane.contains_key(&arguments[edge]) && regions.branches_at(from)
+        })
     }
 
     /// Whether every lane of the console wave comes into the SCC join of

@@ -1102,7 +1102,7 @@ unsafe fn read_resource(
     if unordered.is_some() {
         if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
             copy.mark_written();
-            let written = copy.twin().map_or_else(|| Arc::clone(&copy), Arc::clone);
+            let written = copies::written_side(&copy, description.as_ref());
             list.want(&written, UNORDERED_ACCESS);
         }
         return;
@@ -1636,10 +1636,7 @@ fn texture_view(
         .or(taken)
         .or_else(|| levels::latest(resource))?;
     let (copy, kept) = if unordered {
-        (
-            found.twin().map_or_else(|| Arc::clone(&found), Arc::clone),
-            found,
-        )
+        (copies::written_side(&found, description.as_ref()), found)
     } else {
         let shown = levels::shown(resource, &found);
         let interim = current.is_none_or(|current| !Arc::ptr_eq(&current, &shown));
@@ -1658,6 +1655,11 @@ fn texture_view(
     let asked = description.map_or(0, |words| words[0]);
     let asked = if asked == 0 {
         title.map_or(0, |title| title.format)
+    } else {
+        asked
+    };
+    let asked = if unordered && copy.depth_of().is_some() {
+        copies::twin_view_format(copy.format(), asked)
     } else {
         asked
     };

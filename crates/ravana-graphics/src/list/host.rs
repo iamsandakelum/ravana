@@ -26,7 +26,9 @@ use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::memory;
 use crate::queue::values::{self, Written};
-use crate::resource::copies::{DEPTH_BEHIND, PcTexture, TWIN_BEHIND, Upload, transition};
+use crate::resource::copies::{
+    DEPTH_BEHIND, PcTexture, TWIN_BEHIND, Upload, plane_copies, transition,
+};
 
 /// The most lists the pool keeps.
 const MOST_KEPT: usize = 512;
@@ -34,14 +36,32 @@ const MOST_KEPT: usize = 512;
 /// The depth-write state.
 const DEPTH_WRITE: u32 = 0x10;
 
+/// The depth-read state.
+const DEPTH_READ: u32 = 0x20;
+
 /// The unordered-access state.
 const UNORDERED_ACCESS: u32 = 0x8;
+
+/// The state of a copy pixel programs read.
+const PIXEL_SHADER_RESOURCE: u32 = 0x80;
 
 /// The copy-dest state.
 const COPY_DEST: u32 = 0x400;
 
 /// The copy-source state.
 const COPY_SOURCE: u32 = 0x800;
+
+/// The resolve-dest state.
+const RESOLVE_DEST: u32 = 0x1000;
+
+/// The states that write a depth copy's depth side, spec 03 3.6: a depth
+/// target, written or only tested, as every one bound counts as written,
+/// and a copy's or a resolve's destination.
+const DEPTH_WRITES: u32 = DEPTH_WRITE | DEPTH_READ | COPY_DEST | RESOLVE_DEST;
+
+/// The states that write a twin: unordered access and a copy's
+/// destination.
+const TWIN_WRITES: u32 = UNORDERED_ACCESS | COPY_DEST;
 
 /// The epochs given out: renewed whenever something a draw's bring-up
 /// depends on changes.
@@ -181,6 +201,31 @@ pub struct HostList {
     pooled: Vec<memory::factory::Buffer>,
     /// Scratch slots of its tables made afresh that show a stand-in.
     standing: Vec<Standing>,
+    /// What it does with each depth copy with twins it uses.
+    twins: Vec<TwinUse>,
+}
+
+/// What a list does with a depth copy that has twins, spec 03 3.6 and
+/// spec 07 3.6. Lists are recorded on many threads and run in the order
+/// they are submitted, so no list knows which side the lists before it
+/// leave behind: it notes the sides it takes as it finds them, and its
+/// lead-in brings such a side up to date at submission when it is behind
+/// then. From its first use of a side on, the list knows.
+#[derive(Debug)]
+struct TwinUse {
+    /// The depth copy.
+    depth: Arc<PcTexture>,
+    /// The sides, the depth side and the twins, the list takes as it
+    /// finds them.
+    needs: [bool; 2],
+    /// Whether each side lacks what the other was written last, where the
+    /// list has got to; none while the list has not used it.
+    behind: [Option<bool>; 2],
+    /// The call being bound writes a twin.
+    writing: bool,
+    /// A 24-bit depth plane's twin holds what the plane lacks although
+    /// the list gave the stencil back since: the pass waits for its close.
+    late: bool,
 }
 
 /// A scratch slot of a table a list made afresh that shows a stand-in:
@@ -255,6 +300,7 @@ impl HostList {
             kept: Vec::new(),
             pooled: Vec::new(),
             standing: Vec::new(),
+            twins: Vec::new(),
         })
     }
 
@@ -314,46 +360,194 @@ impl HostList {
     /// dropped as spec 03 3.6 drops them: its first use notes the state
     /// the list takes it in, which the lead-in list brings it to at
     /// submission, and records nothing; a later one records the move from
-    /// the state the list left it in, when that differs.
+    /// the state the list left it in, when that differs. A copy wanted to
+    /// be written in a frame kept with its textures is noted for that.
     pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        crate::output::capture::targets::note(copy, wanted, self.number);
         let wanted = copy.legal(wanted);
         self.keep_in_step(copy, wanted);
         self.want_plain(copy, wanted);
     }
 
-    /// Keeps a depth copy and its colour twin in step as this list uses a
-    /// side of them, spec 03 3.6 and spec 07 3.6 at their plainest: a side
-    /// the other side wrote since is first copied into from it, whole, as
-    /// recorded now; writing the depth side, as a target or a copy's
-    /// destination, leaves the twin behind, and writing the twin, through
-    /// unordered views or as a copy's destination, leaves the depth side
-    /// behind.
+    /// Keeps a depth copy and its twins in step as this list uses a side
+    /// of them, spec 03 3.6 and spec 07 3.6: the side used, the depth side
+    /// or a twin, is first given what the other side was written with
+    /// since, recorded now, when this list wrote it, as
+    /// [`HostList::bring`] says, and left to the list's lead-in when the
+    /// list takes it as it finds it. Writing the depth side, as a target,
+    /// even one only tested, or a copy's or resolve's destination, leaves
+    /// the twins behind; writing a twin, through unordered views or as a
+    /// copy's destination, leaves the depth side behind once the call is
+    /// bound, [`HostList::twins_written`]. A 24-bit depth plane's twin,
+    /// which no copy moves, is drawn into the plane at the list's close.
     fn keep_in_step(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
-        if let Some(twin) = copy.twin() {
-            if copy.behind() & DEPTH_BEHIND != 0 {
-                copy.clear_behind(DEPTH_BEHIND);
-                self.sync(twin, copy);
-            }
-            if wanted & (DEPTH_WRITE | COPY_DEST) != 0 {
-                copy.mark_behind(TWIN_BEHIND);
-            }
+        let (depth, side, write) = if copy.twin().is_some() {
+            (Arc::clone(copy), 0, wanted & DEPTH_WRITES != 0)
         } else if let Some(depth) = copy.depth_of() {
-            if depth.behind() & TWIN_BEHIND != 0 {
-                depth.clear_behind(TWIN_BEHIND);
-                self.sync(&depth, copy);
-            }
-            if wanted & (UNORDERED_ACCESS | COPY_DEST) != 0 {
-                depth.mark_behind(DEPTH_BEHIND);
-            }
+            (depth, 1, wanted & TWIN_WRITES != 0)
+        } else {
+            return;
+        };
+        let Some(used) = self.twin_use(&depth) else {
+            return;
+        };
+        let found = used.behind[side];
+        if found.is_none() {
+            used.needs[side] = true;
+        }
+        let behind = found.unwrap_or(false);
+        used.behind[side] = Some(false);
+        match (write, side) {
+            (true, 0) => used.behind[1] = Some(true),
+            (true, _) => used.writing = true,
+            _ => {}
+        }
+        if behind
+            && self.bring(&depth, side == 1)
+            && let Some(used) = self.twin_use(&depth)
+        {
+            used.late = true;
         }
     }
 
-    /// Records a whole copy of `from` into `to` on this list, the two
-    /// moved to copy-source and copy-dest.
-    fn sync(&mut self, from: &Arc<PcTexture>, to: &Arc<PcTexture>) {
-        self.want_plain(from, COPY_SOURCE);
-        self.want_plain(to, COPY_DEST);
-        unsafe { self.list.CopyResource(to.texture(), from.texture()) };
+    /// This list's note of the depth copy `depth`, made at its first use.
+    fn twin_use(&mut self, depth: &Arc<PcTexture>) -> Option<&mut TwinUse> {
+        if !self
+            .twins
+            .iter()
+            .any(|used| Arc::ptr_eq(&used.depth, depth))
+        {
+            self.twins.push(TwinUse {
+                depth: Arc::clone(depth),
+                needs: [false; 2],
+                behind: [None; 2],
+                writing: false,
+                late: false,
+            });
+        }
+        self.twins
+            .iter_mut()
+            .find(|used| Arc::ptr_eq(&used.depth, depth))
+    }
+
+    /// The call just bound writes the twins it named for writing, spec 03
+    /// 3.6: they now hold what their depth copies lack. Noted once the
+    /// whole call is bound, so that a call reading the depth side and
+    /// writing a twin copies nothing between its own views.
+    pub fn twins_written(&mut self) {
+        for used in self.twins.iter_mut().filter(|used| used.writing) {
+            used.writing = false;
+            used.behind[0] = Some(true);
+        }
+    }
+
+    /// At this list's submission, in submission order, spec 03 3.6: the
+    /// sides its lead-in brings up to date, as the depth copy and whether
+    /// the twins are brought up rather than the depth side, each a side
+    /// the list takes as it finds it that the lists submitted before left
+    /// behind; each depth copy's sides are then known to be as this list
+    /// leaves them.
+    pub fn twins_at_submission(&self) -> Vec<(Arc<PcTexture>, bool)> {
+        let mut brought = Vec::new();
+        for used in &self.twins {
+            let known = used.depth.behind();
+            let mut behind = [known & DEPTH_BEHIND != 0, known & TWIN_BEHIND != 0];
+            for (side, needed) in used.needs.into_iter().enumerate() {
+                if needed && behind[side] {
+                    brought.push((Arc::clone(&used.depth), side == 1));
+                    behind = [false; 2];
+                }
+            }
+            let mut left = 0;
+            if used.behind[0].unwrap_or(behind[0]) {
+                left |= DEPTH_BEHIND;
+            }
+            if used.behind[1].unwrap_or(behind[1]) {
+                left |= TWIN_BEHIND;
+            }
+            used.depth.set_behind(left);
+        }
+        brought
+    }
+
+    /// Records on this lead-in list, at a list's submission, the copy of
+    /// one side of the depth copy `depth` into the other as
+    /// [`HostList::bring`] does, the twins given the depth side's texels
+    /// when `into_twins`: each texture moved from the state the lists
+    /// submitted before leave it in to its copy state, which it is then
+    /// known to be in.
+    pub fn bring_twins(&mut self, depth: &Arc<PcTexture>, into_twins: bool) {
+        let (from, to) = sides(depth, into_twins);
+        let moves = from
+            .iter()
+            .map(|texture| (texture, COPY_SOURCE))
+            .chain(to.iter().map(|texture| (texture, COPY_DEST)));
+        for (texture, state) in moves {
+            let known = texture.swap_state(state);
+            if known != state {
+                transition(&self.list, texture.texture(), known, state);
+            }
+        }
+        record_copies(&self.list, depth, into_twins);
+        self.worked = true;
+    }
+
+    /// Records now the copy of one side of the depth copy `depth` into the
+    /// other, the twins given the depth side's texels when `into_twins`,
+    /// else the depth side the twins': a colour twin copied whole; a
+    /// stencil plane and its twin through the copy's buffer, and a 32-bit
+    /// float depth plane and its twin a level and slice at a time, each
+    /// moved to its copy state first. Whether a 24-bit depth plane, which
+    /// no copy reaches, is left for the pass to draw from its twin.
+    fn bring(&mut self, depth: &Arc<PcTexture>, into_twins: bool) -> bool {
+        let (from, to) = sides(depth, into_twins);
+        for texture in &from {
+            self.want_plain(texture, COPY_SOURCE);
+        }
+        for texture in &to {
+            self.want_plain(texture, COPY_DEST);
+        }
+        record_copies(&self.list, depth, into_twins)
+    }
+
+    /// Records the pass that draws the depth plane of `depth` from its
+    /// twin, the copy in the depth-write state and the twin readable by
+    /// pixel programs, then back to unordered access.
+    fn draw_plane(&mut self, depth: &Arc<PcTexture>) {
+        let (Some(plane), Some(host)) = (depth.plane().cloned(), crate::host::made()) else {
+            return;
+        };
+        self.want_plain(depth, DEPTH_WRITE);
+        self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
+        super::twins::draw_plane(host.device(), &self.list, depth.texture(), plane.texture());
+        self.want_plain(&plane, UNORDERED_ACCESS);
+    }
+
+    /// Before the list closes, spec 03 3.6: each depth copy whose twins it
+    /// wrote last is given what they hold, a 24-bit depth plane by the
+    /// pass, which sets the list's heaps and pipeline and so waits for the
+    /// close, and is left readable by shaders.
+    fn planes_given_back(&mut self) {
+        let mut written = Vec::new();
+        for used in &mut self.twins {
+            let back = used.behind[0] == Some(true);
+            if back || used.late {
+                written.push((Arc::clone(&used.depth), back, used.late));
+                used.behind[0] = Some(false);
+                used.late = false;
+            }
+        }
+        for (depth, back, late) in written {
+            let pass = if back {
+                self.bring(&depth, false)
+            } else {
+                late
+            };
+            if pass {
+                self.draw_plane(&depth);
+            }
+            self.want_plain(&depth, depth.legal(0x40 | 0x80));
+        }
     }
 
     /// Moves `copy` to `wanted` as [`HostList::want`] says, its twin left
@@ -653,17 +847,7 @@ impl HostList {
     ///
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
-        let behind: Vec<(Arc<PcTexture>, Arc<PcTexture>)> = self
-            .states
-            .iter()
-            .filter_map(|noted| Some((Arc::clone(&noted.copy), noted.copy.depth_of()?)))
-            .filter(|(_, depth)| depth.behind() & DEPTH_BEHIND != 0)
-            .collect();
-        for (twin, depth) in behind {
-            depth.clear_behind(DEPTH_BEHIND);
-            self.sync(&twin, &depth);
-            self.want_plain(&depth, depth.legal(0x40 | 0x80));
-        }
+        self.planes_given_back();
         self.left_open = (0, 0);
         self.indirect.close(&self.list);
         self.open = false;
@@ -705,6 +889,7 @@ impl HostList {
         self.uploads.clear();
         self.kept.clear();
         self.standing.clear();
+        self.twins.clear();
         self.give_back_pooled();
         self.give_back_slots();
         self.worked = false;
@@ -765,6 +950,58 @@ impl HostList {
         if idle.len() < MOST_KEPT {
             idle.push(self);
         }
+    }
+}
+
+/// The textures a copy between the sides of the depth copy `depth` reads
+/// and writes, the twins written when `into_twins`: the depth copy, and
+/// its colour twin or its stencil plane's twin with its depth plane's twin
+/// where a copy moves that plane.
+fn sides(depth: &Arc<PcTexture>, into_twins: bool) -> (Vec<Arc<PcTexture>>, Vec<Arc<PcTexture>>) {
+    let mut twins: Vec<Arc<PcTexture>> = depth.twin().cloned().into_iter().collect();
+    if plane_copies(depth) {
+        twins.extend(depth.plane().cloned());
+    }
+    let own = vec![Arc::clone(depth)];
+    if into_twins {
+        (own, twins)
+    } else {
+        (twins, own)
+    }
+}
+
+/// Records on `list` the copies [`HostList::bring`] names between the
+/// sides of the depth copy `depth`, the textures in their copy states;
+/// whether a 24-bit depth plane given back is left for the pass.
+fn record_copies(
+    list: &ID3D12GraphicsCommandList,
+    depth: &Arc<PcTexture>,
+    into_twins: bool,
+) -> bool {
+    let Some(twin) = depth.twin() else {
+        return false;
+    };
+    let Some(through) = depth.through() else {
+        let (from, to) = if into_twins {
+            (depth.texture(), twin.texture())
+        } else {
+            (twin.texture(), depth.texture())
+        };
+        unsafe { list.CopyResource(to, from) };
+        return false;
+    };
+    let Some(host) = crate::host::made() else {
+        return false;
+    };
+    let stencil = (depth.texture(), twin.texture(), &through.resource);
+    super::twins::copy_stencil(host.device(), list, stencil, into_twins);
+    match depth.plane() {
+        Some(plane) if plane_copies(depth) => {
+            super::twins::copy_plane(list, (depth.texture(), plane.texture()), into_twins);
+            false
+        }
+        Some(_) => !into_twins,
+        None => false,
     }
 }
 

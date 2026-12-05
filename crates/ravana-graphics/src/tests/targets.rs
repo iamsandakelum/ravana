@@ -1050,7 +1050,6 @@ const fn wide_rows(format: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
 /// into it first, and the depth copy read back holds what was written.
 #[test]
 fn depth_twins_keep_in_step() {
-    use crate::resource::copies::DEPTH_BEHIND;
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1082,9 +1081,8 @@ fn depth_twins_keep_in_step() {
         wide_rows(41),
         true,
     );
-    assert_ne!(copy.behind() & DEPTH_BEHIND, 0);
+    list.twins_written();
     list.want(&copy, 0x800);
-    assert_eq!(copy.behind() & DEPTH_BEHIND, 0);
     let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
     copy_rows(
         &list,
@@ -1098,6 +1096,160 @@ fn depth_twins_keep_in_step() {
     let landed = unsafe { std::slice::from_raw_parts(read, words.len()) };
     assert_eq!(landed, &words[..]);
     drop((copy, twin));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
+    assert_eq!(unsafe { release(texture) }, 0);
+}
+
+/// The footprint of subresource `index` of `texture` on `host`'s device.
+fn footprint(
+    host: &crate::host::Host,
+    texture: &ID3D12Resource,
+    index: u32,
+) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+    let shape = unsafe { texture.GetDesc() };
+    let mut place = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    unsafe {
+        host.device().GetCopyableFootprints(
+            &raw const shape,
+            index,
+            1,
+            0,
+            Some(&raw mut place),
+            None,
+            None,
+            None,
+        );
+    }
+    place
+}
+
+/// Records on `list` the copy of subresource `index` of `texture` into
+/// `buffer` at `rows`.
+fn read_rows(
+    list: &HostList,
+    (texture, buffer): (&ID3D12Resource, &ID3D12Resource),
+    rows: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    index: u32,
+) {
+    let level = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(texture.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index,
+        },
+    };
+    let bytes = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(buffer.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: rows,
+        },
+    };
+    unsafe {
+        list.list()
+            .CopyTextureRegion(&raw const bytes, 0, 0, 0, &raw const level, None);
+    }
+    drop(ManuallyDrop::into_inner(level.pResource));
+    drop(ManuallyDrop::into_inner(bytes.pResource));
+}
+
+/// On the card, spec 07 3.6 for a depth format with a stencil plane: a
+/// 32-bit float depth texture with 8-bit stencil shaders also write gets
+/// an 8-bit twin of its stencil plane, a 32-bit float twin of its depth
+/// plane and a buffer between; what a list writes into both twins leaves
+/// the depth side behind, the list's next use of the depth side gives
+/// both back at once, the stencil twin through the buffer and the depth
+/// plane's twin by a copy, and the two planes read back hold what was
+/// written, bit for bit.
+#[test]
+fn depth_stencil_twins_keep_in_step() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let texture = resource(0x7748_0000_0000, 20, DEPTH_STENCIL | 0x4, 3);
+    let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.unwrap();
+    let stencil = copy.twin().cloned().unwrap();
+    let plane = copy.plane().cloned().unwrap();
+    assert!(copy.through().is_some());
+    assert_eq!((stencil.format(), plane.format()), (60, 39));
+    assert!(std::sync::Arc::ptr_eq(&plane.depth_of().unwrap(), &copy));
+    let depths: Vec<f32> = (0..64 * 32_u16)
+        .map(|index| f32::from(index % 1000) / 1000.0)
+        .collect();
+    let masks: Vec<u8> = (0..64 * 32_u32)
+        .map(|index| u8::try_from(index * 7 % 256).unwrap())
+        .collect();
+    let staging = make(host, Kind::Upload, 256 * 32 * 2).unwrap();
+    let depth_bytes: Vec<u8> = depths
+        .iter()
+        .flat_map(|depth| depth.to_le_bytes())
+        .collect();
+    let mut mask_rows = vec![0_u8; 256 * 32];
+    for (row, chunk) in masks.chunks(64).enumerate() {
+        mask_rows[row * 256..row * 256 + 64].copy_from_slice(chunk);
+    }
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(staging.cpu);
+    unsafe { std::ptr::copy_nonoverlapping(depth_bytes.as_ptr(), at, depth_bytes.len()) };
+    let masks_at = at.wrapping_add(256 * 32);
+    unsafe { std::ptr::copy_nonoverlapping(mask_rows.as_ptr(), masks_at, mask_rows.len()) };
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&plane, 0x400);
+    copy_rows(
+        &list,
+        (plane.texture(), &staging.resource),
+        wide_rows(41),
+        true,
+    );
+    list.want(&stencil, 0x400);
+    let mut stencil_rows = wide_rows(62);
+    stencil_rows.Offset = 256 * 32;
+    copy_rows(
+        &list,
+        (stencil.texture(), &staging.resource),
+        stencil_rows,
+        true,
+    );
+    list.twins_written();
+    list.want(&copy, 0x800);
+    list.hold(staging);
+    run_alone(host, list);
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&copy, 0x800);
+    let (depth_at, stencil_at) = (
+        footprint(host, copy.texture(), 0),
+        footprint(host, copy.texture(), 1),
+    );
+    let pitches = (
+        usize::try_from(depth_at.Footprint.RowPitch).unwrap(),
+        usize::try_from(stencil_at.Footprint.RowPitch).unwrap(),
+    );
+    let back = make(host, Kind::ReadBack, 2 << 20).unwrap();
+    let mut stencil_back = stencil_at;
+    stencil_back.Offset = 1 << 20;
+    read_rows(&list, (copy.texture(), &back.resource), depth_at, 0);
+    read_rows(&list, (copy.texture(), &back.resource), stencil_back, 1);
+    run_alone(host, list);
+    let read = |at: usize| unsafe {
+        std::ptr::with_exposed_provenance::<u8>(back.cpu + at).read_volatile()
+    };
+    for row in 0..32 {
+        for column in 0..64 {
+            let at = row * pitches.0 + column * 4;
+            let bits = u32::from_le_bytes([read(at), read(at + 1), read(at + 2), read(at + 3)]);
+            assert_eq!(
+                f32::from_bits(bits).to_bits(),
+                depths[row * 64 + column].to_bits(),
+                "depth at {column},{row}"
+            );
+            let mask = read((1 << 20) + row * pitches.1 + column);
+            assert_eq!(mask, masks[row * 64 + column], "stencil at {column},{row}");
+        }
+    }
+    drop((copy, stencil, plane));
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
     assert_eq!(unsafe { release(texture) }, 0);
 }

@@ -10,8 +10,12 @@
 //! mask is a number only to an instruction whose result means the same on
 //! any wave size: a count, the first lane, the count below a lane, or an
 //! equality; its dwords are the host wave's ballot's first two words. A
-//! mesh program reads one as its host wave's ballot only to ask whether a
-//! value is alike in the wave.
+//! mesh program reads one only to ask whether a value is alike in the
+//! wave: as its console wave's where every thread of the group runs the
+//! reading block alike and the mask was written there, the halves
+//! exchanging their words; elsewhere as its host wave's ballot, that form
+//! named inexact, as each half of a console wave of 64 answers for its own
+//! lanes and the paths the answers pick need not give a lane the same.
 //! Masks are read as numbers nowhere else.
 
 use super::attempt::Attempt;
@@ -41,6 +45,12 @@ pub(super) const DIVERGENT: &str = "a lane mask exchanged where not every lane r
 /// allocation idiom, is refused.
 pub(super) const HALF_WAVE: &str = "a lane mask read as data in a half-wave";
 
+/// What a mesh program's test of whether a value is alike in its console
+/// wave of 64 takes where the halves cannot meet (spec 11 3.6.6): its host
+/// wave's answer, the console wave's only where both halves give the same,
+/// so a half may take a path the console wave does not.
+pub(super) const MESH_ALIKE_TEST: &str = "a mesh program's test of whether a value is alike in the wave, each half of a console wave answering for its own lanes";
+
 /// Why a mask whose halves meet on their own to exchange it, written in a
 /// block lowered before, is refused: the meeting would start new blocks
 /// inside one already closed.
@@ -51,6 +61,9 @@ const AFTER_BLOCK: &str =
 /// start, as the allocation idiom does: a count, the first lane and the
 /// count below a lane.
 const LOCAL_READS: [&str; 3] = ["s_bcnt1_i32_", "s_ff1_i32_", "v_mbcnt_"];
+
+/// The lanes of a host wave that runs half of a console wave of 64.
+const HALF_LANES: u32 = 32;
 
 /// The low dword of EXEC.
 const EXEC_LOW: Register = Register::scalar(EXEC as u16);
@@ -122,8 +135,10 @@ pub(super) fn reads_mask_number(op: &Op, lanes: &LaneForm) -> bool {
 impl Attempt<'_> {
     /// The number the lane mask dword `value` holds: the ballot of its
     /// lane boolean, made once where the mask was written; in a vertex or
-    /// pixel program, or a mesh program's test of whether a value is alike
-    /// in the wave, the host wave's ballot's word for the dword.
+    /// pixel program the host wave's ballot's word for the dword; in a mesh
+    /// program's test of whether a value is alike in the wave, the console
+    /// wave's word where its halves meet ([`Attempt::mesh_ballot_meets`]),
+    /// else the host wave's, a console wave of 64's test named inexact.
     ///
     /// # Errors
     ///
@@ -138,6 +153,12 @@ impl Attempt<'_> {
             let mesh = self.native.stage == Stage::Ms && uniform_test(self.ir, &self.defs, op);
             if !host_wave_read(self.native.stage, op.machine.name()) && !mesh {
                 return Err(MASK_AS_DATA);
+            }
+            if mesh && self.mesh_ballot_meets(value) {
+                return self.mesh_console_ballot_of(value);
+            }
+            if mesh && self.ir.wave64 {
+                self.out.inexact.insert(MESH_ALIKE_TEST);
             }
             return self.host_ballot_of(value);
         }
@@ -243,6 +264,51 @@ impl Attempt<'_> {
             self.host_ballots.insert(low, words);
             words
         };
+        Ok(words[usize::from(high)])
+    }
+
+    /// Whether the halves of a mesh program's console wave of 64 meet to
+    /// exchange their words of the mask dword `value` read by the
+    /// instruction being lowered: each is a host wave of 32 lanes, they
+    /// have shared dwords to meet in, the mask was written in the reading
+    /// block, and every thread of the group runs that block alike.
+    fn mesh_ballot_meets(&self, value: Value) -> bool {
+        let low = self.lanes.highs.get(&value).copied().unwrap_or(value);
+        let here = matches!(self.defs.get(low.0 as usize), Some(&Def::Op { site, .. })
+            if site.block == self.site.block);
+        self.ir.wave64
+            && self.host.widest_wave == HALF_LANES
+            && self.mesh_pairs.is_some()
+            && here
+            && self.group_runs_alike(self.site.block)
+    }
+
+    /// The console wave's word for the mask dword `value` of a mesh program
+    /// whose halves meet, as [`Attempt::mesh_ballot_meets`] says: each host
+    /// wave's ballot word of the mask's lane boolean, exchanged at a meeting
+    /// of the two on their own, the lower half's the low dword and the
+    /// upper's the high, both made once where the mask was written.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a mask the lane form does not follow, one depending on its
+    /// own number, and returns why its lane boolean cannot be had.
+    fn mesh_console_ballot_of(&mut self, value: Value) -> Result<dxil::Value, &'static str> {
+        let (low, high) = match self.lanes.highs.get(&value) {
+            Some(&low) => (low, true),
+            None => (value, false),
+        };
+        if let Some(words) = self.host_ballots.get(&low) {
+            return Ok(words[usize::from(high)]);
+        }
+        let node = *self.lanes.masks.get(&low).ok_or(MASK_AS_DATA)?;
+        let block = self.writing_block(low)?;
+        let words = self.in_block(block, low, |attempt| {
+            let bit = attempt.lane(node)?;
+            let [mine, _] = attempt.ballot_words(bit);
+            attempt.mesh_halves(mine).ok_or(MASK_AS_DATA)
+        })?;
+        self.host_ballots.insert(low, words);
         Ok(words[usize::from(high)])
     }
 
@@ -413,9 +479,10 @@ impl Attempt<'_> {
 /// (spec 11 3.6.6): `s_bcnt1_i32_*` of the `s_xor` of EXEC and the mask of
 /// a `v_cmp_eq_u32` or `v_cmp_eq_i32`, without SDWA or DPP, of a VGPR value
 /// with the first-lane read of that same value. The compiler asks so
-/// whether the value is alike in the wave, to take a scalar path; both
-/// paths give each lane the same, so a host wave may ask it of its own
-/// lanes whatever their number.
+/// whether the value is alike in the wave, to take a scalar path; a host
+/// wave asks it of its own lanes whatever their number, which gives the
+/// console's answer only where the halves agree, and nothing proves that
+/// both paths give each lane the same.
 pub(super) fn uniform_test(program: &Program, defs: &[Def], op: &Op) -> bool {
     if !op.machine.name().starts_with("s_bcnt1_i32_") {
         return false;

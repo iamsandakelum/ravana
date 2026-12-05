@@ -206,6 +206,17 @@ impl Attempt<'_> {
         layout: Layout,
     ) -> Result<Vec<dxil::Value>, &'static str> {
         let address = self.dword(op, memory.address[0].ok_or(OPERATION)?, 0)?;
+        let mut bytes = Vec::new();
+        for offset in Self::dword_offsets(memory, layout) {
+            let at = self.int(offset);
+            bytes.push(self.binary(Binary::Add, address, at));
+        }
+        Ok(bytes)
+    }
+
+    /// The bytes past its address each dword of an access of `layout` at
+    /// `memory` lies, in the order of [`Self::bytes`].
+    fn dword_offsets(memory: &Memory, layout: Layout) -> Vec<u32> {
         let offsets = if layout.elements == 1 {
             vec![Self::single_offset(memory)]
         } else {
@@ -215,14 +226,10 @@ impl Attempt<'_> {
                 u32::from(memory.offset1) * layout.scale,
             ]
         };
-        let mut bytes = Vec::new();
-        for offset in offsets {
-            for dword in 0..u32::from(layout.width) {
-                let at = self.int(offset + 4 * dword);
-                bytes.push(self.binary(Binary::Add, address, at));
-            }
-        }
-        Ok(bytes)
+        offsets
+            .into_iter()
+            .flat_map(|offset| (0..u32::from(layout.width)).map(move |dword| offset + 4 * dword))
+            .collect()
     }
 
     /// The pointer to the shared dword at `byte` and whether that dword is
@@ -328,8 +335,21 @@ impl Attempt<'_> {
 
     /// Lowers the dword write `op` of `layout`: each dword stored in a
     /// block the lanes the guard holds in enter where that dword is inside
-    /// the title's LDS.
+    /// the title's LDS; the group's set-up by its first thread stored by
+    /// that thread whether its lane runs or not.
     fn lds_write(&mut self, op: &Op, memory: &Memory, layout: Layout) -> Result<(), &'static str> {
+        let fields = [memory.data, memory.data1]
+            .into_iter()
+            .take(usize::from(layout.elements));
+        let data: Vec<(Field, u8)> = fields
+            .flatten()
+            .flat_map(|field| (0..layout.width).map(move |dword| (field, dword)))
+            .collect();
+        let offsets = Self::dword_offsets(memory, layout);
+        if let Some(stores) = self.first_thread_setup(op, memory.address[0], &offsets, &data) {
+            self.set_up_by_first_thread(&stores);
+            return Ok(());
+        }
         let bytes = self.bytes(op, memory, layout)?;
         let mut values = Vec::with_capacity(bytes.len());
         for (element, field) in [memory.data, memory.data1]
@@ -603,6 +623,7 @@ impl Attempt<'_> {
             bounded: None,
             fetch_inactive: false,
             zero: true,
+            held: false,
         };
         let (made, _) = self.read_valid(value, lane, read)?;
         let Some(Field::Vector { register, .. }) = op.fields.destination else {

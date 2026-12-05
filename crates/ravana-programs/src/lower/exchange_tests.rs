@@ -6,22 +6,27 @@
 //! some lanes take; a read inside that branch of a value alike in the lanes
 //! there, chosen by a mask of `EXEC` or none on the console wave's SCC,
 //! gives each lane its console wave's choice; one of a value that differs
-//! there is refused. A compute program's lane read gives the named lane's
-//! value and its lane count the lane's place in its console wave. A mesh
-//! program's minimum or maximum over each console wave, as its compiler
-//! expands one, gives every thread its console wave's on the card, also
-//! round a loop every lane runs; a sum there is refused, and so is a
-//! reduction in a block not every lane runs.
+//! there is refused. A mesh program's test of whether a value is alike in
+//! its wave is its console wave's where the group runs it alike on a host
+//! whose waves have 32 lanes, though one half alone would answer
+//! otherwise, and its host wave's inside the branch, named inexact. A
+//! compute program's lane read gives the named lane's value and its lane
+//! count the lane's place in its console wave. A mesh program's minimum or
+//! maximum over each console wave, as its compiler expands one, gives
+//! every thread its console wave's on the card, also round a loop every
+//! lane runs; a sum there is refused, and so is a reduction in a block not
+//! every lane runs.
 
 use ravana_d3d::{Gpu, GraphicsProgram, RootParameter as Root, RootView};
 
+use super::ballot::MESH_ALIKE_TEST;
 use super::card::{
     Around, DESCRIPTOR, SLOT, UAV_VIEW, USER_WORDS, VIEW_WORD, descriptor, dwords_of, filled, gpus,
     gpus_of_wave, parameter, ran as group_ran, validated_for, viewing,
 };
 use super::cross::MESH_FIRST_LANE;
 use super::options::HostFacts;
-use super::pixels::{element, lowered_stage, validated_stage};
+use super::pixels::{element, lowered_stage, validated_stage, validated_stage_for};
 use super::sections_tests::reduction;
 use crate::dxil::signature::{Interpolation, Semantic};
 use crate::dxil::tests::signed;
@@ -46,10 +51,10 @@ const GROUP: u32 = 5;
 const VALUE: u32 = 6;
 
 /// The VGPR the value read back is stored from.
-const STORED: u32 = 7;
+pub(super) const STORED: u32 = 7;
 
 /// The VGPR the console lane is made in.
-const LANE: u32 = 8;
+pub(super) const LANE: u32 = 8;
 
 /// The VGPR the thread's flat id in its group is made in.
 const FLAT: u32 = 10;
@@ -58,7 +63,7 @@ const FLAT: u32 = 10;
 const THREAD: u32 = 11;
 
 /// The VGPR the thread's byte offset into the results is made in.
-const PLACE: u32 = 12;
+pub(super) const PLACE: u32 = 12;
 
 /// The SGPR a mesh program finds its wave's index in, in bits 24 to 27.
 const WAVE_INFO: u32 = 3;
@@ -70,7 +75,7 @@ const WAVE: u32 = 20;
 const BASE: u32 = 24;
 
 /// The SGPR the first lane's value is read into.
-const READ: u32 = 21;
+pub(super) const READ: u32 = 21;
 
 /// The SGPR pair a branch saves `EXEC` in.
 const SAVED: u32 = 22;
@@ -79,13 +84,13 @@ const SAVED: u32 = 22;
 const CHOSEN: u32 = 26;
 
 /// The SGPR code of VCC's low dword.
-const VCC_LOW: u32 = 106;
+pub(super) const VCC_LOW: u32 = 106;
 
 /// The SGPR code of `EXEC`'s low dword.
-const EXEC_LOW: u32 = 126;
+pub(super) const EXEC_LOW: u32 = 126;
 
 /// The inline constant -1.
-const MINUS_ONE: u32 = 193;
+pub(super) const MINUS_ONE: u32 = 193;
 
 /// The export target of the position.
 const POSITION: u32 = 12;
@@ -98,6 +103,9 @@ const TARGET: u32 = 0;
 
 /// The lanes below which a branch's lanes run it.
 const BELOW: u32 = 16;
+
+/// The console lanes of a console wave's lower half.
+const HALF_LANES: u32 = 32;
 
 /// The SGPR a section's reduction is read into.
 const REDUCED: u32 = 34;
@@ -128,7 +136,7 @@ fn read_back() -> Vec<u32> {
 /// The words of a mesh program putting its console lane, flat id, index
 /// among all groups and byte offset in their VGPRs, running `body`, then
 /// exporting a position and a triangle.
-fn framed(body: &[u32]) -> Vec<u32> {
+pub(super) fn framed(body: &[u32]) -> Vec<u32> {
     [
         descriptor(Around::Mesh),
         vec![sop2("s_bfe_u32", WAVE, WAVE_INFO, LITERAL), 0x0004_0018],
@@ -159,7 +167,7 @@ fn framed(body: &[u32]) -> Vec<u32> {
 /// A mesh program of [`THREADS`] threads in console waves of 64 lanes
 /// running `words`, reading its root view's address in s12 and s13 as a
 /// buffer for writing.
-fn mesh_program(words: &[u32]) -> native::Program {
+pub(super) fn mesh_program(words: &[u32]) -> native::Program {
     native::Program {
         stage: Stage::Ms,
         wave64: true,
@@ -194,7 +202,7 @@ fn mesh_program(words: &[u32]) -> native::Program {
 }
 
 /// The signatures of the mesh program: its position.
-fn mesh_signatures() -> ConsoleSignatures {
+pub(super) fn mesh_signatures() -> ConsoleSignatures {
     ConsoleSignatures {
         inputs: Vec::new(),
         outputs: vec![element(
@@ -312,7 +320,7 @@ const fn first_of(thread: u32) -> u32 {
 /// Asserts that every thread of [`GROUPS`] groups of the mesh program
 /// `container` stores what `expected` gives it on each GPU whose waves
 /// have 32 lanes, naming the GPU and the first threads that do not.
-fn stores_as(container: &[u8], expected: impl Fn(u32) -> u32) {
+pub(super) fn stores_as(container: &[u8], expected: impl Fn(u32) -> u32) {
     for (gpu, dwords) in ran_container(container, gpus_of_wave(32))
         .into_iter()
         .enumerate()
@@ -475,32 +483,75 @@ fn compute_waves_read_their_lanes() {
     }
 }
 
-/// A mesh program asking whether a value is alike in its wave the console
-/// compiler's way, to take a scalar path when it is, reads the mask as its
-/// host wave's ballot: each thread stores its own value, its index's low
-/// bit, whichever path its host wave takes.
+/// The words asking whether [`VALUE`] is alike in the wave the console
+/// compiler's way, putting in [`STORED`] its first lane's value plus 50
+/// where it is, as the scalar path, and the lane's own where not.
+fn alike_test() -> Vec<u32> {
+    vec![
+        vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
+        vopc("v_cmp_eq_u32", READ, VALUE),
+        sop2("s_xor_b64", CHOSEN, VCC_LOW, EXEC_LOW),
+        sop1("s_bcnt1_i32_b64", CHOSEN, CHOSEN),
+        sopp("s_cbranch_scc1", 3),
+        sop2("s_add_u32", READ, READ, int(50)),
+        vop1("v_mov_b32", STORED, READ),
+        sopp("s_branch", 1),
+        vop1("v_mov_b32", STORED, vgpr(VALUE)),
+    ]
+}
+
+/// Spec 11 3.6.6: a mesh program asking whether a value is alike in its
+/// wave the console compiler's way, where every thread of the group runs
+/// alike, on a host whose waves have 32 lanes, reads the mask as its
+/// console wave's, the halves exchanging their ballots' words and reading
+/// its first lane. Where the lower half's lanes all hold 7 and the upper
+/// half's all 9, on each GPU whose waves have 32 lanes the console wave,
+/// and every thread with it, takes the path for values that differ and
+/// stores its own, though each half alone would find its lanes alike;
+/// where both halves hold 7 it takes the scalar path and stores 57. No
+/// form is named inexact.
 #[test]
 fn mesh_waves_ask_whether_values_are_alike() {
-    let body = [
-        vec![
-            vop2("v_and_b32", VALUE, int(1), THREAD),
-            vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
-            vopc("v_cmp_eq_u32", READ, VALUE),
-            sop2("s_xor_b64", CHOSEN, VCC_LOW, EXEC_LOW),
-            sop1("s_bcnt1_i32_b64", CHOSEN, CHOSEN),
-            sopp("s_cbranch_scc1", 2),
-            vop1("v_mov_b32", STORED, READ),
-            sopp("s_branch", 1),
-            vop1("v_mov_b32", STORED, vgpr(VALUE)),
-        ],
-        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
-    ]
-    .concat();
-    for dwords in ran_words(&framed(&body)) {
-        for (thread, &got) in (0_u32..).zip(&dwords) {
-            assert_eq!(got, thread & 1, "thread {thread}");
+    let host = HostFacts {
+        widest_wave: HALF_LANES,
+        ..HostFacts::default()
+    };
+    for upper in [9, 7] {
+        let body = [
+            vec![
+                vop1("v_mov_b32", VALUE, int(upper)),
+                vopc("v_cmp_le_u32", int(HALF_LANES), LANE),
+                vop2("v_cndmask_b32", VALUE, int(7), VALUE),
+            ],
+            alike_test(),
+            mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+        ]
+        .concat();
+        let output = validated_stage_for(&mesh_program(&framed(&body)), &mesh_signatures(), host);
+        assert_eq!(output.finished.inexact, [] as [&str; 0]);
+        for dwords in ran_container(&output.finished.container, gpus_of_wave(HALF_LANES)) {
+            for (thread, &got) in (0_u32..).zip(&dwords) {
+                let expected = match (upper, thread % 64 < HALF_LANES) {
+                    (7, _) => 57,
+                    (_, true) => 7,
+                    (_, false) => upper,
+                };
+                assert_eq!(got, expected, "upper half {upper}, thread {thread}");
+            }
         }
     }
+}
+
+/// Spec 11 3.6.6: the same test inside the branch of the lanes below 16,
+/// which only some threads run, is each host wave's own: the group cannot
+/// meet there, and the program names the test, with the first-lane read
+/// beside it, among the forms some lane may see differ from the console's.
+#[test]
+fn takes_alike_tests_in_a_branch_from_the_host_wave() {
+    let inside = [alike_test(), vec![vop1("v_mov_b32", VALUE, vgpr(STORED))]].concat();
+    let words = mesh_words(&branching(&inside));
+    let output = validated_stage(&mesh_program(&words), &mesh_signatures());
+    assert_eq!(output.finished.inexact, [MESH_FIRST_LANE, MESH_ALIKE_TEST]);
 }
 
 /// The words putting in [`VALUE`] each thread's index among all groups, or
@@ -747,175 +798,4 @@ fn takes_first_lanes_in_a_branch_on_a_first_lane_from_the_host_wave() {
     let words = framed(&on_a_first_lane(&inside));
     let output = validated_stage(&mesh_program(&words), &mesh_signatures());
     assert_eq!(output.finished.inexact, [MESH_FIRST_LANE]);
-}
-
-/// The VGPR holding a waterfall lane's first key.
-const FIRST_KEY: u32 = 9;
-
-/// The VGPR holding the place of a waterfall lane's next key.
-const NEXT: u32 = 13;
-
-/// The VGPR a waterfall lane's work adds up in.
-const SUM: u32 = 14;
-
-/// The VGPR holding how many keys a waterfall lane walks.
-const KEYS: u32 = 15;
-
-/// The VGPR holding a waterfall lane's key this round.
-const KEY: u32 = 19;
-
-/// The SGPR pair holding the waterfall lanes still waiting.
-const WAITING: u32 = 28;
-
-/// The SGPR pair a waterfall round keeps `EXEC` in while it takes the
-/// lanes whose key is the minimum.
-const ROUND: u32 = 26;
-
-/// The SGPR pair holding `EXEC` before the waterfall.
-const BEFORE: u32 = 36;
-
-/// The SGPR a waterfall round's minimum is read into.
-const MINIMUM: u32 = 34;
-
-/// The SGPR a waterfall round's work makes its scalar in.
-const SCALAR: u32 = 35;
-
-/// What a waterfall does besides its work, to break what makes it run per
-/// host wave as on the console.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Breaking {
-    /// Nothing.
-    Nothing,
-    /// Every waiting lane adds 1 to its sum each round, so that the sum
-    /// counts the rounds.
-    EveryRound,
-    /// The last round's minimum is stored after the waterfall.
-    Minimum,
-}
-
-/// The words of a minimum waterfall: lane `l` of the console wave walks the
-/// keys from `l & 1` up by 4, `(l & 3) + 1` of them; each round takes the
-/// minimum of the waiting lanes' keys, leaves when it is all ones, and in
-/// the lanes whose key it is adds twice it plus one to their sum, from a
-/// scalar made of it, and moves them to their next key, those left without
-/// one no longer waiting; the waterfall ends when no lane waits, and every
-/// thread then stores its sum, or what `breaking` says.
-fn waterfall(breaking: Breaking) -> Vec<u32> {
-    let mut round = vec![
-        vop2("v_lshlrev_b32", KEY, int(2), NEXT),
-        vop2("v_add_nc_u32", KEY, vgpr(FIRST_KEY), KEY),
-    ];
-    if breaking == Breaking::EveryRound {
-        round.push(vop2("v_add_nc_u32", SUM, int(1), SUM));
-    }
-    round.extend(reduction("v_min_u32", KEY, u32::MAX, MINIMUM));
-    round.push(sopc("s_cmp_eq_u32", MINIMUM, MINUS_ONE));
-    let matched = [
-        sop2("s_lshl_b32", SCALAR, MINIMUM, int(1)),
-        sop2("s_add_u32", SCALAR, SCALAR, int(1)),
-        vop2("v_add_nc_u32", SUM, SCALAR, SUM),
-        vop2("v_add_nc_u32", NEXT, int(1), NEXT),
-    ];
-    let taking = [
-        sop1("s_mov_b64", ROUND, EXEC_LOW),
-        vopc("v_cmpx_eq_u32", MINIMUM, KEY),
-        sopp("s_cbranch_execz", i16::try_from(matched.len()).unwrap()),
-    ];
-    let next = [
-        sop1("s_mov_b64", EXEC_LOW, ROUND),
-        vopc("v_cmpx_le_u32", vgpr(KEYS), NEXT),
-        sop2("s_andn2_b64", WAITING, WAITING, EXEC_LOW),
-        sop1("s_mov_b64", EXEC_LOW, WAITING),
-    ];
-    let to_end = taking.len() + matched.len() + next.len() + 1;
-    let mut body = round;
-    body.push(sopp("s_cbranch_scc1", i16::try_from(to_end).unwrap()));
-    body.extend(taking);
-    body.extend(matched);
-    body.extend(next);
-    body.push(sopp(
-        "s_cbranch_execnz",
-        -i16::try_from(body.len() + 1).unwrap(),
-    ));
-    let stored = if breaking == Breaking::Minimum {
-        vop1("v_mov_b32", STORED, MINIMUM)
-    } else {
-        vop1("v_mov_b32", STORED, vgpr(SUM))
-    };
-    [
-        vec![
-            vop2("v_and_b32", FIRST_KEY, int(1), LANE),
-            vop2("v_and_b32", KEYS, int(3), LANE),
-            vop2("v_add_nc_u32", KEYS, int(1), KEYS),
-            vop1("v_mov_b32", NEXT, int(0)),
-            vop1("v_mov_b32", SUM, int(0)),
-            sop1("s_mov_b64", BEFORE, EXEC_LOW),
-            sop1("s_mov_b64", WAITING, EXEC_LOW),
-        ],
-        body,
-        vec![sop1("s_mov_b64", EXEC_LOW, BEFORE), stored],
-        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
-    ]
-    .concat()
-}
-
-/// What each lane of a console wave of 64 sums in [`waterfall`], by lane,
-/// run as the console runs it: each round over the waiting lanes of the
-/// whole wave, the minimum of their keys taken and twice it plus one added
-/// to the sums of the lanes holding it, which move on.
-fn waterfall_sums() -> Vec<u32> {
-    let lanes = 64_usize;
-    let first = |lane: usize| u32::try_from(lane & 1).unwrap();
-    let keys = |lane: usize| u32::try_from((lane & 3) + 1).unwrap();
-    let mut next = vec![0_u32; lanes];
-    let mut sum = vec![0_u32; lanes];
-    let mut waiting = vec![true; lanes];
-    while waiting.contains(&true) {
-        let key: Vec<u32> = (0..lanes)
-            .map(|lane| first(lane) + 4 * next[lane])
-            .collect();
-        let minimum = (0..lanes)
-            .filter(|&lane| waiting[lane])
-            .map(|lane| key[lane])
-            .min()
-            .unwrap();
-        for lane in 0..lanes {
-            if waiting[lane] && key[lane] == minimum {
-                sum[lane] += 2 * minimum + 1;
-                next[lane] += 1;
-                waiting[lane] = next[lane] < keys(lane);
-            }
-        }
-    }
-    sum
-}
-
-/// Spec 11 3.14.8 for mesh programs: a minimum waterfall in a loop the
-/// group may not run alike takes each round's minimum over the host wave,
-/// with no meeting and named exact, and every thread on the card stores
-/// the sum a console wave of 64 running the same program gives its lane.
-#[test]
-fn takes_mesh_waterfall_minima_per_host_wave() {
-    let output = validated_stage(
-        &mesh_program(&framed(&waterfall(Breaking::Nothing))),
-        &mesh_signatures(),
-    );
-    assert_eq!(output.finished.inexact, [] as [&str; 0]);
-    let sums = waterfall_sums();
-    stores_as(&output.finished.container, |thread| {
-        sums[usize::try_from(thread % 64).unwrap()]
-    });
-}
-
-/// Spec 11 3.14.8 for mesh programs: a waterfall whose waiting lanes add
-/// to their sums every round, so that the sums count the rounds, or whose
-/// last minimum is stored after it, is no minimum waterfall, and its
-/// minimum is refused as one where not every lane runs.
-#[test]
-fn refuses_mesh_waterfalls_that_count_rounds_or_keep_the_minimum() {
-    for breaking in [Breaking::EveryRound, Breaking::Minimum] {
-        let words = framed(&waterfall(breaking));
-        let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
-        assert_eq!(refusal.reason, "a wave reduction where not every lane runs");
-    }
 }

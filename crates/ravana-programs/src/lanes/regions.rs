@@ -1,12 +1,14 @@
 //! Lane regions: the blocks a branch each lane takes its own way sends
 //! some lanes of a console wave to and not others. A branch's region is
-//! every block reached from it that does not post-dominate it; a block in
-//! no region is run by every lane of the console wave that runs the
-//! program. Branches on SCCs alone have no region, nor do branches the
-//! whole console wave takes together, unless two console waves of one
-//! group may take them differently; a branch each host wave takes for its
-//! own lanes has one. The driver asks which branches enclose the blocks a
-//! lowering needed every lane in, and which close or leave a loop.
+//! every block reached from it that does not post-dominate it; bounded, as
+//! in the last resort's second climb, only those reached without passing
+//! one that does. A block in no region is run by every lane of the console
+//! wave that runs the program. Branches on SCCs alone have no region, nor
+//! do branches the whole console wave takes together, unless two console
+//! waves of one group may take them differently; a branch each host wave
+//! takes for its own lanes has one. The driver asks which branches enclose
+//! the blocks a lowering needed every lane in, and which close or leave a
+//! loop.
 
 use std::collections::BTreeSet;
 
@@ -25,6 +27,10 @@ pub struct Variant {
     /// lane that left the loop does not run it again; so with each console
     /// wave's halves meeting on their own.
     pub pairs: bool,
+    /// Whether a region ends at the blocks that post-dominate its branch,
+    /// what lies past them left to the branches there, as in the last
+    /// resort's second climb.
+    pub bounded: bool,
 }
 
 /// The regions of a program's per-lane branches.
@@ -46,7 +52,7 @@ impl Regions {
             program,
             lanes,
             |block| per_lane(lanes, block, variant.group).is_some(),
-            variant.pairs,
+            (variant.pairs, variant.bounded),
         )
     }
 
@@ -62,19 +68,20 @@ impl Regions {
                 matches!(lanes.exits[block], LaneExit::Branch { taken, not_taken, .. } if taken != not_taken)
                     && !alike.get(block).copied().unwrap_or(false)
             },
-            true,
+            (true, false),
         )
     }
 
     /// The regions of the branches of `program`, whose lane form is
     /// `lanes`, that `counted` says have one, a branch that closes a loop
-    /// lying in its own region where `pairs`; none where a block leaves by
-    /// an address in registers.
+    /// lying in its own region where `pairs`, each ending at its branch's
+    /// post-dominators where `bounded`; none where a block leaves by an
+    /// address in registers.
     fn counting(
         program: &Program,
         lanes: &LaneForm,
         counted: impl Fn(usize) -> bool,
-        pairs: bool,
+        (pairs, bounded): (bool, bool),
     ) -> Option<Self> {
         if lanes
             .exits
@@ -93,10 +100,14 @@ impl Regions {
             let closes = successors(&lanes.exits[block])
                 .into_iter()
                 .any(|to| place.get(to).is_some_and(|&at| at <= place[block]));
-            let mut region: BTreeSet<usize> = reached_from(&lanes.exits, block)
-                .into_iter()
-                .filter(|&reached| !contains(&after[block], reached))
-                .collect();
+            let mut region: BTreeSet<usize> = if bounded {
+                reached_within(&lanes.exits, block, &after[block])
+            } else {
+                reached_from(&lanes.exits, block)
+                    .into_iter()
+                    .filter(|&reached| !contains(&after[block], reached))
+                    .collect()
+            };
             if pairs && closes {
                 region.insert(block);
             }
@@ -245,6 +256,19 @@ fn reached_from(exits: &[LaneExit], block: usize) -> BTreeSet<usize> {
     let mut pending = exits.get(block).map_or_default(successors);
     while let Some(at) = pending.pop() {
         if at < exits.len() && seen.insert(at) {
+            pending.extend(successors(&exits[at]));
+        }
+    }
+    seen
+}
+
+/// The blocks reached from `block` by leaving it along `exits` without
+/// passing a block of `after`, its post-dominators, itself among them.
+fn reached_within(exits: &[LaneExit], block: usize, after: &[u64]) -> BTreeSet<usize> {
+    let mut seen = BTreeSet::new();
+    let mut pending = exits.get(block).map_or_default(successors);
+    while let Some(at) = pending.pop() {
+        if at < exits.len() && !contains(after, at) && seen.insert(at) {
             pending.extend(successors(&exits[at]));
         }
     }

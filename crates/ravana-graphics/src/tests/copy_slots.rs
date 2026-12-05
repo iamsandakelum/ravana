@@ -25,7 +25,7 @@ use crate::list::methods::{in_layout, slot};
 use crate::list::object::{List, create_allocator, make_list};
 use crate::memory::factory::{Kind, make};
 use crate::object::{Object, S_OK};
-use crate::resource::copies::{Ask, PcTexture, copy_of};
+use crate::resource::copies::{Ask, DEPTH_STENCIL, PcTexture, UNORDERED, copy_of};
 use crate::resource::formats::{self, ResourceDescription};
 use crate::resource::objects::create_at;
 
@@ -364,6 +364,270 @@ fn texture_copies_run_on_the_card() {
     drop((copied, regioned));
     assert_eq!((release(source), release(whole), release(part)), (0, 0, 0));
     drop((source_memory, whole_memory, part_memory));
+}
+
+/// A title texture at `address`, of [`SIZE`], in `format` with `flags`,
+/// whose memory no copy reads.
+fn written_texture(address: u64, format: u32, flags: u32) -> *mut c_void {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: u64::from(SIZE.0),
+        height: SIZE.1,
+        depth_or_array: 1,
+        mips: 1,
+        format,
+        samples: 1,
+        flags,
+        ..ResourceDescription::default()
+    };
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            address,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// The footprint of 32-bit floats of [`SIZE`], rows [`PITCH`] bytes
+/// apart, at byte 0 of a buffer.
+fn float_rows() -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: 0,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT(41),
+            Width: SIZE.0,
+            Height: SIZE.1,
+            Depth: 1,
+            RowPitch: u32::try_from(PITCH).unwrap(),
+        },
+    }
+}
+
+/// Records on `list` the copy of `buffer` at [`float_rows`] into
+/// subresource 0 of `texture`, or of the texture into the buffer when
+/// `out`.
+fn copy_floats(list: &HostList, (texture, buffer): (&ID3D12Resource, &ID3D12Resource), out: bool) {
+    let level = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(texture.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    let bytes = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(buffer.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: float_rows(),
+        },
+    };
+    let (to, from) = if out {
+        (&bytes, &level)
+    } else {
+        (&level, &bytes)
+    };
+    unsafe {
+        list.list().CopyTextureRegion(
+            std::ptr::from_ref(to),
+            0,
+            0,
+            0,
+            std::ptr::from_ref(from),
+            None,
+        );
+    }
+    drop(ManuallyDrop::into_inner(level.pResource));
+    drop(ManuallyDrop::into_inner(bytes.pResource));
+}
+
+/// The 32-bit floats of the first level of `copy`, read back on `host` by
+/// a PC list of its own.
+fn read_floats(host: &Host, copy: &Arc<PcTexture>) -> Vec<u8> {
+    let bytes = PITCH * SIZE.1 as usize;
+    let back = make(host, Kind::ReadBack, bytes as u64).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(copy, 0x800);
+    copy_floats(&list, (copy.texture(), &back.resource), true);
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    run.run(host);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    unsafe { std::slice::from_raw_parts(read, bytes) }.to_vec()
+}
+
+/// On the card: the title's copy of the depth plane of a 32-bit float
+/// depth texture with 8-bit stencil into a 32-bit float texture, one plane
+/// of the one into a texture of the other's texels, runs plane by plane,
+/// in the list that wrote the depth plane's twin once the list has given
+/// the twin back to the plane by a copy, and in a later list from the
+/// plane as it was left: each copy read back holds the floats written
+/// into the twin.
+#[test]
+fn depth_planes_copy_into_colour_textures() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let depth = written_texture(0x7750_0000_0000, 20, DEPTH_STENCIL | UNORDERED);
+    let colour = written_texture(0x7751_0000_0000, 41, UNORDERED);
+    let later = written_texture(0x7752_0000_0000, 41, UNORDERED);
+    let (copy, _) = unsafe { copy_of(depth.expose_provenance(), Ask::Make) }.unwrap();
+    let plane = copy.plane().cloned().unwrap();
+    let floats: Vec<u8> = (0..SIZE.0 * SIZE.1)
+        .flat_map(|index| (f32::from(u16::try_from(index).unwrap()) / 2048.0).to_le_bytes())
+        .collect();
+    let staging = make(host, Kind::Upload, floats.len() as u64).unwrap();
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(staging.cpu);
+    unsafe { std::ptr::copy_nonoverlapping(floats.as_ptr(), at, floats.len()) };
+    let made = open_list();
+    {
+        let state = unsafe { Object::<List>::state(made.0) };
+        let mut fields = state.lock();
+        let pc = fields.host.as_mut().unwrap();
+        pc.want(&plane, 0x400);
+        copy_floats(pc, (plane.texture(), &staging.resource), false);
+        pc.twins_written();
+        pc.hold(staging);
+    }
+    let region: CopyRegion = slot_of(made.0, in_layout(slot::COPY_TEXTURE_REGION_X, true));
+    let (to, from) = (whole_subresource(colour), whole_subresource(depth));
+    unsafe {
+        region(
+            made.0,
+            &raw const to,
+            0,
+            0,
+            0,
+            &raw const from,
+            std::ptr::null(),
+            0,
+        );
+    }
+    close_and_run(host, made);
+    let copy_at = |resource: *mut c_void| {
+        unsafe { copy_of(resource.expose_provenance(), Ask::Peek) }
+            .map(|(copy, _)| copy)
+            .unwrap()
+    };
+    assert_eq!(read_floats(host, &copy_at(colour)), floats);
+    assert_eq!(copy.behind(), 0);
+    let made = open_list();
+    let (to, from) = (whole_subresource(later), whole_subresource(depth));
+    unsafe {
+        region(
+            made.0,
+            &raw const to,
+            0,
+            0,
+            0,
+            &raw const from,
+            std::ptr::null(),
+            0,
+        );
+    }
+    close_and_run(host, made);
+    assert_eq!(read_floats(host, &copy_at(later)), floats);
+    drop((copy, plane));
+    assert_eq!((release(depth), release(colour), release(later)), (0, 0, 0));
+}
+
+/// Memory for a title buffer holding `rows` from a 64 KiB boundary, and
+/// where that boundary lies in it.
+fn aligned_rows(rows: &[u8]) -> (Vec<u8>, usize) {
+    let mut memory = vec![0_u8; rows.len() + (64 << 10)];
+    let start = memory.as_ptr().expose_provenance();
+    let skip = start.next_multiple_of(64 << 10) - start;
+    memory[skip..skip + rows.len()].copy_from_slice(rows);
+    (memory, skip)
+}
+
+/// The placed footprint at byte 0 of the title buffer at `resource`: rows
+/// of [`SIZE`] texels of four bytes, [`PITCH`] apart.
+fn footprint_at(resource: *mut c_void) -> Location {
+    Location {
+        resource: resource.expose_provenance(),
+        kind: 1,
+        first: 0,
+        footprint: [28, SIZE.0, SIZE.1, 1, u32::try_from(PITCH).unwrap()],
+        ..Location::default()
+    }
+}
+
+/// On the card: rows of a title buffer copied into a texture through a
+/// placed footprint land in the texture's copy once the list runs, and a
+/// texture copied into a placed footprint of another buffer lands in that
+/// buffer's title memory, row for row.
+#[test]
+fn footprint_copies_run_on_the_card() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (rows, texels) = (pattern(7), pattern(11));
+    let (mut source_memory, source_at) = aligned_rows(&rows);
+    let (mut back_memory, back_at) = aligned_rows(&vec![0; rows.len()]);
+    let from_buffer = title_buffer(&mut source_memory[source_at..source_at + rows.len()]);
+    let into_buffer = title_buffer(&mut back_memory[back_at..back_at + rows.len()]);
+    let target = written_texture(0x7753_0000_0000, 28, UNORDERED);
+    let (texture_memory, texture) = title_texture(&texels);
+    let made = open_list();
+    let region: CopyRegion = slot_of(made.0, in_layout(slot::COPY_TEXTURE_REGION_X, true));
+    let copies = [
+        (whole_subresource(target), footprint_at(from_buffer)),
+        (footprint_at(into_buffer), whole_subresource(texture)),
+    ];
+    for (to, from) in &copies {
+        unsafe {
+            region(
+                made.0,
+                std::ptr::from_ref(to),
+                0,
+                0,
+                0,
+                std::ptr::from_ref(from),
+                std::ptr::null(),
+                0,
+            );
+        }
+    }
+    close_and_run(host, made);
+    let landed = unsafe { copy_of(target.expose_provenance(), Ask::Peek) }
+        .map(|(copy, _)| copy)
+        .unwrap();
+    assert!(landed.is_written());
+    assert_eq!(read_back(host, &landed), rows);
+    assert_eq!(&back_memory[back_at..back_at + rows.len()], &texels[..]);
+    drop(landed);
+    assert_eq!(
+        (
+            release(from_buffer),
+            release(into_buffer),
+            release(target),
+            release(texture)
+        ),
+        (0, 0, 0, 0)
+    );
+    drop((source_memory, back_memory, texture_memory));
 }
 
 /// A title subresource names the PC subresource of the same level less

@@ -197,6 +197,7 @@ fn widens_the_skip_before_a_join_of_some_lane() {
                 options: &options,
                 digest: [0; 16],
                 accc_only: false,
+                modes: LowerModes::default(),
             }
             .run(&prepared)
         };

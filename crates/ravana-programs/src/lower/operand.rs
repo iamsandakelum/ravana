@@ -508,7 +508,7 @@ const fn sign(constant: u32, signed: bool) -> u32 {
 /// Whether every lane `inner` holds in is one `outer` holds in, read from
 /// `store` without making a node; no where it cannot tell within
 /// [`WITHIN_BUDGET`] pairs of nodes.
-fn within(store: &Store, inner: Node, outer: Node) -> bool {
+pub(super) fn within(store: &Store, inner: Node, outer: Node) -> bool {
     let mut seen: FastSet<(Node, Node)> = FastSet::default();
     let mut pending = vec![(inner, outer)];
     while let Some((a, b)) = pending.pop() {
@@ -534,7 +534,7 @@ fn within(store: &Store, inner: Node, outer: Node) -> bool {
 /// edge that does not go forward in the reverse postorder `place` closes a
 /// loop of its target and every block that reaches its source without
 /// passing the target; a block `place` leaves unreached lies in none.
-fn loop_nests(ir: &Program, place: &[usize]) -> Vec<BTreeSet<usize>> {
+pub(super) fn loop_nests(ir: &Program, place: &[usize]) -> Vec<BTreeSet<usize>> {
     let reached = |block: usize| place.get(block).is_some_and(|&at| at != usize::MAX);
     let mut nests = vec![BTreeSet::new(); ir.blocks.len()];
     for (from, body) in ir.blocks.iter().enumerate() {

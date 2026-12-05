@@ -74,6 +74,15 @@ pub struct LowerSwitches {
     /// 64 runs takes the host wave's own first lane, rather than being
     /// refused.
     pub firstlane_own: bool,
+    /// Whether a compute program that reads its group's id works it out
+    /// from a dispatch the host folded past 65,535 groups along X, through
+    /// the host word holding the groups asked for, and leaves the groups
+    /// past them.
+    pub fold_groups: bool,
+    /// Whether the constants a compute program's first thread alone stores
+    /// to fixed LDS dwords, under a test of its place in the group, are
+    /// stored by that thread whether its lane still runs there or not.
+    pub first_thread_setup: bool,
 }
 
 impl Default for LowerSwitches {
@@ -89,6 +98,8 @@ impl Default for LowerSwitches {
             group_sync: GroupSync::DEFAULT,
             loop_atomics: true,
             firstlane_own: false,
+            fold_groups: true,
+            first_thread_setup: true,
         }
     }
 }
@@ -113,4 +124,18 @@ pub struct LowerModes {
     /// A first half of an interpolation is evaluated as the whole
     /// interpolation it starts.
     pub first_half: bool,
+    /// The forms taken only for a program every other form refuses: a DPP
+    /// read of inactive lanes on other paths takes what the host holds
+    /// there, LDS atomics count as writes alone when the halves are to meet
+    /// around a region, a whole-wave section the run does not follow is
+    /// never lowered as it stands, each named inexact where it is used;
+    /// and a join of dwords read as a number, in a compute program in waves
+    /// of 32 whose host lanes are the console's, takes a lane mask's ballot
+    /// word.
+    pub last_resort: bool,
+    /// Besides, with the last resort, the region of a branch each lane
+    /// takes its own way ends where its lanes join again, and an SCC join
+    /// of some lane of a mask takes each lane's way in unless such a branch
+    /// brings it, named inexact.
+    pub bounded: bool,
 }
