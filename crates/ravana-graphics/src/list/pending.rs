@@ -48,6 +48,33 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Since the last counts line: the bytes exact copies over the spans took.
 static EXACT_TAKEN: AtomicU64 = AtomicU64::new(0);
 
+/// Since the last counts line, microseconds of the submitting thread: the
+/// nothing-new filter under one hold, the submission's question to the
+/// write log, and the guard batch.
+static PHASES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The phases of a flush the counts line times: the filter, the question,
+/// the guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Dropping the spans whose copies know nothing is new.
+    Filter,
+    /// The submission's question to the write log.
+    Question,
+    /// The guard batch.
+    Guards,
+}
+
+/// Runs `work`, counting its time as `phase` for the counts line; its
+/// result.
+pub fn timed<T>(phase: Phase, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = work();
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    PHASES[phase as usize].fetch_add(micros, Ordering::Relaxed);
+    result
+}
+
 /// What [`COUNTS`] holds now, left as it is.
 #[cfg(test)]
 pub(crate) fn counts() -> [u64; 4] {
@@ -80,13 +107,18 @@ pub fn tell_counts(frames: u64) {
     let [echoed, landed_taken] = memory::copy::echo_tally();
     let [unwatched, whole, held, fresh] = memory::copy::taken_tally();
     let exact = EXACT_TAKEN.swap(0, Ordering::Relaxed);
+    let [asking, taking] = memory::copy::time_tally();
+    let [filter, question, guards] = PHASES
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    let millis = |micros: u64| format!("{:.1}", per_frame(micros, frames) / 1000.0);
     if flushes == 0 {
         return;
     }
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let megabytes =
         |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
-    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), exact_mb = megabytes(exact), "refreshes per frame, beside their part");
+    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), exact_mb = megabytes(exact), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), "refreshes per frame, beside their part");
 }
 
 /// A submission's refreshes not done yet: one span per copy.
@@ -141,7 +173,7 @@ impl Pending {
         let mut taken = 0;
         if light && self.spans.len() <= ONE_HOLD {
             let mut known = Vec::new();
-            {
+            timed(Phase::Filter, || {
                 let reading = ravana_watch::reading();
                 self.spans.retain(|(copy, from, to)| {
                     let quiet = copy.knows_nothing_new(&reading, *from, *to);
@@ -150,7 +182,7 @@ impl Pending {
                     }
                     !quiet
                 });
-            }
+            });
             COUNTS[2].fetch_add(known.len() as u64, Ordering::Relaxed);
             taken += known
                 .into_iter()
@@ -271,15 +303,19 @@ fn exact_within(from: u64, to: u64) -> u64 {
 }
 
 /// What a submission of `lists` asks the write log about, spec 01 3.8
-/// step 6.1: for each copy of watched memory its refresh steps bring up,
-/// one span from the lowest address asked to the highest end across the
-/// lists, in the order the copies first come. Memory the log cannot answer
-/// for is left out, as asking about it only has the kernel refuse.
+/// step 6.1 and 3.10: for each copy its refresh steps bring up that takes
+/// part in batch questions, one span from the lowest address asked to the
+/// highest end across the lists, in the order the copies first come.
+/// Memory the log cannot answer for is left out, and with light refresh
+/// memory views show, as the kernel only refuses them, and the groups
+/// holding them with them; the guard batch takes those.
 pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    let light = memory::copy::light();
     let mut pending = Pending::default();
     for step in lists.iter().flat_map(|list| list.steps()) {
         if let Step::Refresh { copy, from, to } = step
             && copy.watched()
+            && !(light && copy.on_views())
         {
             pending.join(copy, *from, *to);
         }
@@ -289,6 +325,21 @@ pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
         .iter()
         .filter_map(|(_, from, to)| {
             Some((usize::try_from(*from).ok()?, usize::try_from(*to).ok()?))
+        })
+        .collect()
+}
+
+/// The ranges of memory views show that the refresh steps of `lists`
+/// bring up, spec 01 3.8 step 6.3: what the guard batch guards in one go.
+pub fn guarded(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    lists
+        .iter()
+        .flat_map(|list| list.steps())
+        .filter_map(|step| match step {
+            Step::Refresh { copy, from, to } if copy.on_views() => {
+                Some((usize::try_from(*from).ok()?, usize::try_from(*to).ok()?))
+            }
+            _ => None,
         })
         .collect()
 }

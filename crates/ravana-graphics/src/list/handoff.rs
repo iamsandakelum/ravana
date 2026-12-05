@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use super::host::{HostList, Noted, Step};
 use super::object::List;
+use super::pending::Phase;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::host::Host;
@@ -104,12 +105,12 @@ impl Run {
             .map(|side| &side.host)
             .collect();
         costs::timed(Part::WatchAsk, || {
-            ravana_watch::ask::more(&super::pending::asked(&lists));
-            let mut ranges = Vec::new();
-            for list in &lists {
-                list.refresh_ranges(&mut ranges);
-            }
-            ravana_watch::guards::guard_batch(&ranges);
+            super::pending::timed(Phase::Question, || {
+                ravana_watch::ask::more(&super::pending::asked(&lists));
+            });
+            super::pending::timed(Phase::Guards, || {
+                ravana_watch::guards::guard_batch(&super::pending::guarded(&lists));
+            });
         });
         if flying && stale_under_flights(&lists) {
             super::flights::drain();

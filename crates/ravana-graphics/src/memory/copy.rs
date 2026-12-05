@@ -59,6 +59,27 @@ pub fn changes_tally() -> [u64; 5] {
 /// of pages the copy held and of pages it never held.
 static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Since the last counts line, summed over the threads that refreshed:
+/// microseconds of asking the write log and planning the stale runs, and
+/// microseconds of taking them.
+static TIMES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What the refreshes' times hold, the counts starting again: microseconds asking
+/// and planning, then taking.
+pub fn time_tally() -> [u64; 2] {
+    TIMES
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+/// Adds `since`'s time to the count of `kind` in [`TIMES`].
+fn count_time(kind: usize, since: std::time::Instant) {
+    let micros = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(count) = TIMES.get(kind) {
+        count.fetch_add(micros, Ordering::Relaxed);
+    }
+}
+
 /// What the refreshes took since the last call, the counts starting
 /// again: refreshes of memory not watched and their bytes, then bytes of
 /// stale runs held before and never held.
@@ -350,6 +371,9 @@ pub struct Copy {
     /// Whether write-combined memory holds all of it: memory the game's
     /// processor writes and the card reads, never the other way.
     combined: bool,
+    /// Whether views of sections show its memory, which the guards watch
+    /// and the kernel's write watch refuses, as decided when it was made.
+    on_views: bool,
     /// Whether its card side takes only the dwords title memory changed:
     /// shaders store into it where nothing declares, spec 01 3.6.
     changes_only: AtomicBool,
@@ -554,6 +578,13 @@ impl Copy {
             combined: ravana_watch::combined::contains(
                 usize::try_from(start).unwrap_or(usize::MAX),
                 usize::try_from(length).unwrap_or(usize::MAX),
+            ),
+            on_views: !matches!(
+                ravana_watch::views::coverage(
+                    usize::try_from(start).unwrap_or(usize::MAX),
+                    usize::try_from(length).unwrap_or(0),
+                ),
+                ravana_watch::views::Coverage::None
             ),
             changes_only: AtomicBool::new(false),
             touched: AtomicBool::new(false),
@@ -1127,6 +1158,7 @@ impl Copy {
             if known {
                 return 0;
             }
+            let asking = std::time::Instant::now();
             let mut written = Vec::new();
             let asked = ravana_watch::ask::query(
                 usize::try_from(from).unwrap_or(0),
@@ -1141,17 +1173,23 @@ impl Copy {
                         notes.stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
                     (runs, std::mem::take(&mut notes.again))
                 };
-                if again.is_empty() {
-                    return self.take_runs(runs);
-                }
-                let masks: Vec<u16> = {
-                    let reading = ravana_watch::reading();
-                    again
-                        .iter()
-                        .map(|&(page, taken)| reading.parts_after(page, taken))
-                        .collect()
+                let runs = if again.is_empty() {
+                    runs
+                } else {
+                    let masks: Vec<u16> = {
+                        let reading = ravana_watch::reading();
+                        again
+                            .iter()
+                            .map(|&(page, taken)| reading.parts_after(page, taken))
+                            .collect()
+                    };
+                    cut_to_parts(runs, &again, &masks)
                 };
-                return self.take_runs(cut_to_parts(runs, &again, &masks));
+                count_time(0, asking);
+                let taking = std::time::Instant::now();
+                let bytes = self.take_runs(runs);
+                count_time(1, taking);
+                return bytes;
             }
             self.unwatched.store(true, Ordering::Relaxed);
         }
@@ -1197,6 +1235,12 @@ impl Copy {
     /// it, so it takes part in batch questions.
     pub fn watched(&self) -> bool {
         !self.unwatched.load(Ordering::Relaxed)
+    }
+
+    /// Whether views of sections show its memory, the guards' to watch,
+    /// as decided when it was made.
+    pub const fn on_views(&self) -> bool {
+        self.on_views
     }
 
     /// Whether the write log, held by `reading`, knows that nothing was

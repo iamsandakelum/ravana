@@ -415,18 +415,6 @@ impl HostList {
         Some((gpu, rest))
     }
 
-    /// Adds to `out` the title memory its refresh steps bring up to date,
-    /// as byte ranges, for the submission's one question of the write log.
-    pub fn refresh_ranges(&self, out: &mut Vec<(usize, usize)>) {
-        for step in &self.steps {
-            if let Step::Refresh { from, to, .. } = step
-                && let (Ok(from), Ok(to)) = (usize::try_from(*from), usize::try_from(*to))
-            {
-                out.push((from, to));
-            }
-        }
-    }
-
     /// Asks for rectangles of title vertices to be expanded at submission,
     /// after the steps asked before it.
     pub fn defer_expand(&mut self, expansion: crate::draw::primitive::Expansion) {
