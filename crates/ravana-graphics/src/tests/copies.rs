@@ -432,9 +432,10 @@ fn upload_round(host: &Host, resource: usize) -> (Vec<u8>, u32, u32) {
 
 /// On the card: a texture placed at an address in the console's 4 KiB
 /// standard swizzle, asked to be uploaded by a PC list that then reads it
-/// back, is uploaded in the list's lead-in at submission: the first level
-/// read back holds the rows its title memory was tiled from, and the copy
-/// is left in copy-source. Asked again with its memory as it was, it is
+/// back, is uploaded in the list's lead-in at submission, its copy cut
+/// from a block of the card's memory and its first upload after the
+/// aliasing barrier that takes: the first level read back holds the rows
+/// its title memory was tiled from, and the copy is left in copy-source. Asked again with its memory as it was, it is
 /// not uploaded; with new rows tiled in, it is; once the card wrote the
 /// copy, an upload is refused.
 #[test]
@@ -486,6 +487,9 @@ fn uploads_bring_title_bytes_to_the_card() {
     assert_eq!(made, S_OK);
     let resource = out.expose_provenance();
     assert_eq!(upload_round(host, resource), (rows.clone(), 1, 0x800));
+    let (pooled, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(crate::resource::pool::in_card_block(pooled.texture()));
+    drop(pooled);
     assert_eq!(upload_round(host, resource), (rows, 1, 0x800));
     let fresh = pattern(64, 16, 9);
     layer
