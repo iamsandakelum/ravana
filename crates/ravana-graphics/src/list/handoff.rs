@@ -262,9 +262,6 @@ impl Run {
             declared.extend(steps.take_declared());
         }
         let mut plan = crate::memory::back::before(host, declared);
-        if let Some(steps) = &steps {
-            steps.queue(host);
-        }
         crate::memory::back::hand_on(&mut plan, handed);
         for side in &self.sides {
             crate::draw::clamped::budget(side.host.submitting());
@@ -622,9 +619,11 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
         })
 }
 
-/// Puts a submission's `lists` on `host`'s queue with the compare of
-/// `landing` behind them, in the call of the last lists, as the spec sends
-/// its compare, and the card clock's pair in front of the lists and behind
+/// Puts a submission's `lists` on `host`'s queue, the list of the steps
+/// `landing` did on the card first in the call of the first lists, with
+/// the compare of `landing` behind them, in the call of the last lists, as
+/// the spec sends its compare, and the card clock's pair in front of the
+/// lists and behind
 /// the compare when `RAVANA_CARD_STAMPS` asks for it, the card kept awake
 /// from then on: the lists from each place in `cuts` on, where a part of
 /// submissions prepared together begins, go in a call of their own. The
@@ -636,6 +635,13 @@ fn queue_stamped(
     cuts: &[usize],
     landing: &mut Landing,
 ) {
+    let steps = landing
+        .steps
+        .as_ref()
+        .map(super::card_steps::Done::command_list);
+    if let Some(steps) = &steps {
+        lists.insert(0, steps.clone());
+    }
     let stamps = crate::output::card_clock::pair(host);
     if let Some([front, _]) = &stamps {
         lists.insert(0, Some(front.clone()));
@@ -646,7 +652,7 @@ fn queue_stamped(
     if let Some([_, back]) = &stamps {
         lists.push(Some(back.clone()));
     }
-    let shift = usize::from(stamps.is_some());
+    let shift = usize::from(stamps.is_some()) + usize::from(steps.is_some());
     let mut from = 0;
     for &cut in cuts {
         let at = (cut + shift).min(lists.len());

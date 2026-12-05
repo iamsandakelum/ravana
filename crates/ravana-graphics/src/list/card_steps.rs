@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::Number;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12GraphicsCommandList,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12CommandList,
+    ID3D12GraphicsCommandList,
 };
 use windows::core::Interface;
 
@@ -147,10 +148,10 @@ pub struct Done {
 }
 
 impl Done {
-    /// Puts the list on `host`'s queue, behind the submission's sends and
-    /// in front of its lists.
-    pub fn queue(&self, host: &Host) {
-        host.queue_lists(&[self.list.command_list()]);
+    /// The list, which goes first in the submission's own call to the
+    /// queue, behind its sends and in front of its lists.
+    pub fn command_list(&self) -> Option<ID3D12CommandList> {
+        self.list.command_list()
     }
 
     /// The title copies' destinations, declared written as shaders' writes
