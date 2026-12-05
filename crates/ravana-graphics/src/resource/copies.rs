@@ -1622,7 +1622,7 @@ enum Check {
     Unwatched,
 }
 
-/// Whether frame `frame` is the turn, every [`HASH_EVERY`] frames, of the
+/// Whether frame `frame` is the turn, every `HASH_EVERY` frames, of the
 /// guarded texture whose memory starts at `from`: textures 64 KiB apart
 /// take turns on different frames.
 pub const fn turn(frame: u64, from: usize) -> bool {
@@ -1695,7 +1695,7 @@ impl Unwatched {
 /// buffer at the host's footprints: due the first time, then when the
 /// write log says pages of the texture were written since the last
 /// upload; guarded pages the log saw no write to are digested all the
-/// same on the texture's turn and while it is hot, as [`due`] says, and
+/// same on the texture's turn and while it is hot, as `due` says, and
 /// where the log cannot answer the bytes are digested at every asking, a
 /// video's uploaded unread, as [`Unwatched`] says; a digest that differs
 /// from the last upload's makes it due. Memory found partly readable is
