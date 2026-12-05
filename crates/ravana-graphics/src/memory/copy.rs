@@ -527,6 +527,13 @@ pub struct Copy {
     used: AtomicU64,
     /// The frame it was last asked for in.
     used_frame: AtomicU64,
+    /// Whether it is the title's graphics heap fed on the card,
+    /// `super::feed`: its buffer is on the card and fed by the title's
+    /// statements alone; nothing refreshes it, declares its shaders'
+    /// writes or brings them back.
+    fed: bool,
+    /// What it holds of final ranges of title memory, `super::finals`.
+    finals: super::finals::Held,
 }
 
 /// Puts the runs where `merged` differs from `title`, both of title
@@ -555,6 +562,8 @@ fn put_runs(at: usize, merged: &[u8], title: &[u8]) -> bool {
             tracing::warn!(target: "d3d12", address = format_args!("{:#x}", at + index), "what shaders wrote could not be put into title memory");
         }
         ravana_watch::ask::our_writes(at + index, end - index);
+        super::feed::layer_wrote(at + index, end - index);
+        super::finals::written(at + index, end - index, true);
         put = true;
         index = end;
     }
@@ -713,6 +722,8 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     }
     let written = ravana_sys::safe::write(to, &held);
     ravana_watch::ask::our_writes(to, bytes);
+    super::feed::layer_wrote(to, bytes);
+    super::finals::written(to, bytes, false);
     if !written {
         left_out(
             to,
@@ -792,7 +803,28 @@ impl Copy {
             written: AtomicBool::new(false),
             used: AtomicU64::new(0),
             used_frame: AtomicU64::new(0),
+            fed: false,
+            finals: super::finals::Held::new(),
         }
+    }
+
+    /// The title's graphics heap of `length` bytes from `start` fed on the
+    /// card in `buffer`, a buffer of the card's own memory shaders bind,
+    /// `super::feed`; `myself` is the reference it will be shared by. Its
+    /// memory counts as unwatched and as written, so nothing asks the write
+    /// log of it and a title copy reads it where the card holds it.
+    pub fn fed(start: u64, length: u64, buffer: Buffer, myself: Weak<Self>) -> Self {
+        let mut copy = Self::new(start, length, (buffer, None), false, myself);
+        *copy.unwatched.get_mut() = true;
+        *copy.on_views.get_mut() = false;
+        *copy.written.get_mut() = true;
+        copy.fed = true;
+        copy
+    }
+
+    /// Whether it is the title's graphics heap fed on the card.
+    pub fn is_fed(&self) -> bool {
+        self.fed
     }
 
     /// The offsets of `[address, address + length)` cut to the copy; none
@@ -810,6 +842,9 @@ impl Copy {
     /// submission still declares it or another declared it last; one
     /// submission counts once, however often it declares.
     pub fn declare(&self, range: (u64, u64), submission: u64) {
+        if self.fed {
+            return;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         match pending.iter_mut().find(|writes| writes.range == range) {
             Some(writes) => {
@@ -1345,6 +1380,8 @@ impl Copy {
         }
         if !landed.own_view {
             ravana_watch::ask::our_writes(title + low, high - low);
+            super::feed::layer_wrote(title + low, high - low);
+            super::finals::written(title + low, high - low, true);
         }
         self.note_landed(from + low as u64, from + high as u64);
     }
@@ -1687,7 +1724,8 @@ impl Copy {
     /// title memory, spec 01 3.9: the bytes taken. Ranges shaders of
     /// submissions not done yet may be writing are left alone, and only the
     /// gaps between them brought up; a submission declares its own after its
-    /// refreshes, so these are the flights' alone.
+    /// refreshes, so these are the flights' alone. Nothing for the fed
+    /// heap, which the title's statements feed.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
         self.refresh_with(address, length, false)
     }
@@ -1702,6 +1740,9 @@ impl Copy {
     /// [`Copy::refresh`], the look whether the log knows nothing new left
     /// out when `checked`.
     fn refresh_with(&self, address: u64, length: u64, checked: bool) -> u64 {
+        if self.fed {
+            return 0;
+        }
         let from = address.max(self.start);
         let to = address.saturating_add(length).min(self.start + self.length);
         if from >= to {
@@ -1734,12 +1775,37 @@ impl Copy {
     }
 
     /// Brings `[from, to)` of the copy, where no shader of a submission not
-    /// done yet writes, up to date with title memory: the bytes taken.
-    /// Nothing is asked or taken where the write log already knows nothing
-    /// new was written there, looked at unless `checked`; otherwise the log
-    /// is asked what was written and only stale runs are taken; memory it
+    /// done yet writes, up to date with title memory: the bytes taken. The
+    /// parts of final ranges it meets are taken once a generation and else
+    /// left alone, nothing asked, `super::finals`. Elsewhere nothing is
+    /// asked or taken where the write log already knows nothing new was
+    /// written there, looked at unless `checked`; otherwise the log is
+    /// asked what was written and only stale runs are taken; memory it
     /// cannot answer for is marked not watched, for good, and taken whole.
     fn refresh_free(&self, from: u64, to: u64, checked: bool) -> u64 {
+        let (Ok(low), Ok(high)) = (usize::try_from(from), usize::try_from(to)) else {
+            return self.refresh_plain(from, to, checked);
+        };
+        let finals = super::finals::refresh(&self.finals, (low, high), |start, end| {
+            let (start, end) = (start as u64, end as u64);
+            self.take(start, end);
+            end - start
+        });
+        let Some((plain, taken)) = finals else {
+            return self.refresh_plain(from, to, checked);
+        };
+        taken
+            + plain
+                .into_iter()
+                .map(|(start, end)| self.refresh_plain(start as u64, end as u64, false))
+                .sum::<u64>()
+    }
+
+    /// Brings `[from, to)`, which shaders of no flight write and no final
+    /// range meets, up to date as the write log answers for it, the look
+    /// whether it knows nothing new left out when `checked`: the bytes
+    /// taken.
+    fn refresh_plain(&self, from: u64, to: u64, checked: bool) -> u64 {
         if !self.unwatched.load(Ordering::Relaxed) {
             if !checked {
                 let looking = std::time::Instant::now();

@@ -94,6 +94,7 @@ pub fn view_mapped(at: usize, len: usize, section: u64, offset: u64) {
 /// otherwise be taken for true of the next memory at the address.
 pub fn freed(at: usize, len: usize) {
     crate::combined::forget(at, len);
+    crate::reservations::forget(at, len);
     hooks::tell(Told::Freed, at, len);
     guards::freed(at, len);
 }
@@ -102,6 +103,13 @@ pub fn freed(at: usize, len: usize) {
 /// processor writes and the card reads.
 pub fn write_combined(at: usize, len: usize) {
     crate::combined::add(at, len);
+}
+
+/// The game reserved `[at, at + len)` with the XMem flags `flags`, or
+/// split it off a placeholder of its own so: noted for what the flags say
+/// the range is for.
+pub fn reserved(at: usize, len: usize, flags: u64) {
+    crate::reservations::add(at, len, flags);
 }
 
 /// The platform allocated or committed `[at, at + len)` for the game: the

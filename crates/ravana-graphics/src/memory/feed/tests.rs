@@ -1,0 +1,99 @@
+//! The title's graphics heap fed on the card: made over the heap's
+//! reservation at the first ask once the hooks are in, filled whole, fed at
+//! the title's statements outside the card's own ranges, sent up ahead of
+//! the lists, and never refreshed nor declared written by a list.
+
+use std::sync::{Arc, PoisonError};
+
+use super::{Event, HEAP_FLAGS, cards_own, holds, hooked, made, send, written};
+use crate::list::host::HostList;
+use crate::memory::factory::{Kind, make};
+
+/// The `bytes` bytes from `at` of `resource` on the card, read back by a
+/// list run at once.
+fn read_back(
+    host: &crate::host::Host,
+    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    at: u64,
+    bytes: u64,
+) -> Vec<u8> {
+    let back = make(host, Kind::ReadBack, bytes).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&back.resource, 0, resource, at, bytes);
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+    let length = usize::try_from(bytes).unwrap();
+    unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), length) }
+        .to_vec()
+}
+
+/// On the card: with a reservation made with the heap's flags and the
+/// hooks in, the first ask of a buffer in it makes the heap's one copy over
+/// the reservation, filled whole from title memory, and an ask of another
+/// range there finds the same copy; a list asks it neither brought up nor
+/// declared written. Announced bytes go up ahead of the next lists, but
+/// those in the card's own ranges, and bytes written and not announced do
+/// not.
+#[test]
+fn the_heap_is_fed_at_announcements() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1D_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    assert!(ravana_sys::safe::write(memory, &vec![0x11; size]));
+    ravana_watch::notices::reserved(memory, size, HEAP_FLAGS);
+    hooked();
+    let copy = crate::memory::table::find(host, base + 0x1000, 0x100).unwrap();
+    assert!(copy.is_fed() && made() && holds(base, length));
+    assert_eq!(copy.range(), (base, length));
+    let again = crate::memory::table::find(host, base + 0x3_0000, 0x40).unwrap();
+    assert!(Arc::ptr_eq(&copy, &again));
+    let mut list = HostList::fresh(host).unwrap();
+    list.refresh(&copy, base, 0x100);
+    list.declare_written(&copy, base, 0x100);
+    assert!(list.steps().is_empty() && list.declared().is_empty());
+    list.recycle();
+    assert!(ravana_sys::safe::write(memory + 0x2000, &[0x22; 0x100]));
+    written(memory + 0x2000, 0x100, Event::Material);
+    assert!(ravana_sys::safe::write(memory + 0x4000, &[0x33; 0x100]));
+    cards_own(&[(memory + 0x4000, memory + 0x4080)]);
+    written(memory + 0x4000, 0x100, Event::WriteBack);
+    assert!(ravana_sys::safe::write(memory + 0x6000, &[0x44; 0x100]));
+    send(host);
+    cards_own(&[]);
+    let read = read_back(host, &copy.shader_buffer().resource, 0, 0x8000);
+    let runs = [
+        (0, 0x2000, 0x11),
+        (0x2000, 0x2100, 0x22),
+        (0x2100, 0x4080, 0x11),
+        (0x4080, 0x4100, 0x33),
+        (0x4100, 0x8000, 0x11),
+    ];
+    for (from, to, byte) in runs {
+        assert!(
+            read[from..to].iter().all(|&found| found == byte),
+            "{from:#x}..{to:#x} {:?}",
+            &read[from..to.min(from + 32)]
+        );
+    }
+}

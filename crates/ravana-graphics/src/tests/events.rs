@@ -40,6 +40,7 @@ fn placed_views_are_served_at_their_events() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     ravana_sys::probe::install();
+    crate::resource::events::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let views = view_heap(4);
     let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
         release(views);

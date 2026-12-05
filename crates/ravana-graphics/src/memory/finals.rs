@@ -1,0 +1,359 @@
+//! Final ranges of title memory: bytes the title said, through a call of
+//! its own, it will not write until a later call of its own says
+//! otherwise. A copy takes a final range's bytes once per generation and
+//! from then on neither asks the write log about them nor copies them
+//! again; outside final ranges, and for a range no longer final,
+//! everything is as before. Each class of final range has its own title
+//! calls, which the title-side hooks tell; a buffer of the title's
+//! write-combined heap is final from the end of a write of the title's to
+//! the next. A final range has a generation no other range has had: a new
+//! one over it takes its place, and the class's own ends end it. Ravana's
+//! own writes into title memory end what is final where they write, so the
+//! write log and the guards see them as everywhere else.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+/// The classes of final ranges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// A buffer of the title's write-combined heap.
+    WriteCombined,
+}
+
+/// Why final ranges stopped being final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// A new final range over them.
+    Replaced,
+    /// A write of Ravana's that puts what shaders wrote into title memory.
+    CopiedBack,
+    /// Any other write of Ravana's into title memory.
+    Written,
+    /// A write lock of the title's opened over them.
+    LockOpened,
+    /// Their buffer's memory went back to its heap.
+    Released,
+    /// A fresh allocation of a buffer over them.
+    Allocated,
+}
+
+/// How many kinds of [`Ended`] there are.
+const ENDS: usize = 6;
+
+/// A final range: title addresses `[start, end)`.
+#[derive(Debug)]
+pub struct Final {
+    /// Its first byte.
+    pub start: usize,
+    /// The byte past its end.
+    pub end: usize,
+    /// Its generation, which no other range has had.
+    pub generation: u64,
+    /// Its class.
+    pub class: Class,
+    /// Where its class's title calls name it: a buffer's memory, its
+    /// allocation's start, which a release names.
+    pub origin: usize,
+}
+
+/// The final ranges by start; they never overlap.
+static FINALS: RwLock<BTreeMap<usize, Arc<Final>>> = RwLock::new(BTreeMap::new());
+
+/// The lowest start and highest end any final range had, never narrowed:
+/// most ranges asked about lie outside and are answered without a lock.
+static SPAN: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
+
+/// The next generation.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Since the meter last spoke: ranges made and their bytes, bytes copies
+/// took of final ranges and bytes they left alone, then ranges ended by
+/// why.
+static COUNTS: [AtomicU64; 4 + ENDS] = [const { AtomicU64::new(0) }; 4 + ENDS];
+
+/// Whether the line was given to the meter.
+static SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The final ranges, read.
+fn finals() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Final>>> {
+    FINALS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The final ranges, to change.
+fn finals_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Final>>> {
+    FINALS.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `[from, to)` may share a byte with a final range, asked with no
+/// lock.
+pub fn touches(from: usize, to: usize) -> bool {
+    from < to && from < SPAN[1].load(Ordering::Relaxed) && to > SPAN[0].load(Ordering::Relaxed)
+}
+
+/// The final ranges of `map` sharing a byte with `[from, to)`, in address
+/// order; as they never overlap, their ends rise with their starts.
+fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec<Arc<Final>> {
+    let mut found: Vec<Arc<Final>> = map
+        .range(..to)
+        .rev()
+        .take_while(|(_, last)| last.end > from)
+        .map(|(_, last)| Arc::clone(last))
+        .collect();
+    found.reverse();
+    found
+}
+
+/// Whether the byte at `at` lies in a final range of `class`.
+pub fn in_class(class: Class, at: usize) -> bool {
+    touches(at, at + 1)
+        && overlapping(&finals(), at, at + 1)
+            .iter()
+            .any(|last| last.class == class)
+}
+
+/// Takes the final ranges of `map` sharing a byte with `[from, to)` out,
+/// counted under `why`.
+fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: Ended) {
+    for gone in overlapping(map, from, to) {
+        map.remove(&gone.start);
+        COUNTS[4 + why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Ends the final ranges sharing a byte with `[from, to)`, counted under
+/// `why`; the write lock is taken only when there are any.
+pub fn end(from: usize, to: usize, why: Ended) {
+    if !touches(from, to) || overlapping(&finals(), from, to).is_empty() {
+        return;
+    }
+    end_in(&mut finals_mut(), from, to, why);
+}
+
+/// Ends the final ranges of `class` whose origin is `origin`, from it on
+/// in address order: a buffer's, which lie in its allocation, starting at
+/// its origin and holding no other buffer's.
+pub fn end_origin(class: Class, origin: usize, why: Ended) {
+    if !touches(origin, usize::MAX) {
+        return;
+    }
+    let mine = |map: &BTreeMap<usize, Arc<Final>>| -> Vec<usize> {
+        map.range(origin..)
+            .take_while(|(_, last)| last.class == class && last.origin == origin)
+            .map(|(&start, _)| start)
+            .collect()
+    };
+    if mine(&finals()).is_empty() {
+        return;
+    }
+    let mut map = finals_mut();
+    for start in mine(&map) {
+        map.remove(&start);
+        COUNTS[4 + why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Makes `[start, end)` final from now on, of `class`, its class's calls
+/// naming it by `origin`, with a new generation, in place of any final
+/// range it overlaps: the generation.
+pub fn make(class: Class, (start, end): (usize, usize), origin: usize) -> u64 {
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+    let mut map = finals_mut();
+    end_in(&mut map, start, end, Ended::Replaced);
+    map.insert(
+        start,
+        Arc::new(Final {
+            start,
+            end,
+            generation,
+            class,
+            origin,
+        }),
+    );
+    drop(map);
+    SPAN[0].fetch_min(start, Ordering::Relaxed);
+    SPAN[1].fetch_max(end, Ordering::Relaxed);
+    COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    COUNTS[1].fetch_add(u64::try_from(end - start).unwrap_or(0), Ordering::Relaxed);
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    generation
+}
+
+/// Ravana is about to write title memory `[at, at + length)` itself, a
+/// landing of what shaders wrote when `copied_back`: what is final there
+/// stops being so, and the write log and the guards see the write as
+/// everywhere else.
+pub fn written(at: usize, length: usize, copied_back: bool) {
+    if length == 0 {
+        return;
+    }
+    let why = if copied_back {
+        Ended::CopiedBack
+    } else {
+        Ended::Written
+    };
+    end(at, at.saturating_add(length), why);
+}
+
+/// What a copy holds of final ranges: per range, by its start, its
+/// generation and the parts of it taken at that generation, in order and
+/// apart.
+#[derive(Debug, Default)]
+pub struct Held(Mutex<Parts>);
+
+/// What a copy holds of final ranges: by each range's start, its
+/// generation and the parts taken at it.
+type Parts = BTreeMap<usize, (u64, Vec<(usize, usize)>)>;
+
+impl Held {
+    /// Nothing held.
+    pub const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+
+    /// What it holds, its lock taken.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Parts> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes `[from, to)` of `last` taken at its generation, unless another
+    /// generation took its entry meanwhile, as what was taken then is not
+    /// its bytes.
+    fn mark(&self, last: &Final, (from, to): (usize, usize)) {
+        let mut held = self.lock();
+        let entry = held
+            .entry(last.start)
+            .or_insert_with(|| (last.generation, Vec::new()));
+        if entry.0 != last.generation {
+            return;
+        }
+        let parts = &mut entry.1;
+        parts.push((from, to));
+        parts.sort_unstable();
+        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(parts.len());
+        for &(low, high) in parts.iter() {
+            match joined.last_mut() {
+                Some(previous) if low <= previous.1 => previous.1 = previous.1.max(high),
+                _ => joined.push((low, high)),
+            }
+        }
+        *parts = joined;
+    }
+}
+
+/// `[from, to)` without `parts`, in order and apart.
+fn missing(parts: &[(usize, usize)], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = from;
+    for &(low, high) in parts {
+        if high <= at {
+            continue;
+        }
+        if low >= to {
+            break;
+        }
+        if low > at {
+            out.push((at, low));
+        }
+        at = at.max(high);
+        if at >= to {
+            break;
+        }
+    }
+    if at < to {
+        out.push((at, to));
+    }
+    out
+}
+
+/// Brings `[from, to)` of a copy up to date as far as final ranges go: the
+/// parts of final ranges the copy does not hold at their generation are
+/// taken with `take`, from title memory into the copy, which gives the
+/// bytes it took, and noted in `held`; the parts it holds are left alone,
+/// nothing asked. The parts outside final ranges, in order, for the caller
+/// to bring up to date as before, and what `take` gave in all; none where
+/// no final range meets `[from, to)`, nothing done.
+pub fn refresh(
+    held: &Held,
+    (from, to): (usize, usize),
+    mut take: impl FnMut(usize, usize) -> u64,
+) -> Option<(Vec<(usize, usize)>, u64)> {
+    if !touches(from, to) {
+        return None;
+    }
+    let met = overlapping(&finals(), from, to);
+    if met.is_empty() {
+        return None;
+    }
+    let mut plain = Vec::new();
+    let mut wanted: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
+    let mut left = 0;
+    {
+        let mut entries = held.lock();
+        entries.retain(|&start, &mut (generation, _)| {
+            !(from <= start && start < to)
+                || met
+                    .iter()
+                    .any(|last| last.start == start && last.generation == generation)
+        });
+        let mut at = from;
+        for last in &met {
+            let (low, high) = (last.start.max(from), last.end.min(to));
+            if at < low {
+                plain.push((at, low));
+            }
+            let entry = entries
+                .entry(last.start)
+                .or_insert_with(|| (last.generation, Vec::new()));
+            if entry.0 != last.generation {
+                *entry = (last.generation, Vec::new());
+            }
+            let parts = missing(&entry.1, low, high);
+            let taking: usize = parts.iter().map(|&(start, end)| end - start).sum();
+            left += high - low - taking;
+            wanted.extend(parts.into_iter().map(|(start, end)| (start, end, last)));
+            at = high;
+        }
+        if at < to {
+            plain.push((at, to));
+        }
+    }
+    let mut taken = 0;
+    for &(start, end, last) in &wanted {
+        taken += take(start, end);
+        held.mark(last, (start, end));
+    }
+    COUNTS[2].fetch_add(taken, Ordering::Relaxed);
+    COUNTS[3].fetch_add(u64::try_from(left).unwrap_or(0), Ordering::Relaxed);
+    Some((plain, taken))
+}
+
+/// Tells the final ranges of the last second, when there were any: ranges
+/// made and their kibibytes, the kibibytes copies took of final ranges and
+/// left alone, and ranges ended by why.
+fn speak(_frames: u64, _long: bool) {
+    let counts: [u64; 4 + ENDS] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    if counts.iter().all(|&amount| amount == 0) {
+        return;
+    }
+    tracing::info!(
+        target: "d3d12",
+        made = counts[0],
+        made_kib = counts[1] >> 10,
+        taken_kib = counts[2] >> 10,
+        left_alone_kib = counts[3] >> 10,
+        replaced = counts[4 + Ended::Replaced as usize],
+        copied_back = counts[4 + Ended::CopiedBack as usize],
+        written = counts[4 + Ended::Written as usize],
+        locks_opened = counts[4 + Ended::LockOpened as usize],
+        released = counts[4 + Ended::Released as usize],
+        allocated = counts[4 + Ended::Allocated as usize],
+        "final ranges of title memory in the last second"
+    );
+}
+
+#[cfg(test)]
+mod tests;

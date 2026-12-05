@@ -7,7 +7,7 @@
 //! request enqueued before it on its queue has finished, with the first
 //! failure in queue order since the status before, or success.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
@@ -103,8 +103,9 @@ struct Lane {
     reads: VecDeque<(u64, Request, u64, u64)>,
     /// Submitted marks waiting to be due, by sequence.
     marks: VecDeque<(u64, Mark)>,
-    /// Reads running.
-    running: BTreeSet<u64>,
+    /// Reads running, by sequence, with the range each writes when its
+    /// destination is an address.
+    running: BTreeMap<u64, Option<(usize, usize)>>,
     /// Reads that failed, by sequence, not yet given to a status.
     failures: BTreeMap<u64, i32>,
     /// Bytes started, for picking among a class's lanes.
@@ -201,7 +202,7 @@ impl State {
                 unsubmitted: VecDeque::new(),
                 reads: VecDeque::new(),
                 marks: VecDeque::new(),
-                running: BTreeSet::new(),
+                running: BTreeMap::new(),
                 failures: BTreeMap::new(),
                 clock: 0,
                 errors: (0, S_OK),
@@ -312,7 +313,7 @@ impl State {
             return None;
         }
         let (sequence, request, enqueued, submitted) = lane.reads.pop_front()?;
-        lane.running.insert(sequence);
+        lane.running.insert(sequence, writes_to(&request));
         self.staged += staging;
         let size = u64::from(request.destination_size)
             .max(u64::from(request.source_size))
@@ -381,6 +382,21 @@ impl State {
         self.lanes.remove(&id);
     }
 
+    /// Whether a read not finished, enqueued, waiting or running, writes
+    /// any of `[at, at + len)` by address.
+    pub fn writes(&self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len.max(1));
+        let meets = |range: Option<(usize, usize)>| {
+            range.is_some_and(|(from, bytes)| from < end && at < from.saturating_add(bytes.max(1)))
+        };
+        self.lanes.values().any(|lane| {
+            lane.unsubmitted.iter().any(
+                |command| matches!(command, Command::Read(request, _) if meets(writes_to(request))),
+            ) || lane.reads.iter().any(|read| meets(writes_to(&read.1)))
+                || lane.running.values().any(|&range| meets(range))
+        })
+    }
+
     /// Queue `id`'s free command slots and the commands until it submits
     /// itself.
     pub fn room(&self, id: u64) -> (u16, u16) {
@@ -402,6 +418,16 @@ impl Default for State {
     }
 }
 
+/// The range `request` writes when its destination is an address: none
+/// for a list of pages.
+fn writes_to(request: &Request) -> Option<(usize, usize)> {
+    if request.goes_to_pages() {
+        return None;
+    }
+    let bytes = usize::try_from(request.destination_size).ok()?;
+    Some((request.destination.addr(), bytes))
+}
+
 /// Drops a command that will never run, letting go of what it holds.
 fn drop_command(command: Command, out: &mut Vec<Completion>) {
     match command {
@@ -419,8 +445,8 @@ fn write_due(id: u64, lane: &mut Lane, out: &mut Vec<Completion>) {
         let read_before = lane.reads.front().is_some_and(|read| read.0 < sequence)
             || lane
                 .running
-                .first()
-                .is_some_and(|&running| running < sequence);
+                .first_key_value()
+                .is_some_and(|(&running, _)| running < sequence);
         if read_before {
             return;
         }
@@ -592,6 +618,14 @@ fn work() {
         scheduler.finished.notify_all();
         complete(completions);
     }
+}
+
+/// Whether a storage read not finished writes any of `[at, at + len)` by
+/// address; `false` before the first queue.
+pub fn writes(at: usize, len: usize) -> bool {
+    SCHEDULER
+        .get()
+        .is_some_and(|scheduler| lock(scheduler).writes(at, len))
 }
 
 /// Opens a queue.

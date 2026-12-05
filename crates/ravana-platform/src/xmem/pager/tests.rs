@@ -1,0 +1,270 @@
+//! Tests of the allocator of streamed memory over an arena of the test's
+//! own, its pages committed and decommitted through the game's own calls,
+//! with the pager's lock and counters on a page of the test's.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use ravana_sys::vm::{self, Placement};
+
+use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
+use super::{BREACHES, GAME, Locked, ResourceMap, Title, estimate, map_chunks, unmap_chunks};
+
+/// One test at a time: the counts are the process's.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// Whether a storage read writes everything, for the resting test.
+static READ_WRITES: AtomicBool = AtomicBool::new(false);
+
+/// The pager's lock function, which the tests need not take.
+unsafe extern "system" fn lock(_lock: usize) {}
+
+/// Whether [`READ_WRITES`] says a read writes anything.
+fn reads(_at: usize, _len: usize) -> bool {
+    READ_WRITES.load(Ordering::Relaxed)
+}
+
+/// The arena's calls in the tests: the game's commits and decommits, and
+/// the test's reads.
+const CALLS: Calls = Calls {
+    commit: GAME.commit,
+    decommit: GAME.decommit,
+    writes: reads,
+};
+
+/// An arena of `pages` pages reserved as the game's windows are, and a
+/// title whose counters lie on a page of the test's, the budget `budget`.
+struct Setup {
+    /// The arena.
+    arena: Arena,
+    /// Its first byte.
+    base: usize,
+    /// The title.
+    title: Title,
+    /// The page of the counters.
+    counters: usize,
+}
+
+impl Setup {
+    /// The arena and title.
+    fn new(pages: usize, budget: u64) -> Self {
+        let base = super::reserve(pages * super::arena::PAGE).unwrap();
+        let counters = vm::allocate(None, 0x1000, 0x3000, 0x04, Placement::ANYWHERE).unwrap();
+        let take = lock as *const () as usize;
+        let title = Title {
+            lock: counters,
+            take_lock: take,
+            give_lock: take,
+            used: counters + 8,
+            budget: counters + 16,
+            starved: counters + 24,
+            peak: counters + 32,
+        };
+        unsafe { std::ptr::with_exposed_provenance_mut::<u64>(title.budget).write(budget) };
+        Self {
+            arena: Arena::new(base, pages, CALLS),
+            base,
+            title,
+            counters,
+        }
+    }
+
+    /// Hands out `map`'s memory.
+    fn map(&mut self, map: &mut Map) -> bool {
+        let locked = Locked::take(self.title);
+        map_chunks(&mut self.arena, &locked, map.view())
+    }
+
+    /// Gives `map`'s memory back.
+    fn unmap(&mut self, map: &mut Map) {
+        let locked = Locked::take(self.title);
+        unmap_chunks(&mut self.arena, &locked, map.view());
+    }
+
+    /// Whether the page at `at` is committed.
+    fn committed(at: usize) -> bool {
+        vm::query(at).is_ok_and(|region| region.state == 0x1000)
+    }
+}
+
+impl Drop for Setup {
+    /// Lets the arena and the counters go.
+    fn drop(&mut self) {
+        let _ = unsafe { vm::free(self.base, 0, 0x8000) };
+        let _ = unsafe { vm::free(self.counters, 0, 0x8000) };
+    }
+}
+
+/// The word of a title's counters at `at`.
+fn word(at: usize) -> u64 {
+    unsafe { std::ptr::with_exposed_provenance::<u64>(at).read() }
+}
+
+/// A resource map of the test's: header, base, and chunks of source,
+/// destination and size.
+struct Map(Vec<u64>);
+
+impl Map {
+    /// A map of `processor` chunk sizes then `card` ones, page count `kept`.
+    fn new(processor: &[u64], card: &[u64], kept: u16) -> Self {
+        let header = u64::try_from(processor.len()).unwrap()
+            | u64::try_from(card.len()).unwrap() << 8
+            | u64::from(kept) << 16;
+        let mut words = vec![header, 0];
+        for &size in processor.iter().chain(card) {
+            words.extend([0, 0, size]);
+        }
+        Self(words)
+    }
+
+    /// The map as the allocator reads it.
+    fn view(&mut self) -> ResourceMap {
+        unsafe { ResourceMap::new(self.0.as_mut_ptr().cast()) }
+    }
+
+    /// Chunk `index`'s destination.
+    fn at(&self, index: usize) -> usize {
+        usize::try_from(self.0[2 + 3 * index + 1]).unwrap()
+    }
+
+    /// The map's base.
+    fn base(&self) -> u64 {
+        self.0[1]
+    }
+}
+
+/// A block and a run of slots are handed out committed and writable, the
+/// map's base its first chunk's, counted as the pager counts them; given
+/// back, the count returns to nothing and the pages to the system.
+#[test]
+fn blocks_and_slots_go_out_and_come_back() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(64, 64 << 20);
+    let mut map = Map::new(&[0x2000], &[200 << 10], 0);
+    assert!(setup.map(&mut map));
+    let (slots, block) = (map.at(0), map.at(1));
+    assert_eq!(map.base(), u64::try_from(slots).unwrap());
+    let end = setup.base + 64 * super::arena::PAGE;
+    assert!(slots >= setup.base && slots + 0x2000 <= end && block + (256 << 10) <= end);
+    assert_eq!(block % (256 << 10), setup.base % (256 << 10));
+    for at in [slots, slots + 0x1FFF, block, block + (200 << 10) - 1] {
+        unsafe { std::ptr::with_exposed_provenance_mut::<u8>(at).write(7) };
+    }
+    assert_eq!(word(setup.title.used), (64 << 10) + (256 << 10));
+    assert_eq!(word(setup.title.peak), (64 << 10) + (256 << 10));
+    setup.unmap(&mut map);
+    assert_eq!(word(setup.title.used), 0);
+    assert!(!Setup::committed(block));
+    assert!(!Setup::committed(slots));
+    assert_eq!(setup.arena.held(), (0, 0));
+}
+
+/// Small chunks of one side share a page, slot after slot; the card's
+/// never share the processor's.
+#[test]
+fn small_chunks_share_pages_by_side() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(16, 64 << 20);
+    let mut first = Map::new(&[0x1000], &[], 0);
+    let mut second = Map::new(&[0x800], &[], 0);
+    let mut card = Map::new(&[], &[0x1000], 0);
+    assert!(setup.map(&mut first) && setup.map(&mut second) && setup.map(&mut card));
+    assert_eq!(second.at(0), first.at(0) + 0x1000);
+    assert_ne!(card.at(0) & !0xFFFF, first.at(0) & !0xFFFF);
+    assert_eq!(word(setup.title.used), 2 << 16);
+    setup.unmap(&mut first);
+    setup.unmap(&mut second);
+    setup.unmap(&mut card);
+    assert_eq!(word(setup.title.used), 0);
+}
+
+/// A map whose estimate passes the budget is refused, the starved byte
+/// set and nothing handed out; one refused for room is undone whole.
+#[test]
+fn refused_maps_hand_out_nothing() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(4, 128 << 10);
+    let mut big = Map::new(&[], &[192 << 10], 0);
+    assert!(!setup.map(&mut big));
+    assert_eq!(word(setup.title.starved) & 0xFF, 1);
+    assert_eq!(setup.arena.held(), (0, 0));
+    let mut setup = Setup::new(4, 64 << 20);
+    let mut two = Map::new(&[192 << 10], &[192 << 10], 0);
+    assert!(!setup.map(&mut two));
+    assert_eq!(word(setup.title.used), 0);
+    assert_eq!(setup.arena.held(), (0, 0));
+    assert_eq!(setup.arena.free_pages(), 4);
+}
+
+/// A release of memory not handed out is refused and counted, and changes
+/// nothing.
+#[test]
+fn releases_of_nothing_are_refused() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(16, 64 << 20);
+    let mut map = Map::new(&[], &[128 << 10], 0);
+    assert!(setup.map(&mut map));
+    setup.unmap(&mut map);
+    let before = BREACHES.load(Ordering::Relaxed);
+    setup.unmap(&mut map);
+    assert_eq!(BREACHES.load(Ordering::Relaxed), before + 1);
+    assert_eq!(word(setup.title.used), 0);
+    assert_eq!(setup.arena.free_pages(), 16);
+}
+
+/// A block given back while a storage read writes it rests, kept from the
+/// next hand-out, and goes back to the free ones once the read is done.
+#[test]
+fn blocks_rest_while_reads_write_them() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(16, 64 << 20);
+    let mut first = Map::new(&[], &[128 << 10], 0);
+    assert!(setup.map(&mut first));
+    READ_WRITES.store(true, Ordering::Relaxed);
+    setup.unmap(&mut first);
+    assert_eq!(setup.arena.held().1, 1);
+    let mut second = Map::new(&[], &[128 << 10], 0);
+    assert!(setup.map(&mut second));
+    assert_ne!(second.at(0), first.at(0));
+    READ_WRITES.store(false, Ordering::Relaxed);
+    let mut third = Map::new(&[], &[128 << 10], 0);
+    assert!(setup.map(&mut third));
+    assert_eq!(third.at(0), first.at(0));
+    assert_eq!(setup.arena.held().1, 0);
+    setup.unmap(&mut second);
+    setup.unmap(&mut third);
+    assert_eq!(word(setup.title.used), 0);
+}
+
+/// A map with a page count keeps its last processor chunk's first slots:
+/// a one-page block becomes a small page whose later slots go to the next
+/// small chunk.
+#[test]
+fn page_counts_trim_the_last_processor_chunk() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(16, 64 << 20);
+    let mut map = Map::new(&[64 << 10], &[], 3);
+    assert!(setup.map(&mut map));
+    let page = map.at(0);
+    setup.unmap(&mut map);
+    assert_eq!(word(setup.title.used), 64 << 10);
+    let mut small = Map::new(&[0x1000], &[], 0);
+    assert!(setup.map(&mut small));
+    assert_eq!(small.at(0), page + 3 * 0x1000);
+}
+
+/// The pager's estimate, the free runs of a small page and the slots that
+/// fit in it.
+#[test]
+fn estimates_and_runs() {
+    let mut map = Map::new(&[0x1000, 0x1800, 1 << 20], &[], 0);
+    assert_eq!(estimate(map.view(), 3), (1 << 20) + 0x1_0000);
+    assert_eq!(longest_free(0), (0, 16));
+    assert_eq!(longest_free(0b0000_0000_0000_0111), (3, 13));
+    assert_eq!(longest_free(u16::MAX), (0, 0));
+    assert_eq!(first_fit(0b0000_0000_0000_0101, 1), Some(1));
+    assert_eq!(first_fit(0b0000_0000_0000_0101, 2), Some(3));
+    assert_eq!(first_fit(u16::MAX, 1), None);
+    assert_eq!(slot_bits(2, 3), 0b11100);
+    assert_eq!(slot_bits(0, 16), u16::MAX);
+}

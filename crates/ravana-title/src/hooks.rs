@@ -1,0 +1,358 @@
+//! Where a known build keeps the functions Ravana puts its own code in
+//! place of, and the globals that code reads: each function's offset from
+//! the image's base, its first whole instructions, compared byte for byte
+//! before a jump is written over them, and what it does.
+
+use crate::identity;
+
+mod combined;
+mod heap;
+
+pub use combined::WriteCombinedWrites;
+pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
+
+/// A function of the game's that Ravana's code takes the place of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Function {
+    /// Its offset from the image's base.
+    pub offset: usize,
+    /// Its first whole instructions, five bytes or more, none a relative
+    /// branch or a branch's target: what a jump written at its start
+    /// covers.
+    pub start: &'static [u8],
+    /// The offsets in `start` of the 32-bit displacements of RIP-relative
+    /// operands.
+    pub moved: &'static [usize],
+}
+
+/// The game's streaming pager, which hands streamed resources memory in
+/// two windows of its own, one the processor reads and one the card reads,
+/// with pool pages mapped under both: every call the rest of the game
+/// makes into it for memory, the read-back that chooses between a copy
+/// and a read in place by its windows, and the lock and counters the
+/// calls keep. Ravana replaces the functions whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamPager {
+    /// `init(window_size, pool_size) -> bool`: reserves the windows, or
+    /// takes the ones the boot reserved, then the pool's pages, its view
+    /// and the pager's copy queue; false when window A is set already.
+    /// Called once, at the graphics start, after the device is made.
+    pub init: Function,
+    /// `map(commands, map) -> bool`: memory for every chunk of a resource
+    /// map, or for none; under the pager's lock.
+    pub map: Function,
+    /// `unmap(commands, map)`: a resource map's chunks given back; under
+    /// the pager's lock.
+    pub unmap: Function,
+    /// `span(address, size) -> u64`: a storage read's destination as a
+    /// span of pool pages, 0 for none, when the read names the address.
+    pub span: Function,
+    /// `read_back(item) -> u64`: sizes a texture's read-back and says
+    /// where the processor reads it, a copy in the general heap when one
+    /// is wanted and the windows differ, else the texture's memory moved
+    /// from window B to window A.
+    pub read_back: Function,
+    /// The functions the read-back calls.
+    pub read_back_calls: ReadBackCalls,
+    /// `write_back(map)`, which every place function of the streaming
+    /// stores ends with, on the resource's map once the resource is built:
+    /// while the windows are one it writes back every cache line of the
+    /// map's card chunks, for the console's card to see what its processor
+    /// wrote, and otherwise does nothing.
+    pub write_back: Function,
+    /// The pager's lock.
+    pub lock: usize,
+    /// The functions that take and give the lock, each given its address.
+    pub take_lock: usize,
+    /// See [`StreamPager::take_lock`].
+    pub give_lock: usize,
+    /// The pool's bytes in use, eight bytes, written under the lock.
+    pub used: usize,
+    /// The pool's budget, eight bytes.
+    pub budget: usize,
+    /// A byte set when a map is refused for the budget.
+    pub starved: usize,
+    /// The highest the bytes in use stood, eight bytes.
+    pub peak: usize,
+    /// The ten category budgets, eight bytes each, set with the pool's.
+    pub categories: usize,
+    /// The window the boot reserved, and its size, which takes the place
+    /// of the init's.
+    pub reserved: usize,
+    /// See [`StreamPager::reserved`].
+    pub reserved_size: usize,
+    /// Window A's base, the processor's.
+    pub window_a: usize,
+    /// The bytes of each window.
+    pub window_size: usize,
+    /// Window B's base, the card's.
+    pub window_b: usize,
+}
+
+/// The game's functions the read-back calls, as offsets from the image's
+/// base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadBackCalls {
+    /// `fn(format) -> format`, for formats 20, 40, 55 and 118.
+    pub substitute: usize,
+    /// `fn(dimension, format, 0) -> blocks`.
+    pub blocks: usize,
+    /// `fn(format) -> bits` per element.
+    pub bits: usize,
+    /// `fn(&key) -> layout` and `fn(item, layout)`: the layout the item
+    /// reads through, made and set.
+    pub layout: usize,
+    /// See [`ReadBackCalls::layout`].
+    pub set_layout: usize,
+    /// `fn(attributes, flags) -> bool`: whether a copy is wanted.
+    pub copy_wanted: usize,
+    /// `fn(size) -> memory`, sixteen-byte aligned, from the general heap.
+    pub new16: usize,
+    /// `fn(&description) -> bytes` of a plain texture.
+    pub plain_size: usize,
+}
+
+/// The functions and globals of one build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hooks {
+    /// The streaming pager.
+    pub stream_pager: StreamPager,
+    /// The statements that a range of the graphics heap is written.
+    pub heap_events: HeapEvents,
+    /// The writes into the write-combined heap.
+    pub write_combined: WriteCombinedWrites,
+}
+
+/// Four pushes: r15, r14, r13 and r12.
+const PUSH_R15_R14_R13_R12: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+
+/// Four pushes: r14, rsi, rdi and rbx.
+const PUSH_R14_RSI_RDI_RBX: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53];
+
+/// Three pushes: r15, r14 and r13.
+const PUSH_R15_R14_R13: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+
+/// Six pushes: r15, r14, rsi, rdi, rbp and rbx.
+const PUSH_R15_R14_RSI_RDI_RBP_RBX: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+
+/// Build 1.0.2.1.
+const HOOKS_1_0_2_1: Hooks = Hooks {
+    stream_pager: StreamPager {
+        init: Function {
+            offset: 0x1E6_C110,
+            start: PUSH_R15_R14_R13_R12,
+            moved: &[],
+        },
+        map: Function {
+            offset: 0x14_C640,
+            start: PUSH_R14_RSI_RDI_RBX,
+            moved: &[],
+        },
+        unmap: Function {
+            offset: 0x4F8_ED40,
+            start: PUSH_R15_R14_R13,
+            moved: &[],
+        },
+        span: Function {
+            offset: 0x4FF_D920,
+            start: PUSH_R14_RSI_RDI_RBX,
+            moved: &[],
+        },
+        read_back: Function {
+            offset: 0x97_99E0,
+            start: PUSH_R15_R14_RSI_RDI_RBP_RBX,
+            moved: &[],
+        },
+        read_back_calls: ReadBackCalls {
+            substitute: 0x248_4B20,
+            blocks: 0x515_1F10,
+            bits: 0x4D9_F3C0,
+            layout: 0x97_9BC0,
+            set_layout: 0x19_C380,
+            copy_wanted: 0x4F6_68F0,
+            new16: 0x4F9_7130,
+            plain_size: 0x97_9820,
+        },
+        write_back: Function {
+            offset: 0x50F_75C0,
+            start: &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04],
+            moved: &[3],
+        },
+        lock: 0x71B_FAD8,
+        take_lock: 0x4B40,
+        give_lock: 0x4D9_DAB0,
+        used: 0x98D_26D8,
+        budget: 0x9C3_E060,
+        starved: 0x98D_26D0,
+        peak: 0x75D_DB98,
+        categories: 0x98D_26E0,
+        reserved: 0x71B_F970,
+        reserved_size: 0x71B_F980,
+        window_a: 0x9E1_DAC0,
+        window_size: 0x9E1_DAC8,
+        window_b: 0x9E1_DAD0,
+    },
+    heap_events: heap::HEAP_EVENTS_1_0_2_1,
+    write_combined: combined::WRITE_COMBINED_1_0_2_1,
+};
+
+/// The functions and globals of the build whose executable hashes to
+/// `blake3`, any case; `None` for a build Ravana does not know.
+pub fn hooks(blake3: &str) -> Option<&'static Hooks> {
+    let build = identity::identify(blake3)?;
+    (build.version == "1.0.2.1").then_some(&HOOKS_1_0_2_1)
+}
+
+impl StreamPager {
+    /// The functions Ravana replaces, in the order it replaces them, each
+    /// with its name for the log.
+    pub fn functions(&self) -> [(&'static str, Function); 5] {
+        [
+            ("init", self.init),
+            ("map", self.map),
+            ("unmap", self.unmap),
+            ("span", self.span),
+            ("read-back", self.read_back),
+        ]
+    }
+
+    /// Checks every function of the image at `base` with `holds`, which
+    /// says whether the bytes at an address are the ones given: the first
+    /// whose start differs, as its offset from the base, or `None` when
+    /// all are as expected.
+    pub fn verify(&self, base: usize, holds: impl Fn(usize, &[u8]) -> bool) -> Option<usize> {
+        self.functions()
+            .into_iter()
+            .find(|(_, function)| !holds(base + function.offset, function.start))
+            .map(|(_, function)| function.offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HOOKS_1_0_2_1, hooks};
+    use crate::identity::KNOWN_BUILDS;
+
+    /// The end of build 1.0.2.1's code and the start of its data, as
+    /// offsets from the image's base.
+    const CODE_END: usize = 0x5F4_1000;
+
+    /// See [`CODE_END`].
+    const DATA_START: usize = 0x67E_2000;
+
+    /// Every known build has its functions, and an unknown hash none.
+    #[test]
+    fn every_known_build_has_hooks() {
+        for build in KNOWN_BUILDS {
+            assert!(hooks(build.blake3).is_some());
+            assert!(hooks(&build.blake3.to_uppercase()).is_some());
+        }
+        assert!(hooks("00").is_none());
+    }
+
+    /// Every function lies in the code with a start a jump fits in, its
+    /// moved displacements inside it; the globals lie in the data.
+    #[test]
+    fn functions_and_globals_lie_where_they_belong() {
+        let pager = &HOOKS_1_0_2_1.stream_pager;
+        for (_, function) in pager
+            .functions()
+            .into_iter()
+            .chain([("write-back", pager.write_back)])
+        {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert!(
+                function
+                    .moved
+                    .iter()
+                    .all(|&at| at + 4 <= function.start.len())
+            );
+        }
+        let calls = pager.read_back_calls;
+        let called = [
+            calls.substitute,
+            calls.blocks,
+            calls.bits,
+            calls.layout,
+            calls.set_layout,
+            calls.copy_wanted,
+            calls.new16,
+            calls.plain_size,
+            pager.take_lock,
+            pager.give_lock,
+        ];
+        assert!(called.iter().all(|&offset| offset < CODE_END));
+        let globals = [
+            pager.lock,
+            pager.used,
+            pager.budget,
+            pager.starved,
+            pager.peak,
+            pager.categories,
+            pager.reserved,
+            pager.reserved_size,
+            pager.window_a,
+            pager.window_size,
+            pager.window_b,
+        ];
+        assert!(globals.iter().all(|&offset| offset >= DATA_START));
+    }
+
+    /// The heap's functions lie in the code with a start a jump fits in,
+    /// their moved displacements inside it, and its globals in the data;
+    /// its check names the first function whose start differs.
+    #[test]
+    fn the_heaps_functions_and_globals_lie_where_they_belong() {
+        let heap = &HOOKS_1_0_2_1.heap_events;
+        for (_, function) in heap.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert!(
+                function
+                    .moved
+                    .iter()
+                    .all(|&at| at + 4 <= function.start.len())
+            );
+        }
+        assert!(heap.globals().iter().all(|&offset| offset >= DATA_START));
+        let base = 0x1_4000_0000;
+        assert_eq!(heap.verify(base, |_, _| true), None);
+        let kick = base + heap.kick.offset;
+        assert_eq!(
+            heap.verify(base, |address, _| address != kick),
+            Some(heap.kick.offset)
+        );
+    }
+
+    /// The write-combined heap's functions lie in the code with a start a
+    /// jump fits in, and its check names the first whose start differs.
+    #[test]
+    fn the_write_combined_functions_lie_in_the_code() {
+        let writes = &HOOKS_1_0_2_1.write_combined;
+        for (_, function) in writes.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let base = 0x1_4000_0000;
+        assert_eq!(writes.verify(base, |_, _| true), None);
+        let release = base + writes.release.offset;
+        assert_eq!(
+            writes.verify(base, |address, _| address != release),
+            Some(writes.release.offset)
+        );
+    }
+
+    /// The check names the first function whose start differs, and none
+    /// when all hold.
+    #[test]
+    fn the_check_names_a_differing_function() {
+        let pager = &HOOKS_1_0_2_1.stream_pager;
+        let base = 0x1_4000_0000;
+        assert_eq!(pager.verify(base, |_, _| true), None);
+        let unmap = base + pager.unmap.offset;
+        let found = pager.verify(base, |address, _| address != unmap);
+        assert_eq!(found, Some(pager.unmap.offset));
+    }
+}

@@ -14,8 +14,10 @@
 //! the last at its address fills the copy again from memory; one of
 //! another first level or description makes its copy as held levels make
 //! a view's. The slot is no longer the texture pass's, which takes it as
-//! done and looks at its texture no more. `RAVANA_TEXTURE_EVENTS`, on
-//! unless 0, turns it on.
+//! done and looks at its texture no more. `RAVANA_TEXTURE_EVENTS=1` turns
+//! it on; off by default until a slot keeps its old copy while a new one's
+//! upload is on its way, as with it on combined-19 showed 250 to 340 views a
+//! frame as stand-ins, where combined-18 showed under 4.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,8 +34,8 @@ use crate::host::Host;
 use crate::list::host::HostList;
 
 /// Whether placed views are served at their events:
-/// `RAVANA_TEXTURE_EVENTS`, on unless 0.
-static EVENTS: Flag = Flag::new("RAVANA_TEXTURE_EVENTS", Rule::OnUnlessZero);
+/// `RAVANA_TEXTURE_EVENTS`, on only when 1.
+static EVENTS: Flag = Flag::new("RAVANA_TEXTURE_EVENTS", Rule::OnlyIfOne);
 
 /// A buffer's dimension in a resource description's first word.
 const BUFFER: u32 = 1;
@@ -100,8 +102,18 @@ const SLOTS: usize = 6;
 /// Whether the events' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
-/// Whether placed views are served at their events.
+/// Whether the tests serve placed views at their events whatever the
+/// switch says.
+#[cfg(test)]
+pub(crate) static TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether placed views are served at their events: the switch, or a test
+/// that turned them on.
 pub fn on() -> bool {
+    #[cfg(test)]
+    if TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
     EVENTS.on()
 }
 

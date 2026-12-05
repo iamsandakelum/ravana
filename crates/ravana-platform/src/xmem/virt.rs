@@ -190,6 +190,16 @@ fn count_request(protect: u32, kind: u32, flags: u64, address: usize, size: usiz
     }
 }
 
+/// Tells the watch what the game reserved `[at, at + size)` with, or split
+/// so off a placeholder of its own: write-combined memory when `protect`
+/// asks for it, and its XMem flags.
+fn told(at: usize, size: usize, protect: u32, flags: u64) {
+    if protect & WRITE_COMBINED != 0 {
+        notices::write_combined(at, size);
+    }
+    notices::reserved(at, size, flags);
+}
+
 /// `XMemVirtualAlloc(base, size, kind, flags, protect)`.
 ///
 /// # Safety
@@ -217,9 +227,7 @@ pub unsafe extern "system" fn virtual_alloc(
     };
     let placeholder = kind & PAGE_SIZE_BITS == PAGE_SIZE_BITS && kind & MEM_COMMIT == 0;
     if placeholder && kind & MEM_REPLACE_PLACEHOLDER != 0 {
-        if protect & WRITE_COMBINED != 0 {
-            notices::write_combined(base, size);
-        }
+        told(base, size, protect, flags);
         return std::ptr::with_exposed_provenance_mut(base);
     }
     let reserves_placeholder = placeholder || kind & MEM_RESERVE_PLACEHOLDER != 0;
@@ -290,9 +298,7 @@ pub unsafe extern "system" fn virtual_alloc(
     if !reserves_placeholder {
         notices::allocated(address, size);
     }
-    if protect & WRITE_COMBINED != 0 {
-        notices::write_combined(address, size);
-    }
+    told(address, size, protect, flags);
     if constrained && host_kind & MEM_COMMIT == 0 && flags & ADDRESS_32 != 0 {
         RESERVATIONS_32
             .lock()
