@@ -306,7 +306,6 @@ pub unsafe extern "system" fn allocate(
     size: u64,
     alignment: u64,
 ) -> *mut c_void {
-    unsafe { super::thin::settle(this) };
     let alignment = usize::try_from(alignment).unwrap_or(0).max(LEAST_ALIGNMENT);
     if !alignment.is_power_of_two() {
         return std::ptr::null_mut();
@@ -550,8 +549,9 @@ pub unsafe extern "system" fn write_32(
     _flush: u32,
     _flags: u32,
 ) -> i32 {
-    unsafe { super::thin::settle(this) };
-    unsafe { write_after(this, address, 4, Written::Plain(u64::from(value))) };
+    let written =
+        move |this| unsafe { write_after(this, address, 4, Written::Plain(u64::from(value))) };
+    unsafe { super::thin::write(this, written) };
     S_OK
 }
 
@@ -569,8 +569,9 @@ pub unsafe extern "system" fn write_64(
     _flush: u32,
     flags: u32,
 ) -> i32 {
-    unsafe { super::thin::settle(this) };
-    unsafe { write_after(this, address, 8, Written::from_flags(flags, value)) };
+    let written =
+        move |this| unsafe { write_after(this, address, 8, Written::from_flags(flags, value)) };
+    unsafe { super::thin::write(this, written) };
     S_OK
 }
 
@@ -654,14 +655,14 @@ pub unsafe extern "system" fn wait_32(
     compare: u32,
     reference: u64,
 ) -> i32 {
-    unsafe { super::thin::settle(this) };
     let recorded = ValueWait {
         address,
         compare,
         reference,
         wide: false,
     };
-    unsafe { record_wait(this, recorded) };
+    let waited = move |this| unsafe { record_wait(this, recorded) };
+    unsafe { super::thin::write(this, waited) };
     S_OK
 }
 
@@ -676,13 +677,13 @@ pub unsafe extern "system" fn wait_64(
     compare: u32,
     reference: u64,
 ) -> i32 {
-    unsafe { super::thin::settle(this) };
     let recorded = ValueWait {
         address,
         compare,
         reference,
         wide: true,
     };
-    unsafe { record_wait(this, recorded) };
+    let waited = move |this| unsafe { record_wait(this, recorded) };
+    unsafe { super::thin::write(this, waited) };
     S_OK
 }

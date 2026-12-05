@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::host::HostList;
 use super::object::{List, ListState};
 use crate::descriptor::record::{DEPTH_TAG, TARGET_TAG};
-use crate::descriptor::write::target_record;
+use crate::descriptor::write::{TargetRecord, target_record};
 use crate::object::Object;
 use crate::resource::targets::{DEPTH_WRITE, target_view};
 
@@ -387,23 +387,44 @@ unsafe fn set_heaps_now(this: *mut c_void, given: &[usize]) {
 }
 
 /// A clear of a target the title recorded, as a title call, spec 06
-/// 3.14: the record at `handle` with `tag` made into a view of its
-/// texture's copy in its ring, the copy wanted in `state`, or in the
-/// view's own state for none, and `record` given the PC list and the
-/// view. Nothing without a PC list or a copy; a handle with no record of
-/// its kind is said once.
+/// 3.14: the record at `handle` with `tag`, read at the call as D3D12
+/// reads it there, made into a view of its texture's copy in its ring,
+/// the copy wanted in `state`, or in the view's own state for none, and
+/// `record` given the PC list, the view and the rectangles `given`, none
+/// for the whole target, copied at the call with `RAVANA_THIN`. Nothing
+/// without a PC list or a copy; a handle with no record of its kind is
+/// said once.
 ///
 /// # Safety
 ///
 /// `this` is a live list; `handle` is 0 or 40 readable bytes.
 unsafe fn clear(
     this: *mut c_void,
-    handle: usize,
-    tag: u32,
+    (handle, tag): (usize, u32),
+    (state, given): (Option<u32>, &[RECT]),
+    record: impl FnOnce(&HostList, D3D12_CPU_DESCRIPTOR_HANDLE, Option<&[RECT]>) + Send + 'static,
+) {
+    let found = unsafe { target_record(handle, tag) };
+    let cleared = move |this: *mut c_void, rectangles: &[RECT]| {
+        let rectangles = (!rectangles.is_empty()).then_some(rectangles);
+        let recorded = |pc: &HostList, at| record(pc, at, rectangles);
+        unsafe { clear_now(this, (handle, found), state, recorded) };
+    };
+    unsafe { crate::list::thin::write_copied(this, given, cleared) };
+}
+
+/// [`clear`] applied on the list at `this` with the record `found` at
+/// `handle`, read at the call.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn clear_now(
+    this: *mut c_void,
+    (handle, found): (usize, Option<TargetRecord>),
     state: Option<u32>,
     record: impl FnOnce(&HostList, D3D12_CPU_DESCRIPTOR_HANDLE),
 ) {
-    unsafe { crate::list::thin::settle(this) };
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     let Some(pc) = fields.host.as_mut() else {
@@ -411,7 +432,7 @@ unsafe fn clear(
     };
     pc.title_call();
     pc.title_write();
-    let Some(found) = (unsafe { target_record(handle, tag) }) else {
+    let Some(found) = found else {
         if !CLEAR_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", handle = format_args!("{handle:#x}"), "a clear names a handle with no target record: it is left out");
         }
@@ -450,11 +471,10 @@ pub unsafe extern "system" fn clear_target(
     }
     let colour = unsafe { colour.read_unaligned() };
     let rectangles = unsafe { given(rectangles, count) };
-    let rectangles = (!rectangles.is_empty()).then_some(rectangles);
-    let record = |pc: &HostList, at| unsafe {
+    let record = move |pc: &HostList, at, rectangles: Option<&[RECT]>| unsafe {
         pc.list().ClearRenderTargetView(at, &colour, rectangles);
     };
-    unsafe { clear(this, handle, TARGET_TAG, None, record) };
+    unsafe { clear(this, (handle, TARGET_TAG), (None, rectangles), record) };
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count,
@@ -476,11 +496,11 @@ pub unsafe extern "system" fn clear_depth(
     rectangles: *const RECT,
 ) {
     let rectangles = unsafe { given(rectangles, count) };
-    let rectangles = (!rectangles.is_empty()).then_some(rectangles);
     let which = D3D12_CLEAR_FLAGS((flags & 3).cast_signed());
-    let record = |pc: &HostList, at| unsafe {
+    let record = move |pc: &HostList, at, rectangles: Option<&[RECT]>| unsafe {
         pc.list()
             .ClearDepthStencilView(at, which, depth, stencil, rectangles);
     };
-    unsafe { clear(this, handle, DEPTH_TAG, Some(DEPTH_WRITE), record) };
+    let state = (Some(DEPTH_WRITE), rectangles);
+    unsafe { clear(this, (handle, DEPTH_TAG), state, record) };
 }

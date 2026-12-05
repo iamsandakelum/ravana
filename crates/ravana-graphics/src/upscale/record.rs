@@ -211,26 +211,49 @@ fn check(request: &Request) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Runs `work` on the PC list the game's `list` records into now, and,
-/// when it recorded, sets again on it what the list had set; whether it
-/// recorded.
-pub(super) fn at_place(list: usize, work: impl FnOnce(&Host, &mut HostList) -> bool) -> bool {
-    let Some(host) = crate::host::made() else {
-        return false;
-    };
-    if !is_list(list) {
+/// Runs `work` on the PC list the game's `list` records into, at this
+/// place of it, and, when it recorded, sets again on it what the list had
+/// set: at once, or with `RAVANA_THIN` written down behind the list's calls
+/// before it, as one of them. Whether the list takes the work: a list of
+/// Ravana's with a PC list on a host device.
+pub(super) fn at_place(
+    list: usize,
+    work: impl FnOnce(&Host, &mut HostList) -> bool + Send + 'static,
+) -> bool {
+    if crate::host::made().is_none() || !is_list(list) {
         return false;
     }
-    let object = std::ptr::with_exposed_provenance::<std::ffi::c_void>(list);
-    let title = unsafe { Object::<List>::state(object) };
+    let object = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(list);
+    if unsafe { Object::<List>::state(object) }
+        .lock()
+        .host
+        .is_none()
+    {
+        return false;
+    }
+    let placed = move |this: *mut std::ffi::c_void| unsafe { record_at(this, work) };
+    unsafe { crate::list::thin::write(object, placed) };
+    true
+}
+
+/// [`at_place`] applied on the list at `this`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn record_at(this: *mut std::ffi::c_void, work: impl FnOnce(&Host, &mut HostList) -> bool) {
+    let Some(host) = crate::host::made() else {
+        return;
+    };
+    let title = unsafe { Object::<List>::state(this) };
     let mut fields = title.lock();
     let fields = &mut *fields;
     let Some(current) = fields.host.as_mut() else {
-        return false;
+        return;
     };
     current.title_call();
     if !work(host, current) {
-        return false;
+        return;
     }
     current.note_work();
     crate::list::record::replay(current, &fields.recorded);
@@ -242,11 +265,13 @@ pub(super) fn at_place(list: usize, work: impl FnOnce(&Host, &mut HostList) -> b
             fields.state.depth,
         );
     }
-    true
 }
 
 /// DLSS in place of the game's upscaling `request`, recorded at that place
-/// of its list; [`Outcome::Refused`] with the reason when it is not.
+/// of its list, with `RAVANA_THIN` once the list's calls before it are, a
+/// failure to record said and counted then, the output keeping what it
+/// had; [`Outcome::Refused`] with the reason when the list does not take
+/// it.
 pub fn take(request: &Request) -> Outcome {
     if library::dlss().is_none() {
         return Outcome::Refused("DLSS is not ready on the device");
@@ -254,25 +279,22 @@ pub fn take(request: &Request) -> Outcome {
     if let Err(why) = check(request) {
         return Outcome::Refused(why);
     }
-    let mut failure = None;
-    let recorded = at_place(request.list, |_, list| match evaluate(list, request) {
-        Ok(()) => true,
+    let asked = *request;
+    let placed = at_place(request.list, move |_, list| match evaluate(list, &asked) {
+        Ok(()) => {
+            TAKEN.fetch_add(1, Ordering::Relaxed);
+            true
+        }
         Err(why) => {
-            failure = Some(why);
+            FAILED.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(target: "d3d12", "DLSS did not record an upscaling: {why}; the output keeps what it had");
             false
         }
     });
-    if recorded {
-        TAKEN.fetch_add(1, Ordering::Relaxed);
-        return Outcome::Taken;
-    }
-    match failure {
-        Some(why) => {
-            FAILED.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: "d3d12", "DLSS did not record an upscaling: {why}; the output keeps what it had");
-            Outcome::Taken
-        }
-        None => Outcome::Refused("the game's list records nowhere"),
+    if placed {
+        Outcome::Taken
+    } else {
+        Outcome::Refused("the game's list records nowhere")
     }
 }
 
@@ -503,13 +525,15 @@ fn run_tagged(
 /// on rather than keeping its last frame.
 pub fn scale_instead(request: &Request, why: &'static str) {
     refused(why);
-    let scaled = check(request).is_ok()
-        && at_place(request.list, |host, list| {
-            super::scale::record(host, list, request)
+    let asked = *request;
+    let placed = check(request).is_ok()
+        && at_place(request.list, move |host, list| {
+            let scaled = super::scale::record(host, list, &asked);
+            let count = if scaled { &SCALED } else { &FAILED };
+            count.fetch_add(1, Ordering::Relaxed);
+            scaled
         });
-    if scaled {
-        SCALED.fetch_add(1, Ordering::Relaxed);
-    } else {
+    if !placed {
         FAILED.fetch_add(1, Ordering::Relaxed);
     }
 }

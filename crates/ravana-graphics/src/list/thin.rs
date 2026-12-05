@@ -5,11 +5,10 @@
 //! writes a few words that the card reads when the list runs. A call given
 //! to [`write()`] keeps what it reads at the call, joins its list's [`Stream`]
 //! behind the calls before it, and a thread applies the stream in order,
-//! several lists at once, the call returning at once. A call that is not
-//! written down, and a list's close and a submission of it, wait until its
-//! stream is applied first, so every call meets the list as it did; a
-//! reset or a release drops what is left of it, as it will not run. Off by
-//! default until a run has measured it.
+//! several lists at once, the call returning at once. A list's close and
+//! a submission of it wait until its stream is applied first; a reset or a
+//! release drops what is left of it, as it will not run. Off by default
+//! until a run has measured it.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;

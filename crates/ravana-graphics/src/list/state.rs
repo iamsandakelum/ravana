@@ -6,9 +6,11 @@
 //! are not run on the card yet, which the first says once.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::object::{List, ListState};
+use crate::descriptor::write::TargetRecord;
 use crate::object::Object;
 use crate::pipeline::Pipeline;
 
@@ -56,6 +58,10 @@ pub struct DrawState {
     pub targets: Vec<usize>,
     /// The depth handle, 0 for none.
     pub depth: usize,
+    /// The copies of the records `targets` and `depth` point at, taken at
+    /// the title's call with `RAVANA_THIN`, as the title may write the
+    /// slots again once it returns; none when they point at the slots.
+    pub kept: Option<Arc<[TargetRecord]>>,
     /// Changes of the binding other than constants.
     pub rebinds: u64,
     /// Changes of root constants.
@@ -451,10 +457,47 @@ pub unsafe extern "system" fn set_vertex_buffers(
     unsafe { binding(this, move |state| state.bind_vertex_buffers(start, &given)) };
 }
 
+/// The record at `handle` as it is now, all zeros for none or memory that
+/// cannot be read, which holds no record of either kind.
+fn record_now(handle: usize) -> TargetRecord {
+    let mut bytes = [0_u8; size_of::<TargetRecord>()];
+    if handle == 0 || !ravana_sys::safe::read(handle, &mut bytes) {
+        return TargetRecord::default();
+    }
+    unsafe { bytes.as_ptr().cast::<TargetRecord>().read_unaligned() }
+}
+
+/// The records at the target `handles` and at `depth` copied now, with
+/// the handles of the copies, which stand for them from then on; 0 stays
+/// 0.
+fn kept_records(handles: &[usize], depth: usize) -> (Vec<usize>, usize, Arc<[TargetRecord]>) {
+    let kept: Arc<[TargetRecord]> = handles
+        .iter()
+        .chain(std::iter::once(&depth))
+        .map(|&handle| record_now(handle))
+        .collect();
+    let at = |index: usize, handle: usize| {
+        if handle == 0 {
+            0
+        } else {
+            std::ptr::from_ref(&kept[index]).expose_provenance()
+        }
+    };
+    let targets = handles
+        .iter()
+        .enumerate()
+        .map(|(index, &handle)| at(index, handle))
+        .collect();
+    let depth = at(handles.len(), depth);
+    (targets, depth, kept)
+}
+
 /// `OMSetRenderTargets(count, handles, one range, depth)`: the handles
 /// kept for replay, the 128-byte slots of one range when it is one, and
 /// the targets bound on the PC list over their textures' copies. A title
-/// call.
+/// call; written down with `RAVANA_THIN`, the records at the handles
+/// copied at the call, as D3D12 reads them there, the copies standing for
+/// the handles from then on.
 ///
 /// # Safety
 ///
@@ -483,7 +526,27 @@ pub unsafe extern "system" fn set_render_targets(
     } else {
         unsafe { depth.read_unaligned() }
     };
-    unsafe { crate::list::thin::settle(this) };
+    let handles = if crate::list::thin::THIN.on() {
+        let (targets, depth, kept) = kept_records(&targets, depth);
+        (targets, depth, Some(kept))
+    } else {
+        (targets, depth, None)
+    };
+    let bound = move |this: *mut c_void| unsafe { bind_targets_now(this, handles) };
+    unsafe { crate::list::thin::write(this, bound) };
+}
+
+/// [`set_render_targets`] applied on the list at `this`: the target and
+/// depth handles, with the copies of their records when they were kept at
+/// the call.
+///
+/// # Safety
+///
+/// `this` is a live list; each handle is 0 or any address.
+unsafe fn bind_targets_now(
+    this: *mut c_void,
+    (targets, depth, kept): (Vec<usize>, usize, Option<Arc<[TargetRecord]>>),
+) {
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     let ListState { host, state, .. } = &mut *fields;
@@ -491,6 +554,7 @@ pub unsafe extern "system" fn set_render_targets(
         host.title_call();
         state.targets = targets;
         state.depth = depth;
+        state.kept = kept;
         if let Some(device) = crate::host::made() {
             unsafe {
                 crate::draw::targets::bind_targets(device, host, &state.targets, state.depth);
@@ -518,3 +582,6 @@ pub unsafe extern "system" fn draw(this: *mut c_void) {
 pub unsafe extern "system" fn dispatch(this: *mut c_void) {
     unsafe { not_run(this, false) };
 }
+
+#[cfg(test)]
+mod tests;
