@@ -81,6 +81,8 @@ mod lds_tests;
 pub(crate) mod local;
 mod mesh;
 mod minima;
+#[cfg(test)]
+mod minima_tests;
 mod operand;
 pub mod options;
 mod order;
@@ -147,7 +149,7 @@ use crate::prepare::Prepared;
 
 /// Every form the lowering names as one some lane may see differ from the
 /// console's, so a kept translation can name its forms again.
-pub const INEXACT: &[&str] = &[cross::MESH_FIRST_LANE];
+pub const INEXACT: &[&str] = &[cross::MESH_FIRST_LANE, ballot::MESH_ALIKE_TEST];
 
 /// Why a program fails when a join it declared missing is found missing
 /// again.
