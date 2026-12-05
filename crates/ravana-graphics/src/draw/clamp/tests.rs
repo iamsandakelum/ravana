@@ -1,9 +1,10 @@
 //! Spec 06 cases 28, 30, 31, 33 and 34 on WARP and the card: records
 //! clamped by kind with a count and a garbage tail, a saturated budget,
 //! the lane order a group charges in, a budget that starts empty at every
-//! recording, and a scratch kept, grown and moved back to common; and an
+//! recording, and a scratch kept, grown and moved back to common; an
 //! execution that reads the scratch alone, the count the clamp wrote there
-//! bounded by the most records.
+//! bounded by the most records; and the trail a clamp tells what it let
+//! run in.
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -72,7 +73,10 @@ fn ran(host: &Host, list: &mut HostList) {
 /// count of 3, then of 2: the valid groups run, x cut to 65,535, the budget
 /// charged exactly those groups times 64, every word of an active record
 /// copied, the records past the count written empty over what the scratch
-/// held, and the count written after the last record there may be.
+/// held, and the count written after the last record there may be. Each
+/// clamp tells its trail at its mark's place, the mark cut to the trail's
+/// 4,096 places, the mark, the title's count, the count kept, the most
+/// records and the first record as asked and as kept, and nothing else.
 #[test]
 fn clamps_dispatches_by_their_count() {
     let records: Vec<[u32; 6]> = vec![
@@ -90,8 +94,10 @@ fn clamps_dispatches_by_their_count() {
         let first = buffer(&host, Kind::Shared, 4096 * 24 + 16, 0, &stale);
         let second = buffer(&host, Kind::Shared, 4096 * 24 + 16, 0, &stale);
         let budget = buffer(&host, Kind::Shared, 256, 0, &[0; 5]);
+        let trail = buffer(&host, Kind::Shared, 4 * 64, 0, &[u32::MAX; 64]);
         let mut list = HostList::make(&host).unwrap();
-        for (count, scratch) in [(&three, &first), (&two, &second)] {
+        for (mark, (count, scratch)) in [(&three, &first), (&two, &second)].into_iter().enumerate()
+        {
             let asked = Records {
                 kind: DISPATCH,
                 stride: 24,
@@ -100,10 +106,15 @@ fn clamps_dispatches_by_their_count() {
                 offset: 64,
                 count: Some((count.gpu, 0)),
                 ahead: false,
+                trail: Some((trail.gpu, 4097 + u32::try_from(mark).unwrap())),
             };
             assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         }
         ran(&host, &mut list);
+        let told = words(&trail, 48);
+        assert_eq!(told[16..26], [4097, 3, 3, 4096, 3, 2, 1, 3, 2, 1]);
+        assert_eq!(told[32..42], [4098, 2, 2, 4096, 3, 2, 1, 3, 2, 1]);
+        assert!(told[..16].iter().all(|&word| word == u32::MAX));
         let made = words(&first, 24);
         assert_eq!(made[..6], [3, 2, 1, 7, 8, 9]);
         assert_eq!(made[6..12], [5, 1, 1, 10, 11, 12]);
@@ -119,6 +130,7 @@ fn clamps_dispatches_by_their_count() {
             offset: 0,
             count: None,
             ahead: false,
+            trail: None,
         }))
         .unwrap()
             / 4;
@@ -152,6 +164,7 @@ fn saturates_the_budget() {
             offset: 0,
             count: None,
             ahead: false,
+            trail: None,
         };
         assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         ran(&host, &mut list);
@@ -198,6 +211,7 @@ fn charges_in_lane_order() {
             offset: 0,
             count: None,
             ahead: false,
+            trail: None,
         };
         assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
         ran(&host, &mut list);
@@ -235,6 +249,7 @@ fn keeps_budget_and_scratch_per_recording() {
             offset: 0,
             count: None,
             ahead: false,
+            trail: None,
         };
         let first = indirect
             .clamp_with(&host, list.list(), &clamp, &draws(&source, 2))
@@ -351,6 +366,7 @@ fn executes_from_the_scratch_alone() {
                 offset: 0,
                 count: Some((counted.gpu, 0)),
                 ahead: false,
+                trail: None,
             };
             indirect
                 .clamp_with(&host, list.list(), &clamp, &asked)
