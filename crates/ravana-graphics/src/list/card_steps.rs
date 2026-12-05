@@ -599,6 +599,35 @@ struct Holders<'a> {
     reads: Vec<Read>,
 }
 
+/// Steps refused for a range no copy holds, the first few told.
+static UNHELD_TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// The steps refused for a range no copy holds that are told with the
+/// copy that came nearest.
+const UNHELD_TOLD_MOST: u64 = 8;
+
+/// The refusal for title memory `(from, to)`, which no copy holds whole:
+/// the first few told with `nearest`, the copy that came nearest, what it
+/// is and where it lies, and `whose` it was.
+fn unheld((from, to): (u64, u64), nearest: Option<&Copy>, whose: &str) -> &'static str {
+    if UNHELD_TOLD.fetch_add(1, Ordering::Relaxed) < UNHELD_TOLD_MOST {
+        let copy = nearest.map_or_else(
+            || String::from("none"),
+            |copy| {
+                let (start, length) = copy.range();
+                let kind = if copy.is_window() {
+                    "a window"
+                } else {
+                    "a buffer object's copy"
+                };
+                format!("copy {}, {kind} of {start:#x}+{length:#x}", copy.serial())
+            },
+        );
+        tracing::info!(target: "d3d12", from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), whose, nearest = %copy, "a step on the card refused: no copy holds all of what it reaches");
+    }
+    "no copy holds all of it"
+}
+
 impl<'a> Holders<'a> {
     /// Nothing reached yet, `flights` what the flights write.
     const fn new(flights: &'a Writers) -> Self {
@@ -636,9 +665,13 @@ impl<'a> Holders<'a> {
             if through.is_some_and(|serial| serial != first.serial()) {
                 return Err("flights and a title copy on the card write it through two copies");
             }
-            return holds(first)
-                .then(|| Arc::clone(first))
-                .ok_or("no copy holds all of it");
+            return holds(first).then(|| Arc::clone(first)).ok_or_else(|| {
+                unheld(
+                    (from, to),
+                    Some(first),
+                    "a title copy on the card writes it",
+                )
+            });
         }
         if let Some(serial) = through {
             let copy = self
@@ -647,16 +680,23 @@ impl<'a> Holders<'a> {
                 .ok_or("the copy the flights write it through is not known")?;
             return holds(copy)
                 .then(|| Arc::clone(copy))
-                .ok_or("no copy holds all of it");
+                .ok_or_else(|| unheld((from, to), Some(copy), "the flights write it"));
         }
-        self.reads
+        let found = self
+            .reads
             .iter()
             .map(|read| &read.copy)
             .find(|copy| holds(copy))
             .cloned()
-            .or_else(|| crate::memory::table::existing(from, to - from))
-            .filter(|copy| holds(copy))
-            .ok_or("no copy holds all of it")
+            .or_else(|| crate::memory::table::existing(from, to - from));
+        match found {
+            Some(copy) if holds(&copy) => Ok(copy),
+            other => Err(unheld(
+                (from, to),
+                other.as_deref(),
+                "the copy found for it",
+            )),
+        }
     }
 
     /// Notes `copy` reached over `[from, to)` by a step of `side`, its range
