@@ -15,7 +15,7 @@ mod fence;
 mod fill_light;
 mod fresh_tables;
 mod heap_buffers;
-mod host;
+pub(crate) mod host;
 mod jobs;
 mod levels;
 mod line;
