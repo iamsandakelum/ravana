@@ -5,7 +5,8 @@
 //! before the first list cut at a wait go in as one run, the rest part by
 //! part, each part behind the memory waits gathered before it. A signal
 //! keeps its queue's place behind what the queue has in the line, and is
-//! set at once when that is nothing; a fence wait keeps its queue's place
+//! set at once when that is nothing; so do page mappings, made at once
+//! when the queue has nothing there; a fence wait keeps its queue's place
 //! unless the fence is there already and the queue has nothing in the
 //! line; a present goes behind everything given before it, in every queue.
 //! The thread runs each run on the card and waits for it, so a fence
@@ -33,6 +34,7 @@ use ravana_sys::cpu::Priority;
 
 use super::fallback::{self, FenceHold};
 use super::line::{LineWork, SubmitLine, drains_here};
+use super::pages::Mapping;
 use super::present::Present;
 use crate::fence;
 use crate::host::Host;
@@ -165,6 +167,8 @@ enum Work {
         /// The value.
         value: u64,
     },
+    /// Page mappings to make.
+    Map(Mapping),
     /// A present for the output.
     Present(Present),
 }
@@ -194,7 +198,7 @@ impl Work {
             Self::Fence { put, .. } | Self::Memory { put, .. } => {
                 Some(last.map_or(*put, |last| last.max(*put)))
             }
-            Self::Run(_) | Self::Signal { .. } | Self::Present(_) => None,
+            Self::Run(_) | Self::Signal { .. } | Self::Map(_) | Self::Present(_) => None,
         }
     }
 }
@@ -206,7 +210,7 @@ impl LineWork for LineJob {
         match &self.work {
             Work::Fence { fence, value, .. } => Some(Stand::Fence(fence.clone(), *value)),
             Work::Memory { wait, .. } => Some(Stand::Memory(*wait)),
-            Work::Run(_) | Work::Signal { .. } | Work::Present(_) => None,
+            Work::Run(_) | Work::Signal { .. } | Work::Map(_) | Work::Present(_) => None,
         }
     }
 
@@ -241,6 +245,7 @@ impl LineWork for LineJob {
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }
             Work::Signal { fence: held, value } => unsafe { fence::set(held.at(), value) },
+            Work::Map(mapping) => mapping.map(),
             Work::Present(given) => {
                 crate::list::flights::drain();
                 super::show(&given);
@@ -317,7 +322,7 @@ fn passed_by_force(work: &Work) {
         Work::Memory { wait, .. } => {
             tracing::warn!(target: "d3d12", forced, address = format_args!("{:#x}", wait.address), wanted = wait.reference, "the line passed a queue's wait at a present: memory never held the value");
         }
-        Work::Run(_) | Work::Signal { .. } | Work::Present(_) => {}
+        Work::Run(_) | Work::Signal { .. } | Work::Map(_) | Work::Present(_) => {}
     }
 }
 
@@ -524,6 +529,18 @@ pub(crate) unsafe fn wait(queue: usize, fence: *mut c_void, value: u64) -> bool 
     let mut passed = false;
     line.put_behind(queue, job, always, || passed = true);
     !passed
+}
+
+/// Puts the page mappings `mapping` of the queue at `queue` behind what
+/// the queue has in the line, keeping its place; gives them back when the
+/// queue has nothing there, or there is no line, to be made at once.
+pub(crate) fn map(queue: usize, mapping: Mapping) -> Option<Mapping> {
+    let Some(line) = line() else {
+        return Some(mapping);
+    };
+    line.put_behind_or_back(queue, mapping, |mapping| {
+        LineJob::new(queue, Work::Map(mapping))
+    })
 }
 
 /// Puts the present `given`, of the queue at `queue`, into the line behind

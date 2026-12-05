@@ -108,16 +108,20 @@ pub enum Why {
     Fence,
     /// The flights hold the most PC lists allowed: point 6.
     Most,
+    /// Pages are mapped anew where flights may write, as their writes are
+    /// for the pages mapped there before.
+    Mapping,
 }
 
 impl Why {
     /// Every reason, in the order the counts line says them.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Synchronous,
         Self::Read,
         Self::Stale,
         Self::Fence,
         Self::Most,
+        Self::Mapping,
     ];
 
     /// The reason's place among the counts.
@@ -128,6 +132,7 @@ impl Why {
             Self::Stale => 2,
             Self::Fence => 3,
             Self::Most => 4,
+            Self::Mapping => 5,
         }
     }
 
@@ -139,6 +144,7 @@ impl Why {
             Self::Stale => "stale",
             Self::Fence => "fence",
             Self::Most => "most",
+            Self::Mapping => "mapping",
         }
     }
 }
@@ -175,7 +181,7 @@ static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Since the last counts line, by reason: waits for the line and their
 /// microseconds.
-static WAITS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+static WAITS: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
 
 /// The line, locked.
 fn line() -> MutexGuard<'static, Line> {

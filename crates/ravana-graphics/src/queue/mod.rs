@@ -7,9 +7,10 @@
 //! the registry of kinds. A queue made while the submission line runs puts
 //! its submissions, signals, waits and presents into it, for the line's
 //! thread to do; otherwise the title's threads do them, holding a queue's
-//! work behind its waits. Also here: the line, generic over its work, and
-//! its work; what queues hold while their waits stand with the line off;
-//! the page mappings; and the values written when lists have run.
+//! work behind its waits. Page mappings keep their queue's place either
+//! way. Also here: the line, generic over its work, and its work; what
+//! queues hold while their waits stand with the line off; the page
+//! mappings; and the values written when lists have run.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -362,6 +363,34 @@ pub(crate) fn forces() -> bool {
 /// `this` is null or a live queue.
 unsafe fn lined(this: *mut c_void) -> bool {
     !this.is_null() && unsafe { Object::<Queue>::state(this) }.lined
+}
+
+/// Puts the page mappings `mapping` of the queue at `this` behind the work
+/// it was given before them and has not done, keeping their place: on a
+/// queue on the line behind what it has there, otherwise held behind what
+/// it holds. Gives them back when the queue has nothing before them, or
+/// `this` is null, to be made at once.
+///
+/// # Safety
+///
+/// `this` is null or a live queue.
+pub(crate) unsafe fn keep_place(
+    this: *mut c_void,
+    mapping: pages::Mapping,
+) -> Option<pages::Mapping> {
+    if this.is_null() {
+        return Some(mapping);
+    }
+    if unsafe { lined(this) } {
+        return jobs::map(this.addr(), mapping);
+    }
+    let queue = unsafe { Object::<Queue>::state(this) };
+    let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
+    if held.is_empty() {
+        return Some(mapping);
+    }
+    held.push(Held::Map(mapping));
+    None
 }
 
 /// `Signal(fence, value)`: on a queue on the line, put behind what the
