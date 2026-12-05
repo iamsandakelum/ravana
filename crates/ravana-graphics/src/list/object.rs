@@ -186,7 +186,7 @@ impl List {
                 heaps: [0; 2],
                 state: DrawState::default(),
             }),
-            thin: Arc::default(),
+            thin: Stream::opened(),
         }
     }
 
@@ -202,10 +202,23 @@ impl List {
 }
 
 impl Drop for List {
-    /// Drops its calls written down and not applied yet, which will not
-    /// run, once the one being applied is done, as they name it.
+    /// Drops its calls written down for no submission, which will not run,
+    /// and waits until the rest are applied, as they name it.
     fn drop(&mut self) {
         self.thin.abandon();
+    }
+}
+
+/// Upload memory handed out at a call and not kept by its list yet: given
+/// back if the call is dropped unapplied, as its recording will not run.
+struct Handed(Option<Blocks>);
+
+impl Drop for Handed {
+    /// Gives the memory back when the list never kept it.
+    fn drop(&mut self) {
+        if let Some(blocks) = self.0.take() {
+            upload::give_back(blocks);
+        }
     }
 }
 
@@ -227,16 +240,26 @@ pub unsafe extern "system" fn get_type(this: *mut c_void) -> u32 {
     unsafe { state::<List>(this) }.kind
 }
 
-/// `Close`: once its calls written down are applied, the PC list, when
-/// there is one, is closed; a command recorded into it that the driver
-/// refuses is fatal to the run.
+/// `Close`: the PC list, when there is one, is closed; a command recorded
+/// into it that the driver refuses is fatal to the run. Written down with
+/// `RAVANA_THIN`.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
+    let closed = |this: *mut c_void| unsafe { close_now(this) };
+    unsafe { super::thin::write(this, closed) };
+    S_OK
+}
+
+/// [`close`] applied on the list at `this`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn close_now(this: *mut c_void) {
     let list = unsafe { state::<List>(this) };
-    list.thin.settle();
     let mut fields = list.lock();
     if let Some(host) = fields.host.as_mut() {
         host.title_call();
@@ -246,17 +269,17 @@ pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
             ));
         }
     }
-    S_OK
 }
 
 /// `Reset(allocator, pipeline)` and `ResetX(allocator, pipeline, flags)`:
-/// no allocator is invalid; otherwise its calls written down and not
-/// applied yet are dropped, as they will not run, the list's upload memory
-/// is given back, its parts, waits and the state it set dropped,
-/// `pipeline` bound as it starts, and its PC list reset, a failure of
-/// which is fatal to the run, and given the scissor PC lists start
-/// without. The reset is counted as a title call only once done, so a PC
-/// list left open at a submission and untouched since is not reset again.
+/// no allocator is invalid; otherwise the calls written down for no
+/// submission are dropped, as they will not run, and, written down with
+/// `RAVANA_THIN`, the list's upload memory is given back, its parts, waits
+/// and the state it set dropped, `pipeline` bound as it starts, and its PC
+/// list reset, a failure of which is fatal to the run, and given the
+/// scissor PC lists start without. The reset is counted as a title call
+/// only once done, so a PC list left open at a submission and untouched
+/// since is not reset again.
 ///
 /// # Safety
 ///
@@ -269,8 +292,24 @@ pub unsafe extern "system" fn reset(
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    unsafe { super::thin::drop_unsubmitted(this) };
+    unsafe { super::thin::pipeline_set(this, pipeline) };
+    let bound = pipeline.expose_provenance();
+    let started = move |this: *mut c_void| {
+        let pipeline = std::ptr::with_exposed_provenance_mut::<c_void>(bound);
+        unsafe { reset_now(this, pipeline) };
+    };
+    unsafe { super::thin::write(this, started) };
+    S_OK
+}
+
+/// [`reset`] applied on the list at `this`, `pipeline` bound as it starts.
+///
+/// # Safety
+///
+/// `this` is a live list; `pipeline` is null or a live pipeline.
+unsafe fn reset_now(this: *mut c_void, pipeline: *mut c_void) {
     let list = unsafe { state::<List>(this) };
-    list.thin.abandon();
     let mut fields = list.lock();
     for blocks in fields.uploads.drain(..) {
         upload::give_back(blocks);
@@ -290,7 +329,6 @@ pub unsafe extern "system" fn reset(
         record::start(host);
         host.title_call();
     }
-    S_OK
 }
 
 /// `AllocateFromCommandAllocatorX(size, alignment)`: upload memory of
@@ -319,13 +357,17 @@ pub unsafe extern "system" fn allocate(
         }
         return std::ptr::null_mut();
     };
-    let list = unsafe { state::<List>(this) };
-    list.state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .uploads
-        .push(blocks);
-    std::ptr::with_exposed_provenance_mut(blocks.start.next_multiple_of(alignment))
+    let place = blocks.start.next_multiple_of(alignment);
+    let handed = Handed(Some(blocks));
+    let kept = move |this: *mut c_void| {
+        let mut handed = handed;
+        if let Some(blocks) = handed.0.take() {
+            let list = unsafe { state::<List>(this) };
+            list.lock().uploads.push(blocks);
+        }
+    };
+    unsafe { super::thin::write(this, kept) };
+    std::ptr::with_exposed_provenance_mut(place)
 }
 
 /// A method only profilers or console tuning care for: nothing.
@@ -398,13 +440,15 @@ unsafe fn give_list(list_type: u32, iid: *const GUID, out: *mut *mut c_void) -> 
     unsafe { make_list(list_type, crate::device::newer_layouts(), iid, out) }
 }
 
-/// How many blocks of upload memory the list at `this` holds.
+/// How many blocks of upload memory the list at `this` holds, once its
+/// calls written down are applied.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 #[cfg(test)]
 pub(crate) unsafe fn uploads(this: *mut c_void) -> usize {
+    unsafe { super::thin::settle(this) };
     let list = unsafe { state::<List>(this) };
     list.state
         .lock()
@@ -424,8 +468,9 @@ unsafe fn started(made: i32, out: *mut *mut c_void, pipeline: *mut c_void) -> i3
     if made == S_OK && !out.is_null() && !pipeline.is_null() {
         let list = unsafe { out.read() };
         if !list.is_null() {
-            let list = unsafe { state::<List>(list) };
-            unsafe { super::state::start_with(&mut list.lock().state, pipeline) };
+            unsafe { super::thin::pipeline_set(list, pipeline) };
+            let fields = unsafe { state::<List>(list) };
+            unsafe { super::state::start_with(&mut fields.lock().state, pipeline) };
         }
     }
     made

@@ -6,11 +6,14 @@
 //! it asked of title memory and gets a lead-in list with the uploads that
 //! are due and the moves of the copies it names. A run done gives its
 //! lists' writes when they have run, its upload memory back, and its PC
-//! lists to the pool.
+//! lists to the pool. With `RAVANA_THIN` a submission's lists give their
+//! PC sides from their streams, once the calls before it are applied, into
+//! what the submission gathers, which the line holds until they have.
 
 use std::cell::Cell;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
@@ -23,6 +26,7 @@ use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::descriptor::aside::Ticket;
 use crate::host::Host;
+use crate::object::Object;
 use crate::output::costs::{self, Cost, Part};
 use crate::resource::copies::{self, PcTexture, Staged, transition};
 
@@ -476,13 +480,15 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 
 /// Puts a submission's `lists` on `host`'s queue and then the compare of
 /// `landing`, with the card clock's pair in front of the lists and behind the
-/// compare when `RAVANA_CARD_STAMPS` asks for it.
+/// compare when `RAVANA_CARD_STAMPS` asks for it, the card kept awake from
+/// then on.
 fn queue_stamped(host: &Host, lists: &mut Vec<Option<ID3D12CommandList>>, landing: &mut Landing) {
     let stamps = crate::output::card_clock::pair(host);
     if let Some([front, _]) = &stamps {
         lists.insert(0, Some(front.clone()));
     }
     host.queue_lists(lists);
+    crate::output::keepalive::submitted();
     landing.queue_compare(host);
     if let Some([_, back]) = stamps {
         host.queue_lists(&[Some(back)]);
@@ -804,19 +810,34 @@ pub fn detach_parts(list: &List, host: &Host) -> Vec<(Vec<ValueWait>, Side)> {
     parts
 }
 
+/// The addresses of `lists`, which tell a list named again.
+fn keys(lists: &[&List]) -> Vec<usize> {
+    lists
+        .iter()
+        .map(|list| std::ptr::from_ref(*list).addr())
+        .collect()
+}
+
 /// A run of `lists` whole, in order, a list named again running again:
 /// what the queue runs at once.
 pub fn whole(lists: &[&List], host: &Host) -> Run {
+    whole_from(&keys(lists), |place| {
+        lists.get(place).and_then(|list| detach(list, host))
+    })
+}
+
+/// A run of the lists `keys` names, in order, a list named again running
+/// again, `side_of` giving the side of the list first named at a place.
+fn whole_from(keys: &[usize], mut side_of: impl FnMut(usize) -> Option<Side>) -> Run {
     let mut run = Run::default();
     let mut named: Vec<(usize, usize)> = Vec::new();
-    for list in lists {
-        let address = std::ptr::from_ref(*list).addr();
-        if let Some(&(_, index)) = named.iter().find(|&&(seen, _)| seen == address) {
+    for (place, &key) in keys.iter().enumerate() {
+        if let Some(&(_, index)) = named.iter().find(|&&(seen, _)| seen == key) {
             run.order.push(index);
             continue;
         }
-        if let Some(side) = detach(list, host) {
-            named.push((address, run.sides.len()));
+        if let Some(side) = side_of(place) {
+            named.push((key, run.sides.len()));
             run.order.push(run.sides.len());
             run.sides.push(side);
         }
@@ -828,8 +849,8 @@ pub fn whole(lists: &[&List], host: &Host) -> Run {
 /// parts it gave.
 #[derive(Debug, Clone, Copy)]
 struct Named {
-    /// The list's address.
-    address: usize,
+    /// What tells the list.
+    key: usize,
     /// The entry its last part went to.
     entry: usize,
     /// Its last part's side in that entry's run.
@@ -844,11 +865,23 @@ struct Named {
 /// had one part, in the entry being filled; else the second naming is
 /// dropped, said once. Empty entries are left out.
 pub fn in_parts(lists: &[&List], host: &Host) -> Vec<(Vec<ValueWait>, Run)> {
+    in_parts_from(&keys(lists), |place| {
+        lists
+            .get(place)
+            .map_or_else(Vec::new, |list| detach_parts(list, host))
+    })
+}
+
+/// [`in_parts`] of the lists `keys` names, `parts_of` giving the parts of
+/// the list first named at a place.
+fn in_parts_from(
+    keys: &[usize],
+    mut parts_of: impl FnMut(usize) -> Vec<(Vec<ValueWait>, Side)>,
+) -> Vec<(Vec<ValueWait>, Run)> {
     let mut entries: Vec<(Vec<ValueWait>, Run)> = Vec::new();
     let mut named: Vec<Named> = Vec::new();
-    for list in lists {
-        let address = std::ptr::from_ref(*list).addr();
-        if let Some(seen) = named.iter().find(|seen| seen.address == address) {
+    for (place, &key) in keys.iter().enumerate() {
+        if let Some(seen) = named.iter().find(|seen| seen.key == key) {
             if seen.parts == 1 && seen.entry + 1 == entries.len() {
                 if let Some((_, run)) = entries.last_mut() {
                     run.order.push(seen.side);
@@ -858,7 +891,7 @@ pub fn in_parts(lists: &[&List], host: &Host) -> Vec<(Vec<ValueWait>, Run)> {
             }
             continue;
         }
-        let parts = detach_parts(list, host);
+        let parts = parts_of(place);
         let count = parts.len();
         let mut last = None;
         for (waits, side) in parts {
@@ -873,7 +906,7 @@ pub fn in_parts(lists: &[&List], host: &Host) -> Vec<(Vec<ValueWait>, Run)> {
         }
         if let Some(side) = last {
             named.push(Named {
-                address,
+                key,
                 entry: entries.len() - 1,
                 side,
                 parts: count,
@@ -882,4 +915,157 @@ pub fn in_parts(lists: &[&List], host: &Host) -> Vec<(Vec<ValueWait>, Run)> {
     }
     entries.retain(|(waits, run)| !waits.is_empty() || !run.is_empty());
     entries
+}
+
+/// What a list gives a submission once the calls before it are applied:
+/// whether it was cut at a wait, and its parts.
+type Given = (bool, Vec<(Vec<ValueWait>, Side)>);
+
+/// The lists of a submission whose calls are still being applied: what
+/// each gives, filled in by its stream, and the wake of whoever waits for
+/// the last.
+pub struct Gathered {
+    /// Each list's slot, and how many are still to come.
+    slots: Mutex<(Vec<Option<Given>>, usize)>,
+    /// Woken as the last comes.
+    filled: Condvar,
+}
+
+impl std::fmt::Debug for Gathered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        formatter
+            .debug_struct("Gathered")
+            .field("lists", &slots.0.len())
+            .field("to_come", &slots.1)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gathered {
+    /// Slots for `count` lists, all to come.
+    fn new(count: usize) -> Self {
+        Self {
+            slots: Mutex::new(((0..count).map(|_| None).collect(), count)),
+            filled: Condvar::new(),
+        }
+    }
+
+    /// Fills slot `index` with what its list gives; the last wakes those
+    /// waiting and the line.
+    fn fill(&self, index: usize, given: Given) {
+        let last = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            let (filled, left) = &mut *slots;
+            if let Some(slot) = filled.get_mut(index) {
+                *left = left.saturating_sub(usize::from(slot.is_none()));
+                *slot = Some(given);
+            }
+            *left == 0
+        };
+        if last {
+            self.filled.notify_all();
+            crate::queue::jobs::wake();
+        }
+    }
+
+    /// Whether every list has given what it gives.
+    pub fn done(&self) -> bool {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner).1 == 0
+    }
+
+    /// Waits until every list has given what it gives.
+    pub fn wait(&self) {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        while slots.1 > 0 {
+            slots = self
+                .filled
+                .wait(slots)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// What the lists gave, each once, in their order.
+    fn take(&self) -> Vec<Given> {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots
+            .0
+            .iter_mut()
+            .map(|slot| slot.take().unwrap_or_default())
+            .collect()
+    }
+}
+
+/// A submission whose lists' calls are still being applied, as the line
+/// holds it: what the lists give, and for each naming its list's place
+/// among them.
+#[derive(Debug)]
+pub struct Gathering {
+    /// What the lists give.
+    pub gathered: Arc<Gathered>,
+    /// For each naming, its list's place in `gathered`.
+    names: Vec<usize>,
+}
+
+impl Gathering {
+    /// The runs the submission becomes once its lists have given what they
+    /// give, as [`whole`] and [`in_parts`] make them: the lists before the
+    /// first one cut at a wait as one run, then the rest part by part, each
+    /// behind its waits.
+    pub fn runs(self) -> (Run, Vec<(Vec<ValueWait>, Run)>) {
+        let mut given = self.gathered.take();
+        let first = self
+            .names
+            .iter()
+            .position(|&index| given.get(index).is_some_and(|(cut, _)| *cut))
+            .unwrap_or(self.names.len());
+        let (before, after) = self.names.split_at(first);
+        let run = whole_from(before, |place| {
+            let parts = before.get(place).and_then(|&index| given.get_mut(index));
+            parts
+                .and_then(|(_, parts)| parts.pop())
+                .map(|(_, side)| side)
+        });
+        let parts = in_parts_from(after, |place| {
+            let parts = after.get(place).and_then(|&index| given.get_mut(index));
+            parts.map_or_default(|(_, parts)| std::mem::take(parts))
+        });
+        (run, parts)
+    }
+}
+
+/// Writes into the stream of each of `lists`, by address, a submission's
+/// last call, which takes the list's PC side out with the parts it was
+/// cut into once the calls before it are applied, into what the
+/// submission gathers on `host`; the gathering, for the line to hold.
+///
+/// # Safety
+///
+/// Each of `lists` is a live list.
+pub unsafe fn gather(lists: &[usize], host: &'static Host) -> Gathering {
+    let mut unique: Vec<usize> = Vec::new();
+    let names = lists
+        .iter()
+        .map(|&list| {
+            unique
+                .iter()
+                .position(|&seen| seen == list)
+                .unwrap_or_else(|| {
+                    unique.push(list);
+                    unique.len() - 1
+                })
+        })
+        .collect();
+    let gathered = Arc::new(Gathered::new(unique.len()));
+    for (index, &list) in unique.iter().enumerate() {
+        let filling = Arc::clone(&gathered);
+        let given = move |this: *mut c_void| {
+            let list = unsafe { Object::<List>::state(this) };
+            let cut = is_cut(list);
+            filling.fill(index, (cut, detach_parts(list, host)));
+        };
+        let list = std::ptr::with_exposed_provenance_mut::<c_void>(list);
+        unsafe { super::thin::write_submitted(list, given) };
+    }
+    Gathering { gathered, names }
 }

@@ -109,8 +109,8 @@ impl LoopLimit {
 /// The lowering's switches as `read` gives each one's text by name:
 /// `RAVANA_SHADER_OPT` the optimisation; `RAVANA_STRICT_JOINS` and
 /// `RAVANA_MESH_OUTPUT_STRICT` on at any value; `RAVANA_F16_NEAREST`,
-/// `RAVANA_EARLY_DEPTH`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN` on
-/// at `1`; `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops
+/// `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN` on at `1`;
+/// `RAVANA_EARLY_DEPTH` on unless `0`; `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops
 /// fenced unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; group ids taken from
 /// folded dispatches unless `RAVANA_INDIRECT_FOLD` is `0`; LDS a group's
 /// first thread sets up stored by it wherever its lane is unless
@@ -401,8 +401,8 @@ mod tests {
 
     /// The lowering's switches read by name: the optimisation's number,
     /// strict joins and strict mesh outputs at any value, the 16-bit
-    /// rounding, early depth, the hand filter and the host wave's own first
-    /// lane only at 1, the group sync as it reads, the atomics of loops,
+    /// rounding, the hand filter and the host wave's own first lane only at
+    /// 1, the group sync as it reads, early depth, the atomics of loops,
     /// folded dispatches and the first thread's LDS set-up on but at 0;
     /// nothing set gives the defaults.
     #[test]
@@ -422,12 +422,13 @@ mod tests {
         assert!(set.firstlane_own && set.loop_atomics);
         assert_eq!(set.group_sync, GroupSync::Partly);
         let other = lower_switches(|name| (name != "RAVANA_SHADER_OPT").then(|| String::from("2")));
-        assert!(!other.f16_nearest && !other.early_depth && !other.filter_3d);
+        assert!(!other.f16_nearest && other.early_depth && !other.filter_3d);
         assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
         assert_eq!(other.group_sync, GroupSync::Every);
         assert!(set.fold_groups && set.first_thread_setup);
         let off = lower_switches(|_| Some(String::from("0")));
         assert!(!off.loop_atomics && !off.fold_groups && !off.first_thread_setup);
+        assert!(!off.early_depth);
         assert_eq!(off.group_sync, GroupSync::Fences);
     }
 

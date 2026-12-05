@@ -1317,7 +1317,7 @@ fn written_on_card(
 
 /// The `count` bytes at `at` of `card` on `host`, read back through the
 /// card.
-fn read_from_card(
+pub(super) fn read_from_card(
     host: &crate::host::Host,
     card: &crate::memory::card::CardSide,
     at: u64,

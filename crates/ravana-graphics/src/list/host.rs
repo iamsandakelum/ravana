@@ -218,9 +218,9 @@ pub struct HostList {
     uploads: Vec<Upload>,
     /// The PC descriptor heaps its commands bind, kept while it may run.
     kept: Vec<Arc<PcHeap>>,
-    /// Pooled upload buffers its commands read, given back at its next
-    /// reset.
-    pooled: Vec<memory::factory::Buffer>,
+    /// Pooled buffers its commands read, each with the call that takes it
+    /// back at the list's next reset.
+    pooled: Vec<(memory::factory::Buffer, fn(memory::factory::Buffer))>,
     /// Scratch slots of its tables made afresh that show a stand-in.
     standing: Vec<Standing>,
     /// What reads each of its fills' pieces, for fills done on the card.
@@ -966,14 +966,24 @@ impl HostList {
     /// reads, until the list is next reset or let go, when it goes back to
     /// the pool.
     pub fn hold_pooled(&mut self, buffer: memory::factory::Buffer) {
-        self.worked = true;
-        self.pooled.push(buffer);
+        self.hold_until_reset(buffer, memory::factory::give_back);
     }
 
-    /// Gives every pooled upload buffer back.
+    /// Keeps `buffer`, which a recorded command reads, until the list is
+    /// next reset or let go, when `back` takes it back to its pool.
+    pub fn hold_until_reset(
+        &mut self,
+        buffer: memory::factory::Buffer,
+        back: fn(memory::factory::Buffer),
+    ) {
+        self.worked = true;
+        self.pooled.push((buffer, back));
+    }
+
+    /// Gives every pooled buffer back to its pool.
     fn give_back_pooled(&mut self) {
-        for buffer in self.pooled.drain(..) {
-            memory::factory::give_back(buffer);
+        for (buffer, back) in self.pooled.drain(..) {
+            back(buffer);
         }
     }
 

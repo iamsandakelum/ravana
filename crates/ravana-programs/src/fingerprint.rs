@@ -202,7 +202,7 @@ mod tests {
         let mut twins = options;
         twins.host.raw_twins = 1 << 21;
         let mut early = options;
-        early.switches.early_depth = true;
+        early.switches.early_depth = !options.switches.early_depth;
         let mut nearest = options;
         nearest.switches.f16_nearest = true;
         for (label, changed) in [
