@@ -466,7 +466,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p"
 display = "fullscreen"            # or "windowed"
-frame_rate = 30                   # or 40, 60, "unlimited"; the new runtime only
+frame_rate = 30                   # or 40, 60, "unlimited"
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
@@ -523,7 +523,7 @@ A switch lasts until that terminal is closed, and one you set wins over the
 setting in `ravana.toml` that does the same thing.
 
 <details>
-<summary><b>The launcher and both runtimes</b></summary>
+<summary><b>The launcher and the runtime</b></summary>
 
 **Folders, settings and the game**
 
@@ -534,7 +534,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_CONFIG` | a file | the first `ravana.toml` found | The settings file, as `--config` names it. The game is handed the file read, for its keys |
 | `RAVANA_CONSOLE` | `series-x`, `series-s` | `[game] console`, else `series-x` | The console the game is told it runs on, as `--console` names it: its memory budget, output size and texture layouts follow. An unknown name is refused |
 | `RAVANA_OUTPUT` | `auto`, `2160p`, `1440p`, `1080p` | `[game] output`, else `auto` | The size the game makes its picture at; `auto` is the largest the display takes. Only a Series X on the supported build changes size: a Series S keeps its own 1080p |
-| `RAVANA_SAVES` | a folder | `data\saves` in Ravana's folder on the first runtime, `data` on the new one | Keeps the game's saves there instead, and on the new runtime its stored settings too, so test runs never touch your own. The launch screen lists the saves of the same folder |
+| `RAVANA_SAVES` | a folder | `data` in Ravana's folder | Keeps the game's saves there instead, and its stored settings too, so test runs never touch your own. The launch screen lists the saves of the same folder |
 
 **The window and the picture**
 
@@ -554,7 +554,7 @@ setting in `ravana.toml` that does the same thing.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `RAVANA_PIPELINE_WORKERS` | 1 to 64 | first runtime: half the efficiency cores, 2 to 4; new runtime: two thirds of the logical processors, 2 to 16, or three quarters, 2 to 8, with 32 GiB of memory or less | How many background threads build pipelines, besides one for urgent builds on the first runtime and two for passes over the whole screen on the new one. Lower it if building makes the game stutter |
+| `RAVANA_PIPELINE_WORKERS` | 1 to 64 | two thirds of the logical processors, 2 to 16, or three quarters, 2 to 8, with 32 GiB of memory or less | How many background threads build pipelines, besides two for passes over the whole screen. Lower it if building makes the game stutter |
 | `RAVANA_SCREEN_WAIT_MS` | milliseconds | 10000 | How long a frame waits in all for passes over the whole screen whose pipelines are still building, as the game may draw such a pass only once. |
 | `RAVANA_COMPUTE_WAIT_MS` | milliseconds | 3000 | How long a frame's dispatches wait in all for pipelines still building, as the game may run a compute pass only once; `0` never waits. |
 
@@ -563,9 +563,9 @@ setting in `ravana.toml` that does the same thing.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_TITLE_WATCHDOG` | `1` | off | Leaves the game's own hang watchdog alone, so the game ends itself after any 30-second stall, a long pipeline build included. Ravana otherwise tells it to quit, on the supported build |
-| `RAVANA_DRED` | first runtime: any value; new runtime: `0` | first runtime off, new runtime on | Keeps Direct3D 12's removal records, so a lost graphics device is logged with whether it hung or faulted, how far each list got and the page it faulted on. Set it before reproducing a device-removed crash for a report |
-| `RAVANA_STACKS` | seconds after the start; the new runtime takes several, comma-separated | off | Logs every thread's stack at that time, named by module and offset as crash reports are, to see where a game that stopped moving waits |
-| `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. The first runtime also traces each one and saves what it draws into |
+| `RAVANA_DRED` | `0` | on | Keeps Direct3D 12's removal records, so a lost graphics device is logged with whether it hung or faulted, how far each list got and the page it faulted on. Set it before reproducing a device-removed crash for a report |
+| `RAVANA_STACKS` | seconds after the start, comma-separated | off | Logs every thread's stack at that time, named by module and offset as crash reports are, to see where a game that stopped moving waits |
+| `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. |
 | `RAVANA_CAPTURE_EVERY` | a number of frames | `0`: none | Also saves every n-th frame. Shows when a black or frozen picture starts |
 | `RAVANA_CAPTURE_WORLD` | a number of frames | `0`: none | Saves the frame after every n-th frame of 1,000 draws or more, up to 24 of them, so captures land in play whatever frame it starts at |
 
@@ -586,41 +586,6 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_LOG` | a filter, such as `debug` or `info,pipelines=debug` | `info` | How much the game's log file gets. Set it when a bug report asks; the panel stays as it is |
 | `RAVANA_LOG_ALL` | anything but `0` | off | Keeps every line. Otherwise a place that logs the same line over and over is held to four lines a second after a burst of 64 |
 | `RAVANA_PANEL_COPY` | a file | none | Writes each frame of the launcher's panel to that file without colour, for checking the panel from a script |
-
-</details>
-
-<details>
-<summary><b>The first runtime, the one <code>ravana run</code> uses</b></summary>
-
-**Light**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Textures and card memory**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Pipelines**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Frames and the order of work**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Frame captures and traces**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
-
-**Measuring and checking**
-
-| Switch | Values | Default | What it does |
-|---|---|---|---|
 
 </details>
 
