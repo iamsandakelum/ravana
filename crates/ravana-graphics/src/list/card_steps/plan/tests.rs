@@ -1,101 +1,87 @@
-//! Spec 03's steps on the card, planned with values of our own.
+//! The choice of what goes to the card, on items of our own.
 
-use super::{Does, plan};
+use super::{Item, Kind, choose};
 
-/// A title copy of `length` bytes from `from` to `to`.
-const fn copy(to: u64, from: u64, length: u64, asked: bool) -> Does {
-    Does::Copy {
-        to,
-        from,
-        length,
+/// An item of `kind` reading `bytes` from `read` and writing them at
+/// `write`, none for no write, stopped by flights when `asked`.
+const fn item(kind: Kind, read: u64, write: Option<u64>, bytes: u64, asked: bool) -> Item {
+    let write = match write {
+        Some(at) => (at, at + bytes),
+        None => (0, 0),
+    };
+    Item {
+        kind,
+        read: (read, read + bytes),
+        write,
         asked,
     }
 }
 
-/// A fill of `length` bytes from `from` that table slots alone read.
-const fn fill(from: u64, length: u64, asked: bool) -> Does {
-    Does::Fill {
-        from,
-        length,
-        asked,
-        slots: true,
-    }
+/// A fill table slots alone read.
+const fn slot_fill(read: u64, bytes: u64, asked: bool) -> Item {
+    item(Kind::SlotFill, read, None, bytes, asked)
 }
 
-/// Fills flights stop go to the card, others stay; a copy is refused with
-/// copies off and taken with them on.
-#[test]
-fn what_flights_stop_goes_to_the_card() {
-    let does = [fill(0x1000, 256, true), fill(0x2000, 256, false)];
-    assert_eq!(plan(&does, false), Ok(vec![(0, 0)]));
-    let does = [copy(0x5000, 0x1000, 64, true)];
-    assert!(plan(&does, false).is_err());
-    assert_eq!(plan(&does, true), Ok(vec![(0, 0)]));
+/// A title copy the processor does.
+const fn title_copy(read: u64, write: u64, bytes: u64, asked: bool) -> Item {
+    item(Kind::TitleCopy, read, Some(write), bytes, asked)
 }
 
-/// A fill reading what a copy done on the card writes goes a level after
-/// it, and a copy writing what a fill on the card reads is taken along a
-/// level after that fill.
+/// Only what flights stop goes when nothing clashes; a title copy goes
+/// only with copies on.
 #[test]
-fn steps_in_the_way_are_taken_along_in_levels() {
-    let does = [
-        copy(0x5000, 0x1000, 0x100, true),
-        fill(0x5080, 0x100, false),
-        fill(0x9000, 0x100, false),
+fn only_what_flights_stop_goes() {
+    let fills = [
+        slot_fill(0x1000, 0x100, true),
+        slot_fill(0x2000, 0x100, false),
     ];
-    assert_eq!(plan(&does, true), Ok(vec![(0, 0), (1, 1)]));
-    let does = [fill(0x5000, 0x100, true), copy(0x5000, 0x8000, 0x40, false)];
-    assert_eq!(plan(&does, true), Ok(vec![(0, 0), (1, 1)]));
+    assert_eq!(choose(&fills, false), Ok(vec![(0, 0)]));
+    let copy = [title_copy(0x1000, 0x5000, 0x40, true)];
+    assert_eq!(choose(&copy, true), Ok(vec![(0, 0)]));
+    assert!(choose(&copy, false).is_err());
 }
 
-/// Refused: vertices expanded flights stop, a copy onto itself, a fill read
-/// by more than table slots, and vertices expanded behind a copy on the
-/// card that read its destination; vertices expanded before it are not.
+/// What clashes with what goes is drawn in a level later: a fill reading a
+/// copy's destination, and a copy writing what a fill reads; a fill apart
+/// from both stays.
 #[test]
-fn what_cannot_go_to_the_card_is_refused() {
-    let expanded = Does::Read {
-        from: 0x5000,
-        to: 0x5100,
-        asked: true,
-    };
-    assert!(plan(&[expanded], true).is_err());
-    assert!(plan(&[copy(0x1010, 0x1000, 0x100, true)], true).is_err());
-    let shared = Does::Fill {
-        from: 0x1000,
-        length: 256,
-        asked: true,
-        slots: false,
-    };
-    assert!(plan(&[shared], true).is_err());
-    let read = Does::Read {
-        from: 0x5000,
-        to: 0x5010,
-        asked: false,
-    };
-    assert!(plan(&[copy(0x5000, 0x1000, 0x100, true), read], true).is_err());
-    assert_eq!(
-        plan(&[read, copy(0x5000, 0x1000, 0x100, true)], true),
-        Ok(vec![(1, 0)])
-    );
+fn clashing_items_are_drawn_in_a_level_later() {
+    let behind = [
+        title_copy(0x1000, 0x5000, 0x100, true),
+        slot_fill(0x5080, 0x100, false),
+        slot_fill(0x9000, 0x100, false),
+    ];
+    assert_eq!(choose(&behind, true), Ok(vec![(0, 0), (1, 1)]));
+    let over = [
+        slot_fill(0x5000, 0x100, true),
+        title_copy(0x8000, 0x5000, 0x40, false),
+    ];
+    assert_eq!(choose(&over, true), Ok(vec![(0, 0), (1, 1)]));
 }
 
-/// A title copy at its place in a list whose destination a fill on the
-/// card reads refuses the submission; one apart from it does not.
+/// Refused: vertices expanded that flights stop, a copy onto itself, a fill
+/// more than table slots read, and vertices expanded after a copy that goes
+/// and writes what they read; expanded before it, they stay.
 #[test]
-fn copies_at_their_place_in_the_way_are_refused() {
-    let placed = Does::Placed {
-        to: 0x1000,
-        from: 0x7000,
-        length: 0x100,
-    };
-    assert!(plan(&[placed, fill(0x1000, 256, true)], true).is_err());
-    let apart = Does::Placed {
-        to: 0x3000,
-        from: 0x7000,
-        length: 0x100,
-    };
-    assert_eq!(
-        plan(&[apart, fill(0x1000, 256, true)], true),
-        Ok(vec![(1, 0)])
-    );
+fn what_cannot_go_is_refused() {
+    let stopped = item(Kind::Expansion, 0x5000, None, 0x100, true);
+    assert!(choose(&[stopped], true).is_err());
+    assert!(choose(&[title_copy(0x1000, 0x1010, 0x100, true)], true).is_err());
+    let shared = item(Kind::SharedFill, 0x1000, None, 0x100, true);
+    assert!(choose(&[shared], true).is_err());
+    let expanded = item(Kind::Expansion, 0x5000, None, 0x10, false);
+    let copy = title_copy(0x1000, 0x5000, 0x100, true);
+    assert!(choose(&[copy, expanded], true).is_err());
+    assert_eq!(choose(&[expanded, copy], true), Ok(vec![(1, 0)]));
+}
+
+/// A title copy at its place in a list refuses the submission when a fill
+/// that goes reads its destination, and not when it lies apart.
+#[test]
+fn a_copy_in_a_list_in_the_way_is_refused() {
+    let fill = slot_fill(0x1000, 0x100, true);
+    let onto = item(Kind::CopyInList, 0x7000, Some(0x1000), 0x100, false);
+    assert!(choose(&[onto, fill], true).is_err());
+    let apart = item(Kind::CopyInList, 0x7000, Some(0x3000), 0x100, false);
+    assert_eq!(choose(&[apart, fill], true), Ok(vec![(1, 0)]));
 }

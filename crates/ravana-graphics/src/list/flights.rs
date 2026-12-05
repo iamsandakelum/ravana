@@ -634,7 +634,7 @@ impl Writers {
 /// done on the card by a flight in the air or being landed writes through
 /// another copy: title memory holds that copy's bytes only once the flight
 /// has landed, where the processor's copy had put them there at once.
-pub fn copied_read(refreshes: &[Through]) -> bool {
+pub fn refreshes_meet_card_copies(refreshes: &[Through]) -> bool {
     if refreshes.is_empty() {
         return false;
     }

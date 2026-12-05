@@ -1,262 +1,245 @@
-//! Which steps of a submission are done on the card, and in what order,
-//! spec 03's steps on the card: every title copy and fill that flights in
-//! the air stop, and every title copy or fill in the way of one done there,
-//! as it writes what that one reads or writes, or reads what it writes,
-//! so that what stays with the processor writes none of their bytes and
-//! reads of them only what comes before them. The steps done on the card
-//! are cut into levels, every read of a level before every write: a step
-//! that writes what an earlier one reads or writes, or reads what it
-//! writes, goes a level after it.
+//! Which of a submission's items go to the card, and in what levels, spec
+//! 03's steps on the card. Every title copy and fill the flights stop
+//! goes, and so does every title copy or fill that clashes with one that
+//! goes: it writes what that one reads or writes, or reads what it
+//! writes. What stays with the processor then writes none of their bytes
+//! and reads of them only what comes before them. Items that go are cut
+//! into levels, all reads of a level before all its writes: an item goes
+//! one level past the highest earlier one it clashes with.
 
-/// The most steps of a submission done on the card.
+/// The most items of a submission that go to the card.
 const MOST: usize = 16_384;
 
-/// What a step of a submission does to title memory, as the plan sees it.
+/// What an item of a submission is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Does {
-    /// A title copy done by the processor: its destination, source and
-    /// bytes, and whether flights in the air stop it.
-    Copy {
-        /// The destination.
-        to: u64,
-        /// The source.
-        from: u64,
-        /// The bytes.
-        length: u64,
-        /// Whether flights stop it.
-        asked: bool,
-    },
-    /// A fill of a constant buffer: its source and bytes, whether flights
-    /// stop it, and whether table slots alone read it, so that the card can
-    /// give it its bytes.
-    Fill {
-        /// The source.
-        from: u64,
-        /// The bytes.
-        length: u64,
-        /// Whether flights stop it.
-        asked: bool,
-        /// Whether table slots alone read it.
-        slots: bool,
-    },
-    /// A read of title memory at its place that stays with the processor,
-    /// vertices expanded.
-    Read {
-        /// The first address.
-        from: u64,
-        /// The address past the end.
-        to: u64,
-        /// Whether flights stop it.
-        asked: bool,
-    },
-    /// A title copy the card does at its place in a list, its destination,
-    /// source and bytes.
-    Placed {
-        /// The destination.
-        to: u64,
-        /// The source.
-        from: u64,
-        /// The bytes.
-        length: u64,
-    },
+pub(super) enum Kind {
+    /// A title copy the processor does.
+    TitleCopy,
+    /// A fill of a constant buffer that table slots alone read.
+    SlotFill,
+    /// A fill something else reads too, which stays with the processor.
+    SharedFill,
+    /// Vertices expanded from title memory, on the processor.
+    Expansion,
+    /// A title copy the card does at its place in a list.
+    CopyInList,
 }
 
-/// Whether `a` and `b` meet.
-const fn meet(a: (u64, u64), b: (u64, u64)) -> bool {
-    a.0 < b.1 && b.0 < a.1
+/// One item of a submission: what it is, the title memory it reads and
+/// writes, and whether flights in the air stop it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Item {
+    /// What it is.
+    pub(super) kind: Kind,
+    /// What it reads, `[first, past)`.
+    pub(super) read: (u64, u64),
+    /// What it writes, `[first, past)`; empty for nothing.
+    pub(super) write: (u64, u64),
+    /// Whether flights stop it.
+    pub(super) asked: bool,
 }
 
-/// The title memory `does` reads and writes as a title copy or a fill, an
-/// empty range for what it does not write; none for any other step.
-const fn reads_writes(does: &Does) -> Option<((u64, u64), (u64, u64))> {
-    match *does {
-        Does::Copy {
-            to, from, length, ..
-        } => Some(((from, from + length), (to, to + length))),
-        Does::Fill { from, length, .. } => Some(((from, from + length), (0, 0))),
-        Does::Read { .. } | Does::Placed { .. } => None,
+impl Item {
+    /// Whether it writes anything.
+    const fn writes(&self) -> bool {
+        self.write.0 < self.write.1
+    }
+
+    /// Whether an earlier item, `before`, clashes with it: its writes meet
+    /// what this one reads or writes, or its reads meet what this one
+    /// writes.
+    const fn clashes_after(&self, before: &Self) -> bool {
+        overlap(before.write, self.read)
+            || overlap(before.write, self.write)
+            || overlap(before.read, self.write)
+    }
+
+    /// Whether clashing with what goes to the card can draw it in too.
+    const fn drawn_in(&self) -> bool {
+        matches!(self.kind, Kind::TitleCopy | Kind::SlotFill)
     }
 }
 
-/// `ranges` and `more` sorted and joined.
-fn joined(mut ranges: Vec<(u64, u64)>, more: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    ranges.extend(more);
-    crate::memory::pieces::join_ranges(&ranges)
+/// Whether ranges `a` and `b` share a byte.
+const fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1 && a.0 < a.1 && b.0 < b.1
 }
 
-/// Whether `range` meets any of `ranges`, sorted and joined.
-fn touched(ranges: &[(u64, u64)], range: (u64, u64)) -> bool {
-    let at = ranges.partition_point(|&(_, end)| end <= range.0);
-    range.0 < range.1 && ranges.get(at).is_some_and(|&(start, _)| start < range.1)
+/// Ranges kept sorted and joined when asked about.
+#[derive(Debug, Default)]
+struct Spans {
+    /// The ranges.
+    all: Vec<(u64, u64)>,
+    /// Whether ranges came in since they were last joined.
+    loose: bool,
 }
 
-/// The steps of `does`, by their place, to be done on the card, in order,
-/// each with its level, title copies among them when `copies`; or why the
+impl Spans {
+    /// Takes `range` in; nothing for an empty one.
+    fn add(&mut self, range: (u64, u64)) {
+        if range.0 < range.1 {
+            self.all.push(range);
+            self.loose = true;
+        }
+    }
+
+    /// Whether `range` shares a byte with any of them.
+    fn meets(&mut self, range: (u64, u64)) -> bool {
+        if self.loose {
+            self.all = crate::memory::pieces::join_ranges(&self.all);
+            self.loose = false;
+        }
+        let at = self.all.partition_point(|&(_, past)| past <= range.0);
+        range.0 < range.1 && self.all.get(at).is_some_and(|&(first, _)| first < range.1)
+    }
+}
+
+/// What the items going to the card read and write.
+#[derive(Debug, Default)]
+struct Footprint {
+    /// What they read.
+    reads: Spans,
+    /// What they write.
+    writes: Spans,
+}
+
+impl Footprint {
+    /// Takes `item` in.
+    fn take(&mut self, item: &Item) {
+        self.reads.add(item.read);
+        self.writes.add(item.write);
+    }
+
+    /// Whether `item` clashes with any of them.
+    fn clashes(&mut self, item: &Item) -> bool {
+        self.writes.meets(item.read)
+            || self.writes.meets(item.write)
+            || self.reads.meets(item.write)
+    }
+}
+
+/// Checks that `item` can go to the card, title copies with `copies`.
+///
+/// # Errors
+///
+/// Why it cannot.
+const fn can_go(item: &Item, copies: bool) -> Result<(), &'static str> {
+    match item.kind {
+        Kind::TitleCopy if !copies => {
+            Err("a title copy, done on the card with RAVANA_CARD_STEPS=2")
+        }
+        Kind::TitleCopy if overlap(item.read, item.write) => Err("a title copy onto itself"),
+        Kind::TitleCopy | Kind::SlotFill => Ok(()),
+        Kind::SharedFill => Err("a fill something other than table slots reads"),
+        Kind::Expansion => Err("vertices expanded read what flights write"),
+        Kind::CopyInList => Err("a title copy at its place in a list"),
+    }
+}
+
+/// The items of `items`, by their place, that go to the card, in order,
+/// each with its level, title copies among them with `copies`; or why the
 /// submission is refused and waits for the flights.
 ///
 /// # Errors
 ///
-/// Why the steps flights stop cannot all be done on the card: vertices
-/// expanded read what flights write, a title copy with copies off, a fill
-/// read by more than table slots, a copy onto itself, a copy at its place
-/// in a list in the way, or a read left to the processor behind a copy
-/// done on the card that writes what it reads.
-pub(super) fn plan(does: &[Does], copies: bool) -> Result<Vec<(usize, u32)>, &'static str> {
-    let allowed = |step: &Does| match *step {
-        Does::Copy { .. } if !copies => {
-            Err("a title copy, done on the card with RAVANA_CARD_STEPS=2")
-        }
-        Does::Fill { slots: false, .. } => Err("a fill something other than table slots reads"),
-        _ => Ok(()),
-    };
-    let has_copy = does.iter().any(|step| matches!(step, Does::Copy { .. }));
-    let has_placed = does.iter().any(|step| matches!(step, Does::Placed { .. }));
-    let mut taken = vec![false; does.len()];
-    let (mut read, mut written) = (Vec::new(), Vec::new());
-    let mut more = Vec::new();
-    for (index, step) in does.iter().enumerate() {
-        match *step {
-            Does::Read { asked: true, .. } => {
-                return Err("vertices expanded read what flights write");
-            }
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(index),
-            _ => {}
-        }
+/// Why what the flights stop cannot all go to the card: vertices expanded
+/// read what flights write, an item that must go cannot, too many items
+/// go, a title copy at its place in a list is in the way, or an item left
+/// to the processor reads what a copy going before it writes.
+pub(super) fn choose(items: &[Item], copies: bool) -> Result<Vec<(usize, u32)>, &'static str> {
+    if items
+        .iter()
+        .any(|item| item.asked && item.kind == Kind::Expansion)
+    {
+        return Err("vertices expanded read what flights write");
     }
-    while !more.is_empty() {
-        let (mut reads, mut writes) = (Vec::new(), Vec::new());
-        for index in std::mem::take(&mut more) {
-            if taken[index] {
-                continue;
-            }
-            allowed(&does[index])?;
-            taken[index] = true;
-            if let Some((reach, write)) = reads_writes(&does[index]) {
-                if write.0 < write.1 && meet(reach, write) {
-                    return Err("a title copy onto itself");
-                }
-                if has_copy || has_placed {
-                    reads.push(reach);
-                }
-                if write.0 < write.1 {
-                    writes.push(write);
-                }
-            }
-        }
-        read = joined(read, reads);
-        written = joined(written, writes);
-        if taken.iter().filter(|&&on| on).count() > MOST {
+    let mut going: Vec<bool> = items.iter().map(|item| item.asked).collect();
+    let mut footprint = Footprint::default();
+    for item in items.iter().filter(|item| item.asked) {
+        can_go(item, copies)?;
+        footprint.take(item);
+    }
+    let any_copy = items.iter().any(|item| item.kind == Kind::TitleCopy);
+    loop {
+        if going.iter().filter(|&&on| on).count() > MOST {
             return Err("too many steps depend on it");
         }
-        if !written.is_empty() || has_copy {
-            for (index, step) in does.iter().enumerate() {
-                if taken[index] || matches!(step, Does::Fill { slots: false, .. }) {
-                    continue;
-                }
-                if let Some((reach, write)) = reads_writes(step)
-                    && (touched(&written, reach)
-                        || touched(&written, write)
-                        || touched(&read, write))
-                {
-                    more.push(index);
-                }
-            }
+        if !any_copy {
+            break;
+        }
+        let drawn: Vec<usize> = (0..items.len())
+            .filter(|&at| !going[at] && items[at].drawn_in() && footprint.clashes(&items[at]))
+            .collect();
+        if drawn.is_empty() {
+            break;
+        }
+        for at in drawn {
+            can_go(&items[at], copies)?;
+            going[at] = true;
+            footprint.take(&items[at]);
         }
     }
-    if has_placed && placed_in_the_way(does, &read, &written) {
+    let in_the_way = items.iter().any(|item| {
+        item.kind == Kind::CopyInList
+            && (footprint.reads.meets(item.write)
+                || footprint.writes.meets(item.write)
+                || footprint.writes.meets(item.read))
+    });
+    if in_the_way {
         return Err("a title copy at its place in a list reaches what a step on the card does");
     }
-    if !written.is_empty() {
-        behind_copies(does, &taken)?;
-    }
-    Ok(levels(does, &taken))
+    left_behind_copies(items, &going)?;
+    Ok(levelled(items, &going))
 }
 
-/// Whether a title copy at its place in a list writes what the steps done
-/// on the card read, `read`, or reaches what they write, `written`.
-fn placed_in_the_way(does: &[Does], read: &[(u64, u64)], written: &[(u64, u64)]) -> bool {
-    does.iter().any(|step| match *step {
-        Does::Placed { to, from, length } => {
-            touched(read, (to, to + length))
-                || touched(written, (to, to + length))
-                || touched(written, (from, from + length))
-        }
-        _ => false,
-    })
-}
-
-/// Checks that no step left to the processor reads what a title copy done
-/// on the card before it writes, `taken` the steps done there.
+/// Checks that nothing left to the processor, vertices expanded or a fill,
+/// reads what an item going to the card before it writes, `going` the
+/// items that go.
 ///
 /// # Errors
 ///
-/// What reads behind such a copy.
-fn behind_copies(does: &[Does], taken: &[bool]) -> Result<(), &'static str> {
-    let mut behind: Vec<(u64, u64)> = Vec::new();
-    for (index, step) in does.iter().enumerate() {
-        if taken[index] {
-            if let Some((_, write)) = reads_writes(step)
-                && write.0 < write.1
-            {
-                behind = joined(behind, vec![write]);
-            }
+/// What reads behind such an item.
+fn left_behind_copies(items: &[Item], going: &[bool]) -> Result<(), &'static str> {
+    let mut written = Spans::default();
+    for (item, &goes) in items.iter().zip(going) {
+        if goes {
+            written.add(item.write);
             continue;
         }
-        match *step {
-            Does::Read { from, to, .. } if touched(&behind, (from, to)) => {
-                return Err("vertices expanded read what a title copy on the card writes");
+        let why = match item.kind {
+            Kind::Expansion => "vertices expanded read what a title copy on the card writes",
+            Kind::SlotFill | Kind::SharedFill => {
+                "a fill left to the processor reads what a title copy on the card writes"
             }
-            Does::Fill { from, length, .. } if touched(&behind, (from, from + length)) => {
-                return Err(
-                    "a fill left to the processor reads what a title copy on the card writes",
-                );
-            }
-            _ => {}
+            Kind::TitleCopy | Kind::CopyInList => continue,
+        };
+        if written.meets(item.read) {
+            return Err(why);
         }
     }
     Ok(())
 }
 
-/// The steps of `does` that `taken` names, in order, each with its level:
-/// a title copy goes a level after every earlier step whose writes meet
-/// what it reads or writes, or whose reads meet what it writes; a fill a
-/// level after every earlier copy that writes what it reads.
-fn levels(does: &[Does], taken: &[bool]) -> Vec<(usize, u32)> {
-    let mut out: Vec<(usize, u32)> = Vec::new();
-    let mut copy_places: Vec<usize> = Vec::new();
-    for (index, step) in does.iter().enumerate() {
-        if !taken[index] {
-            continue;
+/// The items `going` names, in order, each with its level: one past the
+/// highest of the earlier ones it clashes with, which for an item writing
+/// nothing can only be an earlier writer.
+fn levelled(items: &[Item], going: &[bool]) -> Vec<(usize, u32)> {
+    let mut placed: Vec<(usize, u32)> = Vec::new();
+    let mut writers: Vec<(usize, u32)> = Vec::new();
+    for (at, item) in items.iter().enumerate().filter(|&(at, _)| going[at]) {
+        let earlier: &[(usize, u32)] = if item.writes() { &placed } else { &writers };
+        let level = earlier
+            .iter()
+            .filter(|&&(before, _)| item.clashes_after(&items[before]))
+            .map(|&(_, level)| level + 1)
+            .max()
+            .unwrap_or(0);
+        if item.writes() {
+            writers.push((at, level));
         }
-        let Some((reach, write)) = reads_writes(step) else {
-            continue;
-        };
-        let writes = write.0 < write.1;
-        let earlier: Vec<usize> = if writes {
-            (0..out.len()).collect()
-        } else {
-            copy_places.clone()
-        };
-        let mut level = 0;
-        for place in earlier {
-            let (before, at) = out[place];
-            let Some((earlier_reach, earlier_write)) = reads_writes(&does[before]) else {
-                continue;
-            };
-            if at >= level
-                && (meet(earlier_write, reach)
-                    || meet(earlier_write, write)
-                    || meet(earlier_reach, write))
-            {
-                level = at + 1;
-            }
-        }
-        if writes {
-            copy_places.push(out.len());
-        }
-        out.push((index, level));
+        placed.push((at, level));
     }
-    out
+    placed
 }
 
 #[cfg(test)]

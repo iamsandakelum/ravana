@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use self::plan::{Does, plan};
+use self::plan::Item;
 use super::flights::{Reached, Through, Writers};
 use super::handoff::Side;
 use super::host::{HostList, Step};
@@ -358,59 +358,57 @@ pub fn take(
     }
 }
 
-/// What the steps of `sides`, run in `order`, do to title memory, as the
-/// plan sees them, `writers` what flights write, and which step each is.
-fn does_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Does>, Vec<Seen>) {
-    let mut does = Vec::new();
+/// The steps of `sides`, run in `order`, as items the plan chooses from,
+/// each with which step it is, `writers` what flights write: a title copy
+/// done at its place in a list is never one they stop.
+fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, Vec<Seen>) {
+    let mut items = Vec::new();
     let mut seen = Vec::new();
     for &index in order {
         let Some(held) = sides.get(index) else {
             continue;
         };
         for (step, at) in held.host.steps().iter().zip(0..) {
-            let (one, into) = match step {
+            let (kind, read, write, into) = match step {
                 Step::Copy { to, from, length } => (
-                    Does::Copy {
-                        to: *to,
-                        from: *from,
-                        length: *length,
-                        asked: writers.touches(*from, from + length)
-                            || writers.touches(*to, to + length),
-                    },
+                    plan::Kind::TitleCopy,
+                    (*from, from + length),
+                    (*to, to + length),
                     0,
                 ),
-                Step::Fill { from, into, length } => (
-                    Does::Fill {
-                        from: *from,
-                        length: *length,
-                        asked: writers.touches(*from, from + length),
-                        slots: held.host.slots_of(*into).is_some(),
-                    },
-                    *into,
-                ),
+                Step::Fill { from, into, length } => {
+                    let kind = if held.host.slots_of(*into).is_some() {
+                        plan::Kind::SlotFill
+                    } else {
+                        plan::Kind::SharedFill
+                    };
+                    (kind, (*from, from + length), (0, 0), *into)
+                }
                 Step::Expand(expansion) => {
-                    let bytes = expansion.rectangles * 3 * expansion.stride;
-                    let to = expansion.from + bytes as u64;
+                    let bytes = (expansion.rectangles * 3 * expansion.stride) as u64;
                     (
-                        Does::Read {
-                            from: expansion.from,
-                            to,
-                            asked: writers.touches(expansion.from, to),
-                        },
+                        plan::Kind::Expansion,
+                        (expansion.from, expansion.from + bytes),
+                        (0, 0),
                         0,
                     )
                 }
                 Step::Placed(placed) => (
-                    Does::Placed {
-                        to: placed.to,
-                        from: placed.from,
-                        length: placed.length,
-                    },
+                    plan::Kind::CopyInList,
+                    (placed.from, placed.from + placed.length),
+                    (placed.to, placed.to + placed.length),
                     0,
                 ),
                 Step::Refresh { .. } => continue,
             };
-            does.push(one);
+            let asked = kind != plan::Kind::CopyInList
+                && (writers.touches(read.0, read.1) || writers.touches(write.0, write.1));
+            items.push(Item {
+                kind,
+                read,
+                write,
+                asked,
+            });
             seen.push(Seen {
                 side: index,
                 step: at,
@@ -418,7 +416,7 @@ fn does_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Does>, Ve
             });
         }
     }
-    (does, seen)
+    (items, seen)
 }
 
 /// [`take`] for the steps of `sides` run in `order` that `writers` may
@@ -430,8 +428,8 @@ fn take_steps(
     writers: &Writers,
     with_copies: bool,
 ) -> Result<Option<Done>, &'static str> {
-    let (does, seen) = does_of(sides, order, writers);
-    let chosen = plan(&does, with_copies)?;
+    let (items, seen) = items_of(sides, order, writers);
+    let chosen = plan::choose(&items, with_copies)?;
     if chosen.is_empty() {
         return Ok(None);
     }
@@ -444,12 +442,12 @@ fn take_steps(
     let mut places: Vec<Place> = Vec::new();
     let mut readable = HashSet::new();
     for &(index, level) in &chosen {
-        let (from, length, to) = match does[index] {
-            Does::Copy {
-                to, from, length, ..
-            } => (from, length, Some(to)),
-            Does::Fill { from, length, .. } => (from, length, None),
-            Does::Read { .. } | Does::Placed { .. } => continue,
+        let item = items[index];
+        let (from, length) = (item.read.0, item.read.1 - item.read.0);
+        let to = match item.kind {
+            plan::Kind::TitleCopy => Some(item.write.0),
+            plan::Kind::SlotFill => None,
+            plan::Kind::SharedFill | plan::Kind::Expansion | plan::Kind::CopyInList => continue,
         };
         if length == 0 {
             return Err("nothing to read");

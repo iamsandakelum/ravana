@@ -254,19 +254,20 @@ impl Run {
             drop(calm);
         }
         let refreshes = self.refreshes();
-        let copied_read =
-            super::flights::settle(Why::Read, || super::flights::copied_read(&refreshes));
+        let crossed = super::flights::settle(Why::Read, || {
+            super::flights::refreshes_meet_card_copies(&refreshes)
+        });
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
         if !super::flights::touches(&ranges) {
-            return (copied_read, None);
+            return (crossed, None);
         }
         if let Some(steps) = super::card_steps::take(host, &mut self.sides, &self.order, &reach) {
             return (false, Some(steps));
         }
         super::flights::count_read_waits(&reach);
         let waited = super::flights::settle(Why::Read, || super::flights::touches(&ranges));
-        (waited || copied_read, None)
+        (waited || crossed, None)
     }
 
     /// What its refresh steps bring up: each copy, by serial, with the
