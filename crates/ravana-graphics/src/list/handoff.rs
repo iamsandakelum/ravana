@@ -91,22 +91,35 @@ impl Run {
     fn run_in_turn(self, host: &Host) {
         let started = Instant::now();
         let flying = super::flights::on();
-        if flying {
-            self.clear_the_way(host);
-        }
-        let awake = crate::memory::wide::hot();
-        let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
-        costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
-        let refreshing = Instant::now();
         let lists: Vec<&HostList> = self
             .order
             .iter()
             .filter_map(|&index| self.sides.get(index))
             .map(|side| &side.host)
             .collect();
+        let early =
+            flying.then(|| ravana_watch::ask::begin_submission(super::pending::asked(&lists)));
+        let drained = flying && self.clear_the_way(host);
+        let awake = crate::memory::wide::hot();
+        let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
+        costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
+        let refreshing = Instant::now();
         costs::timed(Part::WatchAsk, || {
             super::pending::timed(Phase::Question, || {
-                ravana_watch::ask::more(&super::pending::asked(&lists));
+                let asked = super::pending::asked(&lists);
+                match early {
+                    Some(early) => {
+                        early.wait();
+                        if drained {
+                            ravana_watch::ask::submission(&asked);
+                        } else {
+                            ravana_watch::ask::more(&asked);
+                        }
+                    }
+                    None => {
+                        ravana_watch::ask::more(&asked);
+                    }
+                }
             });
             super::pending::timed(Phase::Guards, || {
                 ravana_watch::guards::guard_batch(&super::pending::guarded(&lists));
@@ -182,16 +195,16 @@ impl Run {
     /// the slots of grown copies the relay left due made again, rounds kept
     /// off meanwhile; then, when a sweep is due or its lists reach title
     /// memory flights in the air may write, the line waited for until it
-    /// has landed.
-    fn clear_the_way(&self, host: &Host) {
+    /// has landed. Whether it waited, as what landed meanwhile is title
+    /// memory written.
+    fn clear_the_way(&self, host: &Host) -> bool {
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
             drop(calm);
         }
-        if crate::resource::room::sweep_due() || super::flights::touches(&self.reach()) {
-            super::flights::drain();
-        }
+        (crate::resource::room::sweep_due() || super::flights::touches(&self.reach()))
+            && super::flights::drain()
     }
 
     /// The title memory its lists read or write at submission, or whose

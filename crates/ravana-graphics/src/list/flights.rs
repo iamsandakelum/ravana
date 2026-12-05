@@ -160,14 +160,14 @@ pub fn behind(fence: *const c_void, value: u64) -> bool {
 }
 
 /// Waits until everything in the line has landed; nothing on the relay or
-/// with flights off.
-pub fn drain() {
+/// with flights off. Whether it waited.
+pub fn drain() -> bool {
     if !on() || RELAY.get() {
-        return;
+        return false;
     }
     let mut line = line();
     if line.items.is_empty() && !line.landing {
-        return;
+        return false;
     }
     let started = Instant::now();
     while !line.items.is_empty() || line.landing {
@@ -179,6 +179,7 @@ pub fn drain() {
         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
+    true
 }
 
 /// Whether any of `ranges` of title memory touches what the flights in the
