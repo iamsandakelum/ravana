@@ -74,7 +74,7 @@ pub fn writes(address: u64, size: u64, kind: u32, count: u32, offset: u64) -> Ve
 /// `ResolveQueryData(heap, kind, first, count, buffer, offset)`: the
 /// results written into the buffer from `offset`, whatever `first` says,
 /// once the list has run; at once without a PC list. A buffer that cannot
-/// hold them all gets nothing.
+/// hold them all gets nothing. Written down with `RAVANA_THIN`.
 ///
 /// # Safety
 ///
@@ -88,10 +88,28 @@ pub unsafe extern "system" fn resolve(
     buffer: *mut c_void,
     offset: u64,
 ) {
-    unsafe { super::thin::settle(this) };
     if buffer.is_null() {
         return;
     }
+    let named = buffer.expose_provenance();
+    let resolved = move |this: *mut c_void| {
+        let buffer = std::ptr::with_exposed_provenance_mut::<c_void>(named);
+        unsafe { resolve_now(this, buffer, (kind, count, offset)) };
+    };
+    unsafe { super::thin::write(this, resolved) };
+}
+
+/// [`resolve`] applied on the list at `this`: `count` results of `kind`
+/// into the buffer at `buffer` from `offset`.
+///
+/// # Safety
+///
+/// `this` is a live list; `buffer` is a live resource.
+unsafe fn resolve_now(
+    this: *mut c_void,
+    buffer: *mut c_void,
+    (kind, count, offset): (u32, u32, u64),
+) {
     let resource = unsafe { Object::<Resource>::state(buffer) };
     let Some((address, size)) = resource.buffer_memory() else {
         return;

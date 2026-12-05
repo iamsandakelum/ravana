@@ -77,20 +77,24 @@ const PITCH: u32 = 256;
 static SELF_COPIES: AtomicU64 = AtomicU64::new(0);
 
 /// Runs `record` with the PC list of the list at `this`, as a title call;
-/// nothing without a PC list.
+/// nothing without a PC list; written down with `RAVANA_THIN`, what it
+/// reads taken at the call.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
-unsafe fn recording(this: *mut c_void, record: impl FnOnce(&mut HostList)) {
-    let list = unsafe { Object::<List>::state(this) };
-    let mut fields = list.lock();
-    let ListState { host, .. } = &mut *fields;
-    if let Some(host) = host.as_mut() {
-        host.title_call();
-        host.title_write();
-        record(host);
-    }
+unsafe fn recording(this: *mut c_void, record: impl FnOnce(&mut HostList) + Send + 'static) {
+    let recorded = move |this: *mut c_void| {
+        let list = unsafe { Object::<List>::state(this) };
+        let mut fields = list.lock();
+        let ListState { host, .. } = &mut *fields;
+        if let Some(host) = host.as_mut() {
+            host.title_call();
+            host.title_write();
+            record(host);
+        }
+    };
+    unsafe { super::thin::write(this, recorded) };
 }
 
 /// The title memory of the buffer object at `resource`: its first address
@@ -115,13 +119,12 @@ pub unsafe extern "system" fn copy_buffer_region(
     source_offset: u64,
     length: u64,
 ) {
-    unsafe { super::thin::settle(this) };
     let inside = |resource: *mut c_void, offset: u64| {
         let (start, bytes) = buffer(resource)?;
         (offset.checked_add(length)? <= bytes).then(|| start + offset)
     };
     let ranges = inside(destination, destination_offset).zip(inside(source, source_offset));
-    let record = |host: &mut HostList| match ranges {
+    let record = move |host: &mut HostList| match ranges {
         Some((to, from)) => super::placed::copy(host, to, from, length),
         None => {
             if !OUTSIDE_SAID.swap(true, Ordering::Relaxed) {
@@ -146,8 +149,7 @@ pub unsafe extern "system" fn copy_memory(
     length: u64,
     _flags: u32,
 ) {
-    unsafe { super::thin::settle(this) };
-    let record = |host: &mut HostList| {
+    let record = move |host: &mut HostList| {
         if destination != 0 && source != 0 {
             super::placed::copy(host, destination, source, length);
         }
@@ -245,17 +247,21 @@ pub unsafe extern "system" fn copy_resource(
     destination: *mut c_void,
     source: *mut c_void,
 ) {
-    unsafe { super::thin::settle(this) };
     let buffers = buffer(destination).zip(buffer(source));
-    let record = |host: &mut HostList| {
+    let named = (destination.expose_provenance(), source.expose_provenance());
+    let record = move |host: &mut HostList| {
         if let Some(((to, to_bytes), (from, from_bytes))) = buffers {
             super::placed::copy(host, to, from, to_bytes.min(from_bytes));
             return;
         }
-        let Some((to, from)) = texture_pair(destination, source, false) else {
+        let pair = (
+            std::ptr::with_exposed_provenance_mut::<c_void>(named.0),
+            std::ptr::with_exposed_provenance_mut::<c_void>(named.1),
+        );
+        let Some((to, from)) = texture_pair(pair.0, pair.1, false) else {
             return;
         };
-        copy_textures(host, (&to, &from), (destination, source), false, |host| {
+        copy_textures(host, (&to, &from), pair, false, |host| {
             unsafe { host.list().CopyResource(to.texture(), from.texture()) };
         });
     };
@@ -274,7 +280,6 @@ pub unsafe extern "system" fn copy_resource_x(
     source: *mut c_void,
     _flags: u32,
 ) {
-    unsafe { super::thin::settle(this) };
     unsafe { copy_resource(this, destination, source) };
 }
 
@@ -346,11 +351,10 @@ pub unsafe extern "system" fn copy_texture_region(
     source: *const Location,
     region: *const D3D12_BOX,
 ) {
-    unsafe { super::thin::settle(this) };
     let read = |at: *const Location| (!at.is_null()).then(|| unsafe { at.read_unaligned() });
     let (to_at, from_at) = (read(destination), read(source));
     let region = (!region.is_null()).then(|| unsafe { region.read_unaligned() });
-    let record = |host: &mut HostList| {
+    let record = move |host: &mut HostList| {
         let (Some(to_at), Some(from_at)) = (to_at, from_at) else {
             return;
         };
@@ -531,6 +535,5 @@ pub unsafe extern "system" fn copy_texture_region_x(
     region: *const D3D12_BOX,
     _flags: u32,
 ) {
-    unsafe { super::thin::settle(this) };
     unsafe { copy_texture_region(this, destination, x, y, z, source, region) };
 }
