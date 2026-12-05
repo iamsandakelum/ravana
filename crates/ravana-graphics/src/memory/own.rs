@@ -17,7 +17,7 @@ use std::cmp::Reverse;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
@@ -121,6 +121,26 @@ fn program(device: &ID3D12Device) -> Option<&'static Program> {
             made.ok()
         })
         .as_ref()
+}
+
+/// Makes the pairs' program on `host`'s device on a thread of its own,
+/// once, as the host is made, so its compile costs no send; nothing with
+/// `RAVANA_SEND_OWN=0`.
+pub fn prepare(host: &'static Host) {
+    static STARTED: Once = Once::new();
+    if !SEND_OWN.on() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("ravana-sends".into())
+            .spawn(move || {
+                program(host.device());
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(target: "d3d12", %error, "no thread to make the program storing a send's short runs ahead");
+        }
+    });
 }
 
 /// Builds the pairs' program on `device`.
