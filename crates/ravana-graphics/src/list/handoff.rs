@@ -99,11 +99,14 @@ impl Run {
             }
             ravana_watch::ask::more(&ranges);
         });
-        let mut brought = 0;
-        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            let (refreshed, copied) = side.host.prepare();
-            brought += refreshed + copied;
-        }
+        let lists: Vec<&HostList> = self
+            .order
+            .iter()
+            .filter_map(|&index| self.sides.get(index))
+            .map(|side| &side.host)
+            .collect();
+        let (refreshed, copied) = super::pending::prepare(&lists);
+        let brought = refreshed + copied;
         costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         drop(calm);

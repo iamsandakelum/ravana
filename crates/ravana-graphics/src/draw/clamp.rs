@@ -14,6 +14,8 @@
 //! reading records clamped together follow one another with nothing
 //! between, and goes back to common once, at the list's close, when the
 //! budget's words go to memory the processor reads at the next submission.
+//! A clamp given a trail writes there what it let run, which the processor
+//! can read after the card is lost, `draw::trail`.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,6 +64,9 @@ const COUNTED: u32 = 1;
 
 /// The flag of a clamp ahead of the records' use.
 const AHEAD: u32 = 2;
+
+/// The flag of a clamp that writes what it let run in a trail.
+const TRAIL: u32 = 4;
 
 /// The least scratch.
 const LEAST_SCRATCH: u64 = 64 << 10;
@@ -162,6 +167,9 @@ pub struct Records {
     pub count: Option<(u64, u64)>,
     /// Whether they are clamped ahead of their use, for a window.
     pub ahead: bool,
+    /// The card address of the trail the clamp writes what it let run in
+    /// and the mark it writes it under, when it has one.
+    pub trail: Option<(u64, u32)>,
 }
 
 /// A base address and an offset from it the clamp reads at: as given when
@@ -181,7 +189,8 @@ pub fn count_place(records: &Records) -> u64 {
 
 /// Records on `list` the clamp of `records` by `clamp` into the scratch at
 /// card address `scratch`, which holds the records and their count after
-/// them, charging the budget at card address `budget`; false, recording
+/// them, charging the budget at card address `budget` and telling the
+/// records' trail, when they have one, what it let run; false, recording
 /// nothing, when an address is not on a whole dword or the records' layout
 /// is refused.
 pub fn record(
@@ -210,7 +219,9 @@ pub fn record(
         .count
         .map_or((source, 0), |(address, offset)| based(address, offset, 4));
     let flags = (if records.count.is_some() { COUNTED } else { 0 })
-        | (if records.ahead { AHEAD } else { 0 });
+        | (if records.ahead { AHEAD } else { 0 })
+        | (if records.trail.is_some() { TRAIL } else { 0 });
+    let (trail, mark) = records.trail.unwrap_or((scratch, 0));
     let constants = [
         records.kind,
         records.stride,
@@ -218,16 +229,18 @@ pub fn record(
         offset,
         flags,
         count_offset,
+        mark,
     ];
     unsafe {
         list.SetComputeRootSignature(&clamp.root);
     }
     unsafe { list.SetPipelineState(&clamp.pipeline) };
-    unsafe { list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0) };
+    unsafe { list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0) };
     unsafe { list.SetComputeRootShaderResourceView(1, source) };
     unsafe { list.SetComputeRootShaderResourceView(2, count) };
     unsafe { list.SetComputeRootUnorderedAccessView(3, scratch) };
     unsafe { list.SetComputeRootUnorderedAccessView(4, budget) };
+    unsafe { list.SetComputeRootUnorderedAccessView(5, trail) };
     if records.most > 0 {
         unsafe { list.Dispatch(records.most.div_ceil(GROUP), 1, 1) };
     }
