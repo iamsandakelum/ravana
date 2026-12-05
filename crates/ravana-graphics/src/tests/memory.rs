@@ -253,8 +253,9 @@ fn stale_runs() {
         ..Notes::default()
     };
     let run = |from: u64, to: u64, known: bool| Run { from, to, known };
+    let bounds = (start, start + 3 * PAGE_BYTES);
     let first = notes.stale(
-        start,
+        bounds,
         (start + 0x100, start + 2 * PAGE_BYTES + 0x10),
         &[],
         4,
@@ -266,7 +267,7 @@ fn stale_runs() {
     );
     assert_eq!(notes.taken, [0, 4, 0]);
     let whole = (start, start + 3 * PAGE_BYTES);
-    let second = notes.stale(start, whole, &[(page + 1, 6)], 9, false);
+    let second = notes.stale(bounds, whole, &[(page + 1, 6)], 9, false);
     assert_eq!(
         second,
         [
@@ -276,12 +277,81 @@ fn stale_runs() {
         ]
     );
     assert_eq!(notes.taken, [9, 9, 9]);
-    assert_eq!(notes.stale(start, whole, &[(page, 5)], 11, false), []);
+    assert_eq!(notes.stale(bounds, whole, &[(page, 5)], 11, false), []);
     let inside = (start + 0x40, start + 0x80);
-    let third = notes.stale(start, inside, &[(page, 10)], 12, true);
+    let third = notes.stale(bounds, inside, &[(page, 10)], 12, true);
     assert_eq!(third, [run(start + 0x40, start + 0x80, true)]);
     assert_eq!(notes.taken, [9, 9, 9]);
-    assert_eq!(notes.stale(start, inside, &[(page, 10)], 13, true), []);
+    assert_eq!(notes.stale(bounds, inside, &[(page, 10)], 13, true), []);
+}
+
+/// Spec 02 3.4's landing beside a change of mapping, with memory of its
+/// own: title memory reserved and not committed reads as away at once
+/// while no change is under way; a read begun while a change is under way,
+/// which commits the page and writes it before it ends, lands once the
+/// change is done.
+#[test]
+fn landings_wait_for_a_change_of_mapping() {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+    ravana_sys::probe::install();
+    let reserved = unsafe { VirtualAlloc(None, 64 << 10, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!reserved.is_null());
+    let at = reserved.addr();
+    let mut bytes = [0_u8; 16];
+    assert!(!crate::memory::copy::read_landing(at, &mut bytes));
+    let (began, wait) = std::sync::mpsc::channel();
+    let change = std::thread::spawn(move || {
+        let changing = ravana_watch::mapping::change_begins();
+        began.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let page = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(at);
+        let committed = unsafe { VirtualAlloc(Some(page), 4096, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!committed.is_null());
+        unsafe { committed.cast::<u8>().write_bytes(9, 16) };
+        drop(changing);
+    });
+    wait.recv().unwrap();
+    let landed = crate::memory::copy::read_landing(at, &mut bytes);
+    change.join().unwrap();
+    assert!(landed);
+    assert_eq!(bytes, [9; 16]);
+    unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }.unwrap();
+}
+
+/// Spec 01 3.9's stale planning at a copy's edges, with values of its own:
+/// a copy starting 4 KiB past a 64 KiB line and ending 2 KiB past one has
+/// its first and last pages noted taken by a refresh of all of it, as their
+/// parts in the copy lie inside the range, so the next refresh with
+/// nothing written finds nothing stale; a range holding only part of an
+/// edge page's part leaves it unnoted.
+#[test]
+fn stale_runs_at_copy_edges() {
+    let start = 0x20_1000_u64;
+    let end = 0x22_0800_u64;
+    let mut notes = Notes {
+        taken: vec![0; 3],
+        ..Notes::default()
+    };
+    let first = notes.stale((start, end), (start, end), &[], 4, false);
+    assert_eq!(
+        first,
+        [Run {
+            from: start,
+            to: end,
+            known: false,
+        }]
+    );
+    assert_eq!(notes.taken, [4, 4, 4]);
+    assert_eq!(notes.stale((start, end), (start, end), &[], 5, false), []);
+    let mut part = Notes {
+        taken: vec![0; 3],
+        ..Notes::default()
+    };
+    part.stale((start, end), (start + 0x1000, end), &[], 6, false);
+    assert_eq!(part.taken, [0, 6, 6]);
 }
 
 /// Spec 01 3.1 and 3.4 with values of their own: the innermost buffer
@@ -398,8 +468,8 @@ fn copies_without_card_sides_do_not_wait() {
 
 /// Title copies go through the safe path: bytes copied between places in
 /// a buffer of our own land whole, overlapping ranges as if through a
-/// buffer between, and a copy from memory nothing maps is left out with
-/// its destination as it was.
+/// buffer between, and a copy from memory nothing maps puts zeros where it
+/// cannot read, as unmapped pages of a tiled source read as zeros.
 #[test]
 fn title_copies_go_through_the_safe_path() {
     use crate::memory::copy::copy_title;
@@ -410,8 +480,8 @@ fn title_copies_go_through_the_safe_path() {
     assert_eq!(bytes[128..192], (0..64).collect::<Vec<u8>>()[..]);
     assert!(copy_title(base + 8, base, 16));
     assert_eq!(bytes[8..24], (0..16).collect::<Vec<u8>>()[..]);
-    assert!(!copy_title(base + 200, 0x1000, 16));
-    assert_eq!(bytes[200..216], (200..216).collect::<Vec<u8>>()[..]);
+    assert!(copy_title(base + 200, 0x1000, 16));
+    assert_eq!(bytes[200..216], [0; 16]);
 }
 
 /// Spec 01 3.28: reading title memory never faults, even over the top of
@@ -1963,6 +2033,67 @@ fn fly_one(
     crate::memory::back::fetches() - before
 }
 
+/// On the card, spec 03 3.10's cut of a flagged piece: a list declares 4
+/// KiB of a piece written and copies 16 bytes inside that range and 16
+/// beside it in the same piece; its landing brings back the bytes inside
+/// the declared range, and title memory beside it keeps the title's own,
+/// as only the declared part of the piece is fetched and merged.
+#[test]
+fn landings_take_only_the_declared_part_of_a_piece() {
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use crate::memory::factory::{Kind, make};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 2_usize << 20;
+    let title = vec![0x5A_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_007E_usize;
+    register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    let Some(card) = copy.card() else {
+        unregister(start, object);
+        return;
+    };
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    let offset = 1_u64 << 20;
+    let mut list = HostList::fresh(host).unwrap();
+    list.declare_written(&copy, start + offset, 4 << 10);
+    let Some(upload) = make(host, Kind::Upload, 32) else {
+        panic!("no upload buffer");
+    };
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { at.write_bytes(0x3C, 16) };
+    unsafe { at.wrapping_add(16).write_bytes(0x4D, 16) };
+    for (to, from) in [(offset + 100, 0), (offset + 8192, 16)] {
+        unsafe {
+            list.list()
+                .CopyBufferRegion(&card.card.resource, to, &upload.resource, from, 16);
+        }
+    }
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let place = usize::try_from(offset).unwrap_or(0);
+    assert_eq!(title[place + 100..place + 116], [0x3C; 16]);
+    assert_eq!(title[place + 8192..place + 8208], [0x5A; 16]);
+    drop(upload);
+    unregister(start, object);
+}
+
 /// On the card, spec 03 3.8's compare modes with flights on for this
 /// thread: a flight writing 16 bytes of a piece is landed with one fetch;
 /// a second writing the same bytes again finds the piece as the first's
@@ -2127,8 +2258,10 @@ fn flights_past_the_most_lists_wait_for_landings() {
 /// pending until every submission that declared it is done with it. Range
 /// a declared three times by submission 3 and b by 3, then a by 4: done
 /// with a and b frees b alone; a declared by 5, done frees nothing, done
-/// again frees a. A refresh meanwhile leaves the pending range alone and
-/// brings up only the gaps beside it.
+/// again frees a. A range declared whole by submission 6 and a range
+/// inside it by 7: done with the whole range leaves the inner one pending,
+/// its own writer not done yet. A refresh meanwhile leaves the pending
+/// range alone and brings up only the gaps beside it.
 #[test]
 fn ranges_stay_pending_while_declared() {
     let _turn = super::host::CARD
@@ -2156,6 +2289,13 @@ fn ranges_stay_pending_while_declared() {
     copy.done(&[a]);
     assert_eq!(copy.pending(), [a]);
     copy.done(&[a]);
+    assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
+    let (whole, inside) = ((0, 8_000), (2_000, 2_500));
+    copy.declare(whole, 6);
+    copy.declare(inside, 7);
+    copy.done(&[whole]);
+    assert_eq!(copy.pending(), [inside]);
+    copy.done(&[inside]);
     assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
     assert_eq!(copy.refresh(start, 8_000), 8_000);
     drop(copy);

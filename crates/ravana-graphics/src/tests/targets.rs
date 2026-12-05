@@ -16,6 +16,7 @@ use windows::core::Interface;
 use super::method;
 use crate::descriptor::record::{DEPTH_TAG, TARGET_TAG};
 use crate::descriptor::write::{depth, render_target, target_record};
+use crate::draw::targets::take_back;
 use crate::list::barrier::{BEGIN_ONLY, TRANSITION, TitleBarrier, resource_barrier};
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
@@ -1276,4 +1277,65 @@ fn pc_memory_terms() {
     assert!(!pc_fit(&square(28, RENDER_TARGET), [0; 5]));
     assert!(!pc_fit(&square(28, DENY_SHADER), [0; 5]));
     assert!(!pc_fit(&plain, [28, 0, 0, 0, 0]));
+}
+
+/// The state `list` leaves `copy` in.
+fn left_in(list: &HostList, copy: &std::sync::Arc<crate::resource::copies::PcTexture>) -> u32 {
+    list.noted()
+        .iter()
+        .find(|noted| std::sync::Arc::ptr_eq(&noted.copy, copy))
+        .map_or(0, |noted| noted.end)
+}
+
+/// Draws take the targets back to the states they render in, spec 06 3.5:
+/// a draw that samples the depth it tests read-only takes it to depth-read
+/// with shader reads, the next draw back to depth-read; a render target a
+/// read moved goes back to rendering at the first draw after the title
+/// waited; and a dispatch reads that depth in shader reads alone.
+#[test]
+fn draws_take_their_targets_back() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let colour = resource(0x7720_00A0_0000, 28, RENDER_TARGET, 3);
+    let depth = resource(0x7720_00B0_0000, 45, DEPTH_STENCIL, 3);
+    let [colour_copy, depth_copy] = [colour, depth].map(|made| {
+        unsafe { copy_of(made.expose_provenance(), Ask::Make) }
+            .unwrap()
+            .0
+    });
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&colour_copy, 0x4);
+    list.want(&depth_copy, DEPTH_READ);
+    list.targets.bound(
+        vec![std::sync::Arc::clone(&colour_copy)],
+        Some((std::sync::Arc::clone(&depth_copy), DEPTH_READ)),
+    );
+    list.targets.begin();
+    let read = list.targets.read_state(&depth_copy);
+    list.want(&depth_copy, read);
+    take_back(&mut list);
+    assert_eq!(left_in(&list, &depth_copy), DEPTH_READ | 0xC0);
+    list.targets.begin();
+    take_back(&mut list);
+    assert_eq!(left_in(&list, &depth_copy), DEPTH_READ);
+    list.want(&colour_copy, 0xC0);
+    list.targets.begin();
+    take_back(&mut list);
+    assert_eq!(left_in(&list, &colour_copy), 0xC0);
+    list.targets.waited();
+    list.targets.begin();
+    take_back(&mut list);
+    assert_eq!(left_in(&list, &colour_copy), 0x4);
+    assert_eq!(list.targets.read_state(&depth_copy), 0xC0);
+    drop((list, colour_copy, depth_copy));
+    for object in [colour, depth] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
 }

@@ -60,16 +60,37 @@ pub fn changes_tally() -> [u64; 5] {
 static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Since the last counts line, summed over the threads that refreshed:
-/// microseconds of asking the write log and planning the stale runs, and
-/// microseconds of taking them.
-static TIMES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// microseconds of asking the write log and planning the stale runs,
+/// microseconds of taking them, microseconds of the question to the log
+/// alone, and microseconds of looking whether the log knows nothing new.
+static TIMES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// What the refreshes' times hold, the counts starting again: microseconds asking
-/// and planning, then taking.
-pub fn time_tally() -> [u64; 2] {
+/// Since the last counts line: refreshes that asked the write log, and the
+/// 64 KiB pages they planned.
+static ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What the refreshes' times hold, the counts starting again: microseconds
+/// asking and planning, taking, the question alone and the looks whether
+/// nothing is new.
+pub fn time_tally() -> [u64; 4] {
     TIMES
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+/// The refreshes that asked the write log and the pages they planned since
+/// the last call, the counts starting again.
+pub fn asked_tally() -> [u64; 2] {
+    ASKED
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+thread_local! {
+    /// Room for the write log's answer to a refresh's question.
+    static WRITTEN: RefCell<Vec<(u64, u64)>> = const {
+        RefCell::new(Vec::new())
+    };
 }
 
 /// Adds `since`'s time to the count of `kind` in [`TIMES`].
@@ -342,14 +363,23 @@ impl Notes {
         out
     }
 
-    /// Notes each of `pages` that lies wholly inside `[from, to)` taken at
-    /// `now`, for a copy starting at `start`.
-    pub fn note_taken(&mut self, start: u64, (from, to): (u64, u64), pages: &[u64], now: u64) {
+    /// Notes each of `pages` taken at `now` whose part in the copy of
+    /// bounds `(start, end)` lies wholly inside `[from, to)`, spec 01 3.9: a
+    /// copy that starts or ends off a 64 KiB line has its first and last
+    /// pages noted by a range holding its part of them.
+    pub fn note_taken(
+        &mut self,
+        (start, end): (u64, u64),
+        (from, to): (u64, u64),
+        pages: &[u64],
+        now: u64,
+    ) {
         let base = start / PAGE;
         for &page in pages {
             let index = usize::try_from(page - base).unwrap_or(usize::MAX);
-            if from <= page * PAGE
-                && (page + 1) * PAGE <= to
+            let (low, high) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+            if from <= low
+                && high <= to
                 && let Some(slot) = self.taken.get_mut(index)
             {
                 *slot = now;
@@ -359,13 +389,14 @@ impl Notes {
 
     /// The runs of `[from, to)` that are stale against the write log's
     /// page stamps `written` (page, stamp) and its answer `now`, for a copy
-    /// starting at `start`, as [`Notes::stale_pages`] finds them; stale
-    /// pages wholly inside the range are noted taken at `now`, and with
-    /// light refresh the whole-range notes become the range. Runs join
-    /// consecutive stale pages of the same knowledge, cut to the range.
+    /// of bounds `(start, end)`, as [`Notes::stale_pages`] finds them; stale
+    /// pages whose part in the copy lies wholly inside the range are noted
+    /// taken at `now`, and with light refresh the whole-range notes become
+    /// the range. Runs join consecutive stale pages of the same knowledge,
+    /// cut to the range.
     pub fn stale(
         &mut self,
-        start: u64,
+        (start, end): (u64, u64),
         (from, to): (u64, u64),
         written: &[(u64, u64)],
         now: u64,
@@ -390,7 +421,7 @@ impl Notes {
             }
         }
         let pages: Vec<u64> = stale.iter().map(|&(page, _)| page).collect();
-        self.note_taken(start, (from, to), &pages, now);
+        self.note_taken((start, end), (from, to), &pages, now);
         if light {
             let note = WholeNote {
                 from,
@@ -479,7 +510,9 @@ pub struct Copy {
 
 /// Puts the runs where `merged` differs from `title`, both of title
 /// memory at `at`, into title memory, told to the watch; a run that cannot
-/// be put is warned of. Whether any byte was put.
+/// be put while a change of mapping is under way is put again once it has
+/// ended, and one that still cannot is warned of. Whether any byte was
+/// put.
 fn put_runs(at: usize, merged: &[u8], title: &[u8]) -> bool {
     let mut index = 0;
     let mut put = false;
@@ -491,7 +524,13 @@ fn put_runs(at: usize, merged: &[u8], title: &[u8]) -> bool {
         let end = (index..merged.len())
             .find(|&place| merged[place] == title[place])
             .unwrap_or(merged.len());
-        if !ravana_sys::safe::write(at + index, &merged[index..end]) {
+        let run = &merged[index..end];
+        let since = ravana_watch::mapping::changes();
+        let written = ravana_sys::safe::write(at + index, run)
+            || ravana_watch::mapping::retry_after_change(since, || {
+                ravana_sys::safe::write(at + index, run)
+            });
+        if !written {
             tracing::warn!(target: "d3d12", address = format_args!("{:#x}", at + index), "what shaders wrote could not be put into title memory");
         }
         ravana_watch::ask::our_writes(at + index, end - index);
@@ -564,6 +603,16 @@ fn read_plain(source: usize, out: &mut [u8]) -> bool {
     whole
 }
 
+/// Reads title memory at `at` into `into` for a landing, never faulting,
+/// spec 02 3.4: memory away while a change of mapping is under way is read
+/// again once the change has ended, as the runtime maps pages anew there;
+/// whether it was read.
+pub(crate) fn read_landing(at: usize, into: &mut [u8]) -> bool {
+    let since = ravana_watch::mapping::changes();
+    ravana_sys::safe::read(at, into)
+        || ravana_watch::mapping::retry_after_change(since, || ravana_sys::safe::read(at, into))
+}
+
 /// Title copies left out or cut short, for the warnings.
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
@@ -572,10 +621,12 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// [`read_title`] reads, a book view's bytes from its pages, and written
 /// through the safe path, which makes memory kept only in the books of
 /// views real as any touch does, overlapping ranges as if through a
-/// buffer between. A source that cannot be read whole leaves the copy
-/// out, and a destination that cannot be written whole cuts it short, each
-/// warned the first 16 times; what was written is told to the write log so
-/// later refreshes take it. Whether it was done whole.
+/// buffer between. A source that cannot be read whole is copied with
+/// zeros for the 4 KiB pages it cannot read, as unmapped pages of a tiled
+/// source read as zeros, and a destination that cannot be written whole
+/// cuts the copy short, each warned the first 16 times; what was written
+/// is told to the write log so later refreshes take it. Whether it was
+/// written whole.
 pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     let (Ok(to), Ok(from), Ok(bytes)) = (
         usize::try_from(to),
@@ -590,9 +641,8 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
             to,
             from,
             bytes,
-            "a title copy from memory that cannot be read is left out",
+            "a title copy from memory partly unreadable copies zeros for the pages it cannot read",
         );
-        return false;
     }
     let written = ravana_sys::safe::write(to, &held);
     ravana_watch::ask::our_writes(to, bytes);
@@ -860,7 +910,12 @@ impl Copy {
             self.notes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .note_taken(self.start, (low, high), &merged, now);
+                .note_taken(
+                    (self.start, self.start + self.length),
+                    (low, high),
+                    &merged,
+                    now,
+                );
             if stopped.is_some() {
                 break;
             }
@@ -949,18 +1004,16 @@ impl Copy {
             .collect()
     }
 
-    /// Done with `ranges` of a submission that has landed, spec 01 3.12:
-    /// each pending range among them has one writer fewer, and goes once
-    /// none is left.
+    /// Done with `ranges` of a submission that has landed, as it declared
+    /// them, spec 01 3.12: each pending range that is one of them exactly
+    /// has one writer fewer, and goes once none is left; a range inside one
+    /// of them that another submission declared stays its writer's.
     pub fn done(&self, ranges: &[(u64, u64)]) {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain_mut(|writes| {
-                let among = ranges
-                    .iter()
-                    .any(|&(from, to)| from <= writes.range.0 && writes.range.1 <= to);
-                if among {
+                if ranges.contains(&writes.range) {
                     writes.writers = writes.writers.saturating_sub(1);
                 }
                 writes.writers > 0
@@ -1059,7 +1112,7 @@ impl Copy {
         let stretch = first..last + 1;
         let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
         let mut title = vec![0_u8; stretch.len()];
-        if !ravana_sys::safe::read(title_at, &mut title) {
+        if !read_landing(title_at, &mut title) {
             return;
         }
         let merged: Vec<u8> = stretch
@@ -1120,7 +1173,7 @@ impl Copy {
         }
         let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
         let mut title = vec![0_u8; stretch.len()];
-        if ravana_sys::safe::read(title_at, &mut title) {
+        if read_landing(title_at, &mut title) {
             let merged: Vec<u8> = stretch
                 .clone()
                 .zip(&title)
@@ -1141,8 +1194,9 @@ impl Copy {
     /// changed, a byte the card changed is the card's and every other the
     /// title's, the PC side takes them, the runs differing from title
     /// memory are put there, and the stretch goes up with the next send;
-    /// title memory that cannot be read leaves the PC side the card's
-    /// bytes.
+    /// title memory away is read again once a change of mapping under way
+    /// has ended, and title memory that cannot be read leaves the PC side
+    /// the card's bytes.
     pub fn merge(&self, from: u64, fetched: &[u8]) {
         let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
             return;
@@ -1157,7 +1211,7 @@ impl Copy {
         let stretch = first..last + 1;
         let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
         let mut title = vec![0_u8; stretch.len()];
-        if ravana_sys::safe::read(title_at, &mut title) {
+        if read_landing(title_at, &mut title) {
             let merged: Vec<u8> = stretch
                 .clone()
                 .zip(&title)
@@ -1505,6 +1559,19 @@ impl Copy {
     /// gaps between them brought up; a submission declares its own after its
     /// refreshes, so these are the flights' alone.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
+        self.refresh_with(address, length, false)
+    }
+
+    /// [`Copy::refresh`] for a span whose flush has just looked whether the
+    /// write log knows nothing new there and found it does not, so the look
+    /// is not made again.
+    pub fn refresh_checked(&self, address: u64, length: u64) -> u64 {
+        self.refresh_with(address, length, true)
+    }
+
+    /// [`Copy::refresh`], the look whether the log knows nothing new left
+    /// out when `checked`.
+    fn refresh_with(&self, address: u64, length: u64, checked: bool) -> u64 {
         let from = address.max(self.start);
         let to = address.saturating_add(length).min(self.start + self.length);
         if from >= to {
@@ -1519,19 +1586,19 @@ impl Copy {
             .filter(|&(low, high)| low < to && from < high)
             .collect();
         if busy.is_empty() {
-            return self.refresh_free(from, to);
+            return self.refresh_free(from, to, checked);
         }
         busy.sort_unstable();
         let mut at = from;
         let mut taken = 0;
         for (low, high) in busy {
             if low > at {
-                taken += self.refresh_free(at, low);
+                taken += self.refresh_free(at, low, false);
             }
             at = at.max(high);
         }
         if at < to {
-            taken += self.refresh_free(at, to);
+            taken += self.refresh_free(at, to, false);
         }
         taken
     }
@@ -1539,31 +1606,38 @@ impl Copy {
     /// Brings `[from, to)` of the copy, where no shader of a submission not
     /// done yet writes, up to date with title memory: the bytes taken.
     /// Nothing is asked or taken where the write log already knows nothing
-    /// new was written there; otherwise the log is asked what was written
-    /// and only stale runs are taken; memory it cannot answer for is marked
-    /// not watched, for good, and taken whole.
-    fn refresh_free(&self, from: u64, to: u64) -> u64 {
+    /// new was written there, looked at unless `checked`; otherwise the log
+    /// is asked what was written and only stale runs are taken; memory it
+    /// cannot answer for is marked not watched, for good, and taken whole.
+    fn refresh_free(&self, from: u64, to: u64, checked: bool) -> u64 {
         if !self.unwatched.load(Ordering::Relaxed) {
-            let known = {
-                let reading = ravana_watch::reading();
-                self.knows_nothing_new(&reading, from, to)
-            };
-            if known {
-                return 0;
+            if !checked {
+                let looking = std::time::Instant::now();
+                let known = {
+                    let reading = ravana_watch::reading();
+                    self.knows_nothing_new(&reading, from, to)
+                };
+                count_time(3, looking);
+                if known {
+                    return 0;
+                }
             }
             let asking = std::time::Instant::now();
-            let mut written = Vec::new();
+            let mut written = WRITTEN.take();
             let asked = ravana_watch::ask::query(
                 usize::try_from(from).unwrap_or(0),
                 usize::try_from(to).unwrap_or(0),
                 true,
                 &mut written,
             );
+            count_time(2, asking);
+            ASKED[0].fetch_add(1, Ordering::Relaxed);
+            ASKED[1].fetch_add(to.div_ceil(PAGE) - from / PAGE, Ordering::Relaxed);
             if let Some(now) = asked {
                 let (runs, again) = {
                     let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
-                    let runs =
-                        notes.stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
+                    let bounds = (self.start, self.start + self.length);
+                    let runs = notes.stale(bounds, (from, to), &written, now, LIGHT_REFRESH.on());
                     (runs, std::mem::take(&mut notes.again))
                 };
                 let runs = if again.is_empty() {
@@ -1579,11 +1653,13 @@ impl Copy {
                     cut_to_parts(runs, &again, &masks)
                 };
                 count_time(0, asking);
+                WRITTEN.set(written);
                 let taking = std::time::Instant::now();
                 let bytes = self.take_runs(runs);
                 count_time(1, taking);
                 return bytes;
             }
+            WRITTEN.set(written);
             self.unwatched.store(true, Ordering::Relaxed);
         }
         TAKEN[0].fetch_add(1, Ordering::Relaxed);

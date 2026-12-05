@@ -47,7 +47,7 @@ static TALLY: [AtomicU64; TALLIES] = [const { AtomicU64::new(0) }; TALLIES];
 static LONGEST: AtomicU64 = AtomicU64::new(0);
 
 /// The kinds the tally counts.
-const TALLIES: usize = 16;
+const TALLIES: usize = 21;
 
 /// A kernel call this long or longer counts as slow.
 const SLOW: Duration = Duration::from_millis(1);
@@ -87,6 +87,16 @@ pub enum Tally {
     OtherCalls,
     /// Their nanoseconds.
     OtherNs,
+    /// Range queries answered from the coverage of a query that stands.
+    Covered,
+    /// Range queries answered as quiet.
+    Quiet,
+    /// Range queries asked of the kernel.
+    Kernel,
+    /// Range queries of view memory guarded on the spot.
+    Guarded,
+    /// Nanoseconds of those guards.
+    GuardedNs,
 }
 
 /// Adds `amount` to the tally's `kind`.
@@ -214,8 +224,10 @@ pub(crate) fn kernel_pages(first: u64, last: u64, out: &mut Vec<(u64, u16)>) -> 
             answer.resize(parts, 0);
         }
         let asked = Instant::now();
+        let changes = crate::mapping::changes();
         let written = ravana_sys::vm::written_pages(start, size, &mut answer[..parts]);
-        note_call(asked.elapsed(), size, written);
+        let remapped = crate::mapping::changes() != changes;
+        note_call(asked.elapsed(), (start, size), written, remapped);
         let Some(count) = written else {
             return false;
         };
@@ -231,10 +243,30 @@ pub(crate) fn kernel_pages(first: u64, last: u64, out: &mut Vec<(u64, u16)>) -> 
     })
 }
 
+/// Kernel calls this long or longer are said.
+const STALLED: Duration = Duration::from_millis(100);
+
+/// Kernel calls said as stalled so far.
+static STALLS: AtomicU64 = AtomicU64::new(0);
+
 /// Counts a kernel call of `size` bytes that took `took` and answered
-/// `written` pages: a submission query's apart from the rest.
-fn note_call(took: Duration, size: usize, written: Option<usize>) {
+/// `written` pages: a submission query's apart from the rest. One of 100 ms
+/// or more is said, the first 8 times and then at powers of two, with its
+/// address, size and pages, and whether a change of mapping came while it
+/// ran, `remapped`.
+fn note_call(
+    took: Duration,
+    (start, size): (usize, usize),
+    written: Option<usize>,
+    remapped: bool,
+) {
     let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    if took >= STALLED {
+        let stalls = STALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if stalls <= 8 || stalls.is_power_of_two() {
+            tracing::warn!(target: "watch", stalls, ms = took.as_millis(), start = format_args!("{start:#x}"), mib = size >> 20, found = written, remapped, submission = IN_SUBMISSION.get(), "a question to the kernel's write watch stood a long time");
+        }
+    }
     if !IN_SUBMISSION.get() {
         tally(Tally::OtherCalls, 1);
         tally(Tally::OtherNs, nanos);
@@ -272,6 +304,7 @@ pub fn query(start: usize, end: usize, guards: bool, out: &mut Vec<(u64, u64)>) 
         let log = LOG.read();
         if log.covered(first, last) {
             log.entries(first, last, out);
+            tally(Tally::Covered, 1);
             return Some(log.coverage_stamp());
         }
     }
@@ -280,6 +313,7 @@ pub fn query(start: usize, end: usize, guards: bool, out: &mut Vec<(u64, u64)>) 
         let log = LOG.read();
         let stamp = LOG.next_stamp();
         log.entries(first, last, out);
+        tally(Tally::Quiet, 1);
         return Some(stamp);
     }
     let _hold = hold(vec![(first, last)]);
@@ -298,10 +332,16 @@ pub fn query(start: usize, end: usize, guards: bool, out: &mut Vec<(u64, u64)>) 
         if !guards {
             return None;
         }
-        found = guards::guard_range(start, end)?
+        let guarding = Instant::now();
+        let guarded = guards::guard_range(start, end);
+        tally(Tally::Guarded, 1);
+        tally(Tally::GuardedNs, nanos_since(guarding));
+        found = guarded?
             .into_iter()
             .map(|block| (block, crate::log::WHOLE))
             .collect();
+    } else {
+        tally(Tally::Kernel, 1);
     }
     let stamp = note_found(&found, first, last, out);
     if from_guards && light {

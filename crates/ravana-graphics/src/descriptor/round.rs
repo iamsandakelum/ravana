@@ -201,7 +201,7 @@ impl Seen {
             self.notes.taken.resize(pages, 0);
         }
         self.notes
-            .stale(from, (from, to), written, now, false)
+            .stale((from, to), (from, to), written, now, false)
             .iter()
             .map(|run| (run.from, run.to))
             .collect()

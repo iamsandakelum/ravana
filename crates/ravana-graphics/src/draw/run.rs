@@ -35,9 +35,10 @@ use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Re
 use super::buffers::{Copies, Held};
 use super::clamp::Records;
 use super::clamped::Closed;
-use super::dispatch::{counts_threads, cut_groups, groups, mesh_groups};
+use super::dispatch::{counts_threads, groups, mesh_groups};
 use super::drops::{self, Why};
 use super::fill_light;
+use super::fold;
 use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
@@ -518,16 +519,19 @@ impl Heaps for CardHeaps<'_> {
 }
 
 /// Host words as a draw works them out: the title address of the buffer
-/// view a table's dword lies in, in the view heap bound, and the threads
-/// of a dispatch counted in threads; the memory copies' base comes from
-/// the binder, the bytes a raw root view begins early are not worked out
-/// yet.
+/// view a table's dword lies in, in the view heap bound, the threads of a
+/// dispatch counted in threads and the groups along X a folded dispatch
+/// asked for; the memory copies' base comes from the binder, the bytes a
+/// raw root view begins early are not worked out yet.
 #[derive(Debug, Clone, Copy)]
 struct DrawWords {
     /// The title view heap bound, 0 for none.
     views: usize,
     /// The threads along X of a dispatch counted in threads, 0 for all.
     threads: u32,
+    /// The groups along X a folded dispatch asked for, 0 for one not
+    /// folded.
+    fold: u32,
 }
 
 impl HostWords for DrawWords {
@@ -552,6 +556,10 @@ impl HostWords for DrawWords {
     fn dispatch_threads(&self) -> u32 {
         self.threads
     }
+
+    fn dispatch_fold(&self) -> u32 {
+        self.fold
+    }
 }
 
 /// Counts a call dropped for `why`.
@@ -563,14 +571,15 @@ fn dropped(why: Why) {
 /// Binds `made` for `call` on `pc`, of `host`'s device, from the list's
 /// draw `state` and title `heaps`: the binder's root arguments and, for a
 /// draw, its buffers, `indexed` or not, the dispatch threads word holding
-/// `threads`, the twins its views write then noted written; false when
-/// the binder refuses the call.
+/// `threads` and the folded dispatch's `fold`, the twins its views write
+/// then noted written, and a draw's targets taken back to the states it
+/// renders in; false when the binder refuses the call.
 fn bind_call(
     host: &Host,
     pc: &mut HostList,
     (state, heaps): (&DrawState, [usize; 2]),
     made: &HostPipeline,
-    (call, indexed, threads): (Call, bool, u32),
+    (call, indexed, threads, fold): (Call, bool, u32, u32),
 ) -> bool {
     let compute = call == Call::Dispatch;
     pc.tables.begin_bind();
@@ -597,12 +606,16 @@ fn bind_call(
             return false;
         }
     }
+    if !compute {
+        pc.targets.begin();
+    }
     let mut recorder = CardRecorder {
         list: pc.list().clone(),
     };
     let words = DrawWords {
         views: heaps[0],
         threads,
+        fold,
     };
     let mut card = CardHeaps {
         host,
@@ -614,6 +627,9 @@ fn bind_call(
             || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder));
     if bound {
         card.list.twins_written();
+        if !compute {
+            crate::draw::targets::take_back(card.list);
+        }
     }
     bound
 }
@@ -637,7 +653,8 @@ fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
 /// Runs `call` on the list at `this`: the bound pipeline's host pipeline
 /// asked for, bound with the list's state, a draw's buffers bound for an
 /// `indexed` one or not, the call recorded by `record`, the dispatch
-/// threads word holding `threads`; dropped and counted when anything is
+/// threads word holding `threads` and the folded dispatch's word what
+/// `fold` gives for the host pipeline; dropped and counted when anything is
 /// missing, or when the pipeline is the ray-tracing structure builder's
 /// and the builder does not run, which a call of it that cannot be bound
 /// rests.
@@ -648,7 +665,7 @@ fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
 unsafe fn run(
     this: *mut c_void,
     call: Call,
-    (indexed, threads): (bool, u32),
+    (indexed, threads, fold): (bool, u32, impl FnOnce(&HostPipeline) -> u32),
     record: impl FnOnce(&mut HostList, &DrawState, Option<u32>, &Arc<HostPipeline>) -> bool,
 ) {
     let Some(host) = crate::host::made() else {
@@ -683,7 +700,14 @@ unsafe fn run(
         dropped(Why::Misfit);
         return;
     }
-    if !bind_call(host, pc, (state, *heaps), &made, (call, indexed, threads)) {
+    let fold = fold(&made);
+    if !bind_call(
+        host,
+        pc,
+        (state, *heaps),
+        &made,
+        (call, indexed, threads, fold),
+    ) {
         if builds {
             builder::rest(
                 crate::frames_begun(),
@@ -705,7 +729,7 @@ unsafe fn run(
         dropped(Why::Unrecorded);
     }
     if matches!(call, Call::Dispatch) {
-        pc.indirect.close_batch(Closed::Dispatch);
+        pc.indirect.dispatched();
     } else if stores(&made) {
         pc.indirect.close_batch(Closed::Store);
     }
@@ -763,20 +787,21 @@ fn noted(
 /// Reads back for a kept frame the first record of the indirect
 /// execution of records of `kind`, `stride` bytes apart, numbered
 /// `number`, that `pc` just recorded from title address `arguments`,
-/// at card address `source`, through `reading`.
+/// at card address `source`, through `reading`, its record's own words
+/// `skipped` bytes in, past a folded dispatch's word.
 fn read_back(
     host: &Host,
     pc: &HostList,
     (number, kind, stride): (u64, u32, u32),
     (arguments, source): (u64, u64),
-    reading: &Reading,
+    (reading, skipped): (&Reading, u64),
 ) {
     crate::output::capture::indirect::note(
         host,
         pc,
         (number, kind, stride),
         (arguments, source),
-        (&reading.arguments, reading.offset),
+        (&reading.arguments, reading.offset + skipped),
     );
 }
 
@@ -970,7 +995,7 @@ pub unsafe extern "system" fn draw_instanced(
             }
             true
         };
-    unsafe { run(this, Call::Draw, (false, 0), record) };
+    unsafe { run(this, Call::Draw, (false, 0, |_| 0), record) };
 }
 
 /// `DrawIndexedInstanced(indices, instances, first index, base vertex,
@@ -1011,7 +1036,7 @@ pub unsafe extern "system" fn draw_indexed(
         }
         true
     };
-    unsafe { run(this, Call::Draw, (true, 0), record) };
+    unsafe { run(this, Call::Draw, (true, 0, |_| 0), record) };
 }
 
 /// `Dispatch(x, y, z)`.
@@ -1025,6 +1050,7 @@ pub unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32
 
 /// `DispatchX(x, y, z, flags)`: counted in threads when `flags` carries
 /// the console's bit for it and `RAVANA_THREAD_DIMENSIONS` is not `0`,
+/// folded past 65,535 groups along X where its program takes the word,
 /// numbered and noted for the report of a lost device.
 ///
 /// # Safety
@@ -1033,7 +1059,7 @@ pub unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32
 pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
     unsafe { crate::list::state::dispatch(this) };
     let threads = counts_threads(flags, !THREAD_DIMENSIONS.on());
-    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, made: &Arc<HostPipeline>| {
+    let shape = move |made: &HostPipeline| {
         let asked = if threads {
             let group = made
                 .stages
@@ -1043,7 +1069,15 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
         } else {
             [x, y, z]
         };
-        let ([x, y, z], cut) = cut_groups(asked);
+        let (run, word) = fold::direct(asked, fold::word_place(made).is_some());
+        (asked, run, word)
+    };
+    let record = move |pc: &mut HostList,
+                       _: &DrawState,
+                       _: Option<u32>,
+                       made: &Arc<HostPipeline>| {
+        let (asked, [x, y, z], word) = shape(made);
+        let cut = word == 0 && [x, y, z] != asked;
         if cut && !CUT_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", ?asked, "a dispatch of more than 65,535 groups along an axis, which the card refuses, is cut there");
         }
@@ -1060,8 +1094,9 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
         true
     };
     let threads = if threads { x } else { 0 };
+    let word = move |made: &HostPipeline| shape(made).2;
     unsafe {
-        run(this, Call::Dispatch, (false, threads), record);
+        run(this, Call::Dispatch, (false, threads, word), record);
     }
 }
 
@@ -1079,7 +1114,7 @@ unsafe fn mesh(this: *mut c_void, x: u32) {
         unsafe { newest.DispatchMesh(mesh_groups(x).0, 1, 1) };
         true
     };
-    unsafe { run(this, Call::Mesh, (false, 0), record) };
+    unsafe { run(this, Call::Mesh, (false, 0, |_| 0), record) };
 }
 
 /// `DispatchMesh(x, y, z)`: one-dimensional, as the title's mesh programs
@@ -1180,7 +1215,7 @@ unsafe fn run_indirect(
     let bytes = u64::from(stride) * u64::from(most.max(1));
     let found = pc.find(host, arguments, bytes);
     let counted = count.map(|count| pc.find(host, count, 4).map(|(gpu, _)| gpu));
-    let made_signature = signature(host.device(), kind, stride);
+    let (made_signature, place) = execution_signature(host, &made, (kind, stride));
     let (Some((source, rest)), Some(made_signature)) = (found, made_signature) else {
         dropped(Why::Uncopied);
         return;
@@ -1199,8 +1234,12 @@ unsafe fn run_indirect(
     }
     let recording = pc.list().clone();
     let number = noted(pc, pipeline, &made, (kind, stride, most));
+    if kind != DISPATCH && most == 1 && count.is_none() {
+        pc.targets.waited();
+    }
+    let job = if place.is_some() { fold::FOLDED } else { kind };
     let batched = (most == 1 && count.is_none() && super::batch::TOGETHER.on())
-        .then(|| batched(host, pc, &recording, (arguments, source, kind)))
+        .then(|| batched(host, pc, &recording, (arguments, source, job)))
         .flatten();
     let records = Records {
         kind,
@@ -1211,13 +1250,20 @@ unsafe fn run_indirect(
         count: counted.flatten().map(|gpu| (gpu, 0)),
         ahead: false,
         trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
+        fold: place.is_some(),
     };
     let Some(reading) = batched.or_else(|| clamped(host, pc, &recording, &records)) else {
         dropped(Why::Unclamped);
         return;
     };
     pc.note_work();
-    if !bind_call(host, pc, (state, *heaps), &made, (call, kind == INDEXED, 0)) {
+    if !bind_call(
+        host,
+        pc,
+        (state, *heaps),
+        &made,
+        (call, kind == INDEXED, 0, 0),
+    ) {
         if builds {
             builder::rest(
                 crate::frames_begun(),
@@ -1234,18 +1280,55 @@ unsafe fn run_indirect(
         pc,
         (number, kind, stride),
         (arguments, source),
-        &reading,
+        (&reading, if place.is_some() { 4 } else { 0 }),
     );
+    after_indirect(host, pc, (state, *heaps), &made, kind);
+}
+
+/// The command signature an indirect execution of records of `kind`,
+/// `stride` bytes apart, by `made` runs with, and where its program takes
+/// the word of a folded dispatch: the folded dispatches' signature for a
+/// dispatch whose program takes the word, else the signature of one
+/// argument.
+fn execution_signature<'a>(
+    host: &Host,
+    made: &'a HostPipeline,
+    (kind, stride): (u32, u32),
+) -> (Option<&'a ID3D12CommandSignature>, Option<(u32, u32)>) {
+    let place = if kind == DISPATCH {
+        fold::word_place(made)
+    } else {
+        None
+    };
+    let made = match place {
+        Some(place) => fold::signature(host.device(), made, place),
+        None => signature(host.device(), kind, stride),
+    };
+    (made, place)
+}
+
+/// After an indirect execution of records of `kind` by `made` on `pc`:
+/// the open pass of clamps closed as what ran may write what later
+/// executions read, the pipeline kept until the list has run, the
+/// execution counted, and after a dispatch the fill light's pass, from the
+/// list's draw `state` and title `heaps`.
+fn after_indirect(
+    host: &Host,
+    pc: &mut HostList,
+    (state, heaps): (&DrawState, [usize; 2]),
+    made: &Arc<HostPipeline>,
+    kind: u32,
+) {
     if kind == DISPATCH {
-        pc.indirect.close_batch(Closed::Dispatch);
-    } else if stores(&made) {
+        pc.indirect.dispatched();
+    } else if stores(made) {
         pc.indirect.close_batch(Closed::Store);
     }
-    pc.indirect.keep(Arc::clone(&made));
+    pc.indirect.keep(Arc::clone(made));
     RAN.fetch_add(1, Ordering::Relaxed);
     INDIRECT.fetch_add(1, Ordering::Relaxed);
     if kind == DISPATCH {
-        fill_light::after_dispatch(host, pc, (state, *heaps), &made, true);
+        fill_light::after_dispatch(host, pc, (state, heaps), made, true);
     }
 }
 

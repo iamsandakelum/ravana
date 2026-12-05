@@ -7,7 +7,8 @@
 //! or of the slots a table made afresh for this draw took; a host word is
 //! worked out: the memory copies' base slot, a buffer view's or a root
 //! view's title address, the bytes a raw view begins before its address,
-//! the threads of a dispatch counted in threads, a table's title address.
+//! the threads of a dispatch counted in threads, a table's title address,
+//! the groups along X a dispatch folded into rows asked for.
 //! What the title did not bind gives 0, said once a kind.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +60,12 @@ pub trait HostWords {
 
     /// The threads along X a dispatch counted in threads runs, 0 for all.
     fn dispatch_threads(&self) -> u32;
+
+    /// The groups along X a dispatch folded into rows asked for, 0 for one
+    /// not folded.
+    fn dispatch_fold(&self) -> u32 {
+        0
+    }
 }
 
 /// What a stage's user data is filled from.
@@ -142,6 +149,7 @@ fn host_word(
             halves(*address)[usize::from(kind == HostWord::RootAddressHigh)]
         }
         (HostWord::DispatchThreads, _) => host.dispatch_threads(),
+        (HostWord::DispatchFold, _) => host.dispatch_fold(),
         (HostWord::TableAddressLow | HostWord::TableAddressHigh, Root::Table(table)) => {
             let start = bound
                 .heaps
