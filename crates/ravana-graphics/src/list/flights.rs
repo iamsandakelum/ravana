@@ -26,11 +26,20 @@ use crate::host::Host;
 /// lands; 0, the default while they settle, waits for each submission.
 static LATE_WAIT: Number = Number::new("RAVANA_LATE_WAIT");
 
+/// The most PC lists in the air before a submission sent waits for some
+/// to land, spec 03 3.7: `RAVANA_LATE_WAIT_LISTS`, 256 unless set, at
+/// least 1.
+static MOST_LISTS: Number = Number::new("RAVANA_LATE_WAIT_LISTS");
+
 #[cfg(test)]
 thread_local! {
     /// A test's word, for its own thread alone, on whether submissions
     /// fly: 0 as the switch says, 1 no, 2 yes.
     static FORCED: Cell<u8> = const { Cell::new(0) };
+
+    /// A test's most PC lists in the air, for its own thread alone; 0 as
+    /// the switch says.
+    static MOST_FORCED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// What lands a flight once the card has run it.
@@ -39,8 +48,9 @@ pub type Land = Box<dyn FnOnce(&Host) + Send>;
 /// One thing in the landing line, in the order it came.
 enum Item {
     /// A submission on the card: the host fence's value signalled behind
-    /// it, what lands it, and the title memory it may write.
-    Flight(u64, Land, Vec<(u64, u64)>),
+    /// it, what lands it, the title memory it may write and how many PC
+    /// lists it ran.
+    Flight(u64, Land, Vec<(u64, u64)>, usize),
     /// A title fence, by address, to set to a value behind the flights
     /// before it.
     Signal(usize, u64),
@@ -55,6 +65,8 @@ struct Line {
     /// The title memory the flights in the line, and those being landed,
     /// may write: sorted, joined.
     written: Vec<(u64, u64)>,
+    /// The PC lists of the flights in the line and those being landed.
+    lists: usize,
     /// How many times the relay has landed what it took, wrapping.
     landings: u64,
 }
@@ -64,6 +76,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     items: VecDeque::new(),
     landing: false,
     written: Vec::new(),
+    lists: 0,
     landings: 0,
 });
 
@@ -80,11 +93,19 @@ pub enum Why {
     Stale,
     /// The title blocks on a fence with no event: point 5.
     Fence,
+    /// The flights hold the most PC lists allowed: point 6.
+    Most,
 }
 
 impl Why {
     /// Every reason, in the order the counts line says them.
-    const ALL: [Self; 4] = [Self::Synchronous, Self::Read, Self::Stale, Self::Fence];
+    const ALL: [Self; 5] = [
+        Self::Synchronous,
+        Self::Read,
+        Self::Stale,
+        Self::Fence,
+        Self::Most,
+    ];
 
     /// The reason's place among the counts.
     const fn slot(self) -> usize {
@@ -93,6 +114,7 @@ impl Why {
             Self::Read => 1,
             Self::Stale => 2,
             Self::Fence => 3,
+            Self::Most => 4,
         }
     }
 
@@ -103,6 +125,7 @@ impl Why {
             Self::Read => "read",
             Self::Stale => "stale",
             Self::Fence => "fence",
+            Self::Most => "most",
         }
     }
 }
@@ -134,7 +157,7 @@ static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Since the last counts line, by reason: waits for the line and their
 /// microseconds.
-static WAITS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+static WAITS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
 
 /// The line, locked.
 fn line() -> MutexGuard<'static, Line> {
@@ -164,6 +187,14 @@ pub fn force(flying: bool) {
     FORCED.set(if flying { 2 } else { 1 });
 }
 
+/// Has the submissions of the calling test's thread wait for landings
+/// once `lists` PC lists are in the air, whatever the switch says; 0 goes
+/// back to the switch.
+#[cfg(test)]
+pub fn force_most(lists: usize) {
+    MOST_FORCED.set(lists);
+}
+
 /// `ranges` joined into `into`, which stays sorted and joined.
 fn join(into: &mut Vec<(u64, u64)>, ranges: &[(u64, u64)]) {
     into.extend(ranges.iter().copied().filter(|&(from, to)| from < to));
@@ -178,18 +209,35 @@ fn join(into: &mut Vec<(u64, u64)>, ranges: &[(u64, u64)]) {
 }
 
 /// Sends a submission into the line as a flight, the host's fence at
-/// `value` behind it, `written` the title memory it may write and `land`
-/// what lands it once the card has run it. The relay and the helper start
-/// with the first.
-pub fn fly(value: u64, written: &[(u64, u64)], land: Land) {
+/// `value` behind it, `written` the title memory it may write, `lists` the
+/// PC lists it ran, at least one counted, and `land` what lands it once
+/// the card has run it. The relay and the helper start with the first.
+/// Once the line holds the most lists allowed, it waits for landings
+/// until it holds fewer, spec 03 3.7.
+pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     start();
-    let mut line = line();
-    join(&mut line.written, written);
-    line.items
-        .push_back(Item::Flight(value, land, written.to_vec()));
-    drop(line);
+    {
+        let mut line = line();
+        join(&mut line.written, written);
+        line.lists += lists.max(1);
+        line.items
+            .push_back(Item::Flight(value, land, written.to_vec(), lists.max(1)));
+    }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     MOVED.notify_all();
+    let most = most_lists();
+    settle(Why::Most, || line().lists >= most);
+}
+
+/// The most PC lists in the air, read once: `RAVANA_LATE_WAIT_LISTS`, 256
+/// unless set, at least 1.
+fn most_lists() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    #[cfg(test)]
+    if MOST_FORCED.get() > 0 {
+        return MOST_FORCED.get();
+    }
+    *MOST.get_or_init(|| usize::try_from(MOST_LISTS.or(256).max(1)).unwrap_or(256))
 }
 
 /// A queue's signal of the fence at `fence` to `value`, spec 03 3.9: with
@@ -372,7 +420,7 @@ fn land(host: &Host, items: Vec<Item>) {
     }
     for item in items {
         match item {
-            Item::Flight(_, landing, _) => {
+            Item::Flight(_, landing, ..) => {
                 landing(host);
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -386,12 +434,15 @@ fn land(host: &Host, items: Vec<Item>) {
         line.landing = false;
         line.landings = line.landings.wrapping_add(1);
         let mut written = Vec::new();
+        let mut lists = 0;
         for item in &line.items {
-            if let Item::Flight(_, _, ranges) = item {
+            if let Item::Flight(_, _, ranges, count) = item {
                 join(&mut written, ranges);
+                lists += count;
             }
         }
         line.written = written;
+        line.lists = lists;
     }
     LANDED.notify_all();
     *POKED.lock().unwrap_or_else(PoisonError::into_inner) = true;

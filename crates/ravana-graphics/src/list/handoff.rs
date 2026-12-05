@@ -300,9 +300,11 @@ impl Landing {
         match host.signal_next() {
             Ok(value) => {
                 let written = self.written();
+                let lists = self.leads.len() + self.order.len();
                 super::flights::fly(
                     value,
                     &written,
+                    lists,
                     Box::new(move |host: &Host| {
                         self.land_parts(host);
                         super::flights::levels_due();

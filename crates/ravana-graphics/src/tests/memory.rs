@@ -1301,6 +1301,56 @@ fn flights_wait_only_for_those_they_reach() {
     drop(memory);
 }
 
+/// On the card, spec 03 3.7 with flights on for this thread and the most
+/// lists in the air set to 2: a submission of three lists, past the most,
+/// is in the line no more once it is sent, as sending waited for its
+/// landing; one of a single list, under it, lands with a drain.
+#[test]
+fn flights_past_the_most_lists_wait_for_landings() {
+    use crate::list::flights;
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    flights::force_most(2);
+    let run = |count: usize| {
+        let sides = (0..count)
+            .map(|_| {
+                let mut list = HostList::fresh(host).unwrap();
+                assert!(list.close().is_ok());
+                Side {
+                    host: list,
+                    uploads: Vec::new(),
+                }
+            })
+            .collect();
+        Run {
+            sides,
+            order: (0..count).collect(),
+        }
+        .run(host);
+    };
+    flights::drain();
+    run(3);
+    let landed_past = flights::idle();
+    run(1);
+    flights::drain();
+    let landed_under = flights::idle();
+    flights::force_most(0);
+    flights::force(false);
+    assert!(
+        landed_past,
+        "a submission past the most lists was left in the air"
+    );
+    assert!(landed_under);
+}
+
 /// On the card, spec 01 case 19 with values of our own: a range stays
 /// pending until every submission that declared it is done with it. Range
 /// a declared three times by submission 3 and b by 3, then a by 4: done
