@@ -556,7 +556,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_WINDOWED` | `1` | off: full screen | Starts the game in a window fitted to the screen at the game's shape; <kbd>Alt</kbd>+<kbd>Enter</kbd> still switches. The launcher sets it for `display = "windowed"` in `[game]` |
 | `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. With `frame_rate = "unlimited"` frames take the variable refresh where the display has one in use, and otherwise go out at once and tear, so nothing holds them to the refresh; `off` still waits for each refresh. The launcher sets it from the file |
 | `RAVANA_VRR_DRIVER` | `0` | on | `0` leaves the driver unasked whether variable refresh is on for a display, NVIDIA's through its driver interface, so that the measure of the display's refreshes alone judges it |
-| `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: not at all, the game's own wholly on the shader cores, node tests too, or on the card's ray-tracing hardware, through DXR 1.1. The launcher sets it from the file, and the runtime takes it as each way lands |
+| `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: `off` sets the game's own settings to leave its traced shadows off in every block it applies, its structures not built; `software` runs the game's own tracing wholly on the shader cores, node tests too; `hardware` will run the same rays on the card's ray-tracing hardware through DXR 1.1 and runs as `software` until then. With a known build, a line each second tells the game's probe lighting gate, its startup state and the structure builder's dispatches and drops in the second |
+| `RAVANA_RAY_TRACING_OFF_DEEP` | `1` | off | With ray tracing off, also sets the game's ray-tracing structures', global illumination's and reflections' quality to its lowest level |
 | `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else `game` | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file, and the runtime takes it once DLSS and FSR run |
 | `RAVANA_STREAMLINE_DIR` | a folder | `data\redist\nvidia-streamline-v2.14.16` in Ravana's home | Where DLSS's Streamline files are loaded from. `sl.interposer.dll` must carry NVIDIA's valid signature, checked without going online, or DLSS stays off and the game's own upscaler runs |
 | `RAVANA_STREAMLINE_LOG` | a folder | none | Streamline writes its own detailed log into the folder |
@@ -733,7 +734,8 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_MAP_LEAN` | `0` | on | Mapping skips the splits and commits it knows it does not need. `0` gives every view its own, as before |
 | `RAVANA_SECTION_WINDOW` | `0` | on | Keeps one standing view of each section of physical pages. `0` keeps none, and every DirectStorage page write maps a view of its own |
 | `RAVANA_STREAM_PRIORITY` | `0` | on | A thread at lowest or below-normal priority that maps memory, as the game's streaming thread does, is raised above normal. `0` leaves it where the game put it |
-| `RAVANA_STREAM_ARENA` | `1` | off | The game's streaming pager is replaced by one arena of plain memory that both of its windows name: memory for streamed resources is committed where the pager would map pool pages and given back where it would unmap them, with no page mapping at all, and a line each second tells what was handed out and given back. Off until the game's code past the replaced functions is served too |
+| `RAVANA_STREAM_BUDGET_MB` | a number | the game's, lowered for a card with less memory than the console | The pool budget for streamed memory, in MiB, in place of the game's when lower, its category budgets lowered in the same ratio. Unset, a card whose memory budget is under the console's GPU memory lowers the game's in their ratio, so the game streams less rather than the card running over; `0` keeps the game's |
+| `RAVANA_STREAM_ARENA` | `1` | off | The game's streaming pager is replaced by one arena of plain memory that both of its windows name: memory for streamed resources is committed where the pager would map pool pages and given back where it would unmap them, with no page mapping at all, and a line each second tells what was handed out and given back. Off until a run with it stays up |
 | `RAVANA_PORT_CONSTANTS` | `1` | off | Gives out the pages of the game's 32-bit heap in address order, so the reservation becomes one stretch of its section. Only fresh pages move |
 
 **What the game writes**
@@ -1221,8 +1223,10 @@ Ravana runs it: `software`, the default, the game's own tracing with those
 tests worked out on the shader cores too, the console's picture but slow;
 `hardware`, the same rays through DirectX Raytracing 1.1 on the card's
 ray-tracing hardware, for cards with DXR 1.1, which every GeForce RTX card
-has; or `off`, nothing traced, with Ravana's estimate of the light that
-reaches shaded places (`dark_areas` sets how much).
+has; or `off`, the game told through its own settings to leave its traced
+shadows off, so it lights the world its other ways, with Ravana's estimate
+of the light that reaches shaded places on top if you ask for it
+(`dark_areas` sets how much).
 </details>
 
 <details>

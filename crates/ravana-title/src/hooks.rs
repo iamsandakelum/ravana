@@ -7,10 +7,12 @@ use crate::identity;
 
 mod combined;
 mod heap;
+mod settings;
 mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
+pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
 pub use structures::StructureMemory;
 
 /// A function of the game's that Ravana's code takes the place of.
@@ -56,6 +58,23 @@ pub struct StreamPager {
     pub read_back: Function,
     /// The functions the read-back calls.
     pub read_back_calls: ReadBackCalls,
+    /// `alloc_block(size) -> address`, under the pager's lock: a block of
+    /// window A holding `size` bytes, a power of two of 64 KiB pages from
+    /// the pool's buddy allocator, or 0. Texture levels' memory comes from
+    /// it, past the resource maps, and the pool's count is its caller's.
+    pub alloc_block: Function,
+    /// `free_block(address, size)`, under the pager's lock: the block at
+    /// `address` given back; an address outside window A is let be.
+    pub free_block: Function,
+    /// `pages_busy(address, size) -> bool`: whether a pool page under the
+    /// range is still busy, before texture levels there are let go.
+    pub pages_busy: Function,
+    /// `page_command(commands, kind, address, size)`, under the pager's
+    /// lock: marks the pool pages under the range with one of six states
+    /// and records the mapping their windows' pages want for the pager's
+    /// copy queue; through a stream device's method, after a block for
+    /// texture levels is handed out and before it goes back.
+    pub page_command: Function,
     /// `write_back(map)`, which every place function of the streaming
     /// stores ends with, on the resource's map once the resource is built:
     /// while the windows are one it writes back every cache line of the
@@ -123,6 +142,8 @@ pub struct Hooks {
     pub heap_events: HeapEvents,
     /// The writes into the write-combined heap.
     pub write_combined: WriteCombinedWrites,
+    /// The settings manager and the ray tracing fields of its blocks.
+    pub settings: SettingsManager,
     /// The memory of the ray-tracing structures.
     pub structure_memory: StructureMemory,
 }
@@ -177,6 +198,26 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
             new16: 0x4F9_7130,
             plain_size: 0x97_9820,
         },
+        alloc_block: Function {
+            offset: 0x221_B9E0,
+            start: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+            moved: &[],
+        },
+        free_block: Function {
+            offset: 0x4F8_F330,
+            start: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            moved: &[],
+        },
+        pages_busy: Function {
+            offset: 0x4FD_2870,
+            start: PUSH_R14_RSI_RDI_RBX,
+            moved: &[],
+        },
+        page_command: Function {
+            offset: 0xF_7C20,
+            start: PUSH_R14_RSI_RDI_RBX,
+            moved: &[],
+        },
         write_back: Function {
             offset: 0x50F_75C0,
             start: &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04],
@@ -198,6 +239,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     },
     heap_events: heap::HEAP_EVENTS_1_0_2_1,
     write_combined: combined::WRITE_COMBINED_1_0_2_1,
+    settings: settings::SETTINGS_1_0_2_1,
     structure_memory: structures::STRUCTURE_MEMORY_1_0_2_1,
 };
 
@@ -211,13 +253,17 @@ pub fn hooks(blake3: &str) -> Option<&'static Hooks> {
 impl StreamPager {
     /// The functions Ravana replaces, in the order it replaces them, each
     /// with its name for the log.
-    pub fn functions(&self) -> [(&'static str, Function); 5] {
+    pub fn functions(&self) -> [(&'static str, Function); 9] {
         [
             ("init", self.init),
             ("map", self.map),
             ("unmap", self.unmap),
             ("span", self.span),
             ("read-back", self.read_back),
+            ("block", self.alloc_block),
+            ("block release", self.free_block),
+            ("busy pages", self.pages_busy),
+            ("page command", self.page_command),
         ]
     }
 
@@ -346,6 +392,38 @@ mod tests {
         assert_eq!(
             writes.verify(base, |address, _| address != release),
             Some(writes.release.offset)
+        );
+    }
+
+    /// The settings manager's functions lie in the code with starts a jump
+    /// fits in, its gates in the data and its ray tracing fields inside a
+    /// block; its check names a differing function.
+    #[test]
+    fn the_settings_managers_entries_lie_where_they_belong() {
+        let settings = &HOOKS_1_0_2_1.settings;
+        for (_, function) in settings.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+        }
+        let gates = settings.gates;
+        assert!(
+            [gates.probes, gates.probe_word, gates.state]
+                .iter()
+                .all(|&at| at >= DATA_START)
+        );
+        assert!(
+            settings
+                .fields
+                .all()
+                .iter()
+                .all(|&(at, width)| at + width <= super::BLOCK_SIZE)
+        );
+        let base = 0x1_4000_0000;
+        assert_eq!(settings.verify(base, |_, _| true), None);
+        let apply = base + settings.apply.offset;
+        assert_eq!(
+            settings.verify(base, |address, _| address != apply),
+            Some(settings.apply.offset)
         );
     }
 

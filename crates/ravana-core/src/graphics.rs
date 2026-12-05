@@ -184,7 +184,8 @@ impl fmt::Display for TextureDetail {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "String")]
 pub enum RayTracing {
-    /// Not traced: Ravana estimates the light that bounces into shade.
+    /// Not traced: the game told through its own settings to leave its
+    /// traced shadows off, its structures not built.
     Off,
     /// The game's own tracing, wholly on the shader cores: its walks, and
     /// the node tests the console makes on its ray accelerators.
