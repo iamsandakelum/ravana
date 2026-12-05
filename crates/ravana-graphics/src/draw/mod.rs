@@ -2,8 +2,9 @@
 //! binds on the PC list, run on the card. So far the parts that stand on
 //! their own: rectangle lists expanded on the CPU, thread-counted and mesh
 //! dispatches, table plans of translated shaders, the pieces of tables
-//! made afresh, indirect layouts with their command signatures, and the
-//! clamp that bounds indirect arguments on the card, the user data a
+//! made afresh, indirect layouts with their command signatures, the
+//! clamp that bounds indirect arguments on the card and its pass that
+//! bounds many executions' at once, the user data a
 //! stage is given, the binder that sets them, render targets, the draws
 //! and dispatches run on the card through them, the texture passes ahead
 //! of draws, the scratch memory of PC lists the processor fills, and the
@@ -16,6 +17,7 @@
 pub mod away;
 pub mod backlog;
 pub mod bake;
+pub mod batch;
 pub mod binder;
 pub mod buffers;
 pub mod clamp;
