@@ -158,7 +158,7 @@ fn stores_open_small_buffers() {
         alignment: BLOCK,
         top_down: false,
     };
-    let Ok(memory) = ravana_sys::vm::allocate(None, BLOCK, 0x3000, 0x04, placement) else {
+    let Ok(memory) = ravana_sys::vm::allocate(None, BLOCK, 0x20_3000, 0x04, placement) else {
         return;
     };
     let small = memory as u64;
@@ -185,4 +185,70 @@ fn stores_open_small_buffers() {
     crate::memory::table::unregister(small, object);
     drop(card);
     assert_eq!(release(views), 0);
+}
+
+/// On the card, spec 02 3.7.3's bounds with memory of our own: a root view
+/// naming the directory's last page, where programs read every page past
+/// the directory, gives it no place even with write-watched memory there,
+/// and one naming memory committed without the write watch gives its page
+/// none either, so both read zeros.
+#[test]
+fn the_last_page_and_unwatched_memory_have_no_place() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let views = view_heap(16);
+    let release = |object: *mut c_void| {
+        let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(object, 0x10) };
+        unsafe { call(object) }
+    };
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        assert_eq!(release(views), 0);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let window = ravana_sys::vm::Placement {
+        lowest: 1 << 32,
+        highest: (1 << 37) - 1,
+        alignment: BLOCK,
+        top_down: false,
+    };
+    let final_page = (1_usize << 37) - BLOCK;
+    let placed = [
+        ravana_sys::vm::allocate(
+            Some(final_page),
+            BLOCK,
+            0x20_3000,
+            0x04,
+            ravana_sys::vm::Placement::ANYWHERE,
+        ),
+        ravana_sys::vm::allocate(None, BLOCK, 0x3000, 0x04, window),
+    ];
+    let made: Vec<usize> = placed.into_iter().filter_map(Result::ok).collect();
+    let roots: Vec<u64> = made.iter().map(|&at| at as u64 + 64).collect();
+    let mut list = HostList::fresh(host).unwrap();
+    let inputs = ReadyInputs {
+        roots: &roots,
+        written: &[],
+        constants: &[],
+        views: &[],
+        used: Use::Reads,
+        group: [0; 3],
+    };
+    let given = ready(host, &mut list, &card, &inputs).is_some();
+    let entries: Vec<u32> = made
+        .iter()
+        .map(|&at| entry_at(at as u64 / PAGE).map_or(0, |(value, _)| value))
+        .collect();
+    drop(list);
+    for &at in &made {
+        unsafe { ravana_sys::vm::free(at, 0, 0x8000) }.unwrap();
+    }
+    drop(card);
+    assert_eq!(release(views), 0);
+    assert!(given);
+    assert_ne!(made.len(), 0);
+    assert!(entries.iter().all(|&value| value == 0), "{entries:?}");
 }
