@@ -59,6 +59,27 @@ pub fn changes_tally() -> [u64; 5] {
 /// of pages the copy held and of pages it never held.
 static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Since the last counts line, summed over the threads that refreshed:
+/// microseconds of asking the write log and planning the stale runs, and
+/// microseconds of taking them.
+static TIMES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What the refreshes' times hold, the counts starting again: microseconds asking
+/// and planning, then taking.
+pub fn time_tally() -> [u64; 2] {
+    TIMES
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+/// Adds `since`'s time to the count of `kind` in [`TIMES`].
+fn count_time(kind: usize, since: std::time::Instant) {
+    let micros = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(count) = TIMES.get(kind) {
+        count.fetch_add(micros, Ordering::Relaxed);
+    }
+}
+
 /// What the refreshes took since the last call, the counts starting
 /// again: refreshes of memory not watched and their bytes, then bytes of
 /// stale runs held before and never held.
@@ -314,6 +335,19 @@ impl Notes {
     }
 }
 
+/// A range of offsets of a copy shaders of submissions not done yet may
+/// write, spec 01 3.11 step 2: how many such submissions declared it, and
+/// the last that did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Writes {
+    /// The offsets.
+    range: (u64, u64),
+    /// The submissions that declared it and are not done with it.
+    writers: u32,
+    /// The number of the last submission that declared it.
+    by: u64,
+}
+
 /// A copy of one range of title memory.
 #[derive(Debug)]
 pub struct Copy {
@@ -337,6 +371,9 @@ pub struct Copy {
     /// Whether write-combined memory holds all of it: memory the game's
     /// processor writes and the card reads, never the other way.
     combined: bool,
+    /// Whether views of sections show its memory, which the guards watch
+    /// and the kernel's write watch refuses, as decided when it was made.
+    on_views: bool,
     /// Whether its card side takes only the dwords title memory changed:
     /// shaders store into it where nothing declares, spec 01 3.6.
     changes_only: AtomicBool,
@@ -348,7 +385,7 @@ pub struct Copy {
     myself: Weak<Copy>,
     /// Offset ranges shaders of submissions not yet written back may be
     /// writing.
-    pending: Mutex<Vec<(u64, u64)>>,
+    pending: Mutex<Vec<Writes>>,
     /// The card buffer of its pieces' hashes, made at its first declared
     /// write.
     hashes: Mutex<Option<Buffer>>,
@@ -544,6 +581,13 @@ impl Copy {
                 usize::try_from(start).unwrap_or(usize::MAX),
                 usize::try_from(length).unwrap_or(usize::MAX),
             ),
+            on_views: !matches!(
+                ravana_watch::views::coverage(
+                    usize::try_from(start).unwrap_or(usize::MAX),
+                    usize::try_from(length).unwrap_or(0),
+                ),
+                ravana_watch::views::Coverage::None
+            ),
             changes_only: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             sent: AtomicBool::new(false),
@@ -558,21 +602,35 @@ impl Copy {
         }
     }
 
-    /// Declares `[address, address + length)` written by shaders of the
-    /// next submission: the offsets declared, kept pending once; none for
-    /// a range outside the copy.
-    pub fn declare(&self, address: u64, length: u64) -> Option<(u64, u64)> {
+    /// The offsets of `[address, address + length)` cut to the copy; none
+    /// for a range outside it.
+    pub fn cut(&self, address: u64, length: u64) -> Option<(u64, u64)> {
         let from = address.max(self.start);
         let to = address.saturating_add(length).min(self.start + self.length);
-        if from >= to {
-            return None;
-        }
-        let range = (from - self.start, to - self.start);
+        (from < to).then(|| (from - self.start, to - self.start))
+    }
+
+    /// Declares the offsets `range` written by shaders of submission
+    /// number `submission`, kept pending until every submission that
+    /// declared it is done with it, spec 01 3.11 step 2: a new range starts
+    /// at one writer, and one pending already counts again only when no
+    /// submission still declares it or another declared it last; one
+    /// submission counts once, however often it declares.
+    pub fn declare(&self, range: (u64, u64), submission: u64) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if !pending.contains(&range) {
-            pending.push(range);
+        match pending.iter_mut().find(|writes| writes.range == range) {
+            Some(writes) => {
+                if writes.writers == 0 || writes.by != submission {
+                    writes.writers += 1;
+                    writes.by = submission;
+                }
+            }
+            None => pending.push(Writes {
+                range,
+                writers: 1,
+                by: submission,
+            }),
         }
-        Some(range)
     }
 
     /// Notes that shaders are declared to write it, whether or not what
@@ -624,19 +682,26 @@ impl Copy {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .iter()
+            .map(|writes| writes.range)
+            .collect()
     }
 
-    /// Done with `ranges` of a submission that was waited for: every
-    /// pending range among them goes.
+    /// Done with `ranges` of a submission that has landed, spec 01 3.12:
+    /// each pending range among them has one writer fewer, and goes once
+    /// none is left.
     pub fn done(&self, ranges: &[(u64, u64)]) {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|range| {
-                !ranges
+            .retain_mut(|writes| {
+                let among = ranges
                     .iter()
-                    .any(|&(from, to)| from <= range.0 && range.1 <= to)
+                    .any(|&(from, to)| from <= writes.range.0 && writes.range.1 <= to);
+                if among {
+                    writes.writers = writes.writers.saturating_sub(1);
+                }
+                writes.writers > 0
             });
     }
 
@@ -1089,17 +1154,49 @@ impl Copy {
     }
 
     /// Brings `[address, address + length)` of the copy up to date with
-    /// title memory: the bytes taken. Nothing is asked or taken where the
-    /// write log already knows nothing new was written there; otherwise
-    /// the log is asked what was written and only stale runs are taken;
-    /// memory it cannot answer for is marked not watched, for good, and
-    /// taken whole.
+    /// title memory, spec 01 3.9: the bytes taken. Ranges shaders of
+    /// submissions not done yet may be writing are left alone, and only the
+    /// gaps between them brought up; a submission declares its own after its
+    /// refreshes, so these are the flights' alone.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
         let from = address.max(self.start);
         let to = address.saturating_add(length).min(self.start + self.length);
         if from >= to {
             return 0;
         }
+        let mut busy: Vec<(u64, u64)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|writes| (self.start + writes.range.0, self.start + writes.range.1))
+            .filter(|&(low, high)| low < to && from < high)
+            .collect();
+        if busy.is_empty() {
+            return self.refresh_free(from, to);
+        }
+        busy.sort_unstable();
+        let mut at = from;
+        let mut taken = 0;
+        for (low, high) in busy {
+            if low > at {
+                taken += self.refresh_free(at, low);
+            }
+            at = at.max(high);
+        }
+        if at < to {
+            taken += self.refresh_free(at, to);
+        }
+        taken
+    }
+
+    /// Brings `[from, to)` of the copy, where no shader of a submission not
+    /// done yet writes, up to date with title memory: the bytes taken.
+    /// Nothing is asked or taken where the write log already knows nothing
+    /// new was written there; otherwise the log is asked what was written
+    /// and only stale runs are taken; memory it cannot answer for is marked
+    /// not watched, for good, and taken whole.
+    fn refresh_free(&self, from: u64, to: u64) -> u64 {
         if !self.unwatched.load(Ordering::Relaxed) {
             let known = {
                 let reading = ravana_watch::reading();
@@ -1108,6 +1205,7 @@ impl Copy {
             if known {
                 return 0;
             }
+            let asking = std::time::Instant::now();
             let mut written = Vec::new();
             let asked = ravana_watch::ask::query(
                 usize::try_from(from).unwrap_or(0),
@@ -1122,17 +1220,23 @@ impl Copy {
                         notes.stale(self.start, (from, to), &written, now, LIGHT_REFRESH.on());
                     (runs, std::mem::take(&mut notes.again))
                 };
-                if again.is_empty() {
-                    return self.take_runs(runs);
-                }
-                let masks: Vec<u16> = {
-                    let reading = ravana_watch::reading();
-                    again
-                        .iter()
-                        .map(|&(page, taken)| reading.parts_after(page, taken))
-                        .collect()
+                let runs = if again.is_empty() {
+                    runs
+                } else {
+                    let masks: Vec<u16> = {
+                        let reading = ravana_watch::reading();
+                        again
+                            .iter()
+                            .map(|&(page, taken)| reading.parts_after(page, taken))
+                            .collect()
+                    };
+                    cut_to_parts(runs, &again, &masks)
                 };
-                return self.take_runs(cut_to_parts(runs, &again, &masks));
+                count_time(0, asking);
+                let taking = std::time::Instant::now();
+                let bytes = self.take_runs(runs);
+                count_time(1, taking);
+                return bytes;
             }
             self.unwatched.store(true, Ordering::Relaxed);
         }
@@ -1180,6 +1284,12 @@ impl Copy {
         !self.unwatched.load(Ordering::Relaxed)
     }
 
+    /// Whether views of sections show its memory, the guards' to watch,
+    /// as decided when it was made.
+    pub const fn on_views(&self) -> bool {
+        self.on_views
+    }
+
     /// Whether the write log, held by `reading`, knows that nothing was
     /// written in title memory `[from, to)` since the copy took it, spec
     /// 01 3.10: yes for a range outside the copy; no for memory not
@@ -1202,10 +1312,31 @@ impl Copy {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|&(start, end)| start < high && low < end)
+            .any(|writes| writes.range.0 < high && low < writes.range.1)
         {
             return false;
         }
+        self.log_knows_nothing_new(reading, from, to)
+    }
+
+    /// Whether title memory `[from, to)` was written since the copy took
+    /// it, as far as the write log, held by `reading`, can tell: no when it
+    /// knows nothing new was written there, yes otherwise, memory not
+    /// watched among it; pending ranges are not looked at.
+    pub fn written_since_taken(&self, reading: &ravana_watch::Reading, from: u64, to: u64) -> bool {
+        let from = from.max(self.start);
+        let to = to.min(self.start + self.length);
+        from < to
+            && (self.unwatched.load(Ordering::Relaxed)
+                || !self.log_knows_nothing_new(reading, from, to))
+    }
+
+    /// The write log's answer, held by `reading`, whether nothing was
+    /// written in title memory `[from, to)` of the copy since it took those
+    /// pages: the range quiet or inside a standing query's coverage, every
+    /// page taken, and none found written after its taking or after a
+    /// whole-range note holding the range.
+    fn log_knows_nothing_new(&self, reading: &ravana_watch::Reading, from: u64, to: u64) -> bool {
         let first = from / PAGE;
         let last = to.div_ceil(PAGE);
         let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);

@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use super::host::{HostList, Noted, Step};
 use super::object::List;
+use super::pending::Phase;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::descriptor::aside::Ticket;
@@ -125,13 +126,19 @@ impl Run {
             .map(|side| &side.host)
             .collect();
         costs::timed(Part::WatchAsk, || {
-            ravana_watch::ask::more(&super::pending::asked(&lists));
-            let mut ranges = Vec::new();
-            for list in &lists {
-                list.refresh_ranges(&mut ranges);
-            }
-            ravana_watch::guards::guard_batch(&ranges);
+            super::pending::timed(Phase::Question, || {
+                ravana_watch::ask::more(&super::pending::asked(&lists));
+            });
+            super::pending::timed(Phase::Guards, || {
+                ravana_watch::guards::guard_batch(&super::pending::guarded(&lists));
+            });
         });
+        if flying && stale_under_flights(&lists) {
+            super::flights::drain();
+            costs::timed(Part::WatchAsk, || {
+                ravana_watch::ask::submission(&super::pending::asked(&lists));
+            });
+        }
         let mut handed = Vec::new();
         let (refreshed, copied) = super::pending::prepare_handing(&lists, &mut handed);
         let brought = refreshed + copied;
@@ -219,15 +226,18 @@ impl Run {
         }
     }
 
-    /// The title memory its lists read or write at submission and on the
-    /// card: what their steps bring up, copy, fill or expand, and what
-    /// their shaders are declared to write.
+    /// The title memory its lists read or write at submission, or whose
+    /// bytes their shaders' writes are compared with, spec 03 3.9 point 2:
+    /// what their steps copy, fill or expand, and what their shaders are
+    /// declared to write. Refreshes are left out: they leave alone what
+    /// flights may write (spec 01 3.9 step 3), and are looked at after the
+    /// submission's question to the write log instead.
     fn reach(&self) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
         for side in &self.sides {
             for step in side.host.steps() {
                 match step {
-                    Step::Refresh { from, to, .. } => out.push((*from, *to)),
+                    Step::Refresh { .. } => {}
                     Step::Copy { to, from, length } => {
                         out.push((*to, to + length));
                         out.push((*from, from + length));
@@ -247,6 +257,24 @@ impl Run {
         }
         out
     }
+}
+
+/// Whether a refresh of `lists` would leave stale bytes for their shaders,
+/// spec 03 3.9 point 3 at stage 1: it reaches a range of a copy that the
+/// shaders of a flight may write, which the refresh leaves alone, and the
+/// title wrote there since the copy took it.
+fn stale_under_flights(lists: &[&HostList]) -> bool {
+    let reading = ravana_watch::reading();
+    lists.iter().flat_map(|list| list.steps()).any(|step| {
+        let Step::Refresh { copy, from, to } = step else {
+            return false;
+        };
+        let start = copy.range().0;
+        copy.pending().iter().any(|&(low, high)| {
+            let (low, high) = ((start + low).max(*from), (start + high).min(*to));
+            low < high && copy.written_since_taken(&reading, low, high)
+        })
+    })
 }
 
 /// The title memory the shaders of `list` are declared to write.

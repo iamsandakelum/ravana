@@ -1180,3 +1180,43 @@ fn flights_land_what_their_lists_wrote() {
     super::levels::release(views);
     drop(memory);
 }
+
+/// On the card, spec 01 case 19 with values of our own: a range stays
+/// pending until every submission that declared it is done with it. Range
+/// a declared three times by submission 3 and b by 3, then a by 4: done
+/// with a and b frees b alone; a declared by 5, done frees nothing, done
+/// again frees a. A refresh meanwhile leaves the pending range alone and
+/// brings up only the gaps beside it.
+#[test]
+fn ranges_stay_pending_while_declared() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let title = vec![4_u8; 64 << 10];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0046_usize;
+    register(start, 64 << 10, object);
+    let copy = crate::memory::table::find(host, start, 64 << 10).unwrap();
+    let (a, b) = ((1_000, 1_500), (3_000, 4_000));
+    for _ in 0..3 {
+        copy.declare(a, 3);
+    }
+    copy.declare(b, 3);
+    copy.declare(a, 4);
+    assert_eq!(copy.refresh(start, 8_000), 6_500);
+    copy.done(&[a, b]);
+    assert_eq!(copy.pending(), [a]);
+    copy.declare(a, 5);
+    copy.done(&[a]);
+    assert_eq!(copy.pending(), [a]);
+    copy.done(&[a]);
+    assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
+    assert_eq!(copy.refresh(start, 8_000), 8_000);
+    drop(copy);
+    unregister(start, object);
+    drop(title);
+}
