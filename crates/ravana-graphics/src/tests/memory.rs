@@ -1213,6 +1213,83 @@ fn landings_in_flight_leave_the_copy_alone() {
     drop(memory);
 }
 
+/// On the card, spec 01 3.14 with values of our own: game bytes written
+/// into a range a flight may be writing go into the PC side and are
+/// marked for the card side, a dword run taken from the budget, while
+/// those outside it are left to the refresh; the page merged whole is
+/// noted taken, so the range is no longer stale. With no runs left in the
+/// budget the merge asks for the wait and merges nothing, and a copy with
+/// no card side always asks for it.
+#[test]
+fn game_bytes_merge_under_flights_writes() {
+    use crate::memory::copy::Unmerged;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 128 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1C_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0077_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if copy.card().is_some() {
+        assert!(ravana_sys::safe::write(memory, &vec![3; size]));
+        let range = [(memory, memory + size)];
+        ravana_watch::ask::submission(&range);
+        assert_eq!(copy.refresh(base, length), length);
+        ravana_watch::ask::end_standing();
+        let _ = copy.take_changes();
+        copy.declare((65_536, 131_072), u64::MAX - 7);
+        assert!(ravana_sys::safe::write(memory + 70_000, &[5; 16]));
+        assert!(ravana_sys::safe::write(memory + 10_000, &[6; 4]));
+        ravana_watch::ask::submission(&range);
+        let mut budget = 4096;
+        assert_eq!(
+            copy.merge_under_writes(base, base + length, &mut budget),
+            None
+        );
+        assert_eq!(budget, 4095);
+        assert_eq!(copy.held(70_000, 70_016), [5; 16]);
+        assert_eq!(copy.held(10_000, 10_004), [3; 4]);
+        assert_eq!(copy.take_changes(), [(70_000, 70_016)]);
+        let reading = ravana_watch::reading();
+        let stale = copy.written_since_taken(&reading, base + 65_536, base + length);
+        drop(reading);
+        assert!(!stale, "the merged page is still stale");
+        ravana_watch::ask::end_standing();
+        assert!(ravana_sys::safe::write(memory + 80_000, &[7; 4]));
+        ravana_watch::ask::submission(&range);
+        let mut spent = 0;
+        let refused = copy.merge_under_writes(base, base + length, &mut spent);
+        ravana_watch::ask::end_standing();
+        assert_eq!(refused, Some(Unmerged::Budget));
+        assert_eq!(copy.held(80_000, 80_004), [3; 4]);
+        assert_eq!(copy.take_changes(), []);
+        copy.done(&[(65_536, 131_072)]);
+        if let Some(exact) = crate::memory::exact::get_or_make(host, base + 200, 64) {
+            exact.declare((0, 64), u64::MAX - 7);
+            let refused = exact.merge_under_writes(base + 200, base + 264, &mut budget);
+            exact.done(&[(0, 64)]);
+            assert_eq!(refused, Some(Unmerged::OneSided));
+        }
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
 /// On the card, spec 03 3.9 and 3.10 with flights on: a submission whose
 /// list writes into an exact copy goes to the card without a wait, a
 /// fence a queue signals after it goes behind it, and once the line has

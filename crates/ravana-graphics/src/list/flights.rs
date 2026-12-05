@@ -22,8 +22,10 @@ use ravana_core::switches::Number;
 
 use crate::host::Host;
 
-/// The stage of flights: `RAVANA_LATE_WAIT`, 1 for flights the relay
-/// lands; 0, the default while they settle, waits for each submission.
+/// The stage of flights, spec 03 3.9: `RAVANA_LATE_WAIT`, 1 for flights
+/// the relay lands, 2 for flights with the game's bytes merged under their
+/// writes rather than waited for; 0, the default while they settle, or any
+/// other value waits for each submission.
 static LATE_WAIT: Number = Number::new("RAVANA_LATE_WAIT");
 
 /// The most PC lists in the air before a submission sent waits for some
@@ -33,8 +35,8 @@ static MOST_LISTS: Number = Number::new("RAVANA_LATE_WAIT_LISTS");
 
 #[cfg(test)]
 thread_local! {
-    /// A test's word, for its own thread alone, on whether submissions
-    /// fly: 0 as the switch says, 1 no, 2 yes.
+    /// A test's word, for its own thread alone, on the stage of flights:
+    /// 0 as the switch says, else one more than the stage.
     static FORCED: Cell<u8> = const { Cell::new(0) };
 
     /// A test's most PC lists in the air, for its own thread alone; 0 as
@@ -167,24 +169,36 @@ fn line() -> MutexGuard<'static, Line> {
 /// Whether submissions fly; always on the relay's thread, which only
 /// lands flights.
 pub fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if RELAY.get() {
-        return true;
-    }
-    #[cfg(test)]
-    match FORCED.get() {
-        1 => return false,
-        2 => return true,
-        _ => {}
-    }
-    *ON.get_or_init(|| LATE_WAIT.or(0) > 0)
+    RELAY.get() || stage() > 0
 }
 
-/// Has the submissions of the calling test's thread fly or not, whatever
-/// the switch says; other threads' go as it says.
+/// The stage of flights, spec 03 3.9, read once: 0 none, 1 flights, 2
+/// flights with the game's bytes merged under their writes.
+pub fn stage() -> u8 {
+    static STAGE: OnceLock<u8> = OnceLock::new();
+    #[cfg(test)]
+    if let Some(forced) = FORCED.get().checked_sub(1) {
+        return forced;
+    }
+    *STAGE.get_or_init(|| match LATE_WAIT.or(0) {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    })
+}
+
+/// Has the submissions of the calling test's thread fly at stage 1 or
+/// not, whatever the switch says; other threads' go as it says.
 #[cfg(test)]
 pub fn force(flying: bool) {
-    FORCED.set(if flying { 2 } else { 1 });
+    force_stage(u8::from(flying));
+}
+
+/// Has the submissions of the calling test's thread fly at `stage`,
+/// whatever the switch says.
+#[cfg(test)]
+pub fn force_stage(stage: u8) {
+    FORCED.set(stage + 1);
 }
 
 /// Has the submissions of the calling test's thread wait for landings
@@ -497,7 +511,15 @@ fn speak(frames: u64, _long: bool) {
         })
         .collect::<Vec<String>>()
         .join(", ");
-    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), reasons, "flights per frame");
+    let [pages, runs, bytes, unwatched, silent, alone, over] = crate::memory::copy::under_tally();
+    let refused = format!(
+        "not watched {}, log silent {}, no card side {}, budget {}",
+        per(unwatched),
+        per(silent),
+        per(alone),
+        per(over)
+    );
+    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), reasons, under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
 }
 
 /// `count` a frame of `frames` frames.

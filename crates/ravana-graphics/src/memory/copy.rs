@@ -89,6 +89,49 @@ pub fn taken_tally() -> [u64; 4] {
         .map(|count| count.swap(0, Ordering::Relaxed))
 }
 
+/// A span of title memory read for a merge under flights' writes: where it
+/// starts, its bytes, and the runs of them the PC side holds otherwise.
+type Differing = (u64, Vec<u8>, Vec<(usize, usize)>);
+
+/// Why the game's bytes could not be merged under flights' writes, spec
+/// 01 3.14, so the submission waits for the flights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmerged {
+    /// The memory is not watched.
+    NotWatched,
+    /// The write log cannot say what was written.
+    Silent,
+    /// The copy has no card side whose PC side would take the bytes.
+    OneSided,
+    /// More changed runs than a submission sends up.
+    Budget,
+}
+
+impl Unmerged {
+    /// Its place among the counts after pages, runs and bytes.
+    const fn slot(self) -> usize {
+        match self {
+            Self::NotWatched => 3,
+            Self::Silent => 4,
+            Self::OneSided => 5,
+            Self::Budget => 6,
+        }
+    }
+}
+
+/// Since the last counts line, of the merges under flights' writes: pages
+/// merged, changed runs and their bytes, then merges refused by why.
+static UNDER: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// What the merges under flights' writes counted since the last call, the
+/// counts starting again: pages, runs and bytes merged, then refusals for
+/// memory not watched, a silent log, no card side and the budget.
+pub fn under_tally() -> [u64; 7] {
+    UNDER
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
 thread_local! {
     /// Title memory read by the takes that compare, a piece at a time.
     static PIECE_READ: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -258,21 +301,19 @@ pub struct Run {
 }
 
 impl Notes {
-    /// The runs of `[from, to)` that are stale against the write log's
-    /// page stamps `written` (page, stamp) and its answer `now`, for a copy
-    /// starting at `start`: a page is stale when it was never taken or
-    /// written since; stale pages wholly inside the range are noted taken
-    /// at `now`, and with light refresh the whole-range notes become the
-    /// range. Runs join consecutive stale pages of the same knowledge,
-    /// cut to the range.
-    pub fn stale(
-        &mut self,
+    /// The pages of `[from, to)` stale against the write log's page stamps
+    /// `written` (page, stamp), for a copy starting at `start`, in page
+    /// order with the stamp each was taken at, 0 for never: a page is stale
+    /// when it was never taken or written since; with light refresh, a
+    /// whole-range note holding the range counts as its taking. Nothing is
+    /// noted.
+    pub fn stale_pages(
+        &self,
         start: u64,
         (from, to): (u64, u64),
         written: &[(u64, u64)],
-        now: u64,
         light: bool,
-    ) -> Vec<Run> {
+    ) -> Vec<(u64, u64)> {
         let ranged = if light {
             [self.last, self.longest]
                 .iter()
@@ -284,8 +325,7 @@ impl Notes {
             0
         };
         let base = start / PAGE;
-        let mut runs: Vec<Run> = Vec::new();
-        self.again.clear();
+        let mut out = Vec::new();
         let mut written = written.iter().peekable();
         for page in from / PAGE..=(to - 1) / PAGE {
             while written.next_if(|&&(found, _)| found < page).is_some() {}
@@ -294,23 +334,52 @@ impl Notes {
                 .filter(|&&&(found, _)| found == page)
                 .map_or(0, |&&(_, stamp)| stamp);
             let index = usize::try_from(page - base).unwrap_or(usize::MAX);
-            let note = self.taken.get(index).copied().unwrap_or(0);
-            let taken = note.max(ranged);
-            if taken != 0 && stamp <= taken {
-                continue;
+            let taken = self.taken.get(index).copied().unwrap_or(0).max(ranged);
+            if taken == 0 || stamp > taken {
+                out.push((page, taken));
             }
-            let (low, high) = (page * PAGE, (page + 1) * PAGE);
-            if from <= low
-                && high <= to
+        }
+        out
+    }
+
+    /// Notes each of `pages` that lies wholly inside `[from, to)` taken at
+    /// `now`, for a copy starting at `start`.
+    pub fn note_taken(&mut self, start: u64, (from, to): (u64, u64), pages: &[u64], now: u64) {
+        let base = start / PAGE;
+        for &page in pages {
+            let index = usize::try_from(page - base).unwrap_or(usize::MAX);
+            if from <= page * PAGE
+                && (page + 1) * PAGE <= to
                 && let Some(slot) = self.taken.get_mut(index)
             {
                 *slot = now;
             }
+        }
+    }
+
+    /// The runs of `[from, to)` that are stale against the write log's
+    /// page stamps `written` (page, stamp) and its answer `now`, for a copy
+    /// starting at `start`, as [`Notes::stale_pages`] finds them; stale
+    /// pages wholly inside the range are noted taken at `now`, and with
+    /// light refresh the whole-range notes become the range. Runs join
+    /// consecutive stale pages of the same knowledge, cut to the range.
+    pub fn stale(
+        &mut self,
+        start: u64,
+        (from, to): (u64, u64),
+        written: &[(u64, u64)],
+        now: u64,
+        light: bool,
+    ) -> Vec<Run> {
+        let stale = self.stale_pages(start, (from, to), written, light);
+        let mut runs: Vec<Run> = Vec::new();
+        self.again.clear();
+        for &(page, taken) in &stale {
             let known = taken != 0;
             if known {
                 self.again.push((page, taken));
             }
-            let (low, high) = (low.max(from), high.min(to));
+            let (low, high) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
             match runs.last_mut() {
                 Some(run) if run.to == low && run.known == known => run.to = high,
                 _ => runs.push(Run {
@@ -320,6 +389,8 @@ impl Notes {
                 }),
             }
         }
+        let pages: Vec<u64> = stale.iter().map(|&(page, _)| page).collect();
+        self.note_taken(start, (from, to), &pages, now);
         if light {
             let note = WholeNote {
                 from,
@@ -628,6 +699,193 @@ impl Copy {
                 by: submission,
             }),
         }
+    }
+
+    /// Whether shaders of submissions not done yet may write any of title
+    /// memory `[from, to)`.
+    pub fn pending_overlaps(&self, from: u64, to: u64) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|writes| self.start + writes.range.0 < to && from < self.start + writes.range.1)
+    }
+
+    /// Merges the game's bytes written since the copy took them into the
+    /// ranges of title memory `[from, to)` that shaders of flights may be
+    /// writing, spec 01 3.14, rather than waiting for the flights: each
+    /// such range is asked of the write log, and on each of its stale pages,
+    /// the parts written since their taking where the copy held the page,
+    /// the dwords title memory holds otherwise go into the PC side and to
+    /// the card side, marked first as a refresh does; a page at a time
+    /// while `budget` changed runs are left, the pages merged that lie
+    /// wholly inside a range noted taken. What keeps the submission waiting
+    /// for the flights, if anything, counted.
+    pub fn merge_under_writes(&self, from: u64, to: u64, budget: &mut usize) -> Option<Unmerged> {
+        let from = from.max(self.start);
+        let to = to.min(self.start + self.length);
+        if from >= to {
+            return None;
+        }
+        let busy: Vec<(u64, u64)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|writes| {
+                (
+                    (self.start + writes.range.0).max(from),
+                    (self.start + writes.range.1).min(to),
+                )
+            })
+            .filter(|&(low, high)| low < high)
+            .collect();
+        if busy.is_empty() {
+            return None;
+        }
+        let why = match &self.card {
+            _ if self.unwatched.load(Ordering::Relaxed) => Some(Unmerged::NotWatched),
+            Some(card) if self.buffer.cpu != 0 => {
+                self.merge_ranges(card, &super::pieces::join_ranges(&busy), budget)
+            }
+            _ => Some(Unmerged::OneSided),
+        };
+        if let Some(why) = why {
+            UNDER[why.slot()].fetch_add(1, Ordering::Relaxed);
+        }
+        why
+    }
+
+    /// Merges the game's bytes into `ranges` of title memory, sorted and
+    /// joined, for [`Copy::merge_under_writes`], with `card` its card
+    /// side: what stopped it, if anything.
+    fn merge_ranges(
+        &self,
+        card: &CardSide,
+        ranges: &[(u64, u64)],
+        budget: &mut usize,
+    ) -> Option<Unmerged> {
+        let mut marked = false;
+        let mut stopped = None;
+        for &(low, high) in ranges {
+            let mut written = Vec::new();
+            let (Ok(first), Ok(last)) = (usize::try_from(low), usize::try_from(high)) else {
+                continue;
+            };
+            let Some(now) = ravana_watch::ask::query(first, last, true, &mut written) else {
+                stopped = Some(Unmerged::Silent);
+                break;
+            };
+            let stale = self
+                .notes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stale_pages(self.start, (low, high), &written, LIGHT_REFRESH.on());
+            if stale.is_empty() {
+                continue;
+            }
+            let masks: Vec<u16> = {
+                let reading = ravana_watch::reading();
+                stale
+                    .iter()
+                    .map(|&(page, taken)| {
+                        if taken == 0 {
+                            u16::MAX
+                        } else {
+                            reading.parts_after(page, taken)
+                        }
+                    })
+                    .collect()
+            };
+            let mut merged = Vec::with_capacity(stale.len());
+            for (&(page, _), &mask) in stale.iter().zip(&masks) {
+                let Some(changed) = self.merge_page(card, page, mask, (low, high), budget) else {
+                    stopped = Some(Unmerged::Budget);
+                    break;
+                };
+                marked |= changed;
+                merged.push(page);
+            }
+            self.notes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .note_taken(self.start, (low, high), &merged, now);
+            if stopped.is_some() {
+                break;
+            }
+        }
+        if marked && !self.touched.swap(true, Ordering::AcqRel) {
+            super::card::touch(self.myself.clone());
+        }
+        stopped
+    }
+
+    /// Merges into the PC side, and marks for `card`, the dwords title
+    /// memory holds otherwise within the 4 KiB parts `mask` gives of the
+    /// 64 KiB page `page`, cut to title memory `[low, high)`: whether any
+    /// changed; none, nothing merged, when they make more runs than
+    /// `budget` has left, which they are taken from otherwise.
+    fn merge_page(
+        &self,
+        card: &CardSide,
+        page: u64,
+        mask: u16,
+        (low, high): (u64, u64),
+        budget: &mut usize,
+    ) -> Option<bool> {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for part in (0..PARTS).filter(|part| mask & (1 << part) != 0) {
+            let at = page * PAGE + part * PART;
+            let (from, to) = (at.max(low), (at + PART).min(high));
+            if from >= to {
+                continue;
+            }
+            match spans.last_mut() {
+                Some(last) if last.1 == from => last.1 = to,
+                _ => spans.push((from, to)),
+            }
+        }
+        let mut found: Vec<Differing> = Vec::new();
+        let mut count = 0;
+        for (from, to) in spans {
+            let (Ok(offset), Ok(bytes), Ok(source)) = (
+                usize::try_from(from - self.start),
+                usize::try_from(to - from),
+                usize::try_from(from),
+            ) else {
+                continue;
+            };
+            let mut title = vec![0_u8; bytes];
+            read_title(source, &mut title);
+            let place = std::ptr::with_exposed_provenance::<u8>(self.buffer.cpu + offset);
+            let held = unsafe { std::slice::from_raw_parts(place, bytes) };
+            let mut runs = Vec::new();
+            changed_dwords(from, &title, held, &mut runs);
+            count += runs.len();
+            if !runs.is_empty() {
+                found.push((from, title, runs));
+            }
+        }
+        if count > *budget {
+            return None;
+        }
+        *budget -= count;
+        UNDER[0].fetch_add(1, Ordering::Relaxed);
+        for (from, title, runs) in &found {
+            let offset = from - self.start;
+            let Ok(place) = usize::try_from(offset) else {
+                continue;
+            };
+            let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + place);
+            let held = unsafe { std::slice::from_raw_parts_mut(at, title.len()) };
+            for &(start, end) in runs {
+                card.changed(offset + start as u64, offset + end as u64);
+                held[start..end].copy_from_slice(&title[start..end]);
+                UNDER[2].fetch_add((end - start) as u64, Ordering::Relaxed);
+            }
+            UNDER[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        }
+        Some(!found.is_empty())
     }
 
     /// The offset ranges pending.

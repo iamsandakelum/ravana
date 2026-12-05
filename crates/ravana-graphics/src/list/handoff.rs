@@ -126,7 +126,7 @@ impl Run {
                 ravana_watch::guards::guard_batch(&super::pending::guarded(&lists));
             });
         });
-        if flying && super::flights::settle(Why::Stale, || stale_under_flights(&lists)) {
+        if flying && under_flights(&lists) {
             costs::timed(Part::WatchAsk, || {
                 ravana_watch::ask::submission(&super::pending::asked(&lists));
             });
@@ -245,6 +245,44 @@ fn sweep(host: &Host, flying: bool) {
     if !flying || super::flights::idle() {
         costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
     }
+}
+
+/// The most changed runs a submission merges under flights' writes, spec
+/// 03 3.9's budget, as each goes to the card side as a copy of its own.
+const UNDER_BUDGET: usize = 4096;
+
+/// Spec 03 3.9 point 3, for the refreshes of `lists` reaching what flights
+/// may write: at stage 1, while one would leave stale bytes under a
+/// flight's writes, the line waited for until the flights writing them
+/// have landed; at stage 2 the game's bytes merged under the writes
+/// instead, spec 01 3.14, over one span a copy with a budget of changed
+/// runs for the submission, and the line waited for only where that
+/// cannot be done, until no flight in the air may write those spans.
+/// Whether it waited, as what landed meanwhile is title memory written.
+fn under_flights(lists: &[&HostList]) -> bool {
+    if super::flights::stage() < 2 {
+        return super::flights::settle(Why::Stale, || stale_under_flights(lists));
+    }
+    let mut spans = super::pending::Pending::default();
+    for step in lists.iter().flat_map(|list| list.steps()) {
+        if let Step::Refresh { copy, from, to } = step
+            && copy.pending_overlaps(*from, *to)
+        {
+            spans.join(copy, *from, *to);
+        }
+    }
+    let mut budget = UNDER_BUDGET;
+    let waiting: Vec<_> = spans
+        .spans()
+        .iter()
+        .filter(|(copy, from, to)| copy.merge_under_writes(*from, *to, &mut budget).is_some())
+        .collect();
+    !waiting.is_empty()
+        && super::flights::settle(Why::Stale, || {
+            waiting
+                .iter()
+                .any(|(copy, from, to)| copy.pending_overlaps(*from, *to))
+        })
 }
 
 /// Whether a refresh of `lists` would leave stale bytes for their shaders,
