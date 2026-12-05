@@ -11,8 +11,8 @@ use windows::core::Interface;
 use std::time::Duration;
 
 use super::{
-    Budget, admission, caught_up, forget_heap, frame_bytes, frame_cap, hold_back, nulled,
-    slot_made, span_left, state_of, table_slot,
+    Budget, caught_up, forget_heap, frame_bytes, frame_cap, hold_back, nulled, refused, slot_made,
+    span_left, state_of, table_slot,
 };
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
@@ -172,26 +172,21 @@ fn heaps_let_go_forget_their_slots() {
     drop(memory);
 }
 
-/// Spec 06 3.20 with no room, as the reference's pass decides: slots are
-/// held back 4,000 frames over the milliseconds since the last pass, from
-/// 16 to 256; with room on the card a slot is made on the card; without
-/// it a slot whose texture has its copy is refreshed there while copies
-/// are refreshed when full, the others made in the PC's memory while it
-/// has room and held back while it has none.
+/// Spec 06 3.20 with no room: slots are held back 4,000 frames over the
+/// milliseconds since the last pass, from 16 to 256; with room nothing is
+/// refused, and without it only a slot whose texture has its copy is
+/// refreshed, while copies are refreshed when full.
 #[test]
 fn holds_slots_back_without_room() {
     assert_eq!(hold_back(0), 256);
     assert_eq!(hold_back(16), 250);
     assert_eq!(hold_back(100), 40);
     assert_eq!(hold_back(1_000), 16);
-    assert_eq!(admission((true, false), false, true), Some(false));
-    assert_eq!(admission((true, false), true, false), Some(false));
-    assert_eq!(admission((false, false), true, true), Some(false));
-    assert_eq!(admission((false, true), true, true), Some(false));
-    assert_eq!(admission((false, true), false, true), Some(true));
-    assert_eq!(admission((false, true), true, false), Some(true));
-    assert_eq!(admission((false, false), true, false), None);
-    assert_eq!(admission((false, false), false, true), None);
+    assert!(!refused(true, false, true));
+    assert!(!refused(true, true, false));
+    assert!(!refused(false, true, true));
+    assert!(refused(false, true, false));
+    assert!(refused(false, false, true));
 }
 
 /// A heap's state notes which slots may hold a footprint: none at first,

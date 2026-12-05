@@ -6,10 +6,9 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    ID3D12Resource,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -371,8 +370,8 @@ fn narrow_rows_are_staged() {
     drop(title);
 }
 
-/// Records on `list` a read-back of the first 64 by 16 texels of the
-/// first level of `copy` into `back`, the copy wanted in copy-source.
+/// Records on `list` a read-back of the first level, 64 by 16 texels, of
+/// `copy` into `back`, the copy wanted in copy-source.
 fn copy_out(list: &mut HostList, copy: &Arc<PcTexture>, back: &ID3D12Resource) {
     list.want(copy, 0x800);
     let target = D3D12_TEXTURE_COPY_LOCATION {
@@ -398,23 +397,9 @@ fn copy_out(list: &mut HostList, copy: &Arc<PcTexture>, back: &ID3D12Resource) {
             SubresourceIndex: 0,
         },
     };
-    let corner = D3D12_BOX {
-        left: 0,
-        top: 0,
-        front: 0,
-        right: 64,
-        bottom: 16,
-        back: 1,
-    };
     unsafe {
-        list.list().CopyTextureRegion(
-            &raw const target,
-            0,
-            0,
-            0,
-            &raw const source,
-            Some(&raw const corner),
-        );
+        list.list()
+            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
     }
     drop(ManuallyDrop::into_inner(target.pResource));
     drop(ManuallyDrop::into_inner(source.pResource));
@@ -693,11 +678,10 @@ fn first_uploads_go_ahead_of_the_lists() {
 }
 
 /// On the card, spec 07 3.4 step 9 and 3.14 step 7: a copy made while this
-/// thread asks for the PC's memory, of a texture past half a block, which
-/// no free space of the card's blocks takes first, lies there, in a
-/// custom heap of the PC's memory, takes its upload and reads back as the
-/// rows its title memory was tiled from; let go on the way back to the
-/// card, it is made on the card at its next use.
+/// thread asks for the PC's memory lies there, in a custom heap of the
+/// PC's pool, takes its upload and reads back as the rows its title memory
+/// was tiled from; let go on the way back to the card, it is made on the
+/// card at its next use.
 #[test]
 fn copies_in_pc_memory_go_back_to_the_card() {
     use crate::resource::copies::{back_to_card, in_pc_mode};
@@ -713,8 +697,8 @@ fn copies_in_pc_memory_go_back_to_the_card() {
     };
     let description = ResourceDescription {
         dimension: 3,
-        width: 4096,
-        height: 2064,
+        width: 64,
+        height: 16,
         depth_or_array: 1,
         mips: 1,
         format: 28,
@@ -731,24 +715,11 @@ fn copies_in_pc_memory_go_back_to_the_card() {
         .expose_provenance()
         .next_multiple_of(64 << 10);
     let skip = base - title.as_ptr().expose_provenance();
-    let pitch = 4096 * 4;
-    let whole = pattern(4096, 2064, 7);
+    let rows = pattern(64, 16, 7);
     layer
         .layout
-        .tile(
-            &mut title[skip + start..],
-            0,
-            0,
-            &whole,
-            pitch,
-            pitch * 2064,
-        )
+        .tile(&mut title[skip + start..], 0, 0, &rows, 256, 256 * 16)
         .unwrap();
-    let rows: Vec<u8> = whole
-        .chunks(pitch)
-        .take(16)
-        .flat_map(|row| row[..256].iter().copied())
-        .collect();
     let mut out = std::ptr::null_mut();
     let made = unsafe {
         create_at(
@@ -824,14 +795,14 @@ fn placed_square(flags: u32) -> (Vec<u8>, *mut c_void) {
     (title, out)
 }
 
-/// On the card, as the reference makes copies whatever the room: while
-/// the room's accounts leave none on the card or in the PC's memory, a
-/// game-filled texture's copy is made on the card all the same, counted
-/// as made past the line, and a render target's too; a buffer object's
-/// copy waits, and is made at its next asking once the figures leave
-/// room again.
+/// On the card, spec 07 3.13: while the room's accounts leave no room on
+/// the card or in the PC's memory, a game-filled texture's copy waits,
+/// counted, and is not refused; a render target's copy is made on the
+/// card whatever the room; a buffer object's copy waits too. Once the
+/// figures leave room again, the texture's copy and the buffer object's
+/// are made at their next asking.
 #[test]
-fn texture_copies_are_made_without_room() {
+fn copies_wait_for_room() {
     use crate::memory::table::{find, register, unregister};
     use crate::resource::copies::totals;
     use crate::resource::room::{has_room, pc_has_room, read};
@@ -851,15 +822,15 @@ fn texture_copies_are_made_without_room() {
     let full = (100_u64 << 30, 1_u64 << 30);
     read(full, full, false);
     assert!(!has_room() && !pc_has_room());
-    let over = totals().over_line;
-    let (copy, _) = unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.unwrap();
-    assert!(!copy.in_pc());
-    assert_eq!(totals().over_line, over + 1);
+    let waited = totals().waiting;
+    assert!(unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.is_none());
+    assert_eq!(totals().waiting, waited + 1);
     let (target_copy, _) = unsafe { copy_of(target.expose_provenance(), Ask::Make) }.unwrap();
     assert!(!target_copy.in_pc());
     assert!(find(host, start, 64).is_none());
     read((0, 0), (0, 0), false);
     assert!(has_room());
+    let (copy, _) = unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.unwrap();
     assert!(find(host, start, 64).is_some());
     drop((copy, target_copy));
     unregister(start, object);
@@ -870,18 +841,19 @@ fn texture_copies_are_made_without_room() {
     drop((filled_memory, target_memory, memory));
 }
 
-/// The PC short of memory refuses no copy, as the reference's room in the
-/// PC's memory asks only its line: with the PC's memory under its line
-/// and the PC short, the PC's memory has room and takes a copy, and past
-/// its line it refuses as before; the pool of upload buffers, trimmed to
-/// nothing, gives back the bytes it kept.
+/// The PC short of memory takes no copies into its memory: with the PC's
+/// memory under its line it has room only while the PC is not short, and
+/// past its line it refuses as before; the pool of upload buffers, trimmed
+/// to nothing, gives back the bytes it kept.
 #[test]
-fn short_memory_refuses_no_copy() {
+fn short_memory_takes_no_copy_into_the_pc() {
     use crate::resource::room::{pc_has_room, read, take_pc};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     read((0, 0), (1 << 30, 4 << 30), true);
+    assert!(!pc_has_room());
+    read((0, 0), (1 << 30, 4 << 30), false);
     assert!(pc_has_room());
     assert!(take_pc(64 << 10));
     read((0, 0), (4 << 30, 4 << 30), false);
