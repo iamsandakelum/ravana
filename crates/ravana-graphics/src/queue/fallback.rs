@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use ravana_core::switches::{Flag, Rule};
 
 use super::Queue;
+use super::pages::Mapping;
 use crate::fence;
 use crate::list::handoff::Run;
 use crate::list::wait::ValueWait;
@@ -107,6 +108,8 @@ pub enum Held {
         /// The value.
         value: u64,
     },
+    /// Page mappings to make.
+    Map(Mapping),
 }
 
 impl Held {
@@ -116,7 +119,7 @@ impl Held {
         match self {
             Self::Wait { fence, value, .. } => forced || fence.value() >= *value,
             Self::Memory(wait, _) => forced || wait.met(),
-            Self::Signal { .. } | Self::Run(_) => true,
+            Self::Signal { .. } | Self::Run(_) | Self::Map(_) => true,
         }
     }
 
@@ -124,7 +127,7 @@ impl Held {
     fn held_since(&self) -> Option<Instant> {
         match self {
             Self::Wait { since, .. } | Self::Memory(_, since) => Some(*since),
-            Self::Signal { .. } | Self::Run(_) => None,
+            Self::Signal { .. } | Self::Run(_) | Self::Map(_) => None,
         }
     }
 
@@ -133,12 +136,12 @@ impl Held {
     fn holds_from(&mut self, now: Instant) {
         match self {
             Self::Wait { since, .. } | Self::Memory(_, since) => *since = now,
-            Self::Signal { .. } | Self::Run(_) => {}
+            Self::Signal { .. } | Self::Run(_) | Self::Map(_) => {}
         }
     }
 
     /// Does the item: a wait nothing more, a signal sets its fence, a run
-    /// runs its lists at once and waits for them.
+    /// runs its lists at once and waits for them, page mappings are made.
     fn finish(self) {
         match self {
             Self::Signal { fence, value } => unsafe { fence::set(fence.at(), value) },
@@ -147,6 +150,7 @@ impl Held {
                     run.run(host);
                 }
             }
+            Self::Map(mapping) => mapping.map(),
             Self::Wait { .. } | Self::Memory(..) => {}
         }
     }
@@ -288,7 +292,7 @@ fn forced_past(item: &Held) {
         Held::Memory(..) => {
             tracing::warn!(target: "d3d12", forced, "a queue's wait for a value in memory was passed by force at a present");
         }
-        Held::Run(_) | Held::Signal { .. } => {}
+        Held::Run(_) | Held::Signal { .. } | Held::Map(_) => {}
     }
 }
 

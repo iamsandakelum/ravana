@@ -338,6 +338,26 @@ impl<W: LineWork> SubmitLine<W> {
         self.ask(state);
     }
 
+    /// Puts the job `make` makes of `held` behind `queue`'s work, with no
+    /// mark, when that work is being done or waits in the line; otherwise
+    /// gives `held` back, for the caller to do at once.
+    pub fn put_behind_or_back<T>(
+        &self,
+        queue: usize,
+        held: T,
+        make: impl FnOnce(T) -> W,
+    ) -> Option<T> {
+        let mut state = self.lock();
+        let behind =
+            state.running == Some(queue) || state.entries.iter().any(|entry| entry.queue == queue);
+        if !behind {
+            return Some(held);
+        }
+        state.append(queue, make(held), 0);
+        self.ask(state);
+        None
+    }
+
     /// Wakes the serving thread when the line holds anything.
     pub fn wake(&self) {
         let state = self.lock();

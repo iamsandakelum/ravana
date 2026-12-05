@@ -1,12 +1,12 @@
 //! Spec 08 3.7 and 3.8.4 with the line's own work: queues on the line put
-//! their submissions, signals, waits and presents into it, and its thread
-//! does them. Each test takes the card's turn, as they share the one line,
+//! their submissions, signals, waits, page mappings and presents into it,
+//! and its thread does them. Each test takes the card's turn, as they share the one line,
 //! where a present passes the waits of every queue. Presents go into the
 //! line straight, not through `PresentX`, whose count of the title's
 //! presents would have other tests' uploads staged as for frames.
 
 use std::ffi::c_void;
-use std::sync::PoisonError;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -17,6 +17,7 @@ use windows::core::Interface;
 use super::method;
 use crate::list::methods;
 use crate::object::S_OK;
+use crate::queue::pages::{self, Batch, Mappers, Range};
 use crate::queue::{self, Description, Present, in_layout, jobs, slot};
 
 /// `ExecuteCommandLists`.
@@ -246,6 +247,89 @@ fn signals_and_waits_keep_their_places() {
     assert_eq!(reached(waited), 0);
     assert!(line_empties());
     for object in [first, second, waited, signalled, other] {
+        release(object);
+    }
+}
+
+/// The destinations the line test's mappers were given, in order.
+static MAPPED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The line test's one-copy mapper: notes the destination.
+fn note_one(to: u64, _from: u64, _bytes: u64) -> bool {
+    MAPPED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(to);
+    true
+}
+
+/// The line test's many-copy mapper: notes the destinations.
+fn note_many(copies: &[(u64, u64, u64)]) -> bool {
+    MAPPED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(copies.iter().map(|&(to, _, _)| to));
+    true
+}
+
+/// Whether the line test's mappers were given `destination`.
+fn mapped(destination: u64) -> bool {
+    MAPPED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&destination)
+}
+
+/// Maps the one page of a pool at `destination` for the queue at `queue`,
+/// through the line test's mappers.
+fn map_for(queue: *mut c_void, destination: u64) {
+    let range = Range {
+        kind: 0,
+        start: 0,
+        count: 1,
+    };
+    let batch = Batch {
+        destination,
+        count: 1,
+        ranges: &raw const range,
+    };
+    let mappers = Mappers {
+        one: note_one,
+        many: note_many,
+    };
+    let pool = 0x0003_0000_0000;
+    let result = unsafe { pages::copy_on(queue, Some(&mappers), 1, &raw const batch, pool, 1) };
+    assert_eq!(result, S_OK);
+}
+
+/// Spec 08 3.8.4 with the line, for page mappings: behind a queue's wait
+/// for a fence nothing has reached, which keeps its place, the mappings
+/// given to that queue keep theirs, while another queue's, with nothing
+/// in the line, are made at once; when the other queue signals the fence,
+/// the line's thread makes the held ones.
+#[test]
+fn page_mappings_keep_their_place_in_the_line() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if jobs::line().is_none() {
+        return;
+    }
+    let (first, second) = (lined_queue(2), lined_queue(0));
+    let fence = new_fence();
+    let wait: QueueCall = queue_method(first, slot::WAIT);
+    assert_eq!(unsafe { wait(first, fence, 1) }, S_OK);
+    let (held, other) = (0x000D_0000_0000, 0x000D_0010_0000);
+    map_for(first, held);
+    map_for(second, other);
+    assert!(mapped(other), "the other queue's mappings are made at once");
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!mapped(held), "the mappings stand behind the wait");
+    let signal: QueueCall = queue_method(second, slot::SIGNAL);
+    assert_eq!(unsafe { signal(second, fence, 1) }, S_OK);
+    assert!(soon(|| mapped(held)), "the signal let the line make them");
+    assert!(line_empties());
+    for object in [first, second, fence] {
         release(object);
     }
 }
