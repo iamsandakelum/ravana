@@ -10,7 +10,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HANDLE;
@@ -37,8 +37,9 @@ pub struct Fence {
     value: AtomicU64,
     /// The creation flags.
     flags: u32,
-    /// The events waiting, each with the value it waits for.
-    waiting: Mutex<Vec<(u64, usize)>>,
+    /// The events waiting, each with the value it waits for and when it
+    /// was asked for.
+    waiting: Mutex<Vec<(u64, usize, Instant)>>,
 }
 
 impl Answers for Fence {
@@ -122,9 +123,38 @@ pub unsafe fn set(this: *const c_void, value: u64) {
     unsafe { set_now(this, value) };
 }
 
+/// Since the events' last line: events asked for a value not reached yet,
+/// those set, and the microseconds from the asking to the setting.
+static EVENTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The events' line each meter second, per frame: events the game asked
+/// to be set at a value its fences had not reached, those set, and the
+/// milliseconds from each asking to its setting, the most the game's
+/// threads could have waited on them.
+fn speak_events(frames: u64, _long: bool) {
+    let [asked, set, micros] = EVENTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if asked + set == 0 {
+        return;
+    }
+    let per = |count: u64| format!("{:.1}", per_frame(count, frames));
+    let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
+    tracing::info!(target: "host", asked = per(asked), set = per(set), asked_to_set_ms = millis(micros), "events the game waits on for fence values, a frame");
+}
+
+/// `count` a frame of `frames` frames.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
+fn per_frame(count: u64, frames: u64) -> f64 {
+    count as f64 / frames.max(1) as f64
+}
+
 /// Sets the fence at `this` to `value` now: every event waiting for a value
-/// it reaches is set and forgotten, then everyone waiting on its address is
-/// woken.
+/// it reaches is set and forgotten, the time since it was asked for
+/// counted, then everyone waiting on its address is woken.
 ///
 /// # Safety
 ///
@@ -133,11 +163,14 @@ pub unsafe fn set_now(this: *const c_void, value: u64) {
     let fence = unsafe { state(this) };
     let mut waiting = fence.waiting.lock().unwrap_or_else(PoisonError::into_inner);
     fence.value.store(value, Ordering::Release);
-    waiting.retain(|&(wanted, event)| {
+    waiting.retain(|&(wanted, event, asked)| {
         if wanted > value {
             return true;
         }
         let _ = unsafe { SetEvent(HANDLE(std::ptr::with_exposed_provenance_mut(event))) };
+        let waited = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
+        EVENTS[1].fetch_add(1, Ordering::Relaxed);
+        EVENTS[2].fetch_add(waited, Ordering::Relaxed);
         false
     });
     drop(waiting);
@@ -177,7 +210,10 @@ unsafe extern "system" fn set_event_on_completion(
             return S_OK;
         }
         if !event.is_invalid() {
-            waiting.push((value, event.0.expose_provenance()));
+            static SPEAKING: Once = Once::new();
+            SPEAKING.call_once(|| crate::output::meter::add_speaker(speak_events));
+            waiting.push((value, event.0.expose_provenance(), Instant::now()));
+            EVENTS[0].fetch_add(1, Ordering::Relaxed);
             return S_OK;
         }
     }
