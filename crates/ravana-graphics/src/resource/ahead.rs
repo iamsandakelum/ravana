@@ -16,10 +16,17 @@
 //! own submission waits for one on its way first, a second at most, and no
 //! list stages one on its way. The copy queue's copies leave the texture
 //! in the common state, from which the lists take it.
+//!
+//! An upload ahead that lands with its copy unfilled, its memory not all
+//! there or all zero, keeps its stand-ins and goes again after 4 frames,
+//! then 8, 16 and 32, and then every 64, 64 a frame at most, until its
+//! copy is filled or let go; once 120 frames have passed since it first
+//! landed so, its stand-ins show its copy whatever it holds while it goes
+//! on trying, so a texture whose memory never comes is not grey for good.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
@@ -32,6 +39,7 @@ use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use windows::core::Interface;
 
 use super::copies::{self, PcTexture, Upload};
+use super::formats::ResourceDescription;
 use crate::memory::factory;
 use crate::residency::Event;
 
@@ -39,8 +47,24 @@ use crate::residency::Event;
 /// unless 0.
 static AHEAD: Flag = Flag::new("RAVANA_UPLOAD_AHEAD", Rule::OnUnlessZero);
 
+/// Whether an upload ahead that stages nothing for a copy never filled
+/// records zeros into it, so its copy holds zeros rather than what its
+/// memory held before: `RAVANA_AHEAD_ZEROS`, on unless 0.
+static ZEROS: Flag = Flag::new("RAVANA_AHEAD_ZEROS", Rule::OnUnlessZero);
+
 /// The most bytes of title memory on their way.
 const MOST: u64 = 96 << 20;
+
+/// The frames the stand-ins of an upload ahead that landed with its copy
+/// unfilled wait before they show its copy whatever it holds.
+const KEEP_STANDING: u64 = 120;
+
+/// The longest gap, in frames, between two goes of an upload that landed
+/// with its copy unfilled.
+const MOST_GAP: u64 = 64;
+
+/// The most uploads that landed unfilled one frame sends again.
+const MOST_AGAIN: usize = 64;
 
 /// The most bytes and textures one batch takes.
 const BATCH: (u64, usize) = (16 << 20, 64);
@@ -76,6 +100,42 @@ static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether the line of uploads ahead was given to the meter.
 static SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An upload ahead that landed with its copy unfilled, kept to go again.
+#[derive(Debug)]
+struct Parked {
+    /// The copy, let go of when nothing else holds it.
+    copy: Weak<PcTexture>,
+    /// Where the texture's memory starts.
+    address: u64,
+    /// The title's description of the texture.
+    description: ResourceDescription,
+    /// The frame it first landed unfilled in.
+    first: u64,
+    /// The frame it may go again from.
+    next: u64,
+    /// The goes it had since.
+    tries: u32,
+    /// Whether its stand-ins show its copy whatever it holds.
+    released: bool,
+}
+
+/// The uploads ahead that landed with their copies unfilled.
+static PARKED: Mutex<Vec<Parked>> = Mutex::new(Vec::new());
+
+/// Uploads that landed unfilled, sent again, and whose stand-ins were let
+/// show their copies, since the meter last spoke.
+static PARKING: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Copies whose stand-ins were let show them still unfilled, since the
+/// start.
+static RELEASED_UNFILLED: AtomicU64 = AtomicU64::new(0);
+
+/// The copies whose stand-ins were let show them still unfilled 120
+/// frames after their upload ahead first landed so, since the start.
+pub fn released_unfilled() -> u64 {
+    RELEASED_UNFILLED.load(Ordering::Relaxed)
+}
 
 /// Where `copy` is, the key it is on its way under.
 fn key(copy: &PcTexture) -> usize {
@@ -244,7 +304,13 @@ impl Worker {
             for (upload, _, _) in batch {
                 let staged = copies::staged(host, upload)
                     .map(|staged| (staged, true))
-                    .or_else(|| copies::staged_zeros(host, upload).map(|staged| (staged, false)));
+                    .or_else(|| {
+                        ZEROS
+                            .on()
+                            .then(|| copies::staged_zeros(host, upload))
+                            .flatten()
+                            .map(|staged| (staged, false))
+                    });
                 if let Some((staged, filled)) = staged {
                     let (buffer, held) = copies::record_ahead(&self.list, &upload.copy, staged);
                     recorded.push((Arc::clone(&upload.copy), buffer, held, filled));
@@ -292,14 +358,19 @@ fn next_batch() -> Vec<Job> {
 }
 
 /// The uploads of `batch` have landed: off the way, their bytes given
-/// back, counted, and those waiting for them told.
+/// back, counted, and those waiting for them told; the stand-ins of those
+/// that filled their copies let show them, the others parked to go again.
 fn land(batch: &[Job]) {
     {
         let mut way = ON_WAY.lock().unwrap_or_else(PoisonError::into_inner);
         way.retain(|at| !batch.iter().any(|(upload, _, _)| key(&upload.copy) == *at));
     }
     for (upload, bytes, asked) in batch {
-        crate::descriptor::standin::landed_ahead(&upload.copy);
+        if upload.copy.filled() {
+            crate::descriptor::standin::landed_ahead(&upload.copy);
+        } else {
+            park(upload);
+        }
         let micros = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
         BYTES.fetch_sub(*bytes, Ordering::Relaxed);
         COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -310,16 +381,102 @@ fn land(batch: &[Job]) {
     LANDED.notify_all();
 }
 
+/// The frames before an upload that landed unfilled after `tries` goes
+/// goes again: 4, doubled each go, 64 at most.
+const fn gap(tries: u32) -> u64 {
+    let gap = 4_u64 << if tries < 4 { tries } else { 4 };
+    if gap < MOST_GAP { gap } else { MOST_GAP }
+}
+
+/// Parks `upload`, which landed with its copy unfilled, to go again after
+/// its gap: once for each copy, its goes counted.
+fn park(upload: &Upload) {
+    PARKING[0].fetch_add(1, Ordering::Relaxed);
+    let frame = crate::queue::presents();
+    let at = key(&upload.copy);
+    let mut parked = PARKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = parked
+        .iter_mut()
+        .find(|known| known.copy.as_ptr().addr() == at)
+    {
+        known.tries += 1;
+        known.next = frame + gap(known.tries);
+        return;
+    }
+    parked.push(Parked {
+        copy: Arc::downgrade(&upload.copy),
+        address: upload.address,
+        description: upload.description,
+        first: frame,
+        next: frame + gap(0),
+        tries: 0,
+        released: false,
+    });
+}
+
+/// Sends again, ahead of this frame's passes, the parked uploads whose gap
+/// has passed, 64 at most; lets the stand-ins of those still unfilled 120
+/// frames after they first landed show their copies whatever they hold;
+/// and forgets those filled or let go.
+pub fn retry() {
+    let frame = crate::queue::presents();
+    let listed = std::mem::take(&mut *PARKED.lock().unwrap_or_else(PoisonError::into_inner));
+    if listed.is_empty() {
+        return;
+    }
+    let mut kept = Vec::with_capacity(listed.len());
+    let mut sent = 0;
+    for mut entry in listed {
+        let Some(copy) = entry.copy.upgrade() else {
+            continue;
+        };
+        if copy.filled() {
+            continue;
+        }
+        if !entry.released && frame >= entry.first + KEEP_STANDING {
+            crate::descriptor::standin::landed_ahead(&copy);
+            entry.released = true;
+            PARKING[2].fetch_add(1, Ordering::Relaxed);
+            RELEASED_UNFILLED.fetch_add(1, Ordering::Relaxed);
+        }
+        if sent < MOST_AGAIN && frame >= entry.next && !on_way(&copy) {
+            let upload = Upload {
+                copy: Arc::clone(&copy),
+                address: entry.address,
+                description: entry.description,
+                now: false,
+                kept: false,
+                changed: false,
+            };
+            if take(&upload) {
+                sent += 1;
+                entry.next = frame + gap(entry.tries + 1);
+                PARKING[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        kept.push(entry);
+    }
+    PARKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(kept);
+}
+
 /// Tells what the uploads ahead did in the last second, when they did
 /// anything: uploads landed, their megabytes, the mean and longest
-/// milliseconds from asking to landing, and askings turned down for want
-/// of room.
+/// milliseconds from asking to landing, askings turned down for want of
+/// room, and of those landed unfilled, how many, how many went again and
+/// how many had their stand-ins show their copies, with those parked.
 fn speak(_frames: u64, _long: bool) {
     let [uploads, bytes, micros, longest, turned] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    if uploads + turned == 0 {
+    let [unfilled, again, released] = PARKING
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if uploads + turned + unfilled + again + released == 0 {
         return;
     }
-    tracing::info!(target: "d3d12", uploads, mb = bytes >> 20, mean_ms = micros / uploads.max(1) / 1000, longest_ms = longest / 1000, turned_down = turned, "textures uploaded ahead of the lists in the last second");
+    let parked = PARKED.lock().unwrap_or_else(PoisonError::into_inner).len();
+    tracing::info!(target: "d3d12", uploads, mb = bytes >> 20, mean_ms = micros / uploads.max(1) / 1000, longest_ms = longest / 1000, turned_down = turned, unfilled, again, released, parked, "textures uploaded ahead of the lists in the last second");
 }
