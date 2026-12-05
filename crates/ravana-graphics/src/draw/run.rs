@@ -671,6 +671,9 @@ fn bind_call(
 /// while the builder does not run or the pipeline has no host pipeline.
 fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
     let builds = pipeline.record().builds();
+    if builds {
+        builder::dispatched();
+    }
     if builds && !builder::runs(crate::frames_begun()) {
         dropped(Why::Builder);
         return None;

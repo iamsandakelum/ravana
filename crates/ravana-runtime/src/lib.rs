@@ -26,6 +26,7 @@ mod lock;
 mod notices;
 mod output;
 mod pager;
+mod rays;
 mod stacks;
 mod stubs;
 mod upscaler;
@@ -357,6 +358,7 @@ fn bootstrap() -> Result<u32, String> {
     pager::install(image.base_address(), BUILD.get())?;
     heap::install(image.base_address(), BUILD.get());
     combined::install(image.base_address(), BUILD.get());
+    rays::install(image.base_address(), BUILD.get());
     output::apply(image, console);
     upscaler::apply(image, console);
     changes::write_sites(image);

@@ -7,9 +7,11 @@ use crate::identity;
 
 mod combined;
 mod heap;
+mod settings;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
+pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +140,8 @@ pub struct Hooks {
     pub heap_events: HeapEvents,
     /// The writes into the write-combined heap.
     pub write_combined: WriteCombinedWrites,
+    /// The settings manager and the ray tracing fields of its blocks.
+    pub settings: SettingsManager,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -231,6 +235,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     },
     heap_events: heap::HEAP_EVENTS_1_0_2_1,
     write_combined: combined::WRITE_COMBINED_1_0_2_1,
+    settings: settings::SETTINGS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -382,6 +387,38 @@ mod tests {
         assert_eq!(
             writes.verify(base, |address, _| address != release),
             Some(writes.release.offset)
+        );
+    }
+
+    /// The settings manager's functions lie in the code with starts a jump
+    /// fits in, its gates in the data and its ray tracing fields inside a
+    /// block; its check names a differing function.
+    #[test]
+    fn the_settings_managers_entries_lie_where_they_belong() {
+        let settings = &HOOKS_1_0_2_1.settings;
+        for (_, function) in settings.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+        }
+        let gates = settings.gates;
+        assert!(
+            [gates.probes, gates.probe_word, gates.state]
+                .iter()
+                .all(|&at| at >= DATA_START)
+        );
+        assert!(
+            settings
+                .fields
+                .all()
+                .iter()
+                .all(|&(at, width)| at + width <= super::BLOCK_SIZE)
+        );
+        let base = 0x1_4000_0000;
+        assert_eq!(settings.verify(base, |_, _| true), None);
+        let apply = base + settings.apply.offset;
+        assert_eq!(
+            settings.verify(base, |address, _| address != apply),
+            Some(settings.apply.offset)
         );
     }
 
