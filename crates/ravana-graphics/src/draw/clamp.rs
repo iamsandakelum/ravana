@@ -54,15 +54,19 @@ use crate::pipeline::host_build::HostPipeline;
 /// The clamp's program.
 const SOURCE: &str = include_str!("clamp.hlsl");
 
-/// Dispatches on an AMD card as wide as asked, up to 2^20 groups, unless
-/// `0`.
+/// Dispatches on an AMD or NVIDIA card as wide as asked, up to 2^20
+/// groups, unless `0`.
 static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
 
 /// AMD's PCI vendor id.
 const AMD: u32 = 0x1002;
 
-/// The widest dispatch along X on an AMD card.
-const WIDEST_AMD: u32 = 1 << 20;
+/// NVIDIA's PCI vendor id.
+const NVIDIA: u32 = 0x10DE;
+
+/// The widest dispatch along X on a card whose dispatch counts are 32
+/// bits, as the console's are.
+const WIDEST_WIDE: u32 = 1 << 20;
 
 /// The widest dispatch along X on other cards.
 const WIDEST: u32 = 65_535;
@@ -130,14 +134,18 @@ impl Clamp {
 }
 
 /// The widest dispatch along X the card behind `host` runs: 2^20 groups
-/// on an AMD card unless `RAVANA_INDIRECT_WIDE=0`, else 65,535.
+/// on an AMD or NVIDIA card unless `RAVANA_INDIRECT_WIDE=0`, else 65,535.
+/// The title's tile lists are dispatches of one group a tile along X, past
+/// 65,535 for a class of the picture's 8x4 tiles; the console and both
+/// cards run the count asked, as D3D12 does not look at indirect counts,
+/// where a list cut to 65,535 leaves its last tiles undone.
 pub fn widest(host: &Host) -> u32 {
     let vendor = host
         .adapter()
         .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
         .map_or(0, |description| description.VendorId);
-    if vendor == AMD && WIDE.get() != Some("0") {
-        WIDEST_AMD
+    if matches!(vendor, AMD | NVIDIA) && WIDE.get() != Some("0") {
+        WIDEST_WIDE
     } else {
         WIDEST
     }
