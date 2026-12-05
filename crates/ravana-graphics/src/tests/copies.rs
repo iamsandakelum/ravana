@@ -813,3 +813,32 @@ fn urgent_and_given_up_uploads() {
     assert_eq!(unsafe { release(texture) }, 0);
     drop(memory);
 }
+
+/// On the card, spec 07 3.4: a texture laid out in a pipe or bank mode,
+/// here 64 KiB blocks in the render order with the pipes' XOR, is not
+/// uploaded from title memory, whose bytes there are those of a target
+/// the host renders: its upload is given up and its copy noted uploaded,
+/// so views show it as it was made.
+#[test]
+fn pipe_mode_textures_are_not_uploaded() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = placed_square(0);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, texture.expose_provenance()) });
+    let mut upload = list.uploads()[0].clone();
+    drop(list);
+    upload.description.layout = 0x11b;
+    assert!(formats::layout(&upload.description).is_some_and(|layout| layout.swizzle.xor()));
+    assert!(staged(host, &upload).is_none());
+    assert_eq!(upload.copy.uploaded_in(), 1);
+    drop(upload);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
+    assert_eq!(unsafe { release(texture) }, 0);
+    drop(memory);
+}
