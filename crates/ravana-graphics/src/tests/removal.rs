@@ -62,11 +62,15 @@ fn stopped_lists_are_named() {
     );
 }
 
-/// A list the card stopped in at an indirect execution after a marker of
-/// a numbered operation: the marker is told by the operation's note.
+/// A PC list the card stopped in at an indirect execution after the
+/// second marker of its recording: with the records keeping markers' text,
+/// the marker is told by its operation's note; without it, the markers
+/// before the stopped operation counted name the same note, and a list
+/// whose recording has no such marker, or whose name is not a PC list's,
+/// tells none.
 #[test]
 fn marked_operations_are_told() {
-    let number = trail::keep(Note {
+    let note = || Note {
         what: What::Indirect {
             kind: 2,
             stride: 12,
@@ -74,35 +78,69 @@ fn marked_operations_are_told() {
         },
         pipeline: None,
         record: None,
-    });
-    let history = [0, 6, 15, 5, 15].map(D3D12_AUTO_BREADCRUMB_OP);
+    };
+    let (first, second) = (trail::keep(note()), trail::keep(note()));
+    let list_number = 4_000_000_001_u64;
+    trail::mark_in(list_number, first);
+    trail::mark_in(list_number, second);
+    let history = [0, 6, 15, 5, 15, 0, 6, 15, 5, 15].map(D3D12_AUTO_BREADCRUMB_OP);
     let (list, queue, marker) = (
-        wide("host list 291"),
+        wide(&format!("host list {list_number}")),
         wide("the host queue"),
-        wide(&format!("op {number}")),
+        wide(&format!("op {second}")),
     );
     let mut contexts = [D3D12_DRED_BREADCRUMB_CONTEXT {
-        BreadcrumbIndex: 0,
+        BreadcrumbIndex: 5,
         pContextString: PCWSTR(marker.as_ptr()),
     }];
-    let reached = 3_u32;
-    let stopped = D3D12_AUTO_BREADCRUMB_NODE1 {
+    let reached = 8_u32;
+    let with_text = D3D12_AUTO_BREADCRUMB_NODE1 {
         pCommandListDebugNameW: PCWSTR(list.as_ptr()),
         pCommandQueueDebugNameW: PCWSTR(queue.as_ptr()),
-        BreadcrumbCount: 5,
+        BreadcrumbCount: 10,
         pLastBreadcrumbValue: &raw const reached,
         pCommandHistory: history.as_ptr(),
         BreadcrumbContextsCount: 1,
         pBreadcrumbContexts: contexts.as_mut_ptr(),
         ..Default::default()
     };
+    let told = format!(
+        "op {second}, an indirect execution of dispatches, stride 12, most 37, no host pipeline noted"
+    );
+    let ops =
+        "ResourceBarrier, SetMarker, Dispatch, ResourceBarrier, [ExecuteIndirect], ResourceBarrier";
+    let counts = String::from("lists in the records: 0 finished, 1 stopped part way, 0 not begun");
     assert_eq!(
-        unsafe { lists(&raw const stopped) },
+        unsafe { lists(&raw const with_text) },
         [
             format!(
-                "host list 291 on the host queue stopped at operation 3 of 5: SetMarker, Dispatch, ResourceBarrier, [ExecuteIndirect], ResourceBarrier, within op {number}, an indirect execution of dispatches, stride 12, most 37, no host pipeline noted"
+                "host list {list_number} on the host queue stopped at operation 8 of 10: {ops}, within {told}; the last marked operation before it: {told}"
             ),
-            String::from("lists in the records: 0 finished, 1 stopped part way, 0 not begun"),
+            counts.clone(),
+        ]
+    );
+    let without_text = D3D12_AUTO_BREADCRUMB_NODE1 {
+        BreadcrumbContextsCount: 0,
+        pBreadcrumbContexts: std::ptr::null_mut(),
+        ..with_text
+    };
+    assert_eq!(
+        unsafe { lists(&raw const without_text) },
+        [
+            format!(
+                "host list {list_number} on the host queue stopped at operation 8 of 10: {ops}; the last marked operation before it: {told}"
+            ),
+            counts.clone(),
+        ]
+    );
+    trail::forget(list_number);
+    assert_eq!(
+        unsafe { lists(&raw const without_text) },
+        [
+            format!(
+                "host list {list_number} on the host queue stopped at operation 8 of 10: {ops}"
+            ),
+            counts,
         ]
     );
 }

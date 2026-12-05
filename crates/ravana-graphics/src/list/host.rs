@@ -113,6 +113,8 @@ pub enum Step {
 /// A PC list.
 #[derive(Debug)]
 pub struct HostList {
+    /// Its number, which its name for the removal records holds.
+    number: u64,
     /// Its allocator.
     allocator: ID3D12CommandAllocator,
     /// The list.
@@ -199,8 +201,9 @@ impl HostList {
         })?;
         let newest = list.cast().ok();
         let number = LISTS_MADE.fetch_add(1, Ordering::Relaxed);
-        crate::removal::name(&list, || format!("host list {number}"));
+        crate::removal::name(&list, || format!("{}{number}", crate::removal::LIST_NAME));
         Ok(Self {
+            number,
             allocator,
             list,
             newest,
@@ -597,6 +600,7 @@ impl HostList {
             && self.kept.is_empty()
             && self.pooled.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
+        crate::draw::trail::forget(self.number);
         self.deferred.clear();
         self.held.clear();
         self.scratch.reset();
@@ -627,6 +631,11 @@ impl HostList {
     /// The list, to record into.
     pub fn list(&self) -> &ID3D12GraphicsCommandList {
         &self.list
+    }
+
+    /// Its number, which its name for the removal records holds.
+    pub const fn number(&self) -> u64 {
+        self.number
     }
 
     /// The list's newest interface, when the driver has it.

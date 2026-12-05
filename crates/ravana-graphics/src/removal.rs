@@ -6,9 +6,10 @@
 //! the queue, the lists and the card copies of the title's memory and
 //! textures are named for them, and a failure that finds the device lost
 //! reads them once into its report. Indirect executions and dispatches
-//! are marked by number in their lists, and the report tells the one an
-//! operation followed by its note, `draw::trail`, with what the clamp of
-//! the last indirect execution the card ran let run.
+//! are marked in their lists, and the report tells a stopped operation by
+//! the note of the last marked one before it, found by counting the
+//! markers the records keep in its list, `draw::trail`, with what the
+//! clamp of the last indirect execution the card ran let run.
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -26,6 +27,12 @@ static KEPT: Flag = Flag::new("RAVANA_DRED", Rule::OnUnlessZero);
 
 /// Operations shown on each side of the one a list stopped at.
 const AROUND: usize = 4;
+
+/// What a PC list's name for the records says before its number.
+pub const LIST_NAME: &str = "host list ";
+
+/// The number the records give a marker.
+const SET_MARKER: i32 = 0;
 
 /// Lists, and objects of each kind at a faulting page, a report names at
 /// most.
@@ -211,8 +218,9 @@ pub unsafe fn lists(head: *const D3D12_AUTO_BREADCRUMB_NODE1) -> Vec<String> {
 
 /// The line for the list of `entry` at operation `reached`: its name, its
 /// queue's, the operations around it with the one reached in brackets,
-/// and the context the records keep for it, a marked number told by its
-/// note.
+/// the context the records keep for it, a marked number told by its
+/// note, and for a PC list the note of the last marked operation before
+/// it, as the markers before it count.
 fn stopped_at(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32, how: &str) -> String {
     let named = text(entry.pCommandListDebugNameW).unwrap_or_else(|| String::from("a list"));
     let queue = text(entry.pCommandQueueDebugNameW).unwrap_or_else(|| String::from("a queue"));
@@ -248,8 +256,20 @@ fn stopped_at(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32, how: &str) -> S
     let context = context_of(entry, reached).map_or_else(String::new, |context| {
         format!(", within {}", crate::draw::trail::told(&context))
     });
+    let markers = history
+        .iter()
+        .take(at)
+        .filter(|operation| operation.0 == SET_MARKER)
+        .count();
+    let marked = named
+        .strip_prefix(LIST_NAME)
+        .and_then(|number| number.parse::<u64>().ok())
+        .and_then(|list| crate::draw::trail::told_marker(list, markers))
+        .map_or_else(String::new, |told| {
+            format!("; the last marked operation before it: {told}")
+        });
     format!(
-        "{named} on {queue} {how} operation {reached} of {count}: {}{context}",
+        "{named} on {queue} {how} operation {reached} of {count}: {}{context}{marked}",
         shown.join(", ")
     )
 }

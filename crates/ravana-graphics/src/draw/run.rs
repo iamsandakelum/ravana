@@ -813,7 +813,7 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
             tracing::warn!(target: "d3d12", ?asked, "a dispatch of more than 65,535 groups along an axis, which the card refuses, is cut there");
         }
         trail::note(
-            pc.list(),
+            pc,
             Note {
                 what: What::Dispatch { groups: [x, y, z] },
                 pipeline: Some(Arc::clone(made)),
@@ -963,7 +963,7 @@ unsafe fn run_indirect(
     }
     let recording = pc.list().clone();
     let number = trail::note(
-        &recording,
+        pc,
         Note {
             what: What::Indirect { kind, stride, most },
             pipeline: Some(Arc::clone(&made)),

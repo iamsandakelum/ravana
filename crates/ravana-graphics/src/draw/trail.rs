@@ -3,14 +3,17 @@
 //! takes the next number and a note of what it runs: its kind and
 //! numbers, the shaders of its host pipeline by stage and short hash, the
 //! host pipeline's own hash and the key of the title's pipeline record.
-//! With the removal records kept, its list gets a marker naming the number
-//! before it, which the records keep beside the operations after it. The
+//! With the removal records kept, its list gets a marker before it, and
+//! the numbers marked in each PC list's recording are kept in order, so
+//! the markers the records count before a stopped operation name its
+//! number, as the records keep no marker's text on every card. The
 //! clamp before an indirect execution writes what it let run into a trail
 //! in memory the processor reads: the number, the title's count, the
 //! count kept, the most records, and the first record as asked and as
 //! kept, so they can be read after the card is lost. The notes and the
-//! trail keep the last 4,096 numbers.
+//! trail keep the last 65,536 numbers, some ten frames.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -19,12 +22,13 @@ use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 use windows::core::Interface;
 
 use crate::host::Host;
+use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::pipeline::host_build::HostPipeline;
 use crate::pipeline::record::Record;
 
 /// The numbers the notes and the trail keep.
-pub const SLOTS: u64 = 4096;
+pub const SLOTS: u64 = 1 << 16;
 
 /// The bytes of one number's place in the trail.
 pub const SLOT_BYTES: u64 = 64;
@@ -95,6 +99,11 @@ static NOTES: LazyLock<Vec<Place>> =
 /// Each device's trail, by the device's identity.
 static TRAILS: Mutex<Vec<(usize, Buffer)>> = Mutex::new(Vec::new());
 
+/// The numbers marked in each PC list's recording, in order, by the
+/// list's number.
+static MARKED: LazyLock<Mutex<HashMap<u64, Vec<u64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Locks `mutex`, whatever a panicking holder left.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -120,18 +129,52 @@ pub fn keep(note: Note) -> u64 {
 }
 
 /// Keeps `note` under the next number and, with the removal records kept,
-/// marks the number on `list` before what is recorded next; the number.
-pub fn note(list: &ID3D12GraphicsCommandList, note: Note) -> u64 {
+/// marks it on the PC list `list` before what is recorded next, noted as
+/// its recording's next marker; the number.
+pub fn note(list: &HostList, note: Note) -> u64 {
     let number = keep(note);
     if crate::removal::kept() {
-        let text: Vec<u16> = format!("{MARK}{number}")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let bytes = u32::try_from(text.len() * 2).unwrap_or(0);
-        unsafe { list.SetMarker(0, Some(text.as_ptr().cast()), bytes) };
+        mark_in(list.number(), number);
+        mark(list.list(), number);
     }
     number
+}
+
+/// Notes `number` as the next marker of the recording of the PC list
+/// numbered `list`.
+pub fn mark_in(list: u64, number: u64) {
+    lock(&MARKED).entry(list).or_default().push(number);
+}
+
+/// Forgets the markers of the PC list numbered `list`, as it is reset for
+/// another recording.
+pub fn forget(list: u64) {
+    lock(&MARKED).remove(&list);
+}
+
+/// The number the `nth` marker, from 1, of the recording of the PC list
+/// numbered `list` names; none for none.
+pub fn marked(list: u64, nth: usize) -> Option<u64> {
+    lock(&MARKED).get(&list)?.get(nth.checked_sub(1)?).copied()
+}
+
+/// The note of the number the `nth` marker of the PC list numbered `list`
+/// names, in words, with what its clamp let run when the trail holds it;
+/// none when there is no such marker or the notes no longer keep it.
+pub fn told_marker(list: u64, nth: usize) -> Option<String> {
+    let number = marked(list, nth)?;
+    let note = noted(number)?;
+    Some(describe(number, &note, clamped(number)))
+}
+
+/// Marks `number` on `list`, a marker the removal records keep.
+fn mark(list: &ID3D12GraphicsCommandList, number: u64) {
+    let text: Vec<u16> = format!("{MARK}{number}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let bytes = u32::try_from(text.len() * 2).unwrap_or(0);
+    unsafe { list.SetMarker(0, Some(text.as_ptr().cast()), bytes) };
 }
 
 /// The card address of the trail on `host`'s device, made at first ask

@@ -25,7 +25,7 @@
 #define COUNTED 1u
 #define AHEAD 2u
 #define TRAIL 4u
-#define TRAIL_SLOTS 4096u
+#define TRAIL_SLOTS 65536u
 #define TRAIL_BYTES 64u
 
 #define SIGNATURE "RootConstants(num32BitConstants = 7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
