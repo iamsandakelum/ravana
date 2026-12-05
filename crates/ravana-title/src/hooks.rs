@@ -5,6 +5,10 @@
 
 use crate::identity;
 
+mod heap;
+
+pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
+
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Function {
@@ -105,6 +109,8 @@ pub struct ReadBackCalls {
 pub struct Hooks {
     /// The streaming pager.
     pub stream_pager: StreamPager,
+    /// The statements that a range of the graphics heap is written.
+    pub heap_events: HeapEvents,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -171,6 +177,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
         window_size: 0x9E1_DAC8,
         window_b: 0x9E1_DAD0,
     },
+    heap_events: heap::HEAP_EVENTS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -270,6 +277,32 @@ mod tests {
             pager.window_b,
         ];
         assert!(globals.iter().all(|&offset| offset >= DATA_START));
+    }
+
+    /// The heap's functions lie in the code with a start a jump fits in,
+    /// their moved displacements inside it, and its globals in the data;
+    /// its check names the first function whose start differs.
+    #[test]
+    fn the_heaps_functions_and_globals_lie_where_they_belong() {
+        let heap = &HOOKS_1_0_2_1.heap_events;
+        for (_, function) in heap.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert!(
+                function
+                    .moved
+                    .iter()
+                    .all(|&at| at + 4 <= function.start.len())
+            );
+        }
+        assert!(heap.globals().iter().all(|&offset| offset >= DATA_START));
+        let base = 0x1_4000_0000;
+        assert_eq!(heap.verify(base, |_, _| true), None);
+        let kick = base + heap.kick.offset;
+        assert_eq!(
+            heap.verify(base, |address, _| address != kick),
+            Some(heap.kick.offset)
+        );
     }
 
     /// The check names the first function whose start differs, and none
