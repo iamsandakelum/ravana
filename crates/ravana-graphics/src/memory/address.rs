@@ -286,12 +286,15 @@ fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
     Some(copy)
 }
 
-/// Whether `[at, at + len)` is committed title memory the write log
+/// Whether `[at, at + len)` is memory the title mapped that the write log
 /// watches: a pointer a program reads by address, or a constant taken for
 /// one, may name anything, and only the title's own memory is given a
-/// place; Ravana's memory and the rest read as zeros.
+/// place; Ravana's memory and the rest read as zeros. Memory a book view
+/// shows counts though Windows holds only a placeholder there until the
+/// title's processor touches it, as the spec's directory takes its book
+/// views for committed memory.
 fn title_memory(at: usize, len: usize) -> bool {
-    ravana_sys::vm::readable(at, len)
+    ravana_watch::hooks::mapped(at, len)
         && ravana_watch::ask::query(at, at.saturating_add(len), true, &mut Vec::new()).is_some()
 }
 
@@ -607,7 +610,30 @@ pub fn entry_at(page: u64) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use ravana_sys::section::Section;
+    use ravana_sys::vm::{self, Placement};
+    use ravana_watch::hooks::{self, BookHooks};
+    use ravana_watch::{mapping, notices, views};
+
     use super::{title_memory, to_place};
+
+    /// The book views the test below keeps, as the platform's books would:
+    /// start and bytes.
+    static BOOK_VIEWS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    /// The parts of `[at, at + len)` the test's book views show.
+    fn book_runs(at: usize, len: usize, out: &mut Vec<(usize, usize)>) {
+        let end = at.saturating_add(len);
+        let views = BOOK_VIEWS.lock().unwrap_or_else(PoisonError::into_inner);
+        for &(start, bytes) in views.iter() {
+            let (from, to) = (at.max(start), end.min(start + bytes));
+            if from < to {
+                out.push((from, to));
+            }
+        }
+    }
 
     /// Only committed memory the write log watches is title memory: a
     /// write-watched page is, the same page committed without the watch is
@@ -615,18 +641,61 @@ mod tests {
     #[test]
     fn title_memory_is_watched_and_committed() {
         let page = 64 << 10;
-        let make = |kind: u32| {
-            ravana_sys::vm::allocate(None, page, kind, 0x04, ravana_sys::vm::Placement::ANYWHERE)
-                .unwrap()
-        };
+        let make = |kind: u32| vm::allocate(None, page, kind, 0x04, Placement::ANYWHERE).unwrap();
         let watched = make(0x20_3000);
         let plain = make(0x3000);
         let reserved = make(0x2000);
         let found = [watched, plain, reserved].map(|at| title_memory(at, page));
         for at in [watched, plain, reserved] {
-            unsafe { ravana_sys::vm::free(at, 0, 0x8000) }.unwrap();
+            unsafe { vm::free(at, 0, 0x8000) }.unwrap();
         }
         assert_eq!(found, [true, false, false]);
+    }
+
+    /// Memory shown only by a book view gets a place, though Windows holds
+    /// only a placeholder there, as the spec's directory takes book views
+    /// for committed memory; a placeholder no view shows gets none.
+    #[test]
+    fn book_views_get_a_place() {
+        let page = 64 << 10;
+        hooks::install_books(BookHooks {
+            make_real: |_, _| false,
+            make_real_for_fault: |_, _| false,
+            read: |_, _| 0,
+            runs: book_runs,
+        });
+        let section = 1 << 42;
+        views::section_made(section, Arc::new(Section::new(page).unwrap()), true);
+        let high = Placement {
+            lowest: 1 << 32,
+            highest: (1 << 40) - 1,
+            alignment: 0,
+            top_down: false,
+        };
+        let shown = vm::reserve_placeholder(page, high).unwrap();
+        let bare = vm::reserve_placeholder(page, high).unwrap();
+        BOOK_VIEWS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((shown, page));
+        {
+            let _change = mapping::change_begins();
+            notices::remapped(shown, page);
+            notices::view_mapped(shown, page, section, 0);
+        }
+        let readable = vm::readable(shown, 1);
+        let found = [title_memory(shown, page), title_memory(bare, page)];
+        BOOK_VIEWS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        for at in [shown, bare] {
+            notices::freed(at, 0);
+            unsafe { vm::free(at, 0, 0x8000) }.unwrap();
+        }
+        views::section_gone(section);
+        assert!(!readable);
+        assert_eq!(found, [true, false]);
     }
 
     /// Spec 02 3.7.6's bounds on faults, with pages of our own: of 300
