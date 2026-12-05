@@ -1998,7 +1998,7 @@ fn fills_flights_write_are_done_on_the_card() {
     let copy = crate::memory::table::find(host, base, length).unwrap();
     if let Some(card) = copy.card() {
         flights::force_stage(2);
-        card_steps::force(Some(true));
+        card_steps::force(Some(2));
         copy.refresh(base, length);
         let description = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -2049,6 +2049,109 @@ fn fills_flights_write_are_done_on_the_card() {
         let read = read_back(host, &between.resource, at, 256);
         assert_eq!(read[..16], [0x3C; 16]);
         assert!(read[16..].iter().all(|&byte| byte == 0x5A), "{read:?}");
+        drop((upload, slots));
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, spec 03's steps on the card for title copies, with flights
+/// at stage 2 for this thread: a title copy whose source a flight still
+/// held on the card behind a fence writes is done on the card behind it,
+/// and a fill reading the copy's destination after it is taken along, so
+/// the submission does not wait; once the fence is signalled and the line
+/// has landed, title memory at the destination holds the flight's bytes
+/// where it wrote and the title's beside them, as the slot's buffer does.
+#[test]
+fn title_copies_flights_reach_are_done_on_the_card() {
+    use crate::list::host::HostList;
+    use crate::list::{card_steps, flights};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_FENCE_FLAG_NONE,
+        ID3D12DescriptorHeap, ID3D12Fence,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1D_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    assert!(ravana_sys::safe::write(memory, &vec![0x5A; size]));
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0091_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if let Some(card) = copy.card() {
+        flights::force_stage(2);
+        card_steps::force(Some(2));
+        copy.refresh(base, length);
+        let description = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        let slots: ID3D12DescriptorHeap =
+            unsafe { host.device().CreateDescriptorHeap(&raw const description) }.unwrap();
+        let slot = unsafe { slots.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let blocker: ID3D12Fence =
+            unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+        let unblock = Unblock(blocker.clone());
+        let (told, heard) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if heard.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = unsafe { blocker.Signal(1) };
+            }
+        });
+        let (offset, place, target) = (64_u64 << 10, 0x300_u64, 0x1000_u64);
+        let mut list = HostList::fresh(host).unwrap();
+        list.declare_written(&copy, base + offset, 64 << 10);
+        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        submit_alone(host, list);
+        let started = Instant::now();
+        let mut list = HostList::fresh(host).unwrap();
+        list.defer_copy(base + target, base + offset + place, 256);
+        let filled = list.fill_for_slot(host, (base + target, 256), (slot, 256));
+        submit_alone(host, list);
+        let took = started.elapsed();
+        let flying = !flights::idle();
+        let made = card_steps::last();
+        let _ = told.send(());
+        let _ = watchdog.join();
+        drop(unblock);
+        flights::drain();
+        card_steps::force(None);
+        flights::force(false);
+        assert!(filled.is_some(), "no scratch for the fill");
+        assert!(
+            took < Duration::from_secs(2),
+            "the copy's submission waited {took:?} for the flight"
+        );
+        assert!(flying, "the flight had landed before the copy's submission");
+        let mut title = vec![0_u8; 256];
+        assert!(ravana_sys::safe::read(
+            memory + usize::try_from(target).unwrap(),
+            &mut title
+        ));
+        assert_eq!(title[..16], [0x3C; 16]);
+        assert!(title[16..].iter().all(|&byte| byte == 0x5A), "{title:?}");
+        let (between, pointed) = made.expect("the steps were not done on the card");
+        assert_eq!(pointed.len(), 1);
+        let read = read_back(host, &between.resource, pointed[0].1, 256);
+        assert_eq!(read, title);
         drop((upload, slots));
     }
     drop(copy);
