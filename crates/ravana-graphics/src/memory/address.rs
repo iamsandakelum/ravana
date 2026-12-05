@@ -63,6 +63,11 @@ const BUILD_REACH: u64 = 256 << 10;
 /// Pages given places from faults in one frame at most.
 const FAULTS_PER_FRAME: usize = 128;
 
+/// Pages given places from faults in all at most, spec 02 3.7.6: a ray in
+/// a structure that is not right goes anywhere, and with no bound the
+/// faults would take every page there is in the first seconds.
+const FAULTS_IN_ALL: usize = 2048;
+
 /// The largest title buffer whose stores by address come back: 256 KiB.
 const BACK: u64 = 256 << 10;
 
@@ -126,6 +131,8 @@ struct State {
     frame: u64,
     /// The serials of the title buffers' copies open to stores by address.
     open: std::collections::HashSet<u64>,
+    /// Pages given places from faults so far.
+    faulted: usize,
 }
 
 /// Where the state stands.
@@ -204,6 +211,7 @@ fn make(host: &Host) -> Option<State> {
         runs: Vec::new(),
         frame: u64::MAX,
         open: std::collections::HashSet::new(),
+        faulted: 0,
     })
 }
 
@@ -347,7 +355,8 @@ fn prepare(state: &mut State, host: &Host, list: &mut HostList, address: u64, le
 
 /// Once a frame, spec 02 3.7.6: the pages programs found no place for,
 /// taken from the fault buffer and cleared there, each given a place and
-/// brought up to date at once, at most 128 a frame.
+/// brought up to date at once, at most 128 a frame and 2,048 in all; a
+/// page already placed counts toward neither.
 fn take_faults(state: &mut State, host: &Host) {
     let frame = crate::queue::presents();
     if state.frame == frame || state.faults.cpu == 0 {
@@ -367,14 +376,39 @@ fn take_faults(state: &mut State, host: &Host) {
     pages.sort_unstable();
     pages.dedup();
     let taken = pages.len();
-    for &page in pages.iter().take(FAULTS_PER_FRAME) {
+    let chosen = to_place(
+        &pages,
+        |page| entry(state, page) & !READ_ONLY != 0,
+        state.faulted,
+    );
+    for page in chosen {
+        let placed = entry(state, page) & !READ_ONLY != 0;
         if let Some(copy) = map(state, host, page) {
+            state.faulted += usize::from(!placed);
             copy.refresh(page * PAGE, PAGE);
         }
     }
     if taken > 0 {
         tracing::debug!(target: "d3d12", pages = taken, frame, "pages read by address had no place: given places for the frames after");
     }
+}
+
+/// The pages of `pages`, in order, a frame's faults go on to, spec 02
+/// 3.7.6, `faulted` pages having been given places before: those already
+/// `placed`, which only come up to date, and up to 128 others, while
+/// fewer than 2,048 have been given places in all.
+fn to_place(pages: &[u64], placed: impl Fn(u64) -> bool, faulted: usize) -> Vec<u64> {
+    let mut chosen = Vec::new();
+    let mut made = 0;
+    for &page in pages {
+        if placed(page) {
+            chosen.push(page);
+        } else if made < FAULTS_PER_FRAME && faulted + made < FAULTS_IN_ALL {
+            made += 1;
+            chosen.push(page);
+        }
+    }
+    chosen
 }
 
 /// A raw view of 32-bit words over `length` bytes of `buffer`, or the
@@ -535,4 +569,24 @@ pub fn entry_at(page: u64) -> Option<(u32, u32)> {
     let value = unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() };
     let offset = unsafe { std::ptr::with_exposed_provenance::<u32>(at + 4).read_volatile() };
     Some((value, offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_place;
+
+    /// Spec 02 3.7.6's bounds on faults, with pages of our own: of 300
+    /// pages none placed, 128 go on in a frame; with 2,000 placed before
+    /// only 48, and with 2,048 none; pages already placed always go on,
+    /// as they are only brought up to date.
+    #[test]
+    fn faults_take_places_within_their_bounds() {
+        let pages: Vec<u64> = (0x100..0x100 + 300).collect();
+        assert_eq!(to_place(&pages, |_| false, 0).len(), 128);
+        assert_eq!(to_place(&pages, |_| false, 2_000).len(), 48);
+        assert_eq!(to_place(&pages, |_| false, 2_048), Vec::<u64>::new());
+        let placed = to_place(&pages, |page| page % 2 == 0, 2_048);
+        assert_eq!(placed.len(), 150);
+        assert!(placed.iter().all(|page| page % 2 == 0));
+    }
 }

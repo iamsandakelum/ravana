@@ -112,8 +112,10 @@ pub(super) struct Pipelines {
     look: ID3D12PipelineState,
     /// The verdict, one thread.
     judge: ID3D12PipelineState,
-    /// The logo's draw.
+    /// The logo's draw into a buffer of bytes in order.
     draw: ID3D12PipelineState,
+    /// The logo's draw into a buffer of bytes in reverse order.
+    draw_reversed: ID3D12PipelineState,
 }
 
 /// The logo's programs and its fixed objects.
@@ -316,12 +318,13 @@ fn compute(
 }
 
 /// The draw's pipeline: premultiplied colour added over what the buffer
-/// holds, through an sRGB view, its alpha left as it is.
+/// holds, through an sRGB view of `format`, the view's own, its alpha left
+/// as it is.
 fn drawing(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
-    vertex: &[u8],
-    pixel: &[u8],
+    (vertex, pixel): (&[u8], &[u8]),
+    format: DXGI_FORMAT,
 ) -> Result<ID3D12PipelineState, String> {
     let mut blend = D3D12_BLEND_DESC::default();
     let target = &mut blend.RenderTarget[0];
@@ -354,7 +357,7 @@ fn drawing(
         NumRenderTargets: 1,
         RTVFormats: std::array::from_fn(|index| {
             if index == 0 {
-                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                format
             } else {
                 DXGI_FORMAT_UNKNOWN
             }
@@ -382,12 +385,24 @@ impl Pipelines {
         let judge = compute(device, &root, &compiled(LOOK, "judge", "cs_5_1")?)?;
         let vertex = compiled(DRAW, "vs", "vs_5_1")?;
         let pixel = compiled(DRAW, "ps", "ps_5_1")?;
-        let draw = drawing(device, &root, &vertex, &pixel)?;
+        let draw = drawing(
+            device,
+            &root,
+            (&vertex, &pixel),
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        )?;
+        let draw_reversed = drawing(
+            device,
+            &root,
+            (&vertex, &pixel),
+            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        )?;
         Ok(Self {
             root,
             look,
             judge,
             draw,
+            draw_reversed,
         })
     }
 }
@@ -647,7 +662,12 @@ impl Kit {
         };
         let pipelines = &self.pipelines;
         unsafe { list.SetGraphicsRootSignature(&pipelines.root) };
-        unsafe { list.SetPipelineState(&pipelines.draw) };
+        let drawn = if format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
+            &pipelines.draw_reversed
+        } else {
+            &pipelines.draw
+        };
+        unsafe { list.SetPipelineState(drawn) };
         unsafe { list.SetDescriptorHeaps(&[Some(self.views.clone())]) };
         unsafe {
             list.SetGraphicsRoot32BitConstants(
