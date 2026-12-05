@@ -359,6 +359,30 @@ fn replacing_a_placeholder_asks_nothing() {
     assert_eq!(result, base);
 }
 
+/// A piece of a placeholder replaced write-combined, as the 32-bit heap's
+/// are, is noted write-combined as memory placed so is, so the card side
+/// knows the game's processor alone writes it; one replaced plain is not.
+#[test]
+fn write_combined_pieces_of_placeholders_are_noted() {
+    let _serial = serial();
+    let (combined, plain) = (0x5678_0000_usize, 0x5679_0000_usize);
+    for (at, protect) in [(combined, 0x1404), (plain, 0x4)] {
+        let result = unsafe {
+            virt::virtual_alloc(
+                pointer(at),
+                PAGE,
+                PAGES_64_KIB | REPLACE_PLACEHOLDER,
+                3,
+                protect,
+            )
+        };
+        assert_eq!(result, pointer(at));
+    }
+    let noted = [combined, plain].map(|at| ravana_watch::combined::contains(at, PAGE));
+    ravana_watch::notices::freed(combined, PAGE);
+    assert_eq!(noted, [true, false]);
+}
+
 /// Runs of three pages `a` and one `b` as case 8.7.1 lists them.
 fn runs_of(list: &[u64], offset: usize, len: usize) -> Option<Vec<usize>> {
     write::runs(list, offset, len).map(|runs| runs.iter().map(|&(_, count)| count).collect())
