@@ -1063,8 +1063,9 @@ mod tests {
     }
 
     /// A draw on a list binding a pipeline asks for its host pipeline and
-    /// goes on without waiting; a worker refuses a pipeline with no
-    /// shaders within seconds.
+    /// goes on without waiting, the bind written down with `RAVANA_THIN`
+    /// applied first as for a call that is not; a worker refuses a
+    /// pipeline with no shaders within seconds.
     #[test]
     fn draws_ask_for_their_pipelines() {
         if crate::host::host().is_none() {
@@ -1091,6 +1092,7 @@ mod tests {
         assert_eq!(made, S_OK);
         let record = Arc::clone(unsafe { Object::<Pipeline>::state(pipeline) }.record());
         unsafe { set_pipeline(list, pipeline) };
+        unsafe { crate::list::thin::settle(list) };
         unsafe { draw(list) };
         let result = record.wait(Some(Duration::from_secs(10)));
         assert!(result.is_some_and(Result::is_err));

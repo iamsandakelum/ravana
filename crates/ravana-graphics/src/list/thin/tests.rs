@@ -1,6 +1,7 @@
 //! The streams of list calls: each applies its calls in the order they
 //! were written down, many streams side by side keep each its own order,
-//! and settling waits for a call a thread is still applying.
+//! settling waits for a call a thread is still applying, and abandoning
+//! drops the calls behind it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -78,4 +79,30 @@ fn settling_waits_for_the_call_being_applied() {
     }));
     stream.settle();
     assert!(done.load(Ordering::Acquire));
+}
+
+/// Abandoning a stream waits for the call a thread is applying and drops
+/// the calls behind it, which are never applied.
+#[test]
+fn abandoning_drops_the_calls_behind_the_one_applied() {
+    let stream = Arc::new(Stream::default());
+    let (began, done) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (marked_began, marked_done) = (Arc::clone(&began), Arc::clone(&done));
+    stream.defer(Box::new(move || {
+        marked_began.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(50));
+        marked_done.store(true, Ordering::Release);
+    }));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    write_down(&stream, &seen, 20);
+    while !began.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    stream.abandon();
+    assert!(done.load(Ordering::Acquire));
+    stream.settle();
+    assert_eq!(*seen.lock().unwrap_or_else(PoisonError::into_inner), []);
 }
