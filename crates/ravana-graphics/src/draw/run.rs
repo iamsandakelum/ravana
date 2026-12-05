@@ -278,9 +278,10 @@ impl CardHeaps<'_> {
             return;
         };
         let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
+        let slot = pc.cpu(pc_slot).ptr;
         let description = self
             .list
-            .fill(self.host, address, u64::from(bytes))
+            .fill_for_slot(self.host, (address, u64::from(bytes)), (slot, bytes))
             .map(|gpu| D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,
                 SizeInBytes: bytes,

@@ -73,7 +73,8 @@ impl Run {
     /// up to date, spec 01 3.22's submission query, which stands while they
     /// do; each first does what it asked of title memory, a fresh round
     /// asked only where those copies wrote a placed heap's memory; once the
-    /// sends are taken, what the copies the card does at their place put
+    /// sends are taken, the steps done on the card go on the queue, what
+    /// the copies the card does at their place put
     /// into title memory goes to what their copies are compared with after
     /// the lists, and the round is waited for before the lists run, each
     /// behind its lead-in, with the card clock's stamps in front of them
@@ -114,18 +115,17 @@ impl Run {
     /// Runs the lists as [`Run::run`] says, the turn of submissions held,
     /// with the round `early` asked as the submission came, each part of
     /// its preparing counted.
-    fn run_in_turn(self, host: &Host, early: Option<Ticket>) {
+    fn run_in_turn(mut self, host: &Host, early: Option<Ticket>) {
         let started = Instant::now();
         let flying = super::flights::on();
-        let lists: Vec<&HostList> = self
-            .order
-            .iter()
-            .filter_map(|&index| self.sides.get(index))
-            .map(|side| &side.host)
-            .collect();
-        let begun =
-            flying.then(|| ravana_watch::ask::begin_submission(super::pending::asked(&lists)));
-        let drained = flying && self.clear_the_way(host);
+        let begun = flying
+            .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
+        let (drained, steps) = if flying {
+            self.clear_the_way(host)
+        } else {
+            (false, None)
+        };
+        let lists = self.lists();
         let awake = crate::memory::wide::hot();
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
         sweep(host, flying);
@@ -149,6 +149,9 @@ impl Run {
             .flat_map(|side| side.host.declared().iter().cloned())
             .collect();
         let mut plan = crate::memory::back::before(host, declared);
+        if let Some(steps) = &steps {
+            steps.queue(host);
+        }
         crate::memory::back::hand_on(&mut plan, handed);
         for side in &self.sides {
             crate::draw::clamped::budget(side.host.submitting());
@@ -189,6 +192,7 @@ impl Run {
             leads,
             firsts,
             plan: Some(plan),
+            steps,
         };
         let running = Instant::now();
         queue_stamped(host, &mut lists, &mut landing);
@@ -201,6 +205,15 @@ impl Run {
         }
         costs::add(Cost::Card, running.elapsed(), 0);
         landing.land(host);
+    }
+
+    /// Its lists in the order they run, a list named twice twice.
+    fn lists(&self) -> Vec<&HostList> {
+        self.order
+            .iter()
+            .filter_map(|&index| self.sides.get(index))
+            .map(|side| &side.host)
+            .collect()
     }
 
     /// The record round the submission waits on: `early`, asked as the
@@ -222,11 +235,12 @@ impl Run {
     /// Clears the way for a submission while flights are on, spec 03 3.9:
     /// the slots of grown copies the relay left due made again, rounds kept
     /// off meanwhile; then, while its lists reach title memory flights in
-    /// the air may write, the line waited for until the flights that may
-    /// write it have landed, those after them left in the air, spec 03 3.7
-    /// step 7. Whether it waited, as what landed meanwhile is title memory
-    /// written.
-    fn clear_the_way(&self, host: &Host) -> bool {
+    /// the air may write, what does so done on the card when all of it can
+    /// be, spec 03's steps on the card, else the line waited for until the
+    /// flights that may write it have landed, those after them left in the
+    /// air, spec 03 3.7 step 7. Whether it waited, as what landed meanwhile
+    /// is title memory written, and the steps done on the card.
+    fn clear_the_way(&mut self, host: &Host) -> (bool, Option<super::card_steps::Done>) {
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
@@ -234,10 +248,15 @@ impl Run {
         }
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
-        if super::flights::touches(&ranges) {
-            super::flights::count_read_waits(&reach);
+        if !super::flights::touches(&ranges) {
+            return (false, None);
         }
-        super::flights::settle(Why::Read, || super::flights::touches(&ranges))
+        if let Some(steps) = super::card_steps::take(host, &mut self.sides, &reach) {
+            return (false, Some(steps));
+        }
+        super::flights::count_read_waits(&reach);
+        let waited = super::flights::settle(Why::Read, || super::flights::touches(&ranges));
+        (waited, None)
     }
 
     /// The title memory its lists read or write at submission, or whose
@@ -475,6 +494,8 @@ struct Landing {
     /// What shaders wrote, to compare after the lists, until the relay
     /// takes it for its batch.
     plan: Option<crate::memory::back::Plan>,
+    /// The steps done on the card in front of its lists.
+    steps: Option<super::card_steps::Done>,
 }
 
 impl super::flights::Lands for Landing {
@@ -498,6 +519,13 @@ impl super::flights::Lands for Landing {
             .filter_map(|&index| self.sides.get(index))
             .flat_map(|side| side.host.deferred().iter().copied())
             .collect()
+    }
+
+    /// The copies its shaders are declared to write, with each range.
+    fn through(&self) -> Vec<super::flights::Through> {
+        self.plan
+            .as_ref()
+            .map_or_else(Vec::new, crate::memory::back::Plan::writes_through)
     }
 }
 
@@ -549,10 +577,11 @@ impl Landing {
     }
 
     /// Lands the submission on `host` once the card has run it: the first
-    /// uploads noted finished, the lead-ins recycled, what shaders wrote
-    /// brought back unless the relay took its plan for its batch, each
-    /// list's deferred writes done in the order the lists ran, their upload
-    /// memory given back and the lists to the pool.
+    /// uploads noted finished, the lead-ins and the steps done on the card
+    /// recycled, what shaders wrote brought back unless the relay took its
+    /// plan for its batch, each list's deferred writes done in the order
+    /// the lists ran, their upload memory given back and the lists to the
+    /// pool.
     fn land_parts(self, host: &Host) {
         let finished = host.finished();
         for copy in self.firsts {
@@ -560,6 +589,9 @@ impl Landing {
         }
         for lead in self.leads {
             lead.recycle();
+        }
+        if let Some(steps) = self.steps {
+            steps.landed();
         }
         if let Some(plan) = self.plan {
             let bringing_back = Instant::now();

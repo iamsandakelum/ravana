@@ -490,7 +490,12 @@ pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u
                 Part::Fills
             }
             Step::Fill { from, into, length } => {
-                crate::draw::scratch::fill(*from, *into, *length);
+                if !lists
+                    .get(index)
+                    .is_some_and(|list| list.filled_on_card(*into))
+                {
+                    crate::draw::scratch::fill(*from, *into, *length);
+                }
                 Part::Fills
             }
         };
