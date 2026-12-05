@@ -369,6 +369,7 @@ pub fn speak(second: &Second, window: usize) {
         snapshots_ms = format_args!("{:.1}", ms(Part::Snapshots)),
         lead_ins_ms = format_args!("{:.1}", ms(Part::LeadIns)),
         remakes_ms = format_args!("{:.1}", ms(Part::Remakes)),
+        flight_waits_ms = format_args!("{:.1}", ms(Part::FlightWaits)),
         other_ms = format_args!("{:.1}", figures.unparted()),
         "preparing per frame, the submitting thread"
     );
