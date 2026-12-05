@@ -490,8 +490,9 @@ static CUT_SUBMISSIONS_LOGGED: AtomicU32 = AtomicU32::new(0);
 /// How many submissions cut at waits are logged.
 const CUT_SUBMISSIONS_TOLD: u32 = 8;
 
-/// `ExecuteCommandLists(count, lists)`. On a queue on the line the lists'
-/// PC sides are taken now and put into the line, for its thread to run.
+/// `ExecuteCommandLists(count, lists)`, once the lists' calls written down
+/// are applied. On a queue on the line the lists' PC sides are taken now
+/// and put into the line, for its thread to run.
 /// With the line off and lists cut at their waits: when the queue holds
 /// nothing, the lists before the first one cut at a wait run at once and
 /// are waited for; the rest go behind what the queue holds, part by part,
@@ -519,6 +520,9 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
         .filter(|pointer| !pointer.is_null())
         .map(|&pointer| unsafe { Object::<List>::state(pointer) })
         .collect();
+    for list in &titles {
+        list.stream().settle();
+    }
     if unsafe { lined(this) } {
         jobs::submit(this.addr(), &titles, host);
         crate::memory::tell(host);

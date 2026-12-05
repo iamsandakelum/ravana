@@ -682,6 +682,33 @@ fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
     Some((made, builds))
 }
 
+/// Runs `call` on the list at `this` as [`run_now`] does, through the
+/// list's stream of calls written down, `RAVANA_THIN`, what it reads
+/// taken at the call.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn run(
+    this: *mut c_void,
+    call: Call,
+    (indexed, threads, fold): (
+        bool,
+        u32,
+        impl FnOnce(&HostPipeline) -> u32 + Send + 'static,
+    ),
+    record: impl FnOnce(&mut HostList, &DrawState, Option<u32>, &Arc<HostPipeline>) -> bool
+    + Send
+    + 'static,
+) {
+    let at = this.expose_provenance();
+    let apply = move || {
+        let this = std::ptr::with_exposed_provenance_mut::<c_void>(at);
+        unsafe { run_now(this, call, (indexed, threads, fold), record) };
+    };
+    unsafe { crate::list::thin::run(this, apply) };
+}
+
 /// Runs `call` on the list at `this`: the bound pipeline's host pipeline
 /// asked for, bound with the list's state, a draw's buffers bound for an
 /// `indexed` one or not, the call recorded by `record`, the dispatch
@@ -694,7 +721,7 @@ fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
 /// # Safety
 ///
 /// `this` is a live list.
-unsafe fn run(
+unsafe fn run_now(
     this: *mut c_void,
     call: Call,
     (indexed, threads, fold): (bool, u32, impl FnOnce(&HostPipeline) -> u32),
@@ -1012,21 +1039,23 @@ pub unsafe extern "system" fn draw_instanced(
     first_instance: u32,
 ) {
     unsafe { crate::list::state::draw(this) };
-    let record =
-        |pc: &mut HostList, state: &DrawState, topology: Option<u32>, made: &Arc<HostPipeline>| {
-            crate::output::capture::targets::op(pc.number(), || {
-                format!("  vertices {vertices} x {instances} from {first_vertex}, {first_instance}")
-            });
-            if topology == Some(RECTANGLE_LIST) && !made.rectangles {
-                let drawn = (vertices, instances, first_vertex, first_instance);
-                return expand_rectangles(pc, state, made, drawn);
-            }
-            unsafe {
-                pc.list()
-                    .DrawInstanced(vertices, instances, first_vertex, first_instance);
-            }
-            true
-        };
+    let record = move |pc: &mut HostList,
+                       state: &DrawState,
+                       topology: Option<u32>,
+                       made: &Arc<HostPipeline>| {
+        crate::output::capture::targets::op(pc.number(), || {
+            format!("  vertices {vertices} x {instances} from {first_vertex}, {first_instance}")
+        });
+        if topology == Some(RECTANGLE_LIST) && !made.rectangles {
+            let drawn = (vertices, instances, first_vertex, first_instance);
+            return expand_rectangles(pc, state, made, drawn);
+        }
+        unsafe {
+            pc.list()
+                .DrawInstanced(vertices, instances, first_vertex, first_instance);
+        }
+        true
+    };
     unsafe { run(this, Call::Draw, (false, 0, |_| 0), record) };
 }
 
@@ -1045,10 +1074,10 @@ pub unsafe extern "system" fn draw_indexed(
     first_instance: u32,
 ) {
     unsafe { crate::list::state::draw(this) };
-    let record = |pc: &mut HostList,
-                  _: &DrawState,
-                  topology: Option<u32>,
-                  made: &Arc<HostPipeline>| {
+    let record = move |pc: &mut HostList,
+                       _: &DrawState,
+                       topology: Option<u32>,
+                       made: &Arc<HostPipeline>| {
         crate::output::capture::targets::op(pc.number(), || {
             format!(
                 "  indices {indices} x {instances} from {first_index}, {base_vertex}, {first_instance}"
@@ -1141,7 +1170,7 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
 ///
 /// `this` is a live list.
 unsafe fn mesh(this: *mut c_void, x: u32) {
-    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, _: &Arc<HostPipeline>| {
+    let record = move |pc: &mut HostList, _: &DrawState, _: Option<u32>, _: &Arc<HostPipeline>| {
         let Some(newest) = pc.newest() else {
             return false;
         };
@@ -1405,7 +1434,12 @@ pub unsafe extern "system" fn execute_indirect(
         return;
     };
     let counted = unsafe { title_address(count, count_offset) };
-    unsafe { run_indirect(this, (kind, stride, most), at, counted) };
+    let list = this.expose_provenance();
+    let apply = move || {
+        let this = std::ptr::with_exposed_provenance_mut::<c_void>(list);
+        unsafe { run_indirect(this, (kind, stride, most), at, counted) };
+    };
+    unsafe { crate::list::thin::run(this, apply) };
 }
 
 #[cfg(test)]
