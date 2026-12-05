@@ -237,10 +237,7 @@ mod tests {
         );
         assert_eq!(root_view(0xA000, false, None, &mut one), None);
         assert_eq!(root_view(0x1000, true, None, &mut one), Some(0x7000_0000));
-        assert_eq!(
-            one.found,
-            [(0x2000, 0), (0x2000, 0x8000), (0x1000, 0x8000)]
-        );
+        assert_eq!(one.found, [(0x2000, 0), (0x2000, 0x8000), (0x1000, 0x8000)]);
         for address in [0x2000, 0x2010, 0x8F10, 0xA000] {
             assert_eq!(root_view(address, true, None, &mut one), Some(0x5000_0000));
         }
