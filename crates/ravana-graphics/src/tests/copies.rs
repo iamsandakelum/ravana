@@ -1093,3 +1093,65 @@ fn texture_digests_tell_changes() {
     assert_ne!(digest_of(&bytes[..100_002]), first);
     assert_ne!(digest_of(&[0; 64]), digest_of(&[0; 65]));
 }
+
+/// On the card, spec 07 3.8 over memory partly readable: a texture of
+/// 64 by 64 texels whose memory has only its first page committed, all
+/// zeros, is not staged and its copy stays unfilled, so it stays due;
+/// once the memory is whole and holds bytes, it is staged.
+#[test]
+fn partly_readable_zeros_are_not_uploaded() {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 64,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let size = usize::try_from(formats::layout(&description).unwrap().size).unwrap();
+    assert!(size > 4096);
+    let reserved = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!reserved.is_null());
+    assert!(!unsafe { VirtualAlloc(Some(reserved), 4096, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            reserved.addr() as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, out.expose_provenance()) });
+    let upload = list.uploads()[0].clone();
+    drop(list);
+    assert!(staged(host, &upload).is_none());
+    assert!(!upload.copy.filled());
+    let whole = unsafe { VirtualAlloc(Some(reserved), size, MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!whole.is_null());
+    unsafe { whole.cast::<u8>().write_bytes(7, size) };
+    assert!(staged(host, &upload).is_some());
+    drop(upload);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }.unwrap();
+}
