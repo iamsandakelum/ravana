@@ -2037,7 +2037,8 @@ fn fly_one(
 /// KiB of a piece written and copies 16 bytes inside that range and 16
 /// beside it in the same piece; its landing brings back the bytes inside
 /// the declared range, and title memory beside it keeps the title's own,
-/// as only the declared part of the piece is fetched and merged.
+/// as only the declared part of the piece is fetched and merged; and the
+/// card side has nothing to send back up, as it holds what was brought.
 #[test]
 fn landings_take_only_the_declared_part_of_a_piece() {
     use crate::list::handoff::{Run, Side};
@@ -2090,6 +2091,7 @@ fn landings_take_only_the_declared_part_of_a_piece() {
     let place = usize::try_from(offset).unwrap_or(0);
     assert_eq!(title[place + 100..place + 116], [0x3C; 16]);
     assert_eq!(title[place + 8192..place + 8208], [0x5A; 16]);
+    assert_eq!(card.take(None), Vec::<(u64, u64)>::new());
     drop(upload);
     unregister(start, object);
 }

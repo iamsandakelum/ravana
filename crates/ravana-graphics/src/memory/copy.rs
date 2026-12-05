@@ -1192,11 +1192,11 @@ impl Copy {
     /// Merges `fetched`, the card side's bytes from offset `from`, into the
     /// copy and title memory: within the first and last byte the card
     /// changed, a byte the card changed is the card's and every other the
-    /// title's, the PC side takes them, the runs differing from title
-    /// memory are put there, and the stretch goes up with the next send;
-    /// title memory away is read again once a change of mapping under way
-    /// has ended, and title memory that cannot be read leaves the PC side
-    /// the card's bytes.
+    /// title's in title memory, the runs differing from it put there; the
+    /// PC side takes the card's bytes, which the card holds already, so
+    /// nothing goes back up, spec 03 3.10, and the title's newer bytes
+    /// come with the refresh as any of its writes do. Title memory away is
+    /// read again once a change of mapping under way has ended.
     pub fn merge(&self, from: u64, fetched: &[u8]) {
         let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
             return;
@@ -1226,15 +1226,9 @@ impl Copy {
             if put_runs(title_at, &merged, &title) {
                 self.note_landed(from + first as u64, from + stretch.end as u64);
             }
-            held[stretch.clone()].copy_from_slice(&merged);
-        } else {
-            held[stretch.clone()].copy_from_slice(&fetched[stretch.clone()]);
         }
-        if let Some(card) = &self.card {
-            card.changed(from + stretch.start as u64, from + stretch.end as u64);
-            if !self.touched.swap(true, Ordering::AcqRel) {
-                super::card::touch(self.myself.clone());
-            }
+        for index in stretch {
+            held[index] = fetched[index];
         }
     }
 
