@@ -344,8 +344,9 @@ pub fn query(start: usize, end: usize, guards: bool, out: &mut Vec<(u64, u64)>) 
         tally(Tally::Kernel, 1);
     }
     let stamp = note_found(&found, first, last, out);
-    if from_guards && light {
-        guards::publish(first, last);
+    if from_guards && light && !found.is_empty() {
+        let blocks: Vec<u64> = found.iter().map(|&(block, _)| block).collect();
+        guards::publish(&blocks);
     }
     Some(stamp)
 }
@@ -434,7 +435,8 @@ fn ask_group(ranges: &[(u64, u64)], answered: &mut Vec<(u64, u64)>, found: &mut 
 
 /// One kernel query for many ranges before their refreshes: the answered
 /// spans become the batch coverage, under one new stamp, so the ranges'
-/// own queries are answered from the log.
+/// own queries are answered from the log; with none answered, any coverage
+/// before goes, as it covers none of these.
 pub fn batch(ranges: &[(usize, usize)]) {
     if LOG.standing() {
         return;
@@ -466,6 +468,10 @@ pub fn batch(ranges: &[(usize, usize)]) {
         ask_group(group, &mut answered, &mut found);
     }
     if answered.is_empty() {
+        let mut log = LOG.write();
+        if !log.standing() {
+            log.uncover();
+        }
         return;
     }
     noting(|| {
