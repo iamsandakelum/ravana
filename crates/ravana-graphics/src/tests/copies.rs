@@ -21,8 +21,8 @@ use crate::memory::factory::{Kind, make};
 use crate::object::S_OK;
 use crate::resource::copies::{
     Ask, DENY_SHADER, DEPTH_STENCIL, Footprint, PcTexture, RENDER_TARGET, UNORDERED, Upload,
-    ask_upload, clear_of, copy_of, detile_into, host_flags, host_format, initial_state, staged,
-    subresource, twin_format,
+    ask_upload, clear_of, copy_of, detile_into, host_flags, host_format, initial_state,
+    plane_format, staged, subresource, twin_format, twin_view_format,
 };
 use crate::resource::formats::{self, ResourceDescription};
 use crate::resource::objects::create_at;
@@ -53,8 +53,11 @@ fn host_formats() {
 
 /// The twins depth textures take, with descriptions of our own: the
 /// family's typeless format for 32- and 16-bit depth asking unordered
-/// access too; none with stencil, the console's 16-bit depth among those
-/// as it is held in the 24-bit one, without both flags, or multisampled.
+/// access too; with a stencil plane, an 8-bit stencil twin and a depth
+/// plane's twin, 16-bit for the console's 16-bit depth-stencil formats
+/// and a 32-bit float for the others; none without both flags or
+/// multisampled. Unordered views of a twin take its float, normalized or
+/// 8-bit unsigned format for a depth or stencil format asked.
 #[test]
 fn depth_twin_formats() {
     let depth = |format: u32, flags: u32, samples: u32| ResourceDescription {
@@ -71,11 +74,24 @@ fn depth_twin_formats() {
     let both = DEPTH_STENCIL | UNORDERED;
     assert_eq!(twin_format(&depth(40, both, 1)), Some(39));
     assert_eq!(twin_format(&depth(55, both, 1)), Some(53));
-    assert_eq!(twin_format(&depth(45, both, 1)), None);
-    assert_eq!(twin_format(&depth(20, both, 1)), None);
-    assert_eq!(twin_format(&depth(118, both, 1)), None);
+    assert_eq!(twin_format(&depth(45, both, 1)), Some(60));
+    assert_eq!(twin_format(&depth(20, both, 1)), Some(60));
+    assert_eq!(twin_format(&depth(118, both, 1)), Some(60));
     assert_eq!(twin_format(&depth(40, DEPTH_STENCIL, 1)), None);
     assert_eq!(twin_format(&depth(40, both, 4)), None);
+    assert_eq!(twin_format(&depth(45, both, 4)), None);
+    assert_eq!(plane_format(&depth(45, both, 1)), Some(39));
+    assert_eq!(plane_format(&depth(20, both, 1)), Some(39));
+    assert_eq!(plane_format(&depth(118, both, 1)), Some(53));
+    assert_eq!(plane_format(&depth(40, both, 1)), None);
+    assert_eq!(plane_format(&depth(45, DEPTH_STENCIL, 1)), None);
+    assert_eq!(twin_view_format(60, 22), 62);
+    assert_eq!(twin_view_format(60, 62), 62);
+    assert_eq!(twin_view_format(39, 40), 41);
+    assert_eq!(twin_view_format(39, 20), 41);
+    assert_eq!(twin_view_format(39, 42), 42);
+    assert_eq!(twin_view_format(53, 55), 56);
+    assert_eq!(twin_view_format(53, 57), 57);
 }
 
 /// The flags and states a copy starts with: the console's own flags go,

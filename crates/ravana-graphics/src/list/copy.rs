@@ -21,8 +21,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::host::HostList;
 use super::object::{List, ListState};
 use crate::object::Object;
-use crate::resource::copies::{self, Ask, PcTexture};
-use crate::resource::formats::{ResourceDescription, element};
+use crate::resource::copies::{self, Ask, DEPTH_BEHIND, PcTexture};
+use crate::resource::formats::{ResourceDescription, element, family};
 use crate::resource::objects::{buffer_memory_at, description_at};
 
 /// The copy-destination state.
@@ -143,12 +143,27 @@ pub unsafe extern "system" fn copy_memory(
     unsafe { recording(this, record) };
 }
 
+/// Whether a copy of one subresource between copies in the `to` and
+/// `from` formats moves a plane of a depth format with a stencil plane and
+/// a colour format of that plane's texels, which the host copies plane by
+/// plane: a 32-bit float depth plane and a 32-bit family, or a stencil
+/// plane and an 8-bit family.
+fn plane_pair(to: u32, from: u32) -> bool {
+    matches!(
+        (family(to), family(from)),
+        (19, 39 | 60) | (39 | 60, 19) | (44, 60) | (60, 44)
+    )
+}
+
 /// The PC copies of the textures at `destination` and `source`, made when
-/// missing, when their texels are the same size; none, said once, when
-/// either has none or the sizes differ.
+/// missing, when their texels are the same size, or, for a copy of one
+/// subresource when `planes`, a plane of a depth-stencil copy and a colour
+/// copy of that plane's texels; none, said once, when either has none or
+/// the sizes differ otherwise.
 fn texture_pair(
     destination: *mut c_void,
     source: *mut c_void,
+    planes: bool,
 ) -> Option<(Arc<PcTexture>, Arc<PcTexture>)> {
     let made = |resource: *mut c_void| unsafe { copies::copy_of(resource.addr(), Ask::Make) };
     let (Some((to, _)), Some((from, _))) = (made(destination), made(source)) else {
@@ -158,7 +173,7 @@ fn texture_pair(
         return None;
     };
     let bytes = |copy: &PcTexture| element(copy.format()).map(|(bytes, _)| bytes);
-    if bytes(&to) != bytes(&from) {
+    if bytes(&to) != bytes(&from) && !(planes && plane_pair(to.format(), from.format())) {
         if !SIZES_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", to = to.format(), from = from.format(), "a copy between texels of different sizes is dropped");
         }
@@ -216,7 +231,7 @@ pub unsafe extern "system" fn copy_resource(
             super::placed::copy(host, to, from, to_bytes.min(from_bytes));
             return;
         }
-        let Some((to, from)) = texture_pair(destination, source) else {
+        let Some((to, from)) = texture_pair(destination, source, false) else {
             return;
         };
         copy_textures(host, (&to, &from), (destination, source), false, |host| {
@@ -285,10 +300,30 @@ fn pc_subresource(at: &Location, copy: &PcTexture) -> Option<u32> {
     host_index(index, levels(&description), copy.base())
 }
 
+/// Where a copy reads subresource `index` of the copy `from`: the twin of
+/// its depth plane, at the same index, when `from` is a depth copy with a
+/// stencil plane whose twins this list wrote since it was last given them
+/// and the index lies in its depth plane, as the pass draws that plane
+/// only when the list closes; else `from` itself.
+fn plane_source(from: Arc<PcTexture>, index: u32) -> (Arc<PcTexture>, u32) {
+    let Some(plane) = from.plane().cloned() else {
+        return (from, index);
+    };
+    let shape = unsafe { from.texture().GetDesc() };
+    let planes = u32::from(shape.MipLevels) * u32::from(shape.DepthOrArraySize);
+    if from.behind() & DEPTH_BEHIND != 0 && index < planes {
+        (plane, index)
+    } else {
+        (from, index)
+    }
+}
+
 /// `CopyTextureRegion(destination, x, y, z, source, region)`, list slot
 /// 16: between two texture subresources on the card, at the title's
-/// corner and box, between their PC copies; a side that is a placed
-/// footprint is not done yet, said once.
+/// corner and box, between their PC copies, a plane of a depth-stencil
+/// copy and a colour copy of its texels plane by plane, a depth plane its
+/// twin is ahead of read from the twin; a side that is a placed footprint
+/// is not done yet, said once.
 ///
 /// # Safety
 ///
@@ -321,7 +356,7 @@ pub unsafe extern "system" fn copy_texture_region(
             std::ptr::with_exposed_provenance_mut::<c_void>(to_at.resource),
             std::ptr::with_exposed_provenance_mut::<c_void>(from_at.resource),
         );
-        let Some((to, from)) = texture_pair(pair.0, pair.1) else {
+        let Some((to, from)) = texture_pair(pair.0, pair.1, true) else {
             return;
         };
         let (Some(to_sub), Some(from_sub)) =
@@ -329,6 +364,7 @@ pub unsafe extern "system" fn copy_texture_region(
         else {
             return;
         };
+        let (from, from_sub) = plane_source(from, from_sub);
         copy_textures(host, (&to, &from), pair, true, |host| {
             let (target, origin) = (
                 subresource(to.texture(), to_sub),

@@ -8,9 +8,13 @@
 //! where the log cannot answer, when the bytes' digest changed, looked at
 //! once a frame and a video's taken as changing unread, and never once the
 //! card wrote the copy. A depth texture shaders also write gets
-//! a colour twin beside its copy, spec 07 3.6 for the 32- and 16-bit
-//! depth formats without stencil: unordered views show the twin, and the
-//! lists keep the two in step.
+//! a colour twin beside its copy, spec 07 3.6: for the 32- and 16-bit
+//! depth formats without stencil one of its family, which unordered views
+//! show; for a format with a stencil plane one for each plane, an 8-bit
+//! twin of the stencil plane copied through a buffer of its own and a
+//! 16-bit or float twin of the depth plane a pass draws into the plane,
+//! as the title's tiled lighting writes material classes and masks
+//! through such views. The lists keep the sides in step.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -113,8 +117,17 @@ pub struct PcTexture {
     used_frame: AtomicU64,
     /// The bytes the card gave it.
     bytes: u64,
-    /// A depth copy's colour twin, which shaders write in its place.
+    /// A depth copy's colour twin, which shaders write in its place; for
+    /// a depth format with a stencil plane, that plane's 8-bit twin.
     twin: Option<Arc<PcTexture>>,
+    /// For a depth format with a stencil plane, the twin of its depth
+    /// plane, which a pass draws into the plane.
+    plane: Option<Arc<PcTexture>>,
+    /// For a depth format with a stencil plane, the buffer its stencil
+    /// plane and twin are copied through, as the host copies between a
+    /// buffer and one plane but not between a colour and a depth-stencil
+    /// texture.
+    through: Option<Buffer>,
     /// A twin's depth copy.
     of: OnceLock<Weak<PcTexture>>,
     /// A depth copy's sides behind the other: [`DEPTH_BEHIND`] and
@@ -189,9 +202,21 @@ impl PcTexture {
         self.flags
     }
 
-    /// A depth copy's colour twin.
+    /// A depth copy's colour twin, or its stencil plane's.
     pub fn twin(&self) -> Option<&Arc<PcTexture>> {
         self.twin.as_ref()
+    }
+
+    /// The twin of a depth copy's depth plane, for a format with a
+    /// stencil plane.
+    pub fn plane(&self) -> Option<&Arc<PcTexture>> {
+        self.plane.as_ref()
+    }
+
+    /// The buffer a depth copy's stencil plane and twin are copied
+    /// through.
+    pub fn through(&self) -> Option<&Buffer> {
+        self.through.as_ref()
     }
 
     /// A twin's depth copy, while it lives.
@@ -523,7 +548,12 @@ pub fn totals() -> Totals {
         } else {
             totals.written += copy.bytes;
         }
-        totals.written += copy.twin.as_ref().map_or(0, |twin| twin.bytes);
+        totals.written += copy
+            .twin
+            .iter()
+            .chain(&copy.plane)
+            .map(|twin| twin.bytes)
+            .sum::<u64>();
     }
     totals
 }
@@ -633,6 +663,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         });
         let whole = layout(state.description()).map_or(bytes, |texture| texture.size);
         super::levels::count(base, bytes, whole);
+        let (twin, plane, through) = twins_of(host, state.description(), &texture);
         let copy = PcTexture {
             texture,
             state: AtomicU32::new(initial),
@@ -650,7 +681,9 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             used: AtomicU64::new(0),
             used_frame: AtomicU64::new(0),
             bytes,
-            twin: twin_of(host, state.description()),
+            twin,
+            plane,
+            through,
             of: OnceLock::new(),
             behind: AtomicU32::new(0),
             grown: AtomicBool::new(side.grown.swap(false, Ordering::AcqRel)),
@@ -661,7 +694,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         }
         super::alias::note_writer(resource, state.address(), state.description());
         let copy = Arc::new(copy);
-        if let Some(twin) = &copy.twin {
+        for twin in copy.twin.iter().chain(&copy.plane) {
             let _ = twin.of.set(Arc::downgrade(&copy));
         }
         if copy.is_grown() {
@@ -786,26 +819,149 @@ pub unsafe fn give_up_replaced(resource: usize, grown: &Arc<PcTexture>) -> Optio
         .take()
 }
 
+/// The typeless families of the depth formats with a stencil plane: 32-bit
+/// float with 8-bit stencil, and 24-bit depth with 8-bit stencil.
+const WITH_STENCIL: [u32; 2] = [19, 44];
+
+/// The 8-bit typeless format a stencil plane's twin takes.
+const STENCIL_TWIN: u32 = 60;
+
 /// The format of the colour twin a depth texture of `description` takes,
-/// spec 07 3.6 at its plainest: its family's typeless format for a
-/// single-sampled texture asking both depth and unordered access in a 32-
-/// or 16-bit depth family without stencil; none for any other texture, or
-/// with `RAVANA_DEPTH_TWINS=0`.
+/// spec 07 3.6: for a single-sampled texture asking both depth and
+/// unordered access, its family's typeless format in a 32- or 16-bit
+/// depth family without stencil, and the 8-bit typeless format of its
+/// stencil plane's twin in a family with one; none for any other texture,
+/// or with `RAVANA_DEPTH_TWINS=0`.
 pub fn twin_format(description: &ResourceDescription) -> Option<u32> {
     let asked = description.flags & (DEPTH_STENCIL | UNORDERED) == DEPTH_STENCIL | UNORDERED;
     let format = family(pc_format(description.format));
-    let twinned = asked && matches!(format, 39 | 53) && description.samples <= 1;
-    (twinned && DEPTH_TWINS.on()).then_some(format)
+    let twinned = asked && description.samples <= 1 && DEPTH_TWINS.on();
+    match format {
+        39 | 53 if twinned => Some(format),
+        _ if twinned && WITH_STENCIL.contains(&format) => Some(STENCIL_TWIN),
+        _ => None,
+    }
 }
 
-/// The colour twin of a depth texture of `description` shaders also
-/// write, in the format [`twin_format`] gives: a texture of its shape with
-/// unordered access alone, made in that state on the card, resident, its
-/// mapping waited for and named; none where that gives none, or when the
-/// card refuses it, warned of with the card's error and the run ended
-/// for a lost device.
-fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTexture>> {
-    let format = twin_format(description)?;
+/// The format of the twin of the depth plane of a depth texture of
+/// `description` with a stencil plane: 16-bit for the console's 16-bit
+/// depth-stencil formats, whose class numbers its lighting writes as
+/// steps, a 32-bit float otherwise; none where [`twin_format`] gives no
+/// stencil twin.
+pub fn plane_format(description: &ResourceDescription) -> Option<u32> {
+    (twin_format(description) == Some(STENCIL_TWIN)).then(|| {
+        if (118..=120).contains(&description.format) {
+            53
+        } else {
+            39
+        }
+    })
+}
+
+/// The twins of a depth texture of `description` shaders also write,
+/// whose copy is `texture`: its colour twin, or for a format with a
+/// stencil plane the stencil plane's twin, the depth plane's and the
+/// buffer the stencil plane is copied through; each none where the
+/// format takes none or the card refuses it, and the stencil plane's twin
+/// none without the buffer.
+fn twins_of(
+    host: &Host,
+    description: &ResourceDescription,
+    texture: &ID3D12Resource,
+) -> (
+    Option<Arc<PcTexture>>,
+    Option<Arc<PcTexture>>,
+    Option<Buffer>,
+) {
+    let Some(format) = twin_format(description) else {
+        return (None, None, None);
+    };
+    if format != STENCIL_TWIN {
+        return (twin_of(host, description, format), None, None);
+    }
+    let Some(through) = through_of(host, texture) else {
+        return (None, None, None);
+    };
+    let plane = plane_format(description).and_then(|plane| twin_of(host, description, plane));
+    (
+        twin_of(host, description, STENCIL_TWIN),
+        plane,
+        Some(through),
+    )
+}
+
+/// The side an unordered view of `copy` described by `words` (ten words
+/// in the PC's layout, its format first) writes: for a depth format with
+/// a stencil plane, the stencil plane's twin for a view of that plane, by
+/// its plane slice or an 8-bit or stencil format, and the depth plane's
+/// twin otherwise; the colour twin of another depth copy; the copy itself
+/// without a twin.
+pub fn written_side(copy: &Arc<PcTexture>, words: Option<&[u32; 10]>) -> Arc<PcTexture> {
+    let Some(plane) = &copy.plane else {
+        return copy
+            .twin
+            .as_ref()
+            .map_or_else(|| Arc::clone(copy), Arc::clone);
+    };
+    let stencil = words.is_some_and(|words| {
+        let slice = match words[1] {
+            4 => words[3],
+            5 => words[5],
+            _ => 0,
+        };
+        slice == 1 || matches!(words[0], 22 | 47 | 60..=64)
+    });
+    match &copy.twin {
+        Some(twin) if stencil => Arc::clone(twin),
+        _ => Arc::clone(plane),
+    }
+}
+
+/// The format an unordered view asking `asked` takes of a twin in
+/// `format`: the 8-bit unsigned one for a stencil plane's twin asked for
+/// a stencil format, the twin's float or normalized one for a depth
+/// plane's or colour twin asked for a depth format or none, else `asked`.
+pub const fn twin_view_format(format: u32, asked: u32) -> u32 {
+    match (asked, format) {
+        (0 | 22 | 47, STENCIL_TWIN) => 62,
+        (0 | 53 | 55 | 19..=21 | 44..=46, 53) => 56,
+        (0 | 39 | 40 | 19..=21 | 44..=46, 39) => 41,
+        _ => asked,
+    }
+}
+
+/// The buffer the stencil plane of the depth-stencil copy `texture` and
+/// its twin are copied through: as large as the plane's every level and
+/// slice at the host's footprints, with unordered access, in the common
+/// state; none when the card refuses it.
+fn through_of(host: &Host, texture: &ID3D12Resource) -> Option<Buffer> {
+    let shape = unsafe { texture.GetDesc() };
+    let planes = u32::from(shape.MipLevels) * u32::from(shape.DepthOrArraySize);
+    let mut bytes = 0_u64;
+    unsafe {
+        host.device().GetCopyableFootprints(
+            &raw const shape,
+            planes,
+            planes,
+            0,
+            None,
+            None,
+            None,
+            Some(&raw mut bytes),
+        );
+    }
+    if bytes == 0 || bytes == u64::MAX {
+        return None;
+    }
+    factory::make(host, factory::Kind::Unordered, bytes)
+}
+
+/// A colour twin, in `format`, of a depth texture of `description`
+/// shaders also write: a texture of its shape with unordered access
+/// alone, made in that state on the card, resident, its mapping waited
+/// for and named; none when the card refuses it, warned of with the
+/// card's error and the run ended for a lost device.
+fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Option<Arc<PcTexture>> {
     let shape = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(description.dimension.cast_signed()),
         Alignment: 0,
@@ -884,6 +1040,8 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
         used_frame: AtomicU64::new(0),
         bytes,
         twin: None,
+        plane: None,
+        through: None,
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
         grown: AtomicBool::new(false),
