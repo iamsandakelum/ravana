@@ -175,6 +175,25 @@ pub struct HostList {
     /// Pooled upload buffers its commands read, given back at its next
     /// reset.
     pooled: Vec<memory::factory::Buffer>,
+    /// Scratch slots of its tables made afresh that show a stand-in.
+    standing: Vec<Standing>,
+}
+
+/// A scratch slot of a table a list made afresh that shows a stand-in:
+/// made again from its title slot at the list's submission once a lead-in
+/// has filled the copy it stands in for.
+#[derive(Debug)]
+pub struct Standing {
+    /// The PC heap holding the scratch slot.
+    pub pc: Arc<PcHeap>,
+    /// The title heap holding the record.
+    pub heap: &'static crate::descriptor::heap::DescriptorHeap,
+    /// The title slot it was made from.
+    pub title_slot: u32,
+    /// The scratch slot.
+    pub pc_slot: u32,
+    /// The copy it stands in for.
+    pub copy: std::sync::Weak<PcTexture>,
 }
 
 /// A copy a PC list moves.
@@ -230,6 +249,7 @@ impl HostList {
             uploads: Vec::new(),
             kept: Vec::new(),
             pooled: Vec::new(),
+            standing: Vec::new(),
         })
     }
 
@@ -473,6 +493,46 @@ impl HostList {
         self.steps.push(Step::Copy { to, from, length });
     }
 
+    /// Notes `standing`, a scratch slot of a table made afresh that showed
+    /// a stand-in, until the list is next reset.
+    pub fn note_standing(&mut self, standing: Standing) {
+        self.standing.push(standing);
+    }
+
+    /// Makes again on `host`, before the list runs, each scratch slot of
+    /// its tables made afresh that showed a stand-in for a copy a lead-in
+    /// has filled since, from the record its title slot holds now, as the
+    /// console's card reads the record as the list runs, unless that is a
+    /// constant view by now, which only the table's own making places; the
+    /// slots made again.
+    pub fn remake_standing(&self, host: &Host) -> usize {
+        let mut made = 0;
+        for standing in &self.standing {
+            let filled = standing
+                .copy
+                .upgrade()
+                .is_some_and(|copy| crate::resource::copies::shown_yet(&copy));
+            let constant = standing
+                .heap
+                .handle(standing.title_slot)
+                .is_none_or(|handle| {
+                    unsafe { crate::descriptor::pc::constant_view(handle) }.is_some()
+                });
+            if filled && !constant {
+                crate::descriptor::pc::make_slot_at(
+                    host,
+                    &standing.pc,
+                    standing.heap,
+                    standing.title_slot,
+                    standing.pc_slot,
+                    true,
+                );
+                made += 1;
+            }
+        }
+        made
+    }
+
     /// Adds `placed`, a title copy recorded on the card at this place, to
     /// what the list asks of title memory at submission, spec 04 3.4 step
     /// 10: title memory counts as written here, so the refreshes,
@@ -634,6 +694,7 @@ impl HostList {
         self.declaring.clear();
         self.uploads.clear();
         self.kept.clear();
+        self.standing.clear();
         self.give_back_pooled();
         self.give_back_slots();
         self.worked = false;

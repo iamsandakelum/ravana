@@ -6,12 +6,13 @@
 //! lead-in has recorded a first upload for shows a texel of mid grey at
 //! half cover instead, kept unbuilt so draws make it again; once a lead-in
 //! has recorded the upload, the slots that showed the stand-in, those
-//! picked only by index too, are made again before that submission's
-//! lists run, as the lists behind the lead-in read the copy filled, so a
-//! texture staged with its first draw never shows the stand-in for a whole
-//! frame. Integer and multisampled views show the copy as before, as grey
-//! means nothing to them, and so do a bake's views, whose uploads go in
-//! the bake's own submission. The runtime turns stand-ins on as it starts
+//! picked only by index and the scratch slots of tables made afresh too,
+//! are made again before that submission's lists run, as the lists behind
+//! the lead-in read the copy filled, so a texture staged with its first
+//! draw never shows the stand-in for a whole frame. Integer and
+//! multisampled views show the copy as before, as grey means nothing to
+//! them, and so do a bake's views, whose uploads go in the bake's own
+//! submission. The runtime turns stand-ins on as it starts
 //! unless `RAVANA_SHOW_AFTER=0`; until then, as in tests, views show their
 //! copies at once. A line a second tells the views made as stand-ins and
 //! the slots made again.
@@ -400,6 +401,14 @@ pub fn swap(host: &Host) {
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
             }
         });
+    }
+}
+
+/// Counts `count` slots made again elsewhere once their copies were
+/// filled: scratch slots of tables made afresh.
+pub fn remade(count: usize) {
+    if count != 0 {
+        COUNTS[1].fetch_add(count as u64, Ordering::Relaxed);
     }
 }
 
