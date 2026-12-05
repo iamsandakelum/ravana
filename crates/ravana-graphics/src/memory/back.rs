@@ -279,6 +279,9 @@ static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 pub struct Plan {
     /// Each declared copy with a card side and its ranges, as offsets.
     declared: Vec<Ranges>,
+    /// Each declared copy and the ranges declared of it, as declared, once
+    /// each: what the copy is done with once the submission has landed.
+    exact: Vec<Ranges>,
     /// Each joined range declared of a copy without one, from its offset,
     /// with the bytes it held before the lists.
     snapshots: Vec<(Arc<Copy>, u64, Vec<u8>)>,
@@ -472,6 +475,7 @@ pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
     costs::add_part(Part::Rehash, rehashing.elapsed());
     let mut plan = Plan {
         ahead,
+        exact: exact_ranges(&declared),
         behind: super::card::sends(),
         ..Plan::default()
     };
@@ -509,6 +513,21 @@ pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
         *ranges = pieces::join_ranges(ranges);
     }
     plan
+}
+
+/// Each copy of `declared` with the ranges declared of it, as declared,
+/// once each, spec 01 3.12: what the copy is done with once the
+/// submission has landed.
+fn exact_ranges(declared: &[Declared]) -> Vec<Ranges> {
+    let mut exact: Vec<Ranges> = Vec::new();
+    for (copy, from, to) in declared {
+        match exact.iter_mut().find(|(known, _)| Arc::ptr_eq(known, copy)) {
+            Some((_, ranges)) if !ranges.contains(&(*from, *to)) => ranges.push((*from, *to)),
+            Some(_) => {}
+            None => exact.push((Arc::clone(copy), vec![(*from, *to)])),
+        }
+    }
+    exact
 }
 
 /// The results buffers and the fetch buffer of at least `fetch` bytes,
@@ -638,6 +657,7 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
     for plan in plans {
         let Plan {
             declared,
+            exact,
             snapshots,
             ahead,
             passes,
@@ -660,7 +680,7 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
             }
             keep_results_pair((card_results, back));
         }
-        done.push(declared);
+        done.push(exact);
     }
     if several {
         cut.sort_unstable_by_key(|(copy, from, to)| (copy.serial(), *from, *to));
@@ -736,7 +756,7 @@ pub fn fetches() -> u64 {
 /// from offset `from` that `before` held before the lists: each piece of
 /// it compared whole with what the copy holds now and merged only where
 /// it differs, counted as copied back by those pieces' bytes, the copy
-/// left as it is when `flying`; then the copy is done with the range.
+/// left as it is when `flying`.
 fn merge_snapshot(copy: &Copy, from: u64, before: &[u8], flying: bool) {
     let (start, length) = copy.range();
     let to = from + before.len() as u64;
@@ -762,7 +782,6 @@ fn merge_snapshot(copy: &Copy, from: u64, before: &[u8], flying: bool) {
     }
     MERGED.fetch_add(merged, Ordering::Relaxed);
     costs::add(Cost::CopyBack, Duration::ZERO, merged);
-    copy.done(&[(from, to)]);
 }
 
 /// Brings the `flagged` parts of pieces, (copy, from, to) offsets, down

@@ -468,8 +468,8 @@ fn copies_without_card_sides_do_not_wait() {
 
 /// Title copies go through the safe path: bytes copied between places in
 /// a buffer of our own land whole, overlapping ranges as if through a
-/// buffer between, and a copy from memory nothing maps is left out with
-/// its destination as it was.
+/// buffer between, and a copy from memory nothing maps puts zeros where it
+/// cannot read, as unmapped pages of a tiled source read as zeros.
 #[test]
 fn title_copies_go_through_the_safe_path() {
     use crate::memory::copy::copy_title;
@@ -480,8 +480,8 @@ fn title_copies_go_through_the_safe_path() {
     assert_eq!(bytes[128..192], (0..64).collect::<Vec<u8>>()[..]);
     assert!(copy_title(base + 8, base, 16));
     assert_eq!(bytes[8..24], (0..16).collect::<Vec<u8>>()[..]);
-    assert!(!copy_title(base + 200, 0x1000, 16));
-    assert_eq!(bytes[200..216], (200..216).collect::<Vec<u8>>()[..]);
+    assert!(copy_title(base + 200, 0x1000, 16));
+    assert_eq!(bytes[200..216], [0; 16]);
 }
 
 /// Spec 01 3.28: reading title memory never faults, even over the top of
@@ -2258,8 +2258,10 @@ fn flights_past_the_most_lists_wait_for_landings() {
 /// pending until every submission that declared it is done with it. Range
 /// a declared three times by submission 3 and b by 3, then a by 4: done
 /// with a and b frees b alone; a declared by 5, done frees nothing, done
-/// again frees a. A refresh meanwhile leaves the pending range alone and
-/// brings up only the gaps beside it.
+/// again frees a. A range declared whole by submission 6 and a range
+/// inside it by 7: done with the whole range leaves the inner one pending,
+/// its own writer not done yet. A refresh meanwhile leaves the pending
+/// range alone and brings up only the gaps beside it.
 #[test]
 fn ranges_stay_pending_while_declared() {
     let _turn = super::host::CARD
@@ -2287,6 +2289,13 @@ fn ranges_stay_pending_while_declared() {
     copy.done(&[a]);
     assert_eq!(copy.pending(), [a]);
     copy.done(&[a]);
+    assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
+    let (whole, inside) = ((0, 8_000), (2_000, 2_500));
+    copy.declare(whole, 6);
+    copy.declare(inside, 7);
+    copy.done(&[whole]);
+    assert_eq!(copy.pending(), [inside]);
+    copy.done(&[inside]);
     assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
     assert_eq!(copy.refresh(start, 8_000), 8_000);
     drop(copy);

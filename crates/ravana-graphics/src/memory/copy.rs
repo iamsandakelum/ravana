@@ -510,7 +510,9 @@ pub struct Copy {
 
 /// Puts the runs where `merged` differs from `title`, both of title
 /// memory at `at`, into title memory, told to the watch; a run that cannot
-/// be put is warned of. Whether any byte was put.
+/// be put while a change of mapping is under way is put again once it has
+/// ended, and one that still cannot is warned of. Whether any byte was
+/// put.
 fn put_runs(at: usize, merged: &[u8], title: &[u8]) -> bool {
     let mut index = 0;
     let mut put = false;
@@ -522,7 +524,13 @@ fn put_runs(at: usize, merged: &[u8], title: &[u8]) -> bool {
         let end = (index..merged.len())
             .find(|&place| merged[place] == title[place])
             .unwrap_or(merged.len());
-        if !ravana_sys::safe::write(at + index, &merged[index..end]) {
+        let run = &merged[index..end];
+        let since = ravana_watch::mapping::changes();
+        let written = ravana_sys::safe::write(at + index, run)
+            || ravana_watch::mapping::retry_after_change(since, || {
+                ravana_sys::safe::write(at + index, run)
+            });
+        if !written {
             tracing::warn!(target: "d3d12", address = format_args!("{:#x}", at + index), "what shaders wrote could not be put into title memory");
         }
         ravana_watch::ask::our_writes(at + index, end - index);
@@ -613,10 +621,12 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// [`read_title`] reads, a book view's bytes from its pages, and written
 /// through the safe path, which makes memory kept only in the books of
 /// views real as any touch does, overlapping ranges as if through a
-/// buffer between. A source that cannot be read whole leaves the copy
-/// out, and a destination that cannot be written whole cuts it short, each
-/// warned the first 16 times; what was written is told to the write log so
-/// later refreshes take it. Whether it was done whole.
+/// buffer between. A source that cannot be read whole is copied with
+/// zeros for the 4 KiB pages it cannot read, as unmapped pages of a tiled
+/// source read as zeros, and a destination that cannot be written whole
+/// cuts the copy short, each warned the first 16 times; what was written
+/// is told to the write log so later refreshes take it. Whether it was
+/// written whole.
 pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     let (Ok(to), Ok(from), Ok(bytes)) = (
         usize::try_from(to),
@@ -631,9 +641,8 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
             to,
             from,
             bytes,
-            "a title copy from memory that cannot be read is left out",
+            "a title copy from memory partly unreadable copies zeros for the pages it cannot read",
         );
-        return false;
     }
     let written = ravana_sys::safe::write(to, &held);
     ravana_watch::ask::our_writes(to, bytes);
@@ -995,18 +1004,16 @@ impl Copy {
             .collect()
     }
 
-    /// Done with `ranges` of a submission that has landed, spec 01 3.12:
-    /// each pending range among them has one writer fewer, and goes once
-    /// none is left.
+    /// Done with `ranges` of a submission that has landed, as it declared
+    /// them, spec 01 3.12: each pending range that is one of them exactly
+    /// has one writer fewer, and goes once none is left; a range inside one
+    /// of them that another submission declared stays its writer's.
     pub fn done(&self, ranges: &[(u64, u64)]) {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain_mut(|writes| {
-                let among = ranges
-                    .iter()
-                    .any(|&(from, to)| from <= writes.range.0 && writes.range.1 <= to);
-                if among {
+                if ranges.contains(&writes.range) {
                     writes.writers = writes.writers.saturating_sub(1);
                 }
                 writes.writers > 0
