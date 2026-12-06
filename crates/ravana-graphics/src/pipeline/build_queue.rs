@@ -28,17 +28,21 @@
 //! frame 20 seconds, under the title's own 30-second watchdog; a draw
 //! whose pipeline is still being made when the budget runs out is dropped
 //! for that frame and counted by kind, a line a second saying how many
-//! when any were. A record first asked for 30 seconds
-//! ago with no result yet is made by the draw asking, so a worker that
-//! stopped or hangs, or a record the queue lost, does not leave it out for
-//! ever; a worker that takes a record made meanwhile does not make it again.
+//! when any were. A record first asked for 30 seconds ago with no result
+//! yet goes to the front of the list it waits in, unless a worker is
+//! making it, with a worker more for the burst while every general worker
+//! is busy, one that ends when no draw's record waits, four at most; its
+//! calls are dropped until it is made and counted, so a list thread never
+//! makes a pipeline. With `RAVANA_PIPELINE_RUSH=0` the draw asking makes it
+//! on its own thread instead. A worker that takes a record made meanwhile
+//! does not make it again.
 //! A thread of the game's may be held until nothing is queued, for a
 //! longest time, as the making of its render phases is with
 //! `RAVANA_PHASES_HOLD=1`, and the records created and those started at
 //! their creation are counted for it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -78,6 +82,10 @@ static PIPELINE_WAIT_SHARED: Flag = Flag::new("RAVANA_PIPELINE_WAIT_SHARED", Rul
 /// Every pipeline started early at its creation at `1`.
 static EARLY_ALL: Flag = Flag::new("RAVANA_EARLY_ALL", Rule::OnlyIfOne);
 
+/// Records draws found late go to the front of the workers' queue, their
+/// calls dropped until made, unless `0`, which has the draw make them.
+static RUSH: Flag = Flag::new("RAVANA_PIPELINE_RUSH", Rule::OnUnlessZero);
+
 /// The screen wait by default.
 const SCREEN_WAIT_DEFAULT: i64 = 10_000;
 
@@ -107,8 +115,23 @@ static CREATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// The step a hold looks at the queue again after.
 const HOLD_STEP: Duration = Duration::from_millis(50);
 
-/// How long after a record was first asked for a draw makes it itself.
+/// How long after its first ask a record without a result is late.
 const ASK_PATIENCE: Duration = Duration::from_secs(30);
+
+/// The most workers for bursts of late records at once.
+const BURSTS_MOST: usize = 4;
+
+/// General workers started.
+static GENERAL: AtomicUsize = AtomicUsize::new(0);
+
+/// General workers making a record now.
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// Workers for bursts running now.
+static BURSTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Workers for bursts started so far, which numbers them.
+static BURSTS_STARTED: AtomicU64 = AtomicU64::new(0);
 
 /// What a frame spent of a wait budget.
 #[derive(Debug, Clone, Copy)]
@@ -219,11 +242,14 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// Calls dropped because the PC refused their pipeline.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// Host pipelines draws made themselves after waiting in vain.
-static RECOVERED: AtomicU64 = AtomicU64::new(0);
+/// Records draws found late.
+static LATE_RECORDS: AtomicU64 = AtomicU64::new(0);
 
 /// How many of those are said.
-const RECOVERED_TOLD: u64 = 8;
+const LATE_TOLD: u64 = 8;
+
+/// Calls dropped with their records late.
+static LATE_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The four lists.
 #[derive(Debug, Default)]
@@ -338,6 +364,52 @@ impl Queue {
                 .wait(lists)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// The next record a draw asked for, a screen pass first, standing it
+    /// as being made; none when no draw's record waits.
+    pub fn pop_asked(&self) -> Option<Arc<Record>> {
+        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = lists
+            .screen
+            .pop_front()
+            .or_else(|| lists.requested.pop_front());
+        if let Some(record) = &taken {
+            record.set_priority(MAKING);
+        }
+        taken
+    }
+
+    /// Moves `record`, as asked for, to the front of the list of screen
+    /// passes for a screen pass while they have one, else of the asked
+    /// list, out of the place it waited in; an entry it leaves in an early
+    /// list is dropped when popped, and a record new to the queue is
+    /// counted as queued. Wakes the workers. Whether it moved: not when it
+    /// has a result or a worker is making it.
+    pub fn rush(&self, record: &Arc<Record>) -> bool {
+        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = record.priority();
+        if before == MAKING || record.result().is_some() {
+            return false;
+        }
+        lists.screen.retain(|queued| !Arc::ptr_eq(queued, record));
+        lists
+            .requested
+            .retain(|queued| !Arc::ptr_eq(queued, record));
+        record.set_priority(REQUESTED);
+        if record.screen() && self.screen_waits {
+            lists.screen.push_front(Arc::clone(record));
+        } else {
+            lists.requested.push_front(Arc::clone(record));
+        }
+        if before == NOT_QUEUED {
+            lists.queued += 1;
+            lists.peak = lists.peak.max(lists.queued);
+            self.left.store(lists.queued, Ordering::Relaxed);
+        }
+        drop(lists);
+        self.work.notify_all();
+        true
     }
 
     /// Takes the next record from `lists` for a worker as [`Queue::pop`]
@@ -462,6 +534,7 @@ fn workers() -> usize {
                 });
             if spawned.is_ok() {
                 started += 1;
+                GENERAL.fetch_add(usize::from(!screens_only), Ordering::Relaxed);
             }
         }
         tracing::info!(target: "pipelines", general, screens, slow = slow.min(64), started, "pipeline workers started");
@@ -475,24 +548,76 @@ fn workers() -> usize {
 }
 
 /// A worker's life: takes the next record, makes it unless a draw made
-/// it meanwhile, and publishes what came of it, over and over.
+/// it meanwhile, and publishes what came of it, over and over; a general
+/// worker counts as busy while it has one.
 fn work(screens_only: bool, slow_limit: usize) {
+    let general = usize::from(!screens_only);
     loop {
         let record = QUEUE.next(screens_only, slow_limit);
-        let result = record.result().cloned().unwrap_or_else(|| {
-            let ticket = super::admission::admit();
-            if let Some(made) = record.result() {
-                return made.clone();
-            }
-            let started = Instant::now();
-            let made = host_build::make(&record);
-            super::admission::end(ticket);
-            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            super::history::note_made(&record.key_hex(), ms);
-            made
-        });
-        made(&record, result);
+        BUSY.fetch_add(general, Ordering::AcqRel);
+        make_taken(&record);
+        BUSY.fetch_sub(general, Ordering::AcqRel);
     }
+}
+
+/// Makes `record`, taken from the queue, within the room the PC's free
+/// commit leaves, unless a draw made it meanwhile, and publishes what came
+/// of it.
+fn make_taken(record: &Record) {
+    let result = record.result().cloned().unwrap_or_else(|| {
+        let ticket = super::admission::admit();
+        if let Some(made) = record.result() {
+            return made.clone();
+        }
+        let started = Instant::now();
+        let made = host_build::make(record);
+        super::admission::end(ticket);
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        super::history::note_made(&record.key_hex(), ms);
+        made
+    });
+    made(record, result);
+}
+
+/// A worker for a burst of late records: makes the records draws asked
+/// for until none waits, then ends.
+fn burst() {
+    while let Some(record) = QUEUE.pop_asked() {
+        make_taken(&record);
+    }
+    BURSTS.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Whether a worker for a burst is wanted with `busy` of `general` general
+/// workers making records and `bursts` such workers running: only while
+/// every general worker is busy, four at most.
+const fn burst_wanted(busy: usize, general: usize, bursts: usize) -> bool {
+    general > 0 && busy >= general && bursts < BURSTS_MOST
+}
+
+/// Starts a worker for a burst of late records, at the general workers'
+/// priority, when one is wanted: whether one started.
+fn add_burst() -> bool {
+    let general = GENERAL.load(Ordering::Acquire);
+    let busy = BUSY.load(Ordering::Acquire);
+    let counted = BURSTS.try_update(Ordering::AcqRel, Ordering::Acquire, |bursts| {
+        burst_wanted(busy, general, bursts).then_some(bursts + 1)
+    });
+    if counted.is_err() {
+        return false;
+    }
+    let number = BURSTS_STARTED.fetch_add(1, Ordering::Relaxed);
+    let level = if LOWEST.on() { -2 } else { -1 };
+    let spawned = std::thread::Builder::new()
+        .name(format!("ravana pipelines burst {number}"))
+        .spawn(move || {
+            let _ = ravana_sys::cpu::set_current_thread_level(level);
+            burst();
+        });
+    if spawned.is_err() {
+        BURSTS.fetch_sub(1, Ordering::AcqRel);
+    }
+    spawned.is_ok()
 }
 
 /// Publishes `result` as `record`'s and ends its slow build if it was one;
@@ -650,20 +775,22 @@ pub fn request(record: &Arc<Record>) {
 
 /// The host pipeline of `record` for a draw or dispatch, spec 09 3.6:
 /// started as asked for when it has none yet, then waited for within the
-/// frame's budget of its kind, spec 09 3.8, and made on this thread after
-/// 30 seconds without it; none when it is refused or the budget ran out
-/// first.
+/// frame's budget of its kind, spec 09 3.8; 30 seconds after its first ask
+/// without it, late, moved to the front of the workers' queue, or made on
+/// this thread with `RAVANA_PIPELINE_RUSH=0`; none when it is refused or
+/// the budget ran out first.
 pub fn ask(record: &Arc<Record>) -> Option<Arc<HostPipeline>> {
-    ask_patiently(record, ASK_PATIENCE, budget)
+    ask_patiently(record, ASK_PATIENCE, RUSH.on(), budget)
 }
 
-/// [`ask`] on the budgets `budget` gives each kind, the pipeline made on
-/// this thread when `patience` has passed since the record was first asked
-/// for without a result, the first result published standing; said for
-/// the first few.
+/// [`ask`] on the budgets `budget` gives each kind, a record without a
+/// result `patience` after its first ask late: with `rush`, moved to the
+/// front of the workers' queue and its call dropped, else made on this
+/// thread, the first result published standing; said for the first few.
 fn ask_patiently(
     record: &Arc<Record>,
     patience: Duration,
+    rush: bool,
     budget: fn(Kind) -> Duration,
 ) -> Option<Arc<HostPipeline>> {
     if record.left_out().is_some() {
@@ -683,7 +810,7 @@ fn ask_patiently(
         })
         .or_else(|| {
             (asked.elapsed() >= patience)
-                .then(|| recover(record, patience))
+                .then(|| late(record, patience, rush))
                 .flatten()
         })?;
     let made = made.as_ref().ok().map(Arc::clone);
@@ -784,11 +911,27 @@ fn within<'a>(
     made
 }
 
-/// Makes `record` on this thread, publishing what came of it, as `patience`
-/// passed since it was first asked for; said for the first few.
-fn recover(record: &Record, patience: Duration) -> Option<&super::record::Made> {
-    let count = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
-    if count <= RECOVERED_TOLD {
+/// What a draw does with `record`, without a result `patience` after its
+/// first ask: with `rush`, counts its call dropped and, the first time,
+/// moves it to the front of the workers' queue unless one is making it,
+/// with a worker more for the burst while every general worker is busy,
+/// making nothing here; without, makes it on this thread and publishes
+/// what came of it. Said for the first few records.
+fn late(record: &Arc<Record>, patience: Duration, rush: bool) -> Option<&super::record::Made> {
+    if rush {
+        LATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        if record.note_late() {
+            let front = QUEUE.rush(record);
+            let burst = front && add_burst();
+            let count = LATE_RECORDS.fetch_add(1, Ordering::Relaxed) + 1;
+            if count <= LATE_TOLD {
+                tracing::warn!(target: "pipelines", pipeline = %record.key_hex(), seconds = patience.as_secs(), count, front, burst, "a pipeline the workers did not make in time goes to the front of their queue unless one is making it, its calls dropped until it is made");
+            }
+        }
+        return None;
+    }
+    let count = LATE_RECORDS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= LATE_TOLD {
         tracing::warn!(target: "pipelines", pipeline = %record.key_hex(), seconds = patience.as_secs(), count, "a pipeline the workers did not make in time is made by the draw asking for it");
     }
     record.publish(host_build::make(record));
@@ -818,13 +961,13 @@ pub fn dropped_by_kind() -> [u64; 3] {
         .map(|count| count.load(Ordering::Relaxed))
 }
 
-/// Each kind's calls dropped a frame over the `frames` since the counts in
+/// Each count's calls a frame over the `frames` since the counts in
 /// `last` were taken, which become `totals`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "calls and frames in a second are far below 2^52"
 )]
-fn per_frame(totals: [u64; 3], last: &[AtomicU64; 3], frames: u64) -> [f64; 3] {
+fn per_frame<const N: usize>(totals: [u64; N], last: &[AtomicU64; N], frames: u64) -> [f64; N] {
     std::array::from_fn(|kind| {
         let since = totals[kind].saturating_sub(last[kind].swap(totals[kind], Ordering::Relaxed));
         if frames == 0 {
@@ -836,17 +979,26 @@ fn per_frame(totals: [u64; 3], last: &[AtomicU64; 3], frames: u64) -> [f64; 3] {
 }
 
 /// Says after the frame line, for a second of `frames` frames, how many
-/// calls a frame were dropped while their pipelines were made, by kind;
-/// nothing for a second with none.
+/// calls a frame were dropped while their pipelines were made, by kind,
+/// and how many of them with their records late; nothing for a second with
+/// none.
 fn speak(frames: u64, _long: bool) {
-    static LAST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-    let [ordinary, screen, compute] = per_frame(dropped_by_kind(), &LAST, frames);
+    static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let by_kind = dropped_by_kind();
+    let totals = [
+        by_kind[0],
+        by_kind[1],
+        by_kind[2],
+        LATE_CALLS.load(Ordering::Relaxed),
+    ];
+    let [ordinary, screen, compute, late] = per_frame(totals, &LAST, frames);
     if ordinary + screen + compute > 0.0 {
         tracing::info!(
             target: "pipelines",
             ordinary = format_args!("{ordinary:.1}"),
             screen = format_args!("{screen:.1}"),
             compute = format_args!("{compute:.1}"),
+            late = format_args!("{late:.1}"),
             "calls a frame dropped while their pipelines are made"
         );
     }
@@ -864,8 +1016,8 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        Held, Kind, MOST_HELD, Queue, Spent, general_workers, hold_left, hold_with, per_frame,
-        reserve, settle, slow_limit, within,
+        Held, Kind, MOST_HELD, Queue, Spent, burst_wanted, general_workers, hold_left, hold_with,
+        per_frame, reserve, settle, slow_limit, within,
     };
     use crate::list::object::{List, make_list};
     use crate::list::state::{draw, set_pipeline};
@@ -1016,10 +1168,10 @@ mod tests {
         assert!(same(queue.pop(false, 4).as_ref(), &world));
     }
 
-    /// A record no worker will take is dropped while its pipeline is
-    /// being made, waiting no more than the frame's budget; once its
-    /// patience since it was first asked for runs out, the draw asking makes
-    /// it, and what came of it stands.
+    /// With `RAVANA_PIPELINE_RUSH=0`, a record no worker will take is
+    /// dropped while its pipeline is being made, waiting no more than the
+    /// frame's budget; once its patience since it was first asked for runs
+    /// out, the draw asking makes it, and what came of it stands.
     #[test]
     fn asks_recover() {
         let record = Arc::new(Record::new(Vec::new(), None));
@@ -1027,14 +1179,104 @@ mod tests {
         let dropped = super::dropped_being_made();
         let started = Instant::now();
         let small = |_| Duration::from_millis(20);
-        assert!(super::ask_patiently(&record, Duration::from_millis(200), small).is_none());
+        assert!(super::ask_patiently(&record, Duration::from_millis(200), false, small).is_none());
         assert!(started.elapsed() < Duration::from_millis(150));
         assert!(record.result().is_none());
         assert!(super::dropped_being_made() > dropped);
         std::thread::sleep(Duration::from_millis(250));
-        assert!(super::ask_patiently(&record, Duration::from_millis(200), small).is_none());
+        assert!(super::ask_patiently(&record, Duration::from_millis(200), false, small).is_none());
         assert!(record.result().is_some_and(Result::is_err));
         assert_eq!(record.priority(), MAKING);
+    }
+
+    /// By default a record no worker will take is dropped past its
+    /// patience as well: nothing is made on the asking thread, each such
+    /// call is counted late and the record is found late once.
+    #[test]
+    fn late_asks_make_nothing() {
+        use std::sync::atomic::Ordering;
+        let record = Arc::new(Record::new(Vec::new(), None));
+        record.set_priority(MAKING);
+        let small = |_| Duration::from_millis(20);
+        let patience = Duration::from_millis(100);
+        assert!(super::ask_patiently(&record, patience, true, small).is_none());
+        std::thread::sleep(Duration::from_millis(150));
+        let late = super::LATE_CALLS.load(Ordering::Relaxed);
+        let started = Instant::now();
+        assert!(super::ask_patiently(&record, patience, true, small).is_none());
+        assert!(super::ask_patiently(&record, patience, true, small).is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(record.result().is_none());
+        assert!(super::LATE_CALLS.load(Ordering::Relaxed) >= late + 2);
+        assert!(!record.note_late());
+        assert_eq!(record.priority(), MAKING);
+    }
+
+    /// A pass over the screen of shaders of `tag`'s bytes.
+    fn pass(tag: u8) -> Arc<Record> {
+        Arc::new(Record::new(
+            vec![
+                intern("vertex", &[tag; 24]),
+                intern("pixel", &[tag ^ 0xFF; 24]),
+            ],
+            Some(GraphicsState {
+                target_count: 1,
+                topology: 3,
+                ..GraphicsState::default()
+            }),
+        ))
+    }
+
+    /// A late record goes to the front of the list it waits in, an early
+    /// one to the front of the asked list with its early entry dropped when
+    /// popped, one new to the queue counted, a screen pass to the front of
+    /// the screen list; one being made or made stays; a burst takes asked
+    /// records alone.
+    #[test]
+    fn late_records_go_to_the_front() {
+        let queue = Queue::new(true);
+        let (a, b, c, d) = (record(0xA1), record(0xA2), record(0xA3), record(0xA4));
+        queue.start(&a, REQUESTED, false);
+        queue.start(&b, REQUESTED, false);
+        queue.start(&c, EARLY, false);
+        queue.start(&d, REQUESTED, false);
+        assert!(queue.rush(&d));
+        assert!(queue.rush(&c));
+        assert_eq!(c.priority(), REQUESTED);
+        assert_eq!(queue.queued(), 4);
+        assert!(same(queue.pop_asked().as_ref(), &c));
+        assert!(same(queue.pop_asked().as_ref(), &d));
+        assert!(!queue.rush(&d));
+        assert!(same(queue.pop(false, 4).as_ref(), &a));
+        assert!(same(queue.pop_asked().as_ref(), &b));
+        assert!(queue.pop_asked().is_none());
+        assert!(queue.pop(false, 4).is_none());
+        let fresh = record(0xA5);
+        assert!(queue.rush(&fresh));
+        assert_eq!(queue.queued(), 5);
+        let made = record(0xA6);
+        made.publish(Err(Arc::from("made for the test")));
+        assert!(!queue.rush(&made));
+        let (first, second) = (pass(0xA7), pass(0xA8));
+        assert!(first.screen() && second.screen());
+        queue.start(&first, REQUESTED, false);
+        queue.start(&second, REQUESTED, false);
+        assert!(queue.rush(&second));
+        assert!(same(queue.pop(true, 4).as_ref(), &second));
+        assert!(same(queue.pop(true, 4).as_ref(), &first));
+        assert!(same(queue.pop_asked().as_ref(), &fresh));
+        assert_eq!(queue.queued(), 7);
+    }
+
+    /// A worker for a burst is wanted only while every general worker is
+    /// busy, four at most, and never without general workers.
+    #[test]
+    fn bursts_only_while_all_are_busy() {
+        assert!(burst_wanted(8, 8, 0));
+        assert!(burst_wanted(8, 8, 3));
+        assert!(!burst_wanted(8, 8, 4));
+        assert!(!burst_wanted(7, 8, 0));
+        assert!(!burst_wanted(0, 0, 0));
     }
 
     /// Spec 09 3.8: shared, a wait reserves what is left of the frame's

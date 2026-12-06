@@ -1,7 +1,7 @@
 //! The game's render phases made with the pipelines queued built: the game
 //! makes its render phases once, after the start press, their makers
 //! creating its second batch of pipelines, and then waits for its own
-//! pipeline work. With `RAVANA_PHASES_HOLD=1` code put after that function
+//! pipeline work. Unless `RAVANA_PHASES_HOLD=0` code put after that function
 //! waits too, on the same thread, until no pipeline is queued for building,
 //! at most `RAVANA_PHASES_HOLD_S` seconds (300 unless set), so the world
 //! starts with the pipelines earlier play asked for built and its first
@@ -15,9 +15,9 @@ use ravana_core::switches::{Flag, Number, Rule};
 use ravana_graphics::pipeline::build_queue;
 use ravana_sys::patch::{self, detour};
 
-/// `RAVANA_PHASES_HOLD`, only with 1: the render phases' making waits for
+/// `RAVANA_PHASES_HOLD`, on unless 0: the render phases' making waits for
 /// the pipelines queued.
-static PHASES_HOLD: Flag = Flag::new("RAVANA_PHASES_HOLD", Rule::OnlyIfOne);
+static PHASES_HOLD: Flag = Flag::new("RAVANA_PHASES_HOLD", Rule::OnUnlessZero);
 
 /// `RAVANA_PHASES_HOLD_S`: the longest the hold lasts, in seconds.
 static HOLD_S: Number = Number::new("RAVANA_PHASES_HOLD_S");
@@ -62,7 +62,7 @@ extern "system" fn making() -> u64 {
 }
 
 /// Takes over the render phases' making in the image at `base`, whose
-/// executable hashes to `build`, with `RAVANA_PHASES_HOLD=1`, its start
+/// executable hashes to `build`, unless `RAVANA_PHASES_HOLD=0`, its start
 /// checked first; left as it was, and logged, when the build is unknown or
 /// the start differs. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {

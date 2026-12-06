@@ -1012,13 +1012,18 @@ fn make_slot_in(
         .as_ref()
         .and_then(|view| make_view(host, staging, view, for_draw));
     let made = shows.is_some();
-    if let (Some(old), Some(new)) = (before, view.as_ref())
-        && ((!made && (!for_draw || registry_waits_for(new)))
-            || held_for(shows.as_ref(), old, new, handle)
-            || token_waits(shows.as_ref(), new))
-        && super::kin::keeps(old, new)
-    {
-        return Slot::Kept;
+    if let (Some(old), Some(new)) = (before, view.as_ref()) {
+        let kept = if !made && registry_waits_for(new) {
+            registry_keeps(old, new)
+        } else {
+            ((!made && !for_draw)
+                || held_for(shows.as_ref(), old, new, handle)
+                || token_waits(shows.as_ref(), new))
+                && super::kin::keeps(old, new)
+        };
+        if kept {
+            return Slot::Kept;
+        }
     }
     if !made {
         if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
@@ -1685,6 +1690,33 @@ fn placed_texture_view(
 /// made from title memory as before.
 fn registry_waits(unordered: bool, resource: &[u32; 14], view: &[u32; 16]) -> bool {
     !unordered && !copies::baking() && crate::resource::events::placing::takes(resource, view)
+}
+
+/// Whether a slot showing the title view `old` keeps showing it while the
+/// registry's texture for `new` waits, as the reference holds a slot: the
+/// same texture at other levels or at another residency, or at the same
+/// levels placed elsewhere or made again since, as
+/// [`crate::resource::events::kept`] says; a slot of another texture is
+/// made at once.
+fn registry_keeps(old: &TitleView, new: &TitleView) -> bool {
+    let (
+        TitleView::Placed {
+            unordered: false,
+            resource: was,
+            view: shown,
+        },
+        TitleView::Placed {
+            unordered: false,
+            resource: now,
+            view: asked,
+        },
+    ) = (old, new)
+    else {
+        return false;
+    };
+    let (_, was) = crate::resource::placed::key_of(0, was);
+    let (_, now) = crate::resource::placed::key_of(0, now);
+    crate::resource::events::kept::keeps(&was, shown, &now, asked)
 }
 
 /// Whether the title view `new`, of which no view could be made, waits for

@@ -6,7 +6,12 @@
 //! and every mesh program past the 32 KiB output cap with the pixel
 //! programs the pipeline pack pairs it with, and what its outputs come to
 //! kept to the columns each pixel program's own PC module reads. The rows
-//! go to files in the folder, the counts after the corpus's report.
+//! go to files in the folder, the counts after the corpus's report. Each
+//! program translated whose key `RAVANA_BENCH_KEYS` names is written to
+//! the folder `RAVANA_BENCH_SAVE` names as the runtime saves it: its
+//! container as `<key>.<stage>.cdxil`, its translation as
+//! `<key>.<stage>.dxil` and what that declares as `<key>.<stage>.txt`, for
+//! a replacement to be written against.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -17,10 +22,10 @@ use anyhow::{Context, Result};
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::emit::ladder::Rung;
 use ravana_programs::emit::translate::HostProgram;
-use ravana_programs::isa;
 use ravana_programs::native::{self, Stage, StageIo};
 use ravana_programs::pack::{self, Pack, Slot};
 use ravana_programs::signature::{Signature, SignatureElement};
+use ravana_programs::{isa, lift};
 
 /// The bytes of outputs a host's mesh group holds.
 const OUTPUT_BYTES: u32 = 32 * 1024;
@@ -139,6 +144,9 @@ fn elements(bytes: &[u8], tag: Tag) -> Vec<Element> {
 /// A listed program.
 #[derive(Debug, Clone)]
 struct Row {
+    /// Its key, the first 16 hexadecimal digits of its container's hash,
+    /// which the runtime's log names it by.
+    short: String,
     /// Its container's digest.
     digest: [u8; 16],
     /// The digest its container's header carries, which the translator's
@@ -235,6 +243,8 @@ impl Found {
         wanted: &Wanted,
     ) {
         let digest = digest(data);
+        let short = format!("{:016x}", lift::key(data));
+        save(&short, program.stage, data, translated);
         let header = Container::parse(data).map_or([0; 16], |container| container.digest);
         let finished = &translated.finished;
         let (implicit, quads) = counted(program);
@@ -246,6 +256,7 @@ impl Found {
             || capped;
         if listed {
             self.rows.push(Row {
+                short,
                 digest,
                 header,
                 name: name.to_owned(),
@@ -278,6 +289,59 @@ impl Found {
                 inputs: elements(&finished.container, Tag::ISG1),
             });
         }
+    }
+}
+
+/// The word the runtime names programs of `stage` by in the files it
+/// saves; none for a stage it keeps no programs of.
+const fn stage_word(stage: Stage) -> Option<&'static str> {
+    match stage {
+        Stage::Cs => Some("compute"),
+        Stage::Ps => Some("pixel"),
+        Stage::Vs => Some("vertex"),
+        Stage::Ms => Some("mesh"),
+        _ => None,
+    }
+}
+
+/// Writes the container `data` of the program whose key is `short`, its
+/// translation `translated` and what that declares to the folder
+/// `RAVANA_BENCH_SAVE` names, when `RAVANA_BENCH_KEYS` names the program:
+/// as the runtime saves them, `<short>.<stage>.cdxil`, `.dxil` and `.txt`.
+/// A write that fails is said.
+fn save(short: &str, stage: Stage, data: &[u8], translated: &HostProgram) {
+    let (Some(folder), Ok(keys)) = (
+        std::env::var_os("RAVANA_BENCH_SAVE"),
+        std::env::var("RAVANA_BENCH_KEYS"),
+    ) else {
+        return;
+    };
+    let Some(word) = stage_word(stage) else {
+        return;
+    };
+    if !keys
+        .split(',')
+        .any(|key| key.trim().eq_ignore_ascii_case(short))
+    {
+        return;
+    }
+    let folder = Path::new(&folder);
+    let written = std::fs::create_dir_all(folder)
+        .and_then(|()| std::fs::write(folder.join(format!("{short}.{word}.cdxil")), data))
+        .and_then(|()| {
+            std::fs::write(
+                folder.join(format!("{short}.{word}.dxil")),
+                &translated.finished.container,
+            )
+        })
+        .and_then(|()| {
+            std::fs::write(
+                folder.join(format!("{short}.{word}.txt")),
+                translated.interface() + "\n",
+            )
+        });
+    if let Err(error) = written {
+        eprintln!("{short}: not saved: {error}");
     }
 }
 
@@ -438,12 +502,13 @@ fn write_programs(folder: &Path, found: &Found) -> Result<()> {
     let mut rows = found.rows.clone();
     rows.sort_by(|a, b| (a.stage, &a.name).cmp(&(b.stage, &b.name)));
     let mut text = String::from(
-        "digest\theader digest\tname\tstage\twave\tthreads\tvgprs\tbytes\trung\timplicit level samples\tquad masks\tpast the mesh cap\tinexact\n",
+        "short\tdigest\theader digest\tname\tstage\twave\tthreads\tvgprs\tbytes\trung\timplicit level samples\tquad masks\tpast the mesh cap\tinexact\n",
     );
     for row in &rows {
         let _ = writeln!(
             text,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            row.short,
             hex(&row.digest),
             hex(&row.header),
             row.name,

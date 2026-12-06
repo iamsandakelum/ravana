@@ -33,9 +33,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_HEAP_DESC,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_ALIASING_BARRIER,
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES,
-    ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_STATES, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Pageable,
+    ID3D12Resource,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -45,6 +46,67 @@ use crate::residency;
 
 /// Whether copies are cut from blocks: `RAVANA_TEXTURE_POOL`, on unless 0.
 static POOL: Flag = Flag::new("RAVANA_TEXTURE_POOL", Rule::OnUnlessZero);
+
+/// Whether a texture of 128 KiB or less at the default 64 KiB placement is
+/// placed on 4 KiB where the host allows it and it then takes less, as the
+/// title streams tens of thousands of textures smaller than 64 KiB, each
+/// taking that at the default: `RAVANA_SMALL_TEXTURES`, only when set to 1.
+static SMALL_TEXTURES: Flag = Flag::new("RAVANA_SMALL_TEXTURES", Rule::OnlyIfOne);
+
+/// Whether the tests place small textures on 4 KiB whatever the switch
+/// says.
+#[cfg(test)]
+pub(crate) static SMALL_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// The bytes, at the default placement, up to which a texture is placed on
+/// 4 KiB where the host allows it.
+const SMALL: u64 = 128 << 10;
+
+/// The host's small placement: 4 KiB.
+const SMALL_ALIGNMENT: u64 = 4 << 10;
+
+/// Textures placed on 4 KiB since the start.
+static SMALL_PLACED: AtomicU64 = AtomicU64::new(0);
+
+/// Textures placed on 4 KiB since the start.
+pub fn small_placed() -> u64 {
+    SMALL_PLACED.load(Ordering::Relaxed)
+}
+
+/// Whether small textures are placed on 4 KiB, as `RAVANA_SMALL_TEXTURES`
+/// says or a test has it.
+fn small_textures() -> bool {
+    #[cfg(test)]
+    if SMALL_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    SMALL_TEXTURES.on()
+}
+
+/// The description and allocation `shape` is placed with on `device`, the
+/// default placement's `info` given: on 4 KiB where small textures are,
+/// it takes 128 KiB or less at the default, and the host allows 4 KiB and
+/// then gives it fewer bytes; else as it is.
+fn small_placement(
+    device: &ID3D12Device,
+    shape: D3D12_RESOURCE_DESC,
+    info: D3D12_RESOURCE_ALLOCATION_INFO,
+) -> (D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO) {
+    if !small_textures() || info.SizeInBytes > SMALL {
+        return (shape, info);
+    }
+    let small = D3D12_RESOURCE_DESC {
+        Alignment: SMALL_ALIGNMENT,
+        ..shape
+    };
+    let asked = unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&small)) };
+    if asked.Alignment == SMALL_ALIGNMENT && asked.SizeInBytes < info.SizeInBytes {
+        SMALL_PLACED.fetch_add(1, Ordering::Relaxed);
+        (small, asked)
+    } else {
+        (shape, info)
+    }
+}
 
 /// The MiB of a block in the card's memory, when set to a power of two
 /// from 8 to 256: `RAVANA_TEXTURE_BLOCK_MB`.
@@ -637,6 +699,7 @@ fn texture_in(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let (shape, info) = small_placement(device, shape, info);
     let now = now_ms();
     let kept = if in_pc { &PC_SPARES } else { &SPARES }.load(Ordering::Relaxed);
     let (size, blocks) = {

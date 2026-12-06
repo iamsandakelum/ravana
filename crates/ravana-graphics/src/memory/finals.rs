@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 pub enum Class {
     /// A buffer of the title's write-combined heap.
     WriteCombined,
+    /// A physical chunk of a streamed resource, from its placement to its
+    /// release (`super::streamed`).
+    Streamed,
 }
 
 /// Why final ranges stopped being final.
@@ -234,6 +237,24 @@ pub fn end_origin(class: Class, origin: usize, why: Ended) {
         map.remove(&start);
         COUNTS[4 + why as usize].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Gives each final range of `class` sharing a byte with `[from, to)` a
+/// new generation, in its place and with its bounds, as a write of the
+/// title's own that its class's calls tell has changed its bytes: copies
+/// take them again. How many ranges took one.
+pub fn renew(class: Class, from: usize, to: usize) -> usize {
+    if !touches(from, to) {
+        return 0;
+    }
+    let mine: Vec<Arc<Final>> = overlapping(&finals(), from, to)
+        .into_iter()
+        .filter(|last| last.class == class)
+        .collect();
+    for last in &mine {
+        make(class, (last.start, last.end), last.origin);
+    }
+    mine.len()
 }
 
 /// Makes `[start, end)` final from now on, of `class`, its class's calls

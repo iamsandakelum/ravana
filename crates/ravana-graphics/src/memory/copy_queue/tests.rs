@@ -1,8 +1,9 @@
 //! The copy queue of bytes sent up: copies cut into runs that write no
-//! byte twice, copies whose bytes later ones write left out, and lists put
-//! on the host's queue behind what was sent.
+//! byte twice, copies whose bytes later ones write left out, copies that
+//! go on where the one before ended joined, and lists put on the host's
+//! queue behind what was sent.
 
-use super::{Up, runs, send};
+use super::{Up, joins, runs, send};
 use crate::memory::arena::{Arenas, Want};
 use crate::memory::factory::{Kind, make};
 
@@ -25,6 +26,35 @@ fn runs_write_each_byte_once() {
     assert_eq!(
         runs(&[(1, 0, 16), (2, 0, 16), (1, 8, 16), (2, 16, 4)]),
         [vec![0, 1], vec![2, 3]]
+    );
+}
+
+/// A copy joins the one before it only when it goes on where that one
+/// ended both in the buffer it writes and in the upload buffer it reads;
+/// a gap, another buffer or a step back on either side begins a copy of
+/// its own, and a run of many joins whole.
+#[test]
+fn copies_that_go_on_join() {
+    assert_eq!(joins(&[]), Vec::<(usize, u64)>::new());
+    assert_eq!(
+        joins(&[(1, 0, 9, 0, 16), (1, 16, 9, 16, 16), (1, 32, 9, 32, 8)]),
+        [(0, 40)]
+    );
+    assert_eq!(
+        joins(&[(1, 0, 9, 0, 16), (1, 20, 9, 16, 16)]),
+        [(0, 16), (1, 16)]
+    );
+    assert_eq!(
+        joins(&[(1, 0, 9, 0, 16), (1, 16, 9, 20, 16)]),
+        [(0, 16), (1, 16)]
+    );
+    assert_eq!(
+        joins(&[(1, 0, 9, 0, 16), (2, 16, 9, 16, 16), (2, 32, 8, 32, 4)]),
+        [(0, 16), (1, 16), (2, 4)]
+    );
+    assert_eq!(
+        joins(&[(1, 16, 9, 16, 16), (1, 0, 9, 0, 16)]),
+        [(0, 16), (1, 16)]
     );
 }
 

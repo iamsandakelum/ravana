@@ -266,12 +266,20 @@ pub unsafe extern "system" fn set_pipeline(this: *mut c_void, pipeline: *mut c_v
     }
 }
 
-/// `SetComputeRootDescriptorTable(index, first)`.
+/// `SetComputeRootDescriptorTable(index, first)`: with the game's table
+/// fills heard, the note of the table this thread just filled taken, and
+/// the table told to the next round when rounds leave it to the draws.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 pub unsafe extern "system" fn set_compute_table(this: *mut c_void, index: u32, first: u64) {
+    if crate::descriptor::fills::wanted()
+        && let Some(layout) = crate::descriptor::fills::noted(first)
+        && crate::descriptor::fills::rounds_leave()
+    {
+        crate::descriptor::fills::describe(first, layout);
+    }
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     unsafe {
         binding(this, move |state| {
@@ -280,12 +288,20 @@ pub unsafe extern "system" fn set_compute_table(this: *mut c_void, index: u32, f
     }
 }
 
-/// `SetGraphicsRootDescriptorTable(index, first)`.
+/// `SetGraphicsRootDescriptorTable(index, first)`: with the game's table
+/// fills heard, the note of the table this thread just filled taken, and
+/// the table told to the next round when rounds leave it to the draws.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 pub unsafe extern "system" fn set_graphics_table(this: *mut c_void, index: u32, first: u64) {
+    if crate::descriptor::fills::wanted()
+        && let Some(layout) = crate::descriptor::fills::noted(first)
+        && crate::descriptor::fills::rounds_leave()
+    {
+        crate::descriptor::fills::describe(first, layout);
+    }
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     unsafe {
         binding(this, move |state| {

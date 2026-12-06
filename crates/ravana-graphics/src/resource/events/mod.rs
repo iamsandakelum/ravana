@@ -43,6 +43,7 @@ use crate::host::Host;
 use crate::list::host::HostList;
 
 pub mod hosted;
+pub mod kept;
 pub mod placing;
 pub mod reads;
 pub mod registry;

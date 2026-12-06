@@ -81,6 +81,8 @@ pub struct Record {
     ready: Condvar,
     /// When a draw or dispatch first asked for it.
     asked: OnceLock<Instant>,
+    /// Whether a draw found it without a result long after its first ask.
+    late: AtomicBool,
 }
 
 /// The key of `stages` with `state`: each stage's name and short hash in
@@ -125,6 +127,7 @@ impl Record {
             done: Mutex::new(()),
             ready: Condvar::new(),
             asked: OnceLock::new(),
+            late: AtomicBool::new(false),
         }
     }
 
@@ -137,6 +140,12 @@ impl Record {
     /// first ask.
     pub fn note_asked(&self) -> bool {
         self.asked.set(Instant::now()).is_ok()
+    }
+
+    /// Notes that a draw found it without a result long after its first
+    /// ask: whether this is the first time.
+    pub fn note_late(&self) -> bool {
+        !self.late.swap(true, Ordering::AcqRel)
     }
 
     /// Its key.
