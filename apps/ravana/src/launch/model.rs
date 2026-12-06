@@ -2,11 +2,14 @@
 //! [`ravana_core::choices`] offers, reads and steps for this PC, then the
 //! downloads `ravana get` fetches, each reading ready with its release once
 //! its files are here, and its size when they are not; a download writes
-//! nothing to the file and offers no values.
+//! nothing to the file and offers no values. The game's own settings, read
+//! from the table of the builds Ravana knows, are handed to the same module
+//! for the game settings page.
 
 use ravana_core::Config;
-use ravana_core::choices::{self, Choice, Context, Setting, Shown};
+use ravana_core::choices::{self, Choice, Context, Handed, Setting, Shown};
 use ravana_core::settings::Change;
+use ravana_title::hooks::{Group, Takes, offered};
 
 use crate::get::Extra;
 use crate::pc::Pc;
@@ -155,6 +158,31 @@ pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) ->
 /// others kept as they are: the changes to write.
 pub(crate) fn reset(config: &mut Config) -> Vec<Change> {
     choices::reset(config)
+}
+
+/// The game's own settings Ravana offers, as the game settings page lists
+/// them: grouped in the table's order of groups, in the table's order
+/// within each, each with what it changes, its values, the value the game
+/// gives it as a Series X where known, and whether a change takes effect
+/// at once.
+pub(crate) fn game_settings() -> Vec<Handed> {
+    Group::ALL
+        .into_iter()
+        .flat_map(|group| {
+            offered()
+                .iter()
+                .filter(move |setting| setting.group == group)
+        })
+        .map(|setting| Handed {
+            key: setting.key,
+            label: setting.label,
+            about: setting.about,
+            group: setting.group.name(),
+            values: setting.choices.iter().map(|choice| choice.text).collect(),
+            console: setting.default_choice().map(|choice| choice.text),
+            at_once: setting.takes == Takes::Now,
+        })
+        .collect()
 }
 
 #[cfg(test)]
