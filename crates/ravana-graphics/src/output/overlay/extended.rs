@@ -10,7 +10,7 @@
 //! and the process's own counters.
 
 use super::panel::{
-    Colour, DIM, EMBER, GOLD, LABEL, MAROON, Panel, Part, SAND, SAPPHIRE, Size, VALUE, span, value,
+    Colour, DIM, EMBER, GOLD, LABEL, MAROON, Panel, Part, SAND, SAPPHIRE, VALUE, span, value,
 };
 use crate::output::costs::PARTS;
 
@@ -159,7 +159,6 @@ fn preparing(panel: &mut Panel, second: &Second) {
     rows.sort_by(|a, b| b.2.total_cmp(&a.2));
     for (title, colour, ms) in rows {
         panel.lines.push(super::panel::Line::Text {
-            size: Size::Plain,
             left: vec![span("● ", colour), span(title, LABEL)],
             right: milliseconds(ms, VALUE),
         });
@@ -239,10 +238,10 @@ fn draws(panel: &mut Panel, second: &Second) {
 
 /// The extended panel of `figures`.
 pub(super) fn panel(figures: &Figures) -> Panel {
-    let mut panel = Panel::new(COLUMNS, Size::Plain);
+    let mut panel = Panel::new(COLUMNS);
     let Some(second) = figures.second else {
-        panel.note(Size::Plain, "WAITING FOR THE FIRST SECOND", DIM);
-        panel.note(Size::Small, ravana_core::panel::BRAND, DIM);
+        panel.note("WAITING FOR THE FIRST SECOND", LABEL);
+        panel.note(ravana_core::panel::BRAND, SAND);
         return panel;
     };
     preparing(&mut panel, &second);
@@ -252,7 +251,7 @@ pub(super) fn panel(figures: &Figures) -> Panel {
     traffic(&mut panel, &second, figures.read);
     held(&mut panel, &second);
     draws(&mut panel, &second);
-    panel.note(Size::Small, ravana_core::panel::BRAND, DIM);
+    panel.note(ravana_core::panel::BRAND, SAND);
     panel
 }
 
@@ -260,7 +259,7 @@ pub(super) fn panel(figures: &Figures) -> Panel {
 mod tests {
     use super::{COLUMNS, Figures, Line, PART_NAMES, Second, panel};
     use crate::output::overlay::panel::{
-        DIM, EMBER, GOLD, LABEL, Line as Row, MAROON, Panel, SAND, Size, Span, VALUE,
+        DIM, EMBER, GOLD, LABEL, Line as Row, MAROON, Panel, SAND, Span, VALUE,
     };
 
     /// The text of `spans`, joined.
@@ -318,7 +317,7 @@ mod tests {
         };
         assert_eq!(
             (joined(left), left[0].colour),
-            (String::from("WAITING FOR THE FIRST SECOND"), DIM)
+            (String::from("WAITING FOR THE FIRST SECOND"), LABEL)
         );
         let figures = Figures {
             second: Some(second()),
@@ -331,7 +330,7 @@ mod tests {
             read: Some(120.0),
         };
         let panel = panel(&figures);
-        assert_eq!((panel.columns, panel.size), (COLUMNS, Size::Plain));
+        assert_eq!(panel.columns, COLUMNS);
         assert_eq!(joined(right_of(&panel, "FRAME TIME")), "40.0 MS");
         assert_eq!(joined(right_of(&panel, "PREPARING")), "30.0 MS");
         let Row::Bar(parts) = &panel.lines[2] else {

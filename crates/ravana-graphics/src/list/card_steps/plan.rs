@@ -21,6 +21,28 @@ const MOST: usize = 16_384;
 /// level.
 pub(super) type Chosen = Vec<(usize, u32)>;
 
+/// Why a title copy at its place in a list refuses a submission.
+pub(super) const COPY_IN_THE_WAY: &str =
+    "a title copy at its place in a list reaches what a step on the card does";
+
+/// Why a submission is refused, and for a title copy at its place in the
+/// way, that copy and the item going to the card that met it, by their
+/// places among the items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Refused {
+    /// Why.
+    pub(super) why: &'static str,
+    /// The copy at its place and the item that met it.
+    pub(super) clash: Option<(usize, usize)>,
+}
+
+impl From<&'static str> for Refused {
+    /// A refusal for `why`, no clash named.
+    fn from(why: &'static str) -> Self {
+        Self { why, clash: None }
+    }
+}
+
 /// What an item of a submission is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -148,21 +170,23 @@ const fn can_go(item: &Item, copies: bool) -> Result<(), &'static str> {
 }
 
 /// The items of `items`, by their place, that go to the card, in order,
-/// each with its level, title copies among them with `copies`; or why the
-/// submission is refused and waits for the flights.
+/// each with its level, title copies among them with `copies`, a title
+/// copy at its place in the way only of items standing after it when
+/// `ordered`; or why the submission is refused and waits for the flights.
 ///
 /// # Errors
 ///
 /// Why what the flights stop cannot all go to the card: vertices expanded
 /// read what flights write, an item that must go cannot, too many items
-/// go, a title copy at its place in a list is in the way, or an item left
-/// to the processor reads what a copy going before it writes.
-pub(super) fn choose(items: &[Item], copies: bool) -> Result<Chosen, &'static str> {
+/// go, a title copy at its place in a list is in the way, named with the
+/// item it meets, or an item left to the processor reads what a copy going
+/// before it writes.
+pub(super) fn choose(items: &[Item], copies: bool, ordered: bool) -> Result<Chosen, Refused> {
     if items
         .iter()
         .any(|item| item.asked && item.kind == Kind::Expansion)
     {
-        return Err("vertices expanded read what flights write");
+        return Err("vertices expanded read what flights write".into());
     }
     let mut going: Vec<bool> = items.iter().map(|item| item.asked).collect();
     let mut footprint = Footprint::default();
@@ -173,7 +197,7 @@ pub(super) fn choose(items: &[Item], copies: bool) -> Result<Chosen, &'static st
     let any_copy = items.iter().any(|item| item.kind == Kind::TitleCopy);
     loop {
         if going.iter().filter(|&&on| on).count() > MOST {
-            return Err("too many steps depend on it");
+            return Err("too many steps depend on it".into());
         }
         if !any_copy {
             break;
@@ -190,36 +214,151 @@ pub(super) fn choose(items: &[Item], copies: bool) -> Result<Chosen, &'static st
             footprint.take(&items[at]);
         }
     }
-    let in_the_way = items.iter().any(|item| {
-        item.kind == Kind::CopyInList
-            && (footprint.reads.meets(item.write)
-                || footprint.writes.meets(item.write)
-                || footprint.writes.meets(item.read))
-    });
-    if in_the_way {
-        return Err("a title copy at its place in a list reaches what a step on the card does");
+    if let Some(clash) = copy_in_the_way(items, &going, ordered) {
+        return Err(Refused {
+            why: COPY_IN_THE_WAY,
+            clash: Some(clash),
+        });
     }
     left_behind_copies(items, &going)?;
     Ok(levelled(items, &going))
 }
 
+/// The first title copy at its place in a list that an item going to the
+/// card meets, and that item, by their places: one that reads what the
+/// copy writes, or writes what it reads or writes. With `ordered` only an
+/// item standing after the copy counts, as one before it runs ahead of it
+/// on the card as it does in its list.
+fn copy_in_the_way(items: &[Item], going: &[bool], ordered: bool) -> Option<(usize, usize)> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, copy)| copy.kind == Kind::CopyInList)
+        .find_map(|(place, copy)| {
+            let first = if ordered { place + 1 } else { 0 };
+            (first..items.len())
+                .find(|&at| {
+                    at != place
+                        && going.get(at).copied().unwrap_or(false)
+                        && meets_copy(&items[at], copy)
+                })
+                .map(|at| (place, at))
+        })
+}
+
+/// Whether `item` meets the title copy at its place `copy`: reads what it
+/// writes, or writes what it reads or writes.
+const fn meets_copy(item: &Item, copy: &Item) -> bool {
+    overlap(item.read, copy.write)
+        || (item.writes() && (overlap(item.write, copy.write) || overlap(item.write, copy.read)))
+}
+
+/// Fills of table slots in `items` that stand behind a title copy at its
+/// place in a list, read nothing but bytes it writes and must go to the
+/// card, as they are stopped by flights or `flights` write what the copies
+/// they read through read or write: made to read the same bytes where the
+/// copy takes them from, through copies of copies back to the first. A
+/// fill done on the card runs ahead of the lists, where it would read the
+/// copy's destination as it stood before the copy; the copy puts there
+/// its source as the submission finds it, which the card holds ahead of
+/// the lists too. Left as they are: a fill that reads more than the copy
+/// writes, and one behind a title copy the processor does between the copy
+/// and itself that writes what either reads. How many were moved.
+pub(super) fn read_behind_copies(
+    items: &mut [Item],
+    flights: impl Fn((u64, u64)) -> bool,
+) -> usize {
+    let copies: Vec<(usize, (u64, u64), u64)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind == Kind::CopyInList)
+        .map(|(place, item)| (place, item.write, item.read.0))
+        .collect();
+    if copies.is_empty() {
+        return 0;
+    }
+    let mut moved = 0;
+    for at in 0..items.len() {
+        let fill = items[at];
+        if fill.kind != Kind::SlotFill || fill.read.0 >= fill.read.1 {
+            continue;
+        }
+        let length = fill.read.1 - fill.read.0;
+        let (mut from, mut before, mut waits) = (fill.read.0, at, fill.asked);
+        let found = loop {
+            let Some(&(place, to, source)) = copies
+                .iter()
+                .rev()
+                .find(|&&(place, to, _)| place < before && overlap(to, (from, from + length)))
+            else {
+                break before < at;
+            };
+            let span = place + 1..before;
+            if from < to.0
+                || from + length > to.1
+                || written_between(items, span.clone(), (from, from + length))
+            {
+                break false;
+            }
+            waits |= flights(to) || flights((source, source + (to.1 - to.0)));
+            (from, before) = (source + (from - to.0), place);
+            if written_between(items, span, (from, from + length)) {
+                break false;
+            }
+        };
+        if found && waits {
+            items[at].read = (from, from + length);
+            items[at].asked = true;
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// Whether a title copy the processor does among the items of `items` at
+/// the places `span` writes into `range`.
+fn written_between(items: &[Item], span: std::ops::Range<usize>, range: (u64, u64)) -> bool {
+    items.get(span).is_some_and(|between| {
+        between
+            .iter()
+            .any(|other| other.kind == Kind::TitleCopy && overlap(other.write, range))
+    })
+}
+
+/// Whether an item of `items` reads the destination of a title copy at its
+/// place whose source or destination `flights` write: title memory does
+/// not hold that copy's bytes until the flights have landed, so a fill,
+/// vertices expanded or a title copy reading them there would read what
+/// was there before.
+pub(super) fn reads_behind_copy(items: &[Item], flights: impl Fn((u64, u64)) -> bool) -> bool {
+    items.iter().enumerate().any(|(place, copy)| {
+        copy.kind == Kind::CopyInList
+            && (flights(copy.read) || flights(copy.write))
+            && items
+                .iter()
+                .enumerate()
+                .any(|(at, other)| at != place && overlap(other.read, copy.write))
+    })
+}
+
 /// The items of `items` that go to the card, title copies among them with
-/// `copies`, and how many items flights stop stay with the processor:
-/// group by group when `each`, as [`choose_each`] chooses, else as
-/// [`choose`] chooses, none staying.
+/// `copies` and copies at their place in the way only of what stands after
+/// them when `ordered`, and how many items flights stop stay with the
+/// processor: group by group when `each`, as [`choose_each`] chooses, else
+/// as [`choose`] chooses, none staying.
 ///
 /// # Errors
 ///
 /// Why the submission is refused, as the one that chose says.
 pub(super) fn choose_by(
     items: &[Item],
-    copies: bool,
+    (copies, ordered): (bool, bool),
     each: bool,
-) -> Result<(Chosen, usize), &'static str> {
+) -> Result<(Chosen, usize), Refused> {
     if each {
-        choose_each(items, copies)
+        choose_each(items, copies, ordered)
     } else {
-        Ok((choose(items, copies)?, 0))
+        Ok((choose(items, copies, ordered)?, 0))
     }
 }
 
@@ -233,11 +372,17 @@ pub(super) fn choose_by(
 ///
 /// # Errors
 ///
-/// No group flights stop can go, or too many items go.
-pub(super) fn choose_each(items: &[Item], copies: bool) -> Result<(Chosen, usize), &'static str> {
-    if let Ok(all) = choose(items, copies) {
-        return Ok((all, 0));
-    }
+/// The whole submission's refusal when no group flights stop can go, or
+/// too many items go.
+pub(super) fn choose_each(
+    items: &[Item],
+    copies: bool,
+    ordered: bool,
+) -> Result<(Chosen, usize), Refused> {
+    let whole = match choose(items, copies, ordered) {
+        Ok(all) => return Ok((all, 0)),
+        Err(refused) => refused,
+    };
     let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (at, root) in groups(items).into_iter().enumerate() {
         members.entry(root).or_default().push(at);
@@ -250,7 +395,7 @@ pub(super) fn choose_each(items: &[Item], copies: bool) -> Result<(Chosen, usize
             continue;
         }
         let group: Vec<Item> = places.iter().map(|&at| items[at]).collect();
-        match choose(&group, copies) {
+        match choose(&group, copies, ordered) {
             Ok(chosen) => {
                 for (index, _) in chosen {
                     if let Some(&at) = places.get(index) {
@@ -263,10 +408,10 @@ pub(super) fn choose_each(items: &[Item], copies: bool) -> Result<(Chosen, usize
     }
     let count = going.iter().filter(|&&on| on).count();
     if count == 0 {
-        return Err("no group of the steps flights stop can go to the card");
+        return Err(whole);
     }
     if count > MOST {
-        return Err("too many steps depend on it");
+        return Err("too many steps depend on it".into());
     }
     Ok((levelled(items, &going), left))
 }

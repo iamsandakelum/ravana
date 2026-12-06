@@ -165,6 +165,9 @@ pub const INEXACT: &[&str] = &[
     order::ATOMICS_AS_WRITES,
     section::SECTION_LEFT,
     flow::PARTED_SCC,
+    halves::HALF_FIRST_LANE,
+    crate::emit::ladder::LOCAL_APPROXIMATE,
+    crate::emit::ladder::ANY_MASK,
 ];
 
 /// Why a program fails when a join it declared missing is found missing

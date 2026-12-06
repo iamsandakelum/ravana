@@ -1058,8 +1058,9 @@ pub(crate) mod tests {
 
     /// On the game settings page the arrows choose one of the game's own
     /// settings and change it, each change written to `[game]` as it is
-    /// made: from the game's own value, not known yet, to the first value
-    /// and back, which takes the key out; a setting whose Series X value is
+    /// made: while any setting's Series X value is not known yet, from the
+    /// game's own value to the first value and back, which takes the key
+    /// out; a setting whose Series X value is
     /// known stops at its ends, and its console value takes the key out
     /// too; R gives the game back all its own values; and the values the
     /// file holds are read as the screen opens.
@@ -1077,25 +1078,32 @@ pub(crate) mod tests {
                 .position(|setting| setting.key == key)
                 .unwrap()
         };
-        screen.game_row = at(&screen, "sun_shadows");
-        assert!(screen.offered[screen.game_row].console.is_none());
-        answer(&mut screen, Key::Right);
-        assert_eq!(screen.news, None);
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("[game]\nsun_shadows = \"low\""), "{text}");
-        assert_eq!(
-            screen.game_values.get("sun_shadows").map(String::as_str),
-            Some("low")
-        );
-        answer(&mut screen, Key::Left);
-        assert!(
-            !std::fs::read_to_string(&file)
-                .unwrap()
-                .contains("sun_shadows")
-        );
-        assert!(screen.game_values.is_empty());
-        answer(&mut screen, Key::Left);
-        assert!(screen.game_values.is_empty());
+        if let Some(unknown) = screen
+            .offered
+            .iter()
+            .position(|setting| setting.console.is_none())
+        {
+            screen.game_row = unknown;
+            let setting = screen.offered[unknown].clone();
+            answer(&mut screen, Key::Right);
+            assert_eq!(screen.news, None);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let first = format!("[game]\n{} = \"{}\"", setting.key, setting.values[0]);
+            assert!(text.contains(&first), "{text}");
+            assert_eq!(
+                screen.game_values.get(setting.key).map(String::as_str),
+                Some(setting.values[0])
+            );
+            answer(&mut screen, Key::Left);
+            assert!(
+                !std::fs::read_to_string(&file)
+                    .unwrap()
+                    .contains(setting.key)
+            );
+            assert!(screen.game_values.is_empty());
+            answer(&mut screen, Key::Left);
+            assert!(screen.game_values.is_empty());
+        }
         screen.game_row = at(&screen, "tinted_shadows");
         assert_eq!(screen.offered[screen.game_row].console, Some("on"));
         answer(&mut screen, Key::Right);
