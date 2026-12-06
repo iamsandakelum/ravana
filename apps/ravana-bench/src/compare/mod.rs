@@ -1,0 +1,631 @@
+//! `ravana-bench compare <game folder> [--first <n>] [--only <hashes>]
+//! [<switch>=<value>...]`: the corpus compared on the card. Every compute
+//! program of the game's shader archive is translated two ways, as today and
+//! with the named switches, and run on the card on the same made-up inputs:
+//! a view heap of buffers and textures of known contents at the places its
+//! tables name, and of the kind it picks at every slot it picks from at
+//! places it computes, its tables' starts and constants in its user data,
+//! its root views, and two by two groups. A program that picks views of
+//! more than one kind from one table runs on inputs of zeros, each kind
+//! shown from the slot its constant byte names. What each run leaves in the
+//! views it writes is compared byte for byte; a lost card is made again and
+//! the program run once more. Today's form runs twice, and more where the
+//! switched form differs, and a program whose own runs differ, by the order
+//! of atomics or a race, is counted apart. With no switch named both ways
+//! are today's, run three times, and every program must come out equal.
+//! Programs whose views the check cannot make, and those the switches leave
+//! as they were, are counted by why; a line names each program that differs,
+//! with the views and dwords it differs in. With `--first`, only the first
+//! programs that come to the card are run; with `--only`, only the programs
+//! of the short hashes it lists, a comma between, each told with the views
+//! it reads. Each program's outcome is told on the error stream as it comes.
+
+mod views;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use ravana_d3d::Gpu;
+use ravana_d3d::probe::Vendor;
+use ravana_programs::archive::{self, Record};
+use ravana_programs::container::{Container, Tag};
+use ravana_programs::dxil::container::Kind;
+use ravana_programs::emit::binding::{DIRECTORY_SLOT, FAULTS_SLOT, HostWord, WordKind};
+use ravana_programs::emit::switches::{ladder_switches, lower_switches};
+use ravana_programs::emit::translate::{HostProgram, Options, translate};
+use ravana_programs::lower::options::HostFacts;
+use ravana_programs::lower::reads::{Reads, collected};
+use ravana_programs::native::{self, Stage};
+
+use crate::lowering::card_options;
+use views::{NULL_SLOT, Views, Written, made, makes, placed, ran};
+
+/// The game's shader archive, in its folder.
+const ARCHIVE: &str = "shaders.rpf";
+
+/// The translations held ahead of the card's runs.
+const AHEAD: usize = 64;
+
+/// The programs named under each outcome of the report.
+const NAMED: usize = 40;
+
+/// Today's form's runs past its first two where the switched form left
+/// different bytes, to tell a program whose own runs differ now and then.
+const AGAIN: usize = 4;
+
+/// The differing dwords told of each view that differs.
+const SHOWN: usize = 4;
+
+/// How long the card is left after it is lost before it is made again.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// The tries at making the card again on the vendor's adapter.
+const TRIES: usize = 15;
+
+/// What the command line asks.
+struct Asked {
+    /// The programs run at most.
+    first: usize,
+    /// The only programs run, by short hash, where given.
+    only: Option<BTreeSet<String>>,
+    /// The switch settings, by name.
+    settings: BTreeMap<String, String>,
+}
+
+/// A program translated both ways, with what each way reads.
+struct Pair {
+    /// Its short hash.
+    short: String,
+    /// Its name in the archive.
+    name: String,
+    /// Today's form and what it reads.
+    today: (HostProgram, Reads),
+    /// The switched form and what it reads.
+    switched: (HostProgram, Reads),
+}
+
+impl Pair {
+    /// Whether both forms are one program.
+    fn same(&self) -> bool {
+        self.today.0.finished.container == self.switched.0.finished.container
+    }
+}
+
+/// What became of a container.
+enum Found {
+    /// Both forms, for the card.
+    Pair(Box<Pair>),
+    /// None: not a compute program, or a way did not translate.
+    Left(&'static str),
+}
+
+/// What the comparison found, program by program.
+#[derive(Default)]
+struct Tally {
+    /// Containers by what was left out, and why.
+    left: BTreeMap<&'static str, usize>,
+    /// Programs whose two forms are one program, not run twice.
+    unchanged: usize,
+    /// Programs run on inputs of zeros.
+    zeros: usize,
+    /// Programs run, by outcome.
+    equal: usize,
+    /// Programs whose forms left different bytes, by short hash and name.
+    differ: Vec<(String, String)>,
+    /// Programs whose today's form left different bytes in its own runs.
+    uneven: Vec<(String, String)>,
+    /// Programs the card lost, with the card made again.
+    lost: Vec<(String, String)>,
+}
+
+/// Compares the corpus of the archive in `game_dir` on the card, today's
+/// form against the one the switch settings in `args` make.
+///
+/// # Errors
+///
+/// Returns why the arguments, the archive or the card cannot be had.
+pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
+    let asked = asked(args)?;
+    let path = game_dir.join(ARCHIVE);
+    let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let records: Vec<Record<'_>> = archive::records(&data).collect();
+    let next = AtomicUsize::new(0);
+    let (send, receive) = sync_channel::<Found>(AHEAD);
+    let workers = std::thread::available_parallelism().map_or(4, usize::from);
+    let tally = std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let send = send.clone();
+            let (records, next, asked) = (&records, &next, &asked);
+            scope.spawn(move || {
+                let today = options(|_| None);
+                let switched = options(|name| asked.settings.get(name).cloned());
+                let mut seen = BTreeSet::new();
+                while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Ok(container) = record.unpack() else {
+                        continue;
+                    };
+                    let short = short_of(&container);
+                    let wanted = asked.only.as_ref().is_none_or(|only| only.contains(&short));
+                    if !wanted || !seen.insert(short.clone()) {
+                        continue;
+                    }
+                    let name = record.name.map_or_else(
+                        || format!("record at {:#x}", record.offset),
+                        ToOwned::to_owned,
+                    );
+                    let found = if compute(&container) {
+                        found(&container, (short, name), (&today, &switched))
+                    } else {
+                        Found::Left(NOT_COMPUTE)
+                    };
+                    if send.send(found).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(send);
+        compare_all(receive, &asked)
+    })?;
+    let named: Vec<String> = asked
+        .settings
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    print!("{}", report(&tally, &named));
+    Ok(())
+}
+
+/// What the arguments `args` ask: `--first <n>`, `--only <hashes>` and
+/// switch settings, `name=value` each.
+///
+/// # Errors
+///
+/// Refuses a flag without its value and a setting without `=`.
+fn asked(args: &[String]) -> Result<Asked> {
+    let mut asked = Asked {
+        first: usize::MAX,
+        only: None,
+        settings: BTreeMap::new(),
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--first" => {
+                let count = args.next().context("--first takes a count")?;
+                asked.first = count.parse().context("--first takes a count")?;
+            }
+            "--only" => {
+                let hashes = args.next().context("--only takes short hashes")?;
+                asked.only = Some(
+                    hashes
+                        .split(',')
+                        .map(|hash| hash.trim().to_owned())
+                        .collect(),
+                );
+            }
+            setting => {
+                let Some((name, value)) = setting.split_once('=') else {
+                    bail!("a switch setting is name=value: {setting}");
+                };
+                asked
+                    .settings
+                    .insert(name.trim().to_owned(), value.trim().to_owned());
+            }
+        }
+    }
+    Ok(asked)
+}
+
+/// What the translation is told for the check: this machine's card, its
+/// view indices past the made-up heap sent to its view of nothing, and the
+/// switches `read` gives by name.
+fn options(read: impl Fn(&str) -> Option<String> + Copy) -> Options {
+    let card = card_options();
+    Options {
+        host: HostFacts {
+            null_slot: NULL_SLOT,
+            raw_twins: 0,
+            ..card.host
+        },
+        switches: lower_switches(read),
+        ladder: ladder_switches(read),
+    }
+}
+
+/// The short hash of `container`: the first bytes of its BLAKE3 hash, in
+/// hexadecimal.
+fn short_of(container: &[u8]) -> String {
+    blake3::hash(container).as_bytes()[..8]
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// Why a container that holds no compute program is left out.
+const NOT_COMPUTE: &str = "not a compute program";
+
+/// Whether the first program `container` holds of a stage the translation
+/// takes is a compute program, read without translating it.
+fn compute(container: &[u8]) -> bool {
+    let Ok(parsed) = Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = parsed.part(Tag::DXIL).or_else(|| parsed.part(Tag::ACCC)) else {
+        return false;
+    };
+    native::programs(part).is_ok_and(|programs| {
+        programs
+            .iter()
+            .find(|program| matches!(program.stage, Stage::Vs | Stage::Ps | Stage::Cs | Stage::Ms))
+            .is_some_and(|program| program.stage == Stage::Cs)
+    })
+}
+
+/// `container`, of the short hash and name `named`, translated the two ways
+/// `forms` give, with what each reads; or why it is left out.
+fn found(container: &[u8], (short, name): (String, String), forms: (&Options, &Options)) -> Found {
+    let (today, today_reads) = collected(|| translate(container, forms.0));
+    let Ok(today) = today else {
+        return Found::Left("today's form does not translate");
+    };
+    if today.kind != Kind::Compute {
+        return Found::Left(NOT_COMPUTE);
+    }
+    let (switched, switched_reads) = collected(|| translate(container, forms.1));
+    let Ok(switched) = switched else {
+        return Found::Left("the switched form does not translate");
+    };
+    Found::Pair(Box::new(Pair {
+        short,
+        name,
+        today: (today, today_reads),
+        switched: (switched, switched_reads),
+    }))
+}
+
+/// Runs the pairs `receive` brings on the card as `asked` says, the
+/// switched form skipped where it is today's program and a switch was named,
+/// each outcome told on the error stream; past the first `--first` gives,
+/// lets the translations stop.
+///
+/// # Errors
+///
+/// Returns why the card cannot be had.
+fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
+    let mut gpu = Gpu::new().context("the card")?;
+    let vendor = gpu.vendor().context("the card's vendor")?;
+    let mut tally = Tally::default();
+    let mut tried = 0;
+    for found in receive {
+        if tried >= asked.first {
+            break;
+        }
+        let pair = match found {
+            Found::Left(why) => {
+                *tally.left.entry(why).or_default() += 1;
+                continue;
+            }
+            Found::Pair(pair) => pair,
+        };
+        if asked.only.is_some() {
+            eprint!("{}", reads_told(&pair));
+        }
+        if pair.same() && !asked.settings.is_empty() {
+            tally.unchanged += 1;
+            continue;
+        }
+        let fitted = bindable(&pair).and_then(|()| placed(&[&pair.today.1, &pair.switched.1]));
+        let views = match fitted {
+            Ok(views) => views,
+            Err(why) => {
+                *tally.left.entry(why).or_default() += 1;
+                continue;
+            }
+        };
+        tried += 1;
+        let began = Instant::now();
+        let mut outcome = compared(&mut gpu, &pair, &views);
+        if outcome.is_err() {
+            gpu = again(gpu, vendor)?;
+            outcome = compared(&mut gpu, &pair, &views);
+        }
+        let told = match &outcome {
+            Ok(Outcome::Equal) => String::from("equal"),
+            Ok(Outcome::Differ(_)) => String::from("differ"),
+            Ok(Outcome::Uneven) => String::from("uneven"),
+            Ok(Outcome::Left(why)) => format!("left: {why}"),
+            Err(error) => format!("lost: {error}"),
+        };
+        let ms = began.elapsed().as_millis();
+        let zeros = if views.zeros() {
+            tally.zeros += 1;
+            " on zeros"
+        } else {
+            ""
+        };
+        if matches!(outcome, Ok(Outcome::Equal | Outcome::Left(_))) {
+            eprintln!("{tried} {} {told}{zeros} {ms} ms", pair.short);
+        } else {
+            eprintln!(
+                "{tried} {} {told}{zeros} {ms} ms ({})",
+                pair.short, pair.name
+            );
+        }
+        let named = (pair.short.clone(), pair.name.clone());
+        match outcome {
+            Ok(Outcome::Equal) => tally.equal += 1,
+            Ok(Outcome::Differ(views)) => {
+                for view in views {
+                    eprintln!("    {view}");
+                }
+                tally.differ.push(named);
+            }
+            Ok(Outcome::Uneven) => tally.uneven.push(named),
+            Ok(Outcome::Left(why)) => *tally.left.entry(why).or_default() += 1,
+            Err(_) => {
+                tally.lost.push(named);
+                gpu = again(gpu, vendor)?;
+            }
+        }
+    }
+    Ok(tally)
+}
+
+/// The card made again after `lost` was lost, on an adapter of `vendor`,
+/// once it has had time to settle: while it recovers, the first adapter for
+/// speed may be another.
+///
+/// # Errors
+///
+/// Returns why the card cannot be had, or that no adapter of `vendor` came
+/// back.
+fn again(lost: Gpu, vendor: Vendor) -> Result<Gpu> {
+    drop(lost);
+    for _ in 0..TRIES {
+        std::thread::sleep(SETTLE);
+        let gpu = Gpu::new().context("the card again")?;
+        if gpu.vendor().is_ok_and(|made| made == vendor) {
+            return Ok(gpu);
+        }
+    }
+    bail!("the card of vendor {vendor:?} did not come back")
+}
+
+/// The views each form of `pair` reads, a line each, for the error stream.
+fn reads_told(pair: &Pair) -> String {
+    let mut out = format!("{} ({})\n", pair.short, pair.name);
+    tell_reads(&mut out, "today", &pair.today.1);
+    if pair.switched.1 == pair.today.1 {
+        out.push_str("  switched: the same reads\n");
+    } else {
+        tell_reads(&mut out, "switched", &pair.switched.1);
+    }
+    out
+}
+
+/// Adds to `out` the views `reads` names and those it picks, a line each
+/// under the name of the form `form`, and why some view is unseen.
+fn tell_reads(out: &mut String, form: &str, reads: &Reads) {
+    let place = |table: Option<u32>| {
+        table.map_or_else(
+            || String::from("the heap"),
+            |table| format!("table {table}"),
+        )
+    };
+    if let Some(why) = reads.unseen {
+        let _ = writeln!(out, "  {form}: {why}");
+    }
+    for read in &reads.tables {
+        let table = place(read.table);
+        let _ = writeln!(out, "  {form}: {table} byte {}: {:?}", read.byte, read.need);
+    }
+    for read in &reads.picked {
+        let table = place(read.table);
+        let _ = writeln!(
+            out,
+            "  {form}: picked from {table} past byte {}: {:?}",
+            read.byte, read.need
+        );
+    }
+}
+
+/// Whether the check can make the views `pair` reads; why not otherwise.
+///
+/// # Errors
+///
+/// Returns why the check cannot make some view either form reads.
+fn bindable(pair: &Pair) -> Result<(), &'static str> {
+    for (program, reads) in [&pair.today, &pair.switched] {
+        if let Some(why) = reads.unseen {
+            return Err(why);
+        }
+        let needs = reads.tables.iter().map(|read| read.need);
+        if needs
+            .chain(reads.picked.iter().map(|read| read.need))
+            .any(|need| !makes(need))
+        {
+            return Err(UNMADE);
+        }
+        let finished = &program.finished;
+        if finished.root_srvs.contains(&DIRECTORY_SLOT) || finished.root_uavs.contains(&FAULTS_SLOT)
+        {
+            return Err("title memory reached by address");
+        }
+        if !finished.structures.is_empty() || !finished.copies.is_empty() {
+            return Err("a ray query");
+        }
+        if !finished.ordered.is_empty() {
+            return Err("an ordered view");
+        }
+        if program
+            .user_words
+            .iter()
+            .any(|word| matches!(word.kind, WordKind::Host(host) if !plain_host(host)))
+        {
+            return Err("a host word of title addresses");
+        }
+    }
+    Ok(())
+}
+
+/// Why a program reading a view the check does not make is left out.
+const UNMADE: &str = "a kind of view the check does not make";
+
+/// Whether the check gives the host word `host` a value that means what
+/// it does in a run: the skews, dispatch counts and folds, all 0 here.
+const fn plain_host(host: HostWord) -> bool {
+    matches!(
+        host,
+        HostWord::RootViewSkew | HostWord::DispatchThreads | HostWord::DispatchFold
+    )
+}
+
+/// How a comparison came out.
+enum Outcome {
+    /// Both forms left the same bytes.
+    Equal,
+    /// The forms left different bytes, in the views told.
+    Differ(Vec<String>),
+    /// Today's form left different bytes in its own runs.
+    Uneven,
+    /// Not run, for this reason.
+    Left(&'static str),
+}
+
+/// Runs today's form of `pair` twice and the switched form once on `gpu`,
+/// each on inputs made afresh alike from `views`, and compares what they
+/// leave. Where
+/// the switched form differs, today's form runs four times more, and a
+/// program whose own runs then differ is uneven, as is one whose two forms
+/// are one program.
+///
+/// # Errors
+///
+/// Returns the card's error, the card then lost.
+fn compared(gpu: &mut Gpu, pair: &Pair, views: &Views) -> ravana_d3d::D3dResult<Outcome> {
+    let Some(today) = made(gpu, &pair.today.0)? else {
+        return Ok(Outcome::Left("today's form is not taken by the card"));
+    };
+    let switched = if pair.same() {
+        None
+    } else {
+        let Some(switched) = made(gpu, &pair.switched.0)? else {
+            return Ok(Outcome::Left("the switched form is not taken by the card"));
+        };
+        Some(switched)
+    };
+    let first = ran(gpu, &today, views)?;
+    if ran(gpu, &today, views)? != first {
+        return Ok(Outcome::Uneven);
+    }
+    let other = ran(gpu, switched.as_ref().unwrap_or(&today), views)?;
+    if other == first {
+        return Ok(Outcome::Equal);
+    }
+    if switched.is_none() {
+        return Ok(Outcome::Uneven);
+    }
+    for _ in 0..AGAIN {
+        if ran(gpu, &today, views)? != first {
+            return Ok(Outcome::Uneven);
+        }
+    }
+    Ok(Outcome::Differ(differences(&first, &other)))
+}
+
+/// Where what `other` left differs from what `today` left: each view that
+/// differs, with how many of its dwords do and the first few, the other
+/// form's value for today's.
+fn differences(today: &[Written], other: &[Written]) -> Vec<String> {
+    if today.len() != other.len()
+        || today
+            .iter()
+            .zip(other)
+            .any(|(was, now)| was.view != now.view)
+    {
+        return vec![String::from("the two forms write different views")];
+    }
+    today
+        .iter()
+        .zip(other)
+        .filter(|(was, now)| was.bytes != now.bytes)
+        .map(|(was, now)| {
+            let dwords = |bytes: &[u8]| -> Vec<u32> {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&dword| u32::from_le_bytes(dword))
+                    .collect()
+            };
+            let (before, after) = (dwords(&was.bytes), dwords(&now.bytes));
+            let differing: Vec<(usize, u32, u32)> = before
+                .iter()
+                .zip(&after)
+                .enumerate()
+                .filter(|(_, (before, after))| before != after)
+                .map(|(at, (&before, &after))| (at, before, after))
+                .collect();
+            let shown: Vec<String> = differing
+                .iter()
+                .take(SHOWN)
+                .map(|(at, before, after)| format!("{at}: {after:#x} for {before:#x}"))
+                .collect();
+            format!(
+                "{}: {} of {} dwords ({})",
+                was.view,
+                differing.len(),
+                before.len(),
+                shown.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// The report: how many containers were left out and why, how many forms
+/// came out unchanged, equal, different, uneven or lost, and the programs
+/// of the last three by short hash and name.
+fn report(tally: &Tally, named: &[String]) -> String {
+    let mut out = String::new();
+    let switches = if named.is_empty() {
+        String::from("today's form against itself")
+    } else {
+        named.join(" ")
+    };
+    let _ = writeln!(out, "compared on the card: {switches}");
+    let run = tally.equal + tally.differ.len() + tally.uneven.len() + tally.lost.len();
+    let _ = writeln!(
+        out,
+        "  run {run}: equal {}, differ {}, uneven {}, lost {}; unchanged {}; run on zeros {}",
+        tally.equal,
+        tally.differ.len(),
+        tally.uneven.len(),
+        tally.lost.len(),
+        tally.unchanged,
+        tally.zeros
+    );
+    for (why, count) in &tally.left {
+        let _ = writeln!(out, "  left out {count}: {why}");
+    }
+    for (outcome, list) in [
+        ("differ", &tally.differ),
+        ("uneven", &tally.uneven),
+        ("lost", &tally.lost),
+    ] {
+        if !list.is_empty() {
+            let _ = writeln!(out, "  {outcome}:");
+        }
+        for (short, name) in list.iter().take(NAMED) {
+            let _ = writeln!(out, "    {short} {name}");
+        }
+    }
+    out
+}

@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPARISON_FUNC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+    D3D12_DESCRIPTOR_RANGE_TYPE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
     D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE1, D3D12_FILTER, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
     D3D12_ROOT_DESCRIPTOR_TABLE1, D3D12_ROOT_DESCRIPTOR1,
@@ -220,6 +221,17 @@ pub enum RootParameter {
         /// The register space.
         space: u32,
     },
+    /// A table of one view of `kind` at `register` of register space
+    /// `space`, bound from a slot of the view heap: a buffer view gives a
+    /// fetch past its end zeros, where a root view's has no end.
+    OneView {
+        /// What the program does with it.
+        kind: RootView,
+        /// The register.
+        register: u32,
+        /// The register space.
+        space: u32,
+    },
     /// A table of every view of the resource heap to read and write, from
     /// `u0` of each of `count` register spaces from `first`.
     HeapViews {
@@ -231,7 +243,7 @@ pub enum RootParameter {
 }
 
 /// What a root view gives a program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RootView {
     /// A constant buffer, at `b<register>`.
     Cbv,
@@ -280,7 +292,7 @@ fn root_parameter(
             },
             descriptor(register, space),
         ),
-        RootParameter::HeapViews { .. } => (
+        RootParameter::HeapViews { .. } | RootParameter::OneView { .. } => (
             D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             D3D12_ROOT_PARAMETER1_0 {
                 DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
@@ -316,6 +328,25 @@ pub(crate) fn heap_views(first: u32, count: u32) -> Vec<D3D12_DESCRIPTOR_RANGE1>
         .collect()
 }
 
+/// The range of a table of one view of `kind` at `register` of register
+/// space `space`.
+fn one_view(kind: RootView, register: u32, space: u32) -> D3D12_DESCRIPTOR_RANGE1 {
+    let range: D3D12_DESCRIPTOR_RANGE_TYPE = match kind {
+        RootView::Cbv => D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+        RootView::Srv => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        RootView::Uav => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+    };
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: range,
+        NumDescriptors: 1,
+        BaseShaderRegister: register,
+        RegisterSpace: space,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+        OffsetInDescriptorsFromTableStart: 0,
+    }
+}
+
 /// Serializes the root signature of `parameters` and the static
 /// `samplers`, with `flags` besides.
 ///
@@ -334,6 +365,11 @@ pub(crate) fn serialize_root_signature(
         .iter()
         .map(|&parameter| match parameter {
             RootParameter::HeapViews { first, count } => heap_views(first, count),
+            RootParameter::OneView {
+                kind,
+                register,
+                space,
+            } => vec![one_view(kind, register, space)],
             _ => Vec::new(),
         })
         .collect();

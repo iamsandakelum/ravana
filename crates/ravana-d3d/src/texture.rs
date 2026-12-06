@@ -1,15 +1,16 @@
 //! Textures: arrays of two-dimensional layers, a cube's six faces among
-//! them, of one level or more, filled and read back through buffers.
+//! them, of one level or more, volumes and arrays of rows, filled and read
+//! back through buffers.
 
 use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Resource,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
@@ -66,8 +67,19 @@ impl TexelFormat {
     }
 }
 
-/// An array of two-dimensional layers, of one level or more, or a volume
-/// of slices.
+/// How a texture's layers lie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// Two-dimensional layers.
+    Planes,
+    /// A volume's slices.
+    Volume,
+    /// One-dimensional rows.
+    Rows,
+}
+
+/// An array of two-dimensional layers, of one level or more, a volume of
+/// slices, or an array of rows.
 #[derive(Debug)]
 pub struct Texture {
     /// The resource.
@@ -111,22 +123,49 @@ impl Texture {
         levels: u32,
         unordered: bool,
     ) -> D3dResult<Self> {
-        Self::made(gpu, format, (size, levels), unordered, false)
+        Self::made(gpu, format, (size, levels), unordered, Layout::Planes)
     }
 
     /// A volume of `depth` slices of `width` by `height` texels and one
-    /// level, which programs read.
+    /// level, which programs read and, when `unordered`, write.
     ///
     /// # Errors
     ///
     /// Returns an error when the runtime refuses the texture.
-    pub fn volume(gpu: &Gpu, format: TexelFormat, size: [u32; 3]) -> D3dResult<Self> {
-        Self::made(gpu, format, (size, 1), false, true)
+    pub fn volume(
+        gpu: &Gpu,
+        format: TexelFormat,
+        size: [u32; 3],
+        unordered: bool,
+    ) -> D3dResult<Self> {
+        Self::made(gpu, format, (size, 1), unordered, Layout::Volume)
+    }
+
+    /// An array of `layers` rows of `width` texels each, one-dimensional,
+    /// of one level, which programs read and, when `unordered`, write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime refuses the texture.
+    pub fn rows(
+        gpu: &Gpu,
+        format: TexelFormat,
+        width: u32,
+        layers: u32,
+        unordered: bool,
+    ) -> D3dResult<Self> {
+        Self::made(
+            gpu,
+            format,
+            ([width, 1, layers], 1),
+            unordered,
+            Layout::Rows,
+        )
     }
 
     /// A texture of `levels` levels whose first is `width` by `height`
-    /// texels by `layers` layers, or by `layers` slices of a volume where
-    /// `volume`, which programs read and, when `unordered`, write.
+    /// texels by `layers` layers lying as `layout` says, which programs read
+    /// and, when `unordered`, write.
     ///
     /// # Errors
     ///
@@ -136,7 +175,7 @@ impl Texture {
         format: TexelFormat,
         ([width, height, layers], levels): ([u32; 3], u32),
         unordered: bool,
-        volume: bool,
+        layout: Layout,
     ) -> D3dResult<Self> {
         let properties = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -149,10 +188,10 @@ impl Texture {
             D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_NONE
         };
         let desc = D3D12_RESOURCE_DESC {
-            Dimension: if volume {
-                D3D12_RESOURCE_DIMENSION_TEXTURE3D
-            } else {
-                D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            Dimension: match layout {
+                Layout::Planes => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Layout::Volume => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                Layout::Rows => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
             },
             Alignment: 0,
             Width: u64::from(width),
@@ -185,7 +224,7 @@ impl Texture {
             height,
             layers,
             levels,
-            volume,
+            volume: layout == Layout::Volume,
         })
     }
 
@@ -318,8 +357,13 @@ impl Texture {
         let row = self.row_bytes(0);
         let mut texels = vec![0; row * (self.height * self.layers) as usize];
         let mut lines = texels.chunks_mut(row);
+        let per_layout = if self.volume {
+            self.height * self.layers
+        } else {
+            self.height
+        };
         for layout in &layouts {
-            for line in 0..u64::from(self.height) {
+            for line in 0..u64::from(per_layout) {
                 let offset = layout.Offset + line * u64::from(layout.Footprint.RowPitch);
                 let offset = usize::try_from(offset).map_err(|_| D3dError::Range("offset"))?;
                 let out = lines.next().ok_or(D3dError::Range("texels"))?;
