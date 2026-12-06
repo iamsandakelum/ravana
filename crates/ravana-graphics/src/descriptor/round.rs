@@ -581,6 +581,7 @@ pub fn round(host: &Host) {
             "the title's own writes into its placed descriptor heaps are followed at each submission"
         );
     }
+    heap::make_copied(host);
 }
 
 /// Slots rounds looked at, and slots they made again on the card.
