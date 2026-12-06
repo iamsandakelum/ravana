@@ -360,3 +360,48 @@ fn structures_end_with_their_memory() {
     given_back(block);
     assert_eq!((at(first), at(second)), (None, None));
 }
+
+/// On the card: a lifted program's structure view binds the host top
+/// level built at its title address, which the binding list keeps alive,
+/// and an address with no top level, or none, binds the empty top level,
+/// built once and the same each time; each bind counted.
+#[test]
+fn top_levels_bind_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, top) = (0x7E00_0040_0000_u64, 0x7E00_0050_0000);
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [
+        job(top, 0, 0, Inputs::Top(vec![instance(bottom)])),
+        job(
+            bottom,
+            0,
+            0,
+            Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+        ),
+    ];
+    record_jobs(host, &mut list, &jobs, false);
+    let (top_gpu, is_top) = at(top).unwrap();
+    assert!(is_top);
+    let [built_before, empty_before] = super::binds();
+    let mut binding = HostList::fresh(host).unwrap();
+    assert_eq!(
+        super::top::bound_on(host, &mut binding, Some(top)),
+        Some(top_gpu)
+    );
+    let empty = super::top::bound_on(host, &mut binding, Some(0x7D00_0000)).unwrap();
+    assert!(empty != 0 && empty != top_gpu);
+    assert_eq!(super::top::bound_on(host, &mut binding, None), Some(empty));
+    let [built_after, empty_after] = super::binds();
+    assert_eq!(built_after, built_before + 1);
+    assert_eq!(empty_after, empty_before + 2);
+}

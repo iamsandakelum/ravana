@@ -23,8 +23,9 @@ pub enum Op {
     Upload {
         /// The texture.
         into: Arc<Levels>,
-        /// The upload memory holding the pieces.
-        staging: Staging,
+        /// The upload memory holding the pieces, shared with a loaded
+        /// token's readers until a drain sends it.
+        staging: Arc<Staging>,
         /// Per host subresource, its footprint in the upload memory.
         copies: Vec<(u32, Placed)>,
     },

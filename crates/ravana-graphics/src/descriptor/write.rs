@@ -85,6 +85,9 @@ pub unsafe extern "system" fn shader_resource(
     description: *const [u32; 10],
     handle: usize,
 ) {
+    if unsafe { at_token(false, resource.expose_provenance(), description, handle) } {
+        return;
+    }
     let view = TitleView::Resource {
         resource: resource.expose_provenance(),
         description: unsafe { given(description) },
@@ -105,6 +108,9 @@ pub unsafe extern "system" fn unordered(
     description: *const [u32; 10],
     handle: usize,
 ) {
+    if unsafe { at_token(true, resource.expose_provenance(), description, handle) } {
+        return;
+    }
     let view = TitleView::Unordered {
         resource: resource.expose_provenance(),
         counter: counter.expose_provenance(),
@@ -183,6 +189,41 @@ unsafe fn placed(
         crate::resource::events::placing::written(handle);
     }
     crate::resource::events::placed(&event, handle);
+}
+
+/// A view of the resource object at `resource` written at `handle` as a
+/// placed view of its loaded token, when it stands at one: the token's
+/// description words with the view's ten, none for the whole texture, and
+/// the token where the address goes; one that writes is said. Whether it
+/// was.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's; `description` is null or ten words; `handle` is 0 or a slot.
+unsafe fn at_token(
+    unordered: bool,
+    resource: usize,
+    description: *const [u32; 10],
+    handle: usize,
+) -> bool {
+    let Some(token) = (unsafe { crate::resource::objects::token_of(resource) }) else {
+        return false;
+    };
+    let Some(words) = tokens::layer().key(token) else {
+        return false;
+    };
+    if unordered {
+        tokens::layer().object_misused(token, "written through an unordered view");
+    }
+    let mut view = [0_u32; 16];
+    if let Some(given) = unsafe { given(description) } {
+        view[..10].copy_from_slice(&given);
+    }
+    view[10] = u32::try_from(token & 0xFFFF_FFFF).unwrap_or(0);
+    view[11] = u32::try_from(token >> 32).unwrap_or(0);
+    unsafe { placed(unordered, &raw const words, &raw const view, handle) };
+    true
 }
 
 /// The first level a view of a texture described by `view` shows, its

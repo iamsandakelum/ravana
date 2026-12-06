@@ -10,6 +10,7 @@ mod constants;
 mod game_settings;
 mod heap;
 mod levels;
+mod loaded;
 mod phases;
 mod releases;
 mod settings;
@@ -24,6 +25,7 @@ pub use game_settings::{
 };
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
+pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
 pub use phases::RenderPhases;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
@@ -166,6 +168,8 @@ pub struct Hooks {
     pub structure_memory: StructureMemory,
     /// The mip streaming.
     pub mip_levels: MipLevels,
+    /// The loaded textures.
+    pub loaded_textures: LoadedTextures,
     /// The making of the render phases.
     pub render_phases: RenderPhases,
     /// The streaming pager's statements that memory is given back.
@@ -272,6 +276,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     settings: settings::SETTINGS_1_0_2_1,
     structure_memory: structures::STRUCTURE_MEMORY_1_0_2_1,
     mip_levels: levels::MIP_LEVELS_1_0_2_1,
+    loaded_textures: loaded::LOADED_TEXTURES_1_0_2_1,
     render_phases: phases::RENDER_PHASES_1_0_2_1,
     pager_releases: releases::PAGER_RELEASES_1_0_2_1,
     vertex_copy_fills: streamed::VERTEX_COPY_FILLS_1_0_2_1,
@@ -618,6 +623,43 @@ mod tests {
         assert_eq!(
             memory.verify(base, |address, _| address != given_back),
             Some(memory.given_back.offset)
+        );
+    }
+
+    /// The loaded textures' functions and call sites lie in the code with
+    /// starts a jump fits in, the functions their replacements call too,
+    /// their table of methods and view parameters in the read-only data,
+    /// their other globals in the data, and their check names a differing
+    /// one.
+    #[test]
+    fn the_loaded_textures_entries_lie_where_they_belong() {
+        let loaded = &HOOKS_1_0_2_1.loaded_textures;
+        assert!(
+            loaded
+                .functions()
+                .iter()
+                .all(|(_, function)| function.offset < CODE_END && function.start.len() >= 5)
+        );
+        assert!(loaded.called().iter().all(|&at| at < CODE_END));
+        let g = &loaded.globals;
+        assert!(
+            [g.vtable, g.view_params]
+                .iter()
+                .all(|&at| (CODE_END..DATA_START).contains(&at))
+        );
+        assert!(
+            [g.layouts, g.default_view]
+                .iter()
+                .chain(&g.views)
+                .chain(&g.textures)
+                .all(|&at| at >= DATA_START)
+        );
+        let base = 0x1_4000_0000;
+        assert_eq!(loaded.verify(base, |_, _| true), None);
+        let rows = base + loaded.rows.offset;
+        assert_eq!(
+            loaded.verify(base, |at, _| at != rows),
+            Some(loaded.rows.offset)
         );
     }
 

@@ -53,10 +53,15 @@ fn card() -> Option<&'static Card> {
     CARD.get()
 }
 
+/// The one readback's calls, once the card levels are placed.
+pub(super) fn reader_calls() -> Option<&'static ReaderCalls> {
+    card().map(|card| &card.reader)
+}
+
 /// The game function at `offset` from `base` as `F`, a function pointer
 /// type whose calls are unsafe, every call of it in an unsafe block of its
 /// own.
-fn function<F: Copy>(base: usize, offset: usize) -> F {
+pub(super) fn function<F: Copy>(base: usize, offset: usize) -> F {
     let at = base + offset;
     unsafe { std::mem::transmute_copy::<usize, F>(&at) }
 }

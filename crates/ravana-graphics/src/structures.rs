@@ -1,6 +1,7 @@
 //! Host ray-tracing structures in place of the console builder's, spec 15
-//! 3.3, with `RAVANA_HOST_STRUCTURES=1` on a card that answers DXR 1.1
-//! and ray tracing not set off; otherwise nothing here runs. A build the
+//! 3.3, with ray tracing on the card's hardware, or with
+//! `RAVANA_HOST_STRUCTURES=1` and ray tracing not set off, on a card that
+//! answers DXR 1.1; otherwise nothing here runs. A build the
 //! title asks of the builder, read at its call, is recorded at that place
 //! of the title's list as host DXR work: a bottom level from its triangles,
 //! its vertices and indices read through their copies on the card and each
@@ -30,6 +31,7 @@
 
 mod decode;
 mod slabs;
+mod top;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +67,7 @@ use crate::list::object::List;
 use crate::memory::factory::{self, Buffer};
 use crate::object::Object;
 use slabs::Range;
+pub use top::{binds, bound};
 
 /// Whether the title's structures are built on the host:
 /// `RAVANA_HOST_STRUCTURES=1`.
@@ -244,10 +247,12 @@ static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Whether the structures' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
-/// Whether host structures are asked for: `RAVANA_HOST_STRUCTURES=1` and
-/// ray tracing not set off, whatever the card answers.
+/// Whether host structures are asked for: ray tracing on the card's
+/// hardware, or `RAVANA_HOST_STRUCTURES=1` and ray tracing not set off,
+/// whatever the card answers.
 pub fn wanted() -> bool {
-    STRUCTURES.on() && crate::effective::asked().0 != RayTracing::Off
+    let asked = crate::effective::asked().0;
+    asked == RayTracing::Hardware || STRUCTURES.on() && asked != RayTracing::Off
 }
 
 /// Whether the title's structures are built on the host: asked for, on a
@@ -1144,6 +1149,7 @@ fn speak(_frames: u64, long: bool) {
         .map(|count| count.load(Ordering::Relaxed));
     let standing = BOOK.lock().unwrap_or_else(PoisonError::into_inner).len();
     let (buffers, bytes) = slabs::figures();
+    let [bound_built, bound_empty] = binds();
     tracing::info!(
         target: "d3d12",
         builds = counts[BUILDS],
@@ -1167,6 +1173,8 @@ fn speak(_frames: u64, long: bool) {
         refused_no_room = refused[9],
         refused_no_memory = refused[10],
         standing,
+        bound_built,
+        bound_empty,
         buffers,
         buffers_mib = bytes >> 20,
         "ray-tracing structures built on the host since the start"
