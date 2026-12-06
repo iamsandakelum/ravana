@@ -2616,16 +2616,42 @@ pub const fn blank_of(format: u32) -> &'static [u8] {
     }
 }
 
+/// What a bake reads of a source whose memory reads as nothing, element
+/// after element in the source's host format `format`: the halves of a
+/// flat normal for two channel formats, as zeros read as a normal tilt it
+/// fully away and paint a face in the normal map's colours, and zeros for
+/// the rest, as the console reads memory not there and a mask read as a
+/// half would lay its layer on at half strength for good.
+pub const fn bake_blank_of(format: u32) -> &'static [u8] {
+    match format {
+        82 | 83 => &BC5_HALF,
+        48 | 49 => &[0x80, 0x80],
+        _ => &[0],
+    }
+}
+
 /// A staging buffer at the host's footprints of `upload`'s copy holding
 /// the copy's blank, [`blank_of`] its host format, element after element,
 /// or zeros where `neutral` is false, for a copy no upload has filled
 /// whose upload staged nothing: the copy then reads a neutral surface, or
-/// zeros, never what its memory held before. Stamp and digest 0, so the
-/// copy stays never taken and the next asking reads title memory again.
-/// None for a copy taken before, one the card writes, a video plane, a
-/// texture without a console layout, no footprints, or no staging memory
-/// now.
+/// zeros, never what its memory held before; as [`staged_pattern`] stages
+/// it.
 pub fn staged_blank(host: &Host, upload: &Upload, neutral: bool) -> Option<Staged> {
+    let blank = if neutral {
+        blank_of(upload.copy.format)
+    } else {
+        &[0]
+    };
+    staged_pattern(host, upload, blank)
+}
+
+/// A staging buffer at the host's footprints of `upload`'s copy holding
+/// `blank`, element after element, for a copy no upload has filled whose
+/// upload staged nothing. Stamp and digest 0, so the copy stays never
+/// taken and the next asking reads title memory again. None for a copy
+/// taken before, one the card writes, a video plane, a texture without a
+/// console layout, no footprints, or no staging memory now.
+pub fn staged_pattern(host: &Host, upload: &Upload, blank: &[u8]) -> Option<Staged> {
     let (copy, description) = (&upload.copy, &upload.description);
     let written = copy.is_written()
         || host_flags(description.flags) & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0;
@@ -2643,8 +2669,7 @@ pub fn staged_blank(host: &Host, upload: &Upload, neutral: bool) -> Option<Stage
             length,
         )
     };
-    let blank = if neutral { blank_of(copy.format) } else { &[0] };
-    for piece in bytes.chunks_mut(blank.len()) {
+    for piece in bytes.chunks_mut(blank.len().max(1)) {
         piece.copy_from_slice(&blank[..piece.len()]);
     }
     copy.blanked.store(true, Ordering::Release);
@@ -2661,9 +2686,8 @@ pub fn staged_blank(host: &Host, upload: &Upload, neutral: bool) -> Option<Stage
 /// staged nothing for a copy no upload has filled, its memory not there
 /// yet: the list then reads a neutral surface in place of black or another
 /// texture's bytes until the copy is filled. A bake's, asked to go now,
-/// reads zeros instead, as the console reads memory not there, since a bake
-/// keeps what it makes for the run and a mask read as a half would lay its
-/// layer on at half strength for good. None otherwise, or with
+/// reads what [`bake_blank_of`] gives instead, zeros but for a flat normal,
+/// since a bake keeps what it makes for the run. None otherwise, or with
 /// `RAVANA_PARTIAL_UPLOADS` set.
 pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
@@ -2674,7 +2698,11 @@ pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
         return None;
     }
     BLANKED.fetch_add(1, Ordering::Relaxed);
-    staged_blank(host, upload, !upload.now)
+    if upload.now {
+        staged_pattern(host, upload, bake_blank_of(copy.format))
+    } else {
+        staged_blank(host, upload, true)
+    }
 }
 
 /// Copies whose blank a list or an upload ahead recorded since the start.

@@ -962,6 +962,10 @@ fn blanks_are_neutral() {
         [0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0x80, 0, 0, 0, 0, 0, 0]
     );
     assert_eq!(blank_of(10), [0]);
+    let bake = crate::resource::copies::bake_blank_of;
+    assert_eq!(bake(83), blank_of(83));
+    assert_eq!(bake(28), [0]);
+    assert_eq!(bake(98), [0]);
     let bc1 = blank_of(71);
     assert!(u16::from_le_bytes([bc1[0], bc1[1]]) > u16::from_le_bytes([bc1[2], bc1[3]]));
     let bc7 = u128::from_le_bytes(blank_of(98).try_into().unwrap());
@@ -1120,14 +1124,13 @@ fn bakes_read_every_level() {
     drop(title);
 }
 
-/// On the card, as the reference holds a slot rewritten with the same
-/// texture placed elsewhere: a slot showing a filled texture, rewritten
-/// with a view of a texture of the same description placed in memory none
-/// of which is mapped yet, keeps showing the first while the new one's copy
-/// waits; once that copy is filled, the next swap makes the slot again
-/// from its record and it shows the new texture.
+/// On the card, as a slot is held only for the same texture: a slot
+/// showing a filled texture, rewritten with a view of another texture of
+/// the same description placed in memory none of which is mapped yet,
+/// shows the new texture's copy at once, never the old texture in its
+/// place; once that copy is filled it shows it filled.
 #[test]
-fn slots_hold_until_the_new_copy_fills() {
+fn slots_hold_only_the_same_texture() {
     use crate::descriptor::standin::swap;
     use crate::descriptor::write::placed_resource;
     use crate::resource::placed::placed_texture;
@@ -1185,7 +1188,11 @@ fn slots_hold_until_the_new_copy_fills() {
     let moved = placed_texture(second, &resource).unwrap();
     let (new, _) = unsafe { copy_of(moved, Ask::Peek) }.unwrap();
     assert!(!new.filled());
-    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &old)), [0]);
+    assert_eq!(
+        card.holding(|copy| Arc::ptr_eq(copy, &old)),
+        Vec::<u32>::new()
+    );
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &new)), [0]);
     assert!(!unsafe { VirtualAlloc(Some(memory), size, MEM_COMMIT, PAGE_READWRITE) }.is_null());
     unsafe { memory.cast::<u8>().write_bytes(7, size) };
     let mut list = HostList::fresh(host).unwrap();
