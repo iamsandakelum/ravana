@@ -1,11 +1,16 @@
 //! How long a card's engines ran this process's work, from the kernel's
 //! graphics statistics: an engine's running time read twice tells, over
-//! the time between, how busy this process kept it. Each reading is a call
-//! into the kernel, for threads that can afford one, never the game's.
+//! the time between, how busy this process kept it; and what each engine
+//! does, as its driver describes it, so the 3D engine's time can be told
+//! from that of the compute and copy engines beside it. Each reading is a
+//! call into the kernel, for threads that can afford one, never the game's.
 
 use windows::Wdk::Graphics::Direct3D::{
+    D3DKMT_CLOSEADAPTER, D3DKMT_NODEMETADATA, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO,
     D3DKMT_QUERYSTATISTICS, D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
-    D3DKMT_QUERYSTATISTICS_QUERY_NODE, D3DKMTQueryStatistics,
+    D3DKMT_QUERYSTATISTICS_QUERY_NODE, D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid,
+    D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics, DXGK_ENGINE_TYPE_3D, DXGK_ENGINE_TYPE_COPY,
+    KMTQAITYPE_NODEMETADATA,
 };
 use windows::Win32::Foundation::LUID;
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -20,6 +25,88 @@ const fn luid(card: Card) -> LUID {
         LowPart: card.0,
         HighPart: card.1,
     }
+}
+
+/// What an engine of a card does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The 3D engine, which runs the graphics queues' draws and dispatches.
+    Graphics,
+    /// An engine for compute queues alone: of no fixed type, its driver
+    /// naming it for compute, as NVIDIA's `Compute_0` and `Compute_1`.
+    Compute,
+    /// A copy engine.
+    Copy,
+    /// Anything else: video, overlay and the like.
+    Other,
+}
+
+/// An engine of a card, as its driver describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Engine {
+    /// What it does.
+    pub kind: Kind,
+    /// Its driver's name for it, such as `3D` or `Compute_0`.
+    pub name: String,
+}
+
+/// The kind of an engine of the type `engine_type` its driver names `name`.
+fn kind_of(engine_type: i32, name: &str) -> Kind {
+    match engine_type {
+        kind if kind == DXGK_ENGINE_TYPE_3D.0 => Kind::Graphics,
+        kind if kind == DXGK_ENGINE_TYPE_COPY.0 => Kind::Copy,
+        _ if name.to_ascii_lowercase().starts_with("compute") => Kind::Compute,
+        _ => Kind::Other,
+    }
+}
+
+/// Each engine of `card` in the order its running times are read, as its
+/// driver describes it; none when the kernel does not say.
+pub fn described(card: Card) -> Option<Vec<Engine>> {
+    let count = engines(card)?;
+    let mut open = D3DKMT_OPENADAPTERFROMLUID {
+        AdapterLuid: luid(card),
+        hAdapter: 0,
+    };
+    if !unsafe { D3DKMTOpenAdapterFromLuid(&raw mut open) }.is_ok() {
+        return None;
+    }
+    let engines: Option<Vec<Engine>> = (0..count)
+        .map(|engine| describe(open.hAdapter, engine))
+        .collect();
+    let close = D3DKMT_CLOSEADAPTER {
+        hAdapter: open.hAdapter,
+    };
+    let _ = unsafe { D3DKMTCloseAdapter(&raw const close) };
+    engines
+}
+
+/// Engine `engine` of the card open as `adapter`, as its driver describes
+/// it; none when the kernel does not say.
+fn describe(adapter: u32, engine: u32) -> Option<Engine> {
+    let mut metadata = D3DKMT_NODEMETADATA {
+        NodeOrdinalAndAdapterIndex: engine & 0xFFFF,
+        ..Default::default()
+    };
+    let mut asked = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: adapter,
+        Type: KMTQAITYPE_NODEMETADATA,
+        pPrivateDriverData: (&raw mut metadata).cast(),
+        PrivateDriverDataSize: u32::try_from(size_of::<D3DKMT_NODEMETADATA>()).ok()?,
+    };
+    if !unsafe { D3DKMTQueryAdapterInfo(&raw mut asked) }.is_ok() {
+        return None;
+    }
+    let units = metadata.NodeData.FriendlyName;
+    let length = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    let name = String::from_utf16_lossy(&units[..length]);
+    Some(Engine {
+        kind: kind_of(metadata.NodeData.EngineType.0, &name),
+        name,
+    })
 }
 
 /// How many engines `card` has; none when the kernel does not say.
@@ -62,7 +149,20 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
-    use super::{engines, running_time};
+    use super::{
+        DXGK_ENGINE_TYPE_3D, DXGK_ENGINE_TYPE_COPY, Kind, described, engines, kind_of, running_time,
+    };
+
+    /// Engines are known by their type, the compute engines of no fixed type
+    /// by their names.
+    #[test]
+    fn tells_engines_apart() {
+        assert_eq!(kind_of(DXGK_ENGINE_TYPE_3D.0, "3D"), Kind::Graphics);
+        assert_eq!(kind_of(DXGK_ENGINE_TYPE_COPY.0, "Copy"), Kind::Copy);
+        assert_eq!(kind_of(0, "Compute_0"), Kind::Compute);
+        assert_eq!(kind_of(0, "Security"), Kind::Other);
+        assert_eq!(kind_of(2, "Video Decode"), Kind::Other);
+    }
 
     /// The first adapter's card has engines, and once the process made a
     /// device on it, as the game does, this process's running time on each
@@ -82,11 +182,18 @@ mod tests {
         );
         let count = engines(card).unwrap();
         assert!(count > 0);
+        let kinds = described(card).unwrap();
+        assert_eq!(kinds.len(), usize::try_from(count).unwrap());
+        assert!(
+            kinds.iter().any(|engine| engine.kind == Kind::Graphics),
+            "{kinds:?}"
+        );
         for engine in 0..count {
             let first = running_time(card, engine).unwrap();
             let second = running_time(card, engine).unwrap();
             assert!(second >= first, "engine {engine}: {first} then {second}");
         }
         assert_eq!(engines((0, 0)), None);
+        assert_eq!(described((0, 0)), None);
     }
 }

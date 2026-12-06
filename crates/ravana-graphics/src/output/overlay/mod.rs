@@ -1,9 +1,10 @@
 //! Ravana's panels over the game's picture, each shown and hidden with a
-//! key of Ravana's own: F1 the small counter of the frame rate the game
-//! draws, with the rate frame generation shows in brackets only while it
-//! makes frames; F2 the full panel of frame times, the card's work and
-//! memory. Both may show at once, the counter in the corner and the panel
-//! under it. `RAVANA_OVERLAY=0` turns the panels off.
+//! key of Ravana's own: F1 the counter, a pill of one line of the frame
+//! rate the game draws, with the rate frame generation shows after it only
+//! while it makes frames; F2 the full panel of the frames, the card's work and
+//! memory, the PC and their history. Both may show at once, the counter in
+//! the corner and the panel under it. `RAVANA_OVERLAY=0` turns the panels
+//! off.
 //!
 //! The panels must never cost the game a frame. These rules keep it so,
 //! and every change here keeps to them:
@@ -15,27 +16,31 @@
 //!    atomic step to claim a slot and one to fill it; every other figure is
 //!    read from counters kept already, or published by work that runs
 //!    already (the meter's once-a-second line, the sweep of the card's
-//!    room), with a store or two.
+//!    room, the build queue's count as it changes under its lock, DLSS's
+//!    sizes when they change), with a store or two.
 //! 2. The figures are gathered and the panels drawn on one thread of the
 //!    overlay's own, at the lowest priority, run for efficiency on the
 //!    efficiency cores, and awake only while a panel shows. Four times a
 //!    second it reads the presents' moments; once a second the process's
-//!    memory, the card's budget and how busy its engines were; it redraws
+//!    memory, the card's budget and how busy its 3D engine was, and once
+//!    the machine's description; it redraws
 //!    the counter four times a second and the full panel twice, into
 //!    buffers kept from one drawing to the next, and hands the newest over
 //!    with one atomic swap, through the handoff module. It shares no lock
 //!    with the presenter and takes none a busy thread takes: a lock held by
 //!    a thread of the lowest priority could hold that thread up.
-//! 3. The presenter records one copy of each panel into the back buffer,
-//!    from the card's memory, where a panel is uploaded once each time it
-//!    changes. It never waits for a drawing and keeps showing the last one
-//!    while no newer one is ready. With no panel showing, a present reads
-//!    one atomic flag and does nothing more.
+//! 3. The presenter records one copy of each opaque panel into the back
+//!    buffer, and one draw of the counter's pill laid over it by the card's
+//!    blender, from the card's memory, where a panel is uploaded once each
+//!    time it changes; the pill's program is made on the overlay's thread.
+//!    It never waits for a drawing and keeps showing the last one while no
+//!    newer one is ready. With no panel showing, a present reads one atomic
+//!    flag and does nothing more.
 //! 4. While frame generation runs, the panels also go into a layer of their
 //!    own, tagged as the interface frame generation lays over the frames
-//!    it makes, opaque where the panels are and clear elsewhere, so the
-//!    text it would smear by interpolating the picture shows sharp; the
-//!    layer is written only when a panel changes.
+//!    it makes, opaque where the panels are, the pill with its cover, and
+//!    clear elsewhere, so the text it would smear by interpolating the
+//!    picture shows sharp; the layer is written only when a panel changes.
 //! 5. No present is added, no fence waited for and the card never stands
 //!    idle for a panel. Shown, a present spends under 0.05 ms of the
 //!    presenter's time and of the card's on the panels.
@@ -43,11 +48,13 @@
 //!    second while one shows, by the overlay's thread, so a run compares
 //!    the frame rate with the panel shown and hidden.
 
+mod blend;
 mod figures;
 mod frames;
 mod handoff;
 mod paint;
 mod panel;
+mod pill;
 mod ring;
 mod sheets;
 mod shown;

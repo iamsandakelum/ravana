@@ -1056,23 +1056,29 @@ together: the counter in the top left corner and the full panel under it.
 
 | Key | What it does |
 |---|---|
-| <kbd>F1</kbd> | Shows or hides the counter: the frame rate the game draws, with the rate frame generation shows in brackets only while it is on and making frames |
+| <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
 | <kbd>F3</kbd> | Extended figures for finding what holds a frame up (coming) |
 | <kbd>F4</kbd> | The settings menu (coming) |
 
-The full panel shows the frame rate and frame time, a graph of the last
-frames with the long ones in amber, the 1% and 0.1% lows and the longest frame
-of the last minute; the output, the upscaling, frame generation and ray
-tracing that run; how busy the card is, what a frame copies, its draws and any
-left out; the game's memory, the PC's free memory and commit, and the
-processors; the card's memory against its budget, with a bar and a row for
-each part Ravana keeps there; history strips of the frame rate, the
-processors and both memories; and the pipelines ready and the PC itself.
-Colour only marks a figure that means something: amber near a limit, red past
-it. The panels are drawn on a thread of their own at the lowest priority and
-copied over the picture from the card, so showing one costs the game no
-frames.
+The full panel stands in the top left corner, about half as wide as it is
+tall, a row for each fact with its title in full at the left and its value at
+the right, in sections under gold titles: the frame rate, frame time and
+longest frame of the last second; the console and the game's build; the
+output, the upscaler, the resolution it draws at, frame generation and ray
+tracing; the milliseconds a frame the card's 3D engine works and its load, how
+long the game waits for the card, the draws a frame and any dropped; the
+game's memory, the card's memory against its budget and the shared GPU
+memory; the processors, the PC's free memory, the commit left and whether the
+pipelines are ready; the PC itself in small lines; history strips of the frame
+rate, the processors and both memories; and two bars, of where a frame's time
+goes and of what fills the card's memory. The colours are Ravana's own, gold
+and sapphire on a warm near-black: gold for the frame rate and the titles,
+ember near a limit and crimson past it. The card's busy time counts its 3D
+engine alone, as Ravana keeps the card's clocks up with work on a compute
+engine of its own. The panels are drawn on a thread of their own at the lowest
+priority and copied over the picture from the card, the counter's pill laid
+over it by the card's blender, so showing one costs the game no frames.
 
 #### Changing keys
 
