@@ -872,7 +872,8 @@ pub fn share(object: usize, at: u64) -> bool {
 /// Sends on `host`'s copy queue, ahead of a submission, every copy queued
 /// before it, once each has its bytes, in the order cut: the host's queue
 /// runs behind them. A copy for an allotment made again since, or let go,
-/// is dropped.
+/// is dropped; where every copy was, nothing is sent, and the upload
+/// memory they were cut from waits for no send before it is cut again.
 pub fn send(host: &Host) {
     if RANGE[1].load(Ordering::Acquire) == 0 {
         return;
@@ -922,7 +923,7 @@ pub fn send(host: &Host) {
         .filter(|queued| queued.piece.arena.is_none())
         .map(|queued| queued.piece.buffer.clone())
         .collect();
-    let value = copy_queue::send(host, &ups, own).unwrap_or(u64::MAX);
+    let value = copy_queue::send(host, &ups, own).unwrap_or(0);
     for queued in &sending {
         state.arenas.taken(queued.piece.arena, value);
     }
