@@ -58,10 +58,13 @@ static MOVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Mappings whose pool pages moved since the start.
 static MOVED_SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// The copies of page mappings not made yet: each one's mapping's number,
-/// its destination's start and end, the pool memory it shows there, 0 for
-/// an unmapping, and when it was asked.
-static PENDING: Mutex<Vec<(u64, u64, u64, u64, Instant)>> = Mutex::new(Vec::new());
+/// A copy of a page mapping not made yet: its mapping's number, its
+/// destination's start and end, the pool memory it shows there, 0 for an
+/// unmapping, and when it was asked.
+type Noted = (u64, u64, u64, u64, Instant);
+
+/// The copies of page mappings not made yet.
+static PENDING: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 
 /// The number the next mapping noted as not made takes.
 static NEXT_PENDING: AtomicU64 = AtomicU64::new(1);
