@@ -130,6 +130,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
+        start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
+        section_joins: read("RAVANA_SECTION_JOINS").as_deref() != Some("0"),
         ..LowerSwitches::default()
     }
 }
@@ -234,6 +236,11 @@ pub enum WaveWide {
     /// only with forms that may give a lane otherwise than the console,
     /// where widening them is exact: the others in local waves.
     Scenes,
+    /// As [`WaveWide::Scenes`], but programs left only with forms that may
+    /// give a lane otherwise than the console are not widened, however
+    /// exact: the scene kernels, the whole-wave table and the programs
+    /// reading a lane mask as data alone.
+    Kernels,
     /// None.
     Never,
     /// Only programs reading a lane mask as data.
@@ -241,13 +248,15 @@ pub enum WaveWide {
 }
 
 impl WaveWide {
-    /// The setting `text` makes: unset or `scenes` the scene kernels, `1`
-    /// every program, `0` none, and anything else only programs reading a
-    /// lane mask as data.
+    /// The setting `text` makes: unset or `scenes` the scene kernels and
+    /// the exact widenings, `kernels` the scene kernels alone, `1` every
+    /// program, `0` none, and anything else only programs reading a lane
+    /// mask as data.
     pub fn parse(text: Option<&str>) -> Self {
         match text {
             Some("1") => Self::Every,
             None | Some("scenes") => Self::Scenes,
+            Some("kernels") => Self::Kernels,
             Some("0") => Self::Never,
             Some(_) => Self::MaskOnly,
         }
@@ -502,6 +511,7 @@ mod tests {
         assert_eq!(WaveWide::parse(None), WaveWide::Scenes);
         assert_eq!(WaveWide::parse(Some("1")), WaveWide::Every);
         assert_eq!(WaveWide::parse(Some("scenes")), WaveWide::Scenes);
+        assert_eq!(WaveWide::parse(Some("kernels")), WaveWide::Kernels);
         assert_eq!(WaveWide::parse(Some("0")), WaveWide::Never);
         assert_eq!(WaveWide::parse(Some("yes")), WaveWide::MaskOnly);
         assert_eq!(LoopsWave::parse(None), LoopsWave::Halves);

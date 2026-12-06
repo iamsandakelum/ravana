@@ -243,6 +243,23 @@ impl Emitted {
     }
 }
 
+/// The short keys `text`, the setting of `RAVANA_WAVE_WIDE_SKIP`, names:
+/// sixteen hex digits each, commas between, anything else left out.
+pub fn wide_skip_keys(text: Option<&str>) -> Vec<u64> {
+    text.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|key| key.len() == 16)
+        .filter_map(|key| u64::from_str_radix(key, 16).ok())
+        .collect()
+}
+
+/// The programs `RAVANA_WAVE_WIDE_SKIP` takes out of widening, read once.
+fn taken_out_keys() -> &'static [u64] {
+    static KEYS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| wide_skip_keys(std::env::var("RAVANA_WAVE_WIDE_SKIP").ok().as_deref()))
+}
+
 /// The ladder of one container's program.
 #[derive(Clone, Copy)]
 pub(crate) struct Ladder<'a> {
@@ -254,6 +271,9 @@ pub(crate) struct Ladder<'a> {
     pub(crate) options: &'a Options,
     /// The container's digest.
     pub(crate) digest: [u8; 16],
+    /// The container's short key, the first eight bytes of its BLAKE3
+    /// hash, as logs and replacements name programs.
+    pub(crate) key: u64,
     /// Whether the container holds its program in an `ACCC` part only.
     pub(crate) accc_only: bool,
     /// The modes every emission starts from: the default, or the last
@@ -496,12 +516,15 @@ impl Ladder<'_> {
         {
             return Some(found);
         }
-        let wide_on = match ladder.wide {
-            WaveWide::Scenes => self.scene_kernel(),
-            WaveWide::Every => true,
-            WaveWide::Never | WaveWide::MaskOnly => false,
-        };
-        let driver_loop = ladder.wide == WaveWide::Scenes
+        let taken_out = self.taken_out();
+        let wide_on = !taken_out
+            && match ladder.wide {
+                WaveWide::Scenes | WaveWide::Kernels => self.scene_kernel(),
+                WaveWide::Every => true,
+                WaveWide::Never | WaveWide::MaskOnly => false,
+            };
+        let driver_loop = !taken_out
+            && matches!(ladder.wide, WaveWide::Scenes | WaveWide::Kernels)
             && self.accc_only
             && first
                 .outcome
@@ -526,7 +549,8 @@ impl Ladder<'_> {
                 return Some(found);
             }
         }
-        if matches!(ladder.wide, WaveWide::Scenes | WaveWide::Every)
+        if !taken_out
+            && matches!(ladder.wide, WaveWide::Scenes | WaveWide::Every)
             && !self.whole_wave()
             && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
             && found.0.exact()
@@ -604,9 +628,19 @@ impl Ladder<'_> {
     }
 
     /// Whether the program's console wave is its unit of work, which the
-    /// ladder widens first unless its switch says `never`.
+    /// ladder widens first unless its switch says `never` or the program is
+    /// taken out of widening.
     fn whole_wave(&self) -> bool {
-        self.options.ladder.wide != WaveWide::Never && WHOLE_WAVE.contains(&self.digest)
+        self.options.ladder.wide != WaveWide::Never
+            && WHOLE_WAVE.contains(&self.digest)
+            && !self.taken_out()
+    }
+
+    /// Whether `RAVANA_WAVE_WIDE_SKIP` names the program's short key: it
+    /// is then widened only where it reads a lane mask as data, as before
+    /// the whole-wave table and the exact widenings.
+    fn taken_out(&self) -> bool {
+        taken_out_keys().contains(&self.key)
     }
 
     /// Whether the program is a scene kernel, which the ladder widens when

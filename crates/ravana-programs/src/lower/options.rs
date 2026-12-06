@@ -83,6 +83,14 @@ pub struct LowerSwitches {
     /// to fixed LDS dwords, under a test of its place in the group, are
     /// stored by that thread whether its lane still runs there or not.
     pub first_thread_setup: bool,
+    /// Whether, where each console wave's halves meet on their own, a mask
+    /// the program starts with, read as a number, is exchanged in its first
+    /// block, rather than refused as a mask exchanged after its block.
+    pub start_masks: bool,
+    /// Whether a whole-wave section's value leaves it through a join only
+    /// where something reads that join, rather than through every join
+    /// taking it.
+    pub section_joins: bool,
 }
 
 impl Default for LowerSwitches {
@@ -100,6 +108,8 @@ impl Default for LowerSwitches {
             firstlane_own: false,
             fold_groups: true,
             first_thread_setup: true,
+            start_masks: true,
+            section_joins: true,
         }
     }
 }
