@@ -26,9 +26,17 @@ static PUT: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
 /// touched each.
 static ASKED: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
 
+/// The runs the forgetter was told of.
+static FORGOTTEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
 /// A held list of the test's.
 fn lock<T>(list: &'static Mutex<T>) -> MutexGuard<'static, T> {
     list.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The test's forgetter: notes the run.
+fn forgetter(start: usize, end: usize) {
+    lock(&FORGOTTEN).push((start, end));
 }
 
 /// The test's lander: puts in every run of bytes kept for the run's pages
@@ -53,9 +61,10 @@ impl Pages {
     /// lists emptied.
     fn new() -> Self {
         assert!(crate::fault::install());
-        let _ = install(lander);
+        let _ = install(lander, forgetter);
         lock(&PUT).clear();
         lock(&ASKED).clear();
+        lock(&FORGOTTEN).clear();
         let base = vm::allocate(None, 4 * PAGE, RESERVE | COMMIT, READ_WRITE, HIGH).unwrap();
         Self { base }
     }
@@ -146,7 +155,7 @@ fn runs_sharing_pages_join() {
 
 /// A reader that cannot fault has the runs it meets landed as asked, and
 /// those it does not left held; memory the game frees lets its runs go
-/// with nothing put in.
+/// with nothing put in, the forgetter told of each.
 #[test]
 fn asked_and_freed_runs() {
     let _serial = serial();
@@ -158,6 +167,7 @@ fn asked_and_freed_runs() {
     forget(pages.base, 0);
     assert_eq!(runs(), Vec::<(usize, usize)>::new());
     assert_eq!(lock(&ASKED).len(), 1);
+    assert_eq!(*lock(&FORGOTTEN), [(pages.page(3), pages.page(4))]);
 }
 
 /// Pages of more than one protection, and empty ranges, are not held, and

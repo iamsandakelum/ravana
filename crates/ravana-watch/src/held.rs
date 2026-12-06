@@ -7,13 +7,15 @@
 //! and the access runs again. Runs that would share a page are one run.
 //! View memory, whose protection the guard book owns, is never held, nor a
 //! range of pages of more than one protection or not all committed, nor
-//! anything before a lander is installed. Memory the game frees is let go
-//! held or not, with nothing put in. The lander runs under the runs' lock
-//! and holds nothing back itself.
+//! anything before a lander is installed. Memory the game frees lets its
+//! runs go with nothing put in, and the card's side is told, so what it
+//! kept for them goes too. The lander and the forgetter run under the runs'
+//! lock and hold nothing back themselves.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// A page.
 const PAGE: usize = 0x1000;
@@ -29,8 +31,12 @@ const COMMITTED: u32 = 0x1000;
 /// touched it. The run's pages hold their protection again while it runs.
 pub type Lander = fn(usize, usize, bool);
 
-/// The lander, once installed.
-static LANDER: OnceLock<Lander> = OnceLock::new();
+/// What the card's side installs to let go of what it holds for a run the
+/// game freed: the run's first byte and its end.
+pub type Forgetter = fn(usize, usize);
+
+/// The lander and the forgetter, once installed.
+static LANDER: OnceLock<(Lander, Forgetter)> = OnceLock::new();
 
 /// A held run: its end and the protection its pages had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +59,24 @@ const RECENT: usize = 64;
 
 /// The runs landed lately, first byte and end, newest at the write place.
 static LANDED: Mutex<([(usize, usize); RECENT], usize)> = Mutex::new(([(0, 0); RECENT], 0));
+
+/// How long after a landing a fault that waited for it may still find its
+/// run among those landed lately.
+const LATELY: Duration = Duration::from_millis(2);
+
+/// When the counting of [`LAST_LANDED`] began.
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// When a run last landed, in microseconds since [`EPOCH`], plus one; 0
+/// before any.
+static LAST_LANDED: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds since [`EPOCH`], plus one.
+fn now_micros() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
+}
 
 /// What [`COUNTS`] counts, in order.
 #[derive(Debug, Clone, Copy)]
@@ -90,9 +114,10 @@ pub fn take_counts() -> [u64; COUNTED] {
         .map(|count| count.swap(0, Ordering::Relaxed))
 }
 
-/// Installs the lander, once; false when one was in place.
-pub fn install(lander: Lander) -> bool {
-    LANDER.set(lander).is_ok()
+/// Installs the lander and the forgetter, once; false when they were in
+/// place.
+pub fn install(lander: Lander, forgetter: Forgetter) -> bool {
+    LANDER.set((lander, forgetter)).is_ok()
 }
 
 /// The held runs.
@@ -188,7 +213,7 @@ pub fn hold(start: usize, end: usize) -> Option<(usize, usize)> {
 /// lock, `runs`.
 fn land_locked(runs: &mut BTreeMap<usize, Run>, start: usize, run: Run, ours: bool) {
     let _ = unsafe { ravana_sys::vm::protect(start, run.end - start, run.protection) };
-    if let Some(lander) = LANDER.get() {
+    if let Some((lander, _)) = LANDER.get() {
         lander(start, run.end, ours);
     }
     runs.remove(&start);
@@ -197,25 +222,40 @@ fn land_locked(runs: &mut BTreeMap<usize, Run>, start: usize, run: Run, ours: bo
     let place = landed.1 % RECENT;
     landed.0[place] = (start, run.end);
     landed.1 = landed.1.wrapping_add(1);
+    LAST_LANDED.store(now_micros(), Ordering::Release);
 }
 
-/// Whether `address` lies in a run landed lately.
-fn landed_lately(address: usize) -> bool {
-    LANDED
+/// Whether `address` lies in a run landed within [`LATELY`] and now takes
+/// the access, a write when `write`: a fault that waited while another
+/// landed its run, which may run again; never one long after, nor one the
+/// memory still refuses, which would only fault again.
+fn landed_lately(address: usize, write: bool) -> bool {
+    let last = LAST_LANDED.load(Ordering::Acquire);
+    let lately = u64::try_from(LATELY.as_micros()).unwrap_or(u64::MAX);
+    if last == 0 || now_micros().saturating_sub(last) > lately {
+        return false;
+    }
+    let ran = LANDED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .0
         .iter()
-        .any(|&(start, end)| start <= address && address < end)
+        .any(|&(start, end)| start <= address && address < end);
+    ran && if write {
+        ravana_sys::vm::writable(address, 1)
+    } else {
+        ravana_sys::vm::readable(address, 1)
+    }
 }
 
-/// The one fault handler's question about a fault at `address`, of one of
-/// Ravana's own routines when `ours`: a fault in a held run lands it, and
-/// one in a run another fault landed while this one waited for the lock
-/// may run again too. True when the access may run again.
-pub(crate) fn take_fault(address: usize, ours: bool) -> bool {
-    if !ANY.load(Ordering::Acquire) && !landed_lately(address) {
-        return false;
+/// The one fault handler's question about a read, or a write when
+/// `write`, at `address`, of one of Ravana's own routines when `ours`: a
+/// fault in a held run lands it, and one in a run another fault landed
+/// while this one waited for the lock may run again too, as
+/// [`landed_lately`] says. True when the access may run again.
+pub(crate) fn take_fault(address: usize, ours: bool, write: bool) -> bool {
+    if !ANY.load(Ordering::Acquire) {
+        return landed_lately(address, write);
     }
     let mut runs = held();
     let found = runs
@@ -225,7 +265,7 @@ pub(crate) fn take_fault(address: usize, ours: bool) -> bool {
         .filter(|&(_, run)| address < run.end);
     let Some((start, run)) = found else {
         drop(runs);
-        return landed_lately(address);
+        return landed_lately(address, write);
     };
     land_locked(&mut runs, start, run, ours);
     tally(if ours {
@@ -258,7 +298,8 @@ pub fn land_over(start: usize, end: usize) -> usize {
 }
 
 /// Lets go of every held run in `[at, at + len)`, or with `len` 0 in the
-/// allocation at `at`, with nothing put in: the game frees that memory.
+/// allocation at `at`, with nothing put in, the forgetter told of each: the
+/// game frees that memory.
 pub fn forget(at: usize, len: usize) {
     if !ANY.load(Ordering::Acquire) {
         return;
@@ -269,14 +310,17 @@ pub fn forget(at: usize, len: usize) {
         at.saturating_add(len)
     };
     let mut runs = held();
-    let gone: Vec<usize> = runs
+    let gone: Vec<(usize, usize)> = runs
         .range(..end)
         .rev()
         .take_while(|&(_, run)| run.end > at)
-        .map(|(&start, _)| start)
+        .map(|(&start, run)| (start, run.end))
         .collect();
-    for start in gone {
+    for (start, run_end) in gone {
         runs.remove(&start);
+        if let Some((_, forgetter)) = LANDER.get() {
+            forgetter(start, run_end);
+        }
         tally(Counted::Forgotten);
     }
     ANY.store(!runs.is_empty(), Ordering::Release);

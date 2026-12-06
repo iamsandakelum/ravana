@@ -91,7 +91,14 @@ fn handle(fault: &mut Fault<'_>) -> Verdict {
     let Some(address) = fault.address() else {
         return fail_or_pass(fault, ours);
     };
-    if fault.is_access_violation() && crate::held::take_fault(address, ours) {
+    let touch = match fault.access() {
+        Some(Access::Read) => Some(false),
+        Some(Access::Write) => Some(true),
+        _ => None,
+    };
+    if fault.is_access_violation()
+        && touch.is_some_and(|write| crate::held::take_fault(address, ours, write))
+    {
         return Verdict::Resume;
     }
     if fault.is_access_violation() && hooks::take_fault(address, fault.instruction()) {
