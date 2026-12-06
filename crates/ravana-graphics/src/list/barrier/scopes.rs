@@ -1,0 +1,431 @@
+//! The title's barrier groups read for their scopes, with
+//! `RAVANA_TITLE_BARRIERS=1` where the device takes enhanced barriers: a
+//! call's groups, PC `D3D12_BARRIER_GROUP`s of buffer and texture
+//! barriers, become global barriers on the PC list, each entry's own sync
+//! and access, so the card waits for what the title waits for and nothing
+//! more, where every call was a wait for every unordered access. A texture
+//! entry gives its sync and access too, which orders writes the layout
+//! does not change for, two dispatches writing one texture among them;
+//! its layout stays with the list, which moves each copy to what its uses
+//! ask. An entry that orders nothing, its sync before or after none, is
+//! dropped; a value outside the title's own mappings of its states, a
+//! group of a kind not known or of more than 1,024 records, and a call of
+//! more than 256 groups become one full barrier. An entry ordering the
+//! argument fetch also orders the clamp's read of the record, a compute
+//! shader's, and an access pair no single layout allows, which no global
+//! barrier may have, keeps its syncs with any access. A line a second
+//! counts the calls and the entries kept, dropped, made full and given any
+//! access.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use ravana_core::switches::{Flag, Rule};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER, ID3D12GraphicsCommandList7,
+};
+
+/// Whether the title's barrier groups are passed with their own scopes:
+/// `RAVANA_TITLE_BARRIERS`, only with 1.
+static TITLE_BARRIERS: Flag = Flag::new("RAVANA_TITLE_BARRIERS", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread passes the title's scopes whatever
+    /// the switch says.
+    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A sync naming every stage, alone.
+pub const SYNC_ALL: u32 = 0x1;
+
+/// A sync naming no stage.
+const SYNC_NONE: u32 = 0;
+
+/// The compute shaders' sync.
+const SYNC_COMPUTE_SHADING: u32 = 0x80;
+
+/// The argument fetch's sync.
+const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+
+/// Any access, and the only one with a sync before or after of all alone.
+pub const ACCESS_COMMON: u32 = 0;
+
+/// Shaders' reads.
+const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+
+/// The argument fetch's reads.
+const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
+
+/// No access, which goes alone.
+const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+/// The syncs the title's mapping of its states gives: all, index input,
+/// vertex, pixel, depth, targets, compute, copy, resolve, argument fetch
+/// and all shading.
+const SYNCS_KNOWN: u32 =
+    0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
+
+/// The accesses the title's mapping of its states gives; no access only
+/// alone.
+const ACCESSES_KNOWN: u32 = 0x1
+    | 0x2
+    | 0x4
+    | 0x8
+    | 0x10
+    | 0x20
+    | 0x40
+    | 0x80
+    | 0x200
+    | 0x400
+    | 0x800
+    | 0x1000
+    | 0x2000
+    | 0x1_0000;
+
+/// The accesses a texture may have in each layout no other holds: common,
+/// generic read, render target, depth write and resolve destination; a
+/// global barrier's access pair must fit one, as it changes no layout.
+const LAYOUT_ACCESSES: [u32; 5] = [
+    0x80 | 0x400 | 0x800 | 0x10,
+    0x80 | 0x800 | 0x40 | 0x2000 | 0x1_0000,
+    0x8,
+    0x20 | 0x40,
+    0x1000,
+];
+
+/// The most groups a call of the title's holds.
+const MOST_GROUPS: u32 = 256;
+
+/// The most records a group of the title's holds.
+const MOST_RECORDS: u32 = 1024;
+
+/// A group of texture barriers.
+const TEXTURES: u32 = 1;
+
+/// A group of buffer barriers.
+const BUFFERS: u32 = 2;
+
+/// A barrier group as the title passes it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TitleGroup {
+    /// Texture 1, buffer 2.
+    pub kind: u32,
+    /// Its records.
+    pub count: u32,
+    /// Where they are.
+    pub records: usize,
+}
+
+/// A buffer barrier as the title passes it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TitleBuffer {
+    /// Sync before and after.
+    pub sync: [u32; 2],
+    /// Access before and after.
+    pub access: [u32; 2],
+    /// The buffer.
+    pub resource: usize,
+    /// The first byte.
+    pub offset: u64,
+    /// The bytes.
+    pub size: u64,
+}
+
+/// A texture barrier as the title passes it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TitleTexture {
+    /// Sync before and after.
+    pub sync: [u32; 2],
+    /// Access before and after.
+    pub access: [u32; 2],
+    /// Layout before and after.
+    pub layout: [u32; 2],
+    /// The texture.
+    pub resource: usize,
+    /// First level, levels, first slice, slices, first plane, planes.
+    pub range: [u32; 6],
+    /// 1 to discard.
+    pub flags: u32,
+    /// Padding.
+    pub pad: u32,
+}
+
+const _: () = assert!(size_of::<TitleGroup>() == 16);
+const _: () = assert!(size_of::<TitleBuffer>() == 40);
+const _: () = assert!(size_of::<TitleTexture>() == 64);
+
+/// A global barrier's scope: sync and access before and after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Scope {
+    /// Sync before and after.
+    pub sync: [u32; 2],
+    /// Access before and after.
+    pub access: [u32; 2],
+}
+
+/// Everything before, everything after.
+pub const FULL: Scope = Scope {
+    sync: [SYNC_ALL, SYNC_ALL],
+    access: [ACCESS_COMMON, ACCESS_COMMON],
+};
+
+impl Scope {
+    /// Whether its values are ones the title's mappings give.
+    pub fn known(&self) -> bool {
+        let access = |access: u32| access == ACCESS_NO_ACCESS || access & !ACCESSES_KNOWN == 0;
+        self.sync.iter().all(|&sync| sync & !SYNCS_KNOWN == 0)
+            && self.access.iter().all(|&each| access(each))
+    }
+
+    /// Whether a global barrier may have its access pair: any access before
+    /// only with any after, no access never, else a pair one layout allows.
+    pub fn global_takes(&self) -> bool {
+        let [before, after] = self.access;
+        if before == ACCESS_COMMON || after == ACCESS_COMMON {
+            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
+        }
+        if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
+            return false;
+        }
+        let textured =
+            (before | after) & LAYOUT_ACCESSES.iter().fold(0, |all, layout| all | layout);
+        LAYOUT_ACCESSES.iter().any(|layout| textured & !layout == 0)
+    }
+
+    /// It ordering the clamp's read of an indirect record too where it
+    /// orders the argument fetch: compute after with the fetch, shaders'
+    /// reads after with the arguments.
+    #[must_use]
+    pub const fn for_the_clamp(self) -> Self {
+        let mut scope = self;
+        if scope.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+            scope.sync[1] |= SYNC_COMPUTE_SHADING;
+        }
+        if scope.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+            scope.access[1] |= ACCESS_SHADER_RESOURCE;
+        }
+        scope
+    }
+}
+
+/// What a call's groups came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Read {
+    /// The scopes kept, each once, in the title's order.
+    pub kept: Vec<Scope>,
+    /// Entries dropped as ordering nothing.
+    pub dropped: u64,
+    /// Entries or groups made full.
+    pub full: u64,
+    /// Entries given any access.
+    pub any_access: u64,
+    /// Texture entries read.
+    pub textures: u64,
+}
+
+impl Read {
+    /// Keeps `scope` once.
+    fn keep(&mut self, scope: Scope) {
+        if !self.kept.contains(&scope) {
+            self.kept.push(scope);
+        }
+    }
+
+    /// Takes one entry of `scope`: made full, dropped, or kept for the
+    /// clamp and with any access where no global barrier may have its
+    /// pair.
+    pub fn take(&mut self, scope: Scope) {
+        if !scope.known() {
+            self.full += 1;
+            self.keep(FULL);
+            return;
+        }
+        if scope.sync[0] == SYNC_NONE || scope.sync[1] == SYNC_NONE {
+            self.dropped += 1;
+            return;
+        }
+        let mut scope = scope.for_the_clamp();
+        if !scope.global_takes() {
+            scope.access = [ACCESS_COMMON, ACCESS_COMMON];
+            self.any_access += 1;
+        }
+        self.keep(scope);
+    }
+}
+
+/// What the call `(count, groups)` of the title's comes to.
+///
+/// # Safety
+///
+/// `groups` is null or `count` groups of the title's, each holding its
+/// records.
+pub unsafe fn read(count: u32, groups: *const TitleGroup) -> Read {
+    let mut read = Read::default();
+    if groups.is_null() || count > MOST_GROUPS {
+        read.full += 1;
+        read.keep(FULL);
+        return read;
+    }
+    let length = usize::try_from(count).unwrap_or(0);
+    let groups = unsafe { std::slice::from_raw_parts(groups, length) };
+    for group in groups {
+        let records = usize::try_from(group.count).unwrap_or(0);
+        if group.records == 0 || group.count == 0 || group.count > MOST_RECORDS {
+            read.full += 1;
+            read.keep(FULL);
+            continue;
+        }
+        match group.kind {
+            BUFFERS => {
+                let at = std::ptr::with_exposed_provenance::<TitleBuffer>(group.records);
+                for record in unsafe { std::slice::from_raw_parts(at, records) } {
+                    read.take(Scope {
+                        sync: record.sync,
+                        access: record.access,
+                    });
+                }
+            }
+            TEXTURES => {
+                let at = std::ptr::with_exposed_provenance::<TitleTexture>(group.records);
+                for record in unsafe { std::slice::from_raw_parts(at, records) } {
+                    read.textures += 1;
+                    read.take(Scope {
+                        sync: record.sync,
+                        access: record.access,
+                    });
+                }
+            }
+            _ => {
+                read.full += 1;
+                read.keep(FULL);
+            }
+        }
+    }
+    read
+}
+
+/// Whether the title's barrier groups are passed with their own scopes:
+/// `RAVANA_TITLE_BARRIERS`, or a test on this thread that turned it on.
+pub fn wanted() -> bool {
+    #[cfg(test)]
+    if TESTED.get() {
+        return true;
+    }
+    TITLE_BARRIERS.on()
+}
+
+/// Records `scopes` on `list` as one call of one group of global
+/// barriers; nothing for none.
+pub fn record(list: &ID3D12GraphicsCommandList7, scopes: &[Scope]) {
+    if scopes.is_empty() {
+        return;
+    }
+    let barriers: Vec<D3D12_GLOBAL_BARRIER> = scopes
+        .iter()
+        .map(|scope| D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(scope.sync[0].cast_signed()),
+            SyncAfter: D3D12_BARRIER_SYNC(scope.sync[1].cast_signed()),
+            AccessBefore: D3D12_BARRIER_ACCESS(scope.access[0].cast_signed()),
+            AccessAfter: D3D12_BARRIER_ACCESS(scope.access[1].cast_signed()),
+        })
+        .collect();
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: u32::try_from(barriers.len()).unwrap_or(0),
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pGlobalBarriers: barriers.as_ptr(),
+        },
+    };
+    unsafe { list.Barrier(&[group]) };
+}
+
+/// What [`COUNTS`] counts, in order.
+#[derive(Debug, Clone, Copy)]
+enum Counted {
+    /// Calls of the title's.
+    Calls = 0,
+    /// Global barriers recorded.
+    Kept = 1,
+    /// Entries dropped.
+    Dropped = 2,
+    /// Entries or groups made full.
+    Full = 3,
+    /// Entries given any access.
+    AnyAccess = 4,
+    /// Texture entries read.
+    Textures = 5,
+    /// Waits for earlier work recorded.
+    Waits = 6,
+    /// Cache actions passed over.
+    Cache = 7,
+}
+
+/// How many kinds [`COUNTS`] counts.
+const COUNTED: usize = 8;
+
+/// What was counted since the meter last spoke.
+static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
+
+/// Whether the line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Counts `amount` of `what`.
+fn tally(what: Counted, amount: u64) {
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    COUNTS[what as usize].fetch_add(amount, Ordering::Relaxed);
+}
+
+/// Counts what a call came to.
+pub fn counted(read: &Read) {
+    tally(Counted::Calls, 1);
+    tally(
+        Counted::Kept,
+        u64::try_from(read.kept.len()).unwrap_or(u64::MAX),
+    );
+    tally(Counted::Dropped, read.dropped);
+    tally(Counted::Full, read.full);
+    tally(Counted::AnyAccess, read.any_access);
+    tally(Counted::Textures, read.textures);
+}
+
+/// Counts a wait for earlier work recorded, or a cache action passed over
+/// when not `wait`.
+pub fn synced(wait: bool) {
+    tally(if wait { Counted::Waits } else { Counted::Cache }, 1);
+}
+
+/// Tells, a frame over the second's `frames`, what the title's barrier
+/// calls and syncs came to, when there were any.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
+    let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    if counts.iter().all(|&amount| amount == 0) {
+        return;
+    }
+    let frames = frames.max(1) as f64;
+    let per = |what: Counted| format!("{:.1}", counts[what as usize] as f64 / frames);
+    tracing::info!(
+        target: "host",
+        calls = %per(Counted::Calls),
+        kept = %per(Counted::Kept),
+        dropped = %per(Counted::Dropped),
+        full = %per(Counted::Full),
+        any_access = %per(Counted::AnyAccess),
+        textures = %per(Counted::Textures),
+        waits = %per(Counted::Waits),
+        cache = %per(Counted::Cache),
+        "the title's barriers per frame, passed with their own scopes (RAVANA_TITLE_BARRIERS)"
+    );
+}
+
+#[cfg(test)]
+mod tests;
