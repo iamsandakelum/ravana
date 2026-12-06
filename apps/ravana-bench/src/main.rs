@@ -3,16 +3,18 @@
 //! `ravana-bench guards`, the lane form's guard runs; `ravana-bench corpus
 //! <game folder>`, every shader the game ships read through the
 //! translator's crate and lowered, beside the reference's cache in
-//! `[reference cache]`; `ravana-bench fuzz <game folder>`, damaged copies
-//! of them; and `ravana-bench probe <folder>`, every DXIL program there run
-//! on the card for what it stores or how long it takes; `ravana-bench
-//! shots`, the pictures of a run judged against a baseline run's by the
-//! rules of plan 3.3; `ravana-bench frames`, the measure window of a
-//! scene's runs as rows of plan 3.4's table; `ravana-bench join`, the spec
-//! build's cached programs beside this translator's, for gate M1;
-//! `ravana-bench count`, both sides' DXIL instruction counts for gate M1;
-//! and `ravana-bench sample` and `ravana-bench shot`, a game run's memory,
-//! card memory, focus and window seen from outside its processes.
+//! `[reference cache]`, or with the programs the exact forms work follows
+//! listed in a folder, `--exact <folder>`; `ravana-bench fuzz <game
+//! folder>`, damaged copies of them; and `ravana-bench probe <folder>`,
+//! every DXIL program there run on the card for what it stores or how long
+//! it takes; `ravana-bench shots`, the pictures of a run judged against a
+//! baseline run's by the rules of plan 3.3; `ravana-bench frames`, the
+//! measure window of a scene's runs as rows of plan 3.4's table;
+//! `ravana-bench join`, the spec build's cached programs beside this
+//! translator's, for gate M1; `ravana-bench count`, both sides' DXIL
+//! instruction counts for gate M1; and `ravana-bench sample` and
+//! `ravana-bench shot`, a game run's memory, card memory, focus and window
+//! seen from outside its processes.
 
 #![allow(
     clippy::print_stdout,
@@ -23,6 +25,7 @@
 mod card_memory;
 mod corpus;
 mod count;
+mod exact;
 mod frames;
 mod fuzz;
 mod guards;
@@ -48,6 +51,12 @@ fn main() -> ExitCode {
         Some("corpus") if (2..=3).contains(&args.len()) => corpus::run(
             std::path::Path::new(&args[1]),
             args.get(2).map(std::path::Path::new),
+            None,
+        ),
+        Some("corpus") if args.len() == 4 && args[2] == "--exact" => corpus::run(
+            std::path::Path::new(&args[1]),
+            None,
+            Some(std::path::Path::new(&args[3])),
         ),
         Some("fuzz") if args.len() == 2 => fuzz::run(std::path::Path::new(&args[1])),
         Some("probe") if args.len() == 2 => probe::run(std::path::Path::new(&args[1])),
@@ -59,7 +68,7 @@ fn main() -> ExitCode {
         Some("shot") => outside::shot(&args[1..]),
         _ => {
             eprintln!(
-                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id>"
+                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache | --exact <folder>] | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id>"
             );
             return ExitCode::FAILURE;
         }
