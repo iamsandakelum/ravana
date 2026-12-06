@@ -564,7 +564,7 @@ the console's, given in the last column.
 |---|---|---|---|
 | `gamma` | Brightness of the picture's middle tones; 15 is the game's own 2.4 | `0` to `30` | `15` |
 | `lighting` | Quality of the world's lighting | `low`, `medium`, `high`, `ultra` | `medium` |
-| `volumetrics` | Quality of fog, haze and the shafts of light through them; the game's own preset gives them level 4, one past ultra | `low`, `medium`, `high`, `ultra`, `4` | `4` |
+| `volumetrics` | Quality of fog, haze and the shafts of light through them; max, one past ultra, is the game's own | `low`, `medium`, `high`, `ultra`, `max` | `max` |
 | `thin_surfaces` | Light that shines through leaves, cloth and other thin surfaces | `low`, `medium`, `high`, `ultra` | `high` |
 | `volumetric_lighting` | How finely lights colour fog and haze | `low`, `medium`, `high`, `ultra` | `medium` |
 | `volumetric_full` | Fog and light shafts worked out at full resolution instead of a capped one | `off`, `on` | `off` |
@@ -581,7 +581,7 @@ the console's, given in the last column.
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `water` | Quality of the water's surface; the game's own preset gives it level 4, one past ultra | `low`, `medium`, `high`, `ultra`, `4` | `4` |
+| `water` | Quality of the water's surface; max, one past ultra, is the game's own | `low`, `medium`, `high`, `ultra`, `max` | `max` |
 | `water_lighting` | How finely light falls on and under water | `low`, `medium`, `high`, `ultra` | `high` |
 | `water_reflection_width` | Width of the picture water reflects | `256`, `512`, `1024`, `2048` | `512` |
 | `water_reflection_height` | Height of the picture water reflects | `128`, `256`, `512`, `1024` | `256` |

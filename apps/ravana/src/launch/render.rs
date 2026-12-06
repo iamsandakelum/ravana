@@ -2408,7 +2408,7 @@ mod tests {
 │ Lighting                                                     │ · 30 frames a second, each shown 8 times           │
 │   Gamma                                   17                 │ · 13.5 GiB of memory, as on a Series X             │
 │   Lighting                                medium · console   │ · this window becomes the game's panel             │
-│   Fog and light shafts                    4 · console        │ · no frames generated between the game's           │
+│   Fog and light shafts                    max · console      │ · no frames generated between the game's           │
 │   Light through thin surfaces             high · console     │ · Ravana plans for the card's 8 GB                 │
 │   Lighting of fog                         medium · console   │ · shaded places get 0.8 of the bounced light       │
 │   and 69 more                                                │ · Ctrl+C in the panel closes the game and saves    │

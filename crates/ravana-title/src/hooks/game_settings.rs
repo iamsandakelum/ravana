@@ -213,14 +213,14 @@ const QUALITY: &[Choice] = &[
     Choice::whole("ultra", 3),
 ];
 
-/// The quality levels with the level past ultra the game's own preset
-/// gives some settings.
+/// The quality levels with max, the level past ultra the game's own
+/// preset gives some settings.
 const QUALITY_PAST_ULTRA: &[Choice] = &[
     Choice::whole("low", 0),
     Choice::whole("medium", 1),
     Choice::whole("high", 2),
     Choice::whole("ultra", 3),
-    Choice::whole("4", 4),
+    Choice::whole("max", 4),
 ];
 
 /// Levels 0 to 3 kept as floats.
@@ -471,23 +471,23 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         named(
             "volumetrics",
             "Fog and light shafts",
-            "Quality of fog, haze and the shafts of light through them; the game's own preset gives them level 4, one past ultra.",
+            "Quality of fog, haze and the shafts of light through them; max, one past ultra, is the game's own.",
             Group::Lighting,
         ),
         (0x4D8, Storage::Signed, Takes::Now),
         QUALITY_PAST_ULTRA,
-        Some("4"),
+        Some("max"),
     ),
     setting(
         named(
             "water",
             "Water",
-            "Quality of the water's surface; the game's own preset gives it level 4, one past ultra.",
+            "Quality of the water's surface; max, one past ultra, is the game's own.",
             Group::Water,
         ),
         (0x4DC, Storage::Signed, Takes::Now),
         QUALITY_PAST_ULTRA,
-        Some("4"),
+        Some("max"),
     ),
     switch(
         named(
@@ -1562,7 +1562,8 @@ mod tests {
         let water = find("water");
         assert_eq!(water.choice("HIGH").map(|c| c.bits), Some(2));
         assert_eq!(water.choice("3").map(|c| c.bits), Some(3));
-        assert_eq!(water.choice("4").map(|c| c.bits), Some(4));
+        assert_eq!(water.choice("MAX").map(|c| c.bits), Some(4));
+        assert_eq!(water.choice("4").map(|c| c.text), Some("max"));
         assert_eq!(water.choice("extreme"), None);
         let distance = find("object_distance");
         assert_eq!(
