@@ -100,6 +100,7 @@ impl Here<'_> {
             display: self.pc.display,
             refresh: self.pc.refresh,
             card_memory: self.pc.card_memory,
+            rtx: self.pc.rtx(),
             known: self.known,
             structures: false,
             dlss: self.kept.contains(&Extra::Dlss),
@@ -321,7 +322,7 @@ pub(crate) mod tests {
         assert_eq!(default_words(Row::Get(Extra::Fsr), &config, at), None);
         assert_eq!(
             default_words(Row::Setting(Setting::Upscaling), &config, at).as_deref(),
-            Some("the game's own by default")
+            Some("auto by default")
         );
         let before = config.clone();
         for row in Extra::ALL.map(Row::Get) {

@@ -336,8 +336,10 @@ the last start went. The settings are on the left, each with what it comes to
 on your PC; on the right is the setting you are on, every choice with what it
 comes to, and what Enter will do, step by step. The arrows choose and change;
 Enter starts the game with the settings shown, your last start's or the ones
-chosen for your PC the first time; Esc closes, G opens the game's own settings,
-S the saves page and L the log page. Each change is saved to `ravana.toml` as
+chosen for your PC the first time: upscaling at auto takes DLSS Balanced on an
+NVIDIA RTX card once DLSS's files are here, and where they are not, the screen
+says so and D fetches them. Esc closes, G opens the game's own settings, S the
+saves page and L the log page. Each change is saved to `ravana.toml` as
 you make it. The game settings page lists every one of the game's own settings
 Ravana can set, under the groups of [the tables below](#settings), each with
 its value and `console` beside the one the game uses on a Series X; on the
@@ -356,22 +358,22 @@ nothing was:
 │ RAVANA 1.0.0 · ready to play                                        1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
-│   preset              balanced · not yet           │ upscaling    the game's own by default │
-│ » upscaling         < DLSS Balanced > · 1484x835   │ DLSS draws the scene smaller and       │
+│   preset              balanced · not yet           │ upscaling              auto by default │
+│ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and       │
 │   frame generation    off                          │ NVIDIA's model rebuilds the detail at  │
 │   ray tracing         off · no rays                │ the output's size; the game's own      │
 │   frame rate          30 a second · as the console │ upscaler is the one the console uses.  │
-│   display             fullscreen                   │   the game's own                       │
-│   output              auto · 2560x1440             │   DLAA                    2560x1440    │
-│   textures            auto · not yet               │   DLSS Quality            1706x960     │
-│   card memory         auto · 8 GB on this card     │ ● DLSS Balanced           1484x835     │
-│   dark areas          0.8 · Ravana's default       │   DLSS Performance        1280x720     │
-│   console             Xbox Series X                │   DLSS Ultra Performance  853x480      │
-│   pipelines           built before play            │ Enter starts the game                  │
-├────────────────────────────────────────────────────┤ · the 4 saves are backed up first      │
-│   get DLSS            ready · Streamline v2.14.16  │ · the pipelines are built before play  │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · DLSS rebuilds 1484x835 to 2560x1440  │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · fullscreen on the 2560x1600 display  │
+│   display             fullscreen                   │ ● auto                                 │
+│   output              auto · 2560x1440             │   the game's own                       │
+│   textures            auto · not yet               │   DLAA                    2560x1440    │
+│   card memory         auto · 8 GB on this card     │   DLSS Quality            1706x960     │
+│   dark areas          0.8 · Ravana's default       │   DLSS Balanced           1484x835     │
+│   console             Xbox Series X                │   DLSS Performance        1280x720     │
+│   pipelines           built before play            │   DLSS Ultra Performance  853x480      │
+├────────────────────────────────────────────────────┤ Enter starts the game                  │
+│   get DLSS            ready · Streamline v2.14.16  │ · the 4 saves are backed up first      │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -539,6 +541,7 @@ water_reflection_width = "1024"   # is taken here, each with one of its values
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
+upscaling = "auto"                # or "game", "dlaa", "dlss-quality", ...
 ray_tracing = "off"               # or "software": the game's rays, slow
 dark_areas = 0.8                  # light for places ray tracing would reach, 0 to 4
 
@@ -682,6 +685,7 @@ the console's, given in the last column.
 | Graphics setting | What it does |
 |---|---|
 | `vram_limit` | How much of the card's memory Ravana plans for. `auto` takes what Windows reports for your card. Set it lower if other programs need the card too |
+| `upscaling` | How the picture is brought to the output's size. `auto`, the default, takes DLSS Balanced on an NVIDIA RTX card once DLSS's files are here (`ravana get dlss`, or D on the launch screen) and the game's own upscaler otherwise, and the launch screen says which and why; `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance` and `dlss-ultra-performance` choose one, and a choice saved wins. A change takes hold at the next start |
 | `ray_tracing` | How the game's traced light, reflections and shadows are made. `off`, the default, lights the world without rays and fills dark areas in (`dark_areas` below); `software` runs the game's own rays on the shader cores, the console's picture but slow; `hardware`, on the card's ray-tracing hardware, is not finished, and the launch screen and the in-game menu show it as not in this build yet. A change takes hold at the next start |
 | `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors. Not used with `ray_tracing = "hardware"`: Ravana builds the structures then, and the game's own traced light reaches those places |
 
@@ -759,7 +763,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_RAY_TRACING_OFF_DEEP` | `0` | on | With ray tracing off, the game's ray-tracing structures', global illumination's and reflections' quality go to its lowest level beside its traced shadows going off; `0` turns off the shadows alone, which leaves its global illumination and reflections on their traced paths, finding nothing |
 | `RAVANA_GAME_SETTINGS` | `key=value` pairs, apart by commas | the game's settings `[game]` holds, else none | Writes the game's own settings, by the keys and values of the tables under [Settings](#settings), into every block of settings it applies, before anything reads them; at the first block the log gives every setting as the game holds it, then each value put in beside the game's own. The launcher sets it from `[game]`. Ray tracing, the output size and the frame rate keep their own switches. A save of the game's settings made meanwhile may keep what was put in: name the game's own value to put it back |
 | `RAVANA_LIVE_SETTINGS` | `0` | on | The game's own settings change while it runs: a change made in the in-game menu is handed to the game's settings manager the way its own menu pages hand one over, on the game's own thread, as a copy of the settings in force with the change written in. A setting the game reads at once takes effect in the same frame; one it rebuilds its renderer for waits for the frame reset the game then asks for itself. The log says what was handed over and whether the game took it. With `0`, or a build whose settings code differs from the known one, changes wait for the next start |
-| `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else `game` | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file, and the runtime takes it once DLSS and FSR run |
+| `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else Ravana's choice for the card; `game` for the runtime started on its own | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file or, with `upscaling` left to Ravana, to `dlss-balanced` on an NVIDIA RTX card whose DLSS files are here and `game` otherwise, and the runtime takes it once DLSS and FSR run |
 | `RAVANA_STREAMLINE_DIR` | a folder | `data\redist\nvidia-streamline-v2.14.16` in Ravana's home | Where DLSS's Streamline files are loaded from. `sl.interposer.dll` must carry NVIDIA's valid signature, checked without going online, or DLSS stays off and the game's own upscaler runs |
 | `RAVANA_STREAMLINE_LOG` | a folder | none | Streamline writes its own detailed log into the folder |
 | `RAVANA_DLSS_PRESET` | `default`, `e`, `f`, `j`, `k`, `l`, `m` | `default` | The DLSS model for every mode; `default` lets DLSS pick its own |
@@ -1415,9 +1419,11 @@ a file with a mistake is not applied, and the keys stay as they were.
 ## Optional extras
 
 Ravana fetches each download only when you ask, with `ravana get` or from its
-row on the launch screen, straight from the company that makes it. DLSS
-upscaling and DLAA run from `ravana get dlss`'s files; FSR and frame
-generation are still planned. The BCPack tables are different: the game needs
+row on the launch screen, straight from the company that makes it; on an RTX
+card that lacks DLSS's files the launch screen says so and <kbd>D</kbd> fetches
+them. DLSS upscaling and DLAA run from `ravana get dlss`'s files, and with them
+here the upscaling left to Ravana is DLSS Balanced on an RTX card; FSR and
+frame generation are still planned. The BCPack tables are different: the game needs
 them, and you import them from a file you have.
 
 | Command | What you get | From | Size | Checked by |

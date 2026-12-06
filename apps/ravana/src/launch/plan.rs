@@ -226,17 +226,30 @@ fn output_size(screen: &Screen) -> (u32, u32) {
 }
 
 /// The picture's step: which upscaler makes the output, and from what
-/// size; the game's own where DLSS's files are not here or AMD FSR is
-/// asked for, as a start then runs it.
+/// size, the upscaling set or Ravana's choice for the card and DLSS's
+/// files; the game's own where DLSS's files are not here or AMD FSR is
+/// asked for, as a start then runs it, until D gets DLSS's files where an
+/// RTX card would use them.
 fn picture(screen: &Screen) -> String {
     let config = &screen.config;
     let output = output_size(screen);
     let size = format!("{}x{}", output.0, output.1);
-    let upscaling = config.graphics.upscaling;
+    let dlss = screen.kept.contains(&Extra::Dlss);
+    let rtx = screen.pc.rtx();
+    let upscaling = config.graphics.upscaling_runs(rtx, dlss);
+    let wants = rtx
+        && !dlss
+        && !matches!(
+            config.graphics.upscaling,
+            Some(Upscaling::Game | Upscaling::Fsr(_))
+        );
     match upscaling {
+        Upscaling::Game | Upscaling::Dlss(_) if wants => {
+            format!("the game's own upscaler makes {size} until D gets DLSS")
+        }
         Upscaling::Game => format!("the game's own upscaler makes {size}"),
         Upscaling::Fsr(_) => format!("the game's own upscaler makes {size}, not AMD FSR"),
-        Upscaling::Dlss(_) if !screen.kept.contains(&Extra::Dlss) => {
+        Upscaling::Dlss(_) if !dlss => {
             format!("the game's own upscaler makes {size}, not DLSS")
         }
         Upscaling::Dlss(_) if config.console == Console::SeriesS => {
@@ -461,11 +474,11 @@ mod tests {
 
     /// A start's steps come in their order, each telling what a start with
     /// the settings shown does on the laptop: no saves yet, pipelines before
-    /// play, the game's own upscaler making the 1440p output, fullscreen,
-    /// each of 30 frames shown 8 times on the 240 Hz panel, a Series X's
-    /// memory, the window, no generated frames, the card's own memory, the
-    /// game's light without rays, the default light in shaded places, and
-    /// Ctrl+C.
+    /// play, the game's own upscaler making the 1440p output until D gets
+    /// DLSS for the RTX card, fullscreen, each of 30 frames shown 8 times on
+    /// the 240 Hz panel, a Series X's memory, the window, no generated
+    /// frames, the card's own memory, the game's light without rays, the
+    /// default light in shaded places, and Ctrl+C.
     #[test]
     fn a_start_says_what_it_does() {
         let plan = start(&screen(), false);
@@ -475,7 +488,7 @@ mod tests {
             [
                 "no saves to back up yet",
                 "the pipelines are built before play",
-                "the game's own upscaler makes 2560x1440",
+                "the game's own upscaler makes 2560x1440 until D gets DLSS",
                 "fullscreen on the 2560x1600 display",
                 "30 frames a second, each shown 8 times",
                 "13.5 GiB of memory, as on a Series X",
@@ -498,15 +511,15 @@ mod tests {
     }
 
     /// A start's steps follow the settings: DLSS rebuilding its smaller
-    /// picture once its files are here and the game's own without them,
-    /// a window, faster rates shown each for whole refreshes or at a
+    /// picture once its files are here and the game's own until D gets
+    /// them, a window, faster rates shown each for whole refreshes or at a
     /// variable refresh, DLSS's generated frames, a limit on the card's
     /// memory, the game's rays on the shader cores, the game's own light
     /// alone; and a screen without the game warns that the start stops.
     #[test]
     fn a_start_follows_the_settings() {
         let mut chosen = screen();
-        chosen.config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
+        chosen.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Balanced));
         chosen.config.graphics.frame_generation = FrameGeneration::Dlss3x;
         chosen.config.display = DisplayMode::Windowed;
         chosen.config.frame_rate = FrameRate::Sixty;
@@ -516,7 +529,7 @@ mod tests {
         let steps = start(&chosen, false).steps;
         assert_eq!(
             steps[2].text,
-            "the game's own upscaler makes 2560x1440, not DLSS"
+            "the game's own upscaler makes 2560x1440 until D gets DLSS"
         );
         assert_eq!(steps[7].text, "no frames generated without DLSS's files");
         chosen.kept = vec![Extra::Dlss];
@@ -552,6 +565,31 @@ mod tests {
             first.text.starts_with("no game was found"),
             "{}",
             first.text
+        );
+    }
+
+    /// The upscaling left to Ravana makes the picture as a start chooses
+    /// it: DLSS Balanced on the RTX card once DLSS's files are here, the
+    /// game's own on another card, saying nothing of D there, and the game's
+    /// own set by hand wins on the RTX card, D unsaid as well.
+    #[test]
+    fn the_picture_follows_the_choice_left_to_ravana() {
+        let mut chosen = screen();
+        chosen.kept = vec![Extra::Dlss];
+        assert_eq!(
+            start(&chosen, false).steps[2].text,
+            "DLSS rebuilds 1484x835 to 2560x1440"
+        );
+        chosen.pc.card = Some(String::from("NVIDIA GeForce GTX 1660 SUPER"));
+        assert_eq!(
+            start(&chosen, false).steps[2].text,
+            "the game's own upscaler makes 2560x1440"
+        );
+        let mut own = screen();
+        own.config.graphics.upscaling = Some(Upscaling::Game);
+        assert_eq!(
+            start(&own, false).steps[2].text,
+            "the game's own upscaler makes 2560x1440"
         );
     }
 
