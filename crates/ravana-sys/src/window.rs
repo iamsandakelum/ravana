@@ -1,6 +1,7 @@
 //! Windows of other threads: messages that wait for the window's thread only
 //! briefly, window text set in UTF-16 even where the window's procedure
-//! takes ANSI text, and the executable's icon given to a window.
+//! takes ANSI text, the executable's icon given to a window, and the scale
+//! a window's display draws at.
 
 use std::time::Duration;
 
@@ -71,6 +72,15 @@ pub fn set_text(window: usize, text: &str) -> bool {
     let address = wide.as_ptr().expose_provenance().cast_signed();
     let set = unsafe { DefWindowProcW(handle(window), WM_SETTEXT, WPARAM(0), LPARAM(address)) };
     set.0 != 0
+}
+
+/// The dots per inch of the display `window`, an address, is on, 96 at the
+/// system's plain scale; `None` for a window Windows does not know.
+pub fn dpi(window: usize) -> Option<u32> {
+    match unsafe { GetDpiForWindow(handle(window)) } {
+        0 => None,
+        dpi => Some(dpi),
+    }
 }
 
 /// Gives `window`, an address, the icon group `group` of the process's

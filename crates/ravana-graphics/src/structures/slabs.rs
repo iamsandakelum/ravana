@@ -10,6 +10,7 @@
 //! the list that used it is reset.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -150,6 +151,20 @@ pub(super) fn give_range(ranges: &mut BTreeMap<u64, u64>, mut start: u64, mut le
 /// The buffers of structures made.
 static SLABS: Mutex<Vec<Arc<Slab>>> = Mutex::new(Vec::new());
 
+/// The bytes of the buffers of structures, as the last change to them left
+/// them, read without their lock.
+static BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Notes the bytes of `slabs`, the buffers of structures as they are now.
+fn note_bytes(slabs: &[Arc<Slab>]) {
+    BYTES.store(slabs.iter().map(|slab| slab.size).sum(), Ordering::Relaxed);
+}
+
+/// The bytes of the buffers of structures, read without their lock.
+pub(super) fn bytes() -> u64 {
+    BYTES.load(Ordering::Relaxed)
+}
+
 /// A range of `len` bytes for a structure on `host`, on [`ALIGNMENT`]: of
 /// the first buffer with room, else of one made for it, the size of
 /// [`SLAB`], or its own past half of one; buffers made for one structure
@@ -161,6 +176,7 @@ pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
     let (idle, kept): (Vec<_>, Vec<_>) = slabs.drain(..).partition(|slab| slab.own && slab.idle());
     *slabs = kept;
     if !idle.is_empty() {
+        note_bytes(&slabs);
         crate::resource::release::elsewhere(idle);
     }
     let own = len > SLAB / 2;
@@ -175,6 +191,7 @@ pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
     let slab = Arc::new(made(host, size, own)?);
     let range = slab.take(len);
     slabs.push(slab);
+    note_bytes(&slabs);
     range
 }
 

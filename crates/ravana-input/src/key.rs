@@ -166,7 +166,7 @@ pub const F4: Key = Key::scan(0x3E, false);
 /// F9, Ravana's switch for the mouse's capture.
 pub const F9: Key = Key::scan(0x43, false);
 
-/// Keys Ravana keeps: F1 to F3 for its menu, F9, the Windows keys and
+/// Keys Ravana keeps: F1 to F3 for its panels, F9, the Windows keys and
 /// Print Screen.
 const RESERVED: [Key; 7] = [
     Key::scan(0x3B, false),
