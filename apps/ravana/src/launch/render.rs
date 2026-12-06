@@ -5,10 +5,12 @@
 //! as a table with each note right after its value and the downloads under
 //! them; on the right the row chosen with every choice and what it comes to
 //! on this PC, then what Enter will do, step by step; what the row does in
-//! a band under the panes; the keys; the credits. The frame is as tall as
-//! its content and never padded: rows the console has to spare go to the
-//! facts first, then to what the row does, then on the settings page to the
-//! newest saves; on a lower console the panes shorten, the list scrolling
+//! a band under the panes, each thing it says on a line of its own that
+//! fills the band's width before it wraps; the keys; the credits. The frame
+//! is as tall as its content and never padded: rows the console has to
+//! spare go to the facts first, then to what the row does and the line
+//! under it, then on the settings page to the newest saves; on a lower
+//! console the panes shorten, the list scrolling
 //! around the row chosen and the right pane leaving out its last steps
 //! first, and the credits go only when not even the row chosen and the keys
 //! fit with them. Below 94 columns the right pane folds under the list; a
@@ -60,6 +62,11 @@ const GAME_VALUE: usize = 20;
 /// The rows a long list keeps when folded before the section of the row
 /// chosen under it shortens: as many as the settings page lists.
 const LIST_LEAST: usize = 15;
+
+/// The choices a right pane keeps at the least, as many as the longest of
+/// the game's scales lists with the game's own; a longer list narrows
+/// around the one set.
+const CHOICES_LEAST: usize = 8;
 
 /// The lines of a frame besides its panes and keys: the top, the title, the
 /// rules above and under the panes, the credits with their rule, and the
@@ -125,15 +132,90 @@ struct View {
     /// The right pane.
     pane: Pane,
     /// What the row chosen does, or the news when there is any, in its
-    /// tone.
+    /// tone, for the right pane when it has no band of its own.
     about: (Tone, String),
-    /// What each of the page's rows does, for the height of the band under
-    /// the panes.
-    abouts: Vec<String>,
+    /// What the band under the panes says of the row chosen, the news in
+    /// place of its first line.
+    band: Band,
+    /// What the band says of each of the page's rows, for its height.
+    bands: Vec<Band>,
     /// The keys.
     keys: Row,
     /// What the step of the setting chosen tells of, kept among the steps.
     topic: Option<Topic>,
+}
+
+/// What the band under the panes says of a row: texts of their own, each
+/// starting a line and filling the band's whole width before it wraps, the
+/// first `kept` always shown and the rest where the band has the lines.
+#[derive(Debug, Clone, Default)]
+struct Band {
+    /// The texts in their order, each in its tone.
+    texts: Vec<(Tone, String)>,
+    /// How many of the texts, from the first, are always shown.
+    kept: usize,
+}
+
+impl Band {
+    /// A band of `text` alone.
+    fn one(text: (Tone, String)) -> Self {
+        Self {
+            texts: vec![text],
+            kept: 1,
+        }
+    }
+
+    /// The lines it takes `width` columns wide: its kept texts', or with
+    /// `all` every text's.
+    fn lines(&self, width: usize, all: bool) -> usize {
+        let shown = if all { self.texts.len() } else { self.kept };
+        self.texts
+            .iter()
+            .take(shown)
+            .map(|(_, text)| text_lines(text, width))
+            .sum()
+    }
+
+    /// Its rows `width` columns wide in `height` lines: the kept texts
+    /// whatever they take, then each text after them that still fits.
+    fn rows(&self, width: usize, height: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (index, (tone, text)) in self.texts.iter().enumerate() {
+            if text.is_empty() {
+                continue;
+            }
+            let lines = panel::wrap(text, width);
+            if index >= self.kept && rows.len() + lines.len() > height {
+                break;
+            }
+            rows.extend(
+                lines
+                    .into_iter()
+                    .map(|line| Row::text(vec![piece(*tone, line)])),
+            );
+        }
+        rows
+    }
+}
+
+/// The lines `text` wraps to `width` columns wide; none for no text.
+fn text_lines(text: &str, width: usize) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        panel::wrap(text, width).len()
+    }
+}
+
+/// The band's lines for every row of `bands`, `width` columns wide, so the
+/// frame keeps its height as the choice moves: the most any row's kept
+/// texts take, or with `all` the most any row's texts take.
+fn band_height(bands: &[Band], width: usize, all: bool) -> usize {
+    bands
+        .iter()
+        .map(|band| band.lines(width, all))
+        .max()
+        .unwrap_or(0)
 }
 
 /// How a frame of two panes is filled.
@@ -145,8 +227,9 @@ struct Layout {
     facts: usize,
     /// Whether the facts go on in the title's section.
     joined: bool,
-    /// Whether what the row does has a band of its own under the panes.
-    band: bool,
+    /// The band under the panes: none, its kept texts, or all its texts,
+    /// in that order of how much it shows.
+    band: usize,
     /// The newest saves in their band.
     saves: usize,
     /// The panes' height.
@@ -220,10 +303,12 @@ fn page_left(screen: &Screen, columns: usize, inner: usize) -> usize {
 /// The screen as two panes in a frame `inner` columns wide inside, the left
 /// pane `left` of them, at most `room` lines tall: the layout that takes the
 /// most lines, the facts and what the row does added to the panes as they
-/// fit, ties going to more facts, the newest saves past them; or the panes
-/// shortened on a console too low for the least. A list longer than what
-/// the right pane fills scrolls in the right pane's height, the panes
-/// fitted to the room the rest leaves.
+/// fit, its band as tall for every row of the page, its kept lines before
+/// the rest, ties going to more facts and a fuller band, the newest saves
+/// past them; or the panes shortened on a console too low for the least. A
+/// list longer than what the right pane fills takes the room the rest
+/// leaves, as much of it as the list fills, and scrolls in it, so the
+/// frame keeps its height as the choice moves.
 fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
     let right = inner - left - DIVIDER;
     let view = View::of(screen, left, right);
@@ -233,7 +318,7 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
         .map(|(first, second)| sheet::pair_height(first, second, left, inner))
         .collect();
     let keys = view.keys.height(inner);
-    let band = band_rows(&view, inner);
+    let bands = band_choices(&view, inner);
     let in_pane = about_rows(&view.about, right);
     let panes_for = |about: usize, others: usize| {
         let full = right_full(&view.pane, about, right);
@@ -241,7 +326,8 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
         if view.pane.whole {
             Some(view.list.len().max(full))
         } else if view.list.len() > full {
-            Some(full.min(room.saturating_sub(others))).filter(|&panes| panes >= least.max(1))
+            Some(view.list.len().min(room.saturating_sub(others)))
+                .filter(|&panes| panes >= least.max(1))
         } else {
             Some(view.list.len().max(least))
         }
@@ -252,19 +338,19 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
             if joined && facts != 1 {
                 continue;
             }
-            for with_band in [false, true] {
+            for (band, (lines, _)) in bands.iter().enumerate() {
                 let others = FRAME_LINES
                     + keys
                     + pairs[..facts].iter().sum::<usize>()
                     + usize::from(facts > 0 && !joined)
-                    + if with_band { band.len() + 1 } else { 0 };
-                let Some(panes) = panes_for(if with_band { 0 } else { in_pane.len() }, others)
+                    + if band > 0 { lines + 1 } else { 0 };
+                let Some(panes) = panes_for(if band > 0 { 0 } else { in_pane.len() }, others)
                 else {
                     continue;
                 };
                 let height = others + panes;
                 let better = best.is_none_or(|best| {
-                    (height, facts, with_band, !joined)
+                    (height, facts, band, !joined)
                         > (best.height, best.facts, best.band, !best.joined)
                 });
                 if height <= room && better {
@@ -272,7 +358,7 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
                         height,
                         facts,
                         joined,
-                        band: with_band,
+                        band,
                         saves: 0,
                         panes,
                         credits: true,
@@ -284,9 +370,17 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
     let layout = match best {
         Some(mut layout) => {
             let spare = room - layout.height;
-            if layout.facts == pairs.len() && layout.band && spare > 1 {
+            if layout.facts == pairs.len() && layout.band > 0 && spare > 1 {
                 layout.saves = (spare - 1).min(view.saves.len()).min(SAVES_BAND);
             }
+            let (lines, rows) = &bands[layout.band];
+            let unused = lines - rows.len();
+            let more = view
+                .list
+                .len()
+                .max(right_full(&view.pane, 0, right))
+                .saturating_sub(layout.panes);
+            layout.panes += unused.min(more);
             layout
         }
         None => shortened(room, keys),
@@ -301,16 +395,32 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
     if layout.saves > 0 {
         sheet = sheet.block(view.saves[..layout.saves].to_vec());
     }
-    let about: &[Row] = if layout.band { &[] } else { &in_pane };
+    let about: &[Row] = if layout.band > 0 { &[] } else { &in_pane };
     sheet = sheet.panes(
         left_blocks(&view.list, view.chosen, layout.panes),
         right_rows(&view.pane, about, layout.panes, right, view.topic),
         left,
     );
-    if layout.band {
-        sheet = sheet.block(band);
+    if layout.band > 0 {
+        sheet = sheet.block(bands[layout.band].1.clone());
     }
     sheet.block(vec![view.keys]).credits(layout.credits)
+}
+
+/// The bands `view` can have under its panes, `inner` columns wide, each
+/// with the lines a layout gives it and its rows: none, its kept texts, and
+/// all its texts where they take more lines, each as tall for every row of
+/// the page, the row chosen's news taking more where it needs them.
+fn band_choices(view: &View, inner: usize) -> Vec<(usize, Vec<Row>)> {
+    let mut bands: Vec<(usize, Vec<Row>)> = vec![(0, Vec::new())];
+    for all in [false, true] {
+        let lines = band_height(&view.bands, inner, all);
+        if lines > bands.last().map_or(0, |(lines, _)| *lines) {
+            let rows = view.band.rows(inner, lines);
+            bands.push((lines.max(rows.len()), rows));
+        }
+    }
+    bands
 }
 
 /// The layout of a console `room` lines tall, too low for the panes' own
@@ -327,7 +437,7 @@ fn shortened(room: usize, keys: usize) -> Layout {
         height: room,
         facts: 0,
         joined: false,
-        band: false,
+        band: 0,
         saves: 0,
         panes,
         credits,
@@ -417,8 +527,8 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
 
 /// The least lines of the right pane `width` columns wide with `about`
 /// lines of what the row does in it: its heading, those lines, every
-/// choice, the first heading of what Enter does and the step of the
-/// setting chosen, which tells of `topic`.
+/// choice up to [`CHOICES_LEAST`], the first heading of what Enter does and
+/// the step of the setting chosen, which tells of `topic`.
 fn right_least(pane: &Pane, about: usize, width: usize, topic: Option<Topic>) -> usize {
     let first = pane.plans.first().map_or(0, |plan| {
         1 + plan
@@ -427,7 +537,7 @@ fn right_least(pane: &Pane, about: usize, width: usize, topic: Option<Topic>) ->
             .find(|step| topic.is_some() && step.topic == topic)
             .map_or(0, |step| step_rows(step, width).len())
     });
-    pane.heading.height(width) + about + pane.choices.len() + first
+    pane.heading.height(width) + about + pane.choices.len().min(CHOICES_LEAST) + first
 }
 
 /// The most lines the right pane `width` columns wide takes with `about`
@@ -562,46 +672,6 @@ fn about_rows(about: &(Tone, String), width: usize) -> Vec<Row> {
         .into_iter()
         .map(|line| Row::text(vec![piece(*tone, line)]))
         .collect()
-}
-
-/// The band of what the row does under the panes, `inner` columns wide: as
-/// many lines as the longest of what the page's rows do takes, so the frame
-/// keeps its height as the choice moves, a shorter text set over all of
-/// them rather than leaving a line empty; news longer than that takes the
-/// lines it needs.
-fn band_rows(view: &View, inner: usize) -> Vec<Row> {
-    let (tone, text) = &view.about;
-    let tallest = view
-        .abouts
-        .iter()
-        .map(|about| panel::wrap(about, inner).len())
-        .max()
-        .unwrap_or(1);
-    let natural = panel::wrap(text, inner);
-    let lines = if natural.len() >= tallest {
-        natural
-    } else {
-        balanced(text, inner, tallest)
-    };
-    lines
-        .into_iter()
-        .map(|line| Row::text(vec![piece(*tone, line)]))
-        .collect()
-}
-
-/// `text` wrapped over `lines` lines at most, as narrow as that allows and
-/// at most `width` columns wide, so a short text spreads over them.
-fn balanced(text: &str, width: usize, lines: usize) -> Vec<String> {
-    let (mut low, mut high) = (1, width.max(1));
-    while low < high {
-        let middle = low.midpoint(high);
-        if panel::wrap(text, middle).len() <= lines {
-            high = middle;
-        } else {
-            low = middle + 1;
-        }
-    }
-    panel::wrap(text, low)
 }
 
 /// The left pane's blocks for `height` lines: the list whole when it fits,
@@ -856,10 +926,68 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
         chosen,
         pane: settings_pane(screen, row, right),
         about: about_of(screen, row.about().to_owned()),
-        abouts: Item::ALL.iter().map(|row| row.about().to_owned()).collect(),
+        band: Band {
+            texts: vec![
+                about_of(screen, row.about().to_owned()),
+                (Tone::Quiet, settings_note(screen, row)),
+            ],
+            kept: 1,
+        },
+        bands: Item::ALL
+            .iter()
+            .map(|&row| Band {
+                texts: vec![
+                    (Tone::Quiet, row.about().to_owned()),
+                    (Tone::Quiet, settings_note(screen, row)),
+                ],
+                kept: 1,
+            })
+            .collect(),
         keys: keys(screen),
         topic: Topic::of(row),
     }
+}
+
+/// What the settings page's `row` is by default, or why a start does not
+/// honour it; for a download its release.
+fn settings_detail(screen: &Screen, row: Item) -> String {
+    let here = screen.here();
+    match (row, model::why_not(row, &screen.config, here)) {
+        (Item::Get(extra), _) => extra.release(),
+        (Item::Setting(_), Some(why)) => why.to_owned(),
+        (Item::Setting(_), None) => {
+            model::default_words(row, &screen.config, here).unwrap_or_default()
+        }
+    }
+}
+
+/// The band's line under what the settings page's `row` does: what it is
+/// by default or why a start does not honour it, as its right pane's
+/// heading says; for a download whether its files are here, with their
+/// release or how much it fetches.
+fn settings_note(screen: &Screen, row: Item) -> String {
+    let words = match row {
+        Item::Get(_) => {
+            let shown = model::shown(row, &screen.config, screen.here());
+            format!("{}: {}", shown.value, shown.note_text())
+        }
+        Item::Setting(_) => settings_detail(screen, row),
+    };
+    sentence(&words)
+}
+
+/// `words` as a sentence: its first letter a capital, a full stop at its
+/// end; nothing for no words.
+fn sentence(words: &str) -> String {
+    let mut characters = words.chars();
+    let Some(first) = characters.next() else {
+        return String::new();
+    };
+    let mut text: String = first.to_uppercase().chain(characters).collect();
+    if !text.ends_with('.') {
+        text.push('.');
+    }
+    text
 }
 
 /// The right pane of the setting `row`, `width` columns wide: its name and
@@ -869,13 +997,7 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
 /// uses it.
 fn settings_pane(screen: &Screen, row: Item, width: usize) -> Pane {
     let here = screen.here();
-    let detail = match (row, model::why_not(row, &screen.config, here)) {
-        (Item::Get(extra), _) => extra.release(),
-        (Item::Setting(_), Some(why)) => why.to_owned(),
-        (Item::Setting(_), None) => {
-            model::default_words(row, &screen.config, here).unwrap_or_default()
-        }
-    };
+    let detail = settings_detail(screen, row);
     let heading = Row::line(vec![piece(Tone::Bold, row.label())], &detail);
     let listed = model::choices(row, &screen.config, here);
     let column = listed
@@ -1205,21 +1327,51 @@ fn game_view(screen: &Screen, left: usize, right: usize) -> View {
         chosen,
         pane: game_pane(screen, setting, right),
         about: about_of(screen, setting.map_or_else(String::new, game_about)),
-        abouts: settings.iter().map(game_about).collect(),
+        band: Band {
+            texts: vec![
+                about_of(
+                    screen,
+                    setting.map_or_else(String::new, |setting| setting.about.to_owned()),
+                ),
+                (Tone::Quiet, setting.map_or("", takes).to_owned()),
+            ],
+            kept: 2,
+        },
+        bands: settings.iter().map(game_band).collect(),
         keys: keys(screen),
         topic: None,
     }
 }
 
-/// What `setting` changes, and when a change made while the game runs
-/// takes effect.
-fn game_about(setting: &Handed) -> String {
-    let takes = if setting.at_once {
+/// When a change to `setting` made while the game runs takes effect.
+const fn takes(setting: &Handed) -> &'static str {
+    if setting.at_once {
         "A change takes effect at once."
     } else {
         "A change takes effect when the game next resets its picture, a short pause."
-    };
-    format!("{}. {takes}", setting.about.trim_end_matches('.'))
+    }
+}
+
+/// What `setting` changes, and when a change made while the game runs
+/// takes effect, in one text.
+fn game_about(setting: &Handed) -> String {
+    format!(
+        "{}. {}",
+        setting.about.trim_end_matches('.'),
+        takes(setting)
+    )
+}
+
+/// What the band says of `setting`: what it changes, and on a line of its
+/// own when a change takes effect, both always shown.
+fn game_band(setting: &Handed) -> Band {
+    Band {
+        texts: vec![
+            (Tone::Quiet, setting.about.to_owned()),
+            (Tone::Quiet, takes(setting).to_owned()),
+        ],
+        kept: 2,
+    }
 }
 
 /// The row of the game's own `setting` in the list, `width` columns wide,
@@ -1339,11 +1491,15 @@ fn saves_view(screen: &Screen, left: usize, right: usize) -> View {
         .get(screen.action)
         .copied()
         .unwrap_or(Action::BackUp);
-    let abouts = actions
+    let bands = actions
         .iter()
         .flat_map(|&action| [action_about(action, false), action_about(action, true)])
-        .map(str::to_owned)
+        .map(|about| Band::one((Tone::Quiet, about.to_owned())))
         .collect();
+    let about = about_of(
+        screen,
+        action_about(action, screen.armed.is_some()).to_owned(),
+    );
     View {
         words: "saves",
         context: context(screen),
@@ -1352,11 +1508,9 @@ fn saves_view(screen: &Screen, left: usize, right: usize) -> View {
         chosen: screen.action.min(list.len().saturating_sub(1)),
         list,
         pane: saves_pane(screen, action, right),
-        about: about_of(
-            screen,
-            action_about(action, screen.armed.is_some()).to_owned(),
-        ),
-        abouts,
+        band: Band::one(about.clone()),
+        about,
+        bands,
         keys: keys(screen),
         topic: None,
     }
@@ -1560,9 +1714,10 @@ fn log_view(screen: &Screen, left: usize, right: usize) -> View {
         list,
         pane: log_pane(screen, opening, right),
         about: about_of(screen, opening_about(screen, opening)),
-        abouts: openings
+        band: Band::one(about_of(screen, opening_about(screen, opening))),
+        bands: openings
             .iter()
-            .map(|&opening| opening_about(screen, opening))
+            .map(|&opening| Band::one((Tone::Quiet, opening_about(screen, opening))))
             .collect(),
         keys: keys(screen),
         topic: None,
@@ -2122,10 +2277,11 @@ mod tests {
     /// them: the panes and the keys from 23 lines, the one line of facts in
     /// the title's section at 24, then with a rule of its own, a line of
     /// facts more for each line to 28, what the row does in its band from 29
-    /// with two lines of facts, three at 30 and all four at 31, then the
-    /// newest saves a line each, after which the frame ends at its last row.
-    /// On a lower console the list scrolls around the row chosen, the keys
-    /// stay, and the credits go only below nine lines.
+    /// with two lines of facts, three at 30 and all four at 31, what it is
+    /// by default on a line of its own under that from 32, then the newest
+    /// saves a line each, after which the frame ends at its last row. On a
+    /// lower console the list scrolls around the row chosen, the keys stay,
+    /// and the credits go only below nine lines.
     #[test]
     fn fits_the_console() {
         let screen = designed();
@@ -2140,8 +2296,8 @@ mod tests {
             let shows = |text: &str| lines.iter().any(|line| line.starts_with(text));
             let has = |text: &str| lines.iter().any(|line| line.contains(text));
             let height = match room {
-                32 => 31,
-                37.. => 36,
+                33 => 32,
+                38.. => 37,
                 _ => room,
             };
             assert_eq!(lines.len(), height, "{room}: {lines:#?}");
@@ -2150,8 +2306,8 @@ mod tests {
                 24 | 25 => (1, false, 0),
                 26..=28 => (room - 24, false, 0),
                 29 | 30 => (room - 27, true, 0),
-                31 | 32 => (4, true, 0),
-                33..=35 => (4, true, room - 32),
+                31..=33 => (4, true, 0),
+                34..=37 => (4, true, room - 33),
                 _ => (4, true, 4),
             };
             let seen = facts.iter().filter(|fact| shows(fact)).count();
@@ -2160,6 +2316,11 @@ mod tests {
                 shows("│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail"),
                 band,
                 "{room}"
+            );
+            assert_eq!(
+                shows("│ The game's own by default.  "),
+                room >= 32,
+                "{room}: {lines:#?}"
             );
             let listed = lines
                 .iter()
@@ -2179,6 +2340,146 @@ mod tests {
                 let panes = if room >= 9 { room - 8 } else { room - 6 };
                 assert_eq!(has(" more"), (2..15).contains(&panes), "{room}: {lines:#?}");
             }
+        }
+    }
+
+    /// The text of the band under the panes of `lines`, a frame of two
+    /// panes, a line each; none when the frame has no band.
+    fn band_of(lines: &[String]) -> Vec<String> {
+        let Some(start) = lines.iter().position(|line| line.contains('┴')) else {
+            return Vec::new();
+        };
+        let section: Vec<String> = lines[start + 1..]
+            .iter()
+            .take_while(|line| !line.starts_with('├'))
+            .map(|line| {
+                let glyphs: Vec<char> = visible(line).chars().collect();
+                glyphs[2..glyphs.len() - 2]
+                    .iter()
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        if section.iter().any(|line| line.contains(" · Esc ")) {
+            Vec::new()
+        } else {
+            section
+        }
+    }
+
+    /// The band under the panes starts each of its texts on a line of its
+    /// own and fills every line left to right at its whole width, a line
+    /// ending short only where a text ends: on the settings page what the
+    /// row does, then what it is by default or why a start leaves it, where
+    /// the band has the line; on the game page what the setting changes,
+    /// then when a change takes effect; on every page, at every width with
+    /// two panes.
+    #[test]
+    fn band_fills_its_lines() {
+        let mut settings = designed();
+        settings.row = 0;
+        assert_eq!(
+            band_of(&render(&settings, 118, 32, &PLAIN)),
+            [Item::ALL[0].about(), "Not in this build yet."]
+        );
+        settings.row = 5;
+        assert_eq!(
+            band_of(&render(&settings, 118, 32, &PLAIN)),
+            [Item::ALL[5].about(), "Auto by default."]
+        );
+        settings.row = 1;
+        let upscaling = [
+            "DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler",
+            "is the one the console uses.",
+        ];
+        assert_eq!(band_of(&render(&settings, 118, 32, &PLAIN)), upscaling);
+        let mut taller = upscaling.to_vec();
+        taller.push("The game's own by default.");
+        assert_eq!(band_of(&render(&settings, 118, 40, &PLAIN)), taller);
+        let mut game = game_page(designed());
+        game.game_row = game
+            .offered
+            .iter()
+            .position(|setting| setting.key == "parallax")
+            .unwrap();
+        for (columns, rows) in [(118, 32), (96, 26)] {
+            assert_eq!(
+                band_of(&render(&game, columns, rows, &PLAIN)),
+                [
+                    "Depth of bumpy surfaces such as brick and cobbles.",
+                    "A change takes effect at once."
+                ],
+                "{columns}x{rows}"
+            );
+        }
+        let mut screens: Vec<Screen> = (0..Item::ALL.len())
+            .map(|row| Screen { row, ..designed() })
+            .collect();
+        screens.extend((0..game.offered.len()).step_by(5).map(|game_row| Screen {
+            game_row,
+            ..game_page(designed())
+        }));
+        screens.push(on_page(designed(), Page::Saves));
+        screens.push(on_page(designed(), Page::Log));
+        for screen in &screens {
+            for columns in [94, 96, 100, 118, 128, 160, 200, 300] {
+                let inner = ravana_core::panel::frame_width(columns).unwrap() - 4;
+                for rows in [26, 32, 45] {
+                    let band = band_of(&render(screen, columns, rows, &PLAIN));
+                    for pair in band.windows(2) {
+                        let next = pair[1].split(' ').next().unwrap_or_default();
+                        assert!(
+                            pair[0].ends_with('.')
+                                || pair[0].chars().count() + 1 + next.chars().count() > inner,
+                            "{columns}x{rows}: {band:#?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The frame keeps its height as the choice moves through every row of
+    /// the settings page, the band as tall for each, a row with less to say
+    /// giving its line to the panes; and through every one of the game's own
+    /// settings, the band saying what each changes, wrapped only where it is
+    /// longer than the band, then when a change takes effect, and the list,
+    /// longer than the panes, filling the room they have.
+    #[test]
+    fn band_keeps_its_height() {
+        for (columns, rows) in [(118, 32), (118, 40), (160, 45)] {
+            let heights: Vec<usize> = (0..Item::ALL.len())
+                .map(|row| render(&Screen { row, ..designed() }, columns, rows, &PLAIN).len())
+                .collect();
+            assert!(
+                heights.iter().all(|&height| height == heights[0]),
+                "{columns}x{rows}: {heights:?}"
+            );
+        }
+        let game = game_page(designed());
+        for (columns, rows) in [(118, 32), (96, 26), (160, 45)] {
+            let mut heights = Vec::new();
+            for (game_row, setting) in game.offered.iter().enumerate() {
+                let screen = Screen {
+                    game_row,
+                    ..game_page(designed())
+                };
+                let lines = render(&screen, columns, rows, &PLAIN);
+                let band = band_of(&lines);
+                let (takes, changes) = band.split_last().unwrap_or_else(|| panic!("{lines:#?}"));
+                assert_eq!(takes, super::takes(setting), "{columns}x{rows}: {lines:#?}");
+                assert_eq!(
+                    changes.join(" "),
+                    setting.about,
+                    "{columns}x{rows}: {lines:#?}"
+                );
+                heights.push(lines.len());
+            }
+            assert!(
+                heights.iter().all(|&height| height == heights[0]),
+                "{columns}x{rows}: {heights:?}"
+            );
         }
     }
 
@@ -2413,8 +2714,8 @@ mod tests {
 │   Lighting of fog                         medium · console   │ · shaded places get 0.8 of the bounced light       │
 │   and 69 more                                                │ · Ctrl+C in the panel closes the game and saves    │
 ├──────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────┤
-│ Detail and reach of the shadows the sun casts. A change takes effect when the game next resets its picture, a     │
-│ short pause.                                                                                                      │
+│ Detail and reach of the shadows the sun casts.                                                                    │
+│ A change takes effect when the game next resets its picture, a short pause.                                       │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc back · R reset all                                                      arrows choose and change │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2442,8 +2743,8 @@ mod tests {
 │   Height-map shadows              0 · console        │   play                               │
 │   and 75 more                                        │ · Ravana plans for the card's 8 GB   │
 ├──────────────────────────────────────────────────────┴──────────────────────────────────────┤
-│ Detail and reach of the shadows the sun casts. A change takes effect when the game next     │
-│ resets its picture, a short pause.                                                          │
+│ Detail and reach of the shadows the sun casts.                                              │
+│ A change takes effect when the game next resets its picture, a short pause.                 │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc back · R reset all                                arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤

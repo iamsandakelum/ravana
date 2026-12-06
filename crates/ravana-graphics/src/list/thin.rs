@@ -43,6 +43,19 @@ static THREADS: Number = Number::new("RAVANA_THIN_THREADS");
 /// The threads by default.
 const THREADS_DEFAULT: usize = 8;
 
+/// Whether the threads time each call they apply and count it by its
+/// kind, the method that wrote it down: `RAVANA_THIN_COSTS`, only when 1.
+static COSTS_ON: Flag = Flag::new("RAVANA_THIN_COSTS", Rule::OnlyIfOne);
+
+/// The kinds of calls the costs line tells.
+const COSTS_TOLD: usize = 20;
+
+/// Whether the threads time the calls they apply, `RAVANA_THIN_COSTS=1`:
+/// for the parts of running draws too.
+pub fn costs_on() -> bool {
+    COSTS_ON.on()
+}
+
 /// The most threads.
 const MOST_THREADS: usize = 32;
 
@@ -94,6 +107,21 @@ static STREAMS: Mutex<Vec<Weak<Stream>>> = Mutex::new(Vec::new());
 /// Chunks kept for use again.
 static SPARE: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
 
+/// The calls of one kind applied and their nanoseconds.
+#[derive(Clone, Copy)]
+struct Cost {
+    /// The kind, by the name of the closure's type.
+    kind: fn() -> &'static str,
+    /// Calls applied.
+    calls: u64,
+    /// Their nanoseconds.
+    nanos: u64,
+}
+
+/// Since the costs line, `RAVANA_THIN_COSTS`: calls applied and their
+/// nanoseconds by kind.
+static COSTS: Mutex<Vec<Cost>> = Mutex::new(Vec::new());
+
 /// A pipeline the tests have stand for a bake's, by address.
 #[cfg(test)]
 pub static TEST_BAKE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -109,7 +137,7 @@ fn bake_order() -> u8 {
 }
 
 /// A call written into a chunk: what applies its closure, what drops it
-/// unapplied, and the word the closure starts at.
+/// unapplied, the word the closure starts at, and its kind.
 #[derive(Clone, Copy)]
 struct Entry {
     /// Applies the closure at the given word, moving it out.
@@ -118,6 +146,9 @@ struct Entry {
     drop: unsafe fn(*mut u64),
     /// The closure's first word.
     at: usize,
+    /// The kind of call, by the name of the type of the closure written
+    /// down.
+    kind: fn() -> &'static str,
 }
 
 /// Calls written down together, in order: each call's entry, and the words
@@ -131,20 +162,20 @@ struct Chunk {
 }
 
 impl Chunk {
-    /// Writes `call` in behind the calls before it: its closure moved into
-    /// whole words, or a box of it when it asks for more than a word's
-    /// alignment.
-    fn push<F: FnOnce() + Send + 'static>(&mut self, call: F) {
+    /// Writes `call`, of `kind`, in behind the calls before it: its closure
+    /// moved into whole words, or a box of it when it asks for more than a
+    /// word's alignment.
+    fn push<F: FnOnce() + Send + 'static>(&mut self, call: F, kind: fn() -> &'static str) {
         if align_of::<F>() > align_of::<u64>() {
-            self.place(Box::new(call));
+            self.place(Box::new(call), kind);
         } else {
-            self.place(call);
+            self.place(call, kind);
         }
     }
 
-    /// Writes , whose alignment is at most a word's, into whole words
-    /// behind the calls before it.
-    fn place<F: FnOnce() + Send + 'static>(&mut self, call: F) {
+    /// Writes `call`, of `kind`, whose alignment is at most a word's, into
+    /// whole words behind the calls before it.
+    fn place<F: FnOnce() + Send + 'static>(&mut self, call: F, kind: fn() -> &'static str) {
         let words = size_of::<F>().div_ceil(size_of::<u64>());
         let at = self.words.len();
         self.words.resize(at + words, 0);
@@ -154,6 +185,7 @@ impl Chunk {
             apply: apply_at::<F>,
             drop: drop_at::<F>,
             at,
+            kind,
         });
     }
 
@@ -168,8 +200,9 @@ impl Chunk {
     }
 
     /// Applies its calls in order, emptying it, those after `cut` first
-    /// says so dropped unapplied; how many were applied and dropped.
-    fn apply(&mut self, cut: impl Fn() -> bool) -> (u64, u64) {
+    /// says so dropped unapplied, each applied call's time counted by its
+    /// kind into `costs` when given; how many were applied and dropped.
+    fn apply(&mut self, cut: impl Fn() -> bool, mut costs: Option<&mut Vec<Cost>>) -> (u64, u64) {
         let base = self.words.as_mut_ptr();
         let (mut applied, mut dropped) = (0, 0);
         let mut cutting = false;
@@ -178,6 +211,11 @@ impl Chunk {
             if cutting {
                 unsafe { (entry.drop)(base.wrapping_add(entry.at)) };
                 dropped += 1;
+            } else if let Some(costs) = costs.as_deref_mut() {
+                let began = Instant::now();
+                unsafe { (entry.apply)(base.wrapping_add(entry.at)) };
+                add_cost(costs, entry.kind, began.elapsed());
+                applied += 1;
             } else {
                 unsafe { (entry.apply)(base.wrapping_add(entry.at)) };
                 applied += 1;
@@ -215,6 +253,70 @@ impl Drop for Chunk {
 unsafe fn apply_at<F: FnOnce()>(at: *mut u64) {
     let call = unsafe { at.cast::<F>().read() };
     call();
+}
+
+/// Counts a call of `kind` applied in `took` among `costs`.
+fn add_cost(costs: &mut Vec<Cost>, kind: fn() -> &'static str, took: std::time::Duration) {
+    let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    if let Some(cost) = costs
+        .iter_mut()
+        .find(|cost| std::ptr::fn_addr_eq(cost.kind, kind))
+    {
+        cost.calls += 1;
+        cost.nanos += nanos;
+    } else {
+        costs.push(Cost {
+            kind,
+            calls: 1,
+            nanos,
+        });
+    }
+}
+
+/// Adds `costs`, a thread's from the stream it applied, to those since the
+/// costs line.
+fn merge(costs: Vec<Cost>) {
+    let mut all = locked(&COSTS);
+    for cost in costs {
+        if let Some(known) = all
+            .iter_mut()
+            .find(|known| std::ptr::fn_addr_eq(known.kind, cost.kind))
+        {
+            known.calls += cost.calls;
+            known.nanos += cost.nanos;
+        } else {
+            all.push(cost);
+        }
+    }
+}
+
+/// `name`, a closure's type name, without the crate's path before it and
+/// the closure marks after it.
+fn trimmed(name: &'static str) -> &'static str {
+    let mut name = name.strip_prefix("ravana_graphics::").unwrap_or(name);
+    while let Some(shorter) = name.strip_suffix("::{{closure}}") {
+        name = shorter;
+    }
+    name
+}
+
+/// The `told` kinds of `costs` the threads spent longest on, longest
+/// first, each by its trimmed name with its calls and nanoseconds, kinds
+/// of one name joined.
+fn top(costs: &[Cost], told: usize) -> Vec<(&'static str, u64, u64)> {
+    let mut joined: Vec<(&'static str, u64, u64)> = Vec::new();
+    for cost in costs {
+        let name = trimmed((cost.kind)());
+        if let Some(entry) = joined.iter_mut().find(|(known, _, _)| *known == name) {
+            entry.1 += cost.calls;
+            entry.2 += cost.nanos;
+        } else {
+            joined.push((name, cost.calls, cost.nanos));
+        }
+    }
+    joined.sort_unstable_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
+    joined.truncate(told);
+    joined
 }
 
 /// Drops the closure of type `F` at `at` unapplied.
@@ -316,9 +418,19 @@ impl Stream {
 
     /// Writes `call` down behind the calls before it, the chunk going to
     /// the threads once full.
-    pub fn defer(self: &Arc<Self>, call: impl FnOnce() + Send + 'static) {
+    pub fn defer<F: FnOnce() + Send + 'static>(self: &Arc<Self>, call: F) {
+        self.defer_as(call, std::any::type_name::<F>);
+    }
+
+    /// As [`Stream::defer`], the call counted as of `kind` on the costs
+    /// line.
+    pub fn defer_as<F: FnOnce() + Send + 'static>(
+        self: &Arc<Self>,
+        call: F,
+        kind: fn() -> &'static str,
+    ) {
         let mut front = locked(&self.front);
-        front.push(call);
+        front.push(call, kind);
         if front.full() {
             self.send_front(&mut front, false);
         }
@@ -332,9 +444,19 @@ impl Stream {
     /// from a drop, and the list's reset or release then dropped the rest
     /// of it, its labels and its close with it, so the list went to the
     /// queue open and the card was removed (combined-14, -22, -23, -24).
-    pub fn defer_submitted(self: &Arc<Self>, call: impl FnOnce() + Send + 'static) {
+    pub fn defer_submitted<F: FnOnce() + Send + 'static>(self: &Arc<Self>, call: F) {
+        self.defer_submitted_as(call, std::any::type_name::<F>);
+    }
+
+    /// As [`Stream::defer_submitted`], the call counted as of `kind` on the
+    /// costs line.
+    pub fn defer_submitted_as<F: FnOnce() + Send + 'static>(
+        self: &Arc<Self>,
+        call: F,
+        kind: fn() -> &'static str,
+    ) {
         let mut front = locked(&self.front);
-        front.push(call);
+        front.push(call, kind);
         self.send_front(&mut front, true);
     }
 
@@ -426,11 +548,13 @@ impl Stream {
     }
 
     /// Applies the chunks handed over, in order, until none is left,
-    /// counted; a chunk of no submitted recording stops at a drop of such
+    /// counted, and with `RAVANA_THIN_COSTS=1` each call's time by its
+    /// kind; a chunk of no submitted recording stops at a drop of such
     /// calls made meanwhile, unless a submission written down since keeps
     /// it.
     fn apply(&self) {
         let began = Instant::now();
+        let mut costs = COSTS_ON.on().then(Vec::new);
         let (mut calls, mut dropped, mut chunks) = (0, 0, 0);
         let mut pending = locked(&self.pending);
         while let Some(mut chunk) = pending.chunks.pop_front() {
@@ -446,7 +570,7 @@ impl Stream {
                     && self.cuts.load(Ordering::Acquire) != cuts
                     && self.submits.load(Ordering::Acquire) == submits
             };
-            let (applied, cut) = chunk.apply(cut);
+            let (applied, cut) = chunk.apply(cut, costs.as_mut());
             calls += applied;
             dropped += cut;
             chunks += 1;
@@ -465,6 +589,9 @@ impl Stream {
         COUNTS[2].fetch_add(chunks, Ordering::Relaxed);
         COUNTS[3].fetch_add(1, Ordering::Relaxed);
         COUNTS[4].fetch_add(dropped, Ordering::Relaxed);
+        if let Some(costs) = costs {
+            merge(costs);
+        }
     }
 }
 
@@ -537,6 +664,32 @@ fn speak(frames: u64, _long: bool) {
     tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN)");
 }
 
+/// The costs line each meter second, with `RAVANA_THIN_COSTS=1`: the
+/// kinds of calls the threads spent longest on, each with its
+/// milliseconds and calls a frame and its microseconds a call.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts and nanoseconds are far below 2^52"
+)]
+fn speak_costs(frames: u64, _long: bool) {
+    let costs = std::mem::take(&mut *locked(&COSTS));
+    if costs.is_empty() {
+        return;
+    }
+    let rows: Vec<String> = top(&costs, COSTS_TOLD)
+        .into_iter()
+        .map(|(name, calls, nanos)| {
+            format!(
+                "{name}: {:.2} ms {:.0} calls {:.1} us",
+                per_frame(nanos, frames) / 1_000_000.0,
+                per_frame(calls, frames),
+                nanos as f64 / 1_000.0 / calls.max(1) as f64
+            )
+        })
+        .collect();
+    tracing::info!(target: "host", kinds = costs.len(), top = %rows.join("; "), "the kinds of list calls the threads spent longest on, a frame (RAVANA_THIN_COSTS)");
+}
+
 /// The calls' line each meter second, per frame: the game's list calls and
 /// the milliseconds its threads spent inside them, from the calls timed,
 /// one in sixteen, with the switch or without.
@@ -567,6 +720,9 @@ fn workers() -> &'static Workers {
     static WORKERS: OnceLock<&'static Workers> = OnceLock::new();
     WORKERS.get_or_init(|| {
         crate::output::meter::add_speaker(speak);
+        if COSTS_ON.on() {
+            crate::output::meter::add_speaker(speak_costs);
+        }
         let workers: &'static Workers = Box::leak(Box::default());
         let count = THREADS
             .get()
@@ -649,9 +805,9 @@ unsafe fn written(
 /// # Safety
 ///
 /// As [`write()`].
-unsafe fn written_now(
+unsafe fn written_now<C: FnOnce(*mut c_void) + Send + 'static>(
     this: *mut c_void,
-    call: impl FnOnce(*mut c_void) + Send + 'static,
+    call: C,
     submitted: bool,
 ) {
     if !THIN.on() {
@@ -666,9 +822,9 @@ unsafe fn written_now(
     let at = this.expose_provenance();
     let call = move || call(std::ptr::with_exposed_provenance_mut::<c_void>(at));
     if submitted {
-        stream.defer_submitted(call);
+        stream.defer_submitted_as(call, std::any::type_name::<C>);
     } else {
-        stream.defer(call);
+        stream.defer_as(call, std::any::type_name::<C>);
     }
 }
 

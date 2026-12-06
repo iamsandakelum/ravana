@@ -67,10 +67,10 @@ fn after_waiting(early: Option<Ticket>) -> Option<Ticket> {
 /// flights its processor steps reach list by list, just before each list's
 /// steps, and for those its uploads and snapshots reach just before its
 /// lead-ins, rather than for all of them before any step:
-/// `RAVANA_LATE_READ_WAIT`, only with 1 until runs show it right.
+/// `RAVANA_LATE_READ_WAIT`, on unless 0.
 static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_LATE_READ_WAIT",
-    ravana_core::switches::Rule::OnlyIfOne,
+    ravana_core::switches::Rule::OnUnlessZero,
 );
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
@@ -464,8 +464,10 @@ impl Run {
     /// waited for until there is room, as [`Run::make_room_to_stage`] says;
     /// the slots of grown copies the relay left due made again, rounds kept
     /// off meanwhile; then, while its lists reach title memory flights in
-    /// the air may write, what does so done on the card when all of it can
-    /// be, spec 03's steps on the card, else the line waited for until the
+    /// the air may write, or a fill or title copy of theirs reaches a
+    /// buffer taken as the card's, [`Run::reaches_card_only`], what does so
+    /// done on the card when all of it can be, spec 03's steps on the card,
+    /// else the line waited for until the
     /// flights that may write it have landed, those after them left in the
     /// air, spec 03 3.7 step 7, or, with `RAVANA_LATE_READ_WAIT`, nothing
     /// waited for here, each list waiting for its own reach just before its
@@ -494,7 +496,7 @@ impl Run {
         }) || made_room;
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
-        if !super::flights::touches(&ranges) {
+        if !super::flights::touches(&ranges) && !self.reaches_card_only() {
             return (crossed, None, false);
         }
         let late = late_read_wait();
@@ -510,6 +512,25 @@ impl Run {
         super::flights::count_read_waits(&reach);
         let waited = wait_for_flights(Why::Read, || super::flights::touches(&ranges));
         (waited || crossed, None, false)
+    }
+
+    /// Whether a fill or a title copy of its lists reads bytes only the
+    /// card has, a buffer taken as the card's or the alias pool the card
+    /// owns, or a title copy writes such bytes, which the steps on the card
+    /// then read or write in the card's copy there.
+    fn reaches_card_only(&self) -> bool {
+        let card_only =
+            |at: u64, length: u64| super::card_steps::card_only(at, at.saturating_add(length));
+        self.sides
+            .iter()
+            .flat_map(|side| side.host.steps())
+            .any(|step| match step {
+                Step::Fill { from, length, .. } => card_only(*from, *length),
+                Step::Copy { to, from, length } => {
+                    card_only(*from, *length) || card_only(*to, *length)
+                }
+                _ => false,
+            })
     }
 
     /// With its read waits left to its lists, `RAVANA_LATE_READ_WAIT`: the
@@ -635,15 +656,42 @@ fn ask_write_log(lists: &[&HostList], begun: Option<ravana_watch::ask::Early>, d
 /// flights in the air use.
 fn sweep(host: &Host, flying: bool) {
     let idle = super::flights::idle();
-    let due = crate::resource::room::sweep_due();
+    let now = crate::resource::room::now_ms();
+    let due = crate::resource::room::sweep_due()
+        && settle_due(
+            now,
+            SETTLED_AT.load(Ordering::Relaxed),
+            SWEEP_SETTLE_MS.get(),
+        );
     match sweep_turn(flying, idle, super::flights::stage(), due) {
         Turn::Not => return,
         Turn::Landed => {
             wait_for_flights(Why::Sweep, || true);
+            SETTLED_AT.store(now.max(1), Ordering::Relaxed);
         }
         Turn::Now => {}
     }
     costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
+}
+
+/// The least milliseconds between the sweep's waits for every flight in
+/// the air to land: `RAVANA_SWEEP_SETTLE_MS`; unset, the sweep waits
+/// whenever it is due, about once a second.
+static SWEEP_SETTLE_MS: ravana_core::switches::Number =
+    ravana_core::switches::Number::new("RAVANA_SWEEP_SETTLE_MS");
+
+/// When the sweep last waited for the flights, by the room's clock; 0
+/// before the first.
+static SETTLED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the sweep may wait for the flights at `now`, its last wait at
+/// `last`, 0 for none: always, unless `every` gives the least milliseconds
+/// between the waits and they have not passed.
+pub(crate) const fn settle_due(now: u64, last: u64, every: Option<i64>) -> bool {
+    match every {
+        Some(every) if every > 0 && last != 0 => now >= last.saturating_add(every.unsigned_abs()),
+        _ => true,
+    }
 }
 
 /// Waits for flights in the air to land for `why` until `still` says no

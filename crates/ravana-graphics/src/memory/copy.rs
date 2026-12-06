@@ -760,6 +760,7 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
         return false;
     };
     super::taken::note_read(super::taken::Reader::TitleCopy, from as u64, length);
+    super::owned::note_read(super::taken::Reader::TitleCopy, from as u64, length);
     let mut held = vec![0_u8; bytes];
     if !read_whole(from, &mut held) {
         left_out(
