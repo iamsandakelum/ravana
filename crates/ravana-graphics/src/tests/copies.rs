@@ -1692,11 +1692,12 @@ fn rereads_are_taken_only_while_memory_holds_them() {
 }
 
 /// On the card, with small textures placed on 4 KiB: a copy of 16 KiB cut
-/// from a block is placed on 4 KiB where the card allows it, and with the
-/// switch off on the default placement.
+/// from a block is placed on 4 KiB where the card allows it, in a block of
+/// such textures alone, and with the switch off on the default placement
+/// in a block of the others.
 #[test]
 fn small_textures_take_four_kib() {
-    use crate::resource::pool::{SMALL_TESTED, small_placed, texture};
+    use crate::resource::pool::{SMALL_TESTED, small_figures, small_placed, texture};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_TEXTURE_LAYOUT_UNKNOWN,
@@ -1729,8 +1730,10 @@ fn small_textures_take_four_kib() {
     };
     let allowed =
         unsafe { host.device().GetResourceAllocationInfo(0, &[small]) }.Alignment == 4 << 10;
+    let held = small_figures().2;
     let plain = texture(host, &shape, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
     assert_ne!(unsafe { plain.GetDesc() }.Alignment, 4 << 10);
+    assert_eq!(small_figures().2, held);
     SMALL_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let before = small_placed();
     let placed = texture(host, &shape, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
@@ -1738,6 +1741,7 @@ fn small_textures_take_four_kib() {
     if allowed {
         assert_eq!(unsafe { placed.GetDesc() }.Alignment, 4 << 10);
         assert!(small_placed() > before);
+        assert!(small_figures().2 > held);
     }
     drop((plain, placed));
 }
