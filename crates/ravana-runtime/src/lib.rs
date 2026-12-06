@@ -36,6 +36,7 @@ mod stacks;
 mod structures;
 mod stubs;
 mod upscaler;
+mod waits;
 mod watchdog;
 
 #[cfg(test)]
@@ -371,6 +372,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     phases::install(base, BUILD.get());
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
+    waits::install(base, BUILD.get());
     Ok(())
 }
 

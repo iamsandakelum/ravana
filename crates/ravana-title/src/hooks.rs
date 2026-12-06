@@ -14,6 +14,7 @@ mod phases;
 mod releases;
 mod settings;
 mod structures;
+mod waits;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use game_settings::{
@@ -28,6 +29,7 @@ pub use settings::{
     BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
 };
 pub use structures::StructureMemory;
+pub use waits::{RING_ONE_FREE, Waits};
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +170,8 @@ pub struct Hooks {
     pub render_phases: RenderPhases,
     /// The streaming pager's statements that memory is given back.
     pub pager_releases: PagerReleases,
+    /// The functions the game waits in or hands its work over through.
+    pub waits: Waits,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -267,6 +271,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     loaded_textures: loaded::LOADED_TEXTURES_1_0_2_1,
     render_phases: phases::RENDER_PHASES_1_0_2_1,
     pager_releases: releases::PAGER_RELEASES_1_0_2_1,
+    waits: waits::WAITS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -633,5 +638,30 @@ mod tests {
         let unmap = base + pager.unmap.offset;
         let found = pager.verify(base, |address, _| address != unmap);
         assert_eq!(found, Some(pager.unmap.offset));
+    }
+
+    /// The functions the game waits in lie in the code, each its own, with
+    /// starts a jump fits in and nothing in them moved; the check names
+    /// the first whose start differs.
+    #[test]
+    fn the_waits_lie_in_the_code() {
+        let waits = &HOOKS_1_0_2_1.waits;
+        let functions = waits.functions();
+        for (_, function) in functions {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let mut offsets: Vec<usize> = functions.iter().map(|(_, f)| f.offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        assert_eq!(offsets.len(), functions.len());
+        let base = 0x1_4000_0000;
+        assert_eq!(waits.verify(base, |_, _| true), None);
+        let card = base + waits.card_wait.offset;
+        assert_eq!(
+            waits.verify(base, |address, _| address != card),
+            Some(waits.card_wait.offset)
+        );
     }
 }

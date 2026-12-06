@@ -19,7 +19,7 @@ mod sse4a;
 #[cfg(test)]
 mod testing;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS,
@@ -63,6 +63,15 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 
 /// Sites logged at most.
 const LOG_LIMIT: u32 = 16;
+
+/// `MONITORX` and `MWAITX` faults answered since they were last taken.
+static WAIT_FAULTS: AtomicU64 = AtomicU64::new(0);
+
+/// The `MONITORX` and `MWAITX` faults answered since the last take, set
+/// back to none.
+pub(crate) fn take_wait_faults() -> u64 {
+    WAIT_FAULTS.swap(0, Ordering::Relaxed)
+}
 
 /// Installs the handler ahead of every other.
 pub(crate) fn install() {
@@ -233,11 +242,13 @@ unsafe fn console_instruction(context: &mut CONTEXT) -> i32 {
     };
     let opcode = [bytes[0], bytes[1], bytes[2]];
     if opcode == MONITORX {
+        WAIT_FAULTS.fetch_add(1, Ordering::Relaxed);
         context.Rip = site + 3;
         note(site, "MONITORX");
         return CONTINUE_EXECUTION;
     }
     if opcode == MWAITX {
+        WAIT_FAULTS.fetch_add(1, Ordering::Relaxed);
         std::thread::yield_now();
         context.Rip = site + 3;
         note(site, "MWAITX");
