@@ -28,6 +28,7 @@ use super::wait::ValueWait;
 use crate::descriptor::aside::Ticket;
 use crate::host::Host;
 use crate::object::Object;
+use crate::output::card_times::Program;
 use crate::output::costs::{self, Cost, Part};
 use crate::resource::copies::{self, PcTexture, Staged, transition};
 
@@ -1854,7 +1855,8 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// copies' states, stamps, digests and uploads, as it never goes to the
 /// queue and the copies are asked again; said once when the list still
 /// goes, its uploads and twins left for later, and told as an error, the
-/// list left out, when its copies needed moving.
+/// list left out, when its copies needed moving. With `RAVANA_CARD_TIMES=1`
+/// it stamps itself as a lead-in first.
 fn lead_in(
     host: &Host,
     side: &HostList,
@@ -1873,6 +1875,7 @@ fn lead_in(
     let mut moved: Vec<(Arc<PcTexture>, u32)> = Vec::new();
     let mut first = Vec::new();
     let made = HostList::fresh(host).ok().and_then(|mut lead| {
+        lead.time_work(host, Program::Own(crate::output::card_times::LEAD_IN));
         let mut common = false;
         for (upload, staged) in staged {
             if !upload.copy.filled() {

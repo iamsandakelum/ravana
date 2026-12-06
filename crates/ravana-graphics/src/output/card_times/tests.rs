@@ -3,7 +3,12 @@
 
 use std::collections::HashMap;
 
-use super::{Program, TESTED, TOLD, begun, stretches, top, work};
+use std::sync::atomic::Ordering;
+
+use super::{
+    FIRST_BARRIERS, LEAD_IN, LIST_START, Program, STARTS, TESTED, TOLD, begun, leads, stretches,
+    top, work,
+};
 
 /// Each stretch between two stamps counts for its program with its calls;
 /// one whose first stamp was never written or whose stamps run backwards
@@ -85,5 +90,78 @@ fn lists_stamp_their_start() {
             .collect()
     });
     assert_eq!(names, ["list start", "a pass"]);
+    list.recycle();
+}
+
+/// What a list records before its first work is stamped while its start,
+/// or the same, runs, or nothing does, and never once other work ran;
+/// anything else always is.
+#[test]
+fn leading_stretches_stand_only_before_work() {
+    let leading = Program::Leading(FIRST_BARRIERS);
+    assert!(leads(None, &leading));
+    assert!(leads(Some(&Program::Own(LIST_START)), &leading));
+    assert!(leads(Some(&leading), &leading));
+    assert!(!leads(Some(&Program::Own("a pass")), &leading));
+    assert!(leads(
+        Some(&Program::Own("a pass")),
+        &Program::Own("another pass")
+    ));
+}
+
+/// On the card, with the card's clock stamped on the test's thread: the
+/// title's barriers before a list's first work stand as one stretch of
+/// their own after its start, with their calls, and one after the first
+/// work is left out; a lead-in's stamp is counted.
+#[test]
+fn leading_barriers_and_lead_ins_stand_apart() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let list = crate::list::host::HostList::fresh(host).unwrap();
+    let (mut stamps, mut lead) = (None, None);
+    TESTED.set(true);
+    let lead_ins = STARTS[1].load(Ordering::Relaxed);
+    begun(host, list.list(), &mut stamps);
+    work(
+        host,
+        list.list(),
+        &mut stamps,
+        Program::Leading(FIRST_BARRIERS),
+    );
+    work(
+        host,
+        list.list(),
+        &mut stamps,
+        Program::Leading(FIRST_BARRIERS),
+    );
+    work(host, list.list(), &mut stamps, Program::Own("a pass"));
+    work(
+        host,
+        list.list(),
+        &mut stamps,
+        Program::Leading(FIRST_BARRIERS),
+    );
+    work(host, list.list(), &mut lead, Program::Own(LEAD_IN));
+    TESTED.set(false);
+    let stretches: Vec<(String, u64)> = stamps.as_ref().map_or_default(|stamps| {
+        stamps
+            .stretches
+            .iter()
+            .map(|(program, calls)| (program.name(), *calls))
+            .collect()
+    });
+    assert_eq!(
+        stretches,
+        [
+            (String::from(LIST_START), 1),
+            (String::from(FIRST_BARRIERS), 2),
+            (String::from("a pass"), 1),
+        ]
+    );
+    assert!(STARTS[1].load(Ordering::Relaxed) > lead_ins);
     list.recycle();
 }

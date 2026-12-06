@@ -15,6 +15,7 @@ use crate::front::graph::reverse_postorder;
 use crate::front::ir::{Exit, Op, Phi, Program, Value};
 use crate::hash::{FastMap, FastSet};
 use crate::isa::Encoding;
+use crate::isa::Operand;
 use crate::isa::effects::Register;
 use crate::isa::fields::{EXEC, Field};
 use crate::lanes::bdd::{Atom, MeetCache, Node, Store};
@@ -192,7 +193,9 @@ impl<'a> Lanes<'a> {
     }
 
     /// Takes the walks, each the blocks of one; what lanes reach of the code
-    /// kept outside them holds then for any value of the walks' atoms.
+    /// kept outside them holds then for any value of the walks' atoms. Then
+    /// the compares of a VGPR with a constant that a flag kept in the VGPR
+    /// answers in every lane running them are decided.
     pub(super) fn set_walks(&mut self, walks: &[Vec<bool>]) {
         let reached = self
             .index
@@ -222,6 +225,8 @@ impl<'a> Lanes<'a> {
                 self.reach[block] = self.forget_walks(self.reach[block]);
             }
         }
+        let (order, _) = reverse_postorder(self.program);
+        self.decide_flags(&order);
     }
 
     /// `node` with the atoms born in any walk forgotten.
@@ -521,6 +526,239 @@ impl<'a> Lanes<'a> {
         }
         node
     }
+
+    /// Takes `atom` as `by` in every condition kept.
+    fn decide(&mut self, atom: Node, by: Node) {
+        let store = &mut self.store;
+        for guard in self.guards.iter_mut().flatten().flatten() {
+            *guard = store.compose(*guard, atom, by);
+        }
+        for reach in &mut self.reach {
+            *reach = store.compose(*reach, atom, by);
+        }
+        for when in self.when.iter_mut().flatten() {
+            *when = store.compose(*when, atom, by);
+        }
+        for (_, brought) in self.joins.iter_mut().flatten() {
+            for node in brought.iter_mut() {
+                *node = store.compose(*node, atom, by);
+            }
+        }
+    }
+
+    /// The lanes in which each VGPR value of the program holds `constant`,
+    /// or, when not `equal`, a constant other than it, as the moves of
+    /// constants into VGPRs give them under their guards and the joins
+    /// carry them, the blocks taken in reverse postorder `order`; none
+    /// where they did not settle within [`PASSES`] passes or the store
+    /// overflowed.
+    fn constant_lanes(
+        &mut self,
+        order: &[usize],
+        constant: u32,
+        equal: bool,
+    ) -> Option<FastMap<Value, Node>> {
+        let program = self.program;
+        let mut of: FastMap<Value, Node> = FastMap::default();
+        for _ in 0..PASSES {
+            let mut changed = false;
+            for &block in order {
+                let held = &program.blocks[block];
+                for phi in held.phis.iter().filter(|phi| phi.register.is_vector()) {
+                    let node = self.phi(&of, block, phi);
+                    changed |= of.insert(phi.value, node) != Some(node);
+                }
+                for (place, op) in held.ops.iter().enumerate() {
+                    let new = match moved_constant(op) {
+                        Some(held) if (held == constant) == equal => Node::TRUE,
+                        _ => Node::FALSE,
+                    };
+                    for &(register, value) in &op.writes {
+                        if register.is_vector() {
+                            let node = self.written(&of, op, (block, place), register, new);
+                            changed |= of.insert(value, node) != Some(node);
+                        }
+                    }
+                }
+            }
+            if self.store.overflowed() {
+                return None;
+            }
+            if !changed {
+                return Some(of);
+            }
+        }
+        None
+    }
+
+    /// Decides the compares of a VGPR with a constant in which every lane
+    /// running one holds there a constant the moves into the VGPR and the
+    /// joins it passes give, as a flag kept in a VGPR is: each lane bit of
+    /// such a compare becomes the lanes in which the VGPR holds the
+    /// constant it is compared with, or another, as the compare asks, the
+    /// blocks taken in reverse postorder `order`. A compare where a lane
+    /// running it may hold a value no move gave, or two, or whose lanes
+    /// name an atom born in a walk, stays a lane condition of its own.
+    fn decide_flags(&mut self, order: &[usize]) {
+        let found = flags(self.program);
+        let moved: BTreeSet<u32> = self
+            .program
+            .blocks
+            .iter()
+            .flat_map(|block| block.ops.iter())
+            .filter_map(moved_constant)
+            .collect();
+        let constants: BTreeSet<u32> = found
+            .iter()
+            .map(|flag| flag.constant)
+            .filter(|constant| moved.contains(constant))
+            .collect();
+        let mut decided: Vec<(Node, Node)> = Vec::new();
+        for constant in constants {
+            let (Some(equal), Some(other)) = (
+                self.constant_lanes(order, constant, true),
+                self.constant_lanes(order, constant, false),
+            ) else {
+                continue;
+            };
+            for flag in found.iter().filter(|flag| flag.constant == constant) {
+                let Some(atom) = self.store.existing(Atom::Lane(flag.mask)) else {
+                    continue;
+                };
+                let held =
+                    |of: &FastMap<Value, Node>| of.get(&flag.value).copied().unwrap_or(Node::FALSE);
+                let is = self.at_use(held(&equal), flag.value, flag.block);
+                let not = self.at_use(held(&other), flag.value, flag.block);
+                let run = match self.guards[flag.block][flag.place] {
+                    Some(guard) => self.store.and(self.reach[flag.block], guard),
+                    None => self.reach[flag.block],
+                };
+                let known = self.store.or(is, not);
+                let unknown = self.store.not(known);
+                let gaps = self.store.and(run, unknown);
+                let both = self.store.and(is, not);
+                let clash = self.store.and(run, both);
+                if gaps != Node::FALSE || clash != Node::FALSE {
+                    continue;
+                }
+                let lanes = if flag.equal { is } else { not };
+                if self.forget_walks(lanes) != lanes {
+                    continue;
+                }
+                let lanes = decided.iter().fold(lanes, |node, &(atom, by)| {
+                    self.store.compose(node, atom, by)
+                });
+                decided.push((atom, lanes));
+            }
+        }
+        for (atom, by) in decided {
+            self.decide(atom, by);
+        }
+    }
+}
+
+/// The passes [`Lanes::constant_lanes`] takes at most to settle.
+const PASSES: usize = 8;
+
+/// A compare of a VGPR with a constant, as a flag kept in a VGPR is
+/// tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Flag {
+    /// Its block.
+    block: usize,
+    /// Its place in the block.
+    place: usize,
+    /// The VGPR's value it reads.
+    value: Value,
+    /// The constant.
+    constant: u32,
+    /// Whether it asks equal, else not equal.
+    equal: bool,
+    /// The lane mask it writes, EXEC's for a `v_cmpx`.
+    mask: Value,
+}
+
+/// The dword a constant source `field` gives an integer compare: an inline
+/// integer, an inline float's bits, or the literal; none for another.
+fn constant_of(field: Field) -> Option<u32> {
+    match field {
+        Field::Literal(value) => Some(value),
+        Field::Inline(code) => match Operand::source(code, 0) {
+            Operand::Int(value) => Some(i32::from(value).cast_unsigned()),
+            Operand::Float(value) => Some(value.value().to_bits()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The constant a plain `v_mov_b32` of one writes; none for any other
+/// instruction.
+fn moved_constant(op: &Op) -> Option<u32> {
+    let plain = op.fields.modifiers.sdwa.is_none() && op.fields.modifiers.dpp.is_none();
+    if op.machine.name() != "v_mov_b32" || !plain {
+        return None;
+    }
+    constant_of(op.fields.sources[0]?)
+}
+
+/// The compares of `program` of a single VGPR with a constant, integer
+/// equality or inequality, that write a lane mask.
+fn flags(program: &Program) -> Vec<Flag> {
+    let mut found = Vec::new();
+    for (block, held) in program.blocks.iter().enumerate() {
+        for (place, op) in held.ops.iter().enumerate() {
+            let name = op.machine.name();
+            let equal = match name
+                .trim_start_matches("v_cmpx_")
+                .trim_start_matches("v_cmp_")
+            {
+                "eq_u32" | "eq_i32" => true,
+                "ne_u32" | "ne_i32" => false,
+                _ => continue,
+            };
+            if op.fields.modifiers.sdwa.is_some() {
+                continue;
+            }
+            let [Some(first), Some(second)] = [op.fields.sources[0], op.fields.sources[1]] else {
+                continue;
+            };
+            let (constant, vgpr) = match (constant_of(first), constant_of(second)) {
+                (Some(constant), None) => (constant, second),
+                (None, Some(constant)) => (constant, first),
+                _ => continue,
+            };
+            let Field::Vector {
+                register,
+                dwords: 1,
+            } = vgpr
+            else {
+                continue;
+            };
+            let Some(value) = op.read(Register::vector(u16::from(register))) else {
+                continue;
+            };
+            let mask = if name.starts_with("v_cmpx") {
+                written(op, Register::scalar(u16::from(EXEC)))
+            } else {
+                op.writes
+                    .iter()
+                    .find(|(register, _)| !register.is_vector() && *register != Register::SCC)
+                    .map(|&(_, value)| value)
+            };
+            if let Some(mask) = mask {
+                found.push(Flag {
+                    block,
+                    place,
+                    value,
+                    constant,
+                    equal,
+                    mask,
+                });
+            }
+        }
+    }
+    found
 }
 
 /// The atoms, in `store`, of the lane bits of the compares of the per-lane

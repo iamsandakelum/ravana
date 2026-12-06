@@ -8,7 +8,8 @@
 //! Anything missing (the files, NVIDIA's signature, a card that runs it)
 //! leaves the game's own upscaler, with the reason. With `frame_generation`
 //! set to one of DLSS's, its frame generation runs on Ravana's presents
-//! from the inputs of those upscalings, [`generation`].
+//! from the inputs of those upscalings, [`generation`]; with `sharpening`
+//! above 0, NVIDIA's NIS sharpens the picture each one makes, [`sharpen`].
 
 pub mod generation;
 
@@ -18,6 +19,7 @@ pub mod library;
 pub mod plan;
 pub mod record;
 pub mod scale;
+pub mod sharpen;
 
 #[cfg(test)]
 mod tests;
@@ -140,16 +142,17 @@ pub fn shut_down() {
 }
 
 /// Tells, over `frames` frames, the upscalings DLSS recorded, those of them
-/// with the scene jittered and with the card over its budget, those it
-/// failed to record and scaled plainly, and those left to the game's own,
-/// then frame generation's presents; nothing while DLSS does not run and
-/// none were left.
+/// with the scene jittered, with the card over its budget and sharpened by
+/// NIS, those it failed to record and scaled plainly, and those left to the
+/// game's own, then frame generation's presents; nothing while DLSS does
+/// not run and none were left.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of upscalings a few seconds long are exact in a float"
 )]
 pub fn line(frames: u64) {
     let [taken, failed, scaled, over_budget, jittered] = record::counts_since();
+    let sharpened = sharpen::sharpened_since();
     let left = fidelityfx::left_since();
     if started().is_err() && left == 0 {
         return;
@@ -160,6 +163,7 @@ pub fn line(frames: u64) {
         by_dlss = format_args!("{:.2}", per(taken)),
         jittered = format_args!("{:.2}", per(jittered)),
         over_budget = format_args!("{:.2}", per(over_budget)),
+        sharpened = format_args!("{:.2}", per(sharpened)),
         failed = format_args!("{:.2}", per(failed)),
         scaled = format_args!("{:.2}", per(scaled)),
         left_to_the_game = format_args!("{:.2}", per(left)),

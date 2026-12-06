@@ -5,7 +5,9 @@
 //! under a heading for each of the table's groups in its order, the
 //! console's value marked. Each is
 //! read from the settings file the game was started with and each change
-//! written back to it at once, taking hold at the next start, the game's
+//! written back to it at once, taking hold at the next start, the
+//! sharpening of DLSS's picture handed to its pass too, taking hold at
+//! once, the game's
 //! own handed to its settings writer too while it takes changes as the
 //! game runs, at once or at the frame reset the game asks for; a setting
 //! this build cannot honour yet shows as the file holds it and does not
@@ -20,6 +22,7 @@ use std::path::PathBuf;
 
 use ravana_core::choices::{self, Context, Handed, Setting, State};
 use ravana_core::config::{Config, ConfigOverrides};
+use ravana_core::graphics::RtxSeries;
 use ravana_core::settings;
 use ravana_graphics::output::overlay::menu::{Applies, Book, Outcome, Page, Row};
 use ravana_title::hooks::{Group, Takes, offered};
@@ -50,6 +53,8 @@ const PAGES: [(&str, &[Setting]); 4] = [
         &[
             Setting::Preset,
             Setting::Upscaling,
+            Setting::DlssModel,
+            Setting::Sharpening,
             Setting::FrameGeneration,
             Setting::Textures,
             Setting::CardMemory,
@@ -124,8 +129,8 @@ fn took_line(label: &str, value: &str, took: Option<Takes>) -> String {
 }
 
 /// What the settings' values are read against in the game's process: the
-/// main display and its refresh, the card's memory, whether it is an NVIDIA
-/// RTX card by its name, whether Ravana knows the build, `known`, whether
+/// main display and its refresh, the card's memory, its RTX series by its
+/// name, whether Ravana knows the build, `known`, whether
 /// the game's ray-tracing structures are built and whether DLSS started.
 fn context(known: bool) -> Context {
     let card = ravana_d3d::probe::preferred_card().ok();
@@ -137,9 +142,9 @@ fn context(known: bool) -> Context {
     Context {
         display: output.map(|output| (output.width, output.height)),
         refresh,
-        rtx: card
+        series: card
             .as_ref()
-            .is_some_and(|card| card.name.to_ascii_uppercase().contains("RTX")),
+            .map_or(RtxSeries::None, |card| RtxSeries::of_name(&card.name)),
         card_memory: card.map_or(0, |card| card.memory),
         known,
         structures: ravana_graphics::structures::on(),
@@ -208,6 +213,19 @@ impl Settings {
 }
 
 impl Read {
+    /// When a change of `setting` takes hold: the sharpening of DLSS's
+    /// picture at once while DLSS runs, as its pass takes a new strength
+    /// each frame; any other a start honours at the next start.
+    fn applies(&self, setting: Setting) -> Applies {
+        if !setting.honoured() {
+            Applies::NotYet
+        } else if live(setting) && self.context.dlss {
+            Applies::Now
+        } else {
+            Applies::NextStart
+        }
+    }
+
     /// `setting`'s row: a setting a start honours that takes hold only
     /// with ray tracing off says so before its value.
     fn row(&self, setting: Setting) -> Row {
@@ -222,11 +240,7 @@ impl Read {
                 .filter(|_| setting.honoured())
                 .map_or_else(String::new, str::to_owned),
             about: setting.about().to_owned(),
-            applies: if setting.honoured() {
-                Applies::NextStart
-            } else {
-                Applies::NotYet
-            },
+            applies: self.applies(setting),
         }
     }
 
@@ -275,17 +289,21 @@ impl Read {
         rows
     }
 
-    /// Writes `changes` to the file read, `label` now reading `value`.
-    fn save(&self, changes: &[settings::Change], label: &str, value: &str) -> Outcome {
+    /// Writes `changes` to the file read, `label` now reading `value`,
+    /// taking hold at once when `now`, else at the next start.
+    fn save(&self, changes: &[settings::Change], label: &str, value: &str, now: bool) -> Outcome {
         let Some(file) = self.file.as_ref() else {
             return Outcome::Refused(format!(
                 "{label}: {value} for now, but Ravana may not write the settings file it read."
             ));
         };
+        let when = if now {
+            "at once"
+        } else {
+            "from the next start"
+        };
         match settings::save(file, changes, self.config.game_dir.as_deref()) {
-            Ok(()) => Outcome::Changed(format!(
-                "{label}: {value}, from the next start. Saved to ravana.toml."
-            )),
+            Ok(()) => Outcome::Changed(format!("{label}: {value}, {when}. Saved to ravana.toml.")),
             Err(error) => Outcome::Refused(format!("{label} was not saved: {error}.")),
         }
     }
@@ -320,7 +338,7 @@ impl Read {
                 .value,
         );
         let label = titled(handed.label);
-        match self.save(&[handed.writes(state)], &label, &value) {
+        match self.save(&[handed.writes(state)], &label, &value, false) {
             Outcome::Changed(_) => Outcome::Changed(took_line(&label, &value, took)),
             other => other,
         }
@@ -362,19 +380,33 @@ impl Book for Settings {
         if changes.is_empty() {
             return Outcome::Same;
         }
+        let now = live(setting) && read.context.dlss;
+        if now {
+            let graphics = &read.config.graphics;
+            let strength = graphics.sharpening_runs(read.context.series, read.context.dlss);
+            ravana_graphics::upscale::sharpen::set(strength);
+        }
         let value = titled(&choices::shown(setting, &read.config, read.context).value);
-        read.save(&changes, &titled(setting.label()), &value)
+        read.save(&changes, &titled(setting.label()), &value, now)
     }
+}
+
+/// Whether a change of `setting` takes hold as the game runs: the
+/// sharpening of DLSS's picture, whose pass takes a new strength each
+/// frame.
+fn live(setting: Setting) -> bool {
+    setting == Setting::Sharpening
 }
 
 #[cfg(test)]
 mod tests {
     use ravana_core::choices::Setting;
+    use ravana_core::graphics::RtxSeries;
 
     use ravana_graphics::output::overlay::menu::Applies;
     use ravana_title::hooks::Takes;
 
-    use super::{PAGES, game_applies, game_settings, named, titled, took_line};
+    use super::{PAGES, game_applies, game_settings, live, named, titled, took_line};
 
     /// Every setting the launch screen offers is on one page and only one,
     /// named by its label, its first letter a capital.
@@ -453,6 +485,46 @@ mod tests {
         );
     }
 
+    /// The sharpening of DLSS's picture is listed on the Graphics page
+    /// under the upscaling and DLSS's model and takes hold at once while
+    /// DLSS runs, else at the next start, every other setting of Ravana's
+    /// own at the next start; left to Ravana it reads 0.5 with DLSS, even
+    /// one chosen here for the next start, and off with the game's own.
+    #[test]
+    fn sharpening_takes_hold_at_once() {
+        use ravana_core::graphics::{DlssMode, Upscaling};
+        let graphics = PAGES
+            .iter()
+            .find(|(title, _)| *title == "Graphics")
+            .unwrap()
+            .1;
+        let place = |wanted: Setting| graphics.iter().position(|&setting| setting == wanted);
+        let under = |setting: Setting| place(setting).map(|at| at + 1);
+        assert_eq!(place(Setting::DlssModel), under(Setting::Upscaling));
+        assert_eq!(place(Setting::Sharpening), under(Setting::DlssModel));
+        assert!(live(Setting::Sharpening));
+        let lively = Setting::ALL.into_iter().filter(|&setting| live(setting));
+        assert_eq!(lively.count(), 1);
+        let mut read = read();
+        let row = read.row(Setting::Sharpening);
+        assert_eq!(
+            (row.value.as_str(), row.note.as_str()),
+            ("Auto", "off with the game's own")
+        );
+        assert_eq!(row.applies, Applies::NextStart);
+        read.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Quality));
+        let row = read.row(Setting::Sharpening);
+        assert_eq!(
+            (row.note.as_str(), row.mark.as_str()),
+            ("0.5 with DLSS", "")
+        );
+        assert_eq!(row.applies, Applies::NextStart);
+        read.context.dlss = true;
+        read.context.series = RtxSeries::Forty;
+        assert_eq!(read.row(Setting::Sharpening).applies, Applies::Now);
+        assert_eq!(read.row(Setting::Upscaling).applies, Applies::NextStart);
+    }
+
     /// Settings read with nothing chosen, against a PC nobody looked at.
     fn read() -> super::Read {
         use ravana_core::choices::Context;
@@ -477,7 +549,7 @@ mod tests {
                 display: None,
                 refresh: None,
                 card_memory: 0,
-                rtx: false,
+                series: RtxSeries::None,
                 known: true,
                 structures: false,
                 dlss: false,
