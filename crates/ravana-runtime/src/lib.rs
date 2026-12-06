@@ -34,6 +34,7 @@ mod rays;
 mod releases;
 mod settings;
 mod stacks;
+mod streamed;
 mod structures;
 mod stubs;
 mod tables;
@@ -374,6 +375,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     phases::install(base, BUILD.get());
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
+    streamed::install(base, BUILD.get());
     tables::install(base, BUILD.get());
     Ok(())
 }

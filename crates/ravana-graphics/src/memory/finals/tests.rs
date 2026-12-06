@@ -2,7 +2,10 @@
 //! in place of those they overlap, ended by range, by origin and by
 //! Ravana's own writes, and taken by a copy once a generation.
 
-use super::{Class, Ended, Held, end, end_origin, in_class, make, refresh, touches, written};
+use super::{
+    Class, Ended, Held, end, end_origin, finals, in_class, make, overlapping, refresh, renew,
+    touches, written,
+};
 
 /// The first address these tests use.
 const BASE: usize = 0x7E_0000_0000;
@@ -208,4 +211,34 @@ fn final_ranges_found_changed_end() {
     assert!(COUNTS[CHANGED].load(Ordering::Relaxed) > changed);
     assert!(!in_class(class, other));
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// A write the title's calls tell over final ranges gives those of its
+/// class a new generation, in place and with their bounds, so a copy takes
+/// their bytes again; a range of another class keeps its own, and a write
+/// over nothing final gives none.
+#[test]
+fn renewed_ranges_are_taken_again() {
+    let streamed = make(
+        Class::Streamed,
+        (0xD7_0000_0000, 0xD7_0000_1000),
+        0xD7_0000_0000,
+    );
+    let combined = make(
+        Class::WriteCombined,
+        (0xD7_0000_2000, 0xD7_0000_3000),
+        0xD7_0000_2000,
+    );
+    assert_eq!(renew(Class::Streamed, 0xD7_0000_0800, 0xD7_0000_2800), 1);
+    let generation = |at: usize| {
+        overlapping(&finals(), at, at + 1)
+            .first()
+            .map(|last| (last.start, last.end, last.generation))
+    };
+    let (start, stop, renewed) = generation(0xD7_0000_0000).unwrap();
+    assert_eq!((start, stop), (0xD7_0000_0000, 0xD7_0000_1000));
+    assert_ne!(renewed, streamed);
+    assert_eq!(generation(0xD7_0000_2000).unwrap().2, combined);
+    assert_eq!(renew(Class::Streamed, 0xD7_0000_5000, 0xD7_0000_6000), 0);
+    end(0xD7_0000_0000, 0xD7_0000_3000, Ended::Released);
 }
