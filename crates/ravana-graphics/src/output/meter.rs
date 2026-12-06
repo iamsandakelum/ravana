@@ -311,15 +311,18 @@ fn times(intervals: &mut [f64]) -> Times {
 }
 
 /// Speaks `second`: its frame times and frame rate with what its
-/// submissions cost a frame and their preparing in parts, then every other
-/// part's line, and parks the caption of `window` (an address; 0 for
-/// none).
+/// submissions cost a frame and their preparing in parts, handed to
+/// Ravana's panels too while one shows, then every other part's line, and
+/// parks the caption of `window` (an address; 0 for none).
 pub fn speak(second: &Second, window: usize) {
     let mut figures = FIGURES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .map_or_else(Figures::default, |source| source(second.presents));
     super::costs::take().fill(&mut figures, second.presents);
+    if super::overlay::showing() {
+        super::overlay::second(&figures);
+    }
     let (fps, milliseconds) = (second.fps(), second.milliseconds());
     let times = &second.times;
     tracing::info!(

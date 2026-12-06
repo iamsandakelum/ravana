@@ -419,8 +419,8 @@ pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32
 pub struct Targets {
     /// The image the program wrote.
     pub image: u64,
-    /// The picture's depth; the image again after a program the passes
-    /// read no depth for.
+    /// The picture's depth; the view heap's null 2D shader view after a
+    /// program the passes read no depth for.
     pub depth: u64,
     /// The image's width and height.
     pub size: [u32; 2],

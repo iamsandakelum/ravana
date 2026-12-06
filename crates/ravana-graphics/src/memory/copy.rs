@@ -537,6 +537,8 @@ pub struct Copy {
     /// The buffer object it is the copy of, `super::uploaded`, for a copy
     /// of one.
     object: Option<Weak<super::uploaded::Object>>,
+    /// The class of memory it covers, for the census.
+    class: super::census::Class,
 }
 
 /// Puts the runs where `merged` differs from `title`, both of title
@@ -852,7 +854,13 @@ impl Copy {
             fed: false,
             finals: super::finals::Held::new(),
             object: None,
+            class: super::census::of(start, length, window),
         }
+    }
+
+    /// The class of memory it covers, as the census counts it.
+    pub const fn class(&self) -> super::census::Class {
+        self.class
     }
 
     /// The copy of the buffer object `object` of `length` bytes from `start`
@@ -1818,6 +1826,15 @@ impl Copy {
         if from >= to {
             return 0;
         }
+        let taken = self.refresh_between(from, to, checked);
+        super::census::count(self.class, super::census::Work::Refreshes, 1);
+        super::census::count(self.class, super::census::Work::RefreshBytes, taken);
+        taken
+    }
+
+    /// [`Copy::refresh_with`] over `[from, to)`, a range of the copy: the
+    /// gaps between the ranges flights may be writing brought up.
+    fn refresh_between(&self, from: u64, to: u64, checked: bool) -> u64 {
         let mut busy: Vec<(u64, u64)> = self
             .pending
             .lock()

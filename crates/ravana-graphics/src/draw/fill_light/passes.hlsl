@@ -26,7 +26,7 @@
 #define FAR_AWAY 1000.0
 #define CREASE_POINTS 12
 
-#define SIGNATURE "RootConstants(num32BitConstants = 12, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t0))"
+#define SIGNATURE "RootConstants(num32BitConstants = 12, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
 cbuffer Fill : register(b0)
 {

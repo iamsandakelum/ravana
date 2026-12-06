@@ -626,6 +626,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_HDR_INFO` | `1`, or `<darkest>,<brightest>,<brightest full screen>` in nits | the game's own range | The display range the game is given when it asks for HDR; `1` gives 0.01, 1000 and 1000. Frames are still presented in SDR |
 | `RAVANA_HDR_ENABLED` | `1` | off | Tells the game its HDR request succeeded, though frames stay SDR. For tests |
 | `RAVANA_KEEP_AWAKE` | `0` | on | `0` lets Windows sleep the PC and the display while the game runs. They stay awake by default, as a controller alone does not reset Windows' idle timer |
+| `RAVANA_OVERLAY` | `0` | on | `0` turns Ravana's in-game panels off: <kbd>F2</kbd> then shows nothing. Hidden, the panels cost the game nothing either way |
 
 **Frames and pacing**
 
@@ -706,6 +707,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_LAND_THREADS` | 1 to 16 | a quarter of the logical processors, 1 to 4 | How many threads put what shaders wrote into the game's memory, the landing thread among them |
 | `RAVANA_HEAP_FEED` | `1` | off | Once the hooks of the game's statements that a range of its graphics heap is written are all in, the heap is one buffer on the card that every buffer in it shares, filled once and then fed at those statements through a copy queue ahead of each submission; nothing there is brought up, compared or brought back. Off until a lost card seen with it on is understood; unless `1`, its buffers get copies of their own, as the rest of the game's memory |
 | `RAVANA_FINALS` | `0` | on | The game's buffers in its write-combined heap are final from the end of a write of the game's to the next, as its locks and unlocks tell: a copy takes such a buffer once and then neither asks the write log about it nor copies it again until the game locks it for writing, releases it or makes another buffer there. `0` leaves those calls alone and the buffers watched as before |
+| `RAVANA_CLASS_COUNTS` | `0` | on | The copies of the game's memory are counted by the class of memory they cover (its graphics heap, alias pool, the streaming pager's pool, write-combined heap, coherent heaps, windows and the rest), and a line a second gives each class's work a frame: refreshes and their megabytes, ranges asked of the write log and guarded, ranges declared written, megabytes sent to card sides, pieces compared and fetched, snapshot megabytes. `0` counts nothing |
 | `RAVANA_FINALS_INITIAL` | `1` | off | A buffer of the write-combined heap made with initial data is final from its making's return until its next write lock, its release or another making over it. Off until a check or a run shows the game never writes such a buffer outside a lock; unless `1`, it stays watched until the end of its first write |
 | `RAVANA_FINALS_CHECK` | `1` | off | Each final range of title memory is digested at its first take and again, once a frame, as copies pass over it and as a write lock opens over it: one found changed is a write of the game's outside its calls, counted, told and no longer final |
 | `RAVANA_BUFFER_OBJECTS` | `1` | off | Buffers the game writes and the card only reads, in its write-combined heap or memory it reads coherently, are decided as the game makes them and get a copy in the card's memory at their first use, their whole bytes going up on the copy queue then and at each close of a write lock on them, with nothing asked of the write log for them; one read back, written by shaders, by a copy or by Ravana leaves for good and the slots made on its copy are made again. Off until runs show it right |
@@ -1037,6 +1039,30 @@ press <kbd>Shift</kbd> five times. It changes this only for your current
 Windows session, never in your saved settings, so the shortcut is back once
 you sign out or restart.
 
+#### Ravana's own keys
+
+<kbd>F1</kbd>, <kbd>F2</kbd> and <kbd>F3</kbd> open Ravana's panels over the
+game and never reach it; <kbd>F9</kbd> frees the mouse, as above.
+
+| Key | What it does |
+|---|---|
+| <kbd>F2</kbd> | Steps the status panel in the top left corner: a small frame-rate counter, with the rate frame generation shows in brackets while it runs; then the full panel; then hidden again |
+| <kbd>F3</kbd> | Extended figures for finding what holds a frame up (coming) |
+| <kbd>F1</kbd> | The settings menu (coming) |
+
+The full panel shows the frame rate and frame time, a graph of the last
+frames with the long ones in amber, the 1% and 0.1% lows and the longest frame
+of the last minute; the output, the upscaling, frame generation and ray
+tracing that run; how busy the card is, what a frame copies, its draws and any
+left out; the game's memory, the PC's free memory and commit, and the
+processors; the card's memory against its budget, with a bar and a row for
+each part Ravana keeps there; history strips of the frame rate, the
+processors and both memories; and the pipelines ready and the PC itself.
+Colour only marks a figure that means something: amber near a limit, red past
+it. The panels are drawn on a thread of their own at the lowest priority and
+copied over the picture from the card, so showing one costs the game no
+frames.
+
 #### Changing keys
 
 Put a `[controls]` table in `ravana.toml` and list only what you change, by
@@ -1150,8 +1176,8 @@ a check is deleted, never used.
 | Key | Opens |
 |---|---|
 | <kbd>F1</kbd> | The settings menu: display, graphics, ray tracing, performance, controls, audio, saves |
-| <kbd>F2</kbd> | *What limits my frame rate?* It names the bottleneck in plain words and the setting most likely to help |
-| <kbd>F3</kbd> | A live stats panel: frame rate and lows, a frame-time graph, CPU and GPU time, video memory, RAM, streaming |
+| <kbd>F2</kbd> | The status panel, which works today (see [Ravana's own keys](#ravanas-own-keys)) |
+| <kbd>F3</kbd> | Extended figures for finding what holds a frame up: where the frame's preparing goes, the work in flight, texture uploads, streaming |
 
 The menu will work with mouse, keyboard or controller, with search, a one-line
 description on every item, and changes that apply as you make them; the few
@@ -1345,7 +1371,8 @@ the extra lines go to the log file and the panel stays as it is.
 - [ ] One-to-one mouse aim, and every key and prompt checked in play
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
-- [ ] In-game menu (<kbd>F1</kbd>), frame-rate advisor (<kbd>F2</kbd>) and stats (<kbd>F3</kbd>)
+- [ ] In-game status panel (<kbd>F2</kbd>): built, being checked in play
+- [ ] In-game menu (<kbd>F1</kbd>) and extended figures (<kbd>F3</kbd>)
 
 ## Measured on the reference laptop
 

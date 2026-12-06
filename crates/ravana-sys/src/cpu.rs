@@ -1,15 +1,20 @@
-//! Processor name, instruction set extensions, core layout, and where and
-//! how eagerly threads run.
+//! Processor name, instruction set extensions, core layout, where and how
+//! eagerly threads run, and the processor time the process and the PC
+//! spent.
 
 use std::arch::x86_64::__cpuid;
 
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::SystemInformation::{
     CpuSetInformation, GROUP_AFFINITY, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, GetThreadGroupAffinity, GetThreadPriority,
-    SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
-    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetProcessTimes, GetSystemTimes,
+    GetThreadGroupAffinity, GetThreadPriority, SetThreadInformation, SetThreadPriority,
+    SetThreadSelectedCpuSets, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
+    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    ThreadPowerThrottling,
 };
 
 use crate::{SysError, SysResult};
@@ -151,8 +156,7 @@ pub fn core_layout() -> SysResult<CoreLayout> {
 /// # Errors
 ///
 /// Returns an error when Windows cannot report the CPU sets.
-#[cfg(test)]
-fn efficiency_sets() -> SysResult<Vec<u32>> {
+pub fn efficiency_sets() -> SysResult<Vec<u32>> {
     let sets = cpu_sets()?;
     let fastest = sets
         .iter()
@@ -219,6 +223,75 @@ pub fn keep_current_thread_on(sets: &[u32]) -> SysResult<()> {
     unsafe { SetThreadSelectedCpuSets(thread, sets.unwrap_or_default()) }
         .ok()
         .map_err(|source| SysError::new("SetThreadSelectedCpuSets", source))
+}
+
+/// Has Windows run the calling thread for efficiency when `eco` (its
+/// lowest clocks, efficiency cores first where it has them), or as it
+/// chooses otherwise.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses it.
+pub fn set_current_thread_eco(eco: bool) -> SysResult<()> {
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if eco {
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    let size = u32::try_from(size_of::<THREAD_POWER_THROTTLING_STATE>()).unwrap_or(0);
+    let thread = unsafe { GetCurrentThread() };
+    unsafe {
+        SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size,
+        )
+    }
+    .map_err(|source| SysError::new("SetThreadInformation", source))
+}
+
+/// Processor time so far, in units of 100 nanoseconds: this process's,
+/// and the PC's processors' busy and in all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Times {
+    /// This process's time, kernel and user, on all its threads.
+    pub process: u64,
+    /// The PC's processors' busy time: kernel and user less idle.
+    pub busy: u64,
+    /// The PC's processors' time in all: kernel and user.
+    pub total: u64,
+}
+
+/// `time` as one count.
+fn count(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+/// The processor time so far; none when Windows does not give it.
+pub fn times() -> Option<Times> {
+    let mut spent = [FILETIME::default(); 4];
+    let [creation, exit, kernel, user] = &mut spent;
+    let process = unsafe { GetCurrentProcess() };
+    unsafe { GetProcessTimes(process, creation, exit, kernel, user) }.ok()?;
+    let mut system = [FILETIME::default(); 3];
+    let [idle, system_kernel, system_user] = &mut system;
+    let (idle, system_kernel, system_user) = (
+        std::ptr::from_mut(idle),
+        std::ptr::from_mut(system_kernel),
+        std::ptr::from_mut(system_user),
+    );
+    unsafe { GetSystemTimes(Some(idle), Some(system_kernel), Some(system_user)) }.ok()?;
+    let total = count(system[1]).saturating_add(count(system[2]));
+    Some(Times {
+        process: count(spent[2]).saturating_add(count(spent[3])),
+        busy: total.saturating_sub(count(system[0])),
+        total,
+    })
 }
 
 /// How eagerly the scheduler runs a thread.
@@ -373,8 +446,25 @@ fn id_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u32 {
 mod tests {
     use super::{
         Extension, Priority, brand, core_layout, current_thread, efficiency_sets, fast_sets,
-        keep_current_thread_on, set_current_thread_level, set_current_thread_priority,
+        keep_current_thread_on, set_current_thread_eco, set_current_thread_level,
+        set_current_thread_priority, times,
     };
+
+    /// The processor times read, the PC's busy time within its total, and
+    /// none going back after some work of this process's.
+    #[test]
+    fn reads_processor_times() {
+        let before = times().unwrap();
+        assert!(before.busy <= before.total);
+        let started = std::time::Instant::now();
+        let mut spin = 0_u64;
+        while started.elapsed() < std::time::Duration::from_millis(50) {
+            spin = std::hint::black_box(spin.wrapping_add(1));
+        }
+        let after = times().unwrap();
+        assert!(after.process > before.process);
+        assert!(after.total >= before.total && after.busy >= before.busy);
+    }
 
     /// Every machine that builds Ravana has a brand string and the required
     /// extensions (the workspace targets x86-64-v3).
@@ -398,13 +488,15 @@ mod tests {
         assert_eq!(efficiency_sets().unwrap().len(), layout.efficiency);
     }
 
-    /// A thread can be kept on the efficiency cores at a lower priority, and
-    /// let go again.
+    /// A thread can be kept on the efficiency cores at a lower priority and
+    /// run for efficiency, and let go again.
     #[test]
     fn places_threads() {
         std::thread::spawn(|| {
             keep_current_thread_on(&efficiency_sets().unwrap()).unwrap();
             set_current_thread_priority(Priority::BelowNormal).unwrap();
+            set_current_thread_eco(true).unwrap();
+            set_current_thread_eco(false).unwrap();
             set_current_thread_priority(Priority::Normal).unwrap();
             keep_current_thread_on(&[]).unwrap();
         })
