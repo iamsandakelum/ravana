@@ -1,12 +1,15 @@
 //! A view printed once, in the look of the run's live panel: what a
 //! command found or did, under a title, with header rows, blocks of rows
-//! and a footer. On a console wide enough it is framed; on a narrower one
-//! it takes the compact form, unframed; for scripts, logs and `--plain` it
-//! is plain lines. A sheet never cuts its rows' text: it wraps under its
-//! column instead.
+//! and a footer. A block may also be a band of facts in two columns, or
+//! two panes side by side split by a divider, the rules above and below
+//! them meeting it. On a console wide enough it is framed; on a narrower
+//! one it takes the compact form, unframed; for scripts, logs and
+//! `--plain` it is plain lines. A sheet never cuts its rows' text: it wraps
+//! under its column instead.
 
 use crate::panel::{
-    self, BRAND, FIELD, Glyphs, LABEL, Mark, NAME, NAME_TEXT, Palette, Piece, Surface, Tone,
+    self, BRAND, DIVIDER, FIELD, Glyphs, LABEL, Mark, NAME, NAME_TEXT, PLAIN, Palette, Piece,
+    Surface, Tone,
 };
 
 /// The fewest columns a row's text is wrapped to beside its head; on a
@@ -168,6 +171,11 @@ impl Row {
         row_text(self)
     }
 
+    /// The lines the row takes `width` columns wide, as a sheet draws it.
+    pub fn height(&self, width: usize) -> usize {
+        row_lines(self, width, &PLAIN).len()
+    }
+
     /// Its mark; `None` for free pieces and lines.
     pub fn mark(&self) -> Option<Mark> {
         match self {
@@ -177,6 +185,90 @@ impl Row {
             Self::Text(_) | Self::Line(_) => None,
         }
     }
+}
+
+/// A fact of a band: a label quietly in its column, and a value that
+/// wraps under itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fact {
+    /// Its label, ten columns at most; empty for a value that goes on
+    /// from the fact above it.
+    pub label: String,
+    /// Its value.
+    pub value: Vec<Piece>,
+}
+
+impl Fact {
+    /// The fact `label` with `value`.
+    pub fn new(label: &str, value: Vec<Piece>) -> Self {
+        Self {
+            label: label.to_owned(),
+            value,
+        }
+    }
+
+    /// Whether it says nothing at all.
+    pub fn is_empty(&self) -> bool {
+        self.label.is_empty() && panel::pieces_width(&self.value) == 0
+    }
+
+    /// The lines it takes `width` columns wide.
+    pub fn height(&self, width: usize) -> usize {
+        fact_lines(self, width, &PLAIN).len()
+    }
+}
+
+/// What a block of a sheet holds.
+#[derive(Debug, Clone, PartialEq)]
+enum Holds {
+    /// Rows across the frame.
+    Rows(Vec<Row>),
+    /// Facts in two columns, the right one starting where the divider of
+    /// panes `split` columns in would.
+    Pairs {
+        /// The facts, left and right, a pair to a line or more.
+        pairs: Vec<(Fact, Fact)>,
+        /// The left column's width.
+        split: usize,
+    },
+    /// Two panes side by side, drawn to one height.
+    Panes {
+        /// The left pane's blocks, a rule across that pane between each two.
+        left: Vec<Vec<Row>>,
+        /// The right pane's rows.
+        right: Vec<Row>,
+        /// The left pane's width.
+        split: usize,
+    },
+}
+
+impl Holds {
+    /// Its rows, the left pane's then the right's for panes, none for
+    /// facts.
+    fn rows(&self) -> Vec<&Row> {
+        match self {
+            Self::Rows(rows) => rows.iter().collect(),
+            Self::Pairs { .. } => Vec::new(),
+            Self::Panes { left, right, .. } => left.iter().flatten().chain(right).collect(),
+        }
+    }
+
+    /// The width of the left pane of panes; `None` for any other block.
+    const fn split(&self) -> Option<usize> {
+        match self {
+            Self::Panes { split, .. } => Some(*split),
+            Self::Rows(_) | Self::Pairs { .. } => None,
+        }
+    }
+}
+
+/// A block of a sheet.
+#[derive(Debug, Clone, PartialEq)]
+struct Block {
+    /// What it holds.
+    holds: Holds,
+    /// Whether it goes on in the section above it, without a rule between.
+    joined: bool,
 }
 
 /// A view printed once: a title, header rows, blocks of rows and a
@@ -189,8 +281,9 @@ pub struct Sheet {
     context: String,
     /// The header's rows: each label and its value.
     header: Vec<(String, Vec<Piece>)>,
-    /// The blocks of rows, a rule between each two.
-    blocks: Vec<Vec<Row>>,
+    /// The blocks, a rule between each two unless one joins the section
+    /// above it.
+    blocks: Vec<Block>,
     /// The footer: what the view holds or how long it took, then a hint.
     footer: Option<(Vec<Piece>, String)>,
     /// Whether its frame leaves out the credits, as on a console too low
@@ -225,9 +318,51 @@ impl Sheet {
     #[must_use]
     pub fn block(mut self, rows: Vec<Row>) -> Self {
         if !rows.is_empty() {
-            self.blocks.push(rows);
+            self.push(Holds::Rows(rows));
         }
         self
+    }
+
+    /// The sheet with a band of `pairs` of facts in two columns, the left
+    /// one `split` columns wide and the right one lined up with the right
+    /// pane of panes split there; an empty band is left out.
+    #[must_use]
+    pub fn pairs(mut self, pairs: Vec<(Fact, Fact)>, split: usize) -> Self {
+        if !pairs.is_empty() {
+            self.push(Holds::Pairs { pairs, split });
+        }
+        self
+    }
+
+    /// The sheet with two panes side by side: the left one `split`
+    /// columns wide, its blocks with a rule across it between each two,
+    /// and the right one with `right`, both drawn to the height of the
+    /// taller, the rules above and below meeting the divider.
+    #[must_use]
+    pub fn panes(mut self, left: Vec<Vec<Row>>, right: Vec<Row>, split: usize) -> Self {
+        let left: Vec<Vec<Row>> = left.into_iter().filter(|rows| !rows.is_empty()).collect();
+        if !left.is_empty() || !right.is_empty() {
+            self.push(Holds::Panes { left, right, split });
+        }
+        self
+    }
+
+    /// The sheet with its last block going on in the section above it,
+    /// the title's for the first, without a rule between.
+    #[must_use]
+    pub fn joined(mut self) -> Self {
+        if let Some(block) = self.blocks.last_mut() {
+            block.joined = true;
+        }
+        self
+    }
+
+    /// Adds a block holding `holds`, after a rule.
+    fn push(&mut self, holds: Holds) {
+        self.blocks.push(Block {
+            holds,
+            joined: false,
+        });
     }
 
     /// The sheet with a footer: `left`, then `hint` quietly on the right.
@@ -249,7 +384,7 @@ impl Sheet {
     pub fn worst(&self) -> Mark {
         self.blocks
             .iter()
-            .flatten()
+            .flat_map(|block| block.holds.rows())
             .filter_map(Row::mark)
             .max()
             .unwrap_or(Mark::Waiting)
@@ -272,33 +407,60 @@ impl Sheet {
     pub fn framed(&self, columns: usize, palette: &Palette) -> Vec<String> {
         let width = panel::frame_width(columns).unwrap_or(panel::NARROWEST);
         let inner = width - 4;
-        let mut sections = vec![vec![panel::title_row(
-            &[self.words()],
-            &self.context,
-            inner,
-            palette,
-        )]];
+        let edged = |lines: Vec<String>| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| panel::edge(line, palette))
+                .collect()
+        };
+        let mut lines = vec![
+            panel::top(width, palette),
+            panel::edge(
+                &panel::title_row(&[self.words()], &self.context, inner, palette),
+                palette,
+            ),
+        ];
         if !self.header.is_empty() {
-            sections.push(self.header_lines(inner, palette));
+            lines.push(panel::rule(width, palette));
+            lines.extend(edged(self.header_lines(inner, palette)));
         }
+        let mut above = None;
         for block in &self.blocks {
-            sections.push(block_lines(block, inner, palette));
+            let below = block.holds.split().map(|split| divider(split, inner));
+            if !block.joined {
+                lines.push(rule_between(width, above, below, palette));
+            }
+            lines.extend(match &block.holds {
+                Holds::Rows(rows) => edged(block_lines(rows, inner, palette)),
+                Holds::Pairs { pairs, split } => {
+                    edged(pairs_lines(pairs, divider(*split, inner), inner, palette))
+                }
+                Holds::Panes { left, right, split } => {
+                    panes_lines(left, right, divider(*split, inner), inner, palette)
+                }
+            });
+            above = below;
         }
         if let Some((left, hint)) = &self.footer {
-            sections.push(footer_lines(left, hint, inner, palette));
+            lines.push(rule_between(width, above, None, palette));
+            lines.extend(edged(footer_lines(left, hint, inner, palette)));
+            above = None;
         }
-        let mut lines = vec![panel::top(width, palette)];
-        for (index, section) in sections.iter().enumerate() {
-            if index > 0 {
-                lines.push(panel::rule(width, palette));
-            }
-            lines.extend(section.iter().map(|line| panel::edge(line, palette)));
-        }
-        if self.no_credits {
-            lines.push(panel::base(width, palette));
+        let mut ending = if self.no_credits {
+            vec![panel::base(width, palette)]
         } else {
-            lines.extend(panel::bottom(width, palette));
+            panel::bottom(width, palette)
+        };
+        if let Some(split) = above {
+            let joint = (split + 3, '┴');
+            let last = ending.len() - 1;
+            if last > 0 {
+                ending[0] = panel::split_rule(width, &[joint], palette);
+            } else {
+                ending[last] = base_under(width, joint, palette);
+            }
         }
+        lines.extend(ending);
         lines
     }
 
@@ -315,12 +477,35 @@ impl Sheet {
         ];
         follow(&mut title, &self.context, width);
         let mut lines = vec![trimmed(&panel::fit(&title, width, palette))];
-        let mut blocks = Vec::new();
+        let mut blocks: Vec<Vec<String>> = Vec::new();
         if !self.header.is_empty() {
             blocks.push(self.header_lines(width, palette));
         }
         for block in &self.blocks {
-            blocks.push(block_lines(block, width, palette));
+            let mut drawn: Vec<Vec<String>> = match &block.holds {
+                Holds::Rows(rows) => vec![block_lines(rows, width, palette)],
+                Holds::Pairs { pairs, .. } => vec![
+                    pairs
+                        .iter()
+                        .flat_map(|(first, second)| [first, second])
+                        .filter(|fact| !fact.is_empty())
+                        .flat_map(|fact| fact_lines(fact, width, palette))
+                        .collect(),
+                ],
+                Holds::Panes { left, right, .. } => left
+                    .iter()
+                    .chain(std::iter::once(right))
+                    .map(|rows| block_lines(rows, width, palette))
+                    .collect(),
+            };
+            drawn.retain(|lines| !lines.is_empty());
+            let mut drawn = drawn.into_iter();
+            match (block.joined, blocks.last_mut(), drawn.next()) {
+                (true, Some(last), Some(first)) => last.extend(first),
+                (_, _, Some(first)) => blocks.push(first),
+                (_, _, None) => {}
+            }
+            blocks.extend(drawn);
         }
         for (index, block) in blocks.iter().enumerate() {
             if index > 0 {
@@ -363,7 +548,23 @@ impl Sheet {
             );
         }
         for block in &self.blocks {
-            sections.push(block.iter().flat_map(row_text).collect());
+            match &block.holds {
+                Holds::Rows(rows) => sections.push(rows.iter().flat_map(row_text).collect()),
+                Holds::Pairs { pairs, .. } => sections.push(
+                    pairs
+                        .iter()
+                        .flat_map(|(first, second)| [first, second])
+                        .filter(|fact| !fact.is_empty())
+                        .map(|fact| trimmed(&format!("{:<LABEL$}{}", fact.label, text_of(&fact.value))))
+                        .collect(),
+                ),
+                Holds::Panes { left, right, .. } => sections.extend(
+                    left.iter()
+                        .chain(std::iter::once(right))
+                        .filter(|rows| !rows.is_empty())
+                        .map(|rows| rows.iter().flat_map(row_text).collect()),
+                ),
+            }
         }
         if let Some((left, hint)) = &self.footer {
             let mut footer = text_of(left);
