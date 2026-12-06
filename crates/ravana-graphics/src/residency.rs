@@ -118,10 +118,13 @@ pub enum Maker {
     Heap,
     /// A buffer host structures lie in.
     Structure,
+    /// A window on title memory, in the PC's memory or the card's mapped
+    /// memory.
+    Window,
 }
 
 /// The makers.
-const MAKERS: usize = 7;
+const MAKERS: usize = 8;
 
 /// The makers' names in the line a second, in [`Maker`]'s order.
 const MAKER_NAMES: [&str; MAKERS] = [
@@ -132,6 +135,7 @@ const MAKER_NAMES: [&str; MAKERS] = [
     "block",
     "heap",
     "structure",
+    "window",
 ];
 
 /// Memory made resident by maker since the run began.
