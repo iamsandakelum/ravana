@@ -389,7 +389,9 @@ impl Host {
     }
 
     /// Makes the device on `adapter`, or on the default adapter when there
-    /// is none or it makes no device.
+    /// is none or it makes no device, asking it for NVIDIA Aftermath's
+    /// features before anything is made on it when the card driver's dumps
+    /// are on.
     ///
     /// # Errors
     ///
@@ -412,6 +414,7 @@ impl Host {
             Some(device) => device,
             None => device_on(None)?,
         };
+        crate::aftermath::initialize(&device);
         crate::removal::tell_kept(&device);
         let adapter = adapter_of(&device);
         let description = adapter

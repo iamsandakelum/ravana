@@ -76,6 +76,23 @@ const AGILITY_RUNTIME: &str = "D3D12Core.dll";
 /// SHA-256 of `D3D12Core.dll` from that package.
 const AGILITY_CORE: &str = "8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D";
 
+/// The Nsight Aftermath SDK release whose library `ravana get aftermath`
+/// fetches.
+const AFTERMATH_RELEASE: &str = "2026.3.0";
+
+/// That release's Windows archive.
+const AFTERMATH_ARCHIVE: &str = "NVIDIA_Nsight_Aftermath_SDK_2026.3.0.26197-windows_x64.zip";
+
+/// SHA-256 of that archive.
+const AFTERMATH_PACKAGE: &str = "E38136A60110199559B7365D3EA4EC0CB5588DC2B0F593877D864E0299659A3F";
+
+/// NVIDIA's library `RAVANA_AFTERMATH` loads, from the archive's
+/// `lib\x64`.
+pub(crate) const AFTERMATH_LIBRARY: &str = "GFSDK_Aftermath_Lib.x64.dll";
+
+/// SHA-256 of that library.
+const AFTERMATH_CORE: &str = "E119D214ECBC8ABBBE9F3DC4990A77B999E4FD268071E0A1145C25E487CC0DD7";
+
 /// What the BCPack tables are, on the right of their sheet's title.
 const TABLES: &str = "BCPack decoder tables";
 
@@ -288,17 +305,17 @@ pub(crate) fn run(
         file.is_none() || what == Download::Bcpack,
         "only bcpack is imported from a file"
     );
-    let extra = match what {
+    let (source, work) = match what {
         Download::Bcpack => return bcpack(config, file, plain, alone),
-        Download::Dlss => Extra::Dlss,
-        Download::Fsr => Extra::Fsr,
-        Download::D3d12 => Extra::D3d12,
+        Download::Dlss => (Extra::Dlss.source(), Extra::Dlss.work()),
+        Download::Fsr => (Extra::Fsr.source(), Extra::Fsr.work()),
+        Download::D3d12 => (Extra::D3d12.source(), Extra::D3d12.work()),
+        Download::Aftermath => (aftermath_source(), aftermath as Fetch),
     };
-    let source = extra.source();
     let target = folder(config, &source.folder)?;
     let surface = terminal::live(plain);
     let mut panel = Panel::start(&source, &target, surface, alone);
-    let outcome = extra.work()(&mut panel, &target);
+    let outcome = work(&mut panel, &target);
     let lines = panel.end(outcome)?;
     terminal::result(&lines, &surface, plain)?;
     Ok(())
@@ -915,27 +932,115 @@ fn agility(panel: &mut Panel, target: &Path) -> Result<()> {
         bail!("the package is not the one Ravana knows");
     }
     panel.show(0, checked(&name, size, Check::Hashed));
-    let (offset, span) = zip::directory_span(&package[package.len().saturating_sub(65_536)..])
-        .or_else(|_| zip::directory_span(&package))?;
-    let start = usize::try_from(offset)?;
-    let directory = package
-        .get(start..start + usize::try_from(span)?)
-        .context("the package directory is cut short")?;
-    let entries = zip::entries(directory)?;
-    let take = |name: &str| -> Result<Vec<u8>> {
-        let entry = entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .with_context(|| format!("the package holds no {name}"))?;
-        let header = usize::try_from(entry.header)?;
-        zip::unpack(entry, package.get(header..).context("a damaged package")?)
-    };
-    let core = take(&format!("build/native/bin/x64/{AGILITY_RUNTIME}"))?;
+    let entries = listing(&package)?;
+    let core = take(
+        &package,
+        &entries,
+        &format!("build/native/bin/x64/{AGILITY_RUNTIME}"),
+    )?;
     panel.keep(1, &target.join(AGILITY_RUNTIME), &core, Some(AGILITY_CORE))?;
-    if let Ok(licence) = take("LICENSE.txt") {
+    if let Ok(licence) = take(&package, &entries, "LICENSE.txt") {
         panel.save(&target.join("microsoft-d3d12-license.txt"), &licence)?;
     }
     Ok(())
+}
+
+/// NVIDIA's Nsight Aftermath library, as its panel words it.
+fn aftermath_source() -> Source {
+    Source {
+        words: "get aftermath",
+        context: format!("NVIDIA Nsight Aftermath {AFTERMATH_RELEASE}"),
+        from: vec![
+            plain("NVIDIA's developer site"),
+            dot(),
+            plain(format!("Nsight Aftermath SDK {AFTERMATH_RELEASE}")),
+        ],
+        checks: "known SHA-256 hashes and NVIDIA's signature",
+        needed: Some("only for the card driver's crash dumps, RAVANA_AFTERMATH, on an NVIDIA card"),
+        folder: format!("nvidia-aftermath-{AFTERMATH_RELEASE}"),
+        files: vec![
+            String::from(AFTERMATH_ARCHIVE),
+            String::from(AFTERMATH_LIBRARY),
+        ],
+        maker: NVIDIA,
+        licence: "NVIDIA's licence is saved beside it",
+    }
+}
+
+/// NVIDIA's Nsight Aftermath library, for the card driver's crash dumps
+/// `RAVANA_AFTERMATH` asks for: the SDK's Windows archive fetched from
+/// NVIDIA, which serves it without a login, and checked, and its library
+/// and licence kept in `target`, counted on `panel`.
+///
+/// # Errors
+///
+/// Returns an error when the archive or the library fails its checks.
+fn aftermath(panel: &mut Panel, target: &Path) -> Result<()> {
+    let url = format!(
+        "https://developer.nvidia.com/downloads/assets/tools/secure/nsight-aftermath-sdk/{}/windows_x64/{AFTERMATH_ARCHIVE}",
+        AFTERMATH_RELEASE.replace('.', "_")
+    );
+    let response = panel.fetch(&url, None, Some((0, AFTERMATH_ARCHIVE, None)))?;
+    if response.status != 200 {
+        panel.show(
+            0,
+            answered(AFTERMATH_ARCHIVE, "NVIDIA's site", response.status),
+        );
+        bail!("NVIDIA's site answered {}", response.status);
+    }
+    let package = response.body;
+    let size = u64::try_from(package.len())?;
+    if sha256(&package) != AFTERMATH_PACKAGE {
+        panel.show(
+            0,
+            refused(AFTERMATH_ARCHIVE, size, "not the archive Ravana knows"),
+        );
+        bail!("the archive is not the one Ravana knows");
+    }
+    panel.show(0, checked(AFTERMATH_ARCHIVE, size, Check::Hashed));
+    let entries = listing(&package)?;
+    let library = take(&package, &entries, &format!("lib/x64/{AFTERMATH_LIBRARY}"))?;
+    panel.keep(
+        1,
+        &target.join(AFTERMATH_LIBRARY),
+        &library,
+        Some(AFTERMATH_CORE),
+    )?;
+    if let Ok(licence) = take(&package, &entries, "LICENSE") {
+        panel.save(&target.join("nvidia-aftermath-license.txt"), &licence)?;
+    }
+    Ok(())
+}
+
+/// The entries of the archive `package`, held whole.
+///
+/// # Errors
+///
+/// Returns an error when its directory cannot be found or read.
+fn listing(package: &[u8]) -> Result<Vec<zip::Entry>> {
+    let (offset, span) = zip::directory_span(&package[package.len().saturating_sub(65_536)..])
+        .or_else(|_| zip::directory_span(package))?;
+    let start = usize::try_from(offset)?;
+    let directory = package
+        .get(start..start + usize::try_from(span)?)
+        .context("the archive's directory is cut short")?;
+    zip::entries(directory)
+}
+
+/// The file `name` of the archive `package`, held whole, among its
+/// `entries`, unpacked.
+///
+/// # Errors
+///
+/// Returns an error when the archive holds no such file or it cannot be
+/// unpacked.
+fn take(package: &[u8], entries: &[zip::Entry], name: &str) -> Result<Vec<u8>> {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name == name)
+        .with_context(|| format!("the archive holds no {name}"))?;
+    let header = usize::try_from(entry.header)?;
+    zip::unpack(entry, package.get(header..).context("a damaged archive")?)
 }
 
 /// Imports Microsoft's BCPack decoder tables from `file` into the data
@@ -1121,9 +1226,10 @@ pub(crate) mod tests {
     use ravana_formats::bcpack::TABLES_BYTES;
 
     use super::{
-        AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source, agility_source, answered, busy, checked,
-        extras, fidelityfx_source, finished, footer, header, imported, kept, kept_words, missing,
-        refusal, refused, sha256, stalled, stopped, streamline_source, waiting,
+        AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source, aftermath_source, agility_source,
+        answered, busy, checked, extras, fidelityfx_source, finished, footer, header, imported,
+        kept, kept_words, missing, refusal, refused, sha256, stalled, stopped, streamline_source,
+        waiting,
     };
     use crate::guard::WIDEST;
 
@@ -1281,6 +1387,27 @@ pub(crate) mod tests {
 │ √ D3D12Core.dll                                4.9 MiB · signed by Microsoft │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 1 file kept · 1.2 s                   Microsoft's licence is saved beside it │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
+
+    /// The frame `ravana get aftermath` leaves, as the mockup draws it.
+    const AFTERMATH: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
+│ RAVANA 1.0.0 · get aftermath                NVIDIA Nsight Aftermath 2026.3.0 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ from      NVIDIA's developer site · Nsight Aftermath SDK 2026.3.0            │
+│ into      %LOCALAPPDATA%\Ravana\data\redist\nvidia-aftermath-2026.3.0        │
+│ checks    known SHA-256 hashes and NVIDIA's signature                        │
+│ needed    only for the card driver's crash dumps, RAVANA_AFTERMATH, on an    │
+│           NVIDIA card                                                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ download    ══════════════════════ 4.8 MiB in 2.6 s                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ NVIDIA_Nsight_Aftermath_SDK_2026.3.0.26197-windows_x64.zip                 │
+│                                                      4.8 MiB · known SHA-256 │
+│ √ GFSDK_Aftermath_Lib.x64.dll                     8.8 MiB · signed by NVIDIA │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 1 file kept · 2.6 s                      NVIDIA's licence is saved beside it │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 └──────────────────────────────────────────────────────────────────────────────┘";
@@ -1536,9 +1663,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The frames dlss, fsr and d3d12 leave are drawn as their mockups
-    /// have them, every line as wide as the frame at every width; the
-    /// README's dlss sample waits for one real download's sizes.
+    /// The frames dlss, fsr, d3d12 and aftermath leave are drawn as their
+    /// mockups have them, every line as wide as the frame at every width;
+    /// the README's dlss sample waits for one real download's sizes.
     #[test]
     fn draws_downloads() {
         let into = |name: &str| format!(r"%LOCALAPPDATA%\Ravana\data\redist\{name}");
@@ -1592,6 +1719,18 @@ pub(crate) mod tests {
             d3d12.lines()[0],
             "RAVANA 1.0.0 · get d3d12 · Direct3D 12 Agility 1.614.1"
         );
+        let crash_dumps = aftermath_source();
+        let aftermath = frame(
+            &crash_dumps,
+            &into(&crash_dumps.folder),
+            "4.8 MiB in 2.6 s",
+            vec![
+                checked(&crash_dumps.files[0], mib(48), Check::Hashed),
+                checked(&crash_dumps.files[1], mib(88), Check::Signed(NVIDIA)),
+            ],
+            footer(1, 0, Duration::from_millis(2_600)),
+        );
+        assert_eq!(square(&aftermath), AFTERMATH);
     }
 
     /// The BCPack tables imported and a file refused, for the guard over

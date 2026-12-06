@@ -95,6 +95,11 @@ pub fn sent_text(sent: u64, (lists, before): (u64, Option<f64>), landed: u64) ->
     )
 }
 
+/// Whether a loss of the card was found and its report begun.
+pub fn loss_told() -> bool {
+    LOSS_TOLD.load(Ordering::Acquire)
+}
+
 /// Installs what ends the run when the card fails; only the first
 /// counts. False when one was installed already.
 pub fn on_failure(hook: fn(&str) -> !) -> bool {
@@ -135,7 +140,9 @@ pub fn actions(now: Instant) -> Vec<String> {
 /// Windows says of it when the device was removed, and the first time a
 /// removal is told, what the removal records say, what was sent and
 /// landed, and the action log; with the debug layer's first error when it
-/// is on; then the failure hook, or an abort without one.
+/// is on; then the failure hook, or an abort without one. After a removal
+/// no thread ends the run before the card driver's dump is written, when
+/// NVIDIA Aftermath's dumps are on, [`crate::aftermath::settle`].
 pub fn fail(what: &str) -> ! {
     let mut text = what.to_owned();
     if let Some(reason) = crate::host::removed_reason() {
@@ -158,6 +165,7 @@ pub fn fail(what: &str) -> ! {
                 text.push_str(&line);
             }
         }
+        crate::aftermath::settle();
     }
     if let Some(first) =
         crate::host::made().and_then(|host| crate::removal::layer_messages(host.device()))
