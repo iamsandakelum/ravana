@@ -45,7 +45,7 @@ fn names_each_rung_apart() {
 }
 
 /// The programs widened first for their console wave being their unit of
-/// work are ten digests apart, none of them a scene kernel.
+/// work are thirteen digests apart, none of them a scene kernel.
 #[test]
 fn whole_wave_programs_are_apart_from_the_scene_kernels() {
     let mut digests = WHOLE_WAVE.to_vec();
