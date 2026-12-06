@@ -1,4 +1,6 @@
-//! The one fault handler, first in the process's chain. It sends faults in
+//! The one fault handler, first in the process's chain. It lands a run of
+//! the game's memory held back from it at the run's first touch, read or
+//! write, [`crate::held`], sends faults in
 //! Ravana's fault-tolerant routines to their failure exits, the alarm of a
 //! guard page they touch among them, with the guard put back, lets the
 //! platform make views kept in its books real, opens guarded blocks the
@@ -89,6 +91,9 @@ fn handle(fault: &mut Fault<'_>) -> Verdict {
     let Some(address) = fault.address() else {
         return fail_or_pass(fault, ours);
     };
+    if fault.is_access_violation() && crate::held::take_fault(address, ours) {
+        return Verdict::Resume;
+    }
     if fault.is_access_violation() && hooks::take_fault(address, fault.instruction()) {
         return Verdict::Resume;
     }

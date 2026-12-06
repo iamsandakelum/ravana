@@ -13,6 +13,7 @@ pub mod decode;
 pub mod fault;
 pub mod guards;
 pub mod hash;
+pub mod held;
 pub mod hooks;
 pub mod kernel;
 mod log;
