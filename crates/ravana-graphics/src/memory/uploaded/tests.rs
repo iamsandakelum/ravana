@@ -141,6 +141,30 @@ fn the_class_is_decided_as_buffers_are_made() {
     assert!(holding(gone.memory, 16).is_none());
 }
 
+/// A making of one class over another's buffer lets that one go: a take
+/// over an object leaves only the take, and an object made again over the
+/// take leaves only the object, so no stale copy of either stands in front
+/// of the other's.
+#[test]
+fn makings_over_another_class_let_it_go() {
+    TESTED.store(true, Ordering::Relaxed);
+    crate::memory::taken::TESTED.set(true);
+    let base = 0x7D_4000_0000_usize;
+    ravana_watch::notices::reserved(base, 1 << 20, COMBINED);
+    let at = u64::try_from(base).unwrap();
+    let first = buffer(base, 0x1000);
+    assert!(make(asked(8, false, false), first, true));
+    assert!(holding(base, 16).is_some());
+    assert!(make(asked(0x80, false, false), first, true));
+    assert!(holding(base, 16).is_none());
+    assert!(crate::memory::taken::meets(at, 16));
+    assert!(make(asked(8, false, false), first, true));
+    assert!(holding(base, 16).is_some());
+    assert!(!crate::memory::taken::meets(at, 16));
+    released(base);
+    crate::memory::taken::TESTED.set(false);
+}
+
 /// On the card: an object's copy is made at its first use, the whole
 /// object queued before the copy is handed out and sent up ahead of the
 /// next lists, and sent up again whole at the close of a write lock, a
@@ -232,9 +256,14 @@ fn read_back(
 /// swept again; unchanged they count nothing, changed with no lock or
 /// upload between they count once as a write outside the locks and are
 /// known from then on, and a write under an open lock is not judged, its
-/// close before the first use digesting the bytes again.
+/// close before the first use digesting the bytes again. It takes the
+/// card's turn: a sweep digests every object of the class, and the card
+/// tests' objects in mapped memory must not be swept under its count.
 #[test]
 fn the_sweep_finds_writes_with_no_event() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     TESTED.store(true, Ordering::Relaxed);
     CHECK_TESTED.store(true, Ordering::Relaxed);
     let size = 64 << 10;

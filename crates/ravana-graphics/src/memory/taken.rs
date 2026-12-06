@@ -287,6 +287,24 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
     true
 }
 
+/// Lets go of the takes sharing a byte with `[start, start + length)`, a
+/// making of another class over their memory: their copies let go, which
+/// lists keep, counted as stale.
+pub fn let_go_over(start: usize, length: usize) {
+    if length == 0 || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut map = taken_mut();
+    let over: Vec<usize> = meeting(&map, (start, start + length))
+        .map(|known| known.start)
+        .collect();
+    for gone in &over {
+        map.remove(gone);
+    }
+    drop(map);
+    tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
+}
+
 /// Takes the take at `memory` out, its copy let go, which lists keep;
 /// whether one was there.
 fn take_out(memory: usize) -> bool {
