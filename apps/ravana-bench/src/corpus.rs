@@ -12,7 +12,9 @@
 //! read as the PC program will declare them, and gets the front end's
 //! verdict, its errors in the order the translation reports them; where
 //! the front end takes it, it is lowered and validated, and its size
-//! counted.
+//! counted. With `--exact <folder>` the programs the exact forms work
+//! follows are listed there too, the pipeline pack's mesh and pixel
+//! pairs read first.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -23,6 +25,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use crate::exact::{self, Wanted};
 use crate::lowering::{self, Lowered};
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
@@ -397,23 +400,27 @@ impl Held {
 }
 
 /// Reads the corpus of the game in `game_dir` and prints its totals, the
-/// reference's cache in `reference` among them when one is named.
+/// reference's cache in `reference` among them when one is named; with
+/// `exact`, lists the programs the exact forms work follows in that
+/// folder and prints their counts after.
 ///
 /// # Errors
 ///
-/// Returns an error when the archive cannot be read.
-pub(crate) fn run(game_dir: &Path, reference: Option<&Path>) -> Result<()> {
+/// Returns an error when the archive cannot be read, or the listing
+/// written.
+pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path>) -> Result<()> {
     let began = Instant::now();
     let path = game_dir.join(ARCHIVE);
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let records: Vec<Record<'_>> = archive::records(&data).collect();
+    let wanted = exact.map(|_| Wanted::of(&data));
     let next = AtomicUsize::new(0);
     let seen = Mutex::new(HashSet::new());
     let workers = std::thread::available_parallelism().map_or(4, usize::from);
     let mut tally = Tally::default();
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
-            .map(|_| scope.spawn(|| work(&records, &next, &seen)))
+            .map(|_| scope.spawn(|| work(&records, (&next, &seen), wanted.as_ref())))
             .collect();
         for handle in handles {
             if let Ok(found) = handle.join() {
@@ -422,16 +429,17 @@ pub(crate) fn run(game_dir: &Path, reference: Option<&Path>) -> Result<()> {
         }
     });
     let builder = builder(game_dir);
-    print!(
-        "{}",
-        report(
-            &tally,
-            &builder,
-            records.len(),
-            began.elapsed().as_secs_f64(),
-            reference
-        )
+    let mut out = report(
+        &tally,
+        &builder,
+        records.len(),
+        began.elapsed().as_secs_f64(),
+        reference,
     );
+    if let (Some(folder), Some(wanted)) = (exact, &wanted) {
+        exact::report(&mut out, folder, &tally.lowered.exact, wanted)?;
+    }
+    print!("{out}");
     Ok(())
 }
 
@@ -450,15 +458,26 @@ fn builder(game_dir: &Path) -> Tally {
     }) {
         tally.containers += 1;
         if let Some(container) = library.get(start..) {
-            examine(container, &format!("{BUILDER} at {start:#x}"), &mut tally);
+            examine(
+                container,
+                &format!("{BUILDER} at {start:#x}"),
+                &mut tally,
+                None,
+            );
         }
         from = start + 4;
     }
     tally
 }
 
-/// Unpacks and decodes the records `next` hands out until none are left.
-fn work(records: &[Record<'_>], next: &AtomicUsize, seen: &Mutex<HashSet<[u8; 32]>>) -> Tally {
+/// Unpacks and decodes the records `next` hands out until none are left,
+/// `seen` holding the containers met; `wanted` gives the pack's pairs
+/// where the exact forms work is followed.
+fn work(
+    records: &[Record<'_>],
+    (next, seen): (&AtomicUsize, &Mutex<HashSet<[u8; 32]>>),
+    wanted: Option<&Wanted>,
+) -> Tally {
     let mut tally = Tally::default();
     while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
         let name = record.name.map_or_else(
@@ -482,14 +501,15 @@ fn work(records: &[Record<'_>], next: &AtomicUsize, seen: &Mutex<HashSet<[u8; 32
             continue;
         }
         tally.containers += 1;
-        examine(&container, &name, &mut tally);
+        examine(&container, &name, &mut tally, wanted);
     }
     tally
 }
 
 /// Finds and decodes the native programs of one container, and judges the
-/// one it is translated from.
-fn examine(data: &[u8], name: &str, tally: &mut Tally) {
+/// one it is translated from; `wanted` gives the pack's pairs where the
+/// exact forms work is followed.
+fn examine(data: &[u8], name: &str, tally: &mut Tally, wanted: Option<&Wanted>) {
     let container = match Container::parse(data) {
         Ok(container) => container,
         Err(error) => return tally.fail(name, &error),
@@ -570,7 +590,7 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
                 let verdict = build(program, lanes, tally);
                 if judged == Some(index) {
                     if verdict.is_ok() {
-                        tally.lowered.lower(data, program, name);
+                        tally.lowered.lower(data, program, name, wanted);
                     }
                     tally.judge(verdict);
                 }

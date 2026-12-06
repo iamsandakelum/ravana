@@ -14,7 +14,7 @@ mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
-pub use levels::MipLevels;
+pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
 pub use structures::StructureMemory;
@@ -459,7 +459,9 @@ mod tests {
     }
 
     /// The mip streaming's functions lie in the code with starts a jump fits
-    /// in, its globals in the data, and its check names a differing function.
+    /// in, the address getter and the functions the card levels call too,
+    /// its globals in the data, and its check names a differing function,
+    /// the address getter among them.
     #[test]
     fn the_mip_streaming_entries_lie_where_they_belong() {
         let levels = &HOOKS_1_0_2_1.mip_levels;
@@ -472,8 +474,32 @@ mod tests {
                 .iter()
                 .all(|&at| at >= DATA_START)
         );
+        assert!(levels.address.offset < CODE_END);
+        assert!(levels.called().iter().all(|&at| at < CODE_END));
+        let g = &levels.globals;
+        assert!(
+            [
+                g.classes,
+                g.slots,
+                g.jobs_pending,
+                g.jobs_reading,
+                g.jobs_reading_tail,
+                g.tracked,
+                g.files,
+                g.readback,
+                g.thread_index
+            ]
+            .iter()
+            .all(|&at| at >= DATA_START)
+        );
+        assert_eq!((g.classes, g.slots), (levels.classes, levels.slots));
         let base = 0x1_4000_0000;
         assert_eq!(levels.verify(base, |_, _| true), None);
+        let address = base + levels.address.offset;
+        assert_eq!(
+            levels.verify(base, |at, _| at != address),
+            Some(levels.address.offset)
+        );
         let swap = base + levels.swap_in.offset;
         assert_eq!(
             levels.verify(base, |address, _| address != swap),
