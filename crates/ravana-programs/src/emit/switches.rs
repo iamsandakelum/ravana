@@ -132,14 +132,14 @@ impl LoopLimit {
 /// `RAVANA_SHADER_OPT` the optimisation, with wide loads where
 /// `RAVANA_WIDE_LOADS` is `1` and constant rows where `RAVANA_CONSTANT_ROWS`
 /// is; `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
-/// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D`, `RAVANA_FIRSTLANE_OWN`
-/// and `RAVANA_FIRSTLANE_ALIKE` on at `1`; `RAVANA_EARLY_DEPTH` on unless
-/// `0`; `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced unless
-/// `RAVANA_LDS_LOOP_ATOMICS` is `0`; group ids taken from folded
-/// dispatches unless `RAVANA_INDIRECT_FOLD` is `0`; LDS a group's first
-/// thread sets up stored by it wherever its lane is unless
-/// `RAVANA_LDS_FIRST_THREAD` is `0`. The loop limit keeps its default, as
-/// only a diagnostics build reads it.
+/// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D`, `RAVANA_FIRSTLANE_OWN`,
+/// `RAVANA_FIRSTLANE_ALIKE` and `RAVANA_MESH_RECORDS` on at `1`;
+/// `RAVANA_EARLY_DEPTH` on unless `0`; `RAVANA_GROUP_SYNC` how far barriers
+/// wait; the atomics of loops fenced unless `RAVANA_LDS_LOOP_ATOMICS` is
+/// `0`; group ids taken from folded dispatches unless `RAVANA_INDIRECT_FOLD`
+/// is `0`; LDS a group's first thread sets up stored by it wherever its
+/// lane is unless `RAVANA_LDS_FIRST_THREAD` is `0`. The loop limit keeps
+/// its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -160,6 +160,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         loop_atomics: read("RAVANA_LDS_LOOP_ATOMICS").as_deref() != Some("0"),
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
         firstlane_alike: one("RAVANA_FIRSTLANE_ALIKE"),
+        mesh_records: one("RAVANA_MESH_RECORDS"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
         start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
@@ -504,9 +505,9 @@ mod tests {
     /// The lowering's switches read by name: the optimisation's number,
     /// with wide loads and constant rows where their own switches are 1,
     /// strict joins and strict mesh outputs at any value, the 16-bit
-    /// rounding, the hand filter, the host wave's own first lane and the
-    /// first-lane reads of values alike in every lane only at 1, the group
-    /// sync as it reads, early depth, the atomics of loops,
+    /// rounding, the hand filter, the host wave's own first lane, the
+    /// first-lane reads of values alike in every lane and the mesh records
+    /// only at 1, the group sync as it reads, early depth, the atomics of loops,
     /// folded dispatches and the first thread's LDS set-up on but at 0;
     /// nothing set gives the defaults.
     #[test]
@@ -528,11 +529,12 @@ mod tests {
         assert!(set.strict_joins && set.mesh_output_strict);
         assert!(set.f16_nearest && set.early_depth && set.filter_3d);
         assert!(set.firstlane_own && set.firstlane_alike && set.loop_atomics);
+        assert!(set.mesh_records);
         assert_eq!(set.group_sync, GroupSync::Partly);
         let other = lower_switches(|name| (name != "RAVANA_SHADER_OPT").then(|| String::from("2")));
         assert!(!other.f16_nearest && other.early_depth && !other.filter_3d);
         assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
-        assert!(!other.firstlane_alike);
+        assert!(!other.firstlane_alike && !other.mesh_records);
         assert_eq!(other.group_sync, GroupSync::Every);
         assert!(set.fold_groups && set.first_thread_setup);
         let off = lower_switches(|_| Some(String::from("0")));

@@ -1379,7 +1379,9 @@ fn stamp(
 /// it has one and the place of a folded dispatch's word where its program
 /// takes one, reads its records on `recording`: from the record as made
 /// where it runs one record with no count and `RAVANA_CLAMP_MADE` lets
-/// it for its kind, as [`as_made`] says; else clamped by the list's pass of many when it
+/// it for its kind, or the record is a mesh record the tessellation pass
+/// made whole, as [`super::mesh_records::whole`] says and as [`as_made`]
+/// says; else clamped by the list's pass of many when it
 /// runs one record with no count, else alone, the card's clock stamped for
 /// the clamp first. None, recording nothing more, when neither can clamp
 /// them.
@@ -1393,7 +1395,10 @@ fn clamped_reading(
     if most == 1
         && counted.is_none()
         && place.is_none()
-        && super::clamp::made_for(kind)
+        && (super::clamp::made_for(kind)
+            || (kind == MESH
+                && super::clamp::made_for(DRAW)
+                && super::mesh_records::whole(arguments)))
         && let Some(reading) = as_made(host, pc, recording, (arguments, source, kind))
     {
         return Some(reading);
