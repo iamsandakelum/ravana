@@ -323,7 +323,7 @@ fn save(folder: &Path, stage: &str, short: &str, data: &[u8], program: Option<&H
             .and_then(|()| {
                 std::fs::write(
                     folder.join(format!("{short}.{stage}.txt")),
-                    super::replace::interface(program) + "\n",
+                    program.interface() + "\n",
                 )
             }),
             None => Ok(()),
