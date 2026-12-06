@@ -3,7 +3,8 @@
 //! memory, the sizes the device tells, and the properties of a custom heap
 //! standing for each kind of heap, the console's memory being one, unified
 //! and coherent; the PC's copies of textures, their uploads and states,
-//! and the render-target and depth views made on them.
+//! and the render-target and depth views made on them; and the streamed
+//! levels the card alone holds, under tokens.
 
 use std::ffi::c_void;
 
@@ -20,6 +21,7 @@ pub mod release;
 pub mod room;
 pub mod sizes;
 pub mod targets;
+pub mod tokens;
 pub mod unread;
 
 /// `D3D12_HEAP_TYPE_DEFAULT`.
