@@ -6,12 +6,16 @@
 use crate::identity;
 
 mod combined;
+mod game_settings;
 mod heap;
 mod levels;
 mod settings;
 mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
+pub use game_settings::{
+    Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
+};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
@@ -430,6 +434,23 @@ mod tests {
             settings.verify(base, |address, _| address != apply),
             Some(settings.apply.offset)
         );
+    }
+
+    /// The game's settings Ravana offers never touch a byte of the ray
+    /// tracing fields, which ray tracing's own modes set.
+    #[test]
+    fn the_offered_settings_leave_the_ray_tracing_fields_alone() {
+        let settings = &HOOKS_1_0_2_1.settings;
+        for offered in settings.offered {
+            let span = offered.at..offered.at + offered.storage.width();
+            for (at, width) in settings.fields.all() {
+                assert!(
+                    span.end <= at || at + width <= span.start,
+                    "{} meets the ray tracing field at {at:#x}",
+                    offered.key
+                );
+            }
+        }
     }
 
     /// The structure memory's two functions lie in the code with a start a
