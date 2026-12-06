@@ -2009,10 +2009,7 @@ pub struct Upload {
     /// spent, as work done once, a bake, needs its sources there.
     pub now: bool,
     /// Whether it is a bake's own source, whose bytes the bake keeps for
-    /// the run: its lead-in waits for the memory, reads through page
-    /// mappings not made yet, stages memory there in part with zeros for
-    /// the rest and a source with none of its memory there with the
-    /// blank its material's word chooses, as [`super::sources`] says.
+    /// the run, as [`Upload::for_bake`] reads it.
     pub source: bool,
     /// Whether it is staged in its submission, never left for the window
     /// nor carried to a later one: a draw's or a title copy's, which reads
@@ -2035,6 +2032,46 @@ impl Upload {
         self.kept |= other.kept;
         self.changed |= other.changed;
     }
+
+    /// Whether its lead-in treats it as a bake's source, whose bytes the
+    /// bake keeps for the run: waits for its memory, reads through page
+    /// mappings not made yet, stages memory there in part with zeros for
+    /// the rest, keeps a filled copy whose memory is partly gone as it is,
+    /// and gives a copy with none of its memory there the blank its
+    /// material's word chooses, as [`super::sources`] says. A bake's own
+    /// source with `RAVANA_BAKE_SOURCES_ONLY=1`; else every upload asked to
+    /// go at once, as before.
+    pub fn for_bake(&self) -> bool {
+        if bake_sources_only() {
+            self.source
+        } else {
+            self.now
+        }
+    }
+}
+
+/// Whether only a bake's own sources are treated as its sources, the
+/// textures the passes before it bring up left out as a draw's are while
+/// their memory is not there: `RAVANA_BAKE_SOURCES_ONLY`, only when set
+/// to 1.
+static BAKE_SOURCES_ONLY: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_BAKE_SOURCES_ONLY",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether the tests treat only a bake's own sources as its sources
+/// whatever the switch says.
+#[cfg(test)]
+pub(crate) static SOURCES_ONLY_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether only a bake's own sources are treated as its sources, as
+/// `RAVANA_BAKE_SOURCES_ONLY` says or a test has it.
+pub fn bake_sources_only() -> bool {
+    #[cfg(test)]
+    if SOURCES_ONLY_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    BAKE_SOURCES_ONLY.on()
 }
 
 /// An upload found due at submission: the staging buffer holding every
@@ -2104,9 +2141,10 @@ pub unsafe fn ask_upload_ahead(list: &mut HostList, resource: usize) -> bool {
 /// Asks `list` for an upload as [`ask_upload`] does, staged in the list's
 /// own submission whatever the staging window has spent, for work done
 /// once that must read the texture, the passes that bring a bake's
-/// textures up: one whose memory is not there yet is left out as a draw's
-/// is, its copy reading the neutral blank until it is filled, with no
-/// wait; whether it was asked.
+/// textures up: with `RAVANA_BAKE_SOURCES_ONLY=1` one whose memory is not
+/// there yet is left out as a draw's is, its copy reading the neutral
+/// blank until it is filled, with no wait, and otherwise it is treated as
+/// a bake's source, as [`Upload::for_bake`] says; whether it was asked.
 ///
 /// # Safety
 ///
@@ -2117,12 +2155,9 @@ pub unsafe fn ask_upload_now(list: &mut HostList, resource: usize) -> bool {
 }
 
 /// Asks `list` for an upload as [`ask_upload_now`] does, of a bake's own
-/// source, whose bytes the bake keeps for the run: its lead-in holds it
-/// for its memory, reads through page mappings not made yet, stages
-/// memory there in part with zeros for the rest, keeps a filled copy
-/// whose memory is partly gone as it is, and gives a source with none of
-/// its memory there the blank its material's word chooses, as
-/// [`super::sources`] says; whether it was asked.
+/// source, whose bytes the bake keeps for the run, its lead-in treating
+/// it as one whatever the switch says, as [`Upload::for_bake`] says;
+/// whether it was asked.
 ///
 /// # Safety
 ///
@@ -2428,8 +2463,9 @@ impl Unwatched {
 /// called for, as before. A read that finds the memory not all there is
 /// never staged, as `left_partly` says, the copy left as it was and the
 /// texture due, and that memory is not read again until all of it is
-/// mapped; a bake's own source waits for its memory or is kept as it was
-/// filled, as [`super::sources`] says. A copy holding the
+/// mapped; an upload treated as a bake's source, as [`Upload::for_bake`]
+/// says, waits for its memory or is kept as it was filled, as
+/// [`super::sources`] says. A copy holding the
 /// levels from its base on reads and watches only the bytes those levels
 /// lie in, spec 07 3.5, as the rest is other textures' memory. None as
 /// well where the upload is given up for good, for a texture without a
@@ -2467,7 +2503,10 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         frame,
         upload.now || upload.changed,
     )?;
-    if upload.source && !partial_uploads() && !super::sources::ready(upload, (from, size), frame) {
+    if upload.for_bake()
+        && !partial_uploads()
+        && !super::sources::ready(upload, (from, size), frame)
+    {
         count_upload(LEFT_OUT);
         return None;
     }
@@ -2494,14 +2533,14 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         count_upload(LEFT_OUT);
         return None;
     }
-    if !upload.source && still_partly(copy, (from, size), &texture, description) {
+    if !upload.for_bake() && still_partly(copy, (from, size), &texture, description) {
         count_upload(LEFT_OUT);
         super::unread::note(Why::Waiting, (from, size), description, base);
         note_stuck(upload);
         return None;
     }
     let mut title = vec![0_u8; size];
-    let gap = if upload.source {
+    let gap = if upload.for_bake() {
         crate::memory::copy::read_gap_ahead(from, &mut title)
     } else {
         crate::memory::copy::read_gap(from, &mut title)
@@ -2556,11 +2595,12 @@ pub fn partial_uploads() -> bool {
 /// partial, and for a copy no upload filled with the coarser level its
 /// next copy starts at, as [`note_coarser`] says, so views show what is
 /// there rather than zeros where pages are missing, or a shine where a
-/// normal map's are. With `RAVANA_PARTIAL_UPLOADS` set, and for a bake's
-/// own source, which the bake reads once for the run as it is, only
-/// memory read partly again within 30 frames of the last such read,
-/// unless a bake's own source, and a read that found only zeros are left
-/// out, the rest staged with zeros for what is missing, as before.
+/// normal map's are. With `RAVANA_PARTIAL_UPLOADS` set, and for an upload
+/// treated as a bake's source, which the bake reads once for the run as
+/// it is, as [`Upload::for_bake`] says, only memory read partly again
+/// within 30 frames of the last such read, unless treated so, and a read
+/// that found only zeros are left out, the rest staged with zeros for
+/// what is missing, as before.
 fn left_partly(
     upload: &Upload,
     (from, size): (usize, usize),
@@ -2569,10 +2609,11 @@ fn left_partly(
 ) -> bool {
     let (copy, description) = (&upload.copy, &upload.description);
     let base = copy.base();
-    if upload.source && !partial_uploads() {
+    let for_bake = upload.for_bake();
+    if for_bake && !partial_uploads() {
         super::sources::note_partly(upload, gap);
     }
-    if !partial_uploads() && !upload.source {
+    if !partial_uploads() && !for_bake {
         copy.partly_at
             .store(frame.map_or(1, |frame| frame + 1), Ordering::Release);
         super::unread::note(Why::Partial, (from, size), description, base);
@@ -2581,7 +2622,7 @@ fn left_partly(
     }
     if let Some(frame) = frame {
         let last = copy.partly_at.swap(frame + 1, Ordering::AcqRel);
-        if !upload.source && last != 0 && frame + 1 < last + PARTLY_FRAMES {
+        if !for_bake && last != 0 && frame + 1 < last + PARTLY_FRAMES {
             copy.partly_at.store(last, Ordering::Release);
             super::unread::note(Why::Waiting, (from, size), description, base);
             return true;
@@ -2838,11 +2879,11 @@ pub fn staged_pattern(host: &Host, upload: &Upload, blank: &[u8]) -> Option<Stag
 /// copy in its own submission, a draw's or a title copy's, and the upload
 /// staged nothing for a copy no upload has filled, its memory not there
 /// yet: the list then reads a neutral surface in place of black or another
-/// texture's bytes until the copy is filled, an upload asked to go now for
-/// the passes that bring a bake's textures up among them. A bake's own
-/// source reads the blank [`super::sources::blank_for`] chooses by the
-/// word of the material's constants that names it, since a bake keeps
-/// what it makes of its sources for the run: the neutral surface for a colour target's base, zeros
+/// texture's bytes until the copy is filled. An upload treated as a bake's
+/// source, as [`Upload::for_bake`] says, reads the blank
+/// [`super::sources::blank_for`] chooses by the word of the material's
+/// constants that names it, since a bake keeps what it makes of its
+/// sources for the run: the neutral surface for a colour target's base, zeros
 /// for a material or specular target's, the specular colour of skin for a
 /// data map with `RAVANA_BAKE_DATA_GREY`, else what [`bake_blank_of`]
 /// gives, zeros but for a flat normal. None otherwise, or with
@@ -2856,7 +2897,7 @@ pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
         return None;
     }
     BLANKED.fetch_add(1, Ordering::Relaxed);
-    if upload.source {
+    if upload.for_bake() {
         staged_pattern(
             host,
             upload,
