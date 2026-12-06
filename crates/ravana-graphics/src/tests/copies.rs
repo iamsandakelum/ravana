@@ -1077,6 +1077,7 @@ fn uploads_that_may_wait_stage_alike_on_the_helpers() {
             now: false,
             kept: false,
             changed: false,
+            source: false,
         };
         (memory, texture, upload)
     };
