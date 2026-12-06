@@ -19,6 +19,7 @@ game's own code on your PC.
 <sub><b>WORKS TODAY</b></sub><br>
 <img alt="The story loads and plays" src="https://img.shields.io/badge/the%20story-loads%20and%20plays-2EA043?style=flat-square">
 <img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="DLSS Frame Generation, 2x on RTX 40 and up to 6x on RTX 50" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
 <img alt="Keyboard and mouse in menus and in play" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus%20%C2%B7%20play-2EA043?style=flat-square">
@@ -33,9 +34,8 @@ game's own code on your PC.
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
 <img alt="Hardware ray tracing, in progress" src="https://img.shields.io/badge/hardware%20ray%20tracing-in%20progress-D29922?style=flat-square">
-<img alt="DLSS Frame Generation 2x to 6x, 3x and up on RTX 50, being checked in play" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-D29922?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="AMD FSR upscaling and frame generation, planned" src="https://img.shields.io/badge/AMD%20FSR-planned-6E7681?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD FSR upscaling and frame generation, in progress" src="https://img.shields.io/badge/AMD%20FSR-in%20progress-D29922?style=flat-square&logo=amd&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
 <a href="#what-you-need">What you need</a> ·
@@ -1721,7 +1721,9 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Ray tracing off, the default, or the game's own rays on the shader cores, chosen on the launch screen and in the in-game menu (`[graphics] ray_tracing`)
 - [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
 - [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline
-- [ ] DLSS Frame Generation, two to six frames shown for each drawn: built, being checked in play
+- [x] DLSS Frame Generation: 2x on RTX 40, up to 6x on RTX 50, every generated frame taken by DLSS
+- [ ] Frame generation given the game's picture without its interface and the game's own camera, so the interface stays clean and turns warp less (in progress)
+- [ ] AMD FSR upscaling and frame generation, for cards without DLSS (in progress)
 - [ ] Hardware ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card and its traced light run as ray queries (in progress)
 - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
 
