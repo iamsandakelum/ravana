@@ -12,12 +12,18 @@
 //! stores by address was given it as a written root view, spec 02 3.7.10;
 //! until then a buffer's entries are read-only and its stores dropped. A
 //! buffer of at most 256 KiB opened so comes back to title memory as
-//! shaders' writes do.
+//! shaders' writes do. The directory lives in upload memory, the PC's,
+//! which every read of a program crosses the bus for; with
+//! `RAVANA_DIRECTORY_ON_CARD=1` it lives in the card's own memory the
+//! processor maps, where the card has such memory, and the processor
+//! reads a copy of its own, as reading the card's memory back crosses the
+//! bus too.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_UAV_DIMENSION_BUFFER,
     D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0,
@@ -123,11 +129,105 @@ pub struct Ready {
     pub slot_base: u32,
 }
 
+/// Whether the directory lives in the card's own memory the processor
+/// maps, the processor reading a copy of its own:
+/// `RAVANA_DIRECTORY_ON_CARD`, only with 1.
+static DIRECTORY_ON_CARD: Flag = Flag::new("RAVANA_DIRECTORY_ON_CARD", Rule::OnlyIfOne);
+
+/// The directory: two dwords a page in memory the card reads, the
+/// processor writing it, and with it in the card's memory the processor's
+/// own copy of every entry, which it reads instead.
+#[derive(Debug)]
+struct Directory {
+    /// The card's directory.
+    buffer: Buffer,
+    /// The processor's copy, when the card's directory is in the card's
+    /// memory.
+    kept: Option<Box<[AtomicU64]>>,
+}
+
+impl Directory {
+    /// A directory on `host`, zeroed: in the card's memory the processor
+    /// maps, with a copy of the processor's own, when `on_card` and the
+    /// card has such memory, else in upload memory; none when the host
+    /// gives no memory.
+    fn make(host: &Host, on_card: bool) -> Option<Self> {
+        let carded = on_card
+            .then(|| factory::make(host, Kind::CardMapped, ENTRIES * 8))
+            .flatten()
+            .filter(|buffer| buffer.cpu != 0);
+        let kept = carded
+            .is_some()
+            .then(|| (0..ENTRIES).map(|_| AtomicU64::new(0)).collect());
+        let buffer = match carded {
+            Some(buffer) => buffer,
+            None => factory::make(host, Kind::Upload, ENTRIES * 8)?,
+        };
+        zeroed(&buffer);
+        Some(Self { buffer, kept })
+    }
+
+    /// Whether it lives in the card's memory.
+    const fn on_card(&self) -> bool {
+        self.kept.is_some()
+    }
+
+    /// Page `page`'s eight bytes, as the processor knows them: from its
+    /// own copy when it keeps one, else read where the card reads them; 0
+    /// past the directory.
+    fn eight(&self, page: u64) -> u64 {
+        let Ok(index) = usize::try_from(page) else {
+            return 0;
+        };
+        if page >= ENTRIES {
+            return 0;
+        }
+        if let Some(kept) = &self.kept {
+            return kept
+                .get(index)
+                .map_or(0, |entry| entry.load(Ordering::Relaxed));
+        }
+        let at = self.buffer.cpu + index * 8;
+        unsafe { std::ptr::with_exposed_provenance::<u64>(at).read_volatile() }
+    }
+
+    /// Writes page `page`'s entry where the card reads it, [`store_entry`],
+    /// and in the processor's copy when it keeps one; nothing past the
+    /// directory.
+    fn write(&self, page: u64, value: u32, offset: u32) {
+        let Ok(index) = usize::try_from(page) else {
+            return;
+        };
+        if page >= ENTRIES {
+            return;
+        }
+        if let Some(entry) = self.kept.as_ref().and_then(|kept| kept.get(index)) {
+            entry.store(both_halves(value, offset), Ordering::Relaxed);
+        }
+        unsafe { store_entry(self.buffer.cpu + index * 8, value, offset) };
+    }
+}
+
+/// Zeroes the bytes of `buffer` the processor reaches.
+fn zeroed(buffer: &Buffer) {
+    if buffer.cpu == 0 {
+        return;
+    }
+    let bytes = usize::try_from(buffer.size).unwrap_or(0);
+    unsafe {
+        std::ptr::write_bytes(
+            std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu),
+            0,
+            bytes,
+        );
+    };
+}
+
 /// The state, made at first use.
 #[derive(Debug)]
 struct State {
-    /// The directory: two dwords a page, the processor writing it.
-    directory: Buffer,
+    /// The directory.
+    directory: Directory,
     /// The fault buffer the card writes and the processor reads.
     faults: Buffer,
     /// The numbered copies; copy `n` has directory value `n + 1`.
@@ -168,20 +268,12 @@ static NO_RUN_SAID: AtomicBool = AtomicBool::new(false);
 /// The directory value of page `page` as `state` holds it: copy number
 /// plus 1 and the read-only bit, 0 for none.
 fn entry(state: &State, page: u64) -> u32 {
-    if page >= ENTRIES {
-        return 0;
-    }
-    let at = state.directory.cpu + usize::try_from(page * 8).unwrap_or(0);
-    unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() }
+    halves(state.directory.eight(page)).0
 }
 
-/// Writes page `page`'s entry, [`store_entry`].
+/// Writes page `page`'s entry, [`Directory::write`].
 fn write_entry(state: &State, page: u64, value: u32, offset: u32) {
-    if page >= ENTRIES {
-        return;
-    }
-    let at = state.directory.cpu + usize::try_from(page * 8).unwrap_or(0);
-    unsafe { store_entry(at, value, offset) };
+    state.directory.write(page, value, offset);
 }
 
 /// The two dwords of an entry, its value and the page's offset in the
@@ -205,11 +297,12 @@ unsafe fn store_entry(at: usize, value: u32, offset: u32) {
     unsafe { std::ptr::with_exposed_provenance_mut::<u64>(at).write_volatile(both) };
 }
 
-/// Makes the state on `host`: the directory in upload memory and the
-/// fault buffer in memory the card writes and the processor reads, both
-/// zeroed; none, said once, when the host gives no memory.
+/// Makes the state on `host`: the directory, [`Directory::make`], in the
+/// card's memory with `RAVANA_DIRECTORY_ON_CARD=1` where the card has it,
+/// and the fault buffer in memory the card writes and the processor
+/// reads, both zeroed; none, said once, when the host gives no memory.
 fn make(host: &Host) -> Option<State> {
-    let made = factory::make(host, Kind::Upload, ENTRIES * 8).and_then(|directory| {
+    let made = Directory::make(host, DIRECTORY_ON_CARD.on()).and_then(|directory| {
         let faults = factory::make(host, Kind::Shared, FAULT_BYTES)?;
         Some((directory, faults))
     });
@@ -219,19 +312,8 @@ fn make(host: &Host) -> Option<State> {
         }
         return None;
     };
-    for buffer in [&directory, &faults] {
-        if buffer.cpu != 0 {
-            let bytes = usize::try_from(buffer.size).unwrap_or(0);
-            unsafe {
-                std::ptr::write_bytes(
-                    std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu),
-                    0,
-                    bytes,
-                );
-            };
-        }
-    }
-    tracing::info!(target: "d3d12", entries = ENTRIES, "title memory by address is set up");
+    zeroed(&faults);
+    tracing::info!(target: "d3d12", entries = ENTRIES, on_card = directory.on_card(), "title memory by address is set up, its directory in the card's memory or the PC's");
     Some(State {
         directory,
         faults,
@@ -596,7 +678,7 @@ pub fn ready(
     }
     let slot_base = run(state, host, heap)?;
     Some(Ready {
-        directory: state.directory.gpu,
+        directory: state.directory.buffer.gpu,
         faults: state.faults.gpu,
         slot_base,
     })
@@ -621,9 +703,7 @@ pub fn entry_at(page: u64) -> Option<(u32, u32)> {
     if page >= ENTRIES {
         return None;
     }
-    let at = state.directory.cpu + usize::try_from(page * 8).ok()?;
-    let both = unsafe { std::ptr::with_exposed_provenance::<u64>(at).read_volatile() };
-    Some(halves(both))
+    Some(halves(state.directory.eight(page)))
 }
 
 /// An entry's eight bytes as its value and offset.
@@ -642,7 +722,12 @@ mod tests {
     use ravana_watch::hooks::{self, BookHooks};
     use ravana_watch::{mapping, notices, views};
 
-    use super::{both_halves, halves, store_entry, title_memory, to_place};
+    use super::{
+        Directory, Kind, LAST_PAGE, LOWEST_PAGE, READ_ONLY, both_halves, factory, halves,
+        store_entry, title_memory, to_place,
+    };
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
 
     /// An entry goes into the directory as one eight-byte store, its value
     /// in the low half where programs read it first and the page's offset
@@ -656,6 +741,75 @@ mod tests {
         assert_eq!(directory, [u64::MAX, 0x0002_0000_8000_0007, u64::MAX]);
         assert_eq!(both_halves(0x8000_0007, 0x0002_0000), directory[1]);
         assert_eq!(halves(directory[1]), (0x8000_0007, 0x0002_0000));
+    }
+
+    /// On the card, with the debug layer when asked: a directory in the
+    /// card's memory the processor maps, where the card has it, tells the
+    /// processor, from its own copy, and the card, from its memory, the
+    /// same entries, written and one written again, the card's copied out
+    /// eight bytes each; the processor's reads never look at the card's
+    /// memory.
+    #[test]
+    fn directories_in_card_memory_read_alike() {
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(directory) = Directory::make(host, true) else {
+            return;
+        };
+        let pages = [LOWEST_PAGE, LOWEST_PAGE + 1, 0x3_0000, LAST_PAGE - 1];
+        for (number, &page) in (1_u32..).zip(&pages) {
+            directory.write(page, number, number << 16);
+        }
+        directory.write(pages[1], 9 | READ_ONLY, 0x4_0000);
+        let wanted: Vec<u64> = pages.iter().map(|&page| directory.eight(page)).collect();
+        assert_eq!(
+            wanted,
+            [
+                both_halves(1, 1 << 16),
+                both_halves(9 | READ_ONLY, 0x4_0000),
+                both_halves(3, 3 << 16),
+                both_halves(4, 4 << 16),
+            ]
+        );
+        let bytes = u64::try_from(pages.len() * 8).unwrap();
+        let out = factory::make(host, Kind::ReadBack, bytes).unwrap();
+        let mut list = HostList::fresh(host).unwrap();
+        for (slot, &page) in (0_u64..).zip(&pages) {
+            unsafe {
+                list.list().CopyBufferRegion(
+                    &out.resource,
+                    slot * 8,
+                    &directory.buffer.resource,
+                    page * 8,
+                    8,
+                );
+            };
+        }
+        assert!(list.close().is_ok());
+        Run {
+            sides: vec![Side {
+                host: list,
+                uploads: Vec::new(),
+            }],
+            order: vec![0],
+        }
+        .run(host);
+        let read: Vec<u64> = (0..pages.len())
+            .map(|slot| unsafe {
+                std::ptr::with_exposed_provenance::<u64>(out.cpu + slot * 8).read_volatile()
+            })
+            .collect();
+        assert_eq!(read, wanted);
+        if directory.on_card() {
+            let at = directory.buffer.cpu + usize::try_from(pages[3] * 8).unwrap();
+            unsafe { store_entry(at, 0xDEAD, 0xBEEF) };
+            assert_eq!(directory.eight(pages[3]), wanted[3]);
+        }
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
     }
 
     /// The book views the test below keeps, as the platform's books would:
