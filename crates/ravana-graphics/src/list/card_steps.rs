@@ -67,8 +67,8 @@ static EACH: Flag = Flag::new("RAVANA_CARD_STEP_EACH", Rule::OnUnlessZero);
 static ORDERED: Flag = Flag::new("RAVANA_CARD_STEPS_ORDERED", Rule::OnUnlessZero);
 
 /// Whether table fills are planned by the bytes the title's views read:
-/// `RAVANA_FILL_TRUE_SIZE`, only with 1, until a run has shown it.
-static TRUE_SIZE: Flag = Flag::new("RAVANA_FILL_TRUE_SIZE", Rule::OnlyIfOne);
+/// `RAVANA_FILL_TRUE_SIZE`, on unless 0.
+static TRUE_SIZE: Flag = Flag::new("RAVANA_FILL_TRUE_SIZE", Rule::OnUnlessZero);
 
 /// Refusals for a title copy at its place in the way so far.
 static CLASHES: AtomicU64 = AtomicU64::new(0);

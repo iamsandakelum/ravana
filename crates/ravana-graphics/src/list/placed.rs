@@ -35,10 +35,10 @@ use crate::resource::copies::transition;
 static IN_PLACE: Flag = Flag::new("RAVANA_COPIES_IN_PLACE", Rule::OnUnlessZero);
 
 /// Whether the processor's part of a copy at its place whose source or
-/// destination a flight may write leaves title memory to the landing of
-/// the copy the card makes, rather than waiting for the flights:
-/// `RAVANA_PLACED_NO_WAIT`, only with 1, until a run has shown it.
-static NO_WAIT: Flag = Flag::new("RAVANA_PLACED_NO_WAIT", Rule::OnlyIfOne);
+/// destination a flight may write leaves title memory to the landing of the
+/// copy the card makes, rather than waiting for the flights:
+/// `RAVANA_PLACED_NO_WAIT`, on unless 0.
+static NO_WAIT: Flag = Flag::new("RAVANA_PLACED_NO_WAIT", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {

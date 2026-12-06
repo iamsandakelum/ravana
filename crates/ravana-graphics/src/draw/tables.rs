@@ -124,8 +124,8 @@ impl<T: Copy + Default, const N: usize> Inline<T, N> {
 pub const RECORD_BYTES: usize = 32;
 
 /// Whether a list makes a record's view readable once while nothing it
-/// rests on moved: `RAVANA_READY_ONCE`, only with 1.
-static READY_ONCE: Flag = Flag::new("RAVANA_READY_ONCE", Rule::OnlyIfOne);
+/// rests on moved: `RAVANA_READY_ONCE`, on unless 0.
+static READY_ONCE: Flag = Flag::new("RAVANA_READY_ONCE", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -173,8 +173,8 @@ impl Readied {
 }
 
 /// Whether a list finds a table it made afresh again by its records alone,
-/// wherever the title filled them: `RAVANA_TABLES_BY_RECORDS`, only with 1.
-static BY_RECORDS: Flag = Flag::new("RAVANA_TABLES_BY_RECORDS", Rule::OnlyIfOne);
+/// wherever the title filled them: `RAVANA_TABLES_BY_RECORDS`, on unless 0.
+static BY_RECORDS: Flag = Flag::new("RAVANA_TABLES_BY_RECORDS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {

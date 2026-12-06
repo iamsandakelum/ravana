@@ -23,9 +23,9 @@ use super::factory::Buffer;
 static LIGHT_REFRESH: Flag = Flag::new("RAVANA_LIGHT_REFRESH", Rule::OnUnlessZero);
 
 /// Whether a copy notes the 4 KiB parts of a page it took only in part, so
-/// a refresh of those parts alone finds them taken: `RAVANA_NOTE_PARTS`,
-/// only with 1, until a run has shown it.
-static NOTE_PARTS: Flag = Flag::new("RAVANA_NOTE_PARTS", Rule::OnlyIfOne);
+/// a refresh of those parts alone finds them taken: `RAVANA_NOTE_PARTS`, on
+/// unless 0.
+static NOTE_PARTS: Flag = Flag::new("RAVANA_NOTE_PARTS", Rule::OnUnlessZero);
 
 /// Whether the copies the tests make note parts whatever the switch says.
 #[cfg(test)]

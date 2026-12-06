@@ -22,9 +22,9 @@ use crate::memory::table;
 /// The places answers are kept in.
 const PLACES: usize = 64;
 
-/// Whether a list keeps the copies its binds found: `RAVANA_FIND_MEMO`,
-/// only with 1.
-static MEMO: Flag = Flag::new("RAVANA_FIND_MEMO", Rule::OnlyIfOne);
+/// Whether a list keeps the copies its binds found: `RAVANA_FIND_MEMO`, on
+/// unless 0.
+static MEMO: Flag = Flag::new("RAVANA_FIND_MEMO", Rule::OnUnlessZero);
 
 /// Whether every kept answer used is found again and compared:
 /// `RAVANA_FIND_MEMO_CHECK`, only with 1.

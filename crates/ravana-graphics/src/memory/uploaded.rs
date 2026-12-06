@@ -70,9 +70,8 @@ static CHECK: Flag = Flag::new("RAVANA_BUFFER_OBJECTS_CHECK", Rule::OnlyIfOne);
 pub(crate) static CHECK_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether an object's uploads after its first take only the parts its
-/// write locks wrote since its last: `RAVANA_LOCKED_PARTS`, only with 1,
-/// until a run has shown it.
-static LOCKED_PARTS: Flag = Flag::new("RAVANA_LOCKED_PARTS", Rule::OnlyIfOne);
+/// write locks wrote since its last: `RAVANA_LOCKED_PARTS`, on unless 0.
+static LOCKED_PARTS: Flag = Flag::new("RAVANA_LOCKED_PARTS", Rule::OnUnlessZero);
 
 /// Whether the tests upload the parts locks wrote whatever the switch
 /// says.

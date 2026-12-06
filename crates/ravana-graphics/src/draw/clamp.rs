@@ -104,8 +104,8 @@ fn made_by(switch: Option<&str>, kind: u32) -> bool {
 
 /// Whether passes of clamps write places of their own and are ordered by
 /// enhanced barriers alone, where the host takes them:
-/// `RAVANA_CLAMP_QUIET`, only with 1.
-static QUIET: Flag = Flag::new("RAVANA_CLAMP_QUIET", Rule::OnlyIfOne);
+/// `RAVANA_CLAMP_QUIET`, on unless 0.
+static QUIET: Flag = Flag::new("RAVANA_CLAMP_QUIET", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {

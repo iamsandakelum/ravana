@@ -1669,10 +1669,10 @@ fn put_ahead(
 pub(crate) type ListUpload = (usize, copies::Upload);
 
 /// Whether uploads that may wait are staged a round at a time on the wide
-/// helpers: `RAVANA_STAGING_WIDE`, only with 1, until a run has shown it.
+/// helpers: `RAVANA_STAGING_WIDE`, on unless 0.
 static STAGING_WIDE: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_STAGING_WIDE",
-    ravana_core::switches::Rule::OnlyIfOne,
+    ravana_core::switches::Rule::OnUnlessZero,
 );
 
 #[cfg(test)]
