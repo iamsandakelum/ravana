@@ -17,6 +17,7 @@ pub mod levels;
 pub mod objects;
 pub mod placed;
 pub mod pool;
+pub mod prints;
 pub mod release;
 pub mod room;
 pub mod sizes;

@@ -175,17 +175,18 @@ fn bake_from_slot<T>(
 }
 
 /// On the card, as a bake keeps what it makes for the run: a bake's source
-/// in memory none of which is mapped yet holds the bake's lead-in until
-/// another thread maps and writes it, and the list then reads what it
-/// wrote, never zeros; with that memory gone again, a later bake keeps the
-/// filled copy as it is rather than stage zeros over it.
+/// in memory none of which is mapped yet holds the bake's lead-in, and
+/// once it waits another thread maps a view of memory already holding the
+/// rows there, and the list then reads those rows, never zeros; with that
+/// memory gone again, a later bake keeps the filled copy as it is rather
+/// than stage zeros over it. The wait's time is raised for the test, and
+/// the waits of earlier tests forgotten, so nothing races the mapping.
 #[test]
 fn bake_sources_wait_for_their_memory() {
-    use crate::resource::sources::counts;
-    use windows::Win32::System::Memory::{
-        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
-        VirtualAlloc, VirtualFree,
-    };
+    use crate::resource::sources::{STARTED_WAITING, TEST_WAIT_MS, counts, forget_waits};
+    use ravana_sys::section::Section;
+    use ravana_sys::vm::{self, Placement};
+    use std::sync::atomic::Ordering;
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -197,32 +198,48 @@ fn bake_sources_wait_for_their_memory() {
     let rows = pattern(41);
     let (description, image) = title_image(&rows);
     let size = image.len();
-    let memory = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) };
-    assert!(!memory.is_null());
-    let address = memory.expose_provenance();
+    let section = Section::new(size).unwrap();
+    let filled = section.map().unwrap();
+    assert!(filled.write(0, &image));
+    let anywhere = Placement {
+        lowest: 0,
+        highest: 0,
+        alignment: 0,
+        top_down: false,
+    };
+    let address = vm::reserve_placeholder(size, anywhere).unwrap();
     let texture = title_texture_at(address, &description);
     let (made, views) = heap(0, 64, 1, (0, 0));
     assert_eq!(made, S_OK);
     let title = unsafe { Object::<DescriptorHeap>::state(views) };
     let slot = title.handle(9).unwrap();
     unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), slot) };
+    forget_waits();
+    TEST_WAIT_MS.store(30_000, Ordering::Relaxed);
     let before = counts();
+    let started = STARTED_WAITING.load(Ordering::Relaxed);
+    let handle = section.raw_handle().0.expose_provenance();
     let writer = bake_from_slot(host, views, || {
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let memory = std::ptr::with_exposed_provenance_mut::<c_void>(address);
-            let mapped = unsafe { VirtualAlloc(Some(memory), size, MEM_COMMIT, PAGE_READWRITE) };
-            assert!(!mapped.is_null());
-            unsafe { std::ptr::copy_nonoverlapping(image.as_ptr(), memory.cast::<u8>(), size) };
+            let since = std::time::Instant::now();
+            while STARTED_WAITING.load(Ordering::Relaxed) <= started
+                && since.elapsed() < std::time::Duration::from_secs(20)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let section =
+                windows::Win32::Foundation::HANDLE(std::ptr::with_exposed_provenance_mut(handle));
+            assert!(vm::map_view(section, address, 0, size).is_ok());
         })
     });
     writer.join().unwrap();
+    TEST_WAIT_MS.store(0, Ordering::Relaxed);
     let waited = counts();
     assert!(waited[1] > before[1]);
     let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
     assert!(copy.filled());
     assert_eq!(read_back(host, &copy), rows);
-    unsafe { VirtualFree(memory, size, MEM_DECOMMIT) }.unwrap();
+    unsafe { vm::unmap_view(address) }.unwrap();
     bake_from_slot(host, views, || ());
     assert!(counts()[3] > waited[3]);
     let (kept, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
@@ -230,7 +247,8 @@ fn bake_sources_wait_for_their_memory() {
     assert_eq!(read_back(host, &kept), rows);
     drop((kept, copy));
     assert_eq!((release(views), release(texture)), (0, 0));
-    unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
+    unsafe { vm::free(address, 0, windows::Win32::System::Memory::MEM_RELEASE.0) }.unwrap();
+    drop((filled, section));
 }
 
 /// A bake's pass runs only with time left: at the frame's first draw, when

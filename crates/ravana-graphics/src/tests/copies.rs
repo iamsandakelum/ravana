@@ -1600,3 +1600,93 @@ fn filled_copies_are_cut_from_blocks() {
     assert!(held_after < held && resting_after > resting);
     drop((filled_memory, target_memory));
 }
+
+/// Runs `list`, closed, alone on `host` to the end.
+fn run_alone(host: &Host, mut list: HostList) {
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+}
+
+/// Waits, two seconds at most, for the reading thread to have read more
+/// re-uploads than `before`.
+fn reread_past(before: u64) {
+    let started = std::time::Instant::now();
+    while crate::resource::ahead::reread_totals()[0] <= before
+        && started.elapsed() < std::time::Duration::from_secs(2)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// On the card: the re-upload of a filled copy whose memory changed, handed
+/// to the reading thread, is read ahead and taken by its submission's
+/// lead-in, the copy then holding the new rows; one whose memory changed
+/// again after the read is found changed, let go, and the lead-in reads
+/// the texture itself, the copy holding the newest rows, never the ones
+/// read ahead.
+#[test]
+fn rereads_are_taken_only_while_memory_holds_them() {
+    use super::copy_slots::{pattern, read_back, title_image, title_texture};
+    use crate::resource::ahead::{reread, reread_totals};
+    use crate::resource::copies::{Ask, Upload};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::resource::ahead::REREAD_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (mut memory, texture) = title_texture(&pattern(51));
+    let resource = texture.expose_provenance();
+    let start = memory.as_ptr().expose_provenance();
+    let base = start.next_multiple_of(64 << 10);
+    let skip = base - start;
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    run_alone(host, list);
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(copy.filled());
+    let mut write = |rows: &[u8]| {
+        let (_, image) = title_image(rows);
+        memory[skip..skip + image.len()].copy_from_slice(&image);
+    };
+    let (description, _) = title_image(&pattern(52));
+    let upload = Upload {
+        copy: Arc::clone(&copy),
+        address: base as u64,
+        description,
+        now: false,
+        kept: false,
+        changed: true,
+    };
+    write(&pattern(52));
+    let before = reread_totals();
+    reread(&upload);
+    reread_past(before[0]);
+    let mut list = HostList::fresh(host).unwrap();
+    list.ask_upload(upload.clone());
+    run_alone(host, list);
+    let taken = reread_totals();
+    assert!(taken[1] > before[1]);
+    assert_eq!(read_back(host, &copy), pattern(52));
+    reread(&upload);
+    reread_past(taken[0]);
+    write(&pattern(53));
+    let mut list = HostList::fresh(host).unwrap();
+    list.ask_upload(upload);
+    run_alone(host, list);
+    assert!(reread_totals()[2] > taken[2]);
+    assert_eq!(read_back(host, &copy), pattern(53));
+    crate::resource::ahead::REREAD_TESTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    drop(copy);
+    assert_eq!(super::copy_slots::release(texture), 0);
+}
