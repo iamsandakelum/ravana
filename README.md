@@ -1310,6 +1310,15 @@ on screens the game pauses for that Ravana does not know as menus.
 <kbd>F9</kbd> lets it go and takes it back; clicking in the window takes it
 back too, and that click does not reach the game.
 
+In play the mouse turns the camera through the right stick, pushed as far as
+the mouse's speed over each frame the game draws asks: a flick turns the
+camera at the game's full stick speed, a slow sweep slowly, and no motion is
+lost between frames, however low the frame rate. The camera turns no faster
+than the game's full stick turns it. `sensitivity` sets how far a speed
+pushes the stick (all the way at 600 counts a second at the default 4),
+`aiming` and `vehicles` multiply it while you aim and in any seat of a
+vehicle, and `invert_y` swaps up and down.
+
 Ravana also turns off the shortcut that opens the Sticky Keys dialog when you
 press <kbd>Shift</kbd> five times. It changes this only for your current
 Windows session, never in your saved settings, so the shortcut is back once
@@ -1376,6 +1385,9 @@ hold_time = 0.5           # seconds a long press holds its button at least, 0.25
 
 [controls.mouse]
 sensitivity = 4.0         # how fast the mouse turns the camera
+aiming = 1.0              # times the sensitivity while aiming
+vehicles = 1.0            # times the sensitivity in vehicles
+invert_y = false          # true: moving the mouse up looks down
 wheel_cursor = 1.0        # how fast it moves the pointer on the weapon and radio wheels
 
 [controls.on_foot]
