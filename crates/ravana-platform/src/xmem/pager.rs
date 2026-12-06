@@ -71,6 +71,9 @@ const PAGE_BYTES: u64 = 0x1_0000;
 /// `MEM_DECOMMIT`.
 const MEM_DECOMMIT: u32 = 0x4000;
 
+/// The processor's page, the smallest piece whose contents are given up.
+const PAGE: usize = 0x1000;
+
 /// The XMem flags of the arena's reservation: from 4 GiB to 2^40, as the
 /// pager's windows.
 const ARENA_FLAGS: u64 = 0x21;
@@ -467,6 +470,53 @@ pub unsafe fn unmap(map: *mut u8) {
         return;
     };
     unmap_chunks(arena, &locked, unsafe { ResourceMap::new(map) });
+}
+
+/// The 4 KiB pages wholly inside each of `ranges`, each a start and its
+/// bytes, that one of the processor chunks of the resource map at `map`
+/// holds, in the arena, given up: their contents discarded where the
+/// system can, else reset. The bytes discarded, those reset, and those of
+/// the ranges' pages kept, outside the chunks or the arena or refused.
+///
+/// # Safety
+///
+/// As [`map`]; nothing reads the ranges' contents again before writing
+/// them.
+pub unsafe fn give_up_pages(map: *mut u8, ranges: &[(usize, usize)]) -> (u64, u64, u64) {
+    let map = unsafe { ResourceMap::new(map) };
+    let chunks: Vec<(usize, usize)> = (0..map.processor())
+        .map(|index| {
+            (
+                map.destination(index),
+                usize::try_from(map.size(index)).unwrap_or(0),
+            )
+        })
+        .collect();
+    let (mut discarded, mut reset, mut kept) = (0_u64, 0_u64, 0_u64);
+    for &(start, bytes) in ranges {
+        let first = start.next_multiple_of(PAGE);
+        let end = start.saturating_add(bytes) / PAGE * PAGE;
+        if end <= first {
+            continue;
+        }
+        let length = u64::try_from(end - first).unwrap_or(0);
+        let in_chunk = chunks
+            .iter()
+            .any(|&(at, size)| first >= at && end <= at.saturating_add(size));
+        let in_arena = arena()
+            .as_ref()
+            .is_some_and(|arena| arena.holds(first) && arena.holds(end - 1));
+        if !in_chunk || !in_arena {
+            kept += length;
+        } else if unsafe { ravana_sys::vm::discard(first, end - first) } {
+            discarded += length;
+        } else if unsafe { ravana_sys::vm::reset(first, end - first) } {
+            reset += length;
+        } else {
+            kept += length;
+        }
+    }
+    (discarded, reset, kept)
 }
 
 /// In the place of the pager's `alloc_block(size)`: a block of the arena
