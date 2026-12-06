@@ -521,7 +521,7 @@ pub fn decide(bind: u16, flags: u16, (start, length): (usize, usize)) -> Result<
 /// Registers an object over `[start, start + length)` in `heap`, borrowed
 /// when its memory was handed to its making, in place of every object
 /// sharing a byte with it, whose release was not seen and whose copies
-/// lists keep: the object.
+/// lists keep, and of every take and read-back object there: the object.
 fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
     let object = Arc::new(Object {
         start,
@@ -551,6 +551,8 @@ fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Obje
     };
     ANY.store(true, Ordering::Release);
     tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
+    super::taken::let_go_over(start, length);
+    super::readbacks::let_go_over(start, length);
     tally(
         match heap {
             Heap::WriteCombined => Counted::Registered,
@@ -607,7 +609,10 @@ pub fn creating(asked: Creating) {
 /// allocates the memory, the making is decided now, so whatever it sets up
 /// there already finds the object. A buffer the card writes and the
 /// processor reads back is a read-back object, `super::readbacks`, when
-/// they are on, else another class's.
+/// they are on, else another class's. One made the card's, a read-back
+/// object or a take, lets go of the objects, and of the other class of the
+/// card's, over its memory, as any other making over them does, so no
+/// stale copy stands in front of its own.
 pub fn registering(start: u64, width: u64) {
     let (Ok(start), Ok(length)) = (usize::try_from(start), usize::try_from(width)) else {
         return;
@@ -627,6 +632,8 @@ pub fn registering(start: u64, width: u64) {
         }
         if super::readbacks::registering(asked, start, length) {
             making.owned = true;
+            let_go_over(start, length);
+            super::taken::let_go_over(start, length);
             return;
         }
         if asked.bind & 0x80 != 0 && (asked.flags >> 3) & 2 != 0 && heap_of(start, 1).is_some() {
@@ -635,6 +642,8 @@ pub fn registering(start: u64, width: u64) {
         }
         if super::taken::registering(asked, start, length) {
             making.owned = true;
+            let_go_over(start, length);
+            super::readbacks::let_go_over(start, length);
             return;
         }
         if !wanted() {

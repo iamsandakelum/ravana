@@ -56,6 +56,47 @@ pub fn costs_on() -> bool {
     COSTS_ON.on()
 }
 
+/// A call's parts timed as it runs, with `RAVANA_THIN_COSTS=1`: each lap
+/// counts the nanoseconds since the last, or the beginning, into the
+/// total of its part among `spent`; nothing timed without the switch.
+#[derive(Debug)]
+pub struct Laps<'a, const N: usize> {
+    /// The totals, by part.
+    spent: &'a [AtomicU64; N],
+    /// When the part being timed began.
+    at: Option<Instant>,
+}
+
+impl<'a, const N: usize> Laps<'a, N> {
+    /// Begins timing into `spent` when the switch is on.
+    pub fn begin(spent: &'a [AtomicU64; N]) -> Self {
+        Self {
+            spent,
+            at: costs_on().then(Instant::now),
+        }
+    }
+
+    /// Counts the time since the last lap, or the beginning, as `part`.
+    pub fn lap(&mut self, part: usize) {
+        let Some(at) = self.at.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let nanos = u64::try_from(now.duration_since(*at).as_nanos()).unwrap_or(u64::MAX);
+        if let Some(total) = self.spent.get(part) {
+            total.fetch_add(nanos, Ordering::Relaxed);
+        }
+        *at = now;
+    }
+}
+
+/// The totals of `spent`, each counted from zero again.
+pub fn take_laps<const N: usize>(spent: &[AtomicU64; N]) -> [u64; N] {
+    spent
+        .each_ref()
+        .map(|total| total.swap(0, Ordering::Relaxed))
+}
+
 /// The most threads.
 const MOST_THREADS: usize = 32;
 
