@@ -15,6 +15,7 @@ mod phases;
 mod releases;
 mod settings;
 mod structures;
+mod tables;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
@@ -30,6 +31,7 @@ pub use settings::{
     BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
 };
 pub use structures::StructureMemory;
+pub use tables::{TableFills, TableLayout};
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +174,8 @@ pub struct Hooks {
     pub pager_releases: PagerReleases,
     /// Where the uploads of constant buffers pass their alignment.
     pub constant_uploads: ConstantUploads,
+    /// The fills of descriptor tables.
+    pub table_fills: TableFills,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -272,6 +276,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     render_phases: phases::RENDER_PHASES_1_0_2_1,
     pager_releases: releases::PAGER_RELEASES_1_0_2_1,
     constant_uploads: constants::CONSTANT_UPLOADS_1_0_2_1,
+    table_fills: tables::TABLE_FILLS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -509,6 +514,32 @@ mod tests {
         assert_eq!(
             uploads.verify(base, &super::ALIGN_16, |address, _| address != base + third),
             Some(third)
+        );
+    }
+
+    /// The descriptor table fills lie in the code with starts a jump fits
+    /// in, nothing in them moved, a layout's fields inside its head before
+    /// its entries, and the check names the first fill that differs.
+    #[test]
+    fn the_table_fills_lie_in_the_code() {
+        let fills = HOOKS_1_0_2_1.table_fills;
+        for (_, function) in fills.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let layout = fills.layout;
+        assert!(layout.count_at + 2 <= layout.resources_at);
+        assert!(layout.resources_at < layout.unordered_at);
+        assert!(layout.unordered_at < layout.constants_at);
+        assert!(layout.constants_at < layout.entries_at);
+        assert!(layout.slot_shift + 10 <= 32);
+        let base = 0x1_4000_0000;
+        assert_eq!(fills.verify(base, |_, _| true), None);
+        let compute = base + fills.compute.offset;
+        assert_eq!(
+            fills.verify(base, |address, _| address != compute),
+            Some(fills.compute.offset)
         );
     }
 
