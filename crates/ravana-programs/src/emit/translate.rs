@@ -11,7 +11,7 @@ use crate::ShaderError;
 use crate::container::{Container, Tag};
 use crate::dxil::container::Kind;
 use crate::emit::EmitError;
-use crate::emit::binding::{StructureView, UserWord};
+use crate::emit::binding::{StructureView, UserWord, WordKind};
 use crate::emit::console_signature::{self, ConsoleSignatures};
 use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
 use crate::emit::ladder::{Emitted, Ladder, Rung};
@@ -70,6 +70,66 @@ pub struct HostProgram {
     pub structures: Vec<StructureView>,
     /// What the lift did to it, where it is listed and the lift was on.
     pub lift: Option<Lifted>,
+}
+
+impl HostProgram {
+    /// What it declares, as one line: the dwords of user data with what
+    /// each word it reads holds, `index:kind/root parameter/dword`; the
+    /// title's root views by kind; the host top levels of its ray queries;
+    /// the spaces of its ordered views; and its immediate samplers, each
+    /// `slot:` its four console words in hexadecimal, `/compare` after
+    /// those of one that compares.
+    pub fn interface(&self) -> String {
+        let finished = &self.finished;
+        let list = |registers: &[u32]| {
+            registers
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let words: Vec<String> = self
+            .user_words
+            .iter()
+            .map(|word| {
+                let kind = match word.kind {
+                    WordKind::Constants => String::from("constant"),
+                    WordKind::Table => String::from("table"),
+                    WordKind::Host(host) => format!("{host:?}"),
+                };
+                format!("{}:{kind}/{}/{}", word.index, word.slot, word.dword)
+            })
+            .collect();
+        let spaces: Vec<u32> = finished.ordered.iter().map(|table| table.space).collect();
+        let samplers = match finished.samplers {
+            0 => String::from("none"),
+            count => format!("s0 to s{}", count - 1),
+        };
+        let sampler_words: Vec<String> = self
+            .sampler_words
+            .iter()
+            .enumerate()
+            .map(|(slot, [first, second, third, fourth])| {
+                let compares = u32::try_from(slot)
+                    .ok()
+                    .and_then(|slot| 1_u64.checked_shl(slot))
+                    .is_some_and(|bit| finished.comparisons & bit != 0);
+                let mark = if compares { "/compare" } else { "" };
+                format!("{slot}:{first:08x}/{second:08x}/{third:08x}/{fourth:08x}{mark}")
+            })
+            .collect();
+        format!(
+            "user data b0 space0 {} dwords [{}]; constant buffers b space1 [{}]; raw views t space1 [{}]; raw views u space1 [{}]; structures t space1 [{}]; ordered views from u0 of spaces [{}]; samplers {samplers} space0 [{}]",
+            finished.user_dwords,
+            words.join(" "),
+            list(&finished.root_cbvs),
+            list(&finished.root_srvs),
+            list(&finished.root_uavs),
+            list(&finished.structures),
+            list(&spaces),
+            sampler_words.join(" "),
+        )
+    }
 }
 
 /// Why a container is not translated.

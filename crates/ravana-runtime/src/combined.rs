@@ -100,7 +100,7 @@ fn word(address: usize) -> u16 {
 }
 
 /// The game's buffer at `buffer` as `layout` places what it holds.
-fn buffer_at(layout: &BufferLayout, buffer: usize) -> Buffer {
+pub(crate) fn buffer_at(layout: &BufferLayout, buffer: usize) -> Buffer {
     let count = usize::try_from(dword(buffer + layout.count_at)).unwrap_or(0);
     let stride = usize::from(word(buffer + layout.stride_at) & 0xFFF);
     Buffer {

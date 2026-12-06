@@ -8,6 +8,7 @@
 
 pub mod aside;
 pub mod copy;
+pub mod fills;
 pub mod fit;
 pub mod heap;
 pub mod helpers;

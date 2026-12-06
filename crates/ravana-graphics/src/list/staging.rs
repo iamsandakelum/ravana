@@ -1,16 +1,16 @@
 //! The texture uploads lead-ins stage that are still on the card, and
-//! their cap, `RAVANA_STAGING_CAP_MB`, off unless a whole number of MiB
-//! above 0. Each upload a lead-in records holds its staging buffer until
-//! the submission has landed and the lead-in is reset, counted here
-//! meanwhile. With the cap set and those bytes past it, a submission whose
-//! lists ask an upload that may not wait first waits for the flights in
-//! the air to land until they are back under it, a backlog the card has to
-//! clear anyway, so the staging of submissions in flight no longer grows
-//! the upload memory in bursts; its own uploads then stage whatever they
-//! need, so one over the cap alone still goes. Uploads that may wait are
-//! carried to a later submission while the cap is passed. A line a second
-//! tells the MiB staged, held now and at most, the waits with their
-//! milliseconds and the longest, and the uploads carried.
+//! their cap, `RAVANA_STAGING_CAP_MB`, 256 MiB unless set to another whole
+//! number, 0 or less turning it off. Each upload a lead-in records holds
+//! its staging buffer until the submission has landed and the lead-in is
+//! reset, counted here meanwhile. With the cap set and those bytes past
+//! it, a submission whose lists ask an upload that may not wait first
+//! waits for the flights in the air to land until they are back under it,
+//! a backlog the card has to clear anyway, so the staging of submissions in
+//! flight no longer grows the upload memory in bursts; its own uploads then
+//! stage whatever they need, so one over the cap alone still goes. Uploads
+//! that may wait are carried to a later submission while the cap is
+//! passed. A line a second tells the MiB staged, held now and at most, the
+//! waits with their milliseconds and the longest, and the uploads carried.
 
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,8 +22,12 @@ use super::host::HostList;
 use crate::memory::factory::{self, Buffer};
 
 /// The most MiB of lead-ins' staging on the card before a submission
-/// waits: `RAVANA_STAGING_CAP_MB`, a whole number above 0; off otherwise.
+/// waits: `RAVANA_STAGING_CAP_MB`, a whole number, 0 or less for none;
+/// [`CAP`] unless set.
 static CAP_MB: Number = Number::new("RAVANA_STAGING_CAP_MB");
+
+/// The cap unless the switch sets another: 256 MiB.
+const CAP: u64 = 256 << 20;
 
 /// The bytes of staging buffers lead-ins hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
@@ -84,12 +88,13 @@ fn note_waiting(waiting: bool) {
 #[cfg(not(test))]
 const fn note_waiting(_waiting: bool) {}
 
-/// The cap in bytes the switch's whole number `mb` gives: none unless it
-/// is above 0.
+/// The cap in bytes the switch's whole number `mb` gives: 256 MiB when
+/// it is unset, none when it is 0 or less.
 pub const fn bytes_of(mb: Option<i64>) -> Option<u64> {
     match mb {
+        None => Some(CAP),
         Some(mb) if mb > 0 => Some(mb.unsigned_abs().saturating_mul(1 << 20)),
-        _ => None,
+        Some(_) => None,
     }
 }
 

@@ -212,7 +212,9 @@ pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
 /// its copy. In the title's graphics heap while it is fed, its one copy,
 /// made and filled when there is none; inside a buffer object, a buffer
 /// taken as the card's or a read-back object, its copy, made when it has
-/// none; outside, the window holding the range, made when there is none.
+/// none, one in the alias pool with a copy on the card alone
+/// (`super::owned`); outside, the window holding the range, made when
+/// there is none.
 /// `None` when the range overflows or no buffer can be made.
 pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
     if let Some(fed) = super::feed::fed_for(host, address, length.max(1)) {
@@ -249,6 +251,10 @@ pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
         return Some(Arc::clone(copy));
     }
     let length = entry.end - key.0;
+    if let Some(copy) = super::owned::made(host, key.0, length) {
+        entry.copy = Some(Arc::clone(&copy));
+        return Some(copy);
+    }
     let size = length.div_ceil(super::copy::PAGE) * super::copy::PAGE;
     if !room_for(size) {
         return None;

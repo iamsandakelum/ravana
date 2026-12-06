@@ -159,11 +159,15 @@ fn copy_now(host: &Host, from: &Buffer, to: &Buffer, len: u64) {
     host.run_now(&[Some(list.cast().unwrap())]).unwrap();
 }
 
-/// On the card: two upload buffers cut from a kept heap carry their bytes
-/// in two submissions through a card buffer cut from another into a
-/// read-back buffer; heaps were made resident once each, however many
-/// buffers they hold; and the upload buffers' pieces rest once destroyed
-/// and come back once the card is done.
+/// On the card: two buffers the processor writes, cut from a kept heap
+/// of write-back memory, carry their bytes in two submissions through a
+/// card buffer cut from another into a read-back buffer; heaps were made
+/// resident once each, however many buffers they hold; and the written
+/// buffers' pieces rest once destroyed and come back once the card has run
+/// everything sent before. Nothing else in the run cuts write-back memory,
+/// so no other test's pieces rest in that table meanwhile, as they do in
+/// the upload table, where the releasing thread gives back earlier tests'
+/// buffers whenever it gets to them.
 #[test]
 fn placed_buffers_on_the_card() {
     let _turn = crate::tests::host::CARD
@@ -176,7 +180,7 @@ fn placed_buffers_on_the_card() {
     let size = usize::try_from(len).unwrap();
     let heaps_before = residency::made_by(Maker::Heap);
     let uploads: Vec<Buffer> = (0..2)
-        .map(|_| factory::cut(host, Kind::Upload, len).unwrap())
+        .map(|_| factory::cut(host, Kind::WriteBack, len).unwrap())
         .collect();
     let card = factory::cut(host, Kind::Unordered, len).unwrap();
     let back = factory::make(host, Kind::ReadBack, len).unwrap();
@@ -192,15 +196,17 @@ fn placed_buffers_on_the_card() {
         copy_now(host, &card, &back, len);
         assert_eq!(read(&back, size), sent, "round {round}");
     }
-    let resting = super::figures(Place::Upload).resting;
+    let resting = super::figures(Place::WriteBack).resting;
     drop(uploads);
-    let rested = super::figures(Place::Upload).resting;
+    let rested = super::figures(Place::WriteBack).resting;
     assert!(rested >= resting + 2 * piece_len(len).unwrap(), "{rested}");
+    host.run_now(&[]).unwrap();
     super::sweep(host);
-    let figures = super::figures(Place::Upload);
+    let again = factory::cut(host, Kind::WriteBack, len);
+    let figures = super::figures(Place::WriteBack);
     assert!(figures.resting < rested, "{figures:?}");
-    assert!(factory::cut(host, Kind::Upload, len).is_some());
-    drop((card, back));
+    assert!(again.is_some());
+    drop((card, back, again));
 }
 
 /// On the card, eight threads each cutting a piece of the most bytes from
