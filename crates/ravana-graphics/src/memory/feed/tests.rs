@@ -5,8 +5,9 @@
 
 use std::sync::{Arc, PoisonError};
 
-use super::{Event, HEAP_FLAGS, cards_own, holds, hooked, made, send, written};
+use super::{Cut, Event, Feed, HEAP_FLAGS, cards_own, holds, hooked, made, send, written};
 use crate::list::host::HostList;
+use crate::memory::arena::{Arenas, Want};
 use crate::memory::factory::{Kind, make};
 
 /// The `bytes` bytes from `at` of `resource` on the card, read back by a
@@ -97,4 +98,64 @@ fn the_heap_is_fed_at_announcements() {
             &read[from..to.min(from + 32)]
         );
     }
+}
+
+/// On the card: copies go up in the order cut and only with their bytes.
+/// Three copies cut in turn are numbered in turn; a send takes those cut
+/// before it only once each has its bytes, whichever was marked first,
+/// and leaves the one cut after it queued for the next, its mark found by
+/// its number though the queue moved.
+#[test]
+fn copies_go_up_in_the_order_cut() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut memory = Want {
+        length: 64,
+        own: false,
+    }
+    .make(host);
+    if memory.is_none() {
+        return;
+    }
+    let mut feed = Feed {
+        heap: None,
+        queued: Vec::new(),
+        arenas: Arenas::new(),
+        cards_own: Vec::new(),
+        next: 0,
+        front: 0,
+        waiting: 0,
+    };
+    let start = 0x1000_usize;
+    let cuts: Vec<Cut> = (0..3)
+        .map(|piece| {
+            let from = start + piece * 64;
+            feed.cut(start, (from, from + 64), &mut memory).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        cuts.iter().map(|cut| cut.number).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert!(feed.taken_before(0) && !feed.taken_before(1));
+    feed.mark(&cuts[1..2]);
+    assert!(!feed.taken_before(2));
+    feed.mark(&cuts[..1]);
+    assert!(feed.taken_before(2) && !feed.taken_before(3));
+    let sent = feed.take_before(2);
+    assert_eq!(
+        sent.iter()
+            .map(|queued| (queued.number, queued.at))
+            .collect::<Vec<_>>(),
+        [(0, 0), (1, 64)]
+    );
+    assert_eq!((feed.front, feed.queued.len()), (2, 1));
+    feed.mark(&cuts[2..]);
+    assert!(feed.taken_before(3));
+    assert_eq!(feed.take_before(3).len(), 1);
+    assert_eq!((feed.front, feed.next), (3, 3));
 }
