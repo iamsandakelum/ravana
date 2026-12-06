@@ -1,5 +1,6 @@
 //! AMD's FidelityFX API on the PC, for FSR in place of the game's own
-//! upscaler: the three libraries `ravana get fsr` fetches, each checked for
+//! upscaler and for FSR's frame generation on AMD's swap chain: the three
+//! libraries `ravana get fsr` fetches, each checked for
 //! AMD's signature without going online, the upscaler's and frame
 //! generation's loaded by their full paths before the loader, so the loader
 //! takes those and no copy of the same name beside the program; the
@@ -41,7 +42,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// The folder of AMD's release under Ravana's data folder.
 const FOLDER: &str = "amd-fidelityfx-v2.4.0";
@@ -193,13 +194,14 @@ pub struct MakeUpscaler {
     pub message: Option<Message>,
 }
 
-/// The version part of an upscaler's creation.
+/// The version part of a creation, its type set for the effect it is a
+/// part of.
 #[repr(C)]
 #[derive(Debug)]
-pub struct UpscalerVersion {
+pub struct VersionPart {
     /// The head.
     pub header: Header,
-    /// The API's version Ravana is built against.
+    /// The effect API's version Ravana is built against.
     pub version: u32,
 }
 
@@ -783,7 +785,7 @@ pub fn make_upscaler(
         header: Header::of(BACKEND_DX12),
         device: device.as_raw(),
     };
-    let mut version = UpscalerVersion {
+    let mut version = VersionPart {
         header: Header {
             kind: UPSCALER_VERSION_PART,
             next: std::ptr::from_mut(&mut backend).cast(),
@@ -848,4 +850,464 @@ pub fn jitter_phases(
 /// answer.
 pub fn dispatch(api: &Api, context: &mut *mut c_void, call: &mut UpscaleCall) -> u32 {
     unsafe { (api.dispatch)(std::ptr::from_mut(context), call.header()) }
+}
+
+/// The type of frame generation's configuration.
+const CONFIGURE_FRAMES: u64 = 0x2_0002;
+
+/// The type of frame generation's dispatch, which AMD's swap chain hands
+/// Ravana's callback.
+pub const DISPATCH_FRAMES: u64 = 0x2_0003;
+
+/// The type of frame generation's preparation, its second version.
+const PREPARE_FRAMES: u64 = 0x2_000C;
+
+/// The type of the version part of frame generation's creation.
+const FRAMES_VERSION_PART: u64 = 0x2_000E;
+
+/// The type of the version part of the swap chain's creation.
+const SWAP_CHAIN_VERSION_PART: u64 = 0x3_000B;
+
+/// The type of a key and value set on the swap chain.
+const SWAP_CHAIN_KEY_VALUE: u64 = 0x3_0008;
+
+/// The swap chain's key of its pacing's tuning.
+const PACING_TUNING: u64 = 2;
+
+/// The type of the swap chain's wait for the presents it holds.
+const WAIT_FOR_PRESENTS: u64 = 0x3_0007;
+
+/// The frame generation API's version Ravana is built against, SDK
+/// 2.4.0's 4.0.2.
+pub const FRAMES_VERSION: u32 = (4 << 22) | 2;
+
+/// The swap chain API's version Ravana is built against, 4.0.0, which the
+/// 3.1.7 swap chain takes too.
+pub const SWAP_CHAIN_VERSION: u32 = 4 << 22;
+
+/// Frame generation's creation flags the game's upscaler shares, by the
+/// same bits: motion vectors at the output's size, motion vectors that
+/// cancel the jitter, inverted depth and an infinite far plane.
+pub const FRAMES_FLAGS_SHARED: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
+
+/// Frame generation's creation flag for a back buffer of linear colour of
+/// high dynamic range.
+pub const FRAMES_HDR: u32 = 1 << 5;
+
+/// Frame generation's creation.
+#[repr(C)]
+#[derive(Debug)]
+pub struct MakeFrames {
+    /// The head.
+    pub header: Header,
+    /// Its flags.
+    pub flags: u32,
+    /// The size frames are shown at.
+    pub display: [u32; 2],
+    /// The largest size the scene is drawn at.
+    pub render: [u32; 2],
+    /// The back buffer's format, as the API numbers formats.
+    pub format: u32,
+}
+
+/// The swap chain's creation for a window.
+#[repr(C)]
+#[derive(Debug)]
+pub struct MakeSwapChain {
+    /// The head.
+    pub header: Header,
+    /// Where the swap chain made goes.
+    pub chain: *mut *mut c_void,
+    /// The window.
+    pub window: *mut c_void,
+    /// The swap chain's description.
+    pub description: *const c_void,
+    /// Its full-screen description; null for a window.
+    pub fullscreen: *const c_void,
+    /// The factory it is made from.
+    pub factory: *mut c_void,
+    /// The queue frames are presented on.
+    pub queue: *mut c_void,
+}
+
+/// A part of the back buffer: its left, top, width and height.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rect {
+    /// Its left edge.
+    pub left: i32,
+    /// Its top edge.
+    pub top: i32,
+    /// Its width.
+    pub width: i32,
+    /// Its height.
+    pub height: i32,
+}
+
+/// The function AMD's swap chain hands each frame's generation to, with
+/// the user value given at configuration.
+pub type Generate = unsafe extern "C" fn(*mut DispatchFrames, *mut c_void) -> u32;
+
+/// Frame generation's configuration for a frame.
+#[repr(C)]
+#[derive(Debug)]
+pub struct ConfigureFrames {
+    /// The head.
+    pub header: Header,
+    /// AMD's swap chain.
+    pub swap_chain: *mut c_void,
+    /// The function composing the interface onto shown frames; none for
+    /// AMD's own.
+    pub present: *mut c_void,
+    /// Its user value.
+    pub present_user: *mut c_void,
+    /// The function generating frames.
+    pub generate: Option<Generate>,
+    /// Its user value.
+    pub generate_user: *mut c_void,
+    /// Whether frames are generated.
+    pub enabled: bool,
+    /// Whether generation may run on the compute queue.
+    pub asynchronous: bool,
+    /// The back buffer without the interface; none.
+    pub hudless: Resource,
+    /// Dispatch flags.
+    pub flags: u32,
+    /// Whether only generated frames are shown.
+    pub only_generated: bool,
+    /// The part of the back buffer generated.
+    pub rect: Rect,
+    /// The frame's number.
+    pub frame: u64,
+}
+
+/// Frame generation's preparation of a frame's inputs.
+#[repr(C)]
+#[derive(Debug)]
+pub struct PrepareFrames {
+    /// The head.
+    pub header: Header,
+    /// The frame's number.
+    pub frame: u64,
+    /// Dispatch flags.
+    pub flags: u32,
+    /// The list it is recorded into.
+    pub list: *mut c_void,
+    /// The size the scene was drawn at.
+    pub render: [u32; 2],
+    /// The jitter of the scene's samples.
+    pub jitter: [f32; 2],
+    /// What turns the motion vectors into pixels.
+    pub motion_scale: [f32; 2],
+    /// The milliseconds since the last frame.
+    pub frame_ms: f32,
+    /// Whether the history starts again.
+    pub reset: bool,
+    /// The near plane.
+    pub near: f32,
+    /// The far plane.
+    pub far: f32,
+    /// The vertical field of view in radians.
+    pub fov: f32,
+    /// View space units to metres.
+    pub metres: f32,
+    /// The depth.
+    pub depth: Resource,
+    /// The motion vectors.
+    pub motion: Resource,
+    /// The camera's place in the world.
+    pub position: [f32; 3],
+    /// Its up.
+    pub up: [f32; 3],
+    /// Its right.
+    pub right: [f32; 3],
+    /// Its forward.
+    pub forward: [f32; 3],
+}
+
+/// Frame generation's dispatch, as AMD's swap chain hands it over.
+#[repr(C)]
+#[derive(Debug)]
+pub struct DispatchFrames {
+    /// The head.
+    pub header: Header,
+    /// The list to record into.
+    pub list: *mut c_void,
+    /// The frame generated from.
+    pub colour: Resource,
+    /// Where the generated frames go.
+    pub outputs: [Resource; 4],
+    /// How many frames to generate.
+    pub generated: u32,
+    /// Whether generation starts again.
+    pub reset: bool,
+    /// The back buffer's transfer function.
+    pub transfer: u32,
+    /// The least and most luminance, in nits.
+    pub luminance: [f32; 2],
+    /// The part of the back buffer generated.
+    pub rect: Rect,
+    /// The frame's number.
+    pub frame: u64,
+}
+
+/// A key and value set on the swap chain.
+#[repr(C)]
+#[derive(Debug)]
+pub struct SwapChainKeyValue {
+    /// The head.
+    pub header: Header,
+    /// The key.
+    pub key: u64,
+    /// A whole number set.
+    pub value: u64,
+    /// What a pointer set points at.
+    pub pointer: *mut c_void,
+}
+
+/// The tuning of the swap chain's pacing.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PacingTuning {
+    /// The safety margin of the pacing's sleep, in milliseconds.
+    pub safety_ms: f32,
+    /// How much of the frame times' variance is taken off the target.
+    pub variance: f32,
+    /// Whether the pacing's spin may sleep.
+    pub hybrid_spin: bool,
+    /// How long to spin before sleeping, in the timer's units.
+    pub spin_time: u32,
+    /// Whether a fence is waited for rather than spun on.
+    pub fence_wait: bool,
+}
+
+/// Ravana's tuning of the swap chain's pacing, as AMD's sample tunes it
+/// for a laptop: its margins, a spin that may sleep after two of the
+/// timer's units, and fences waited for, so a core is not kept busy.
+pub const RAVANA_PACING: PacingTuning = PacingTuning {
+    safety_ms: 0.1,
+    variance: 0.1,
+    hybrid_spin: true,
+    spin_time: 2,
+    fence_wait: true,
+};
+
+/// Makes AMD's frame generation swap chain with `api` for the window
+/// `window`, as `description` describes it, from `factory`, presenting on
+/// `queue`: the swap chain context and the swap chain, or the API's answer
+/// when it refuses.
+///
+/// # Errors
+///
+/// The API's answer when it makes no swap chain.
+pub fn make_swap_chain(
+    api: &Api,
+    factory: *mut c_void,
+    queue: *mut c_void,
+    window: *mut c_void,
+    description: *const c_void,
+) -> Result<(*mut c_void, *mut c_void), u32> {
+    let mut chain: *mut c_void = std::ptr::null_mut();
+    let mut version = VersionPart {
+        header: Header::of(SWAP_CHAIN_VERSION_PART),
+        version: SWAP_CHAIN_VERSION,
+    };
+    let mut make = MakeSwapChain {
+        header: Header {
+            kind: MAKE_SWAP_CHAIN,
+            next: std::ptr::from_mut(&mut version).cast(),
+        },
+        chain: &raw mut chain,
+        window,
+        description,
+        fullscreen: std::ptr::null(),
+        factory,
+        queue,
+    };
+    let mut context: *mut c_void = std::ptr::null_mut();
+    let code = unsafe {
+        (api.create)(
+            &raw mut context,
+            std::ptr::from_mut(&mut make).cast(),
+            std::ptr::null(),
+        )
+    };
+    if code != OK || context.is_null() || chain.is_null() {
+        return Err(code);
+    }
+    Ok((context, chain))
+}
+
+/// Makes AMD's frame generation with `api` on `device`: `flags`, frames
+/// shown at `display`, the scene drawn at most at `render`, the back
+/// buffer in the API's format `format`; the context, or the API's answer
+/// when it refuses.
+///
+/// # Errors
+///
+/// The API's answer when it makes no frame generation.
+pub fn make_frames(
+    api: &Api,
+    device: &ID3D12Device,
+    flags: u32,
+    (display, render): ([u32; 2], [u32; 2]),
+    format: u32,
+) -> Result<*mut c_void, u32> {
+    let mut backend = Backend {
+        header: Header::of(BACKEND_DX12),
+        device: device.as_raw(),
+    };
+    let mut version = VersionPart {
+        header: Header {
+            kind: FRAMES_VERSION_PART,
+            next: std::ptr::from_mut(&mut backend).cast(),
+        },
+        version: FRAMES_VERSION,
+    };
+    let mut make = MakeFrames {
+        header: Header {
+            kind: MAKE_FRAMES,
+            next: std::ptr::from_mut(&mut version).cast(),
+        },
+        flags,
+        display,
+        render,
+        format,
+    };
+    let mut context: *mut c_void = std::ptr::null_mut();
+    let code = unsafe {
+        (api.create)(
+            &raw mut context,
+            std::ptr::from_mut(&mut make).cast(),
+            std::ptr::null(),
+        )
+    };
+    if code != OK || context.is_null() {
+        return Err(code);
+    }
+    Ok(context)
+}
+
+/// Frame generation's configuration for frame `frame` on AMD's swap chain
+/// `swap_chain`: generation on when `enabled`, through `generate` with
+/// `user`, over `rect`; no interface composition of Ravana's, no back
+/// buffer without the interface and nothing on the compute queue.
+pub fn configuration(
+    swap_chain: *mut c_void,
+    (generate, user): (Option<Generate>, *mut c_void),
+    enabled: bool,
+    rect: Rect,
+    frame: u64,
+) -> ConfigureFrames {
+    ConfigureFrames {
+        header: Header::of(CONFIGURE_FRAMES),
+        swap_chain,
+        present: std::ptr::null_mut(),
+        present_user: std::ptr::null_mut(),
+        generate,
+        generate_user: user,
+        enabled,
+        asynchronous: false,
+        hudless: no_resource(),
+        flags: 0,
+        only_generated: false,
+        rect,
+        frame,
+    }
+}
+
+/// Configures the frame generation at `context` with `api` as
+/// `configuration` says: the API's answer.
+pub fn configure_frames(
+    api: &Api,
+    context: &mut *mut c_void,
+    configuration: &mut ConfigureFrames,
+) -> u32 {
+    unsafe {
+        (api.configure)(
+            std::ptr::from_mut(context),
+            std::ptr::from_mut(configuration).cast(),
+        )
+    }
+}
+
+/// A preparation of no inputs yet, for frame `frame`, recorded into
+/// `list`: its fields set by the caller.
+pub fn preparation(list: *mut c_void, frame: u64) -> PrepareFrames {
+    PrepareFrames {
+        header: Header::of(PREPARE_FRAMES),
+        frame,
+        flags: 0,
+        list,
+        render: [0, 0],
+        jitter: [0.0, 0.0],
+        motion_scale: [1.0, 1.0],
+        frame_ms: 0.0,
+        reset: false,
+        near: 0.0,
+        far: 0.0,
+        fov: 0.0,
+        metres: 1.0,
+        depth: no_resource(),
+        motion: no_resource(),
+        position: [0.0; 3],
+        up: [0.0; 3],
+        right: [0.0; 3],
+        forward: [0.0; 3],
+    }
+}
+
+/// Records `preparation` with `api` for the frame generation at
+/// `context`: the API's answer.
+pub fn prepare_frames(
+    api: &Api,
+    context: &mut *mut c_void,
+    preparation: &mut PrepareFrames,
+) -> u32 {
+    unsafe {
+        (api.dispatch)(
+            std::ptr::from_mut(context),
+            std::ptr::from_mut(preparation).cast(),
+        )
+    }
+}
+
+/// Records the generation AMD's swap chain hands over, `dispatch`, with
+/// `api` for the frame generation at `context`: the API's answer.
+///
+/// # Safety
+///
+/// `dispatch` is the live dispatch AMD's swap chain handed over.
+pub unsafe fn generate_frames(
+    api: &Api,
+    context: &mut *mut c_void,
+    dispatch: *mut DispatchFrames,
+) -> u32 {
+    unsafe { (api.dispatch)(std::ptr::from_mut(context), dispatch.cast()) }
+}
+
+/// Tunes the pacing of AMD's swap chain at `context` with `api` as
+/// `tuning` says: the API's answer.
+pub fn tune_pacing(api: &Api, context: &mut *mut c_void, tuning: PacingTuning) -> u32 {
+    let mut tuning = tuning;
+    let mut set = SwapChainKeyValue {
+        header: Header::of(SWAP_CHAIN_KEY_VALUE),
+        key: PACING_TUNING,
+        value: 0,
+        pointer: std::ptr::from_mut(&mut tuning).cast(),
+    };
+    unsafe {
+        (api.configure)(
+            std::ptr::from_mut(context),
+            std::ptr::from_mut(&mut set).cast(),
+        )
+    }
+}
+
+/// Waits with `api` until AMD's swap chain at `context` has shown every
+/// present it holds, so nothing of it calls a frame generation after: the
+/// API's answer.
+pub fn wait_for_presents(api: &Api, context: &mut *mut c_void) -> u32 {
+    let mut wait = Header::of(WAIT_FOR_PRESENTS);
+    unsafe { (api.dispatch)(std::ptr::from_mut(context), &raw mut wait) }
 }

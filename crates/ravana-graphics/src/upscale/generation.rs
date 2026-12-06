@@ -48,6 +48,18 @@ pub(crate) enum Input {
 }
 
 impl Input {
+    /// The input's texture with the card's state it rests in at the
+    /// present, for FSR's frame generation.
+    pub(crate) fn card(&self) -> (ID3D12Resource, u32) {
+        match self {
+            Self::Kept(texture) => (
+                texture.clone(),
+                u32::try_from(super::kept::INPUT_REST.0).unwrap_or(0),
+            ),
+            Self::Live(copy) => (copy.texture().clone(), copy.state_now()),
+        }
+    }
+
     /// The input as frame generation is given it, with its state.
     fn resource(&self) -> abi::Resource {
         match self {
@@ -179,6 +191,46 @@ pub fn running() -> bool {
     proxied() && library::generation().is_some()
 }
 
+/// Whether upscalings' inputs are noted for a frame generation that runs:
+/// DLSS's, or FSR's on AMD's swap chain.
+pub(crate) fn noting() -> bool {
+    running() || super::fsr_frames::running()
+}
+
+/// What a present prepares for FSR's frame generation: the depth and the
+/// motion vectors, each with the card's state it rests in, and the camera.
+#[derive(Debug, Clone)]
+pub(crate) struct Fresh {
+    /// The depth.
+    pub depth: (ID3D12Resource, u32),
+    /// The motion vectors.
+    pub motion: (ID3D12Resource, u32),
+    /// The camera and how to read the inputs, its history started again
+    /// where an upscaling was missed.
+    pub view: View,
+}
+
+/// The newest upscaling submitted since the last present took one, for
+/// FSR's frame generation, now taken, its history started again where it
+/// says so or upscalings between were never presented: none when there is
+/// none.
+pub(crate) fn take_fresh() -> Option<Fresh> {
+    let noted = SUBMITTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|noted| noted.number > PRESENTED.load(Ordering::Relaxed))
+        .cloned()?;
+    let presented = PRESENTED.swap(noted.number, Ordering::Relaxed);
+    let mut view = noted.view;
+    view.reset = starts_again(noted.number, presented, true, view.reset);
+    Some(Fresh {
+        depth: noted.depth.card(),
+        motion: noted.motion.card(),
+        view,
+    })
+}
+
 /// The card memory frame generation estimates it takes, in bytes, as last
 /// read while it runs; 0 when it does not run.
 pub fn card_bytes() -> u64 {
@@ -243,12 +295,12 @@ pub fn shown_each() -> u32 {
     }
 }
 
-/// Notes the inputs of an upscaling DLSS records, its depth and motion
-/// vectors `inputs` with `view`, for the present after its list's
-/// submission; its number, for the list to carry, while frame generation
-/// runs.
+/// Notes the inputs of an upscaling DLSS or FSR records, its depth and
+/// motion vectors `inputs` with `view`, for the present after its list's
+/// submission; its number, for the list to carry, while a frame generation
+/// runs, DLSS's or FSR's.
 pub(crate) fn note(inputs: [Input; 2], view: View) -> Option<u64> {
-    if !running() {
+    if !noting() {
         return None;
     }
     let number = NEXT.fetch_add(1, Ordering::Relaxed) + 1;

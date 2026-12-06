@@ -35,7 +35,7 @@ game's own code on your PC.
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
 <img alt="Hardware ray tracing, in progress" src="https://img.shields.io/badge/hardware%20ray%20tracing-in%20progress-D29922?style=flat-square">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="AMD FSR upscaling, being checked in play; FSR frame generation in progress" src="https://img.shields.io/badge/AMD%20FSR%20upscaling-checking%20in%20play-D29922?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD FSR upscaling and frame generation, being checked in play" src="https://img.shields.io/badge/AMD%20FSR%20upscaling%20%C2%B7%20frame%20generation-checking%20in%20play-D29922?style=flat-square&logo=amd&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
 <a href="#what-you-need">What you need</a> ·
@@ -347,7 +347,8 @@ nothing was:
 │   pipelines           built before play            │   AMD FSR Quality            1706x960  │
 ├────────────────────────────────────────────────────┤   AMD FSR Balanced           1505x847  │
 │   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Performance        1280x720  │
-│   and 2 more                                       │   AMD FSR Ultra Performance  853x480   │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │   AMD FSR Ultra Performance  853x480   │
+│   get D3D12           ready · Agility SDK 1.614.1  │ Enter starts the game                  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -518,7 +519,7 @@ vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
 upscaling = "auto"                # or "game", "dlaa", "dlss-quality", ...
 dlss_preset = "auto"              # DLSS's model: M on RTX 40 and 50, or "e" to "m"
 sharpening = "auto"               # or "off", 0.25, 0.5, 0.75, 1: NIS on DLSS's picture
-frame_generation = "off"          # "dlss-2x" on RTX 40; up to "dlss-6x" on RTX 50
+frame_generation = "off"          # "fsr-2x" anywhere; "dlss-2x" to "dlss-6x" by card
 ray_tracing = "off"               # or "software": the game's rays, slow
 dark_areas = 0.8                  # light for places ray tracing would reach, 0 to 4
 
@@ -665,7 +666,7 @@ the console's, given in the last column.
 | `upscaling` | How the picture is brought to the output's size. `auto`, the default, takes DLSS Balanced on an NVIDIA RTX card once DLSS's files are here (`ravana get dlss`, or D on the launch screen) and the game's own upscaler otherwise, and the launch screen says which and why; `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance` and `dlss-ultra-performance` choose one, and so do `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance` and `fsr-ultra-performance`, AMD FSR from `ravana get fsr`'s files, on any card; a choice saved wins. A change takes hold at the next start |
 | `dlss_preset` | The model DLSS rebuilds the picture with, one of NVIDIA's presets. `auto`, the default, takes M, the second-generation transformer and the sharpest, on RTX 40 and 50 cards, where it runs cheaply, and leaves DLSS its own choice on RTX 20 and 30, where M costs far more; `default` is DLSS's own, and `e`, `f`, `j`, `k`, `l` and `m` name a preset. A preset saved wins on every card. A change takes hold at the next start |
 | `sharpening` | How much NVIDIA Image Scaling (NIS) sharpens the picture DLSS makes, the step the console's upscaler leaves out. `auto`, the default, sharpens at 0.5, NVIDIA's middle strength, whenever the upscaling that runs is DLSS in any mode, DLAA too, and not at all with the game's own upscaler or FSR; `off` or a strength from 0.25 to 1 is kept as saved, so sharpening turned off stays off with DLSS. Higher brings out more detail and can ring at hard edges. The launch screen reads what `auto` comes to, and in the in-game menu a change takes hold at once while DLSS runs |
-| `frame_generation` | Frames DLSS shows between the game's own, which follow the card: `off` on every card, `dlss-2x` on RTX 40, and `dlss-2x` to `dlss-6x` on RTX 50 (Multi Frame Generation; `dlss-dynamic`, DLSS choosing, is listed there but not in this build yet). RTX 20 and 30 cards, other cards and an RTX card whose series its name does not tell make none, and the launch screen says why. A choice saved that the card cannot make is held to what it makes, and read so: DLSS 4x on an RTX 40 reads `2x on this card` and runs two. The frames need DLSS's files, and the runtime still holds them to what the card answers |
+| `frame_generation` | Frames shown between the game's own; `off`, the default, on every card. DLSS's follow the card: `dlss-2x` on RTX 40, and `dlss-2x` to `dlss-6x` on RTX 50 (Multi Frame Generation; `dlss-dynamic`, DLSS choosing, is listed there but not in this build yet), while RTX 20 and 30 cards, other cards and an RTX card whose series its name does not tell make none. A choice saved that the card cannot make is held to what it makes, and read so: DLSS 4x on an RTX 40 reads `2x on this card` and runs two. `fsr-2x`, AMD FSR's, shows two on any card, made from the depth and motion vectors of a DLSS or FSR upscaling, so not beside the game's own upscaler, and presented by AMD's own swap chain. Each needs its files, `ravana get dlss` or `ravana get fsr`, and the runtime still holds DLSS's to what the card answers |
 | `ray_tracing` | How the game's traced light, reflections and shadows are made. `off`, the default, lights the world without rays and fills dark areas in (`dark_areas` below); `software` runs the game's own rays on the shader cores, the console's picture but slow; `hardware`, on the card's ray-tracing hardware, is not finished, and the launch screen and the in-game menu show it as not in this build yet. A change takes hold at the next start |
 | `texture_detail` | How much of each streamed texture the card holds. `auto`, the default, keeps every level on a card with 12 GB of its own or more, and on a smaller one asks for a level fewer of every streamed texture while the card's memory runs short, two while it is past its budget, giving them back as room returns, so a big scene stays on the card rather than slowing to a crawl; `on-demand` does that on any card, and `all` always keeps every level the game asks for |
 | `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors. Not used with `ray_tracing = "hardware"`: Ravana builds the structures then, and the game's own traced light reaches those places |
@@ -750,7 +751,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_DLSS_JITTER` | `x,y`, two numbers | `1,1` | Multiplies the jitter DLSS is given each way, to try the other sign when the picture shimmers |
 | `RAVANA_DLSS_MV` | `x,y`, two numbers | `1,1` | Multiplies the motion vectors' scale DLSS is given each way, to try the other sign when moving things smear |
 | `RAVANA_DLSS_REACTIVE` | `0` | on | `0` leaves the game's reactive mask out of what DLSS reads |
-| `RAVANA_FRAME_GENERATION` | `off`, `dlss-2x`, `dlss-3x`, `dlss-4x`, `dlss-5x`, `dlss-6x`, `dlss-dynamic`, `fsr-2x` | `[graphics] frame_generation`, else `off` | Frames made between the game's own, and how many are shown for each it draws. The launcher sets it from the file, held to what the card's series makes (two on RTX 40, none on older cards), and the runtime takes it once frame generation runs. DLSS's is given copies of the depth and motion vectors the upscaling read, the picture without the game's interface where Ravana has it, and the interface itself, which it lays back over the frames it makes, so text and the map stay sharp |
+| `RAVANA_FRAME_GENERATION` | `off`, `dlss-2x`, `dlss-3x`, `dlss-4x`, `dlss-5x`, `dlss-6x`, `dlss-dynamic`, `fsr-2x` | `[graphics] frame_generation`, else `off` | Frames made between the game's own, and how many are shown for each it draws. The launcher sets it from the file, held to what the card's series makes (two on RTX 40, none on older cards), and the runtime takes it once frame generation runs. DLSS's is given copies of the depth and motion vectors the upscaling read, the picture without the game's interface where Ravana has it, and the interface itself, which it lays back over the frames it makes, so text and the map stay sharp. FSR's is given the same copies of the upscaling's depth and motion vectors with its camera at each present, through a swap chain AMD's FidelityFX makes for the window, its pacing set so no core is kept spinning; a present with no upscaling since the last is shown alone |
 | `RAVANA_GENERATION_BLUR` | `1` | off | While DLSS Frame Generation runs, gives the game its motion blur strength divided by the frames shown for each one drawn, as NVIDIA asks, so frames made between the game's own carry less blur. Off by default: the game keeps its settings where it saves them, so saving its settings while generation runs could keep the divided strength as yours |
 | `RAVANA_LOGO` | `0` | on | `0` leaves Ravana's logo off the start screen |
 | `RAVANA_VRAM_BUDGET_MB` | MiB, 2048 or more | what Windows grants, or `[graphics] vram_limit` | Caps the card memory Ravana plans for, to leave room for other programs or to try a smaller card |
@@ -1486,9 +1487,9 @@ here the upscaling left to Ravana is DLSS Balanced on an RTX card; DLSS's
 picture is then sharpened by NVIDIA Image Scaling at 0.5 unless
 `[graphics] sharpening` says otherwise, from NVIDIA's NIS shader, which is
 part of Ravana and needs no download. FSR upscaling runs from `ravana get
-fsr`'s files once you choose an FSR mode; FSR frame generation is still
-planned. The BCPack tables are different: the game needs them, and you import
-them from a file you have.
+fsr`'s files once you choose an FSR mode, and so does FSR frame generation,
+beside DLSS or FSR upscaling. The BCPack tables are different: the game
+needs them, and you import them from a file you have.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
@@ -1765,7 +1766,7 @@ newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 - [x] DLSS Frame Generation: 2x on RTX 40, up to 6x on RTX 50, every generated frame taken by DLSS
 - [ ] Frame generation given the game's picture without its interface and the game's own camera, so the interface stays clean and turns warp less (in progress)
 - [ ] AMD FSR upscaling in place of the game's own, through AMD's FidelityFX (`[graphics] upscaling = "fsr-quality"` and the other FSR modes): built, being checked in play
-- [ ] AMD FSR frame generation, for cards without DLSS Frame Generation (in progress)
+- [ ] AMD FSR frame generation, two frames for each drawn on any card, beside DLSS or FSR upscaling, presented by AMD's swap chain (`[graphics] frame_generation = "fsr-2x"`): built, being checked in play
 - [ ] Hardware ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card and its traced light run as ray queries (in progress)
 - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
 

@@ -229,9 +229,10 @@ struct Presenter {
 type Tagged = (ID3D12Resource, u32);
 
 /// The swap chain of `description` for the window `handle`, made from
-/// `factory`: through Streamline's proxies of the factory and the direct
-/// queue while frame generation runs, else, or where the proxy refuses it,
-/// on `host`'s queue as before.
+/// `factory`: by AMD's FidelityFX on `host`'s queue while FSR's frame
+/// generation is asked, through Streamline's proxies of the factory and the
+/// direct queue while DLSS's runs, else, or where either refuses it, on
+/// `host`'s queue as before.
 ///
 /// # Errors
 ///
@@ -242,6 +243,11 @@ fn make_chain(
     handle: HWND,
     description: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Result<IDXGISwapChain1, GraphicsError> {
+    if let Some(made) =
+        crate::upscale::fsr_frames::swap_chain(factory, host.queue(), handle, description)
+    {
+        return Ok(made);
+    }
     let through =
         crate::upscale::generation::swap_chain_factory(factory).and_then(|(proxy, queue)| {
             let made = unsafe {
@@ -425,6 +431,7 @@ impl Presenter {
     fn resize(&mut self, host: &Host, size: (u32, u32), format: u32) -> Result<(), GraphicsError> {
         host.run_now(&[])?;
         crate::upscale::generation::resizing();
+        crate::upscale::fsr_frames::resizing(&self.chain);
         check("ResizeBuffers", unsafe {
             self.chain.ResizeBuffers(
                 BUFFERS,
@@ -537,6 +544,7 @@ impl Presenter {
         };
         crate::list::barrier::laid::record_textures(&list, &laid_back);
         draw::finish(&list, target);
+        self.frames_prepared(host, &list, planned.place);
         if unsafe { list.Close() }.is_err() {
             return false;
         }
@@ -574,6 +582,20 @@ impl Presenter {
         let presenting = crate::upscale::generation::present_begins(number, &shows);
         self.present();
         crate::upscale::generation::present_ends(presenting.as_ref());
+    }
+
+    /// Records into the present's `list` on `host`, its last work, what
+    /// FSR's frame generation takes for the present of a picture filling
+    /// `place` of the back buffer, while it runs on AMD's swap chain.
+    fn frames_prepared(&self, host: &Host, list: &ID3D12GraphicsCommandList, place: Place) {
+        let back = [self.size.0, self.size.1];
+        let place = [place.top, place.left, place.width, place.height];
+        crate::upscale::fsr_frames::present_begins(
+            host,
+            list,
+            &self.chain,
+            (back, self.format, place),
+        );
     }
 
     /// The frame without the game's interface and the game's interface

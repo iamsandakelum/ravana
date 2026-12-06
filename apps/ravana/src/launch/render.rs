@@ -1034,7 +1034,7 @@ fn settings_pane(screen: &Screen, row: Item, width: usize) -> Pane {
 const fn uses(extra: Extra) -> &'static str {
     match extra {
         Extra::Dlss => "DLSS upscaling and frame generation use it",
-        Extra::Fsr => "nothing uses it yet",
+        Extra::Fsr => "FSR upscaling and frame generation use it",
         Extra::D3d12 => "used where Windows' own is older",
     }
 }
@@ -2690,7 +2690,7 @@ mod tests {
 │   preset              balanced · DLSS Balanced     │ get FSR                                   AMD FSR SDK v2.4.0 │
 │   upscaling           auto · DLSS Balanced         │ AMD FSR Upscaling and Frame Generation for any card,         │
 │   DLSS model          auto · M                     │ machine-learned on recent Radeon cards, checked by AMD's     │
-│   sharpening          auto · 0.5 with DLSS         │ signature. FSR upscaling uses it.                            │
+│   sharpening          auto · 0.5 with DLSS         │ signature. Both FSR settings use it.                         │
 │   frame generation    off                          │ Enter fetches FSR                                            │
 │   ray tracing         off · no rays                │ · about 83 MB from AMD's GitHub                              │
 │   frame rate          30 a second · as the console │ · every file checked by AMD's signature                      │

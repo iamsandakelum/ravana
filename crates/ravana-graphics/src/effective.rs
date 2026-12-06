@@ -1,8 +1,8 @@
 //! What runs of the ray tracing, upscaling and frame generation asked for,
 //! spec 15 3.1.6: read once from the variables the launcher gives the
-//! game, the one answer every reader takes. A value this build has no way
-//! of running runs as the build does, with the reason, and the start lines
-//! under target `d3d12` say so once.
+//! game, the one answer every reader takes. A value that cannot run as
+//! asked runs as the build can, with the reason, and the start lines under
+//! target `d3d12` say so once.
 
 use std::fmt;
 use std::str::FromStr;
@@ -10,10 +10,6 @@ use std::sync::OnceLock;
 
 use ravana_core::graphics::{FrameGeneration, FrameKind, RayTracing, Upscaling};
 use ravana_core::switches::Text;
-
-/// Why a value runs other than as asked while this build has no way of
-/// running it.
-pub const NOT_BUILT: &str = "not in this build yet";
 
 /// The ray tracing asked for.
 static RAY_TRACING: Text = Text::new("RAVANA_RAY_TRACING");
@@ -72,8 +68,8 @@ pub struct Effective {
 impl Effective {
     /// What this build runs of `ray_tracing`, `upscaling` and
     /// `frame_generation` asked for, one arm a setting, DLSS or FSR running
-    /// when `started` says the one asked started, and DLSS's frame
-    /// generation when `generation` does.
+    /// when `started` says the one asked started, and the frame generation
+    /// asked, DLSS's or FSR's, when `generation` does.
     pub const fn of(
         ray_tracing: RayTracing,
         upscaling: Upscaling,
@@ -117,8 +113,9 @@ pub const DYNAMIC_NOT_BUILT: &str =
 
 /// Frame generation's arm: DLSS's as asked once `generation` says it
 /// started, the frames shown capped at the first present by what the card
-/// answers, its own choice of them as two; else off with the reason; FSR's
-/// not made yet.
+/// answers, its own choice of them as two; FSR's as asked once it says
+/// AMD's libraries are loaded beside an upscaler that notes its inputs;
+/// else off with the reason.
 const fn frames(
     asked: FrameGeneration,
     generation: Result<(), &'static str>,
@@ -130,10 +127,10 @@ const fn frames(
             | FrameGeneration::Dlss3x
             | FrameGeneration::Dlss4x
             | FrameGeneration::Dlss5x
-            | FrameGeneration::Dlss6x,
+            | FrameGeneration::Dlss6x
+            | FrameGeneration::Fsr2x,
             Ok(()),
         ) => Outcome::as_asked(asked),
-        (FrameGeneration::Fsr2x, _) => Outcome::instead(asked, FrameGeneration::Off, NOT_BUILT),
         (FrameGeneration::DlssDynamic, Ok(())) => {
             Outcome::instead(asked, FrameGeneration::Dlss2x, DYNAMIC_NOT_BUILT)
         }
@@ -311,7 +308,7 @@ pub fn start() {
 mod tests {
     use ravana_core::graphics::{DlssMode, FrameGeneration, FsrMode, RayTracing, Upscaling};
 
-    use super::{DYNAMIC_NOT_BUILT, Effective, Line, NOT_BUILT, Outcome, lines, read};
+    use super::{DYNAMIC_NOT_BUILT, Effective, Line, Outcome, lines, read};
 
     /// Why DLSS did not start in these tests.
     const NOT_FETCHED: &str = "its files are not fetched (ravana get dlss)";
@@ -320,8 +317,9 @@ mod tests {
     /// warning; DLSS Quality where DLSS did not start runs the game's own,
     /// refused with the reason; DLSS 2x runs off with the same reason; each
     /// such line warns and names whose way was asked for; ray tracing off
-    /// runs as asked, told first without a warning, and FSR's upscaling as
-    /// asked once it started, its frame generation, not built, warning.
+    /// runs as asked, told first without a warning, and FSR's upscaling and
+    /// frame generation as asked once they started, no line warning; FSR's
+    /// frame generation without an upscaler runs off, warning.
     #[test]
     fn unbuilt_ways_run_as_the_build_does() {
         let effective = Effective::of(
@@ -371,11 +369,22 @@ mod tests {
         );
         assert_eq!(off.ray_tracing.runs, RayTracing::Off);
         assert_eq!(off.ray_tracing.why, None);
+        assert_eq!(off.frame_generation.runs, FrameGeneration::Fsr2x);
         let told = lines(&off);
-        assert_eq!(told.len(), 3);
+        assert_eq!(told.len(), 2);
         assert!(!told[0].warns && told[0].message.starts_with("ray tracing: off"));
         assert!(!told[1].warns && told[1].message.starts_with("upscaling: AMD FSR"));
+        let alone = Effective::of(
+            RayTracing::Off,
+            Upscaling::Game,
+            FrameGeneration::Fsr2x,
+            Err(crate::upscale::NOT_ASKED),
+            Err(crate::upscale::NEEDS_UPSCALER),
+        );
+        assert_eq!(alone.frame_generation.runs, FrameGeneration::Off);
+        let told = lines(&alone);
         assert!(told[2].warns && told[2].kind == Some("AMD FSR"));
+        assert_eq!(told[2].reason, Some(crate::upscale::NEEDS_UPSCALER));
     }
 
     /// The defaults run as asked for: ray tracing off, then the game's own
@@ -461,7 +470,8 @@ mod tests {
     }
 
     /// DLSS's frame generation runs as asked once it started, two to six
-    /// frames shown; DLSS choosing them runs two, said; FSR's is not made.
+    /// frames shown; DLSS choosing them runs two, said; FSR's runs beside
+    /// DLSS's upscaling as asked once AMD's libraries started.
     #[test]
     fn dlss_frames_run_once_started() {
         for asked in [
@@ -497,8 +507,8 @@ mod tests {
             Ok(()),
             Ok(()),
         );
-        assert_eq!(fsr.frame_generation.runs, FrameGeneration::Off);
-        assert_eq!(fsr.frame_generation.why, Some(NOT_BUILT));
+        assert_eq!(fsr.frame_generation.runs, FrameGeneration::Fsr2x);
+        assert_eq!(fsr.frame_generation.why, None);
     }
 
     /// A variable reads as its setting's key; unset or unreadable, it asks

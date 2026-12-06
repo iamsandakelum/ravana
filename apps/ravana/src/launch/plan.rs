@@ -353,14 +353,14 @@ fn pace(screen: &Screen) -> String {
 
 /// Frame generation's step: none, DLSS's frames for each drawn, held to
 /// what the card makes, two where DLSS's own choice of them is not in this
-/// build yet; or none where the card makes none, DLSS's files are not here
-/// or AMD FSR's are asked for.
+/// build yet; AMD FSR's two, [`fsr_frames`]; or none where the card makes
+/// none of DLSS's or DLSS's files are not here.
 fn frames(screen: &Screen) -> String {
     let asked = screen.config.graphics.frame_generation;
     let runs = screen.config.graphics.frames_runs(screen.pc.series());
     match (asked.kind(), runs.kind()) {
         (None, _) => String::from("no frames generated between the game's"),
-        (Some(FrameKind::Fsr), _) => String::from("no frames generated: AMD FSR is not in yet"),
+        (Some(FrameKind::Fsr), _) => fsr_frames(screen),
         (Some(FrameKind::Dlss), None) => {
             String::from("no frames generated: they need an RTX 40 or 50 card")
         }
@@ -375,6 +375,31 @@ fn frames(screen: &Screen) -> String {
             runs.count()
         ),
         _ => format!("DLSS shows {} frames for each drawn", runs.count()),
+    }
+}
+
+/// AMD FSR's frame generation's step: two frames shown for each drawn,
+/// made from the depth and motion vectors of the DLSS or FSR upscaling a
+/// start runs; none without FSR's files, or where the game's own upscaler
+/// runs, the upscaling set or its files missing.
+fn fsr_frames(screen: &Screen) -> String {
+    let dlss = screen.kept.contains(&Extra::Dlss);
+    if !screen.kept.contains(&Extra::Fsr) {
+        return String::from("no frames generated without FSR's files");
+    }
+    let upscaling = screen
+        .config
+        .graphics
+        .upscaling_runs(screen.pc.series(), dlss);
+    let read = match upscaling {
+        Upscaling::Dlss(_) => dlss,
+        Upscaling::Fsr(_) => true,
+        Upscaling::Game => false,
+    };
+    if read {
+        String::from("AMD FSR shows 2 frames for each drawn")
+    } else {
+        String::from("no frames generated: FSR's need DLSS or FSR upscaling")
     }
 }
 
@@ -509,11 +534,11 @@ pub(crate) fn log_page(opening: Opening) -> Vec<Plan> {
 mod tests {
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
     use ravana_core::graphics::{
-        DlssMode, FrameGeneration, RayTracing, Sharpening, Upscaling, VramLimit,
+        DlssMode, FrameGeneration, FsrMode, RayTracing, Sharpening, Upscaling, VramLimit,
     };
     use ravana_core::panel::Tone;
 
-    use super::{Topic, settings, start};
+    use super::{Screen, Topic, settings, start};
     use crate::get::Extra;
     use crate::launch::model::Row;
     use crate::launch::tests::screen;
@@ -634,6 +659,32 @@ mod tests {
             first.text.starts_with("no game was found"),
             "{}",
             first.text
+        );
+    }
+
+    /// AMD FSR's frame generation shows two frames for each drawn beside
+    /// FSR's upscaling or DLSS's once the files of both are here, and none
+    /// without FSR's files or with the game's own upscaler.
+    #[test]
+    fn fsr_frames_need_their_files_and_an_upscaler() {
+        let mut chosen = screen();
+        chosen.config.graphics.frame_generation = FrameGeneration::Fsr2x;
+        chosen.config.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
+        let step = |screen: &Screen| start(screen, false).steps[8].text.clone();
+        assert_eq!(step(&chosen), "no frames generated without FSR's files");
+        chosen.kept = vec![Extra::Fsr];
+        assert_eq!(step(&chosen), "AMD FSR shows 2 frames for each drawn");
+        chosen.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Balanced));
+        assert_eq!(
+            step(&chosen),
+            "no frames generated: FSR's need DLSS or FSR upscaling"
+        );
+        chosen.kept = vec![Extra::Dlss, Extra::Fsr];
+        assert_eq!(step(&chosen), "AMD FSR shows 2 frames for each drawn");
+        chosen.config.graphics.upscaling = Some(Upscaling::Game);
+        assert_eq!(
+            step(&chosen),
+            "no frames generated: FSR's need DLSS or FSR upscaling"
         );
     }
 
