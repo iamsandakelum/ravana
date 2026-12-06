@@ -46,10 +46,10 @@ fn freed_slots_wait_three_frames() {
     let held = counts()[0];
     freeing(0x7300_0000_0080);
     assert_eq!(counts()[0], held + 1);
-    assert!(taken().is_empty());
+    assert_eq!(taken(), Vec::<usize>::new());
     FRAMES_TESTED.store(12, Ordering::Relaxed);
     give_back();
-    assert!(taken().is_empty());
+    assert_eq!(taken(), Vec::<usize>::new());
     FRAMES_TESTED.store(13, Ordering::Relaxed);
     give_back();
     assert_eq!(taken(), [0x7300_0000_0080]);

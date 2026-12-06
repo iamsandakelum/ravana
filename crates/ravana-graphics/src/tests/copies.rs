@@ -1644,15 +1644,10 @@ fn small_textures_take_four_kib() {
 }
 
 /// The object's `Map(0, null, out)` and `Unmap` through its table.
-fn map_and_unmap_lock(object: *mut std::ffi::c_void) {
-    let map: unsafe extern "system" fn(
-        *mut std::ffi::c_void,
-        u32,
-        *const std::ffi::c_void,
-        *mut *mut std::ffi::c_void,
-    ) -> i32 = unsafe { crate::tests::method(object, 8 * 8) };
-    let unmap: unsafe extern "system" fn(*mut std::ffi::c_void) =
-        unsafe { crate::tests::method(object, 9 * 8) };
+fn map_and_unmap_lock(object: *mut c_void) {
+    let map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32 =
+        unsafe { method(object, 8 * 8) };
+    let unmap: unsafe extern "system" fn(*mut c_void) = unsafe { method(object, 9 * 8) };
     let mut out = std::ptr::null_mut();
     assert_eq!(unsafe { map(object, 0, std::ptr::null(), &raw mut out) }, 0);
     assert!(!out.is_null());
@@ -1679,11 +1674,11 @@ fn write_locks_fill_copies_again() {
     };
     let (memory, texture) = title_texture(&pattern(61));
     let resource = texture.expose_provenance();
-    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert!(list.close().is_ok());
-    crate::list::handoff::Run {
-        sides: vec![crate::list::handoff::Side {
+    Run {
+        sides: vec![Side {
             host: list,
             uploads: Vec::new(),
         }],

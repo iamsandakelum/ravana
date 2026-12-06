@@ -34,11 +34,12 @@ thread_local! {
     static UNLOCKING: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
-/// The Maps open on each texture object, by the frame each was made in,
-/// and whether a lock among those closed since the last event may have
-/// written.
-static OPEN: LazyLock<Mutex<HashMap<usize, (Vec<u64>, bool)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The Maps open on a texture object, by the frame each was made in, and
+/// whether a lock among those closed since the last event may have written.
+type Open = (Vec<u64>, bool);
+
+/// The Maps open on each texture object.
+static OPEN: LazyLock<Mutex<HashMap<usize, Open>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The texture objects the title fills, by their memory's address.
 static AT: LazyLock<Mutex<HashMap<u64, Vec<usize>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
