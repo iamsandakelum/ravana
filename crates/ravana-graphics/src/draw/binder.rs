@@ -91,7 +91,9 @@ enum Part {
     Memory = 4,
     /// The user words worked out and set.
     Words = 5,
-    /// The root views bound, Ravana's own among them.
+    /// The root views bound, Ravana's own among them, but for the strides
+    /// table's bind, whose buffer pass the passes line tells, which no part
+    /// counts.
     Views = 6,
     /// The host top levels ray queries trace bound.
     Structures = 7,
@@ -877,12 +879,20 @@ pub fn bind_stage(
         .chain(stage.roots.uavs.iter().map(|view| (view, ViewKind::Uav)));
     for (view, kind) in views {
         let set = if OWN_SLOTS.contains(&view.slot) && kind != ViewKind::Cbv {
-            bind_own(
+            let sweeps = view.slot == STRIDES_SLOT;
+            if sweeps {
+                laps.lap(Part::Views as usize);
+            }
+            let set = bind_own(
                 view,
                 kind,
                 (memory, inputs.compute),
                 (&mut *heaps, &mut *recorder),
-            )
+            );
+            if sweeps {
+                laps.lap(PARTS);
+            }
+            set
         } else {
             let stores = stage.translation.stores.any;
             bind_view(view, kind, (inputs, stores), (&mut *heaps, &mut *recorder))

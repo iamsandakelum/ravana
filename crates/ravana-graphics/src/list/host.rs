@@ -1084,9 +1084,9 @@ impl HostList {
 
     /// The list goes to the queue in the title's order: each laid copy's
     /// subresources take the layouts its barriers leave them in, an entry
-    /// whose layout before is not the one its subresources were in counted.
+    /// whose layout before is not the one its subresources were in counted
+    /// and, among the first, told.
     pub fn lay_submitted(&self) {
-        let mut disagreed = 0;
         for lay in &self.laid {
             let Some(kept) = lay.copy.laid() else {
                 continue;
@@ -1094,16 +1094,13 @@ impl HostList {
             let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
             let before = lay.layout[0];
             if before != crate::list::barrier::layouts::UNDEFINED
-                && kept.layout_of(lay.range).is_some_and(|was| was != before)
+                && let Some(was) = kept.layout_of(lay.range)
+                && was != before
             {
-                disagreed += 1;
+                crate::list::barrier::laid::disagreed(&lay.copy, lay.range, before, was);
             }
             kept.stated(lay.range, lay.layout[1]);
         }
-        crate::list::barrier::laid::tally(
-            crate::list::barrier::laid::Counted::Disagreed,
-            disagreed,
-        );
     }
 
     /// Gives back each depth copy whose twins this list wrote or whose
@@ -1798,9 +1795,12 @@ impl HostList {
 
     /// Resets the list once its last submission has finished: nothing is
     /// done in the driver when it was left open and nothing was recorded
-    /// since, no buffer held among it; a list still open, left so or reset
-    /// again by the title without a close between, is closed first. The
-    /// buffers it held go.
+    /// since, no buffer held among it, its stamps of the card's clock kept,
+    /// as the start recorded at its last reset names their query heap and
+    /// runs with the list; a list still open, left so or reset again by the
+    /// title without a close between, is closed first. The buffers it held
+    /// go, and the stamps of the run it reset are counted and their heap
+    /// kept for the lists to come.
     ///
     /// # Errors
     ///
@@ -1808,9 +1808,6 @@ impl HostList {
     #[track_caller]
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
         self.wait_for_card(std::panic::Location::caller());
-        if let Some(stamps) = self.card_times.take() {
-            crate::output::card_times::landed(stamps);
-        }
         self.sent_under = 0;
         let marks = std::mem::take(&mut self.left_open);
         let untouched = marks != (0, 0)
@@ -1861,6 +1858,9 @@ impl HostList {
         if untouched {
             self.left_open = (0, 0);
             return Ok(());
+        }
+        if let Some(stamps) = self.card_times.take() {
+            crate::output::card_times::landed(stamps);
         }
         if self.open {
             self.close()?;
@@ -1978,10 +1978,15 @@ fn record_copies(
 
 impl Drop for HostList {
     /// Gives back the scratch slots and pooled upload buffers it still
-    /// holds.
+    /// holds, and its stamps of the card's clock to their pool rather than
+    /// releasing their query heap, which a list recorded with them may
+    /// still name.
     fn drop(&mut self) {
         self.give_back_slots();
         self.give_back_pooled();
+        if let Some(stamps) = self.card_times.take() {
+            crate::output::card_times::give_back(stamps);
+        }
     }
 }
 

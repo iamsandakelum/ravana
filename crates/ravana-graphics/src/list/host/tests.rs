@@ -142,3 +142,41 @@ fn resets_wait_only_for_submissions_on_the_queue() {
             .is_ok()
     );
 }
+
+/// On the card, with the card's clock stamped by program: a list reset
+/// untouched, left open with nothing recorded since its last reset, keeps
+/// the stamps whose query heap the start recorded then names, so the heap
+/// never goes to another list while that start may still run; and a list
+/// let go gives its stamps' heap back to the pool for the lists to come
+/// rather than releasing it.
+#[test]
+fn untouched_resets_keep_their_stamps() {
+    use crate::output::card_times;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    card_times::TESTED.set(true);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(list.close().is_ok());
+    assert!(list.reset().is_ok());
+    let heap = list.card_times.as_ref().map(card_times::heap_of);
+    assert!(heap.is_some());
+    assert!(list.leave_open().is_ok());
+    assert!(list.reset().is_ok());
+    assert_eq!(list.card_times.as_ref().map(card_times::heap_of), heap);
+    let mut other = HostList::fresh(host).unwrap();
+    assert!(other.close().is_ok());
+    assert!(other.reset().is_ok());
+    let others = other.card_times.as_ref().map(card_times::heap_of);
+    let kept = card_times::kept();
+    drop(other);
+    let given = card_times::kept();
+    drop(list);
+    card_times::TESTED.set(false);
+    assert!(others.is_some());
+    assert_ne!(others, heap);
+    assert_eq!(given, kept + 1);
+}

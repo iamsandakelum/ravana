@@ -145,6 +145,74 @@ const LANE_PAIRS: [u64; 13] = [
     0xB4B0_4272_3270_7598,
 ];
 
+/// The programs whose stripped forms keep the branches they leave out as
+/// marks when the switch takes marks: those whose console code skips, when
+/// no lane of the wave is left, scalar code a wave walking it would run on
+/// the scalars it held, loads at offsets taken from records the console
+/// never reads and loops on what they load: the tiled shadow renderers, the
+/// tile and ray classifiers, the decal and particle passes, the irradiance
+/// cache's requests, the tree culls and the other compute programs of the
+/// title whose stripped forms walk such code.
+const MARKED: [u64; 51] = [
+    0xE75A_B410_050A_E3E0,
+    0x5C62_24A6_BC3A_4066,
+    0x9BDD_33D7_7FB8_CA0F,
+    0xE24D_FF38_7942_41AB,
+    0x78C0_4F8D_197A_2904,
+    0xEAE3_498E_6553_AFA8,
+    0x058B_0F63_79A8_E312,
+    0x5B2C_E592_C3A5_DD09,
+    0xA1F6_CDF8_8749_60A9,
+    0xF8F5_0AB8_5E7B_10BB,
+    0xDF3C_F10A_274E_26CA,
+    0x92C1_2C7A_7D60_7A9A,
+    0x7C40_02C5_BAA2_8F33,
+    0x6474_43E8_B7B6_8415,
+    0x9D1D_228B_02E5_6A96,
+    0x2809_DB6C_31DE_483D,
+    0xDD41_1D22_D78B_3625,
+    0xBFAD_8C67_43AC_5977,
+    0xE07A_678D_3F79_D4CD,
+    0xE798_CC38_DF9D_ABC0,
+    0x119E_E96F_602F_1668,
+    0x1426_4103_296A_A43A,
+    0x0E90_505E_FF27_4AA4,
+    0x1F1F_BD86_759B_3DA2,
+    0xB968_8048_2A17_F632,
+    0x03E3_E267_83A5_799B,
+    0xD2B1_69B8_2F67_EC5B,
+    0x7168_DD78_1CA7_EFB9,
+    0xD7DB_5773_1ADA_919B,
+    0xAB54_55FC_6ABB_804F,
+    0x191E_CAED_66EE_A3B1,
+    0x31D7_0320_7B51_549A,
+    0x56F3_BF2D_9388_E5A7,
+    0x804B_342C_B4B9_D1E9,
+    0xABD7_A221_0689_8C66,
+    0x1D44_A723_BDEB_BF27,
+    0xB4B0_4272_3270_7598,
+    0x240C_B516_C1AF_0BC3,
+    0x466E_C41D_3F9D_24C0,
+    0x65DE_113E_23FA_4FDD,
+    0x0C02_8454_B585_43F0,
+    0xA1BF_269D_5B19_F025,
+    0x5DC3_B259_8662_2949,
+    0x2B17_036B_F3A1_D615,
+    0xF8A6_133B_FEDC_5759,
+    0xB22A_16A1_7897_6E1B,
+    0x89D0_8E56_1897_D4E5,
+    0x5567_9A05_4764_9D0B,
+    0x369C_BE90_6EA7_2764,
+    0xB8F3_F797_9D6B_BC50,
+    0xC9DA_71DA_40AF_2E28,
+];
+
+/// Whether the program of short key `key` keeps marks in its stripped
+/// forms when the switch takes marks.
+pub(super) fn marked(key: u64) -> bool {
+    MARKED.contains(&key)
+}
+
 /// Whether the program of short key `key` runs two console lanes a host
 /// thread when the switch takes lane pairs.
 pub(super) fn lane_paired(key: u64) -> bool {
@@ -173,7 +241,7 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ruled, lane_paired, lds_counter, ruled};
+    use super::{Ruled, lane_paired, lds_counter, marked, ruled};
 
     /// The programs sharing a counter in LDS are found by their short keys,
     /// and no other.
@@ -193,6 +261,15 @@ mod tests {
         assert!(lane_paired(0x191E_CAED_66EE_A3B1));
         assert_eq!(ruled(0xF133_E35E_FED2_A48A), Some(Ruled::WaveFirst));
         assert!(!lane_paired(0xD3E5_B737_EA7C_C150));
+    }
+
+    /// The programs keeping marks are found by their short keys, and no
+    /// other.
+    #[test]
+    fn marked_programs_are_found_by_short_key() {
+        assert!(marked(0x5567_9A05_4764_9D0B));
+        assert!(marked(0xB968_8048_2A17_F632));
+        assert!(!marked(0x3C19_6D81_ECA7_FF15));
     }
 
     /// A program of each rule is found by its short key, and one of none.

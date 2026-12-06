@@ -1,13 +1,26 @@
 //! What shaders wrote, landed at the game's first touch.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ravana_sys::vm::{self, Placement};
 
-use std::sync::atomic::Ordering;
-
-use super::{HOT, LEFT, LEFT_FIRSTS, TESTED, changed, defer_in, hot_place, keep, kept, watch_left};
+use super::{
+    HOT, LEFT, LEFT_FIRSTS, TESTED, changed, defer_in, hot_place, keep, kept, untold, watch_left,
+};
 use crate::memory::census::Class;
+
+/// First touches are told as they come, each once.
+#[test]
+fn first_touches_are_told_as_they_come() {
+    let firsts = Mutex::new(vec![1_u8, 2]);
+    let told = AtomicUsize::new(0);
+    assert_eq!(untold(&firsts, &told), [1, 2]);
+    assert_eq!(untold(&firsts, &told), Vec::<u8>::new());
+    firsts.lock().unwrap().push(3);
+    assert_eq!(untold(&firsts, &told), [3]);
+}
 
 /// A page.
 const PAGE: usize = 0x1000;

@@ -193,6 +193,13 @@ impl Arenas {
         }
     }
 
+    /// The highest submission that took a piece of each arena, by place,
+    /// for the tests.
+    #[cfg(test)]
+    pub fn sent_in(&self) -> Vec<u64> {
+        self.arenas.iter().map(|arena| arena.sent_in).collect()
+    }
+
     /// The current arena when it has room for `piece` bytes.
     fn with_room(&self, piece: u64) -> Option<usize> {
         self.current

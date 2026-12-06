@@ -16,10 +16,13 @@
 //! twin's ahead of one taking it out. The title's legacy transitions of a
 //! laid copy become the texture barrier between the layouts of their two
 //! states, every stage and access on both sides; of any other texture, one
-//! full barrier. A line a second counts what the calls came to.
+//! full barrier. A line a second counts what the calls came to, and the
+//! first entries whose layout before was not the copy's, the first stages
+//! and accesses outside the title's mappings, and the layouts of laid
+//! copies that legacy states stand for only nearly are told as they come.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
@@ -87,6 +90,16 @@ pub fn known_or_any(entry: &TitleTexture) -> TitleTexture {
         return *entry;
     }
     tally(Counted::Unknown, 1);
+    note(&UNKNOWNS, || {
+        [
+            entry.sync[0],
+            entry.sync[1],
+            entry.access[0],
+            entry.access[1],
+            entry.layout[0],
+            entry.layout[1],
+        ]
+    });
     let side = |layout: u32| {
         if layout == UNDEFINED {
             (SYNC_NONE, ACCESS_NO_ACCESS)
@@ -313,10 +326,7 @@ pub fn bracket(copy: &PcTexture, access: u32) -> (Vec<TitleTexture>, Vec<TitleTe
     let Some(kept) = copy.laid() else {
         return (Vec::new(), Vec::new());
     };
-    let ranges = kept
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .ranges();
+    let ranges = kept.lock().unwrap_or_else(PoisonError::into_inner).ranges();
     let (there, back): (Vec<TitleTexture>, Vec<TitleTexture>) = ranges
         .into_iter()
         .filter_map(|(range, layout)| around(copy, range, layout, access))
@@ -447,16 +457,135 @@ pub enum Counted {
     /// Texture entries with stages or accesses outside the title's
     /// mappings, given every stage and any access.
     Unknown = 8,
+    /// Legacy states given for laid copies, as frame generation's tags
+    /// take them, whose layout no legacy state stands for exactly: a direct
+    /// queue's, or subresources in different layouts.
+    NearStates = 9,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 9;
+const COUNTED: usize = 10;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// How many of each kind of first note are kept to be told.
+const FIRST_NOTES: usize = 8;
+
+/// Notes kept to be told as they come, each once, and how many were told.
+type Firsts<T> = Mutex<(Vec<T>, usize)>;
+
+/// A disagreement: the copy's PC format, width, height and PC flags, the
+/// range, the layout before stated and the one the copy was in.
+type Disagreement = (u32, u64, u32, u32, [u32; 6], u32, u32);
+
+/// The first entries whose layout before was not the copy's.
+static DISAGREEMENTS: Firsts<Disagreement> = Mutex::new((Vec::new(), 0));
+
+/// The first stages, accesses and layouts outside the title's mappings,
+/// each side's: syncs, accesses and layouts.
+static UNKNOWNS: Firsts<[u32; 6]> = Mutex::new((Vec::new(), 0));
+
+/// The layouts of laid copies a legacy state was given for only nearly,
+/// one bit each, bit 31 for subresources in different layouts.
+static NEAR_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Those of [`NEAR_SEEN`] told.
+static NEAR_TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps the note `make` gives in `firsts`, once, while there is room.
+fn note<T: PartialEq>(firsts: &Firsts<T>, make: impl FnOnce() -> T) {
+    let mut kept = firsts.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept.0.len() >= FIRST_NOTES {
+        return;
+    }
+    let fresh = make();
+    if !kept.0.contains(&fresh) {
+        kept.0.push(fresh);
+    }
+}
+
+/// The notes of `firsts` not told yet, told from now on, each as `say`
+/// puts it.
+fn untold<T>(firsts: &Firsts<T>, say: impl Fn(&T) -> String) -> Vec<String> {
+    let mut kept = firsts.lock().unwrap_or_else(PoisonError::into_inner);
+    let (notes, told) = &mut *kept;
+    let fresh = notes.iter().skip(*told).map(say).collect();
+    *told = notes.len();
+    fresh
+}
+
+/// Counts an entry of a list submitted whose layout before, `stated`, was
+/// not `was`, the one the subresources `range` of the laid copy `copy`
+/// were in, the first kept to be told.
+pub fn disagreed(copy: &PcTexture, range: [u32; 6], stated: u32, was: u32) {
+    tally(Counted::Disagreed, 1);
+    note(&DISAGREEMENTS, || {
+        let description = unsafe { copy.texture().GetDesc() };
+        (
+            copy.format(),
+            description.Width,
+            description.Height,
+            copy.flags(),
+            range,
+            stated,
+            was,
+        )
+    });
+}
+
+/// Counts a legacy state given for a laid copy in `layout`, `None` for
+/// subresources in different layouts, when no legacy state stands for it
+/// exactly: a direct queue's layout, or subresources apart; the layouts
+/// met are told as they come.
+pub fn near_state(layout: Option<u32>) {
+    let bit = match layout {
+        Some(layout @ 18..=23) => 1_u64 << layout,
+        Some(_) => return,
+        None => 1 << 31,
+    };
+    tally(Counted::NearStates, 1);
+    NEAR_SEEN.fetch_or(bit, Ordering::Relaxed);
+}
+
+/// Tells the first notes not told yet: disagreements as warnings, stages
+/// and accesses outside the mappings and the layouts legacy states stand
+/// for only nearly as they come.
+fn tell_notes() {
+    let disagreements = untold(
+        &DISAGREEMENTS,
+        |&(format, width, height, flags, range, stated, was)| {
+            format!(
+                "format {format} {width}x{height} flags {flags:#x} range {range:?}: stated {stated}, was {was}"
+            )
+        },
+    );
+    if !disagreements.is_empty() {
+        tracing::warn!(target: "host", entries = %disagreements.join("; "), "entries of the title's barriers stated a layout before that a laid copy was not in (RAVANA_TITLE_BARRIERS=2)");
+    }
+    let unknowns = untold(&UNKNOWNS, |side| {
+        format!(
+            "sync {:#x} to {:#x}, access {:#x} to {:#x}, layout {} to {}",
+            side[0], side[1], side[2], side[3], side[4], side[5]
+        )
+    });
+    if !unknowns.is_empty() {
+        tracing::info!(target: "host", entries = %unknowns.join("; "), "texture entries of the title's barriers outside its mappings, given every stage and any access (RAVANA_TITLE_BARRIERS=2)");
+    }
+    let seen = NEAR_SEEN.load(Ordering::Relaxed);
+    let fresh = seen & !NEAR_TOLD.fetch_or(seen, Ordering::Relaxed);
+    if fresh != 0 {
+        let layouts: Vec<String> = (18..=23)
+            .filter(|&layout| fresh & (1 << layout) != 0)
+            .map(|layout: u32| layout.to_string())
+            .chain((fresh & (1 << 31) != 0).then(|| "subresources apart".to_owned()))
+            .collect();
+        tracing::info!(target: "host", layouts = %layouts.join(", "), "laid copies given to frame generation in layouts no legacy state stands for exactly (RAVANA_TITLE_BARRIERS=2)");
+    }
+}
 
 /// Counts `amount` of `what`.
 pub fn tally(what: Counted, amount: u64) {
@@ -493,8 +622,10 @@ fn speak(frames: u64, _long: bool) {
         disagreed = counts[Counted::Disagreed as usize],
         brackets = %per(Counted::Brackets),
         unknown = counts[Counted::Unknown as usize],
+        near_states = counts[Counted::NearStates as usize],
         "the title's texture barriers per frame on the layouts it states (RAVANA_TITLE_BARRIERS=2)"
     );
+    tell_notes();
 }
 
 #[cfg(test)]

@@ -71,6 +71,47 @@ fn unknown_scopes_take_every_stage() {
     let taken = super::known_or_any(&odd);
     assert_eq!((taken.sync, taken.access), ([0, 0x1], [0x8000_0000, 0]));
     assert_eq!(taken.layout, odd.layout);
+    let unknowns = super::UNKNOWNS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .clone();
+    assert!(
+        unknowns.len() == super::FIRST_NOTES
+            || unknowns.contains(&[0x40, 0x4000, 0x8, 0x80, UNDEFINED, SHADER_RESOURCE])
+    );
+}
+
+/// First notes are kept once each while there is room and told as they
+/// come, what was told never again.
+#[test]
+fn first_notes_are_told_as_they_come() {
+    let firsts: super::Firsts<u32> = std::sync::Mutex::new((Vec::new(), 0));
+    super::note(&firsts, || 1);
+    super::note(&firsts, || 1);
+    super::note(&firsts, || 2);
+    assert_eq!(super::untold(&firsts, u32::to_string), ["1", "2"]);
+    assert_eq!(super::untold(&firsts, u32::to_string), Vec::<String>::new());
+    for value in 3..40 {
+        super::note(&firsts, || value);
+    }
+    assert_eq!(
+        super::untold(&firsts, u32::to_string).len(),
+        super::FIRST_NOTES - 2
+    );
+}
+
+/// A legacy state for a laid copy in a direct queue's layout, or with its
+/// subresources apart, is near and noted; one in a general layout is not.
+#[test]
+fn direct_queue_layouts_have_near_states() {
+    super::near_state(Some(SHADER_RESOURCE));
+    super::near_state(Some(21));
+    super::near_state(None);
+    let seen = super::NEAR_SEEN.load(Ordering::Relaxed);
+    assert_ne!(seen & (1 << 21), 0);
+    assert_ne!(seen & (1 << 31), 0);
+    assert_eq!(seen & (1 << SHADER_RESOURCE), 0);
 }
 
 /// Unordered writes of Ravana's own are held in the unordered layouts and

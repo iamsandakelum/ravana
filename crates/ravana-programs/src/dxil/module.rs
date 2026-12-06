@@ -978,6 +978,15 @@ impl Module {
         self.end(block, Terminator::Unreachable);
     }
 
+    /// Where `block` goes where it ends by going to one block; none for
+    /// any other end.
+    pub fn jump_target(&self, block: Block) -> Option<Block> {
+        match self.blocks.get(block.0 as usize)?.terminator {
+            Some(Terminator::Jump(to)) => Some(to),
+            _ => None,
+        }
+    }
+
     /// Whether `block` has ended.
     pub fn is_ended(&self, block: Block) -> bool {
         self.blocks[block.0 as usize].terminator.is_some()

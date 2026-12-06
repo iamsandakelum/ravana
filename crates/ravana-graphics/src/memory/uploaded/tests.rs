@@ -4,7 +4,7 @@
 //! parts write locks reached alone.
 
 use std::sync::PoisonError;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, PARTS_TESTED, TESTED,
@@ -16,6 +16,25 @@ use crate::memory::finals::{Buffer, Lock};
 
 /// The write-combined heap's flags and protection.
 const COMBINED: (u64, u32) = (0x283, 0x2404);
+
+/// One of the class's test flags raised for as long as it is held and
+/// lowered when it goes, a failed test's too, so no other test runs with it.
+struct Raised(&'static AtomicBool);
+
+impl Raised {
+    /// Raises `flag`.
+    fn new(flag: &'static AtomicBool) -> Self {
+        flag.store(true, Ordering::Relaxed);
+        Self(flag)
+    }
+}
+
+impl Drop for Raised {
+    /// Lowers the flag.
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
 
 /// A buffer of `length` bytes at `memory` whose making allocated it.
 const fn buffer(memory: usize, length: usize) -> Buffer {
@@ -267,7 +286,7 @@ fn the_sweep_finds_writes_with_no_event() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     TESTED.store(true, Ordering::Relaxed);
-    CHECK_TESTED.store(true, Ordering::Relaxed);
+    let _check = Raised::new(&CHECK_TESTED);
     let size = 64 << 10;
     let placement = ravana_sys::vm::Placement {
         lowest: 0x1F_0000_0000,
@@ -335,7 +354,7 @@ fn objects_send_up_only_the_parts_their_locks_reach() {
     let at = u64::try_from(memory).unwrap();
     let copy = copy_for(host, at + 16, 64).unwrap();
     send(host);
-    PARTS_TESTED.store(true, Ordering::Relaxed);
+    let parts = Raised::new(&PARTS_TESTED);
     let part = Lock {
         pointer: memory + 0x400,
         size: 0x200,
@@ -370,7 +389,7 @@ fn objects_send_up_only_the_parts_their_locks_reach() {
     send(host);
     let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
     assert!(read[0x880..0x900].iter().all(|&byte| byte == 0x78));
-    PARTS_TESTED.store(false, Ordering::Relaxed);
+    drop(parts);
     released(memory);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
@@ -406,7 +425,7 @@ fn objects_send_up_only_the_parts_the_log_found_written() {
     assert!(ravana_sys::safe::write(memory, &vec![0x31; size]));
     let made = buffer(memory, 0x8000);
     assert!(make(asked(8, false, false), made, true));
-    WRITTEN_TESTED.store(true, Ordering::Relaxed);
+    let written = Raised::new(&WRITTEN_TESTED);
     let at = u64::try_from(memory).unwrap();
     let copy = copy_for(host, at + 16, 64).unwrap();
     send(host);
@@ -441,7 +460,7 @@ fn objects_send_up_only_the_parts_the_log_found_written() {
     assert!(locked(&whole));
     assert!(unlocking(&whole));
     assert_eq!(uploaded(), before);
-    WRITTEN_TESTED.store(false, Ordering::Relaxed);
+    drop(written);
     released(memory);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }

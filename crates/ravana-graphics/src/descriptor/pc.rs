@@ -458,6 +458,15 @@ impl PcHeap {
             .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// What slot `slot` keeps alive, when it keeps anything.
+    pub fn held(&self, slot: u32) -> Option<Held> {
+        let map = self.held.get(shard(slot))?;
+        map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&slot)
+            .cloned()
+    }
+
     /// The texture's copy slot `slot` keeps alive, when it keeps one.
     pub fn held_texture(&self, slot: u32) -> Option<Arc<copies::PcTexture>> {
         let map = self.held.get(shard(slot))?;
@@ -1028,6 +1037,30 @@ pub fn make_slot_at(
     make_slot_in(host, pc, heap, (title_slot, pc_slot), for_draw, None) == Slot::Made
 }
 
+/// [`make_slot_at`] for a table made afresh kept across lists: the view
+/// also copied to `kept`, a slot of the heap of kept tables, and, when it
+/// was made whole, with no stand-in and no levels in waiting, its stride
+/// word and what it holds given back for the kept table's entry; none for
+/// a view the kept table cannot stand for.
+pub fn make_slot_kept(
+    host: &Host,
+    pc: &PcHeap,
+    heap: &DescriptorHeap,
+    (title_slot, pc_slot): (u32, u32),
+    kept: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(u32, Option<Held>)> {
+    let _gate = pc.gate(pc_slot);
+    levels::take_interim();
+    standin::take_noted();
+    let made = make_slot_in(host, pc, heap, (title_slot, pc_slot), true, None) == Slot::Made;
+    let interim = levels::take_interim();
+    let standing = standin::take_noted();
+    let device = host.device();
+    let staging = staging_slot(device, pc.kind)?;
+    unsafe { device.CopyDescriptorsSimple(1, kept, staging, pc.kind) };
+    (made && !interim && standing.is_none()).then(|| (pc.stride(pc_slot), pc.held(pc_slot)))
+}
+
 /// Moved whenever an event makes slots again or null, as what a record's
 /// view shows may have changed with them.
 static VIEWS_MOVED: AtomicU64 = AtomicU64::new(0);
@@ -1485,29 +1518,36 @@ fn view_bytes(
     }
 }
 
+/// A copy of title memory, the first address a view covers in it and the
+/// bytes it covers.
+pub(crate) type CopyRange = (Arc<crate::memory::copy::Copy>, u64, u64);
+
 /// The copy a buffer view of the `width` bytes of title memory at
 /// `address`, described by `description`, reads, `unordered` or not, as
 /// its slot shows it, and the bytes it covers there: from its first
 /// element over its elements, in the copy holding the buffer or, where the
 /// view starts on no element of that copy, an exact copy of its own bytes,
 /// as [`buffer_source`] finds; the copy holding the buffer over its whole
-/// width for a view of no buffer description.
+/// width for a view of no buffer description. Beside it, whether it is
+/// settled: not where a buffer view found no copy and fell back to the
+/// copy holding its buffer, which a later ask may answer otherwise.
 pub(crate) fn shown_copy(
     host: &Host,
     (address, width): (u64, u64),
     description: Option<&[u32; 10]>,
     unordered: bool,
-) -> Option<(Arc<crate::memory::copy::Copy>, u64, u64)> {
+) -> Option<(CopyRange, bool)> {
     let (from, length) = view_bytes((address, width), description, unordered);
-    let shown = description
-        .filter(|words| words[1] == 1)
+    let described = description.filter(|words| words[1] == 1);
+    let shown = described
         .and_then(|words| buffer_source(host, address, width, words, unordered))
         .map(|(copy, _)| copy);
+    let settled = described.is_none() || shown.is_some();
     let copy = match shown {
         Some(copy) => copy,
         None => crate::memory::table::find(host, address, width)?,
     };
-    Some((copy, from, length))
+    Some(((copy, from, length), settled))
 }
 
 /// The copy [`shown_copy`] gives, the copy holding the bytes found through
