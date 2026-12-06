@@ -900,7 +900,7 @@ enum FreshPart {
     Readied = 3,
 }
 
-/// How many [`FreshPart`] there are.
+/// How many `FreshPart`s there are.
 pub const FRESH_PARTS: usize = 4;
 
 /// The parts' names of a table made afresh on the line, in their order.

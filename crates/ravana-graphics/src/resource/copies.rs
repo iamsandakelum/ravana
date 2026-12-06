@@ -398,7 +398,7 @@ impl PcTexture {
     }
 
     /// Whether it was taken out of its texture's slot, as
-    /// [`PcTexture::take_out`] notes.
+    /// `PcTexture::take_out` notes.
     pub fn is_taken_out(&self) -> bool {
         self.taken_out.load(Ordering::Acquire)
     }
