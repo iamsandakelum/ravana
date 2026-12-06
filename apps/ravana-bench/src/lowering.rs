@@ -16,7 +16,7 @@ use ravana_programs::container::Container as ProgramContainer;
 use ravana_programs::emit::console_signature::ConsoleSignatures;
 use ravana_programs::emit::ladder::Rung;
 use ravana_programs::emit::named::{WaterSwitches, patch_water};
-use ravana_programs::emit::switches::LadderSwitches;
+use ravana_programs::emit::switches::ladder_switches;
 use ravana_programs::emit::translate::{Options, TranslateError, translate_ranked};
 use ravana_programs::lower::options::float_forms::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
 use ravana_programs::lower::options::{HostFacts, LowerModes, LowerSwitches};
@@ -213,7 +213,9 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 }
 
 /// What the translation is told of this machine's card, an NVIDIA one:
-/// its float forms and waves of 32 lanes, the switches at their defaults.
+/// its float forms and waves of 32 lanes, the lowering's switches at their
+/// defaults and the ladder's as the environment sets them, so a corpus can
+/// be taken in another order or with other forms.
 pub(crate) fn card_options() -> Options {
     Options {
         host: HostFacts {
@@ -222,7 +224,7 @@ pub(crate) fn card_options() -> Options {
             ..HostFacts::default()
         },
         switches: LowerSwitches::default(),
-        ladder: LadderSwitches::default(),
+        ladder: ladder_switches(|name| std::env::var(name).ok()),
     }
 }
 

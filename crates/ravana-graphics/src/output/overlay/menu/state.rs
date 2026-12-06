@@ -8,7 +8,13 @@
 //! hold it, whatever the case: those named so first, then those of a page
 //! named so, then those whose words hold it. A heading is never chosen:
 //! the arrows, the wheel and the pages pass over it, and a search leaves
-//! headings out.
+//! headings out. The search line opens with the slash, a pad's Y or a
+//! click on it; while it is open every letter types into it, Enter shuts
+//! it keeping what it found and Esc clears it and shuts it. While it is
+//! shut Q and E turn the page, as the key caps at the ends of the tabs say,
+//! and other letters do nothing; a click on a key cap, the wheel over the
+//! tabs and Tab turn the page whether it is open or not, leaving the
+//! search.
 
 use std::time::{Duration, Instant};
 
@@ -20,11 +26,18 @@ const LINE_STAYS: Duration = Duration::from_secs(4);
 /// The most letters a search holds.
 const MOST_SEARCHED: usize = 24;
 
+/// The letters that turn the page back and on while no search is typed.
+const TURNS: (char, char) = ('q', 'e');
+
 /// Where a press lands on the menu as last drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum Spot {
     /// A page's tab, by its place.
     Tab(usize),
+    /// A key cap at an end of the tabs; true for the one turning back.
+    Turn(bool),
+    /// Elsewhere on the row of tabs.
+    Strip,
     /// A row of the list, by its place in the list.
     Row(usize),
     /// The arrow before or after the chosen row's value, by the row's place
@@ -70,6 +83,8 @@ pub(in super::super) struct Menu {
     top: usize,
     /// The search typed, small.
     search: String,
+    /// Whether the search line is open, letters typing into it.
+    typing: bool,
     /// What the pointer is over.
     hover: Option<Spot>,
     /// The line the last change left, and when.
@@ -132,6 +147,7 @@ impl Menu {
     /// The menu opened again: the search and the pointer forgotten.
     pub(in super::super) fn opened(&mut self) {
         self.search.clear();
+        self.typing = false;
         self.hover = None;
         self.line = None;
         self.dirty = true;
@@ -150,6 +166,11 @@ impl Menu {
     /// The search typed, when one is.
     pub(in super::super) fn searching(&self) -> Option<&str> {
         (!self.search.is_empty()).then_some(self.search.as_str())
+    }
+
+    /// Whether the search line is open, letters typing into it.
+    pub(in super::super) const fn typing(&self) -> bool {
+        self.typing
     }
 
     /// The row chosen, by its place in the list.
@@ -326,6 +347,7 @@ impl Menu {
     /// the search left.
     fn open_page(&mut self, page: usize) {
         self.search.clear();
+        self.typing = false;
         self.page = page;
         self.top = 0;
         self.cursor = self.nearest(0, true).unwrap_or(0);
@@ -400,25 +422,24 @@ impl Menu {
             Press::Home => self.move_by(isize::MIN / 2, false),
             Press::End => self.move_by(isize::MAX / 2, false),
             Press::Left => return self.step(true, now),
+            Press::Accept if self.typing => self.shut_line(),
             Press::Right | Press::Accept => return self.step(false, now),
             Press::NextPage => self.turn(1),
             Press::PreviousPage => self.turn(-1),
+            Press::Search => self.open_line(),
+            Press::Back if self.typing => {
+                self.shut_line();
+                self.type_into(None);
+            }
             Press::Back if self.search.is_empty() => return Ask::Close,
             Press::Back => self.type_into(None),
-            Press::Erase => {
+            Press::Erase if self.typing => {
                 let mut kept = self.search.clone();
                 kept.pop();
                 self.type_into(Some(kept));
             }
-            Press::Letter(letter) => {
-                if self.search.chars().count() < MOST_SEARCHED
-                    && (letter != ' ' || !self.search.is_empty())
-                {
-                    let mut typed = self.search.clone();
-                    typed.push(letter.to_ascii_lowercase());
-                    self.type_into(Some(typed));
-                }
-            }
+            Press::Erase => {}
+            Press::Letter(letter) => self.letter(letter),
             Press::Point(..) => {
                 let spot = spot.filter(|spot| match spot {
                     Spot::Row(at) | Spot::Arrow(at, _) => self.choosable(&self.list(), *at),
@@ -430,9 +451,49 @@ impl Menu {
                 }
             }
             Press::Click(..) => return self.click(spot, now),
-            Press::Wheel(turn) => self.move_by(-isize::from(turn), false),
+            Press::Wheel(turn) => {
+                if matches!(self.hover, Some(Spot::Tab(_) | Spot::Turn(_) | Spot::Strip)) {
+                    self.turn(-isize::from(turn));
+                } else {
+                    self.move_by(-isize::from(turn), false);
+                }
+            }
         }
         Ask::Nothing
+    }
+
+    /// `letter` typed: with the search line open, any letter, figure or
+    /// space but a leading space goes into the search; with it shut, Q
+    /// turns the page back, E on and anything else does nothing.
+    fn letter(&mut self, letter: char) {
+        let small = letter.to_ascii_lowercase();
+        if !self.typing {
+            if small == TURNS.0 {
+                self.turn(-1);
+            } else if small == TURNS.1 {
+                self.turn(1);
+            }
+        } else if self.search.chars().count() < MOST_SEARCHED
+            && (letter != ' ' || !self.search.is_empty())
+        {
+            let mut typed = self.search.clone();
+            typed.push(small);
+            self.type_into(Some(typed));
+        }
+    }
+
+    /// Opens the search line, what it holds kept.
+    const fn open_line(&mut self) {
+        if !self.typing {
+            self.typing = true;
+            self.dirty = true;
+        }
+    }
+
+    /// Shuts the search line, what it found kept.
+    const fn shut_line(&mut self) {
+        self.typing = false;
+        self.dirty = true;
     }
 
     /// Sets the search to `search`, none clearing it, the list's first row
@@ -445,11 +506,14 @@ impl Menu {
         self.dirty = true;
     }
 
-    /// A click landing on `spot` at `now`: a tab opens its page, a row is
-    /// chosen, an arrow steps its row's value.
+    /// A click landing on `spot` at `now`: a tab opens its page, a key cap
+    /// turns the page, the search line opens, a row is chosen, an arrow
+    /// steps its row's value.
     fn click(&mut self, spot: Option<Spot>, now: Instant) -> Ask {
         match spot {
             Some(Spot::Tab(page)) if page < self.pages.len() => self.open_page(page),
+            Some(Spot::Turn(back)) => self.turn(if back { -1 } else { 1 }),
+            Some(Spot::Search) => self.open_line(),
             Some(Spot::Row(place)) if self.choosable(&self.list(), place) => self.choose(place),
             Some(Spot::Arrow(place, back)) if self.choosable(&self.list(), place) => {
                 self.choose(place);
@@ -593,18 +657,57 @@ mod tests {
         menu.press(Press::PreviousPage, false, None, now);
         assert_eq!(menu.page(), 1);
         assert_eq!(menu.press(Press::Back, false, None, now), Ask::Close);
+        menu.press(Press::Search, false, None, now);
         menu.press(Press::Letter('f'), false, None, now);
         assert_eq!(menu.press(Press::Back, false, None, now), Ask::Nothing);
         assert_eq!(menu.searching(), None);
     }
 
-    /// Typing searches every page by a row's name, its page or its words,
-    /// whatever the case; Backspace takes the last letter off; a space
-    /// never starts a search.
+    /// Q and E turn the page while the search line is shut, in either
+    /// case, other letters doing nothing, and type into it once it is open;
+    /// a click on a key cap turns the page, and the wheel turns it while
+    /// the pointer is over the tabs, moving the rows elsewhere.
+    #[test]
+    fn turns_pages_by_keys_caps_and_the_wheel() {
+        let mut menu = menu();
+        let now = Instant::now();
+        menu.press(Press::Letter('e'), false, None, now);
+        assert_eq!(menu.page(), 1);
+        menu.press(Press::Letter('Q'), false, None, now);
+        assert_eq!(menu.page(), 0);
+        menu.press(Press::Letter('q'), false, None, now);
+        assert_eq!(menu.page(), 1, "round");
+        menu.press(Press::Letter('r'), false, None, now);
+        assert_eq!((menu.page(), menu.searching()), (1, None), "ignored");
+        menu.press(Press::Search, false, None, now);
+        menu.press(Press::Letter('r'), false, None, now);
+        menu.press(Press::Letter('e'), false, None, now);
+        assert_eq!((menu.page(), menu.searching()), (1, Some("re")));
+        menu.press(Press::Back, false, None, now);
+        menu.press(Press::Click(1, 1), false, Some(Spot::Turn(false)), now);
+        assert_eq!(menu.page(), 0);
+        menu.press(Press::Click(1, 1), false, Some(Spot::Turn(true)), now);
+        assert_eq!(menu.page(), 1);
+        menu.press(Press::Point(1, 1), false, Some(Spot::Strip), now);
+        menu.press(Press::Wheel(-1), false, None, now);
+        assert_eq!(menu.page(), 0, "the wheel toward the player turns on");
+        menu.press(Press::Point(1, 1), false, Some(Spot::Row(1)), now);
+        menu.press(Press::Wheel(-1), false, None, now);
+        assert_eq!(
+            (menu.page(), menu.cursor()),
+            (0, 1),
+            "over the rows it moves them"
+        );
+    }
+
+    /// Typing into the open search line searches every page by a row's
+    /// name, its page or its words, whatever the case; Backspace takes the
+    /// last letter off; a space never starts a search.
     #[test]
     fn searches_every_page() {
         let mut menu = menu();
         let now = Instant::now();
+        menu.press(Press::Search, false, None, now);
         menu.press(Press::Letter(' '), false, None, now);
         assert_eq!(menu.searching(), None);
         for letter in "CARD".chars() {
@@ -624,6 +727,7 @@ mod tests {
         menu.press(Press::Letter('x'), false, None, now);
         assert_eq!(menu.list(), Vec::new());
         menu.press(Press::Back, false, None, now);
+        menu.press(Press::Search, false, None, now);
         for letter in "out".chars() {
             menu.press(Press::Letter(letter), false, None, now);
         }
@@ -708,10 +812,78 @@ mod tests {
         assert_eq!(menu.hover(), None);
         assert_eq!(menu.heading_of((0, 4)), Some("Water"));
         assert_eq!(menu.heading_of((0, 1)), Some("Shadows"));
+        menu.press(Press::Search, false, None, now);
         for letter in "shadows".chars() {
             menu.press(Press::Letter(letter), false, None, now);
         }
         assert_eq!(menu.list(), [(0, 1), (0, 2)], "no heading among the found");
+    }
+
+    /// The search line opens with the slash or a click on it; while it is
+    /// open every letter types into it, Q and E too, and Tab still turns
+    /// the page, leaving the search; Enter shuts it keeping what it found,
+    /// the slash opening it again on the same; Esc clears and shuts it, and
+    /// with a search kept clears that before closing the menu; with it shut
+    /// letters other than Q and E do nothing.
+    #[test]
+    fn opens_and_shuts_the_search_line() {
+        let mut menu = menu();
+        let now = Instant::now();
+        let typed = |menu: &mut Menu, letters: &str| {
+            for letter in letters.chars() {
+                menu.press(Press::Letter(letter), false, None, now);
+            }
+        };
+        typed(&mut menu, "o");
+        assert_eq!(
+            (menu.searching(), menu.page(), menu.typing()),
+            (None, 0, false)
+        );
+        menu.press(Press::Search, false, None, now);
+        assert!(menu.typing());
+        typed(&mut menu, "eq");
+        assert_eq!(menu.searching(), Some("eq"));
+        menu.press(Press::Erase, false, None, now);
+        menu.press(Press::Erase, false, None, now);
+        typed(&mut menu, "out");
+        assert_eq!(menu.press(Press::Accept, false, None, now), Ask::Nothing);
+        assert_eq!(
+            (menu.searching(), menu.typing()),
+            (Some("out"), false),
+            "Enter keeps what it found"
+        );
+        typed(&mut menu, "e");
+        assert_eq!(
+            (menu.page(), menu.searching()),
+            (1, None),
+            "E turns the page"
+        );
+        menu.press(Press::Click(1, 1), false, Some(Spot::Search), now);
+        assert!(menu.typing());
+        typed(&mut menu, "c");
+        menu.press(Press::NextPage, false, None, now);
+        assert_eq!(
+            (menu.page(), menu.searching(), menu.typing()),
+            (0, None, false),
+            "Tab turns the page"
+        );
+        menu.press(Press::Search, false, None, now);
+        typed(&mut menu, "c");
+        menu.press(Press::Accept, false, None, now);
+        menu.press(Press::Search, false, None, now);
+        assert_eq!((menu.searching(), menu.typing()), (Some("c"), true));
+        assert_eq!(menu.press(Press::Back, false, None, now), Ask::Nothing);
+        assert_eq!(
+            (menu.searching(), menu.typing()),
+            (None, false),
+            "Esc clears it"
+        );
+        menu.press(Press::Search, false, None, now);
+        typed(&mut menu, "c");
+        menu.press(Press::Accept, false, None, now);
+        assert_eq!(menu.press(Press::Back, false, None, now), Ask::Nothing);
+        assert_eq!(menu.searching(), None, "a search kept goes first");
+        assert_eq!(menu.press(Press::Back, false, None, now), Ask::Close);
     }
 
     /// New pages keep the page and row chosen where they still are.

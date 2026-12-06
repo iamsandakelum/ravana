@@ -20,8 +20,11 @@
 //! refresh of another copy over a take, a window or an exact copy of a
 //! view, leaves the take's bytes alone, and a submission whose lists asked
 //! it first copies them into that copy from the take's copy on the card,
-//! `crate::list::handoff`, counted; and a read lock on one, and each of
-//! Ravana's own reads of title memory there still made, are counted by
+//! `crate::list::handoff`, counted; a read lock on one takes it out of
+//! the class for good, as a buffer the processor reads back is no
+//! card-only memory, its copy's bytes brought into title memory behind
+//! every submission on the queue before the lock returns; and each of
+//! Ravana's own reads of title memory there still made are counted by
 //! reader, expected none. A
 //! making over a take whose release was not heard gives the old one back,
 //! counted as stale. Its release gives the range back, as does a making
@@ -30,7 +33,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -149,9 +153,20 @@ enum Counted {
     Overlays = 13,
     /// Their bytes.
     OverlayBytes = 14,
+    /// Takes a read lock took out of the class.
+    Untaken = 15,
+    /// Of them, those whose copy's bytes came into title memory before the
+    /// lock returned.
+    Fetched = 16,
+    /// Of them, those whose copy's bytes could not come: a write lock was
+    /// open on it or an upload of a write lock's bytes waited for a
+    /// submission, or no list or read-back memory could be had.
+    Unfetched = 17,
+    /// The microseconds their bytes took to come.
+    FetchMicros = 18,
     /// Buffers not taken, by [`Out`], from here, then reads of taken
     /// title memory, by [`Reader`].
-    Out = 15,
+    Out = 19,
 }
 
 /// Where [`COUNTS`] counts buffers not taken.
@@ -172,6 +187,10 @@ static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// The copies of takes a read lock took out of the class, whose slots are
+/// to be made again.
+static LEFT: Mutex<Vec<Weak<Copy>>> = Mutex::new(Vec::new());
 
 /// Counts `amount` at `at` of [`COUNTS`].
 fn count(at: usize, amount: u64) {
@@ -358,19 +377,144 @@ fn lock_take(lock: &Lock) -> Option<Arc<Taken>> {
         .or_else(|| holding_in(&map, lock.pointer, 1))
 }
 
-/// The game opened `lock`: on a take, a read lock is counted, as the
-/// processor reads bytes the card never wrote back, and any other is noted
-/// open. Whether the lock was on a take, so nothing else is made of it.
+/// The game opened `lock`: on a take, a read lock is counted and takes it
+/// out of the class, as `untake` does, and any other is noted open.
+/// Whether the lock was on a take, so nothing else is made of it.
 pub fn locked(lock: &Lock) -> bool {
     let Some(take) = lock_take(lock) else {
         return false;
     };
     if lock.mode == 1 {
         tally(Counted::ReadLocks, 1);
+        untake(&take);
     } else {
         take.open.fetch_add(1, Ordering::AcqRel);
     }
     true
+}
+
+/// Takes `take`, which a read lock reached, out of the class for good: it
+/// leaves the registry, so the next bind finds an ordinary copy whose
+/// shaders' writes land, the slots made on its copy are made again at the
+/// next submission, and its copy's bytes come into title memory before
+/// the lock returns, as [`fetch`] brings them, counted with their time.
+/// Nothing when another took it out first.
+fn untake(take: &Taken) {
+    if !take_out(take.start) {
+        return;
+    }
+    tally(Counted::Untaken, 1);
+    let copy = take
+        .copy
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let Some(copy) = copy else {
+        return;
+    };
+    LEFT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Arc::downgrade(&copy));
+    let started = Instant::now();
+    let fetched = fetch(take, &copy);
+    tally(
+        Counted::FetchMicros,
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+    );
+    tally(
+        if fetched {
+            Counted::Fetched
+        } else {
+            Counted::Unfetched
+        },
+        1,
+    );
+}
+
+/// Brings the bytes of `copy`, the copy of `take`, into title memory
+/// behind every submission on the queue: copied into read-back memory on
+/// the card and waited for, then each dword that differs from title memory
+/// put there as a landing puts what shaders wrote, as title memory holds
+/// the processor's bytes, which went up whole at the copy's making and at
+/// each write lock's close. Whether they came: not while a write lock is
+/// open on it or an upload of a write lock's bytes waits for a submission,
+/// as title memory is newer there, nor without a host, a list or read-back
+/// memory.
+fn fetch(take: &Taken, copy: &Copy) -> bool {
+    if take.open.load(Ordering::Acquire) > 0 || super::uploaded::waiting_into(copy) {
+        return false;
+    }
+    let (Some(host), Ok(length)) = (crate::host::host(), u64::try_from(take.length)) else {
+        return false;
+    };
+    let Some(back) = factory::make(host, factory::Kind::ReadBack, length) else {
+        return false;
+    };
+    let Ok(mut list) = crate::list::host::HostList::fresh(host) else {
+        return false;
+    };
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&back.resource, 0, &copy.shader_buffer().resource, 0, length);
+    }
+    let ran = list.close().is_ok() && host.run_now(&[list.command_list()]).is_ok();
+    list.recycle();
+    if !ran || back.cpu == 0 {
+        return false;
+    }
+    let card = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::with_exposed_provenance::<u8>(back.cpu),
+            take.length,
+        )
+    };
+    let mut held = vec![0; take.length];
+    super::copy::read_title(take.start, &mut held);
+    land_card_bytes(take.start, card, &mut held, copy.serial());
+    true
+}
+
+/// Puts the bytes of `card`, a take's copy as the card holds it from title
+/// address `title`, that differ from `held`, title memory as it stands,
+/// into title memory, within the first and last byte that differ, as a
+/// landing puts what shaders wrote, `serial` naming the copy; noted as
+/// Ravana's own write.
+fn land_card_bytes(title: usize, card: &[u8], held: &mut [u8], serial: u64) {
+    let differs = |at: &usize| card.get(*at) != held.get(*at);
+    let Some(first) = (0..card.len()).find(differs) else {
+        return;
+    };
+    let last = (0..card.len()).rev().find(differs).unwrap_or(first);
+    let frame = crate::queue::presents();
+    let mut landings = ravana_watch::merge::Landings::default();
+    let landed = ravana_watch::merge::land(
+        title,
+        card,
+        held,
+        &[(first, last + 1)],
+        false,
+        serial,
+        frame,
+        &mut landings,
+    );
+    if landed.bytes > 0 && !landed.own_view {
+        let (at, bytes) = (title + first, last + 1 - first);
+        ravana_watch::ask::our_writes(at, bytes);
+        super::feed::layer_wrote(at, bytes);
+        super::finals::written(at, bytes, true);
+        super::uploaded::our_write(at, bytes);
+    }
+    landings.flush(frame);
+}
+
+/// The copies of takes a read lock took out of the class since this was
+/// last asked, whose slots are to be made again.
+pub fn take_left() -> Vec<Arc<Copy>> {
+    let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+    if left.is_empty() {
+        return Vec::new();
+    }
+    left.drain(..).filter_map(|copy| copy.upgrade()).collect()
 }
 
 /// The game is about to close `lock`: on a take, a write lock's close seen
@@ -568,6 +712,10 @@ fn speak(_frames: u64, _long: bool) {
         closes_before_use = at(Counted::ClosesBeforeUse),
         closes_unseen = at(Counted::ClosesUnseen),
         read_locks = at(Counted::ReadLocks),
+        untaken = at(Counted::Untaken),
+        untaken_fetched = at(Counted::Fetched),
+        untaken_unfetched = at(Counted::Unfetched),
+        untaken_fetch_ms = at(Counted::FetchMicros) / 1000,
         no_memory = at(Counted::NoMemory),
         out_borrowed = counts[OUT],
         out_not_card_written = counts[OUT + 1],

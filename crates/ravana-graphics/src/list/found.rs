@@ -101,6 +101,27 @@ fn speak(frames: u64, _long: bool) {
 /// An answer kept: the address and bytes asked and the copy found.
 type Kept = (u64, u64, Arc<Copy>);
 
+/// A copy found: the one the list keeps, borrowed, or one found with the
+/// list keeping none.
+#[derive(Debug)]
+pub enum Answer<'a> {
+    /// Kept by the list.
+    Kept(&'a Arc<Copy>),
+    /// Found, the list keeping none.
+    Found(Arc<Copy>),
+}
+
+impl std::ops::Deref for Answer<'_> {
+    type Target = Arc<Copy>;
+
+    fn deref(&self) -> &Arc<Copy> {
+        match self {
+            Self::Kept(copy) => copy,
+            Self::Found(copy) => copy,
+        }
+    }
+}
+
 /// The copies a list's binds found, by address and bytes, and the moves
 /// of the table's answers they were found at.
 #[derive(Debug)]
@@ -144,8 +165,15 @@ impl Found {
     /// copies and keeps this one while the table's answers stand, else
     /// found and, so keeping, kept.
     pub fn find(&mut self, host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
+        self.answer(host, address, length)
+            .map(|answer| Arc::clone(&answer))
+    }
+
+    /// As [`Found::find`], the copy the list keeps borrowed rather than
+    /// counted again.
+    pub fn answer(&mut self, host: &Host, address: u64, length: u64) -> Option<Answer<'_>> {
         if !on() {
-            return table::find(host, address, length);
+            return table::find(host, address, length).map(Answer::Found);
         }
         let stamp = table::answers();
         if stamp != self.stamp {
@@ -153,29 +181,39 @@ impl Found {
             self.stamp = stamp;
         }
         let at = place(address, length);
-        if let Some((known, bytes, copy)) = &self.places[at]
-            && (*known, *bytes) == (address, length)
-        {
+        let held = self.places[at]
+            .as_ref()
+            .is_some_and(|(known, bytes, _)| (*known, *bytes) == (address, length));
+        if held {
             count(KEPT);
             if !CHECK.on() {
-                return Some(Arc::clone(copy));
+                return self.places[at]
+                    .as_ref()
+                    .map(|(_, _, copy)| Answer::Kept(copy));
             }
+            let kept = self.places[at]
+                .as_ref()
+                .map(|(_, _, copy)| Arc::clone(copy));
             let found = table::find(host, address, length);
-            if !found.as_ref().is_some_and(|found| Arc::ptr_eq(found, copy)) {
+            let same =
+                matches!((&found, &kept), (Some(found), Some(kept)) if Arc::ptr_eq(found, kept));
+            if !same {
                 count(DIFFERED);
                 if SAID.fetch_add(1, Ordering::Relaxed) < MOST_SAID {
-                    tracing::warn!(target: "host", address = format_args!("{address:#x}"), length, kept = copy.serial(), found = ?found.as_ref().map(|found| found.serial()), stamp, "a list kept another copy of title memory than the table gives now");
+                    tracing::warn!(target: "host", address = format_args!("{address:#x}"), length, kept = ?kept.as_ref().map(|kept| kept.serial()), found = ?found.as_ref().map(|found| found.serial()), stamp, "a list kept another copy of title memory than the table gives now");
                 }
             }
-            return found;
+            return found.map(Answer::Found);
         }
         count(ASKED);
         let found = table::find(host, address, length)?;
         if self.places[at].is_none() {
             self.filled += 1;
         }
-        self.places[at] = Some((address, length, Arc::clone(&found)));
-        Some(found)
+        self.places[at] = Some((address, length, found));
+        self.places[at]
+            .as_ref()
+            .map(|(_, _, copy)| Answer::Kept(copy))
     }
 }
 

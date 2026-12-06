@@ -67,12 +67,13 @@ const TWIN_WRITES: u32 = UNORDERED_ACCESS | COPY_DEST;
 /// depends on changes.
 static EPOCHS: AtomicU64 = AtomicU64::new(1);
 
-/// A hasher for the keys a list looks its copies up by, their addresses
-/// and serials: one multiplication and a shift spread them, where the
-/// standard hasher's rounds would cost more than the look they serve,
-/// asked for each texture of each call.
+/// A hasher for small keys looked up at every call: the addresses and
+/// serials a list looks its copies up by, asked for each texture of each
+/// call, and the slots of a view heap's pick backlog. One multiplication
+/// and a shift spread them, where the standard hasher's rounds would cost
+/// more than the look they serve.
 #[derive(Debug, Default, Clone, Copy)]
-struct Spread(u64);
+pub(crate) struct Spread(u64);
 
 impl std::hash::Hasher for Spread {
     fn finish(&self) -> u64 {
@@ -87,6 +88,10 @@ impl std::hash::Hasher for Spread {
 
     fn write_u64(&mut self, value: u64) {
         self.0 = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
     }
 
     fn write_usize(&mut self, value: usize) {
@@ -276,6 +281,10 @@ pub struct HostList {
     /// The copies of title memory its binds found by address, kept until
     /// it is reset or the table's answers move, `RAVANA_FIND_MEMO`.
     found: crate::list::found::Found,
+    /// The changes its binds' table reads make to the pick backlog of the
+    /// view heap they read, applied together when many are held and when
+    /// it closes.
+    backlog: Option<crate::draw::heap_pass::HeldBatch>,
     /// The records whose views its binds made readable, while nothing
     /// they rest on moved, `RAVANA_READY_ONCE`.
     readied: crate::draw::tables::Readied,
@@ -495,6 +504,49 @@ fn speak_early(_frames: u64, _long: bool) {
     }
 }
 
+/// The parts of a list a refresh changes: the buffer objects its commands
+/// read with a write lock open, the step of each copy it brings up to
+/// date, and its steps.
+type Refreshing<'a> = (
+    &'a mut Vec<Arc<memory::uploaded::Object>>,
+    &'a mut HashMap<u64, usize>,
+    &'a mut Vec<Step>,
+);
+
+/// [`HostList::refresh`] over the parts of a list it changes: `length`
+/// bytes of `copy` from `address` asked to be brought up to date at
+/// submission, a reference of the copy taken only by a new step.
+fn refresh_in(
+    (open_uses, refreshing, steps): Refreshing<'_>,
+    copy: &Arc<memory::copy::Copy>,
+    (address, length): (u64, u64),
+) {
+    if copy.is_fed() {
+        if let Some(object) = copy.object().filter(|object| object.lock_open())
+            && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object))
+        {
+            memory::uploaded::used_open();
+            open_uses.push(object);
+        }
+        return;
+    }
+    let end = address.saturating_add(length);
+    if let Some(&index) = refreshing.get(&copy.serial())
+        && let Some(Step::Refresh { from, to, .. }) = steps.get_mut(index)
+    {
+        *from = (*from).min(address);
+        *to = (*to).max(end);
+        return;
+    }
+    memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
+    refreshing.insert(copy.serial(), steps.len());
+    steps.push(Step::Refresh {
+        copy: Arc::clone(copy),
+        from: address,
+        to: end,
+    });
+}
+
 impl HostList {
     /// A new list on `host`'s device, open.
     ///
@@ -535,6 +587,7 @@ impl HostList {
             scratch: crate::draw::scratch::Scratch::default(),
             tables: crate::draw::tables::FreshTables::default(),
             found: crate::list::found::Found::default(),
+            backlog: None,
             readied: crate::draw::tables::Readied::default(),
             moves: 0,
             steps: Vec::new(),
@@ -739,16 +792,28 @@ impl HostList {
     /// events; noted so when not. Always false for a record of 0 or with
     /// the switch off.
     pub fn readied(&mut self, key: u64, stores: bool) -> bool {
-        if key == 0 || !crate::draw::tables::ready_once() {
+        if key == 0 {
             return false;
         }
-        let stamp = [
-            self.moves,
-            self.scratch.written(),
-            memory::table::answers(),
-            crate::descriptor::pc::views_moves(),
-        ];
+        let Some(stamp) = self.ready_stamp() else {
+            return false;
+        };
         self.readied.again(stamp, (key, stores))
+    }
+
+    /// The stamp of what the views this list's binds made readable rest
+    /// on, with `RAVANA_READY_ONCE=1`: the list's copies' states and
+    /// writes of title memory, the table's answers and slots made again
+    /// by events; none with the switch off.
+    pub fn ready_stamp(&self) -> Option<[u64; 4]> {
+        crate::draw::tables::ready_once().then(|| {
+            [
+                self.moves,
+                self.scratch.written(),
+                memory::table::answers(),
+                crate::descriptor::pc::views_moves(),
+            ]
+        })
     }
 
     /// At this list's submission, in submission order, spec 03 3.6: the
@@ -1196,27 +1261,11 @@ impl HostList {
     /// taken as the card's is not: the refresh leaves the take's bytes alone
     /// and the submission copies them in from the take's copy.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
-        if copy.is_fed() {
-            if let Some(object) = copy.object().filter(|object| object.lock_open()) {
-                self.note_open_use(object);
-            }
-            return;
-        }
-        let end = address.saturating_add(length);
-        if let Some(&index) = self.refreshing.get(&copy.serial())
-            && let Some(Step::Refresh { from, to, .. }) = self.steps.get_mut(index)
-        {
-            *from = (*from).min(address);
-            *to = (*to).max(end);
-            return;
-        }
-        memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
-        self.refreshing.insert(copy.serial(), self.steps.len());
-        self.steps.push(Step::Refresh {
-            copy: Arc::clone(copy),
-            from: address,
-            to: end,
-        });
+        refresh_in(
+            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            copy,
+            (address, length),
+        );
     }
 
     /// Declares `[address, address + length)` of `copy` written by its
@@ -1332,13 +1381,59 @@ impl HostList {
     /// to the copy's end for a length of 0, are asked to be brought up to
     /// date at submission. None when no copy holds it or can be made.
     pub fn find(&mut self, host: &Host, address: u64, length: u64) -> Option<(u64, u64)> {
-        let copy = self.copy_at(host, address, length)?;
+        let copy = self.found.answer(host, address, length)?;
         let gpu = copy.gpu_at(address)?;
         let (start, bytes) = copy.range();
         let rest = (start + bytes).checked_sub(address)?;
         let asked = if length == 0 { rest } else { length.min(rest) };
-        self.refresh(&copy, address, asked);
+        refresh_in(
+            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            &copy,
+            (address, asked),
+        );
         Some((gpu, rest))
+    }
+
+    /// The card address of title `address` in the copy of title memory
+    /// holding it on `host`, with the bytes from there to the copy's end
+    /// and to its shader buffer's end, the copy the list keeps borrowed;
+    /// nothing asked to be brought up to date. None when no copy holds it.
+    pub fn held_at(&mut self, host: &Host, address: u64) -> Option<(u64, u64, u64)> {
+        let copy = self.found.answer(host, address, 1)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        let buffer = copy.shader_buffer();
+        Some((
+            gpu,
+            (start + bytes).checked_sub(address)?,
+            (buffer.gpu + buffer.size).checked_sub(gpu)?,
+        ))
+    }
+
+    /// The shader buffer of the copy of title memory holding `address` on
+    /// `host`, as a root view over it reads it: the address of its
+    /// interface, whether shaders may write it, and the byte of `address`
+    /// in it with the bytes from there to the copy's end, all of which are
+    /// asked to be brought up to date at submission; the copy the list
+    /// keeps borrowed. None when no copy holds it.
+    pub fn raw_at(&mut self, host: &Host, address: u64) -> Option<(usize, bool, u64, u64)> {
+        let copy = self.found.answer(host, address, 0)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        let rest = (start + bytes).checked_sub(address)?;
+        refresh_in(
+            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            &copy,
+            (address, rest),
+        );
+        let buffer = copy.shader_buffer();
+        let offset = gpu.checked_sub(buffer.gpu)?;
+        let flags = unsafe { buffer.resource.GetDesc() }.Flags;
+        let writable = (flags
+            & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            .0
+            != 0;
+        Some((buffer.resource.as_raw().addr(), writable, offset, rest))
     }
 
     /// The copy of title memory holding `length` bytes from `address` on
@@ -1352,6 +1447,29 @@ impl HostList {
         length: u64,
     ) -> Option<Arc<memory::copy::Copy>> {
         self.found.find(host, address, length)
+    }
+
+    /// The batch of changes this list's binds make to the pick backlog of
+    /// the title view heap `heap`, applying the held ones of another heap
+    /// first; none for a heap of another kind.
+    pub fn backlog_batch(
+        &mut self,
+        heap: &crate::descriptor::heap::DescriptorHeap,
+    ) -> Option<&mut crate::draw::backlog::Batch<'static>> {
+        if self.backlog.as_ref().is_none_or(|held| !held.is_for(heap)) {
+            self.backlog = None;
+            self.backlog = crate::draw::heap_pass::backlog_batch(heap);
+        }
+        self.backlog
+            .as_mut()
+            .map(crate::draw::heap_pass::HeldBatch::batch)
+    }
+
+    /// Applies the pick backlog changes its binds hold now.
+    pub fn apply_backlog(&mut self) {
+        if let Some(held) = self.backlog.as_mut() {
+            held.batch().flush();
+        }
     }
 
     /// Asks for rectangles of title vertices to be expanded at submission,
@@ -1669,6 +1787,7 @@ impl HostList {
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
         self.hand_back();
+        self.backlog = None;
         self.planes_given_back();
         self.left_open = (0, 0);
         self.indirect.close(&self.list);

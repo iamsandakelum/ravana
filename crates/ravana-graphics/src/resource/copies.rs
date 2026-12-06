@@ -170,6 +170,10 @@ pub struct PcTexture {
     card_held: bool,
     /// How its state or layout is kept as lists use it.
     moves: Moves,
+    /// Whether it was taken out of its texture's slot: a copy made in its
+    /// place for other levels, taken out unfilled for coarser levels, or
+    /// let go; a view kept of it stands no longer.
+    taken_out: AtomicBool,
 }
 
 /// How a copy's state or layout is kept as lists use it.
@@ -393,6 +397,18 @@ impl PcTexture {
         self.made.elapsed() < FRESH
     }
 
+    /// Whether it was taken out of its texture's slot, as
+    /// `PcTexture::take_out` notes.
+    pub fn is_taken_out(&self) -> bool {
+        self.taken_out.load(Ordering::Acquire)
+    }
+
+    /// Notes it taken out of its texture's slot: a copy made in its place
+    /// for other levels, taken out unfilled for coarser levels, or let go.
+    pub(crate) fn take_out(&self) {
+        self.taken_out.store(true, Ordering::Release);
+    }
+
     /// The level the next copy of its texture starts at, a read having
     /// found the memory of only the levels from there on all there before
     /// any upload filled it.
@@ -429,6 +445,10 @@ thread_local! {
     /// Whether copies this thread makes and asks hold exactly the levels
     /// their views ask, for a bake.
     static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether a copy this thread makes that the pool's blocks could take
+    /// is made only there, none apart when they do not.
+    static POOL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `work` with the copies this thread makes and asks holding exactly
@@ -477,24 +497,26 @@ pub fn pc_fit(description: &ResourceDescription, clear: [u32; 5]) -> bool {
     host_flags(description.flags) == 0 && clear[0] == 0
 }
 
-/// Where a new copy of `bytes` of a texture of `description` with clear
-/// value `clear` goes, whether to the PC's memory, as the reference's
-/// copies go whatever the room: a game-filled one, with textures in the
-/// PC's memory allowed, there while this thread asks for that, which only
-/// the texture pass does once the card has no room and the PC has; any
-/// other to the card, counted there, the card's line passed when it has
-/// no room, so a draw never waits for its textures.
-fn place(description: &ResourceDescription, clear: [u32; 5], bytes: u64) -> bool {
+/// Where a new copy of a texture of `description` with clear value
+/// `clear` goes, whether to the PC's memory, as the reference's copies go
+/// whatever the room: a game-filled one, with textures in the PC's memory
+/// allowed, there while this thread asks for that, which only the texture
+/// pass does once the card has no room and the PC has; any other to the
+/// card, counted as made past the card's line when it has no room, so a
+/// draw never waits for its textures.
+fn place(description: &ResourceDescription, clear: [u32; 5]) -> bool {
     if pc_fit(description, clear) && TEXTURES_IN_PC.on() && PC_MODE.with(std::cell::Cell::get) {
-        super::room::count_pc(bytes);
         return true;
     }
     if !super::room::has_room() {
         OVER_LINE.fetch_add(1, Ordering::Relaxed);
     }
-    super::room::count_card(bytes);
     false
 }
+
+/// The card-level textures made for tokens, cut from the pool's blocks or
+/// made apart, for the totals.
+static CARD_LEVELS: Mutex<Vec<Weak<PcTexture>>> = Mutex::new(Vec::new());
 
 /// Notes `copy` of the title texture at `resource` as made in the PC's
 /// memory, for the way back to the card; told at the first and every
@@ -661,6 +683,12 @@ pub struct Totals {
     /// The bytes on the card of copies the card writes, render targets,
     /// depth and unordered textures, with their colour twins.
     pub written: u64,
+    /// Copies on the card made apart from the pool's blocks, and their
+    /// bytes.
+    pub apart: (u64, u64),
+    /// The card-level textures made for tokens on the card, and their
+    /// bytes.
+    pub card_levels: (u64, u64),
 }
 
 /// The live copies' totals, the copies that went forgotten on the way.
@@ -682,6 +710,10 @@ pub fn totals() -> Totals {
         if copy.in_pc {
             continue;
         }
+        if !super::pool::pooled(&copy.texture) {
+            totals.apart.0 += 1;
+            totals.apart.1 += copy.bytes;
+        }
         if copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) == 0 {
             totals.filled += copy.bytes;
         } else {
@@ -693,6 +725,17 @@ pub fn totals() -> Totals {
             .chain(&copy.plane)
             .map(|twin| twin.bytes)
             .sum::<u64>();
+    }
+    drop(live);
+    let mut levels = CARD_LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
+    levels.retain(|copy| copy.strong_count() > 0);
+    for copy in levels
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|copy| !copy.in_pc)
+    {
+        totals.card_levels.0 += 1;
+        totals.card_levels.1 += copy.bytes;
     }
     totals
 }
@@ -746,6 +789,7 @@ pub unsafe fn let_go(resource: usize, copy: Arc<PcTexture>) -> bool {
     let taken = slot.take();
     side.wanted.store(u32::MAX, Ordering::Release);
     drop(slot);
+    copy.take_out();
     super::release::elsewhere((taken, copy));
     true
 }
@@ -778,23 +822,22 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         }
         let host = crate::host::host()?;
         let (base, coarse, floored) = held_base(state, side);
-        let start = start_of(state, base);
-        let Some(Made {
-            texture,
-            format,
-            initial,
-            bytes,
-            in_pc,
-        }) = make_texture(
-            host,
-            &super::levels::cut(state.description(), base),
-            start,
-            state.clear_value(),
-        )
+        let Some((
+            Made {
+                texture,
+                format,
+                initial,
+                bytes,
+                in_pc,
+            },
+            base,
+            coarse,
+        )) = make_copy(host, state, (base, coarse))
         else {
             side.refused.store(true, Ordering::Release);
             return None;
         };
+        let start = start_of(state, base);
         crate::removal::name(&texture, || {
             let shape = state.description();
             let memory = if in_pc { "the PC's" } else { "the card's" };
@@ -842,6 +885,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             made: Instant::now(),
             card_held: false,
             moves: moves_of(start, state.description(), format),
+            taken_out: AtomicBool::new(false),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -860,6 +904,43 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         copy.touch(super::room::now_ms(), crate::queue::presents());
     }
     slot.clone()
+}
+
+/// The host texture of a copy of the texture `state` from level `base`,
+/// made coarse for room when `coarse`, as [`make_texture`] makes it, with
+/// the level it starts at and whether it starts coarse for room. With
+/// `RAVANA_POOL_BUDGET=1` a copy for the card's memory that the pool's
+/// blocks cannot take, none having a free piece for it and no other block
+/// fitting under the card's line, is made from the levels that fit 256 KiB
+/// instead, as [`super::levels::small_base`] says, in the blocks' free space
+/// if any or else apart, counted, and noted coarse for room, so it grows
+/// once the card has room for another block.
+fn make_copy(
+    host: &Host,
+    state: &Resource,
+    (base, coarse): (u32, bool),
+) -> Option<(Made, u32, bool)> {
+    let description = state.description();
+    let make = |base: u32| {
+        make_texture(
+            host,
+            &super::levels::cut(description, base),
+            start_of(state, base),
+            state.clear_value(),
+        )
+    };
+    if !super::pool::budget() || PC_MODE.with(std::cell::Cell::get) {
+        return make(base).map(|made| (made, base, coarse));
+    }
+    let before = POOL_ONLY.replace(true);
+    let pooled = make(base);
+    POOL_ONLY.set(before);
+    if let Some(made) = pooled {
+        return Some((made, base, coarse));
+    }
+    let small = super::levels::small_base(description, base);
+    super::pool::note_made_small();
+    make(small).map(|made| (made, small, coarse || small > base))
 }
 
 /// Takes out of `slot` a copy no upload filled whose read found the memory
@@ -881,7 +962,11 @@ fn coarsened(slot: &mut Option<Copies>, side: &PcSide) -> Option<Copies> {
         side.grown.store(true, Ordering::Release);
     }
     COARSENED.fetch_add(1, Ordering::Relaxed);
-    slot.take()
+    let taken = slot.take();
+    if let Some((copy, _)) = taken.as_ref() {
+        copy.take_out();
+    }
+    taken
 }
 
 /// Copies taken out unfilled for coarser ones since the start.
@@ -1214,6 +1299,7 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
         shrunk(state, side, copy, needed)?
     };
     let (old, _) = slot.take()?;
+    old.take_out();
     side.wanted.store(first, Ordering::Release);
     side.grown.store(true, Ordering::Release);
     *side.replaced.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&old));
@@ -1576,6 +1662,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         made: Instant::now(),
         card_held: false,
         moves: Moves::ByUses,
+        taken_out: AtomicBool::new(false),
     }))
 }
 
@@ -1602,7 +1689,7 @@ pub fn card_levels(
             description.width, description.height, description.depth_or_array, description.format
         )
     });
-    Some(Arc::new(PcTexture {
+    let copy = Arc::new(PcTexture {
         texture,
         state: AtomicU32::new(initial),
         base,
@@ -1634,7 +1721,13 @@ pub fn card_levels(
         coarse_for_room: false,
         card_held: true,
         moves: Moves::ByUses,
-    }))
+        taken_out: AtomicBool::new(false),
+    });
+    CARD_LEVELS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Arc::downgrade(&copy));
+    Some(copy)
 }
 
 /// Whether the host refuses render targets or typed unordered access of
@@ -1874,12 +1967,13 @@ fn make_texture(
     let device = host.device();
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
-    let in_pc = bytes != u64::MAX && place(description, clear, bytes);
-    if laid.is_none()
-        && poolable(description, flags, clear_value.is_some())
-        && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc)
-    {
+    let in_pc = bytes != u64::MAX && place(description, clear);
+    let pooled = laid.is_none() && poolable(description, flags, clear_value.is_some());
+    if pooled && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc) {
         return Some(made);
+    }
+    if pooled && super::pool::on() && POOL_ONLY.with(std::cell::Cell::get) {
+        return None;
     }
     let committed = |in_pc: bool| {
         committed_texture(
@@ -1892,13 +1986,8 @@ fn make_texture(
     let in_pc = in_pc && !super::pool::pc_capped();
     let (texture, in_pc) = match in_pc.then(|| committed(true)) {
         Some(Ok(texture)) => (texture, true),
-        tried => match committed(false) {
-            Ok(texture) => {
-                if tried.is_some() {
-                    super::room::count_card(bytes);
-                }
-                (texture, false)
-            }
+        _ => match committed(false) {
+            Ok(texture) => (texture, false),
             Err(error) => {
                 crate::failure::if_lost(|| {
                     format!(
@@ -1912,6 +2001,11 @@ fn make_texture(
             }
         },
     };
+    if in_pc {
+        super::room::count_pc(bytes);
+    } else {
+        super::room::count_card(bytes);
+    }
     let resident = texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
         residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
     });

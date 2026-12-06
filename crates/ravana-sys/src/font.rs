@@ -4,11 +4,9 @@
 //! cell height in pixels, one cell of coverage for each printable ASCII
 //! character and a few marks every Windows face has; and short runs of
 //! text in a friendly face, the semibold Segoe UI, its figures set in
-//! slots of one width so they keep their places as they change; and the
-//! friendly face's letters in its regular or semibold cut, each with how
-//! far it moves on, for text of any length laid out without drawing
-//! again. Nothing is shipped: the letters are the system's own, drawn when
-//! a panel needs them.
+//! slots of one width so they keep their places as they change. Nothing is
+//! shipped: the letters are the system's own, drawn when a panel needs
+//! them.
 
 use windows::Win32::Foundation::{COLORREF, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -30,9 +28,9 @@ pub const FIRST: u8 = 0x20;
 const ASCII: usize = 95;
 
 /// The marks drawn after them, all in the glyph list every Windows face
-/// covers: the middle dot, the times sign, the right guillemet, the check
-/// root, the black circle, the bullet and the heart.
-pub const MARKS: [char; 7] = ['·', '×', '»', '√', '●', '•', '♥'];
+/// covers: the middle dot, the times sign, the right and left guillemets,
+/// the check root, the black circle, the bullet and the heart.
+pub const MARKS: [char; 8] = ['·', '×', '»', '«', '√', '●', '•', '♥'];
 
 /// The characters drawn.
 pub const COUNT: usize = ASCII + MARKS.len();
@@ -64,37 +62,6 @@ impl Weight {
 /// The friendly faces tried, in order: the semibold Segoe UI Variable cut
 /// for text, then the semibold Segoe UI.
 const FRIENDLY: [&str; 2] = ["Segoe UI Variable Text Semibold", "Segoe UI Semibold"];
-
-/// The regular friendly faces tried, in order.
-const FRIENDLY_REGULAR: [&str; 2] = ["Segoe UI Variable Text", "Segoe UI"];
-
-/// The signs drawn after the printable ASCII characters among friendly
-/// letters, all in the glyph list every Windows face covers: the middle
-/// dot, the times sign, the bullet, the black circle, the ellipsis, the
-/// dashes, the closing quote, the pointers and arrows, the degree sign and
-/// the heart.
-pub const SIGNS: [char; 18] = [
-    '·', '×', '•', '●', '…', '—', '–', '’', '◄', '►', '▲', '▼', '←', '↑', '→', '↓', '°', '♥',
-];
-
-/// How heavy friendly letters are drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cut {
-    /// The regular Segoe UI.
-    Regular,
-    /// The semibold Segoe UI.
-    Semibold,
-}
-
-impl Cut {
-    /// The faces tried for the cut, in order.
-    const fn faces(self) -> [&'static str; 2] {
-        match self {
-            Self::Regular => FRIENDLY_REGULAR,
-            Self::Semibold => FRIENDLY,
-        }
-    }
-}
 
 /// Cells across the sheet the letters are drawn on.
 const ACROSS: u32 = 16;
@@ -141,65 +108,6 @@ pub struct Run {
     pub starts: Vec<u32>,
     /// Coverage from 0 to 255, rows top down.
     pub coverage: Vec<u8>,
-}
-
-/// Friendly letters drawn at one size, for text of any length laid out
-/// without drawing again: each character's coverage in a cell of its own,
-/// drawn a margin in from the cell's left so ink reaching past its place is
-/// kept, and how far each moves on, every figure as far as the widest so
-/// numbers keep their width.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Glyphs {
-    /// The face drawn.
-    pub face: String,
-    /// A cell's width and height in pixels.
-    pub cell: (u32, u32),
-    /// How far in from a cell's left a character's place starts.
-    pub margin: u32,
-    /// The baseline, in pixels below a cell's top.
-    pub baseline: u32,
-    /// How far each character moves on, in character order.
-    pub advances: Vec<u32>,
-    /// Coverage from 0 to 255, cell after cell in character order, each
-    /// cell's rows top down.
-    pub coverage: Vec<u8>,
-}
-
-impl Glyphs {
-    /// Where `c` is among the characters drawn, a character not drawn
-    /// standing as the question mark.
-    fn index_of(c: char) -> usize {
-        ascii_index(c)
-            .or_else(|| {
-                SIGNS
-                    .iter()
-                    .position(|&sign| sign == c)
-                    .map(|place| ASCII + place)
-            })
-            .unwrap_or(usize::from(b'?' - FIRST))
-    }
-
-    /// How far `c` moves on, in pixels.
-    #[must_use]
-    pub fn advance(&self, c: char) -> u32 {
-        self.advances.get(Self::index_of(c)).copied().unwrap_or(0)
-    }
-
-    /// The coverage of `c`'s cell, rows top down.
-    #[must_use]
-    pub fn cell_of(&self, c: char) -> &[u8] {
-        let area = usize::try_from(self.cell.0 * self.cell.1).unwrap_or(0);
-        let index = Self::index_of(c);
-        self.coverage
-            .get(index * area..(index + 1) * area)
-            .unwrap_or_default()
-    }
-
-    /// The width of `text` laid out, in pixels.
-    #[must_use]
-    pub fn width(&self, text: &str) -> u32 {
-        text.chars().map(|c| self.advance(c)).sum()
-    }
 }
 
 /// Where `c` is among the printable ASCII characters; none for another.
@@ -518,55 +426,9 @@ pub fn friendly(pieces: &[&str], height: u32) -> Option<Run> {
     })
 }
 
-/// The friendly letters of `cut` in the first of its faces Windows has, at
-/// a cell `height` pixels high, kept between 6 and 160: the printable ASCII
-/// characters and the [`SIGNS`], each figure centred in a place as wide as
-/// the widest figure. None when GDI draws nothing.
-pub fn glyphs(height: u32, cut: Cut) -> Option<Glyphs> {
-    let height = height.clamp(HEIGHTS.0, HEIGHTS.1);
-    let mut sheet = Sheet::new()?;
-    let mut face = String::new();
-    let pitch = u32::from(VARIABLE_PITCH.0 | FF_SWISS.0);
-    for name in cut.faces() {
-        let (chosen, matched) = sheet.face(name, height, FW_NORMAL.0, pitch)?;
-        face = chosen;
-        if matched {
-            break;
-        }
-    }
-    let (_, cell_height, baseline) = sheet.metrics()?;
-    let figure = ('0'..='9').filter_map(|c| sheet.advance(c)).max()?;
-    let own: Vec<(char, u32)> = characters(&SIGNS)
-        .map(|c| sheet.advance(c).map(|advance| (c, advance)))
-        .collect::<Option<_>>()?;
-    let advances: Vec<u32> = own
-        .iter()
-        .map(|&(c, advance)| if c.is_ascii_digit() { figure } else { advance })
-        .collect();
-    let margin = (cell_height / 3).max(2);
-    let widest = advances.iter().copied().max().unwrap_or(0);
-    let cell = (widest + 2 * margin, cell_height);
-    let drawn: Vec<(u16, u32)> = own
-        .iter()
-        .zip(&advances)
-        .filter_map(|(&(c, advance), &place)| {
-            Some((unit_of(c)?, margin + place.saturating_sub(advance) / 2))
-        })
-        .collect();
-    let coverage = sheet.draw(cell, &drawn)?;
-    Some(Glyphs {
-        face,
-        cell,
-        margin,
-        baseline,
-        advances,
-        coverage,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{COUNT, Cut, MARKS, SIGNS, Weight, friendly, glyphs, monospace};
+    use super::{COUNT, MARKS, Weight, friendly, monospace};
 
     /// Friendly text is drawn in the semibold Segoe UI, its pieces one
     /// after another, inked, and its figures in slots of one width, so a
@@ -589,41 +451,10 @@ mod tests {
         assert_eq!(ones.width, eights.width);
     }
 
-    /// Friendly letters come in Segoe UI's regular and semibold cuts, every
-    /// character and sign inked in a cell of its own but the space, figures
-    /// as wide as each other, a character not drawn standing as the
-    /// question mark, and the semibold laying more ink than the regular.
-    #[test]
-    fn draws_friendly_letters() {
-        let regular = glyphs(24, Cut::Regular).unwrap();
-        let semibold = glyphs(24, Cut::Semibold).unwrap();
-        for letters in [&regular, &semibold] {
-            assert!(letters.face.starts_with("Segoe UI"), "{}", letters.face);
-            assert!(letters.baseline > letters.cell.1 / 2);
-            assert_eq!(letters.advances.len(), 95 + SIGNS.len());
-            assert!(letters.cell_of(' ').iter().all(|&ink| ink == 0));
-            for c in "Ag0%~".chars().chain(SIGNS) {
-                assert!(letters.cell_of(c).iter().any(|&ink| ink > 128), "{c}");
-            }
-            assert_eq!(letters.width("111"), letters.width("888"));
-            assert!(letters.width("WWW") > letters.width("iii"));
-            assert_eq!(letters.cell_of('\u{2603}'), letters.cell_of('?'));
-            assert_eq!(letters.advance('\u{2603}'), letters.advance('?'));
-            assert_ne!(letters.cell_of('◄'), letters.cell_of('►'));
-        }
-        let ink = |letters: &super::Glyphs| -> u64 {
-            "ABCDEFGH0123"
-                .chars()
-                .flat_map(|c| letters.cell_of(c).iter())
-                .map(|&ink| u64::from(ink))
-                .sum()
-        };
-        assert!(ink(&semibold) * 100 > ink(&regular) * 108);
-    }
-
     /// A monospace face draws at the height asked: cells as high as asked,
     /// narrower than high, a cell for every character, the space blank and
-    /// letters inked, and the same cells drawn again at the same height.
+    /// letters inked, the two guillemets apart, and the same cells drawn
+    /// again at the same height.
     #[test]
     fn draws_monospace_letters() {
         let letters = monospace(20, Weight::Regular).unwrap();
@@ -642,6 +473,7 @@ mod tests {
             assert!(cell.iter().any(|&ink| ink > 160), "{c}");
         }
         assert_ne!(letters.cell_of('●'), letters.cell_of('•'));
+        assert_ne!(letters.cell_of('«'), letters.cell_of('»'));
         assert!(letters.cell_of('\u{7f}').is_none());
         assert!(letters.cell_of('\u{1f}').is_none());
         assert!(letters.cell_of('━').is_none());

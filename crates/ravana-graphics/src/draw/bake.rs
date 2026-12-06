@@ -167,6 +167,12 @@ pub const PASS_NAMES: [&str; PASSES] = ["early", "frame", "bake"];
 /// kind of pass took.
 static PASS_SPENT: [AtomicU64; PASSES] = [const { AtomicU64::new(0) }; PASSES];
 
+thread_local! {
+    /// This thread's laps of the texture passes not yet in [`PASS_SPENT`].
+    static PASS_HELD: crate::list::thin::HeldLaps<PASSES> =
+        const { std::cell::Cell::new(([0; PASSES], 0)) };
+}
+
 /// The nanoseconds each kind of pass took since the last ask, by
 /// [`PASS_NAMES`], each counted from zero again.
 pub fn take_passes() -> [u64; PASSES] {
@@ -673,7 +679,7 @@ fn count(passes: &AtomicU64, served: Served, bake: bool) {
 ///
 /// `view_heap` is 0 or a live title descriptor heap.
 pub unsafe fn early_pass(host: &Host, list: &mut HostList, view_heap: usize, early: u64) -> Served {
-    let mut laps = Laps::begin(&PASS_SPENT);
+    let mut laps = Laps::begin(&PASS_SPENT, &PASS_HELD);
     let budget = Budget {
         milliseconds: millis(early.saturating_mul(1_000)),
         bytes: EARLY_BYTES,
@@ -713,7 +719,7 @@ pub unsafe fn frame_pass(host: &Host, list: &mut HostList, view_heap: usize) -> 
     if milliseconds == 0 {
         return Served::default();
     }
-    let mut laps = Laps::begin(&PASS_SPENT);
+    let mut laps = Laps::begin(&PASS_SPENT, &PASS_HELD);
     let budget = Budget {
         milliseconds: millis(milliseconds.saturating_mul(1_000)),
         bytes: copies::window_bytes(),
@@ -756,7 +762,7 @@ pub unsafe fn bake_pass(
     sources: &[u32],
 ) -> Served {
     let started = Instant::now();
-    let mut laps = Laps::begin(&PASS_SPENT);
+    let mut laps = Laps::begin(&PASS_SPENT, &PASS_HELD);
     crate::resource::events::drain(host, list, None, true);
     let exact = EXACT.on();
     if exact {

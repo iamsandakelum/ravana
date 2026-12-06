@@ -196,6 +196,12 @@ impl Screen {
         }
     }
 
+    /// Whether D fetches DLSS's files on the settings page: the card is an
+    /// NVIDIA RTX card, which would use them, and they are not here.
+    pub(crate) fn wants_dlss(&self) -> bool {
+        self.pc.rtx() && !self.kept.contains(&Extra::Dlss)
+    }
+
     /// What the saves page offers, top to bottom.
     pub(crate) fn actions(&self) -> Vec<Action> {
         std::iter::once(Action::BackUp)
@@ -632,7 +638,8 @@ fn turn(screen: &mut Screen, page: Page) {
 }
 
 /// Does what `key` asks on the settings page: Enter fetches the download
-/// chosen when its files are not here, and starts the game otherwise.
+/// chosen when its files are not here, and starts the game otherwise; D
+/// fetches DLSS's files where the RTX card lacks them.
 fn settings_key(screen: &mut Screen, key: Key) -> Next {
     if let Some(row) = moved(screen.row, Row::ALL.len() - 1, key) {
         screen.row = row;
@@ -640,6 +647,7 @@ fn settings_key(screen: &mut Screen, key: Key) -> Next {
     }
     match key {
         Key::Enter => return screen.fetches().map_or(Next::Play, Next::Fetch),
+        Key::Char('d' | 'D') if screen.wants_dlss() => return Next::Fetch(Extra::Dlss),
         Key::Escape | Key::Char('q' | 'Q') => return Next::Quit,
         Key::Left | Key::Right => change(screen, key == Key::Left),
         Key::Char('g' | 'G') | Key::Tab => turn(screen, Page::Game),
@@ -950,6 +958,27 @@ pub(crate) mod tests {
     fn refused(_: &Config, _: Extra) -> anyhow::Result<String> {
         Err(anyhow::anyhow!("the server answered 503 to a part request")
             .context("reading the release archive"))
+    }
+
+    /// D asks for DLSS's files from any row while the RTX card lacks them,
+    /// as Enter on their row does; once they are here, or on a card that is
+    /// not an RTX card, D does nothing and nothing is fetched.
+    #[test]
+    fn d_gets_dlss_where_the_rtx_card_lacks_it() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        assert!(screen.wants_dlss());
+        assert_eq!(
+            answer(&mut screen, Key::Char('d')),
+            Next::Fetch(Extra::Dlss)
+        );
+        fetched(&mut screen, Extra::Dlss, placed);
+        assert!(!screen.wants_dlss());
+        assert_eq!(answer(&mut screen, Key::Char('D')), Next::Stay);
+        let mut other = screen_in(home.path());
+        other.pc.card = Some(String::from("AMD Radeon RX 7900 XTX"));
+        assert!(!other.wants_dlss());
+        assert_eq!(answer(&mut other, Key::Char('d')), Next::Stay);
     }
 
     /// Enter on a download whose files are not here asks for it, and the

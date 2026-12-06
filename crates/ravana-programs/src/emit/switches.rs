@@ -137,10 +137,11 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 }
 
 /// The ladder's switches as `read` gives each one's text by name:
-/// `RAVANA_WAVE_LOCAL`, `RAVANA_WAVE_WIDE` and `RAVANA_LOOPS_WAVE` as
-/// their settings read; the form without skips with scalars followed
-/// tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, and the exact forms in
-/// place of an inexact first emission unless `RAVANA_EXACT_FIRST` is `0`.
+/// `RAVANA_WAVE_LOCAL`, `RAVANA_WAVE_WIDE`, `RAVANA_LOOPS_WAVE` and
+/// `RAVANA_WAVE_FORMS` as their settings read; the form without skips
+/// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, and
+/// the exact forms in place of an inexact first emission unless
+/// `RAVANA_EXACT_FIRST` is `0`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
@@ -148,6 +149,7 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
         deep_skips: read("RAVANA_WAVE_DEEP_SKIPS").as_deref() != Some("0"),
         loops: LoopsWave::parse(read("RAVANA_LOOPS_WAVE").as_deref()),
         exact_first: read("RAVANA_EXACT_FIRST").as_deref() != Some("0"),
+        forms: WaveForms::parse(read("RAVANA_WAVE_FORMS").as_deref()),
     }
 }
 
@@ -294,6 +296,35 @@ impl LoopsWave {
     }
 }
 
+/// The forms of the spec the ladder takes besides its own for console
+/// waves of 64 lanes on a host of 32, each on its own or all together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct WaveForms {
+    /// The allocation idiom's further rules: a place times a plain size by
+    /// a 24-bit multiply-add, a guarded write held plain to what reads it
+    /// under the same guard, and for the programs whose group shares a
+    /// counter in LDS a reservation there.
+    pub idiom: bool,
+}
+
+impl WaveForms {
+    /// Every form.
+    pub const ALL: Self = Self { idiom: true };
+
+    /// The setting `text` makes, spaces around each name ignored: `1` or
+    /// `all` every form, else the forms of the names it holds, commas
+    /// between, of which `idiom` is one; none unset or for other names.
+    pub fn parse(text: Option<&str>) -> Self {
+        let names: Vec<&str> = text.unwrap_or_default().split(',').map(str::trim).collect();
+        if names.iter().any(|&name| matches!(name, "1" | "all")) {
+            return Self::ALL;
+        }
+        Self {
+            idiom: names.contains(&"idiom"),
+        }
+    }
+}
+
 /// The switches the ladder reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LadderSwitches {
@@ -310,6 +341,8 @@ pub struct LadderSwitches {
     /// its forms without early-outs, without skips and in local waves where
     /// the allocation idiom holds.
     pub exact_first: bool,
+    /// The spec's forms taken besides the ladder's own.
+    pub forms: WaveForms,
 }
 
 impl Default for LadderSwitches {
@@ -320,6 +353,7 @@ impl Default for LadderSwitches {
             deep_skips: true,
             loops: LoopsWave::Halves,
             exact_first: true,
+            forms: WaveForms::default(),
         }
     }
 }
@@ -338,8 +372,8 @@ fn number(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, WaveLocal, WaveWide,
-        host_float, ladder_switches, lower_switches, rdna_float,
+        GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, WaveForms, WaveLocal,
+        WaveWide, host_float, ladder_switches, lower_switches, rdna_float,
     };
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
@@ -474,11 +508,29 @@ mod tests {
             deep_skips: false,
             loops: LoopsWave::Compute,
             exact_first: false,
+            forms: WaveForms::default(),
         };
         assert_eq!(set, expected);
         let other = ladder_switches(|_| Some(String::from("1")));
         assert_eq!(other.wide, WaveWide::Every);
         assert!(other.deep_skips);
+        assert_eq!(other.forms, WaveForms::ALL);
+    }
+
+    /// The spec's forms: none unset or for names that mean nothing; every
+    /// one at `1` or `all`; else each one named, spaces around the names
+    /// ignored.
+    #[test]
+    fn reads_the_wave_forms() {
+        assert_eq!(WaveForms::parse(None), WaveForms::default());
+        assert_eq!(WaveForms::parse(Some("0")), WaveForms::default());
+        assert_eq!(WaveForms::parse(Some("other")), WaveForms::default());
+        assert_eq!(WaveForms::parse(Some("1")), WaveForms::ALL);
+        assert_eq!(WaveForms::parse(Some(" all ")), WaveForms::ALL);
+        assert_eq!(
+            WaveForms::parse(Some("other, idiom ")),
+            WaveForms { idiom: true }
+        );
     }
 
     /// The host float forms: NVIDIA's all four exact bits by default, masked

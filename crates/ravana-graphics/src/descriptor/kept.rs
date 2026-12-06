@@ -207,6 +207,58 @@ fn speak(frames: u64, _long: bool) {
     tracing::info!(target: "d3d12", used = format_args!("{:.1}", used as f64 / frames), made = format_args!("{:.1}", made as f64 / frames), gone = format_args!("{:.1}", gone as f64 / frames), differed, "views kept per record, used, made and let go a frame (RAVANA_KEPT_VIEWS)");
 }
 
+/// Whether what a kept view shows, `held`, stands no longer: a texture's
+/// copy taken out of its texture's slot, or a registry texture whose last
+/// entry left the registry.
+fn gone_from(held: Option<&Held>) -> bool {
+    match held {
+        Some(Held::Texture(copy)) => copy.is_taken_out(),
+        Some(Held::Registry(hosted)) => hosted.has_left(),
+        Some(Held::Memory(_)) | None => false,
+    }
+}
+
+/// What a view shows, `held`, told in a few words for the check's line:
+/// a texture's copy by its serial, whether it was filled and taken out; a
+/// copy of title memory by its serial; a registry texture, whether it
+/// left; or nothing.
+fn told(held: Option<&Held>) -> String {
+    match held {
+        Some(Held::Texture(copy)) => format!(
+            "texture copy {} filled={} taken_out={}",
+            copy.serial(),
+            copy.filled(),
+            copy.is_taken_out()
+        ),
+        Some(Held::Memory(copy)) => format!("memory copy {}", copy.serial()),
+        Some(Held::Registry(hosted)) => format!("registry texture left={}", hosted.has_left()),
+        None => "nothing held".to_owned(),
+    }
+}
+
+/// What the record words of `key` name, told for the check's line.
+fn named(key: u64) -> String {
+    let (i, g) = (
+        u32::try_from(key & u64::from(u32::MAX)).unwrap_or(0),
+        u32::try_from(key >> 32).unwrap_or(0),
+    );
+    match crate::descriptor::record::named(i, g) {
+        crate::descriptor::record::Named::Entry { index, generation } => {
+            format!("entry {index} at generation {generation}")
+        }
+        crate::descriptor::record::Named::Placed { address, pattern } => {
+            format!("placed view at {address:#x}, pattern {pattern}")
+        }
+        crate::descriptor::record::Named::Token { bits, pattern } => {
+            format!("token {bits:#x}, pattern {pattern}")
+        }
+        crate::descriptor::record::Named::Constant { address, size } => {
+            format!("constant view at {address:#x}, {size} bytes")
+        }
+        crate::descriptor::record::Named::Nothing => "nothing".to_owned(),
+    }
+}
+
 /// The table's answers' moves a view showing `held` depends on: those of
 /// now for a copy of title memory, else 0.
 fn answers_of(held: Option<&Held>) -> u64 {
@@ -254,17 +306,22 @@ pub(super) fn make(
 
 /// Copies the kept view of record `key` to `at` on `host`, under its
 /// shard's lock so its slot is not taken for another meanwhile: what it
-/// shows; none where no view of the record stands, or its copy of title
-/// memory no longer answers for its memory, which lets it go.
+/// shows; none where no view of the record stands, where what it shows
+/// stands no longer, which lets it go ([`gone_from`]), or where its copy
+/// shows a stand-in now, which the record's maker shows and never keeps.
 fn copied(host: &Host, views: &Views, key: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Shows> {
     let mut shard = views
         .shard(key)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let entry = shard.get_mut(&key)?;
-    if entry.answers != answers_of(entry.held.as_ref()) {
+    if entry.answers != answers_of(entry.held.as_ref()) || gone_from(entry.held.as_ref()) {
         shard.remove(&key);
         count(GONE);
+        return None;
+    }
+    if matches!(&entry.held, Some(Held::Texture(copy)) if crate::descriptor::standin::stands_in(copy))
+    {
         return None;
     }
     entry.used = crate::queue::presents();
@@ -350,7 +407,11 @@ fn checked(
     if differs {
         count(DIFFERED);
         if SAID.fetch_add(1, Ordering::Relaxed) < MOST_SAID {
-            tracing::warn!(target: "d3d12", key = format_args!("{key:#x}"), made = again.is_some(), kept_held = shows.held.is_some(), "a kept view differs from the one its record makes now: let go");
+            let kept_shows = told(shows.held.as_ref());
+            let made_shows = again
+                .as_ref()
+                .map_or_else(|| "no view".to_owned(), |made| told(made.held.as_ref()));
+            tracing::warn!(target: "d3d12", key = format_args!("{key:#x}"), record = %named(key), made = again.is_some(), kept = %kept_shows, now = %made_shows, "a kept view differs from the one its record makes now: let go");
         }
         forget(key);
     }

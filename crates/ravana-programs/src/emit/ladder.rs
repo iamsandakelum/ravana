@@ -27,11 +27,11 @@ use crate::front::ir::{Exit, Program};
 use crate::lanes::regions::{Regions, Variant, loop_branches};
 use crate::lanes::threading::constant_edges;
 use crate::lower::Refusal;
-use crate::lower::local::check_local_idiom;
+use crate::lower::local::{Rules, check_local_idiom};
 use crate::lower::options::LowerModes;
 use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
-use ruled::{Ruled, ruled};
+use ruled::{Ruled, lds_counter, ruled};
 
 mod ruled;
 
@@ -313,6 +313,20 @@ pub(crate) struct Ladder<'a> {
 }
 
 impl Ladder<'_> {
+    /// Whether the allocation idiom is proven over `prepared`, so local
+    /// waves give each lane what the console does but for the order of
+    /// slots: with the spec's further rules where its switch says so, and
+    /// a reservation on a counter in LDS for the programs ruled to share
+    /// one.
+    fn idiom_holds(&self, prepared: &Prepared) -> bool {
+        let further = self.options.ladder.forms.idiom;
+        let rules = Rules {
+            further,
+            lds_counter: further && lds_counter(self.key),
+        };
+        check_local_idiom(&prepared.program, &prepared.lanes, rules).is_ok()
+    }
+
     /// The threads of the program's group.
     fn group(&self) -> u32 {
         match &self.native.io {
@@ -527,7 +541,7 @@ impl Ladder<'_> {
                 return Some(found);
             }
         }
-        if self.options.ladder.local == WaveLocal::Off || !idiom_holds(prepared) {
+        if self.options.ladder.local == WaveLocal::Off || !self.idiom_holds(prepared) {
             return None;
         }
         let local = LowerModes {
@@ -565,7 +579,7 @@ impl Ladder<'_> {
             ..self.modes
         };
         if rule == Some(Ruled::LocalFirst)
-            && idiom_holds(prepared)
+            && self.idiom_holds(prepared)
             && let Some(found) = usable(self.emit(prepared, local_modes), Rung::LocalExact)
         {
             return Some(found);
@@ -701,7 +715,7 @@ impl Ladder<'_> {
                 .listed(prepared)
                 .into_iter()
                 .flatten()
-                .filter(|form| idiom_holds(form))
+                .filter(|form| self.idiom_holds(form))
                 .find_map(|form| usable(self.emit(form, local_modes), Rung::LocalExact));
             if local.is_some() {
                 return (local, forms);
@@ -732,7 +746,7 @@ impl Ladder<'_> {
         let usable =
             |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
         for form in forms.iter().flatten() {
-            if !idiom_holds(form)
+            if !self.idiom_holds(form)
                 && let Some(found) = usable(self.emit(form, local_modes), Rung::LocalApproximate)
             {
                 return Some(inexact(found, LOCAL_APPROXIMATE));
@@ -912,12 +926,6 @@ fn wave_latch(program: &Program, block: usize) -> bool {
         return false;
     };
     names == ["s_cbranch_scc1", "s_andn2_wrexec_b64"] && taken <= block && not_taken > block
-}
-
-/// Whether the allocation idiom is proven over `prepared`, so local waves
-/// give each lane what the console does but for the order of slots.
-fn idiom_holds(prepared: &Prepared) -> bool {
-    check_local_idiom(&prepared.program, &prepared.lanes).is_ok()
 }
 
 #[cfg(test)]

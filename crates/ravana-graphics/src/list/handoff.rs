@@ -1200,12 +1200,14 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// waited for textures copied since, those of streamed levels' tokens
 /// whose newest texture is ahead of every reader now, those showing
 /// stand-ins whose copies are filled now and those made on the copies of
-/// buffer objects that left their class.
+/// buffer objects and of buffers taken as the card's that left their
+/// class.
 pub(super) fn remake_slots(host: &Host) {
     crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
-    let left = crate::memory::uploaded::take_left();
+    let mut left = crate::memory::uploaded::take_left();
+    left.extend(crate::memory::taken::take_left());
     if !left.is_empty() {
         crate::descriptor::pc::remake_holding_memory(host, |copy| {
             left.iter().any(|gone| Arc::ptr_eq(gone, copy))

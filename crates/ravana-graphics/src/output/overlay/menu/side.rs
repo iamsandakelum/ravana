@@ -5,19 +5,20 @@
 //! where a pointer's press lands from the layout last drawn and where the
 //! menu's picture went, changes a row through the book it came from, reads
 //! the pages again after a change, and closes the menu when asked. It
-//! paints the menu again only when it changed or the output did, and says
-//! a drawing is owed until the newest picture is handed to the presenter.
+//! paints the menu with the panels' letters again only when it changed or
+//! the output or the letters did, and says a drawing is owed until the
+//! newest picture is handed to the presenter.
 
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use ravana_core::overlay::PanelSize;
+use ravana_sys::font::Letters;
 
 use super::super::figures::Machine;
-use super::super::paint::Picture;
+use super::super::paint::{Look, Picture};
 use super::super::sheets::Output;
 use super::super::{MENU, SHOWING};
-use super::look::{Layout, Look};
+use super::look::{self, Layout};
 use super::own::Own;
 use super::presses::Taker;
 use super::state::{Ask, Menu, Spot};
@@ -42,11 +43,9 @@ pub(in super::super) struct Side {
     taker: Taker,
     /// Room for the presses read.
     presses: Vec<(Press, bool)>,
-    /// The look for the output last drawn for.
-    look: Option<Look>,
-    /// What lies where on the menu as last painted, and the output it was
-    /// painted for.
-    painted: Option<(Layout, Output)>,
+    /// What lies where on the menu as last painted, the output it was
+    /// painted for and its letters' cell height.
+    painted: Option<(Layout, Output, u32)>,
     /// Where the menu's picture went in the output.
     corner: Option<(u32, u32)>,
     /// Whether the menu showed at the last wake.
@@ -64,7 +63,6 @@ impl Side {
             own: None,
             taker: Taker::from_start(),
             presses: Vec::new(),
-            look: None,
             painted: None,
             corner: None,
             open: false,
@@ -99,7 +97,7 @@ impl Side {
     /// drawn into `output`.
     fn spot(&self, (x, y): (u16, u16), output: Option<Output>) -> Option<Spot> {
         let output = output?;
-        let (layout, _) = self.painted.as_ref()?;
+        let (layout, ..) = self.painted.as_ref()?;
         let (left, top) = self.corner?;
         let across = |at: u16, size: u32| {
             u32::try_from((u64::from(at) * u64::from(size)) >> 16).unwrap_or(0)
@@ -174,37 +172,37 @@ impl Side {
         self.pending = false;
     }
 
-    /// Paints the menu for `output` on a display at `dpi` dots per inch,
-    /// for panels of `size`, into `picture` when it changed or the output
-    /// or size did: the picture's width and height; none when no letters
-    /// are drawn.
+    /// Paints the menu for `output` with `letters` spaced as `look` says,
+    /// `at` from the output's edges, as wide as the output has room for at
+    /// most, into `picture` when it changed or the output or the letters
+    /// did: the picture's width and height.
     pub(in super::super) fn paint(
         &mut self,
         output: Output,
-        (dpi, size): (u32, PanelSize),
+        (letters, look): (&Letters, &Look),
+        at: u32,
         picture: &mut Picture,
-    ) -> Option<(u32, u32)> {
-        if self
-            .look
-            .as_ref()
-            .is_none_or(|look| !look.fits(output, dpi, size))
-        {
-            self.look = Look::new(output, dpi, size);
-            self.painted = None;
-        }
-        let look = self.look.as_ref()?;
+    ) -> (u32, u32) {
+        let height = letters.cell.1;
         let fresh = self
             .painted
             .as_ref()
-            .is_some_and(|(_, drawn_for)| *drawn_for == output);
+            .is_some_and(|(_, drawn_for, drawn_at)| *drawn_for == output && *drawn_at == height);
         if self.menu.dirty() || !fresh {
-            self.menu.fit(look.rows_fit());
-            let layout = look.paint(&self.menu, picture);
-            self.painted = Some((layout, output));
+            let across = output
+                .width
+                .saturating_sub(2 * at)
+                .saturating_sub(2 * look.margin())
+                / look.advance().max(1);
+            let shape = look::shape(&self.menu, usize::try_from(across).unwrap_or(usize::MAX));
+            let fits = look::rows_fit(look, output.height, at, shape);
+            self.menu.fit(fits);
+            let layout = look::draw(&self.menu, (shape, fits), letters, look, picture);
+            self.painted = Some((layout, output, height));
             self.menu.drawn();
             self.pending = true;
         }
-        Some((picture.width, picture.height))
+        (picture.width, picture.height)
     }
 
     /// The menu's picture went to `corner` of the output.
