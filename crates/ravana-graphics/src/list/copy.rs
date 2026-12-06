@@ -418,7 +418,8 @@ fn footprint_bytes(at: &Location) -> Option<u64> {
 /// whose bytes there are brought up to date first; a footprint read into
 /// the texture's copy, which is marked written by the card, or the texture
 /// written into the footprint, those bytes declared written by the list so
-/// that they come back to title memory once it has run. False, recording
+/// that they come back to title memory once it has run, a buffer object
+/// there taken out of its class first. False, recording
 /// nothing, for two footprints or two subresources, a footprint outside
 /// its buffer, of a format of unknown size, off the host's 512-byte
 /// placement or 256-byte row pitch, or a side without a copy.
@@ -450,6 +451,9 @@ fn footprint_copy(
     let start = memory.saturating_add(rows_at.first);
     if rows_at.first.saturating_add(bytes) > width || rows_at.footprint[4] % PITCH != 0 {
         return false;
+    }
+    if !into_texture {
+        crate::memory::uploaded::destination(start, bytes);
     }
     let Some(memory_copy) = crate::memory::table::find(running, start, bytes) else {
         return false;

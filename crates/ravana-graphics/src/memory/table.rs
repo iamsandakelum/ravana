@@ -125,6 +125,17 @@ fn holder(buffers: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
         .map(|(&key, _)| key)
 }
 
+/// Whether a buffer object the device made a resource for shares a byte
+/// with `[start, end)`, looking back at 64 entries at most.
+pub fn meets_buffer(start: u64, end: u64) -> bool {
+    let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
+    buffers
+        .range(..(end, 0))
+        .rev()
+        .take(LOOK_BACK)
+        .any(|(&(at, _), entry)| at < end && entry.end > start)
+}
+
 /// The buffer object holding `[address, address + length)`, as its start,
 /// end and object, without making a copy.
 pub fn containing(address: u64, length: u64) -> Option<(u64, u64, usize)> {
@@ -282,6 +293,8 @@ fn window_copy(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
     });
     let copy = made(host, key.0, key.1, buffer, true);
     windows.insert(key, Arc::clone(&copy));
+    drop(windows);
+    super::uploaded::window_made(key.0, key.0.saturating_add(key.1));
     Some(copy)
 }
 
