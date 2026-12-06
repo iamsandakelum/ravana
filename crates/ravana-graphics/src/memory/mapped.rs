@@ -113,7 +113,12 @@ pub fn window(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
         COUNTS[3].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let Some(buffer) = factory::make(host, Kind::CardMapped, key.1) else {
+    let Some(buffer) = factory::make_for(
+        host,
+        Kind::CardMapped,
+        key.1,
+        crate::residency::Maker::Window,
+    ) else {
         HELD.fetch_sub(key.1, Ordering::AcqRel);
         return None;
     };

@@ -330,7 +330,7 @@ fn new_window(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
         if !room_for(key.1) {
             return None;
         }
-        let buffer = factory::make(host, Kind::Shared, key.1)?;
+        let buffer = factory::make_for(host, Kind::Shared, key.1, crate::residency::Maker::Window)?;
         crate::removal::name(&buffer.resource, || {
             format!("window on title memory at {:#x}, {} bytes", key.0, key.1)
         });

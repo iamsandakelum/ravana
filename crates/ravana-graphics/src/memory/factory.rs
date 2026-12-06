@@ -258,6 +258,13 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     )
 }
 
+/// A buffer as [`make`] makes it, its residency counted under `maker` in
+/// the line a second: for makers the line tells apart from other named
+/// memory, windows on title memory among them.
+pub fn make_for(host: &Host, kind: Kind, size: u64, maker: residency::Maker) -> Option<Buffer> {
+    committed_as(host, kind, size, (true, true), maker)
+}
+
 /// A committed buffer of `kind` of `size` bytes on `host`'s device, at
 /// least one byte, made not resident and then resident at once when
 /// `by_hand` and the residency rule holds, else resident as it is made,
@@ -268,6 +275,22 @@ pub fn committed(
     kind: Kind,
     size: u64,
     (named, by_hand): (bool, bool),
+) -> Option<Buffer> {
+    let maker = match (named, kind) {
+        (true, _) => residency::Maker::Named,
+        (false, Kind::Upload) => residency::Maker::Upload,
+        (false, _) => residency::Maker::ForLists,
+    };
+    committed_as(host, kind, size, (named, by_hand), maker)
+}
+
+/// [`committed`], its residency counted under `maker`.
+fn committed_as(
+    host: &Host,
+    kind: Kind,
+    size: u64,
+    (named, by_hand): (bool, bool),
+    maker: residency::Maker,
 ) -> Option<Buffer> {
     let size = size.max(1);
     let (properties, flags, state) = kind.shape();
@@ -304,11 +327,6 @@ pub fn committed(
     crate::removal::name(&resource, || {
         format!("Ravana's {kind:?} buffer of {size} bytes")
     });
-    let maker = match (named, kind) {
-        (true, _) => residency::Maker::Named,
-        (false, Kind::Upload) => residency::Maker::Upload,
-        (false, _) => residency::Maker::ForLists,
-    };
     let refused = if by_hand {
         match resource.cast::<ID3D12Pageable>() {
             Ok(pageable) => residency::make_resident(device, &pageable, maker)
