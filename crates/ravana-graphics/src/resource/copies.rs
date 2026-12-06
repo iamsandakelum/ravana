@@ -389,6 +389,12 @@ pub fn exact_levels<T>(work: impl FnOnce() -> T) -> T {
     answer
 }
 
+/// Whether this thread makes and asks copies for a bake, inside
+/// [`exact_levels`].
+pub fn baking() -> bool {
+    exact()
+}
+
 /// Whether this thread makes and asks copies for a bake.
 fn exact() -> bool {
     EXACT.with(std::cell::Cell::get)
