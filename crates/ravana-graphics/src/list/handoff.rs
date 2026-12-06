@@ -75,6 +75,16 @@ static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag
 
 /// Whether the tests leave read waits to the lists whatever the switch
 /// says.
+/// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
+/// objects' uploads, the fed heap's copies, the texture registry's drain in
+/// shadow and the tokens' drain, whose list it gives back.
+fn send_ahead(host: &Host) -> Option<crate::resource::tokens::Drained> {
+    crate::memory::uploaded::send(host);
+    crate::memory::feed::send(host);
+    crate::resource::events::placing::drain_in_shadow();
+    crate::resource::tokens::send(host)
+}
+
 #[cfg(test)]
 pub(crate) static LATE_TESTED: AtomicBool = AtomicBool::new(false);
 
@@ -298,10 +308,7 @@ impl Run {
         for side in &self.sides {
             crate::memory::uploaded::submitting(side.host.open_uses());
         }
-        crate::memory::uploaded::send(host);
-        crate::memory::feed::send(host);
-        crate::resource::events::placing::drain_in_shadow();
-        let drained = crate::resource::tokens::send(host);
+        let drained = send_ahead(host);
         let LeadIns {
             leads,
             mut lists,
