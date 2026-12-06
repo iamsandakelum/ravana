@@ -472,6 +472,7 @@ fn read_on_processor(list: &HostList) -> Vec<(super::flights::Reached, (u64, u64
                 out.push((Reached::Copy, (*to, to + length)));
                 out.push((Reached::Copy, (*from, from + length)));
             }
+            Step::Placed(_) if super::placed::no_wait() => {}
             Step::Placed(placed) => {
                 out.push((Reached::Placed, (placed.to, placed.to + placed.length)));
                 out.push((Reached::Placed, (placed.from, placed.from + placed.length)));
@@ -491,6 +492,85 @@ fn read_on_processor(list: &HostList) -> Vec<(super::flights::Reached, (u64, u64
         }
     }
     out
+}
+
+/// Whether the processor's part of the copy at its place `placed`, step
+/// `at` of list `index` of `lists`, writes title memory at its destination,
+/// and how long it waited for flights first, when it did: always and no
+/// wait without `RAVANA_PLACED_NO_WAIT=1`, as its list waited before its
+/// steps; with it, when no flight in the air may write its source or
+/// destination; else, as the card copies from the source's copy behind the
+/// flights and the destination is declared written, title memory is left
+/// to the landing, counted, unless a step the processor does after it reads
+/// the destination, for which the flights writing either are waited for
+/// first, the wait counted as preparing's flight waits.
+fn placed_free(
+    lists: &[&HostList],
+    (index, at): (usize, usize),
+    placed: &super::placed::Placed,
+) -> (bool, Option<Duration>) {
+    if !super::placed::no_wait() {
+        return (true, None);
+    }
+    let ranges = [
+        (placed.to, placed.to + placed.length),
+        (placed.from, placed.from + placed.length),
+    ];
+    if !super::flights::touches(&ranges) {
+        return (true, None);
+    }
+    if !read_after(lists, (index, at), placed) {
+        super::placed::left_to_landing();
+        return (false, None);
+    }
+    let began = Instant::now();
+    costs::timed(Part::FlightWaits, || {
+        super::flights::settle(super::flights::Why::Read, || {
+            super::flights::touches(&ranges)
+        })
+    });
+    (true, Some(began.elapsed()))
+}
+
+/// Whether a step after step `at` of list `index` of `lists`, of that list
+/// or a later one, reads the destination of the copy at its place `placed`
+/// from title memory: a fill or title copy the processor does, vertices it
+/// expands, a later copy at its place reading it as its source, or a
+/// refresh of another copy of it.
+fn read_after(
+    lists: &[&HostList],
+    (index, at): (usize, usize),
+    placed: &super::placed::Placed,
+) -> bool {
+    let (low, high) = (placed.to, placed.to + placed.length);
+    let meets = |from: u64, to: u64| from < high && low < to;
+    lists
+        .iter()
+        .enumerate()
+        .skip(index)
+        .any(|(list_index, list)| {
+            let first = if list_index == index { at + 1 } else { 0 };
+            list.steps()
+                .iter()
+                .enumerate()
+                .skip(first)
+                .any(|(step_at, step)| match step {
+                    Step::Fill { into, .. } if list.filled_on_card(*into) => false,
+                    Step::Fill { from, into, length } => {
+                        meets(*from, from + list.fill_read(*into, *length))
+                    }
+                    Step::Copy { .. } if list.copied_on_card(step_at) => false,
+                    Step::Copy { from, length, .. } => meets(*from, from + length),
+                    Step::Placed(later) => meets(later.from, later.from + later.length),
+                    Step::Expand(expansion) => {
+                        let bytes = (expansion.rectangles * 3 * expansion.stride) as u64;
+                        meets(expansion.from, expansion.from + bytes)
+                    }
+                    Step::Refresh { copy, from, to } => {
+                        !Arc::ptr_eq(copy, &placed.copy) && meets(*from, *to)
+                    }
+                })
+        })
 }
 
 /// Before the steps of `list` in a submission whose read waits were left
@@ -569,8 +649,12 @@ fn prepare_lists(
                 }
                 done.0 += pending.bring_up();
                 spent[Part::Refresh as usize] += started.elapsed();
+                let (free, took) = placed_free(lists, (index, at), placed);
+                if let Some(took) = took {
+                    waited = Some(waited.unwrap_or_default() + took);
+                }
                 let copying = Instant::now();
-                if let Some(bytes) = placed.at_submission(true) {
+                if let Some(bytes) = placed.at_submission(free) {
                     handed.push((Arc::clone(&placed.copy), placed.to, bytes));
                 }
                 done.1 += placed.length;
