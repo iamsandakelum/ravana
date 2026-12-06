@@ -764,8 +764,9 @@ fn ordered_tables(stages: &[StageBinding], views: u64) -> Vec<Bind> {
 /// Makes the tables of `stage` for a draw from `inputs`, the bound heaps
 /// being `bound`, spec 06 3.6.2: those made afresh, as (root slot, byte
 /// offset of the first slot), the rest readied, each part timed on
-/// `laps`; none when a table made afresh finds no free scratch slots, said
-/// once, dropping the call.
+/// `laps`, each table first told to the mesh records' notes; none when a
+/// table made afresh finds no free scratch slots, said once, dropping the
+/// call.
 fn tables(
     stage: &StageBinding,
     inputs: &Inputs<'_>,
@@ -781,6 +782,7 @@ fn tables(
         let Root::Table(handle) = root(inputs.roots, u32::from(slot.slot)) else {
             continue;
         };
+        super::mesh_records::tabled(&stage.shader.short, *handle, slot);
         match table_of(slot, *handle, inputs.roots, bound[0], mirrored) {
             Table::Mirrored => {
                 for entry in &slot.entries {

@@ -78,6 +78,9 @@ pub struct LowerSwitches {
     /// constants and loads from addresses made of them, does not make a
     /// compute program take the console's lanes.
     pub firstlane_alike: bool,
+    /// The tessellation pass stores its mesh records as X by one by one,
+    /// for the card to run them as made.
+    pub mesh_records: bool,
     /// Whether a compute program that reads its group's id works it out
     /// from a dispatch the host folded past 65,535 groups along X, through
     /// the host word holding the groups asked for, and leaves the groups
@@ -111,6 +114,7 @@ impl Default for LowerSwitches {
             loop_atomics: true,
             firstlane_own: false,
             firstlane_alike: false,
+            mesh_records: false,
             fold_groups: true,
             first_thread_setup: true,
             start_masks: true,
