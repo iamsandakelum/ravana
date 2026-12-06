@@ -48,10 +48,7 @@ use crate::host::Host;
 /// unless 0.
 #[cfg_attr(
     test,
-    expect(
-        dead_code,
-        reason = "tests take buffers only where a test turns it on"
-    )
+    expect(dead_code, reason = "tests take buffers only where a test turns it on")
 )]
 static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnUnlessZero);
 

@@ -477,6 +477,11 @@ impl<'a> Attempt<'a> {
         {
             return (Err(refused(0, reason)), self.needs);
         }
+        if self.modes.lane_pairs
+            && let Err(reason) = self.out.pair_lanes(self.meeting_mode())
+        {
+            return (Err(refused(0, reason)), self.needs);
+        }
         let structures = self
             .structures
             .iter()
