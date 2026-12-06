@@ -14,7 +14,9 @@
 //! every lane. A program every form refuses climbs the ladder again in the
 //! last resort's forms, each named inexact where it is used, then once more
 //! with them and its regions bounded where their lanes join, and is taken
-//! from the first climb that lowers it.
+//! from the first climb that lowers it. With the switch's lane pairs, a
+//! program ruled to run two console lanes a host thread does so before any
+//! other form of a climb.
 
 use std::collections::BTreeSet;
 
@@ -24,14 +26,14 @@ use super::translate::{HostProgram, NO_WAVE32, Options, emit};
 use crate::front::FrontError;
 use crate::front::forms::{threaded, without_early_outs, without_skips};
 use crate::front::ir::{Exit, Program};
-use crate::lanes::regions::{Regions, Variant, loop_branches};
+use crate::lanes::regions::{Regions, Variant, lane_branches, loop_branches};
 use crate::lanes::threading::constant_edges;
 use crate::lower::Refusal;
 use crate::lower::local::{Rules, check_local_idiom};
-use crate::lower::options::LowerModes;
+use crate::lower::options::{HostFacts, LowerModes};
 use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
-use ruled::{Ruled, lds_counter, ruled};
+use ruled::{Ruled, lane_paired, lds_counter, ruled};
 
 mod ruled;
 
@@ -165,6 +167,8 @@ pub enum Rung {
     Plain,
     /// Its loops' branches taken by each host wave.
     LoopWide,
+    /// Two console lanes a host thread.
+    LanePairs,
     /// Without early-outs.
     EarlyOuts,
     /// Without skips.
@@ -193,6 +197,7 @@ impl Rung {
         match self {
             Self::Plain => "plain",
             Self::LoopWide => "loops taken by each host wave",
+            Self::LanePairs => "two console lanes a host thread",
             Self::EarlyOuts => "without early-outs",
             Self::Skips => "without skips",
             Self::LocalExact => "local waves, the idiom proven",
@@ -552,14 +557,73 @@ impl Ladder<'_> {
     }
 
     /// The rungs of the wave64 part of the ladder over `prepared`, its
-    /// first emission `first` stuck: the first usable emission and its
-    /// rung, in the order the switch names.
+    /// first emission `first` stuck: with the switch's lane pairs, a
+    /// program ruled to run two console lanes a host thread so first; then
+    /// the first usable emission and its rung, in the order the switch
+    /// names.
     fn climb(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
+        if self.options.ladder.forms.pairs && lane_paired(self.key) {
+            let paired = self.paired(prepared);
+            if paired.usable(self.options.host.widest_wave) {
+                return Some((paired, Rung::LanePairs));
+            }
+        }
         if self.options.ladder.wide == WaveWide::Ruled {
             self.climb_ruled(prepared, first)
         } else {
             self.climb_earlier(prepared, first)
         }
+    }
+
+    /// The program `prepared` readies as the console runs it, two console
+    /// lanes to a host thread: every branch each lane takes its own way
+    /// with a known meaning for the whole console wave taken by the whole
+    /// wave, again over the program so formed until none is left, as lanes
+    /// a widened branch lets in can make a branch behind it each lane's;
+    /// lowered for waves of 64 lanes and rewritten so that a host wave of
+    /// 32 holds a whole console wave, with no meeting and no memory the
+    /// group shares but the dword its host waves count themselves in.
+    fn paired(&self, prepared: &Prepared) -> Emitted {
+        let mut wide = BTreeSet::new();
+        let mut more = lane_branches(&prepared.lanes);
+        let formed = loop {
+            wide.extend(more);
+            let formed = match prepare_form(
+                self.native,
+                prepared.program.clone(),
+                &wide,
+                &BTreeSet::new(),
+            ) {
+                Ok(formed) => formed,
+                Err(error) => {
+                    return Emitted {
+                        outcome: Err(Refusal {
+                            offset: 0,
+                            reason: front_reason(&error),
+                        }),
+                        needs: BTreeSet::new(),
+                        loop_wide: false,
+                    };
+                }
+            };
+            more = lane_branches(&formed.lanes);
+            more.retain(|block| !wide.contains(block));
+            if more.is_empty() {
+                break formed;
+            }
+        };
+        let options = Options {
+            host: HostFacts {
+                widest_wave: WIDE,
+                ..self.options.host
+            },
+            ..*self.options
+        };
+        let modes = LowerModes {
+            lane_pairs: true,
+            ..self.modes
+        };
+        emit(self.native, &formed, self.signatures, (&options, modes))
     }
 
     /// The default order: a program ruled to be widened first is widened as

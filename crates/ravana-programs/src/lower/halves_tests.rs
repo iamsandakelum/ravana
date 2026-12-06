@@ -6,11 +6,12 @@
 //! sharing LDS meets before each access. A lane read where not every lane
 //! runs is refused with its block needed; a program whose halves nothing
 //! ties needs no wave size, and one whose LDS no meeting can order keeps
-//! waves of 64.
+//! waves of 64. A group of 8 by 6 threads, a host wave of 32 and one of
+//! 16, runs each of its console threads once.
 
 use super::card::{
-    Around, DESCRIPTOR, UAV_VIEW, descriptor, gpus, gpus_of_wave, lowered_for, ran, validated_for,
-    viewing,
+    Around, DESCRIPTOR, UAV_VIEW, descriptor, gpus, gpus_of_wave, lowered_for, ran, rows_ran,
+    validated_for, viewing,
 };
 use super::halves::HALF_FIRST_LANE;
 use super::options::{HostFacts, LowerModes, LowerSwitches};
@@ -730,6 +731,93 @@ fn appends_give_every_lane_of_a_console_wave_its_own_slot() {
                 .map(|index| COUNTER_START + TAKEN * index)
                 .collect();
             assert_eq!(slots, expected, "below {below}");
+        }
+    }
+}
+
+/// The group of the shadow tiles' classification: 8 by 6 threads, one
+/// console wave of 48 lanes, run as a host wave of 32 and one of 16.
+const TILES: [u32; 3] = [8, 6, 1];
+
+/// The groups the test of a partial host wave dispatches.
+const TILE_GROUPS: u32 = 256;
+
+/// The words of a program in console waves of 64 lanes in a group of
+/// [`TILES`], its thread id's x in v0 and y in v1 and its group's x in
+/// s6, reading its console wave's first lane so that it runs in halves:
+/// each thread stores its group and flat id at the slot they give, adds 1
+/// to the slot's count and stores the first lane's flat id after it.
+fn tile_words() -> Vec<u32> {
+    [
+        descriptor(Around::Plain),
+        vec![
+            vop2("v_lshlrev_b32", 14, int(3), 1),
+            vop2("v_add_nc_u32", 14, vgpr(0), 14),
+            vop1("v_mov_b32", 15, 6),
+            vop2("v_mul_u32_u24", 15, int(48), 15),
+            vop2("v_add_nc_u32", 15, vgpr(14), 15),
+            vop2("v_lshlrev_b32", PLACE, int(4), 15),
+            vop1("v_readfirstlane_b32", 21, vgpr(14)),
+            vop1("v_mov_b32", RESULTS, 6),
+            vop1("v_mov_b32", RESULTS + 1, vgpr(14)),
+            vop1("v_mov_b32", RESULTS + 2, int(1)),
+            vop1("v_mov_b32", RESULTS + 3, 21),
+        ],
+        mubuf(
+            "buffer_store_dwordx2",
+            RESULTS,
+            PLACE,
+            DESCRIPTOR,
+            int(0),
+            0,
+        )
+        .to_vec(),
+        mubuf(
+            "buffer_atomic_add",
+            RESULTS + 2,
+            PLACE,
+            DESCRIPTOR,
+            int(0),
+            8,
+        )
+        .to_vec(),
+        mubuf(
+            "buffer_store_dword",
+            RESULTS + 3,
+            PLACE,
+            DESCRIPTOR,
+            int(0),
+            12,
+        )
+        .to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat()
+}
+
+/// A group whose threads are more than 32 and not a whole number of 32,
+/// the 8 by 6 of the shadow tiles' classification, runs in halves as a
+/// host wave of 32 and one of 16: the partial host wave takes the last
+/// console threads instead of claiming 32 it cannot fill, so over 256
+/// groups each of the 48 console threads of every group runs exactly
+/// once, storing its group and flat id at its own slot, counting itself
+/// once and reading its console wave's first lane as thread 0.
+#[test]
+fn partial_host_waves_take_the_last_console_threads() {
+    let mut native = program(&tile_words(), TILES[0] * TILES[1], 0);
+    native.io = native::StageIo::Compute(native::Dispatch {
+        rsrc2: (6 << 1) | (1 << 7) | (1 << 11),
+        threads: TILES,
+    });
+    let output = validated_for(&native, host());
+    assert_eq!(output.finished.wave_size, Some(32));
+    let threads = TILES[0] * TILES[1];
+    let start = vec![0; 4 * (threads * TILE_GROUPS) as usize];
+    for mut gpu in gpus_of_wave(32) {
+        let dwords = rows_ran(&mut gpu, &output, &[0; 8], &start, (TILE_GROUPS, 1));
+        for (slot, got) in (0..).zip(dwords.chunks(4)) {
+            let (group, thread) = (slot / threads, slot % threads);
+            assert_eq!(got, [group, thread, 1, 0], "group {group}, thread {thread}");
         }
     }
 }

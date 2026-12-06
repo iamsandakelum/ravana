@@ -24,7 +24,7 @@ use super::{LowerInput, LowerOutput, lower};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::ladder::{Ladder, Rung, WHOLE_WAVE, wide_skip_keys};
-use crate::emit::switches::{LadderSwitches, WaveLocal, WaveWide};
+use crate::emit::switches::{LadderSwitches, WaveForms, WaveLocal, WaveWide};
 use crate::emit::translate::{HostProgram, Options};
 use crate::encode::{
     LITERAL, ds, int, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop2, vop3_three, vopc,
@@ -287,6 +287,10 @@ fn laddered(
 /// The short key of the light clusters, a program the default order widens
 /// first.
 const CLUSTERS: u64 = 0xD3E5_B737_EA7C_C150;
+
+/// The short key of a tiled shadow renderer, a program the switch's lane
+/// pairs run two console lanes a host thread.
+const PAIRED: u64 = 0xF133_E35E_FED2_A48A;
 
 /// The ladder's result for `native`, whose container's short key is `key`,
 /// with the ladder's switches `ladder`, on a host whose waves have 32
@@ -1072,4 +1076,47 @@ fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
     };
     let (_, unwidened) = laddered_as(&native, never, WHOLE_WAVE[0]);
     assert_ne!(unwidened, Rung::Widened);
+}
+
+/// With the switch's lane pairs, a program ruled to run two console lanes
+/// a host thread, a wave OR inside a branch the lanes below `s0` take, does
+/// so before any other form, needing waves of 32, in a group of one
+/// console wave and of two: each thread stores the OR of its console
+/// wave's bits below `s0` where its console lane is below `s0`, else 0,
+/// for `s0` 0, 1, 10, 33, 40 and 64. Without the switch it is widened
+/// first.
+#[test]
+fn runs_ruled_programs_two_console_lanes_a_host_thread() {
+    let ladder = LadderSwitches {
+        forms: WaveForms {
+            pairs: true,
+            ..WaveForms::default()
+        },
+        ..LadderSwitches::default()
+    };
+    let native = program(&words(&ored_below(true)), WAVE, 0);
+    let (made, rung) = laddered_keyed(&native, ladder, PAIRED);
+    assert_eq!(rung, Rung::LanePairs);
+    let made = made.unwrap();
+    assert_eq!(made.finished.wave_size, Some(32));
+    ors_below(&made);
+    let (_, unswitched) = laddered_keyed(&native, LadderSwitches::default(), PAIRED);
+    assert_eq!(unswitched, Rung::Widened);
+    let group = program(&words(&ored_below(true)), THREADS, 0);
+    let (made, rung) = laddered_keyed(&group, ladder, PAIRED);
+    assert_eq!(rung, Rung::LanePairs);
+    let made = made.unwrap();
+    assert_eq!(made.finished.wave_size, Some(32));
+    for below in [0, 1, 10, 33, 40, 64] {
+        for found in stored_by(&made, THREADS, below) {
+            for (thread, got) in (0..THREADS).zip(found) {
+                let expected = if thread % WAVE < below {
+                    ored(below)
+                } else {
+                    0
+                };
+                assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
 }

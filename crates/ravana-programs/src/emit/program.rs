@@ -17,12 +17,23 @@ use crate::dxil::container::{
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::signature::{self, Component, Element, Interpolation, Semantic};
 use crate::dxil::{
-    Block, Bound, Entry, GeometryState, MeshOutputs, Metadata, Module, Need, Passes, Signatures,
-    Type, Usage, Value,
+    Block, Bound, Counter, Entry, GeometryState, MeshOutputs, Metadata, Module, Need, Passes,
+    Signatures, Type, Usage, Value,
 };
 
 /// The address space of the memory a thread group shares.
 const GROUP_SHARED: u32 = 3;
+
+/// Why a program other than a compute program of whole waves of 64 lanes
+/// using no shared memory is not paired.
+const UNPAIRED: &str =
+    "lane pairs: not a compute program of whole waves of 64 lanes using no shared memory";
+
+/// The lanes of a console wave lane pairs take.
+const PAIRED_WAVE: u32 = 64;
+
+/// The lanes of the host waves lane pairs run on.
+const PAIRED_HOST: u32 = 32;
 
 /// The most views for writing a program binds by register before it must
 /// declare that it binds more.
@@ -730,6 +741,48 @@ impl Program {
         let shared = self.module.global("lds", array, GROUP_SHARED, None);
         self.shared = Some(shared);
         shared
+    }
+
+    /// The program, lowered for waves of 64 lanes, rewritten for host
+    /// waves of 32 whose threads each run console lanes n and n + 32: it
+    /// then needs waves of 32 and declares half the console's threads in
+    /// one row, and a group of several console waves takes one dword of
+    /// shared memory, where its host waves count themselves behind a
+    /// barrier of `mode`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a program other than a compute program of whole waves of 64
+    /// lanes using no shared memory, and what the rewrite refuses.
+    pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
+        let Shape::Compute { threads } = self.shape else {
+            return Err(UNPAIRED);
+        };
+        let group: u32 = threads.iter().map(|&count| count.max(1)).product();
+        if self.wave_size != Some(PAIRED_WAVE)
+            || !group.is_multiple_of(PAIRED_WAVE)
+            || self.shared_dwords != 0
+            || self.shared.is_some()
+        {
+            return Err(UNPAIRED);
+        }
+        let counter = if group > PAIRED_WAVE {
+            self.shared_dwords = 1;
+            let shared = self.shared();
+            Some(Counter {
+                shared,
+                dword: 0,
+                mode,
+            })
+        } else {
+            None
+        };
+        self.module.pair_lanes(counter)?;
+        self.shape = Shape::Compute {
+            threads: [group / 2, 1, 1],
+        };
+        self.wave_size = Some(PAIRED_HOST);
+        Ok(())
     }
 
     /// The root parameters of the root views of `class`, ascending.

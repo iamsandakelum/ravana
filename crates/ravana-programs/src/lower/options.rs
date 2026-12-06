@@ -148,4 +148,8 @@ pub struct LowerModes {
     /// of some lane of a mask takes each lane's way in unless such a branch
     /// brings it, named inexact.
     pub bounded: bool,
+    /// The program, lowered for waves of 64 lanes, is rewritten so that
+    /// each host thread runs two console lanes, a host wave of 32 holding
+    /// a whole console wave.
+    pub lane_pairs: bool,
 }

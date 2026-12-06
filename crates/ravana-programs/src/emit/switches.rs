@@ -305,15 +305,21 @@ pub struct WaveForms {
     /// under the same guard, and for the programs whose group shares a
     /// counter in LDS a reservation there.
     pub idiom: bool,
+    /// The programs ruled to run two console lanes a host thread do so
+    /// before any other form, a host wave holding a whole console wave.
+    pub pairs: bool,
 }
 
 impl WaveForms {
     /// Every form.
-    pub const ALL: Self = Self { idiom: true };
+    pub const ALL: Self = Self {
+        idiom: true,
+        pairs: true,
+    };
 
     /// The setting `text` makes, spaces around each name ignored: `1` or
     /// `all` every form, else the forms of the names it holds, commas
-    /// between, of which `idiom` is one; none unset or for other names.
+    /// between, `idiom` and `pairs`; none unset or for other names.
     pub fn parse(text: Option<&str>) -> Self {
         let names: Vec<&str> = text.unwrap_or_default().split(',').map(str::trim).collect();
         if names.iter().any(|&name| matches!(name, "1" | "all")) {
@@ -321,6 +327,7 @@ impl WaveForms {
         }
         Self {
             idiom: names.contains(&"idiom"),
+            pairs: names.contains(&"pairs"),
         }
     }
 }
@@ -529,7 +536,17 @@ mod tests {
         assert_eq!(WaveForms::parse(Some(" all ")), WaveForms::ALL);
         assert_eq!(
             WaveForms::parse(Some("other, idiom ")),
-            WaveForms { idiom: true }
+            WaveForms {
+                idiom: true,
+                pairs: false
+            }
+        );
+        assert_eq!(
+            WaveForms::parse(Some("pairs")),
+            WaveForms {
+                idiom: false,
+                pairs: true
+            }
         );
     }
 
