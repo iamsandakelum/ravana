@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use super::{Named, Rules, fnv1a, listed, names};
+use super::{Again, Named, Rules, fnv1a, listed, names};
 use crate::pipeline::intern;
 
 /// The rules leaving out `listed`, resolves and probe rays named `resolve`
@@ -20,6 +20,7 @@ fn rules(listed: &[&str], keep: (bool, bool), resolve: &[u8], rays: &[u8]) -> Ru
         keep_probe_rays: keep.1,
         resolve: named(resolve),
         probe_rays: named(rays),
+        again: Again::default(),
     }
 }
 
@@ -96,4 +97,57 @@ fn leaves_out_by_the_first_reason() {
     );
     assert_eq!(named.reason(&[resolve]), None);
     assert!(named.reason(&[rays]).unwrap().contains("probes"));
+}
+
+/// The sets and short hashes a run-again list gives: the two defaults by
+/// name, every listed program, the resolves, the probes' rays, all of them
+/// with `all`, other words left out.
+#[test]
+fn reads_what_runs_again() {
+    let again = Again::of(" heap-relocation, HEAT-HAZE ,0123456789abcdef, resolves, more");
+    assert_eq!(
+        again.programs,
+        HashSet::from([
+            String::from("02384a60fda6f2d0"),
+            String::from("731a39171b568298"),
+            String::from("0123456789abcdef")
+        ])
+    );
+    assert!(again.resolves && !again.listed && !again.probe_rays);
+    let all = Again::of("all");
+    assert!(all.listed && all.resolves && all.probe_rays && all.programs.is_empty());
+    assert_eq!(Again::of(""), Again::default());
+}
+
+/// A program run again by its hash is made whatever names it, the rest
+/// left out as before; run again as a set, every listed program, every
+/// resolve or the probes' rays are made.
+#[test]
+fn runs_programs_again() {
+    let listed_one = intern("compute", b"a program the list names, run-again test");
+    let listed_two = intern("compute", b"another program the list names, run-again test");
+    let resolve = intern("compute", b"..CS_Again_Resolve\0 run-again test");
+    let rays = intern("compute", b"..CS_Again_Rays\0 run-again test");
+    let mut rules = rules(
+        &[listed_one.short.as_str(), listed_two.short.as_str()],
+        (false, false),
+        b"CS_Again_Resolve",
+        b"CS_Again_Rays",
+    );
+    rules.again = Again::of(&listed_one.short);
+    assert_eq!(rules.reason(std::slice::from_ref(&listed_one)), None);
+    assert!(rules.reason(std::slice::from_ref(&listed_two)).is_some());
+    rules.again = Again::of(&resolve.short);
+    assert_eq!(rules.reason(std::slice::from_ref(&resolve)), None);
+    rules.again = Again::of("listed");
+    assert_eq!(rules.reason(std::slice::from_ref(&listed_two)), None);
+    assert!(rules.reason(std::slice::from_ref(&resolve)).is_some());
+    rules.again = Again::of("resolves,probe-rays");
+    assert_eq!(rules.reason(std::slice::from_ref(&resolve)), None);
+    assert_eq!(rules.reason(std::slice::from_ref(&rays)), None);
+    assert!(rules.reason(std::slice::from_ref(&listed_one)).is_some());
+    rules.again = Again::of("all");
+    for stage in [&listed_one, &listed_two, &resolve, &rays] {
+        assert_eq!(rules.reason(std::slice::from_ref(stage)), None);
+    }
 }
