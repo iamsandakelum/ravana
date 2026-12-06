@@ -124,6 +124,11 @@ impl Kind {
         }
     }
 
+    /// Whether buffers of this kind lie in the card's own memory.
+    const fn on_card(self) -> bool {
+        matches!(self, Self::Unordered | Self::CardMapped)
+    }
+
     /// Whether the processor reaches buffers of this kind.
     const fn mapped(self) -> bool {
         !matches!(self, Self::Unordered)
@@ -188,6 +193,7 @@ fn finish(resource: ID3D12Resource, kind: Kind, size: u64) -> Option<Buffer> {
 /// byte, resident and its mapping waited for, as anything may name it;
 /// none, with a warning and the device's error, when the device refuses
 /// it, and the run ended when it refused for a lost device.
+#[track_caller]
 pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     made(host, kind, size, true)
 }
@@ -198,6 +204,7 @@ pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 /// own memory while its use stays under four fifths of its budget, else
 /// in the PC's memory the card reads, counted there. The buffer and
 /// whether it lies in the card's memory; none where neither can be made.
+#[track_caller]
 pub fn placeable(host: &Host, size: u64) -> Option<(Buffer, bool)> {
     if crate::resource::room::may_place(size) {
         return make(host, Kind::Unordered, size).map(|buffer| (buffer, true));
@@ -213,6 +220,7 @@ pub fn placeable(host: &Host, size: u64) -> Option<(Buffer, bool)> {
 /// resident, its mapping not waited for, as the lists sent after a mapping
 /// wait for it themselves. Its callers write its bytes before anything
 /// reads them.
+#[track_caller]
 pub fn make_for_lists(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     if heaps::on()
         && let Some(buffer) = cut(host, kind, size)
@@ -264,6 +272,7 @@ pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 /// made not resident and then resident at once where the residency rule
 /// asks, which for a buffer for lists alone it does unless
 /// `RAVANA_WAIT_RESIDENT=heaps`.
+#[track_caller]
 fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     committed(
         host,
@@ -276,6 +285,7 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
 /// A buffer as [`make`] makes it, its residency counted under `maker` in
 /// the line a second: for makers the line tells apart from other named
 /// memory, windows on title memory among them.
+#[track_caller]
 pub fn make_for(host: &Host, kind: Kind, size: u64, maker: residency::Maker) -> Option<Buffer> {
     committed_as(host, kind, size, (true, true), maker)
 }
@@ -285,6 +295,7 @@ pub fn make_for(host: &Host, kind: Kind, size: u64, maker: residency::Maker) -> 
 /// `by_hand` and the residency rule holds, else resident as it is made,
 /// its mapping waited for when `named`; none, with a warning and the
 /// device's error, when the device refuses it.
+#[track_caller]
 pub fn committed(
     host: &Host,
     kind: Kind,
@@ -300,6 +311,7 @@ pub fn committed(
 }
 
 /// [`committed`], its residency counted under `maker`.
+#[track_caller]
 fn committed_as(
     host: &Host,
     kind: Kind,
@@ -342,6 +354,12 @@ fn committed_as(
     crate::removal::name(&resource, || {
         format!("Ravana's {kind:?} buffer of {size} bytes")
     });
+    super::ledger::hold(
+        &resource,
+        maker_name(maker),
+        kind.on_card(),
+        size.next_multiple_of(COMMITTED_STEP),
+    );
     let refused = if by_hand {
         match resource.cast::<ID3D12Pageable>() {
             Ok(pageable) => residency::make_resident(device, &pageable, maker)
@@ -364,6 +382,24 @@ fn committed_as(
         return None;
     }
     finish(resource, kind, size)
+}
+
+/// What a committed buffer takes its memory in: 64 KiB.
+const COMMITTED_STEP: u64 = 64 << 10;
+
+/// What a buffer made for `maker` is, as the ledger of allocations tells
+/// it.
+const fn maker_name(maker: residency::Maker) -> &'static str {
+    match maker {
+        residency::Maker::Upload => "upload buffer",
+        residency::Maker::ForLists => "buffer for lists",
+        residency::Maker::Named => "named buffer",
+        residency::Maker::Texture => "texture buffer",
+        residency::Maker::Block => "block buffer",
+        residency::Maker::Heap => "heap buffer",
+        residency::Maker::Structure => "structure buffer",
+        residency::Maker::Window => "window",
+    }
 }
 
 /// The smallest pooled upload buffer: 64 KiB.
@@ -429,6 +465,7 @@ fn row(bucket: u64) -> usize {
 /// bucket's size; above 16 MiB made at its own size. Made for the lists
 /// that copy from it, which are sent after it, so its mapping is not
 /// waited for.
+#[track_caller]
 pub fn upload(host: &Host, size: u64) -> Option<Buffer> {
     let Some(bucket) = bucket(size) else {
         return make_for_lists(host, Kind::Upload, size);

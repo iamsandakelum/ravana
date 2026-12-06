@@ -1,6 +1,7 @@
 //! The alias pool as the card's, with reservations of the tests' own far
 //! from any other test's: the pool found by its reservation, and a buffer
-//! in it given the card's own copy, which lists ask nothing of.
+//! in it given the card's own copy, which lists ask nothing of; and the
+//! title memory copies stand for counted each byte once.
 
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
@@ -66,4 +67,18 @@ fn pool_buffers_are_the_cards() {
         fills + 1
     );
     crate::memory::table::unregister(at + 0x1_0000, 0x7B40);
+}
+
+/// Ranges cover each byte once whatever their order: ranges apart add up,
+/// a range inside another adds nothing, and overlapping ones add what lies
+/// past the reach before them.
+#[test]
+fn ranges_cover_each_byte_once() {
+    assert_eq!(super::covered(&mut []), 0);
+    assert_eq!(super::covered(&mut [(0x100, 0x200), (0x300, 0x380)]), 0x180);
+    assert_eq!(super::covered(&mut [(0x100, 0x400), (0x200, 0x300)]), 0x300);
+    assert_eq!(
+        super::covered(&mut [(0x200, 0x500), (0x100, 0x300), (0x480, 0x600)]),
+        0x500
+    );
 }

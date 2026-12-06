@@ -122,6 +122,19 @@ pub fn of(start: u64, length: u64, window: bool) -> Class {
     class_of(ravana_watch::reservations::holding(at, bytes))
 }
 
+/// The bytes of the title's alias pool: its reservations' runs, each held
+/// whole by one reservation of the pool's flags and protection, summed.
+pub fn pool_bytes() -> u64 {
+    ravana_watch::reservations::with_flags(ALIAS_POOL.0)
+        .into_iter()
+        .filter(|&(start, end)| {
+            ravana_watch::reservations::holding(start, end.saturating_sub(start))
+                == Some(ALIAS_POOL)
+        })
+        .map(|(start, end)| u64::try_from(end.saturating_sub(start)).unwrap_or(0))
+        .sum()
+}
+
 /// The class of memory a reservation of XMem flags and protection
 /// `holding` holds; none for memory no one reservation holds.
 pub fn class_of(holding: Option<(u64, u32)>) -> Class {

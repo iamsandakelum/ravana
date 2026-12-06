@@ -118,6 +118,12 @@ pub fn made(host: &Host, start: u64, length: u64) -> Option<Arc<Copy>> {
         format!("the alias pool at {start:#x}, {length} bytes, the card's")
     });
     let copy = Arc::new_cyclic(|myself| Copy::fed(start, length, buffer, myself.clone()));
+    if super::ledger::on() {
+        COUNTED_COPIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((start, length, Arc::downgrade(&copy)));
+    }
     ANY.store(true, Ordering::Release);
     count(Counted::Buffers as usize, 1);
     count(Counted::Bytes as usize, size);
@@ -133,6 +139,49 @@ pub fn note_read(reader: Reader, at: u64, length: u64) {
     if ANY.load(Ordering::Acquire) && in_pool(at, length) {
         count(READ + reader as usize, 1);
     }
+}
+
+/// The copies made while allocations are counted, each with the title
+/// range it stands for, for the ledger.
+static COUNTED_COPIES: std::sync::Mutex<Vec<(u64, u64, std::sync::Weak<Copy>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The copies made while allocations were counted that live now, their
+/// bytes, and the bytes of title memory they stand for, each byte once:
+/// as much more as the first is than the last, the buffers over the same
+/// pool memory hold it again; for the ledger.
+pub fn counted() -> (u64, u64, u64) {
+    let mut copies = COUNTED_COPIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    copies.retain(|(_, _, copy)| copy.strong_count() > 0);
+    let mut ranges: Vec<(u64, u64)> = copies
+        .iter()
+        .map(|&(start, length, _)| (start, start + length))
+        .collect();
+    let live = u64::try_from(copies.len()).unwrap_or(u64::MAX);
+    let bytes = copies
+        .iter()
+        .map(|&(_, length, _)| length.next_multiple_of(COPY_STEP))
+        .sum();
+    drop(copies);
+    (live, bytes, covered(&mut ranges))
+}
+
+/// The bytes the ranges `[start, end)` of `ranges` cover, each byte once;
+/// the ranges are sorted on the way.
+pub fn covered(ranges: &mut [(u64, u64)]) -> u64 {
+    ranges.sort_unstable();
+    let mut covered = 0;
+    let mut reach = 0;
+    for &(start, end) in ranges.iter() {
+        let from = start.max(reach);
+        if end > from {
+            covered += end - from;
+        }
+        reach = reach.max(end);
+    }
+    covered
 }
 
 /// Tells the alias pool's buffers of the last second when there were any.
