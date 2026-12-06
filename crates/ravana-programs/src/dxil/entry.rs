@@ -146,6 +146,20 @@ impl Module {
         self.md_node(&fields)
     }
 
+    /// The record of a ray-tracing structure the program's ray queries
+    /// trace through, its element type `i32` as HLSL compilers declare one:
+    /// the validator refuses a structure without one.
+    pub fn acceleration_structure(&mut self, resource: Bound) -> Metadata {
+        let mut fields = self.resource_head(resource);
+        let element = self.md_i32s(&[0, 4]);
+        fields.extend([
+            Some(self.md_i32(properties::ACCELERATION_STRUCTURE)),
+            Some(self.md_i32(0)),
+            Some(element),
+        ]);
+        self.md_node(&fields)
+    }
+
     /// The record of a raw buffer the program reads and writes.
     pub fn raw_buffer_uav(&mut self, resource: Bound) -> Metadata {
         let mut fields = self.resource_head(resource);

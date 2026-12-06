@@ -89,14 +89,13 @@ impl Effective {
     }
 }
 
-/// Ray tracing's arm: the game's own tracing on the shader cores, as this
-/// build has always run it, whatever mode was asked for.
+/// Ray tracing's arm: the game's own tracing on the shader cores, and off
+/// as asked, the game told through its own settings to leave its traced
+/// shadows off; hardware not yet, which runs on the shader cores.
 const fn rays(asked: RayTracing) -> Outcome<RayTracing> {
     match asked {
-        RayTracing::Software => Outcome::as_asked(asked),
-        RayTracing::Off | RayTracing::Hardware => {
-            Outcome::instead(asked, RayTracing::Software, NOT_BUILT)
-        }
+        RayTracing::Software | RayTracing::Off => Outcome::as_asked(asked),
+        RayTracing::Hardware => Outcome::instead(asked, RayTracing::Software, NOT_BUILT),
     }
 }
 
@@ -245,9 +244,9 @@ const fn frames_kind(frames: FrameGeneration) -> Option<&'static str> {
     }
 }
 
-/// The lines `effective` gives at start, spec 15 3.1.6: upscaling's
-/// always, frame generation's when frames were asked for, and none for ray
-/// tracing while every mode runs as this build always has.
+/// The lines `effective` gives at start, spec 15 3.1.6: ray tracing's when
+/// it runs off, upscaling's always, and frame generation's when frames were
+/// asked for.
 fn lines(effective: &Effective) -> Vec<Line> {
     let upscaling = effective.upscaling;
     let mut lines = vec![match (upscaling.why, upscaling.runs) {
@@ -262,6 +261,14 @@ fn lines(effective: &Effective) -> Vec<Line> {
             why,
         ),
     }];
+    if effective.ray_tracing.runs == RayTracing::Off {
+        lines.insert(
+            0,
+            Line::tells(
+                "ray tracing: off, the game's own lighting with its traced shadows off in its settings",
+            ),
+        );
+    }
     let frames = effective.frame_generation;
     if let Some(why) = frames.why {
         lines.push(Line::warns(
@@ -303,7 +310,7 @@ mod tests {
     /// as the build does, with no line; DLSS Quality where DLSS did not
     /// start runs the game's own, refused with the reason; DLSS 2x runs off
     /// with the same reason; each line warns and names whose way was asked
-    /// for.
+    /// for; ray tracing off runs as asked, told first without a warning.
     #[test]
     fn unbuilt_ways_run_as_the_build_does() {
         let effective = Effective::of(
@@ -351,10 +358,12 @@ mod tests {
             Ok(()),
             Ok(()),
         );
-        assert_eq!(off.ray_tracing.runs, RayTracing::Software);
+        assert_eq!(off.ray_tracing.runs, RayTracing::Off);
+        assert_eq!(off.ray_tracing.why, None);
         let told = lines(&off);
-        assert_eq!(told.len(), 2);
-        assert!(told.iter().all(|line| line.kind == Some("AMD FSR")));
+        assert_eq!(told.len(), 3);
+        assert!(!told[0].warns && told[0].message.starts_with("ray tracing: off"));
+        assert!(told[1..].iter().all(|line| line.kind == Some("AMD FSR")));
     }
 
     /// The defaults run as asked for: one line, the game's own upscaler,

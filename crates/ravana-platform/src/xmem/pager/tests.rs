@@ -342,3 +342,28 @@ fn level_blocks_go_out_and_come_back() {
     assert_eq!(BREACHES.load(Ordering::Relaxed), before + 1);
     assert_eq!(block_out(&mut setup.arena, 2 << 20), 0);
 }
+
+/// The arena hands out no more than its capacity by its own count: a block
+/// past it is refused and a level block too, and a new small page; what
+/// goes back makes room again.
+#[test]
+fn the_capacity_bounds_what_goes_out() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut setup = Setup::new(16, 64 << 20);
+    setup.arena.cap(192 << 10);
+    let mut first = Map::new(&[], &[128 << 10], 0);
+    assert!(setup.map(&mut first));
+    let mut second = Map::new(&[], &[128 << 10], 0);
+    assert!(!setup.map(&mut second));
+    assert_eq!(block_out(&mut setup.arena, 128 << 10), 0);
+    let mut small = Map::new(&[0x1000], &[], 0);
+    assert!(setup.map(&mut small));
+    let mut card_small = Map::new(&[], &[0x1000], 0);
+    assert!(!setup.map(&mut card_small));
+    assert_eq!(setup.arena.held().0, 192 << 10);
+    setup.unmap(&mut first);
+    assert!(setup.map(&mut second));
+    setup.unmap(&mut second);
+    setup.unmap(&mut small);
+    assert_eq!(setup.arena.held().0, 0);
+}

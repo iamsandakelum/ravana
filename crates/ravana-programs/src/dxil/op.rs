@@ -183,6 +183,51 @@ pub enum Operation {
     StoreVertexOutput = 171,
     /// A channel of a mesh program's primitive output.
     StorePrimitiveOutput = 172,
+    /// A ray query with the ray flags every trace of it takes.
+    AllocateRayQuery = 178,
+    /// A ray query traces a ray through a ray-tracing structure.
+    RayQueryTraceRayInline = 179,
+    /// A ray query takes its next step: whether it has a candidate to
+    /// decide on.
+    RayQueryProceed = 180,
+    /// A ray query takes its candidate triangle as its committed hit.
+    RayQueryCommitNonOpaqueTriangleHit = 182,
+    /// What a ray query's committed hit is: none, a triangle or a
+    /// procedural primitive.
+    RayQueryCommittedStatus = 184,
+    /// Whether a ray query's candidate triangle faces the ray.
+    RayQueryCandidateTriangleFrontFace = 191,
+    /// Whether a ray query's committed triangle faces the ray.
+    RayQueryCommittedTriangleFrontFace = 192,
+    /// A barycentric of a ray query's candidate triangle.
+    RayQueryCandidateTriangleBarycentrics = 193,
+    /// A barycentric of a ray query's committed triangle.
+    RayQueryCommittedTriangleBarycentrics = 194,
+    /// The distance to a ray query's candidate triangle.
+    RayQueryCandidateTriangleRayT = 199,
+    /// The distance to a ray query's committed hit.
+    RayQueryCommittedRayT = 200,
+    /// The index of a ray query's candidate's instance.
+    RayQueryCandidateInstanceIndex = 201,
+    /// The id of a ray query's candidate's instance.
+    RayQueryCandidateInstanceId = 202,
+    /// The geometry of a ray query's candidate.
+    RayQueryCandidateGeometryIndex = 203,
+    /// The primitive of a ray query's candidate.
+    RayQueryCandidatePrimitiveIndex = 204,
+    /// The index of a ray query's committed hit's instance.
+    RayQueryCommittedInstanceIndex = 207,
+    /// The id of a ray query's committed hit's instance.
+    RayQueryCommittedInstanceId = 208,
+    /// The geometry of a ray query's committed hit.
+    RayQueryCommittedGeometryIndex = 209,
+    /// The primitive of a ray query's committed hit.
+    RayQueryCommittedPrimitiveIndex = 210,
+    /// The hit-group contribution of a ray query's candidate's instance.
+    RayQueryCandidateInstanceContribution = 214,
+    /// The hit-group contribution of a ray query's committed hit's
+    /// instance.
+    RayQueryCommittedInstanceContribution = 215,
 }
 
 impl Operation {
@@ -267,6 +312,7 @@ impl Operation {
             Self::EmitIndices => "emitIndices",
             Self::StoreVertexOutput => "storeVertexOutput",
             Self::StorePrimitiveOutput => "storePrimitiveOutput",
+            operation => operation.ray_class(),
         }
     }
 
@@ -288,7 +334,24 @@ impl Operation {
             | Self::CalculateLod
             | Self::RawBufferLoad
             | Self::WaveGetLaneIndex
-            | Self::IsHelperLane => Attributes::ReadOnly,
+            | Self::IsHelperLane
+            | Self::RayQueryCommittedStatus
+            | Self::RayQueryCandidateTriangleFrontFace
+            | Self::RayQueryCommittedTriangleFrontFace
+            | Self::RayQueryCandidateTriangleBarycentrics
+            | Self::RayQueryCommittedTriangleBarycentrics
+            | Self::RayQueryCandidateTriangleRayT
+            | Self::RayQueryCommittedRayT
+            | Self::RayQueryCandidateInstanceIndex
+            | Self::RayQueryCandidateInstanceId
+            | Self::RayQueryCandidateGeometryIndex
+            | Self::RayQueryCandidatePrimitiveIndex
+            | Self::RayQueryCommittedInstanceIndex
+            | Self::RayQueryCommittedInstanceId
+            | Self::RayQueryCommittedGeometryIndex
+            | Self::RayQueryCommittedPrimitiveIndex
+            | Self::RayQueryCandidateInstanceContribution
+            | Self::RayQueryCommittedInstanceContribution => Attributes::ReadOnly,
             Self::Barrier => Attributes::NoDuplicate,
             Self::WaveActiveBallot
             | Self::WaveAnyTrue
@@ -314,7 +377,11 @@ impl Operation {
             | Self::SetMeshOutputCounts
             | Self::EmitIndices
             | Self::StoreVertexOutput
-            | Self::StorePrimitiveOutput => Attributes::NoUnwind,
+            | Self::StorePrimitiveOutput
+            | Self::AllocateRayQuery
+            | Self::RayQueryTraceRayInline
+            | Self::RayQueryProceed
+            | Self::RayQueryCommitNonOpaqueTriangleHit => Attributes::NoUnwind,
             _ => Attributes::ReadNone,
         }
     }
@@ -342,6 +409,53 @@ impl Operation {
                 | Self::CreateHandleFromHeap
                 | Self::SetMeshOutputCounts
                 | Self::EmitIndices
+                | Self::AllocateRayQuery
+                | Self::RayQueryTraceRayInline
+                | Self::RayQueryCommitNonOpaqueTriangleHit
+        )
+    }
+
+    /// The class of a ray query's operation, every other's named in
+    /// [`Self::class`]: its state's getters share one, the barycentrics'
+    /// another.
+    const fn ray_class(self) -> &'static str {
+        match self {
+            Self::AllocateRayQuery => "allocateRayQuery",
+            Self::RayQueryTraceRayInline => "rayQuery_TraceRayInline",
+            Self::RayQueryProceed => "rayQuery_Proceed",
+            Self::RayQueryCommitNonOpaqueTriangleHit => "rayQuery_CommitNonOpaqueTriangleHit",
+            Self::RayQueryCandidateTriangleBarycentrics
+            | Self::RayQueryCommittedTriangleBarycentrics => "rayQuery_StateVector",
+            _ => "rayQuery_StateScalar",
+        }
+    }
+
+    /// Whether it is a ray query's, which needs the card's ray-tracing
+    /// tier 1.1.
+    pub const fn queries_rays(self) -> bool {
+        matches!(
+            self,
+            Self::AllocateRayQuery
+                | Self::RayQueryTraceRayInline
+                | Self::RayQueryProceed
+                | Self::RayQueryCommitNonOpaqueTriangleHit
+                | Self::RayQueryCommittedStatus
+                | Self::RayQueryCandidateTriangleFrontFace
+                | Self::RayQueryCommittedTriangleFrontFace
+                | Self::RayQueryCandidateTriangleBarycentrics
+                | Self::RayQueryCommittedTriangleBarycentrics
+                | Self::RayQueryCandidateTriangleRayT
+                | Self::RayQueryCommittedRayT
+                | Self::RayQueryCandidateInstanceIndex
+                | Self::RayQueryCandidateInstanceId
+                | Self::RayQueryCandidateGeometryIndex
+                | Self::RayQueryCandidatePrimitiveIndex
+                | Self::RayQueryCommittedInstanceIndex
+                | Self::RayQueryCommittedInstanceId
+                | Self::RayQueryCommittedGeometryIndex
+                | Self::RayQueryCommittedPrimitiveIndex
+                | Self::RayQueryCandidateInstanceContribution
+                | Self::RayQueryCommittedInstanceContribution
         )
     }
 }
@@ -374,6 +488,8 @@ pub mod properties {
     pub const CONSTANT_BUFFER: u32 = 13;
     /// The kind code of a sampler.
     pub const SAMPLER: u32 = 14;
+    /// The kind code of a ray-tracing structure, read by ray queries.
+    pub const ACCELERATION_STRUCTURE: u32 = 16;
     /// The flag of a sampler that compares.
     pub const COMPARISON: u32 = 1 << 15;
     /// The flag of a resource the program writes.

@@ -8,6 +8,7 @@ mod gpu;
 mod graphics;
 mod heap;
 pub mod probe;
+mod rays;
 mod texture;
 mod validate;
 
@@ -20,5 +21,6 @@ pub use error::{D3dError, D3dResult};
 pub use gpu::{Gpu, Turn};
 pub use graphics::{GraphicsProgram, InputKind, VertexInput};
 pub use heap::{BufferView, DescriptorHeap, SamplerHeap, SamplerState, TextureView};
+pub use rays::TopLevel;
 pub use texture::{TexelFormat, Texture};
 pub use validate::{pc_compiler, sign_dxil, validate_dxil};
