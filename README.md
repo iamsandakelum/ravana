@@ -341,8 +341,9 @@ S the saves page and L the log page. Each change is saved to `ravana.toml` as
 you make it. The game settings page lists every one of the game's own settings
 Ravana can set, under the groups of [the tables below](#settings), each with
 its value and `console` beside the one the game uses on a Series X; on the
-right are what the setting changes, when a change takes
-effect, and every value it takes. A change there goes to `[game]`, and R gives
+right is every value it takes, and under both sides what the setting changes,
+with when a change takes effect on the line below. A change there goes to
+`[game]`, and R gives
 the game back all its own values. Under the
 settings, the rows get DLSS, get FSR and get D3D12 say whether each
 [optional extra](#optional-extras) is here, and which release; Enter on one
@@ -380,7 +381,8 @@ nothing was:
 
 The frame is as tall as what it shows and no taller: a larger window adds the
 rest of the facts on top, then a band under both sides for what the setting
-does, then your newest saves; a lower one first drops the facts, then scrolls
+does, then its default on a line of its own, then your newest saves; a lower
+one first drops the facts, then scrolls
 the list around the setting you are on, and below 94 columns the right side
 folds under the list. `ravana run` starts the game at once:
 
