@@ -1,20 +1,22 @@
 //! The presenter's side of the panels: what one present records once the
 //! game's picture is in the back buffer. It takes the newest drawing when
 //! one was handed over, uploads it to its textures on the card once, and
-//! copies each panel from there into the back buffer; while frame
-//! generation runs it also keeps the panels in their layer, cleared where
-//! they were before, so the frames generation makes show them sharp. It
-//! makes nothing, waits for nothing and allocates nothing; with no panel
-//! showing it reads one flag and records nothing.
+//! copies each opaque panel from there into the back buffer and lays each
+//! covered one over it with the drawing's program; while frame generation
+//! runs it also keeps the panels in their layer, cleared where they were
+//! before, so the frames generation makes show them sharp. It makes
+//! nothing, waits for nothing and allocates nothing; with no panel showing
+//! it reads one flag and records nothing.
 
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BOX, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_BOX, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 
 use super::handoff::Reader;
@@ -98,6 +100,56 @@ fn texel_bytes(format: u32) -> u64 {
     super::texels::Texel::of(format).map_or(4, |texel| u64::from(texel.bytes()))
 }
 
+/// The bytes the card moves for `sheet`'s panel once, its texels `texel`
+/// bytes each but a covered panel's four.
+fn sheet_bytes(sheet: &Sheet, texel: u64) -> u64 {
+    let texel = if sheet.views.is_some() { 4 } else { texel };
+    u64::from(sheet.size.0) * u64::from(sheet.size.1) * texel
+}
+
+/// The state `sheet`'s texture rests in: read by pixel shaders for a
+/// covered panel, a copy source for an opaque one.
+const fn resting(sheet: &Sheet) -> D3D12_RESOURCE_STATES {
+    if sheet.views.is_some() {
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+    } else {
+        D3D12_RESOURCE_STATE_COPY_SOURCE
+    }
+}
+
+/// Records into `list` `slot`'s covered panels laid over `back`, a copy
+/// destination whose render-target view is `view`, of `output`: the
+/// buffer drawn into for them, then a copy destination again. Nothing
+/// without one or without the program.
+fn lay_covered(
+    list: &ID3D12GraphicsCommandList,
+    slot: &Slot,
+    (back, view): (&ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE),
+    output: Output,
+) {
+    let Some(blender) = slot.blender.as_ref() else {
+        return;
+    };
+    if slot.sheets.iter().all(|sheet| sheet.views.is_none()) {
+        return;
+    }
+    let drawable = transition(
+        back,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+    );
+    let copied_into = transition(
+        back,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    unsafe { list.ResourceBarrier(&[drawable]) };
+    for sheet in &slot.sheets {
+        blender.lay(list, sheet, view, output, true);
+    }
+    unsafe { list.ResourceBarrier(&[copied_into]) };
+}
+
 /// Whether every panel of `slot` lies inside `output`.
 fn fits(slot: &Slot, output: Output) -> bool {
     slot.sheets.iter().all(|sheet| {
@@ -117,13 +169,13 @@ impl Shown {
     }
 
     /// Records into `list` the panels over `back`, a copy destination of
-    /// `output`, once the game's picture is in it: none, after one flag
-    /// read, while no panel shows, or while no drawing for this output is
-    /// ready.
+    /// `output` whose render-target view is `view`, once the game's picture
+    /// is in it: none, after one flag read, while no panel shows, or while
+    /// no drawing for this output is ready.
     pub(crate) fn record(
         &mut self,
         list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
+        back: (&ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE),
         output: Output,
     ) -> Option<Recorded> {
         if !super::showing() {
@@ -144,7 +196,7 @@ impl Shown {
     pub(super) fn record_shown(
         &mut self,
         list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
+        (back, view): (&ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE),
         output: Output,
     ) -> Option<Recorded> {
         let word = output.word();
@@ -169,32 +221,37 @@ impl Shown {
             for sheet in &slot.sheets {
                 let into = transition(
                     &sheet.texture,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    resting(sheet),
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 );
                 let back_again = transition(
                     &sheet.texture,
                     D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    resting(sheet),
                 );
                 let (to, from) = (subresource(&sheet.texture), placed(upload, sheet));
                 unsafe { list.ResourceBarrier(&[into]) };
                 unsafe { list.CopyTextureRegion(&raw const to, 0, 0, 0, &raw const from, None) };
                 unsafe { list.ResourceBarrier(&[back_again]) };
-                bytes += u64::from(sheet.size.0) * u64::from(sheet.size.1) * texel;
+                bytes += sheet_bytes(sheet, texel);
             }
         }
-        for sheet in &slot.sheets {
+        for sheet in slot.sheets.iter().filter(|sheet| sheet.views.is_none()) {
             copy_out(list, sheet, back);
-            bytes += u64::from(sheet.size.0) * u64::from(sheet.size.1) * texel;
         }
+        lay_covered(list, slot, (back, view), output);
+        bytes += slot
+            .sheets
+            .iter()
+            .map(|sheet| sheet_bytes(sheet, texel))
+            .sum::<u64>();
         let layered = if generating {
             keep_layer(&mut self.layer, slot, output);
             self.layer
                 .as_ref()
                 .filter(|layer| layer.holds != slot.number)
                 .map(|layer| {
-                    bytes += fill_layer(list, layer, slot, texel);
+                    bytes += fill_layer(list, layer, slot, (output, texel));
                     slot.number
                 })
         } else {
@@ -276,15 +333,17 @@ fn keep_layer(kept: &mut Option<Layer>, slot: &mut Slot, output: Output) {
     }
 }
 
-/// Records into `list` the panels of `slot` copied into `layer`: the layer
-/// drawable, cleared whole the first time and where its panels were since,
-/// then a copy destination for the panels, then read by shaders again. The
-/// bytes the card copies.
+/// Records into `list` the panels of `slot`, of `output`, put into
+/// `layer`: the layer drawable, cleared whole the first time and where its
+/// panels were since, the covered panels put in with their covers by the
+/// drawing's program, then a copy destination for the opaque panels, then
+/// read by shaders again. The bytes the card moves, texels of the opaque
+/// panels `texel` bytes each.
 pub(super) fn fill_layer(
     list: &ID3D12GraphicsCommandList,
     layer: &Layer,
     slot: &Slot,
-    texel: u64,
+    (output, texel): (Output, u64),
 ) -> u64 {
     let drawable = transition(
         &layer.texture,
@@ -318,12 +377,18 @@ pub(super) fn fill_layer(
     } else {
         unsafe { list.ClearRenderTargetView(layer.view(), &clear, None) };
     }
+    if let Some(blender) = slot.blender.as_ref() {
+        for sheet in slot.sheets.iter().filter(|sheet| sheet.views.is_some()) {
+            blender.lay(list, sheet, layer.view(), output, false);
+        }
+    }
     unsafe { list.ResourceBarrier(&[copied_into]) };
-    let mut bytes = 0;
-    for sheet in &slot.sheets {
+    for sheet in slot.sheets.iter().filter(|sheet| sheet.views.is_none()) {
         copy_out(list, sheet, &layer.texture);
-        bytes += u64::from(sheet.size.0) * u64::from(sheet.size.1) * texel;
     }
     unsafe { list.ResourceBarrier(&[readable]) };
-    bytes
+    slot.sheets
+        .iter()
+        .map(|sheet| sheet_bytes(sheet, texel))
+        .sum()
 }

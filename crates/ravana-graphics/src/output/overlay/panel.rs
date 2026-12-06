@@ -58,8 +58,6 @@ pub(super) const STRIP: [Colour; 3] = [GOLD, EMBER, MAROON];
 /// The sizes letters are drawn at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Size {
-    /// The counter's.
-    Large,
     /// The rows'.
     Plain,
     /// The machine's lines, a row that matters less, and the names in bars.
@@ -91,15 +89,6 @@ pub(super) fn value(main: &str, colour: Colour, rest: &str) -> Vec<Span> {
         spans.push(span(rest, DIM));
     }
     spans
-}
-
-/// How much room a panel leaves inside its edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Padding {
-    /// Room all round, for the panels of many lines.
-    Roomy,
-    /// Thin above and below, for the counter's one line.
-    Slim,
 }
 
 /// A part of a stacked bar.
@@ -145,39 +134,23 @@ pub(super) enum Line {
     Bar(Vec<Part>),
 }
 
-/// A panel: its lines top down, at least `columns` letters of `size` wide,
-/// with `padding` inside its edge.
+/// A panel: its lines top down, at least `columns` letters of `size` wide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Panel {
     /// Its least width, in letters.
     pub columns: u16,
     /// The size its width is counted in.
     pub size: Size,
-    /// The room inside its edge.
-    pub padding: Padding,
     /// Its lines, top down.
     pub lines: Vec<Line>,
 }
 
 impl Panel {
-    /// An empty panel at least `columns` letters of `size` wide, with room
-    /// all round.
+    /// An empty panel at least `columns` letters of `size` wide.
     pub(super) const fn new(columns: u16, size: Size) -> Self {
         Self {
             columns,
             size,
-            padding: Padding::Roomy,
-            lines: Vec::new(),
-        }
-    }
-
-    /// An empty panel at least `columns` letters of `size` wide, thin above
-    /// and below.
-    pub(super) const fn slim(columns: u16, size: Size) -> Self {
-        Self {
-            columns,
-            size,
-            padding: Padding::Slim,
             lines: Vec::new(),
         }
     }
@@ -199,14 +172,9 @@ impl Panel {
 
     /// Adds a line of `text` in `colour` from the left, at `size`.
     pub(super) fn note(&mut self, size: Size, text: &str, colour: Colour) {
-        self.line(size, vec![span(text, colour)]);
-    }
-
-    /// Adds a line of `spans` from the left, at `size`.
-    pub(super) fn line(&mut self, size: Size, spans: Vec<Span>) {
         self.lines.push(Line::Text {
             size,
-            left: spans,
+            left: vec![span(text, colour)],
             right: Vec::new(),
         });
     }

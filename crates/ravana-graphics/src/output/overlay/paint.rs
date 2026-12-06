@@ -10,14 +10,12 @@
 use ravana_sys::font::Letters;
 
 use super::panel::{
-    Colour, EDGE, GOLD, GROUND, LABEL, Line, Padding, Panel, Part, STRIP, Size, Span, TRACK, VALUE,
+    Colour, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, Size, Span, TRACK, VALUE,
 };
 
 /// The letters a panel is drawn with, at each size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Type {
-    /// The counter's.
-    pub large: Letters,
     /// The rows'.
     pub plain: Letters,
     /// The small lines' and the bars' names.
@@ -28,7 +26,6 @@ impl Type {
     /// The letters of `size`.
     const fn at(&self, size: Size) -> &Letters {
         match size {
-            Size::Large => &self.large,
             Size::Plain => &self.plain,
             Size::Small => &self.small,
         }
@@ -47,12 +44,10 @@ const LIGHT: u32 = 150;
 /// A panel's spacing, from its letters' cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Look {
-    /// The large, plain and small letters' cells, width and height.
-    cells: [(u32, u32); 3],
+    /// The plain and small letters' cells, width and height.
+    cells: [(u32, u32); 2],
     /// Between the panel's edges and what it holds.
     margin: u32,
-    /// Round the line of a slim panel: a quarter of its letters' height.
-    slim: u32,
     /// Below each line.
     gap: u32,
     /// The height of the strip along the top.
@@ -68,9 +63,8 @@ impl Look {
     pub(super) fn of(letters: &Type) -> Self {
         let height = letters.plain.cell.1;
         Self {
-            cells: [letters.large.cell, letters.plain.cell, letters.small.cell],
+            cells: [letters.plain.cell, letters.small.cell],
             margin: (height * 9 / 10).max(3),
-            slim: (letters.large.cell.1 / 4).max(2),
             gap: (height / 6).max(1),
             edge: (height / 6).max(2),
             strip: height.max(4),
@@ -81,9 +75,8 @@ impl Look {
     /// The cell of the letters of `size`.
     const fn cell(&self, size: Size) -> (u32, u32) {
         match size {
-            Size::Large => self.cells[0],
-            Size::Plain => self.cells[1],
-            Size::Small => self.cells[2],
+            Size::Plain => self.cells[0],
+            Size::Small => self.cells[1],
         }
     }
 
@@ -113,16 +106,6 @@ impl Look {
         }
     }
 
-    /// The room inside `panel`'s edge: at its sides, above its first line
-    /// under the strip along its top, and below its last line's gap.
-    fn padding(&self, panel: &Panel) -> (u32, u32, u32) {
-        let room = match panel.padding {
-            Padding::Roomy => self.margin,
-            Padding::Slim => self.slim,
-        };
-        (room, room, room.saturating_sub(self.gap))
-    }
-
     /// The width and height of `panel`, in pixels.
     pub(super) fn size(&self, panel: &Panel) -> (u32, u32) {
         let least = u32::from(panel.columns) * self.cell(panel.size).0;
@@ -132,8 +115,11 @@ impl Look {
             .map(|line| self.needs(line))
             .fold(least, u32::max);
         let lines: u32 = panel.lines.iter().map(|line| self.height(line)).sum();
-        let (sides, above, below) = self.padding(panel);
-        (2 * sides + inner, self.edge + above + lines + below)
+        let below = self.margin.saturating_sub(self.gap);
+        (
+            2 * self.margin + inner,
+            self.edge + self.margin + lines + below,
+        )
     }
 }
 
@@ -150,8 +136,12 @@ pub(super) struct Picture {
     pub width: u32,
     /// Its height in pixels.
     pub height: u32,
-    /// Its pixels, row after row.
+    /// Its pixels, row after row; a covered picture's colours are
+    /// premultiplied by their covers.
     pub pixels: Vec<Colour>,
+    /// Each pixel's cover, row after row, for a covered picture; empty for
+    /// an opaque one.
+    pub alpha: Vec<u8>,
 }
 
 impl Picture {
@@ -161,6 +151,7 @@ impl Picture {
         self.height = size.1;
         self.pixels.clear();
         self.pixels.resize(area(size), GROUND);
+        self.alpha.clear();
     }
 
     /// Fills the box from `left`, `top` to before `right`, `bottom` with
@@ -249,9 +240,8 @@ fn lightness(colour: Colour) -> u32 {
 /// Draws `panel` with `letters` spaced as `look` says into `picture`.
 pub(super) fn paint(panel: &Panel, letters: &Type, look: &Look, picture: &mut Picture) {
     picture.reset(look.size(panel));
-    let (room, above, _) = look.padding(panel);
-    let sides = (room, picture.width.saturating_sub(room));
-    let mut top = look.edge + above;
+    let sides = (look.margin, picture.width.saturating_sub(look.margin));
+    let mut top = look.edge + look.margin;
     for line in &panel.lines {
         match line {
             Line::Text { size, left, right } => {
@@ -503,10 +493,9 @@ mod tests {
         }
     }
 
-    /// Blocks of 12 by 24, 10 by 20 and 8 by 16.
+    /// Blocks of 10 by 20 and 8 by 16.
     fn letters() -> Type {
         Type {
-            large: blocks((12, 24)),
             plain: blocks((10, 20)),
             small: blocks((8, 16)),
         }
@@ -534,8 +523,7 @@ mod tests {
     /// edge, which goes round the rest; a label lands at the left in its
     /// colour and a value ends at the right margin, its units after it; a
     /// section's title is gold with a rule running on from it; a line longer
-    /// than the least width widens the panel; a slim panel has a quarter of
-    /// its letters' height all round.
+    /// than the least width widens the panel.
     #[test]
     fn lays_out_rows_titles_and_the_frame() {
         let type_ = letters();
@@ -578,17 +566,6 @@ mod tests {
         let mut wide = Panel::new(2, Size::Plain);
         wide.row("label", vec![span("1234567890", GOLD)]);
         assert_eq!(look.size(&wide).0, 2 * margin + 160);
-        let mut slim = Panel::slim(5, Size::Large);
-        slim.note(Size::Large, "ab", GOLD);
-        let room = 24 / 4;
-        assert_eq!(
-            look.size(&slim),
-            (2 * room + 5 * 12, edge + room + (24 + gap) + (room - gap))
-        );
-        let mut picture = Picture::default();
-        paint(&slim, &type_, &look, &mut picture);
-        assert_eq!(at(&picture, room, edge + room), GOLD, "the slim line");
-        assert_eq!(at(&picture, room - 1, edge + room), GROUND);
     }
 
     /// A history strip fills its values across the panel against the

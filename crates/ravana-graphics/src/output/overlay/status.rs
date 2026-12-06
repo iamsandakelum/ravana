@@ -1,7 +1,8 @@
 //! What the panels show, in the look the panel module describes. The
-//! counter: one slim line, "30 FPS", the frame rate the game draws in gold,
-//! and only while frame generation makes frames ", 61 FG (X2)", the rate it
-//! shows in sapphire and the frames it shows for each drawn as set. The
+//! counter: one line for the pill, "30 FPS", the frame rate the game draws
+//! in gold, and only while frame generation makes frames ", 61 FG (x2)",
+//! the rate it shows in sapphire and the frames it shows for each drawn as
+//! set, with the colour of the dot before it. The
 //! full panel: a row for each fact, its title in full at the left and one
 //! value at the right, in sections under gold titles: the frames; the
 //! console and the game's build; how the picture is made; the card's work;
@@ -22,9 +23,6 @@ use super::panel::{
     VALUE, span, value,
 };
 use super::sheets::Output;
-
-/// The counter's least width, in its letters: room for "999 FPS".
-pub(super) const COUNTER: u16 = 7;
 
 /// The full panel's least width, in the rows' letters: about half as wide
 /// as it is tall.
@@ -234,42 +232,55 @@ fn of_gb(used: u64, of: u64, colour: Colour) -> Vec<Span> {
 }
 
 /// The frames frame generation shows for each the game draws as `setting`
-/// sets it, as the counter gives it: "(X2)" to "(X6)", or "(AUTO)" where
+/// sets it, as the counter gives it: "(x2)" to "(x6)", or "(auto)" where
 /// DLSS chooses.
 fn frames_set(setting: FrameGeneration) -> String {
     if setting.dynamic() {
-        String::from("(AUTO)")
+        String::from("(auto)")
     } else {
-        format!("(X{})", setting.count())
+        format!("(x{})", setting.count())
     }
 }
 
-/// The counter: one line, the frame rate the game draws rounded and in
-/// gold, "30 FPS", and while `generated` gives the frames frame generation
-/// showed for each the game drew, ", 61 FG (X2)", the rate it shows in
-/// sapphire and the frames for each drawn as `setting` sets them; a dash
-/// before any frame.
+/// The counter's line: its pieces in their colours, and the colour of the
+/// dot before them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Counter {
+    /// The pieces, left to right.
+    pub pieces: Vec<Span>,
+    /// The dot's colour, by the frame rate; none before a frame.
+    pub dot: Option<Colour>,
+}
+
+/// The counter: the frame rate the game draws rounded and in gold,
+/// "30 FPS", and while `generated` gives the frames frame generation showed
+/// for each the game drew, ", 61 FG (x2)", the rate it shows in sapphire
+/// and the frames for each drawn as `setting` sets them; the dot by the
+/// frame rate; a dash and no dot before any frame.
 pub(super) fn counter(
     summary: &Summary,
     generated: Option<f64>,
     setting: FrameGeneration,
-) -> Panel {
-    let mut panel = Panel::slim(COUNTER, Size::Large);
+) -> Counter {
     let Some((rate, _)) = summary.rate else {
-        panel.line(Size::Large, vec![span("-", GOLD), span(" FPS", LABEL)]);
-        return panel;
+        return Counter {
+            pieces: vec![span("-", GOLD), span(" FPS", LABEL)],
+            dot: None,
+        };
     };
-    let mut spans = vec![span(&format!("{rate:.0}"), GOLD), span(" FPS", LABEL)];
+    let mut pieces = vec![span(&format!("{rate:.0}"), GOLD), span(" FPS", LABEL)];
     if let Some(per_frame) = generated {
-        spans.extend([
+        pieces.extend([
             span(", ", LABEL),
             span(&format!("{:.0}", rate * per_frame), SAPPHIRE),
             span(" FG ", LABEL),
             span(&frames_set(setting), DIM),
         ]);
     }
-    panel.line(Size::Large, spans);
-    panel
+    Counter {
+        pieces,
+        dot: Some(super::pill::dot_for(rate)),
+    }
 }
 
 /// Adds the frames: the rate in gold, the mean frame time and the
@@ -656,14 +667,14 @@ mod tests {
     use ravana_sys::memory::MemoryStatus;
 
     use super::{
-        COUNTER, FULL, History, Sources, counter, drawn, full, generation, memory_line, thousands,
+        Counter, FULL, History, Sources, counter, drawn, full, generation, memory_line, thousands,
         upscaler,
     };
     use crate::output::overlay::figures::{Figures, Machine, Pool, Preparing};
     use crate::output::overlay::frames::Summary;
     use crate::output::overlay::panel::{
-        CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Padding, Panel, SAND, SAPPHIRE, STRIP,
-        Size, Span, VALUE,
+        CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Panel, SAND, SAPPHIRE, STRIP, Size, Span,
+        VALUE,
     };
     use crate::output::overlay::sheets::Output;
     use crate::video::VideoMemory;
@@ -732,38 +743,25 @@ mod tests {
         assert_eq!(thousands(12), "12");
     }
 
-    /// The counter is one slim line in large capitals: the rate rounded in
-    /// gold and "FPS", and while frame generation makes frames, after a
-    /// comma, the rate it shows rounded in sapphire, "FG" and the frames it
-    /// shows for each drawn as set, or AUTO where DLSS chooses; a dash
-    /// before any frame.
+    /// The counter is one line: the rate rounded in gold and "FPS", and
+    /// while frame generation makes frames, after a comma, the rate it shows
+    /// rounded in sapphire, "FG" and the frames it shows for each drawn as
+    /// set, or auto where DLSS chooses; the dot gold at 30; a dash and no
+    /// dot before any frame.
     #[test]
     fn counts_frames() {
+        let line = |counter: &Counter| joined(&counter.pieces);
         let plain = counter(&summary(), None, FrameGeneration::Off);
-        assert_eq!(
-            (plain.columns, plain.size, plain.padding),
-            (COUNTER, Size::Large, Padding::Slim)
-        );
-        assert_eq!(texts(&plain), [(Size::Large, String::from("32 FPS|"))]);
+        assert_eq!(line(&plain), "32 FPS");
+        assert_eq!(plain.dot, Some(GOLD));
         let generated = counter(&summary(), Some(1.93), FrameGeneration::Dlss2x);
-        assert_eq!(
-            texts(&generated),
-            [(Size::Large, String::from("32 FPS, 61 FG (X2)|"))]
-        );
-        let Line::Text { left, .. } = &generated.lines[0] else {
-            panic!("a line of text");
-        };
-        let tones: Vec<Colour> = left.iter().map(|span| span.colour).collect();
+        assert_eq!(line(&generated), "32 FPS, 61 FG (x2)");
+        let tones: Vec<Colour> = generated.pieces.iter().map(|span| span.colour).collect();
         assert_eq!(tones, [GOLD, LABEL, LABEL, SAPPHIRE, LABEL, DIM]);
         let chosen = counter(&summary(), Some(3.0), FrameGeneration::DlssDynamic);
-        assert_eq!(
-            texts(&chosen),
-            [(Size::Large, String::from("32 FPS, 95 FG (AUTO)|"))]
-        );
-        assert_eq!(
-            texts(&counter(&Summary::default(), None, FrameGeneration::Off)),
-            [(Size::Large, String::from("- FPS|"))]
-        );
+        assert_eq!(line(&chosen), "32 FPS, 95 FG (auto)");
+        let none = counter(&Summary::default(), None, FrameGeneration::Off);
+        assert_eq!((line(&none), none.dot), (String::from("- FPS"), None));
     }
 
     /// The figures of a busy card over its budget, the memory and page file
@@ -853,10 +851,7 @@ mod tests {
     #[test]
     fn lays_out_the_full_panel() {
         let panel = panel();
-        assert_eq!(
-            (panel.columns, panel.size, panel.padding),
-            (FULL, Size::Plain, Padding::Roomy)
-        );
+        assert_eq!((panel.columns, panel.size), (FULL, Size::Plain));
         let rows: Vec<String> = texts(&panel)
             .into_iter()
             .filter(|(size, _)| *size == Size::Plain)
@@ -1055,7 +1050,8 @@ mod tests {
         let counted = counter(&summary(), Some(2.0), FrameGeneration::Dlss2x);
         let drawn: Vec<Colour> = colours(&panel())
             .into_iter()
-            .chain(colours(&counted))
+            .chain(counted.pieces.iter().map(|piece| piece.colour))
+            .chain(counted.dot)
             .chain(STRIP)
             .collect();
         for colour in drawn {

@@ -5,23 +5,27 @@
 //! panel's figures once a second, redraws the counter at each wake and the
 //! full panel alone at every other, the counter in the corner and the full
 //! panel under it when both show, into the handoff's place once the card is
-//! past it, and once a second tells what the panels cost the presenter.
+//! past it, and once a second tells what the panels cost the presenter. The
+//! counter is a pill drawn again only when its text changes, laid over the
+//! picture with a program made here once for the output's format.
 
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use ravana_sys::font::Weight;
 
+use super::blend::Blender;
 use super::figures::{self, Card, Figures};
 use super::frames::Frames;
 use super::handoff::{Writer, handoff};
 use super::paint::{Look, Picture, Type, paint};
 use super::panel::Panel;
+use super::pill;
 use super::ring::Reading;
 use super::sheets::{self, Output, Placed, Slot};
-use super::status::{History, Sources};
+use super::status::{Counter, History, Sources};
 use super::{
     BYTES, COUNTER, LAYER_WANTED, LONGEST, NANOS, OUTPUT, PRESENTS, RING, SHOWING, SPENT, STATUS,
     UPLOADS, status,
@@ -143,6 +147,12 @@ struct Worker {
     letters: Option<(u32, Type)>,
     /// The pictures drawn into: the counter's and the full panel's.
     pictures: [Picture; 2],
+    /// The counter's line the counter's picture holds, and the height of
+    /// the letters it was drawn at.
+    counted: Option<(Counter, u32)>,
+    /// The program covered panels are laid with, for the output's format,
+    /// or that it could not be made for it.
+    blender: Option<Result<Arc<Blender>, u32>>,
     /// Drawings so far.
     number: u64,
     /// When the cost was last told.
@@ -163,6 +173,8 @@ impl Worker {
             drawn: None,
             letters: None,
             pictures: [Picture::default(), Picture::default()],
+            counted: None,
+            blender: None,
             number: 0,
             told: None,
         }
@@ -226,9 +238,14 @@ impl Worker {
         }
     }
 
-    /// The panels of `showing` for `output` on `host`: the counter and the
-    /// full panel, either absent.
-    fn panels(&mut self, host: &Host, showing: u32, output: Output) -> [Option<Panel>; 2] {
+    /// The panels of `showing` for `output` on `host`: the counter's line
+    /// and the full panel, either absent.
+    fn panels(
+        &mut self,
+        host: &Host,
+        showing: u32,
+        output: Output,
+    ) -> (Option<Counter>, Option<Panel>) {
         let summary = self.frames.summary();
         let generated = crate::upscale::generation::shown_per_frame();
         let counter = (showing & COUNTER != 0).then(|| {
@@ -246,7 +263,51 @@ impl Worker {
                 output: Some(output),
             })
         });
-        [counter, full]
+        (counter, full)
+    }
+
+    /// The counter's pill for `counter` with the rows' letters `height`
+    /// high, drawn again only when its line or its height changed: its
+    /// width and height; none when Windows draws no text.
+    fn pill(&mut self, counter: &Counter, height: u32) -> Option<(u32, u32)> {
+        let kept = self
+            .counted
+            .as_ref()
+            .is_some_and(|(line, at)| line == counter && *at == height);
+        if !kept {
+            let picture = &mut self.pictures[0];
+            if !pill::paint(&counter.pieces, counter.dot, pill_height(height), picture) {
+                self.counted = None;
+                return None;
+            }
+            self.counted = Some((counter.clone(), height));
+        }
+        Some((self.pictures[0].width, self.pictures[0].height))
+    }
+
+    /// The program covered panels are laid with on `host` for `output`,
+    /// made the first time and again for another format; none when it
+    /// cannot be made, said once a format.
+    fn blender(&mut self, host: &Host, output: Output) -> Option<Arc<Blender>> {
+        let made = match &self.blender {
+            Some(Ok(blender)) if blender.format() == output.format => {
+                return Some(Arc::clone(blender));
+            }
+            Some(Err(format)) if *format == output.format => return None,
+            _ => Blender::new(host.device(), output.format),
+        };
+        match made {
+            Ok(blender) => {
+                let blender = Arc::new(blender);
+                self.blender = Some(Ok(Arc::clone(&blender)));
+                Some(blender)
+            }
+            Err(error) => {
+                tracing::warn!(target: "host", %error, format = output.format, "the counter's program was not made; the counter does not show");
+                self.blender = Some(Err(output.format));
+                None
+            }
+        }
     }
 
     /// Draws the panels of `showing` for `output` on `host` at `now`, the
@@ -254,37 +315,43 @@ impl Worker {
     /// when they do not fit, and hands them over once the card is past the
     /// place they go into.
     fn draw(&mut self, host: &Host, showing: u32, output: Output, now: Instant) {
-        let panels = self.panels(host, showing, output);
+        let (counter, full) = self.panels(host, showing, output);
+        let blender = counter.as_ref().and_then(|_| self.blender(host, output));
+        let counter = counter.filter(|_| blender.is_some());
         let at = inset(output.height);
         let room = (
             output.width.saturating_sub(2 * at),
             output.height.saturating_sub(2 * at),
         );
         let mut height = letter_height(output.height);
-        loop {
+        let sizes = loop {
             let Some(letters) = letters_for(&mut self.letters, height) else {
                 return;
             };
             let look = Look::of(letters);
-            let sizes = panels
-                .each_ref()
-                .map(|panel| panel.as_ref().map(|panel| look.size(panel)));
+            let full_size = full.as_ref().map(|panel| look.size(panel));
+            let counter_size = match &counter {
+                Some(counter) => {
+                    let Some(size) = self.pill(counter, height) else {
+                        return;
+                    };
+                    Some(size)
+                }
+                None => None,
+            };
+            let sizes = [counter_size, full_size];
             let (_, (width, tall)) = stack(sizes, at);
             if (width <= room.0 && tall <= room.1) || height <= LEAST_HEIGHT {
-                break;
+                break sizes;
             }
             height = fitted(height, (width, tall), room);
-        }
-        let Some(letters) = letters_for(&mut self.letters, height) else {
-            return;
         };
-        let look = Look::of(letters);
-        let mut sizes = [None; 2];
-        for ((panel, picture), size) in panels.iter().zip(&mut self.pictures).zip(&mut sizes) {
-            if let Some(panel) = panel {
-                paint(panel, letters, &look, picture);
-                *size = Some((picture.width, picture.height));
-            }
+        if let Some(panel) = &full {
+            let Some(letters) = letters_for(&mut self.letters, height) else {
+                return;
+            };
+            let look = Look::of(letters);
+            paint(panel, letters, &look, &mut self.pictures[1]);
         }
         let (corners, (width, tall)) = stack(sizes, at);
         if width + 2 * at > output.width || tall + 2 * at > output.height {
@@ -320,11 +387,17 @@ impl Worker {
                 })
             })
             .collect();
-        if sheets::fill(slot, host, output, &placed, self.number) {
+        if sheets::fill(slot, host, output, &placed, (self.number, blender.as_ref())) {
             self.writer.publish();
             self.drawn = Some((now, showing, output));
         }
     }
+}
+
+/// The friendly letters' cell height of the counter's pill for rows'
+/// letters `height` pixels high: a third larger.
+const fn pill_height(height: u32) -> u32 {
+    height * 4 / 3
 }
 
 /// A width and height, or a place's left and top, in pixels.
@@ -359,24 +432,16 @@ fn fitted(height: u32, size: (u32, u32), room: (u32, u32)) -> u32 {
 }
 
 /// The letters kept in `kept` for rows' letters a cell `height` pixels
-/// high, in the heavier cut: the rows', the counter's a third larger and
-/// the small lines' a fifth smaller, drawn the first time and again when
-/// the height changes; none when Windows draws none.
+/// high, in the heavier cut: the rows' and the small lines' a fifth
+/// smaller, drawn the first time and again when the height changes; none
+/// when Windows draws none.
 fn letters_for(kept: &mut Option<(u32, Type)>, height: u32) -> Option<&Type> {
     if kept.as_ref().is_none_or(|(drawn, _)| *drawn != height) {
         let draw = |height: u32| ravana_sys::font::monospace(height, Weight::Heavy);
         let plain = draw(height)?;
-        let large = draw(height * 4 / 3)?;
         let small = draw((height * 4 / 5).max(LEAST_HEIGHT))?;
         tracing::info!(target: "host", face = %plain.face, height, "the panels' letters are drawn");
-        *kept = Some((
-            height,
-            Type {
-                large,
-                plain,
-                small,
-            },
-        ));
+        *kept = Some((height, Type { plain, small }));
     }
     kept.as_ref().map(|(_, letters)| letters)
 }

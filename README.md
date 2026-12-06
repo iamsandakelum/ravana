@@ -1048,7 +1048,7 @@ together: the counter in the top left corner and the full panel under it.
 
 | Key | What it does |
 |---|---|
-| <kbd>F1</kbd> | Shows or hides the counter, one slim line: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn |
+| <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
 | <kbd>F3</kbd> | Extended figures for finding what holds a frame up (coming) |
 | <kbd>F4</kbd> | The settings menu (coming) |
@@ -1069,8 +1069,8 @@ and sapphire on a warm near-black: gold for the frame rate and the titles,
 ember near a limit and crimson past it. The card's busy time counts its 3D
 engine alone, as Ravana keeps the card's clocks up with work on a compute
 engine of its own. The panels are drawn on a thread of their own at the lowest
-priority and copied over the picture from the card, so showing one costs the
-game no frames.
+priority and copied over the picture from the card, the counter's pill laid
+over it by the card's blender, so showing one costs the game no frames.
 
 #### Changing keys
 
