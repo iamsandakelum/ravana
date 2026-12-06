@@ -818,7 +818,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_HDR_INFO` | `1`, or `<darkest>,<brightest>,<brightest full screen>` in nits | the game's own range | The display range the game is given when it asks for HDR; `1` gives 0.01, 1000 and 1000. Frames are still presented in SDR |
 | `RAVANA_HDR_ENABLED` | `1` | off | Tells the game its HDR request succeeded, though frames stay SDR. For tests |
 | `RAVANA_KEEP_AWAKE` | `0` | on | `0` lets Windows sleep the PC and the display while the game runs. They stay awake by default, as a controller alone does not reset Windows' idle timer |
-| `RAVANA_OVERLAY` | `0` | on | `0` turns Ravana's in-game panels off: <kbd>F1</kbd> to <kbd>F3</kbd> then show nothing. Hidden, the panels cost the game nothing either way |
+| `RAVANA_OVERLAY` | `0` | on | `0` turns Ravana's in-game panels and menu off: <kbd>F1</kbd> to <kbd>F4</kbd> then show nothing. Hidden, the panels cost the game nothing either way |
 | `RAVANA_OVERLAY_SIZE` | `small`, `medium`, `large` | `[overlay] size`, else `medium` | How large the in-game panels' text is: `medium` is the size of text at the display's own scale in Windows (about 3.5 mm a line on a 16-inch 2560x1600 laptop at 150 to 175 per cent), `small` a little smaller and `large` a little larger. The panels shrink together to fit the screen, never below ten points |
 
 **Frames and pacing**
@@ -1197,7 +1197,7 @@ included.
 | Menus and the first screens | Keys (<kbd>Enter</kbd> accepts, <kbd>Esc</kbd> goes back, the arrows move), a left click to accept, a right click to go back, the wheel to scroll | A pointer that hovers over items: the game's menus read none, so the full map's own pointer comes first |
 | Playing | | Trying every key below in play, once the story runs at a playable frame rate: each is already placed on the game's own pad layout and tested against it. The mouse turning the camera one-to-one (until then it turns it through the right stick) |
 | Prompts | Every hint drawn as *your* key in the game's own icon style while you use the keyboard and mouse, and the game's controller buttons while you use a controller, switching on screen the moment you pick up the other: the letter or word on the cap, the signs a keyboard prints (↵ Enter, ⇧ Shift, ⟵ Backspace, ↹ Tab, ⇪ Caps Lock, the arrows), the mouse with its button or wheel filled. Checked in menus and the first screens | Checking the prompts in play, once the story runs at a playable frame rate |
-| Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F4</kbd> menu, which is planned; one in the game's own settings menu is being looked into |
+| Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F4</kbd> menu; one in the game's own settings menu is being looked into |
 
 Keys count only while the game's window is in front, and Ravana never keeps
 or logs what you type anywhere else.
@@ -1266,7 +1266,7 @@ full panel.
 | <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
 | <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame's preparing goes, as a bar of its parts and a row for each, the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
-| <kbd>F4</kbd> | The settings menu (coming) |
+| <kbd>F4</kbd> | Opens or closes the settings menu in the middle of the picture; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
 
 The full panel stands in the top left corner, about half as wide as it is
 tall, a row for each fact with its title in full at the left and its value at
@@ -1400,18 +1400,44 @@ a check is deleted, never used.
 > Generated frames from DLSS or FSR frame generation never count toward
 > Ravana's 30 fps goal; the goal is 30 real frames.
 
-## The in-game menu (planned)
+## The in-game menu
 
 | Key | Opens |
 |---|---|
-| <kbd>F1</kbd> to <kbd>F3</kbd> | The counter, the full panel and the extended figures, which work today (see [Ravana's own keys](#ravanas-own-keys)) |
-| <kbd>F4</kbd> | The settings menu: display, graphics, ray tracing, performance, controls, audio, saves |
+| <kbd>F1</kbd> to <kbd>F3</kbd> | The counter, the full panel and the extended figures (see [Ravana's own keys](#ravanas-own-keys)) |
+| <kbd>F4</kbd> | The settings menu; on a controller, both sticks pressed together |
 
-The menu will work with mouse, keyboard or controller, with search, a one-line
-description on every item, and changes that apply as you make them; the few
-that need a restart will offer a single button. Its **Saves** page will list
-the game's saves with their dates and let you back up, restore, import, export,
-or start the game straight into a save.
+The menu is a warm translucent sheet in the middle of the picture: its pages
+down the left, the rows of the page chosen beside them, each a setting with
+its value and a badge saying when a change takes hold (**LIVE** at once,
+**AT RESET** at the game's next frame reset, **NEXT START**, **FIXED** when a
+switch sets it, **NOT YET** when this build cannot honour it yet), and at the
+foot what the chosen row does. **Display**, **Graphics**, **Lighting** and
+**Performance** hold the settings the launch screen offers, read the same way
+for your PC; a change is saved to `ravana.toml` at once and takes hold at the
+next start; the dark areas' light says when it takes hold only with ray tracing
+off. **Game** holds the game's own settings under a gold heading for each
+group, as the launch screen's game settings page groups them, the console's
+value marked; a change is saved to `[game]` at once and takes hold at the next
+start. With `RAVANA_LIVE_SETTINGS=1` the game takes them while you play: a row
+reads **LIVE** where the game reads the setting at once and **AT RESET** where
+it rebuilds its renderer for it at the frame reset it then asks for, and the
+line the change leaves says which took place.
+**Stats** shows or hides the three panels and sets their size, at once and
+saved too; **About** tells Ravana's version, the console, the game's build, the
+card, the processor and the memory. The menu is sized from the display's scale,
+as the panels are.
+
+| | Keyboard | Mouse | Controller |
+|---|---|---|---|
+| Choose a row | <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Page Up</kbd> <kbd>Page Down</kbd>, <kbd>Home</kbd> <kbd>End</kbd> | Click it; the wheel scrolls | D-pad or left stick |
+| Change its value | <kbd>←</kbd> <kbd>→</kbd> or <kbd>Enter</kbd> | Click the arrows by the value | D-pad or left stick left and right, or A |
+| Turn the page | <kbd>Tab</kbd>, with <kbd>Shift</kbd> back | Click the page | LB and RB |
+| Search every page | Type; <kbd>Backspace</kbd> takes a letter off | | |
+| Close | <kbd>Esc</kbd> (first leaves a search) or <kbd>F4</kbd> | | B, Menu, or both sticks |
+
+Its **Saves** page will list the game's saves with their dates and let you back
+up, restore, import, export, or start the game straight into a save.
 
 ## Your files and privacy
 
@@ -1600,7 +1626,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
 - [ ] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>): built, being checked in play
-- [ ] The in-game menu (<kbd>F4</kbd>)
+- [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, the game's own (taking hold while you play with `RAVANA_LIVE_SETTINGS=1`), Stats and About; checking in play next
 
 ## Measured on the reference laptop
 

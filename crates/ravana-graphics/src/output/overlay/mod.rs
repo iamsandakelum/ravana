@@ -5,11 +5,14 @@
 //! memory, the PC and their history; F3 the extended figures, where a
 //! frame's time goes. All may show at once, the counter in the corner, the
 //! full panel under it and the extended figures beside the full panel, or
-//! under the counter without it. Their letters are as large as text at the
-//! display's own scale, thirteen points at the medium size, a little
-//! smaller or larger as `[overlay] size` in the settings file or
-//! `RAVANA_OVERLAY_SIZE` says, and every line's letters are as large as a
-//! row's. `RAVANA_OVERLAY=0` turns the panels off.
+//! under the counter without it. F4, or a pad's two sticks pressed
+//! together, opens the settings menu in the middle of the picture, over
+//! the panels; while it is open the game gets no input. Their letters are
+//! as large as text at the display's own scale, thirteen points at the
+//! medium size, a little smaller or larger as `[overlay] size` in the
+//! settings file or `RAVANA_OVERLAY_SIZE` says, and every line's letters
+//! are as large as a row's. `RAVANA_OVERLAY=0` turns the panels and the
+//! menu off.
 //!
 //! The panels must never cost the game a frame. These rules keep it so,
 //! and every change here keeps to them:
@@ -33,11 +36,16 @@
 //!    buffers kept from one drawing to the next, and hands the newest over
 //!    with one atomic swap, through the handoff module. It shares no lock
 //!    with the presenter and takes none a busy thread takes: a lock held by
-//!    a thread of the lowest priority could hold that thread up.
+//!    a thread of the lowest priority could hold that thread up. The
+//!    menu's presses come from the input's own thread through a ring with
+//!    one atomic step to claim a slot and one to fill it, each waking the
+//!    overlay's thread, which draws the menu again only when it changed;
+//!    closed, the menu makes no press and the thread does not look.
 //! 3. The presenter records one copy of each opaque panel into the back
-//!    buffer, and one draw of the counter's pill laid over it by the card's
-//!    blender, from the card's memory, where a panel is uploaded once each
-//!    time it changes; the pill's program is made on the overlay's thread.
+//!    buffer, and one draw of each covered one, the counter's pill and the
+//!    menu, laid over it by the card's blender, from the card's memory,
+//!    where a panel is uploaded once each time it changes; the program is
+//!    made on the overlay's thread.
 //!    It never waits for a drawing and keeps showing the last one while no
 //!    newer one is ready. With no panel showing, a present reads one atomic
 //!    flag and does nothing more.
@@ -58,6 +66,7 @@ mod extended;
 mod figures;
 mod frames;
 mod handoff;
+pub mod menu;
 mod paint;
 mod panel;
 mod pill;
@@ -113,6 +122,9 @@ const STATUS: u32 = 2;
 /// The bit of [`SHOWING`] for the extended figures.
 const EXTENDED: u32 = 4;
 
+/// The bit of [`SHOWING`] for the settings menu.
+const MENU: u32 = 8;
+
 /// The moment the presents' moments are counted from, set before the
 /// first panel shows.
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -163,8 +175,8 @@ pub enum Key {
 }
 
 /// Takes a press of one of Ravana's panel keys: F1 shows or hides the
-/// counter, F2 the full panel and F3 the extended figures, each on its
-/// own. Nothing while `RAVANA_OVERLAY=0`.
+/// counter, F2 the full panel, F3 the extended figures and F4 the settings
+/// menu, each on its own. Nothing while `RAVANA_OVERLAY=0`.
 pub fn pressed(key: Key) {
     if !OVERLAY.on() {
         return;
@@ -174,7 +186,7 @@ pub fn pressed(key: Key) {
         Key::Counter => (COUNTER, "F1: the counter"),
         Key::Status => (STATUS, "F2: the full panel"),
         Key::Extended => (EXTENDED, "F3: the extended figures"),
-        Key::Menu => return,
+        Key::Menu => (MENU, "F4: the settings menu"),
     };
     let before = SHOWING.fetch_xor(bit, Ordering::AcqRel);
     let now = if before & bit == 0 { "shown" } else { "hidden" };
@@ -218,6 +230,24 @@ fn dpi() -> u32 {
         0 => 96,
         window => ravana_sys::window::dpi(window),
     }
+}
+
+/// Whether the settings menu is open: while it is, the input sends it the
+/// keys, the mouse and the pads, and the game gets none of them.
+pub fn menu_open() -> bool {
+    SHOWING.load(Ordering::Relaxed) & MENU != 0
+}
+
+/// Takes a press for the settings menu, made by a pad when `by_pad`, from
+/// the input's thread: one atomic step to claim a slot of the presses'
+/// ring and one to fill it, and the overlay's thread woken. Nothing while
+/// the menu is closed.
+pub fn menu_press(press: menu::Press, by_pad: bool) {
+    if !menu_open() {
+        return;
+    }
+    menu::PRESSES.send(press, by_pad);
+    worker::wake();
 }
 
 /// Notes a present the title made at `now`, while a panel shows; with
