@@ -366,6 +366,23 @@ fn candidate_words(ahead: &Ahead<'_>) -> Vec<u32> {
     words
 }
 
+/// Whether slot `slot` of the title view heap `heap` shows a placed texture
+/// the registry serves, whose host texture a drain filled ahead of the
+/// lists, so no upload is asked for it.
+fn registry_serves(heap: &DescriptorHeap, slot: u32) -> bool {
+    let Some(handle) = heap.handle(slot) else {
+        return false;
+    };
+    match unsafe { view_at(handle) } {
+        Some(TitleView::Placed {
+            unordered: false,
+            resource,
+            view,
+        }) => crate::resource::events::placing::lookup(&resource, &view).is_some(),
+        _ => false,
+    }
+}
+
 /// The texture object slot `slot` of the title view heap `heap` shows
 /// through a shader view: a texture object, or the object standing for a
 /// texture placed in title memory; none for anything else.
@@ -436,7 +453,9 @@ pub unsafe fn bound_targets(state: &DrawState) -> (Vec<usize>, bool) {
 /// sources for the run, and made readable by the list, its texture asked
 /// to be uploaded from title memory in the list's own lead-in whatever the
 /// staging window has spent and whatever of it a read finds, and wanted in
-/// the shader-read states. The slots brought up; none for no view heap.
+/// the shader-read states; a texture the registry serves is held for the
+/// list as its drain filled it, with no upload asked. The slots brought
+/// up; none for no view heap.
 pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32]) -> usize {
     if view_heap == 0 {
         return 0;
@@ -450,7 +469,9 @@ pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32
         for &slot in slots {
             pc::remake_slot(host, &card, heap, slot, true);
             pc::readable(host, list, heap, slot, false);
-            if let Some(texture) = texture_in(heap, slot) {
+            if !registry_serves(heap, slot)
+                && let Some(texture) = texture_in(heap, slot)
+            {
                 unsafe { copies::ask_upload_now(list, texture) };
             }
         }

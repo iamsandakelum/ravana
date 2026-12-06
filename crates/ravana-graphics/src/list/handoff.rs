@@ -300,13 +300,14 @@ impl Run {
         }
         crate::memory::uploaded::send(host);
         crate::memory::feed::send(host);
-        crate::resource::events::placing::drain_in_shadow();
+        let drained = crate::resource::events::placing::drain(host);
         let LeadIns {
-            leads,
+            mut leads,
             mut lists,
-            cuts,
+            mut cuts,
             firsts,
         } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts));
+        put_ahead(drained, &mut leads, &mut lists, &mut cuts);
         if apart {
             costs::add(Cost::Preparing, started.elapsed(), 0);
             drop(awake);
@@ -1061,6 +1062,26 @@ fn stage_once(
         .sum();
     costs::add(Cost::Textures, staging.elapsed(), bytes);
     staged
+}
+
+/// Puts the registry's drain list `drained`, when there is one, ahead of
+/// every list of the submission, `lists` in the order they run, the places
+/// where its parts begin `cuts` moved behind it, and among its lead-ins
+/// `leads`, recycled once the submission has run.
+fn put_ahead(
+    drained: Option<HostList>,
+    leads: &mut Vec<HostList>,
+    lists: &mut Vec<Option<ID3D12CommandList>>,
+    cuts: &mut [usize],
+) {
+    let Some(drain) = drained else {
+        return;
+    };
+    lists.insert(0, drain.command_list());
+    for cut in cuts {
+        *cut += 1;
+    }
+    leads.insert(0, drain);
 }
 
 /// A list's place in its submission and an upload for it.

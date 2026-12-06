@@ -833,6 +833,10 @@ pub fn sweep(host: &Host) {
             tracing::debug!(target: "d3d12", grown, "copies made coarse without room grow, the card having room");
         }
     }
+    let let_go = super::events::placing::sweep();
+    if let_go > 0 {
+        tracing::debug!(target: "d3d12", let_go, "entries of the texture registry idle and shown by no slot let go");
+    }
     let grown = super::levels::grow_floored(host, super::levels::MOST_LOOKED);
     if grown > 0 {
         tracing::debug!(target: "d3d12", grown, "copies made coarse while their finer levels' memory was not there grow, the memory there now");
