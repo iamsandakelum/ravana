@@ -73,8 +73,6 @@ static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag
     ravana_core::switches::Rule::OnlyIfOne,
 );
 
-/// Whether the tests leave read waits to the lists whatever the switch
-/// says.
 /// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
 /// objects' uploads, the fed heap's copies, the texture registry's drain
 /// and the tokens' drain; the registry's drain list, when it copies
@@ -87,6 +85,8 @@ fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens:
 }
 
 #[cfg(test)]
+/// Whether the tests leave read waits to the lists whatever the switch
+/// says.
 pub(crate) static LATE_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether read waits are left to the lists: `RAVANA_LATE_READ_WAIT`, or
@@ -429,9 +429,11 @@ impl Run {
     /// flights that may write it have landed, those after them left in the
     /// air, spec 03 3.7 step 7, or, with `RAVANA_LATE_READ_WAIT`, nothing
     /// waited for here, each list waiting for its own reach just before its
-    /// steps. Whether it waited, as what landed meanwhile is title memory
-    /// written, the steps done on the card, and whether the waits were left
-    /// to the lists; nothing when not `flying`.
+    /// steps; with `RAVANA_CARD_STEP_EACH` too, the groups of steps that can
+    /// go done on the card and the lists waiting for the rest. Whether it
+    /// waited, as what landed meanwhile is title memory written, the steps
+    /// done on the card, and whether the waits were left to the lists;
+    /// nothing when not `flying`.
     fn clear_the_way(
         &mut self,
         host: &Host,
@@ -454,10 +456,14 @@ impl Run {
         if !super::flights::touches(&ranges) {
             return (crossed, None, false);
         }
-        if let Some(steps) = super::card_steps::take(host, &mut self.sides, &self.order, &reach) {
-            return (false, Some(steps), false);
+        let late = late_read_wait();
+        if let Some(steps) =
+            super::card_steps::take(host, &mut self.sides, &self.order, &reach, late)
+        {
+            let left = steps.left() > 0;
+            return (false, Some(steps), left);
         }
-        if late_read_wait() {
+        if late {
             return (crossed, None, true);
         }
         super::flights::count_read_waits(&reach);
