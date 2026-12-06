@@ -262,5 +262,32 @@ pub fn record(
     }
 }
 
+/// Records on `list`, of `host`'s device, a quiet pass of `clamp` over the
+/// table at card address `table`, writing its places at `place`, a region
+/// of its own no execution before it read, reading the argument copies at
+/// `copies` and charging the budget at `budget`: with no state moved, and
+/// one enhanced barrier after it, from compute's writes to the argument
+/// fetches, as the places stay in the common state; what may have written
+/// the records it reads was waited for before it.
+pub fn record_quiet(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    clamp: &BatchClamp,
+    place: u64,
+    (copies, table, budget): ([u64; COPIES], u64, u64),
+) {
+    unsafe { list.SetComputeRootSignature(&clamp.root) };
+    unsafe { list.SetPipelineState(&clamp.pipeline) };
+    for (parameter, copy) in (0..).zip(copies) {
+        unsafe { list.SetComputeRootShaderResourceView(parameter, copy) };
+    }
+    let after = u32::try_from(COPIES).unwrap_or(4);
+    unsafe { list.SetComputeRootShaderResourceView(after, table) };
+    unsafe { list.SetComputeRootUnorderedAccessView(after + 1, place) };
+    unsafe { list.SetComputeRootUnorderedAccessView(after + 2, budget) };
+    unsafe { list.Dispatch(MOST_JOBS.div_ceil(GROUP), 1, 1) };
+    crate::list::barrier::arguments_after_clamps(host.device(), list);
+}
+
 #[cfg(test)]
 mod tests;

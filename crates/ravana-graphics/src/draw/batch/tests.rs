@@ -14,7 +14,7 @@ use super::{
     BatchClamp, COPIES, DESTINATION_BYTES, JOB_LIST_BYTES, JobList, MOST_JOBS, PLACE_BYTES, record,
 };
 use crate::draw::clamp::widest;
-use crate::draw::indirect::{DISPATCH, DRAW, INDEXED};
+use crate::draw::indirect::{DISPATCH, DRAW, INDEXED, MESH};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
@@ -125,5 +125,42 @@ fn clamps_jobs_together() {
         assert_eq!(placed[8..12], [0, 0, 0, 0]);
         assert_eq!(placed[16..19], [wide, 1, 1]);
         assert_eq!(words(&budget, 1)[0], (6 * 2 + wide) * 64);
+    }
+}
+
+/// A console mesh record names only its X: the pass writes it as X by one
+/// by one whatever its Y and Z, 0 groups for an X past 65,535, and charges
+/// each group 128.
+#[test]
+fn places_mesh_records_as_x_by_one() {
+    for (host, clamp) in hosts() {
+        let source = buffer(
+            &host,
+            Kind::Upload,
+            64,
+            &[5, 0, 0, 0, 70_000, 3, 3, 0, 9, 4, 2],
+        );
+        let table_memory = buffer(&host, Kind::Upload, JOB_LIST_BYTES, &[]);
+        let destination = factory::make(&host, Kind::Shared, DESTINATION_BYTES).unwrap();
+        let budget = buffer(&host, Kind::Shared, 256, &[0; 5]);
+        let copies: [u64; COPIES] = [source.gpu; COPIES];
+        let mut table = unsafe { JobList::new(table_memory.cpu, copies) };
+        assert_eq!(table.slot_of(source.gpu, 0, MESH), Some(0));
+        assert_eq!(table.slot_of(source.gpu, 16, MESH), Some(PLACE_BYTES));
+        assert_eq!(table.slot_of(source.gpu, 32, MESH), Some(2 * PLACE_BYTES));
+        let mut list = HostList::make(&host).unwrap();
+        record(
+            list.list(),
+            &clamp,
+            (&destination.resource, D3D12_RESOURCE_STATE_COMMON),
+            (copies, table_memory.gpu, budget.gpu),
+        );
+        list.close().unwrap();
+        host.run_now(&[list.command_list()]).unwrap();
+        let placed = words(&destination, 24);
+        assert_eq!(placed[0..3], [5, 1, 1]);
+        assert_eq!(placed[8..11], [0, 1, 1]);
+        assert_eq!(placed[16..19], [9, 1, 1]);
+        assert_eq!(words(&budget, 1)[0], (5 + 9) * 128);
     }
 }

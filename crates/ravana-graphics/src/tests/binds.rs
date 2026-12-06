@@ -6,9 +6,14 @@
 //! title fills its tables, with constants, a root constant view and root
 //! views of buffers. It tells the microseconds a call took to bind, each
 //! frame, with all three tables, with the mirrored one alone, with the
-//! fresh ones alone and with none, and with all three tables on eight
-//! threads at once, each with its own list and its own part of the ring,
-//! as the title's lists are bound.
+//! fresh ones alone and with none, on one thread and on eight at once,
+//! each with its own list and its own part of the ring, as the title's
+//! lists are bound; first as before, then with one more way of binding on
+//! at each step: records decoded with no lock, tables made afresh found
+//! again by their records, copies of title memory kept by their lists,
+//! views kept per record, views made readable once a list. With
+//! `RAVANA_THIN_COSTS=1` each case's line is followed by the binder's
+//! parts a call.
 
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -691,14 +696,37 @@ fn bind_crowded(host: &Host, scene: &Scene, made: (&HostPipeline, Ways)) -> Vec<
         .collect()
 }
 
+/// The binder's parts' microseconds a call over `calls` calls since they
+/// were last taken, with `RAVANA_THIN_COSTS=1`; none without it.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's nanoseconds are far below 2^52"
+)]
+fn parts(calls: usize) -> Option<String> {
+    let nanos = crate::draw::binder::take_parts();
+    if nanos.iter().all(|&spent| spent == 0) {
+        return None;
+    }
+    let calls = f64::from(u32::try_from(calls).unwrap_or(u32::MAX));
+    let told: Vec<String> = crate::draw::binder::PART_NAMES
+        .iter()
+        .zip(nanos)
+        .map(|(name, spent)| format!("{name} {:.2}", spent as f64 / 1e3 / calls))
+        .collect();
+    Some(told.join(" "))
+}
+
 /// The line of `frames`' microseconds a call, `name`.
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
-fn tell(name: &str, frames: &[f64]) {
+fn tell(name: &str, frames: &[f64], calls: usize) {
     let told: Vec<String> = frames.iter().map(|us| format!("{us:.2}")).collect();
     println!(
         "binding, {name}: {} us a call, frame by frame",
         told.join(" ")
     );
+    if let Some(parts) = parts(calls) {
+        println!("binder parts, {name}: {parts} us a call");
+    }
 }
 
 /// The bench: microseconds a call takes to bind, frame by frame, with all
@@ -723,9 +751,11 @@ fn binds_frames_of_dispatches() {
             ("no tables", [false; 3]),
         ] {
             let made = pipeline(host, read);
+            let _ = crate::draw::binder::take_parts();
             tell(
                 &format!("{name}, {}", ways.told()),
                 &bind_frames(host, &scene, (&made, ways)),
+                CALLS * FRAMES,
             );
         }
     }
@@ -738,7 +768,12 @@ fn binds_frames_of_dispatches() {
         ] {
             let made = pipeline(host, read);
             let told = format!("{name} on {THREADS} threads, {}", ways.told());
-            tell(&told, &bind_crowded(host, &scene, (&made, ways)));
+            let _ = crate::draw::binder::take_parts();
+            tell(
+                &told,
+                &bind_crowded(host, &scene, (&made, ways)),
+                CALLS * FRAMES * THREADS,
+            );
         }
     }
     forget_heap(heap_at(scene.ring));

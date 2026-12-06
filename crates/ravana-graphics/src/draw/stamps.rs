@@ -124,6 +124,41 @@ impl Stamps {
         }
     }
 
+    /// [`Stamps::table`] with the slot's way out of the backlog held in
+    /// `batch`, applied with the others under one lock: taken out only
+    /// while still at the write it was found queued at, so one written
+    /// again since stays queued.
+    pub fn table_held(
+        &self,
+        (slot, frame, read): (u32, u64, bool),
+        (shadow, batch): (&Shadow, &mut Batch<'_>),
+        switches: Switches,
+    ) {
+        let current = now(frame);
+        let stamp = self.of(slot);
+        if !read {
+            if stamp & !READ != current {
+                self.set(slot, current);
+            }
+            return;
+        }
+        let first = stamp != current | READ;
+        if first {
+            self.set(slot, current | READ);
+        }
+        if switches.kept || (!first && !switches.reread) {
+            return;
+        }
+        match shadow.write(slot) {
+            Some(0) => count(NOT_TAKEN),
+            Some(write) => {
+                batch.remove_if(slot, write);
+                count(TAKEN_OUT + usize::from(!first));
+            }
+            None => batch.remove(slot),
+        }
+    }
+
     /// Whether `slot` is a table's lately in `frame`: tabled slots are
     /// taken out and a table made or read it within 240 frames.
     pub fn lately(&self, slot: u32, frame: u64, switches: Switches) -> bool {
