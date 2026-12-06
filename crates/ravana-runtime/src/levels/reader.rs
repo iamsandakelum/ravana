@@ -59,6 +59,15 @@ pub(super) fn reading() -> bool {
     READING.get()
 }
 
+/// Runs `make`, which makes a readback item of a texture whose memory is a
+/// token, saying meanwhile that this thread is reading back: its result.
+pub(super) fn reading_back<T>(make: impl FnOnce() -> T) -> T {
+    READING.set(true);
+    let made = make();
+    READING.set(false);
+    made
+}
+
 /// The calling thread's static storage made, as the game makes it before
 /// it uses a readback item: its block's byte +8 tells whether it is.
 fn thread_ready(calls: &ReaderCalls) {
@@ -70,14 +79,14 @@ fn thread_ready(calls: &ReaderCalls) {
 }
 
 /// Whether `format` is block-compressed, as the game tells it.
-const fn blocks(format: u8) -> bool {
+pub(super) const fn blocks(format: u8) -> bool {
     format.wrapping_sub(70) < 15 || format.wrapping_sub(94) < 6 || format.wrapping_sub(121) < 4
 }
 
 /// How the item at `item` reads a plain image: a row's bytes, the rows of
 /// a slice, the pitch of rows and of slices; none for a layout object that
 /// is not the game's plain one.
-fn plain_layout(
+pub(super) fn plain_layout(
     calls: &ReaderCalls,
     item: usize,
     (width, height): (u32, u32),
@@ -110,7 +119,7 @@ fn plain_layout(
 
 /// `image` laid out at the item's `pitch` of rows and `slice` of slices,
 /// `rows` rows of `row` bytes, `depth` slices.
-fn laid_out(image: &Image, (row, rows, pitch, slice): (u32, u32, u64, u64), depth: u32) -> Vec<u8> {
+pub(super) fn laid_out(image: &Image, (row, rows, pitch, slice): (u32, u32, u64, u64), depth: u32) -> Vec<u8> {
     let copied = usize::try_from(image.row_bytes.min(row)).unwrap_or(0);
     let pitch = usize::try_from(pitch).unwrap_or(0);
     let slice = usize::try_from(slice).unwrap_or(0);
@@ -174,9 +183,7 @@ pub(super) fn read_once(calls: &ReaderCalls, tokens_layer: &Layer) {
 /// table, then the item let go and the reader done; with no item made, the
 /// reader asked again.
 pub(super) fn hand_over(calls: &ReaderCalls, texture: u64, image: &Image) {
-    READING.set(true);
-    let made = unsafe { (calls.item_create)(texture) };
-    READING.set(false);
+    let made = reading_back(|| unsafe { (calls.item_create)(texture) });
     let item = usize::try_from(made).unwrap_or(0);
     unsafe { poke::<u64>(calls.readback + 0x10, item as u64) };
     if item == 0 {
