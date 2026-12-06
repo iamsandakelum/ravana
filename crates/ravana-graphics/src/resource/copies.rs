@@ -2842,9 +2842,10 @@ impl Before {
 /// copy cut from a block of the card's memory after the aliasing barrier
 /// its piece takes, as the reference records one; the copy moved from its
 /// tracked state to copy-dest, which it is then, every subresource copied
-/// from the staging buffer, which the list holds, and what the copy holds
-/// noted. What it held and how it stood before, to put back should the
-/// list never go to the queue.
+/// from the staging buffer, which the list holds, counted among the bytes
+/// lead-ins hold on the card, `crate::list::staging`, and what the copy
+/// holds noted. What it held and how it stood before, to put back should
+/// the list never go to the queue.
 pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged) -> Before {
     let before = Before::of(copy);
     if copy.taken.load(Ordering::Acquire) == 0 && super::pool::in_card_block(copy.texture()) {
@@ -2865,7 +2866,7 @@ pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged)
     }
     copy.digest.store(staged.digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
-    list.hold_pooled(staged.buffer);
+    crate::list::staging::hold(list, staged.buffer);
     before
 }
 

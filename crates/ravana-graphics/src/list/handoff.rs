@@ -382,6 +382,23 @@ impl Run {
         (plan, crate::memory::readbacks::behind(host, &spans))
     }
 
+    /// With the cap on lead-ins' staging set and passed by the bytes they
+    /// hold on the card, `RAVANA_STAGING_CAP_MB`, and a list of its asking
+    /// an upload that may not wait: the flights in the air waited for until
+    /// the bytes held are back under the cap, as [`super::staging`] says,
+    /// first of what clears its way; whether it waited.
+    fn make_room_to_stage(&self) -> bool {
+        if !super::staging::passed_now() {
+            return false;
+        }
+        let must = self
+            .sides
+            .iter()
+            .flat_map(|side| side.host.uploads())
+            .any(|upload| !may_wait(upload));
+        must && super::staging::make_room(|still| wait_for_flights(Why::Staging, still))
+    }
+
     /// Its lists' lead-ins on `host`, each submission's uploads staged once,
     /// and the lists in the order they run, each behind its lead-in, a part
     /// of submissions prepared together beginning at each place of `order`
@@ -443,6 +460,8 @@ impl Run {
     }
 
     /// Clears the way for a submission while flights are on, spec 03 3.9:
+    /// first, while the cap on lead-ins' staging is passed, the flights
+    /// waited for until there is room, as [`Run::make_room_to_stage`] says;
     /// the slots of grown copies the relay left due made again, rounds kept
     /// off meanwhile; then, while its lists reach title memory flights in
     /// the air may write, what does so done on the card when all of it can
@@ -463,6 +482,7 @@ impl Run {
         if !flying {
             return (false, None, false);
         }
+        let made_room = self.make_room_to_stage();
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
@@ -471,7 +491,7 @@ impl Run {
         let refreshes = self.refreshes();
         let crossed = wait_for_flights(Why::Read, || {
             super::flights::refreshes_meet_card_copies(&refreshes)
-        });
+        }) || made_room;
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
         if !super::flights::touches(&ranges) {
@@ -482,7 +502,7 @@ impl Run {
             super::card_steps::take(host, &mut self.sides, &self.order, &reach, late)
         {
             let left = steps.left() > 0;
-            return (false, Some(steps), left);
+            return (made_room, Some(steps), left);
         }
         if late {
             return (crossed, None, true);
@@ -1069,13 +1089,14 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// budget staged on the wide helpers together; a first upload that may
 /// wait sent ahead of the lists on the copy queue when it may go, as the
 /// spec sends first uploads, its stand-ins then waiting for it to land,
-/// and else staged while the budget allows, the rest carried to the next
-/// submission, as all are when there is no list. With `RAVANA_PASS_LOOKS`
-/// at 0 a copy's first ask stands and nothing goes ahead from here, as
-/// before. A list that reads a copy in its own submission whose upload
-/// staged nothing, its memory not there yet, records the copy's blank
-/// once, so it reads a neutral surface rather than black. Per list, its
-/// uploads with what was staged.
+/// and else staged while the budget allows and the cap on lead-ins'
+/// staging, `RAVANA_STAGING_CAP_MB`, is not passed, the rest carried to
+/// the next submission, as all are when there is no list. With
+/// `RAVANA_PASS_LOOKS` at 0 a copy's first ask stands and nothing goes
+/// ahead from here, as before. A list that reads a copy in its own
+/// submission whose upload staged nothing, its memory not there yet,
+/// records the copy's blank once, so it reads a neutral surface rather
+/// than black. Per list, its uploads with what was staged.
 fn stage_once(
     host: &Host,
     carried: Vec<copies::Upload>,
@@ -1122,24 +1143,25 @@ fn stage_once(
             side.push((upload, found));
         }
     }
+    let mut bytes: u64 = staged
+        .iter()
+        .flatten()
+        .map(|(_, found)| found.buffer.size)
+        .sum();
     for (index, upload) in waiting {
-        if !copies::may_stage() {
+        if !copies::may_stage() || super::staging::carries(bytes) {
             copies::carry(&upload);
             continue;
         }
         let began = Instant::now();
         if let Some(found) = copies::staged(host, &upload) {
             copies::spend(found.buffer.size, began.elapsed());
+            bytes += found.buffer.size;
             if let Some(side) = staged.get_mut(index) {
                 side.push((upload, found));
             }
         }
     }
-    let bytes = staged
-        .iter()
-        .flatten()
-        .map(|(_, found)| found.buffer.size)
-        .sum();
     costs::add(Cost::Textures, staging.elapsed(), bytes);
     staged
 }
