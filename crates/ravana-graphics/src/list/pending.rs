@@ -46,6 +46,56 @@ type Span = (Arc<Copy>, u64, u64);
 /// whose copies knew nothing was new, and those spread over the helpers.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// The kinds of steps the fills part counts, in [`FILLS`]' order.
+#[derive(Debug, Clone, Copy)]
+enum FillKind {
+    /// A fill the processor does.
+    Processor = 0,
+    /// A fill left to the steps on the card.
+    OnCard = 1,
+    /// Vertices expanded on the processor.
+    Expansion = 2,
+}
+
+/// Since its line last spoke, for each [`FillKind`]: how many, their
+/// microseconds and their bytes.
+static FILLS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// Whether the fills' line was given to the meter.
+static FILLS_SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Counts a step of `kind` that took `spent` over `bytes` bytes.
+fn fills_spent(kind: FillKind, spent: Duration, bytes: u64) {
+    if !FILLS_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_fills);
+    }
+    let counts = &FILLS[kind as usize];
+    counts[0].fetch_add(1, Ordering::Relaxed);
+    counts[1].fetch_add(
+        u64::try_from(spent.as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    counts[2].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Tells once a meter second, a frame of `frames`, the fills part's steps:
+/// the fills the processor did, those left to the steps on the card, and
+/// the vertices expanded, each with how many, their milliseconds and, for
+/// fills, their kibibytes.
+fn speak_fills(frames: u64, _long: bool) {
+    let counts: [[u64; 3]; 3] = std::array::from_fn(|kind| {
+        std::array::from_fn(|at| FILLS[kind][at].swap(0, Ordering::Relaxed))
+    });
+    if counts.iter().all(|kind| kind[0] == 0) {
+        return;
+    }
+    let per = |count: u64| format!("{:.1}", per_frame(count, frames));
+    let ms = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
+    let kib = |bytes: u64| format!("{:.1}", per_frame(bytes, frames) / 1024.0);
+    let [processor, card, expansions] = counts;
+    tracing::info!(target: "host", processor_fills = per(processor[0]), processor_ms = ms(processor[1]), processor_kib = kib(processor[2]), card_fills = per(card[0]), card_ms = ms(card[1]), card_kib = kib(card[2]), expansions = per(expansions[0]), expansions_ms = ms(expansions[1]), "the fills part, a frame: the fills the processor did, those left to the steps on the card, and the vertices expanded");
+}
+
 /// Since the last counts line: the title copies of submissions that wrote a
 /// texture an earlier list of the same submission reads.
 static AFTER_READS: AtomicU64 = AtomicU64::new(0);
@@ -671,16 +721,20 @@ fn prepare_lists(
             }
             Step::Expand(expansion) => {
                 expansion.run();
+                fills_spent(FillKind::Expansion, started.elapsed(), 0);
                 Part::Fills
             }
             Step::Fill { from, into, length } => {
-                if !lists
+                if lists
                     .get(index)
                     .is_some_and(|list| list.filled_on_card(*into))
                 {
+                    fills_spent(FillKind::OnCard, started.elapsed(), *length);
+                } else {
                     memory::taken::note_read(memory::taken::Reader::Fill, *from, *length);
                     memory::owned::note_read(memory::taken::Reader::Fill, *from, *length);
                     crate::draw::scratch::fill(*from, *into, *length);
+                    fills_spent(FillKind::Processor, started.elapsed(), *length);
                 }
                 Part::Fills
             }
