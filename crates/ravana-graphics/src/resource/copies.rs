@@ -1962,6 +1962,19 @@ pub struct Staged {
     digest: u64,
 }
 
+impl Staged {
+    /// The write log's stamp of the bytes staged.
+    pub const fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    /// The fingerprint of the bytes staged; 0 for a video's bytes
+    /// uploaded unread.
+    pub const fn digest(&self) -> u64 {
+        self.digest
+    }
+}
+
 /// Asks `list` for an upload of the title texture at `resource` into its
 /// copy, made now if it has none, before the list runs, spec 07 3.8's
 /// request at its plainest, for a draw or a title copy that reads it:
@@ -2052,6 +2065,9 @@ unsafe fn ask(
             match looked_in_pass(&upload) {
                 Some(changed) => upload.changed = changed,
                 None => return false,
+            }
+            if upload.changed {
+                super::ahead::reread(&upload);
             }
         }
     }
@@ -2290,7 +2306,9 @@ impl Unwatched {
 /// fingerprint of the memory, at most 48 KiB of it, as
 /// [`super::prints`] says, and one that differs from the last upload's
 /// makes it due. One the pass found changed is due unread, its
-/// fingerprint taken then. The fingerprint of the bytes staged is noted
+/// fingerprint taken then, or taken as the reading ahead staged it while
+/// its memory holds what was read, as [`super::ahead`] says. The
+/// fingerprint of the bytes staged is noted
 /// with every upload but a video's taken unread, so that the pass can
 /// tell whether the copy still holds what memory holds; with
 /// `RAVANA_PASS_LOOKS` at 0 none is noted for an upload the write log
@@ -2339,6 +2357,11 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     if upload.now && !partial_uploads() && !super::sources::ready(upload, (from, size), frame) {
         count_upload(LEFT_OUT);
         return None;
+    }
+    if upload.changed
+        && let Some(read) = super::ahead::take_reread(upload, (from, size))
+    {
+        return Some(read);
     }
     let unwatched = || {
         copy.unwatched
