@@ -411,6 +411,11 @@ pub(in super::super) fn shape(menu: &Menu, most: usize) -> Shape {
     }
 }
 
+/// The letters across `menu` takes with all the room it wants.
+pub(in super::super) fn columns(menu: &Menu) -> usize {
+    shape(menu, usize::MAX).columns
+}
+
 /// How many of the list's rows fit an output `height` pixels high with
 /// `look`, the menu `at` from its top and bottom and of `shape`: within
 /// [`LEAST_ROWS`] and [`MOST_ROWS`].
@@ -597,8 +602,9 @@ fn right_of(menu: &Menu, row: &Row, index: usize, timed: bool) -> (Vec<Span>, Op
 }
 
 /// The line of `menu`'s row at `index` of its list, at `place`, its value
-/// before a column of when where `timed`, cut to `columns` letters; with
-/// what it is for the pointer.
+/// before a column of when where `timed`, cut to `columns` letters, a
+/// value too long for them cut too, its arrows then left out; with what it
+/// is for the pointer.
 fn row_line(
     menu: &Menu,
     (index, place): (usize, Place),
@@ -611,7 +617,12 @@ fn row_line(
     let chosen = index == menu.cursor();
     let lit =
         chosen || matches!(menu.hover(), Some(Spot::Row(at) | Spot::Arrow(at, _)) if at == index);
-    let (right, arrows) = right_of(menu, row, index, timed);
+    let (mut right, mut arrows) = right_of(menu, row, index, timed);
+    let most = columns.saturating_sub(count(CHOSEN.0) + 2);
+    if letters_of(&right) > most {
+        cut(&mut right, most);
+        arrows = None;
+    }
     let room = columns.saturating_sub(letters_of(&right) + 1);
     let mut left = vec![
         span(if chosen { CHOSEN.0 } else { CHOSEN.1 }, GOLD),
@@ -661,26 +672,36 @@ fn words(menu: &Menu, shape: Shape) -> Vec<Line> {
     lines
 }
 
-/// The foot: Ravana's name, and at the right the keys, a pad's while the
-/// last press came from a pad.
-fn foot(menu: &Menu) -> Line {
-    let named = if menu.by_pad() {
+/// The foot within `columns` letters: Ravana's name, and at the right the
+/// keys, a pad's while the last press came from a pad; where they do not
+/// all fit, the first keys go, and with one key left Ravana's name.
+fn foot(menu: &Menu, columns: usize) -> Line {
+    let named: &[(&str, &str)] = if menu.by_pad() {
         &PAD_KEYS
     } else {
         &KEYBOARD_KEYS
     };
+    let brand = ravana_core::panel::BRAND;
+    let mut first = 0;
+    while first + 1 < named.len() && count(brand) + FOOT_GAP + keys_width(&named[first..]) > columns
+    {
+        first += 1;
+    }
+    let shown = &named[first..];
+    let left = if count(brand) + FOOT_GAP + keys_width(shown) > columns {
+        Vec::new()
+    } else {
+        vec![span(brand, SAND)]
+    };
     let mut right = Vec::new();
-    for (key, does) in named {
+    for (key, does) in shown {
         if !right.is_empty() {
             right.push(span("  ", DIM));
         }
         right.push(span(key, LABEL));
         right.push(span(&format!(" {does}"), DIM));
     }
-    Line::Text {
-        left: vec![span(ravana_core::panel::BRAND, SAND)],
-        right,
-    }
+    Line::Text { left, right }
 }
 
 /// `menu`'s panel in `shape` with `fits` of its list's rows, and what each
@@ -723,7 +744,7 @@ fn panel(menu: &Menu, shape: Shape, fits: usize) -> (Panel, Vec<Part>) {
     }
     panel.lines.push(note_line("", LABEL));
     parts.push(Part::Other);
-    panel.lines.push(foot(menu));
+    panel.lines.push(foot(menu, shape.columns));
     parts.push(Part::Other);
     (panel, parts)
 }
@@ -1057,6 +1078,37 @@ mod tests {
                 titled: false
             }
         );
+    }
+
+    /// Given less room than it wants, the menu keeps within it: rows and
+    /// a value too long for it cut, the tabs scrolled, and the foot's first
+    /// keys gone, Ravana's name too where one key is all that fits.
+    #[test]
+    fn keeps_within_its_room() {
+        let letters = blocks((10, 20));
+        let look = Look::of(&letters);
+        let mut menu = menu(10);
+        let narrow = shape(&menu, 50);
+        let (panel, _) = panel(&menu, narrow, 10);
+        assert_eq!(look.size(&panel).0, 2 * look.margin() + 500);
+        let foot = read(panel.lines.last().unwrap());
+        assert_eq!(
+            (foot.0.as_str(), foot.1.as_str()),
+            (ravana_core::panel::BRAND, "/ SEARCH  ESC CLOSE")
+        );
+        for _ in 0..2 {
+            menu.press(Press::NextPage, false, None, Instant::now());
+        }
+        let (panel, _) = super::panel(&menu, narrow, 10);
+        assert_eq!(
+            look.size(&panel).0,
+            2 * look.margin() + 500,
+            "a long value cut"
+        );
+        let tight = shape(&menu, 20);
+        let (panel, _) = super::panel(&menu, tight, 10);
+        let foot = read(panel.lines.last().unwrap());
+        assert_eq!((foot.0.as_str(), foot.1.as_str()), ("", "ESC CLOSE"));
     }
 
     /// Words break at spaces within the width, a longer word cut; kept to

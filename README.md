@@ -1337,39 +1337,47 @@ you sign out or restart.
 <kbd>F1</kbd> to <kbd>F4</kbd> open Ravana's panels and menu over the game
 and never reach it; <kbd>F9</kbd> frees the mouse, as above. Each panel has
 its key and shows on its own, so they may show together: the counter in the
-top left corner, the full panel under it and the extended figures beside the
-full panel.
+top left corner, the full panel under it, the extended figures beside the
+full panel and the menu beside them, never one over another and never past
+the screen's edge.
 
 | Key | What it does |
 |---|---|
 | <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
-| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame's preparing goes, as a bar of its parts and a row for each, the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
-| <kbd>F4</kbd> | Opens or closes the settings menu, a panel like the others at the top in the middle of the picture; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
+| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, the list threads' time and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks, the copies' card sides, what was made apart and the rest against the budget, and the copies against Ravana's line on the card and in the PC's memory; the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
+| <kbd>F4</kbd> | Opens or closes the settings menu, a panel like the others at the top in the middle of the picture, or beside the other panels when they show; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
 
 The full panel stands in the top left corner, about half as wide as it is
 tall, a row for each fact with its title in full at the left and its value at
 the right, in sections under gold titles: the frame rate, frame time and
-longest frame of the last second; the console and the game's build; the
-output, the upscaler, the resolution it draws at, frame generation and ray
-tracing; the milliseconds a frame the card's 3D engine works and its load, how
-long the game waits for the card, the draws a frame and any dropped; the
-game's memory, the card's memory against its budget and the shared GPU
-memory; the processors, the PC's free memory, the commit left and whether the
-pipelines are ready; the PC itself in lines of its own; history strips of the
-frame rate, the processors and both memories; and two bars, of where a frame's
-time goes and of what fills the card's memory. Every line's text is as large
-as a row's, titles and names included, and the rows' text is as large as text
-at the display's own scale in Windows: on a 16-inch 2560x1600 laptop at 150 to
+longest frame of the last second, what holds the frame rate down below 30 (the
+GPU, the submitting thread, the list threads, the card's memory or the PC's)
+and the one thing to cut first in it, such as the submitting thread's longest
+part or the card's largest pool; the console and the game's build; the output,
+the upscaler, the resolution it draws at, frame generation and ray tracing;
+the milliseconds a frame the card's 3D engine works and its load, how long the
+game waits for the card, the draws a frame and any dropped; the game's memory,
+the card's memory against its budget and the shared GPU memory; the
+processors, the PC's free memory, the commit left and whether the pipelines
+are ready; the PC itself in lines of its own; and history strips of the frame
+rate, the processors and both memories. Every line's text is as large as a
+row's, titles and names included, and the rows' text is as large as text at
+the display's own scale in Windows: on a 16-inch 2560x1600 laptop at 150 to
 175 per cent a line is about 3.5 mm tall. `[overlay] size` in `ravana.toml`
-makes it a little smaller or larger; when the panels would not fit the screen
-they shrink together, never below ten points. The colours are Ravana's own, gold
-and sapphire on a warm near-black: gold for the frame rate and the titles,
-ember near a limit and crimson past it. The card's busy time counts its 3D
-engine alone, as Ravana keeps the card's clocks up with work on a compute
-engine of its own. The panels are drawn on a thread of their own at the lowest
-priority and copied over the picture from the card, the counter's pill laid
-over it by the card's blender, so showing one costs the game no frames.
+makes it a little smaller or larger. When the panels would not fit the screen
+they shrink together to ten points; then a panel too tall folds into two
+columns where the width allows, the panels and the menu narrow to their lines,
+and the least useful sections give way, the PC's lines first, then the
+history, the game, the picture and the system, the frames and the limit never;
+only past that do the letters get smaller still. The colours are Ravana's own,
+gold and sapphire on a warm near-black: gold for the frame rate and the
+titles, ember near a limit and crimson past it. The card's busy time counts
+its 3D engine alone, as Ravana keeps the card's clocks up with work on a
+compute engine of its own. The panels are drawn on a thread of their own at
+the lowest priority and copied over the picture from the card, the counter's
+pill laid over it by the card's blender, so showing one costs the game no
+frames.
 
 #### Changing keys
 
@@ -1495,29 +1503,30 @@ a check is deleted, never used.
 | <kbd>F4</kbd> | The settings menu; on a controller, both sticks pressed together |
 
 The menu is a panel like the full panel, in its letters and colours, at the
-top in the middle of the picture: its pages in tabs across the top, the open
-one joined to the page, with the keys that turn the page at either end (Q and
-E, or LB and RB on a controller); the search line under them, opened with / (Y
-on a controller), every letter typing into it until Enter or Esc shuts it;
-then the rows of the page. Each row is a setting with its value at the right
-and, after it, when a change takes hold: **LIVE** at once, **AT RESET** at the
-game's next frame reset, **NEXT START**, **FIXED** when a switch sets it,
-**NOT YET** when this build cannot honour it yet. The chosen row is marked
-`»`, its value in gold between arrows; under the rows stand what it does and
-its note, or what the last change did, and at the foot the keys. **Display**,
-**Graphics**, **Lighting** and **Performance** hold the settings the launch
-screen offers, read the same way for your PC; a change is saved to
-`ravana.toml` at once and takes hold at the next start; the dark areas' light
-says when it takes hold only with ray tracing off. **Game** holds the game's
-own settings in groups under gold titles, as the launch screen's game settings
-page groups them, the console's value marked `console`; a change is saved to
-`[game]` at once and the game takes it while you play, **LIVE** where it reads
-the setting at once and **AT RESET** where it rebuilds its renderer for it at
-the frame reset it then asks for, and the line the change leaves says which
-took place. With `RAVANA_LIVE_SETTINGS=0` they wait for the next start.
-**Stats** shows or hides the three panels and sets their size, at once and
-saved too; **About** tells Ravana's version, the console, the game's build,
-the card, the processor and the memory.
+top in the middle of the picture, or beside the other panels when they show:
+its pages in tabs across the top, the open one joined to the page, with the
+keys that turn the page at either end (Q and E, or LB and RB on a controller);
+the search line under them, opened with / (Y on a controller), every letter
+typing into it until Enter or Esc shuts it; then the rows of the page. Each
+row is a setting with its value at the right and, after it, when a change
+takes hold: **LIVE** at once, **AT RESET** at the game's next frame reset,
+**NEXT START**, **FIXED** when a switch sets it, **NOT YET** when this build
+cannot honour it yet. The chosen row is marked `»`, its value in gold between
+arrows; under the rows stand what it does and its note, or what the last
+change did, and at the foot the keys. **Display**, **Graphics**, **Lighting**
+and **Performance** hold the settings the launch screen offers, read the same
+way for your PC; a change is saved to `ravana.toml` at once and takes hold at
+the next start; the dark areas' light says when it takes hold only with ray
+tracing off. **Game** holds the game's own settings in groups under gold
+titles, as the launch screen's game settings page groups them, the console's
+value marked `console`; a change is saved to `[game]` at once and the game
+takes it while you play, **LIVE** where it reads the setting at once and **AT
+RESET** where it rebuilds its renderer for it at the frame reset it then asks
+for, and the line the change leaves says which took place. With
+`RAVANA_LIVE_SETTINGS=0` they wait for the next start. **Stats** shows or
+hides the three panels and sets their size, at once and saved too; **About**
+tells Ravana's version, the console, the game's build, the card, the processor
+and the memory.
 
 | | Keyboard | Mouse | Controller |
 |---|---|---|---|

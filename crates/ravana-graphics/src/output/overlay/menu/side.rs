@@ -44,8 +44,9 @@ pub(in super::super) struct Side {
     /// Room for the presses read.
     presses: Vec<(Press, bool)>,
     /// What lies where on the menu as last painted, the output it was
-    /// painted for and its letters' cell height.
-    painted: Option<(Layout, Output, u32)>,
+    /// painted for, its letters' cell height and the most letters across
+    /// it was given.
+    painted: Option<(Layout, Output, u32, usize)>,
     /// Where the menu's picture went in the output.
     corner: Option<(u32, u32)>,
     /// Whether the menu showed at the last wake.
@@ -172,33 +173,36 @@ impl Side {
         self.pending = false;
     }
 
+    /// The letters across the menu takes with all the room it wants.
+    pub(in super::super) fn columns(&self) -> usize {
+        look::columns(&self.menu)
+    }
+
     /// Paints the menu for `output` with `letters` spaced as `look` says,
-    /// `at` from the output's edges, as wide as the output has room for at
-    /// most, into `picture` when it changed or the output or the letters
+    /// `at` from the output's edges, at most `most` letters across, into
+    /// `picture` when it changed or the output, the letters or the room
     /// did: the picture's width and height.
     pub(in super::super) fn paint(
         &mut self,
         output: Output,
         (letters, look): (&Letters, &Look),
         at: u32,
+        most: usize,
         picture: &mut Picture,
     ) -> (u32, u32) {
         let height = letters.cell.1;
         let fresh = self
             .painted
             .as_ref()
-            .is_some_and(|(_, drawn_for, drawn_at)| *drawn_for == output && *drawn_at == height);
+            .is_some_and(|(_, drawn_for, drawn_at, room)| {
+                *drawn_for == output && *drawn_at == height && *room == most
+            });
         if self.menu.dirty() || !fresh {
-            let across = output
-                .width
-                .saturating_sub(2 * at)
-                .saturating_sub(2 * look.margin())
-                / look.advance().max(1);
-            let shape = look::shape(&self.menu, usize::try_from(across).unwrap_or(usize::MAX));
+            let shape = look::shape(&self.menu, most);
             let fits = look::rows_fit(look, output.height, at, shape);
             self.menu.fit(fits);
             let layout = look::draw(&self.menu, (shape, fits), letters, look, picture);
-            self.painted = Some((layout, output, height));
+            self.painted = Some((layout, output, height, most));
             self.menu.drawn();
             self.pending = true;
         }
