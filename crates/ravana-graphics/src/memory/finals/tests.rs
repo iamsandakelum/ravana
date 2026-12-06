@@ -90,7 +90,9 @@ fn copies_take_final_ranges_once_a_generation() {
 /// allocation over it end what is final there.
 #[test]
 fn locks_and_unlocks_make_buffers_final() {
-    use super::{Buffer, Lock, buffer_released, created, locked, released, unlocking};
+    use super::{
+        Buffer, INITIAL_TESTED, Lock, buffer_released, created, locked, released, unlocking,
+    };
     let base = BASE + 0x20_0000;
     ravana_watch::notices::write_combined(base, 0x10_0000);
     let class = Class::WriteCombined;
@@ -138,6 +140,9 @@ fn locks_and_unlocks_make_buffers_final() {
     assert!(in_class(class, other.memory));
     created(other, false);
     assert!(!in_class(class, other.memory));
+    created(other, true);
+    assert!(!in_class(class, other.memory));
+    INITIAL_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
     created(other, true);
     assert!(in_class(class, other.memory));
     locked(lock(2, other));
