@@ -1016,12 +1016,11 @@ impl HostList {
 
     /// The card address of the piece `length` bytes of title memory at
     /// `from` are filled into: the one filled already, or a new one with
-    /// its fill step, a fill from a buffer taken as the card's counted.
+    /// its fill step.
     fn fill_piece(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
         if let Some(gpu) = self.scratch.filled(from, length) {
             return Some(gpu);
         }
-        memory::taken::note_read(memory::taken::Reader::Fill, from, length);
         let piece = self.scratch.take(host, length)?;
         self.worked = true;
         self.steps.push(Step::Fill {

@@ -15,8 +15,10 @@
 //! data and at each close of a write lock seen open on it, on the copy
 //! queue ahead of the next submission, the first queued before the copy
 //! can be found. The processor reading its title memory reads bytes the
-//! card never wrote back: a read lock on one, and each of Ravana's own
-//! reads of title memory there, are counted by reader, expected none. A
+//! card never wrote back: a fill or a title copy over a take goes on the
+//! card instead, reading its copy there, `crate::list::card_steps`, and a
+//! read lock on one, and each of Ravana's own reads of title memory there
+//! still made, are counted by reader, expected none. A
 //! making over a take whose release was not heard gives the old one back,
 //! counted as stale. Its release gives the range back, as does a making
 //! that took it and then failed, counted as failed; lists holding its copy
@@ -35,8 +37,7 @@ use super::uploaded::Creating;
 use crate::host::Host;
 
 /// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, only
-/// with 1, until the processor's reads of a take's title memory read its
-/// copy instead.
+/// with 1, until refreshes of windows over a take read its copy too.
 static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnlyIfOne);
 
 #[cfg(test)]
