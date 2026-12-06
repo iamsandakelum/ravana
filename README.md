@@ -295,9 +295,12 @@ into that folder; everything it makes goes to `%LOCALAPPDATA%\Ravana`.
 ### 2. Check your PC
 
 ```powershell
-.\ravana.exe doctor                                # in the dump's folder
-.\ravana.exe --game-dir "D:\Games\MyDump" doctor   # anywhere else
+.\ravana doctor                                    # in the dump's folder
+.\ravana --game-dir "D:\Games\MyDump" doctor       # anywhere else
 ```
+
+The `.\` is how PowerShell runs a program from the folder it is in; in
+Command Prompt, or with Ravana's folder on your PATH, it is just `ravana doctor`.
 
 `doctor` only reads. It reports:
 - your Windows version, processor and memory;
@@ -313,7 +316,7 @@ The game's streamed textures are packed with Microsoft's BCPack, and Ravana
 cannot ship its decoder tables. Import your own copy once:
 
 ```powershell
-.\ravana.exe get bcpack D:\Files\bcpack-tables.bin
+.\ravana get bcpack D:\Files\bcpack-tables.bin
 ```
 
 [Optional extras](#optional-extras) says what the file is. `doctor` shows
@@ -377,9 +380,9 @@ the list around the setting you are on, and below 94 columns the right side
 folds under the list. `ravana run` starts the game at once:
 
 ```powershell
-.\ravana.exe                                       # the launch screen
-.\ravana.exe run                                   # straight into the game
-.\ravana.exe --game-dir "D:\Games\MyDump" run      # from anywhere else
+.\ravana                                           # the launch screen
+.\ravana run                                       # straight into the game
+.\ravana --game-dir "D:\Games\MyDump" run          # from anywhere else
 ```
 
 Started by a double-click, its window stays open after an error or a crash,
@@ -716,7 +719,7 @@ and troubleshooting. Set one in the terminal you start Ravana from, and the
 
 ```powershell
 $env:RAVANA_LOGO = "0"          # in cmd: set "RAVANA_LOGO=0"
-.\ravana.exe run
+.\ravana run
 ```
 
 A switch lasts until that terminal is closed, and one you set wins over the
