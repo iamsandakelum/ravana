@@ -9,7 +9,12 @@
 //! the next. A final range has a generation no other range has had: a new
 //! one over it takes its place, and the class's own ends end it. Ravana's
 //! own writes into title memory end what is final where they write, so the
-//! write log and the guards see them as everywhere else.
+//! write log and the guards see them as everywhere else. With
+//! `RAVANA_FINALS_CHECK=1` a final range's bytes are digested at its first
+//! take and digested again, once a frame, as copies pass over it and as a
+//! write lock opens over it: a range found changed is a write of the
+//! title's outside its calls, counted and told, and ends, so copies read it
+//! as any other memory.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -37,10 +42,12 @@ pub enum Ended {
     Released,
     /// A fresh allocation of a buffer over them.
     Allocated,
+    /// The check found their bytes changed while final.
+    Changed,
 }
 
 /// How many kinds of [`Ended`] there are.
-const ENDS: usize = 6;
+const ENDS: usize = 7;
 
 /// A final range: title addresses `[start, end)`.
 #[derive(Debug)]
@@ -56,6 +63,11 @@ pub struct Final {
     /// Where its class's title calls name it: a buffer's memory, its
     /// allocation's start, which a release names.
     pub origin: usize,
+    /// With the check, the digest of its bytes at its first take, never
+    /// 0 once taken; 0 before.
+    checksum: AtomicU64,
+    /// With the check, one past the frame it was last checked in.
+    checked: AtomicU64,
 }
 
 /// The final ranges by start; they never overlap.
@@ -70,8 +82,78 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Since the meter last spoke: ranges made and their bytes, bytes copies
 /// took of final ranges and bytes they left alone, then ranges ended by
-/// why.
-static COUNTS: [AtomicU64; 4 + ENDS] = [const { AtomicU64::new(0) }; 4 + ENDS];
+/// why, then, with the check, ranges checked and those found changed.
+static COUNTS: [AtomicU64; 6 + ENDS] = [const { AtomicU64::new(0) }; 6 + ENDS];
+
+/// Where [`COUNTS`] counts ranges checked.
+const CHECKED: usize = 4 + ENDS;
+
+/// Where [`COUNTS`] counts ranges found changed while final.
+const CHANGED: usize = 5 + ENDS;
+
+/// Whether final ranges are checked: `RAVANA_FINALS_CHECK`, only with 1.
+static CHECK: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_FINALS_CHECK",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether the tests check final ranges whatever the switch says.
+#[cfg(test)]
+pub(crate) static CHECK_TESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether final ranges are checked: `RAVANA_FINALS_CHECK`, or a test that
+/// turned the check on.
+fn checking() -> bool {
+    #[cfg(test)]
+    if CHECK_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    CHECK.on()
+}
+
+/// The digest of `last`'s bytes in title memory now; none where they
+/// cannot be read in place.
+fn digest_of(last: &Final) -> Option<u64> {
+    crate::resource::copies::digest_in_place(last.start, last.end - last.start)
+        .map(|digest| digest.max(1))
+}
+
+/// Checks `last` in `frame`, as a copy takes or passes over it: digested at
+/// its first take; then, once a frame, digested again and compared, a
+/// range found changed counted, told and ended.
+fn check(last: &Final, frame: u64) {
+    let before = last.checksum.load(Ordering::Acquire);
+    if before != 0 && last.checked.swap(frame + 1, Ordering::AcqRel) == frame + 1 {
+        return;
+    }
+    let Some(now) = digest_of(last) else {
+        return;
+    };
+    if before == 0 {
+        last.checksum.store(now, Ordering::Release);
+        return;
+    }
+    COUNTS[CHECKED].fetch_add(1, Ordering::Relaxed);
+    if now != before {
+        changed(
+            last,
+            "a final range of title memory changed while final: the title wrote it outside its calls",
+        );
+        end(last.start, last.end, Ended::Changed);
+    }
+}
+
+/// Counts `last` found changed while final and tells it with `what`, the
+/// first 16 times and then at powers of two.
+fn changed(last: &Final, what: &'static str) {
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTS[CHANGED].fetch_add(1, Ordering::Relaxed) + 1;
+    let told = TOLD.fetch_add(1, Ordering::Relaxed) + 1;
+    if told <= 16 || told.is_power_of_two() {
+        tracing::warn!(target: "d3d12", told, count, start = format_args!("{:#x}", last.start), end = format_args!("{:#x}", last.end), origin = format_args!("{:#x}", last.origin), generation = last.generation, "{what}");
+    }
+}
 
 /// Whether the line was given to the meter.
 static SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -169,6 +251,8 @@ pub fn make(class: Class, (start, end): (usize, usize), origin: usize) -> u64 {
             generation,
             class,
             origin,
+            checksum: AtomicU64::new(0),
+            checked: AtomicU64::new(0),
         }),
     );
     drop(map);
@@ -328,6 +412,12 @@ pub fn refresh(
     }
     COUNTS[2].fetch_add(taken, Ordering::Relaxed);
     COUNTS[3].fetch_add(u64::try_from(left).unwrap_or(0), Ordering::Relaxed);
+    if checking() {
+        let frame = crate::queue::presents();
+        for last in &met {
+            check(last, frame);
+        }
+    }
     Some((plain, taken))
 }
 
@@ -335,7 +425,7 @@ pub fn refresh(
 /// made and their kibibytes, the kibibytes copies took of final ranges and
 /// left alone, and ranges ended by why.
 fn speak(_frames: u64, _long: bool) {
-    let counts: [u64; 4 + ENDS] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 6 + ENDS] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     if counts.iter().all(|&amount| amount == 0) {
         return;
     }
@@ -351,6 +441,9 @@ fn speak(_frames: u64, _long: bool) {
         locks_opened = counts[4 + Ended::LockOpened as usize],
         released = counts[4 + Ended::Released as usize],
         allocated = counts[4 + Ended::Allocated as usize],
+        changed = counts[4 + Ended::Changed as usize],
+        checked = counts[CHECKED],
+        changed_while_final = counts[CHANGED],
         "final ranges of title memory in the last second"
     );
 }
@@ -440,7 +533,8 @@ fn write_combined(at: usize, length: usize) -> bool {
 
 /// A lock of the game's opened as `lock`: one that may write ends what is
 /// final where it points, before the game has its pointer, and is noted
-/// open; a read lock changes nothing.
+/// open, the ranges it ends first compared with their bytes at their first
+/// take when final ranges are checked; a read lock changes nothing.
 pub fn locked(lock: Lock) {
     if lock.pointer == 0 || lock.size == 0 || lock.mode == 1 {
         return;
@@ -450,6 +544,17 @@ pub fn locked(lock: Lock) {
     };
     if !write_combined(lock.pointer, lock.size) {
         return;
+    }
+    if checking() && touches(lock.pointer, stop) {
+        for last in overlapping(&finals(), lock.pointer, stop) {
+            let before = last.checksum.load(Ordering::Acquire);
+            if before != 0 && digest_of(&last).is_some_and(|now| now != before) {
+                changed(
+                    &last,
+                    "a final range of title memory changed before a write lock opened over it: the title wrote it outside its calls",
+                );
+            }
+        }
     }
     end(lock.pointer, stop, Ended::LockOpened);
     let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
