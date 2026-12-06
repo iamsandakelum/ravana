@@ -797,6 +797,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             side.refused.store(true, Ordering::Release);
             return None;
         };
+        let start = start_of(state, base);
         crate::removal::name(&texture, || {
             let shape = state.description();
             let memory = if in_pc { "the PC's" } else { "the card's" };
