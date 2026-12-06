@@ -1235,3 +1235,52 @@ fn slots_hold_only_the_same_texture() {
     drop(title);
     unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
 }
+
+/// On the card, with bakes reading the coarser levels that are there: a
+/// texture of which only its smallest levels' memory is mapped gets, for a
+/// bake, a copy from the first level whose memory is all there rather than
+/// from its view's first level; once filled, a bake's view keeps that copy
+/// while the finer levels' memory is not there, rather than take it out for
+/// one it would fill with zeros, and takes it out once that memory comes.
+#[test]
+fn bakes_read_the_finest_levels_there() {
+    use crate::resource::copies::{COARSER_TESTED, exact_levels, held_bytes, want_level};
+    use crate::resource::levels::coarsest;
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(256, 256, 9, 28, 9, 0);
+    let laid = layout(&description).unwrap();
+    let size = usize::try_from(laid.size).unwrap();
+    let coarse = coarsest(&description);
+    let tail = usize::try_from(held_bytes(&laid, coarse))
+        .unwrap()
+        .next_multiple_of(4096);
+    let (memory, out) = partly_mapped(&description, size, tail);
+    let resource = out.expose_provenance();
+    COARSER_TESTED.store(true, Ordering::Relaxed);
+    let made = exact_levels(|| unsafe { copy_of(resource, Ask::Make) });
+    let (held, _) = made.unwrap();
+    assert!(held.base() > 0 && held.base() <= coarse);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    submit(host, list);
+    assert!(held.filled());
+    assert!(exact_levels(|| unsafe { want_level(resource, 0) }).is_none());
+    assert!(!unsafe { VirtualAlloc(Some(memory), size, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    let taken = exact_levels(|| unsafe { want_level(resource, 0) });
+    assert!(taken.is_some_and(|taken| Arc::ptr_eq(&taken, &held)));
+    COARSER_TESTED.store(false, Ordering::Relaxed);
+    drop(held);
+    release(out);
+    unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
+}
