@@ -19,8 +19,8 @@ use std::sync::{Mutex, PoisonError};
 use ravana_core::switches::{Flag, Rule};
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::{
-    MovieCards, NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_STATE, PLAYING, SLOT_HASH,
-    SLOT_PLAYER, SLOT_TYPE,
+    CARD_PLAYING as PLAYING, CARD_STATE as PLAYER_STATE, MovieCards, NOT_CARDS, PLAYER_FRAME,
+    PLAYER_FRAMES, SLOT_HASH, SLOT_PLAYER, SLOT_TYPE,
 };
 
 /// `RAVANA_TITLE_PACE`, on unless 0: timelines wait for the movie cards.

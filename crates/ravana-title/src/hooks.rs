@@ -33,8 +33,8 @@ pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientP
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
 pub use movies::{
-    MovieCards, NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_STATE, PLAYING, SLOT_HASH,
-    SLOT_PLAYER, SLOT_TYPE,
+    MovieCards, NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_STATE as CARD_STATE,
+    PLAYING as CARD_PLAYING, SLOT_HASH, SLOT_PLAYER, SLOT_TYPE,
 };
 pub use passes::{Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
