@@ -628,7 +628,7 @@ the console's, given in the last column.
 | `lens_flare_shift` | Halvings of the screen lens flares are drawn at; more is softer | `0` to `4` | `2` |
 | `motion_blur` | Blur of what moves fast across the picture | `off`, `on` | `on` |
 | `motion_blur_limit` | Longest streak motion blur draws | `4`, `8`, `12`, `16`, `24`, `32` | `16` |
-| `motion_blur_scale` | Strength of motion blur; 1 is the game's own. With `RAVANA_GENERATION_BLUR=1`, the game is given it divided by the frames shown for each one drawn while DLSS Frame Generation runs | `0.25`, `0.5`, `0.75`, `1`, `1.5`, `2` | `1` |
+| `motion_blur_scale` | Strength of motion blur; 1 is the game's own | `0.25`, `0.5`, `0.75`, `1`, `1.5`, `2` | `1` |
 | `parallax` | Depth of bumpy surfaces such as brick and cobbles | `low`, `medium`, `high`, `ultra` | `medium` |
 | `variable_rate` | Shades parts of the picture at lower rates where detail goes unseen | `off`, `on` | `off` |
 
