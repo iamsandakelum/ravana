@@ -5,8 +5,9 @@
 //! chosen does, and the keys, each a section of the frame. Text wraps
 //! rather than being cut and every line is as wide as the frame, which is
 //! as wide as the console allows; a console too narrow for the frame gets
-//! the compact form, and a low one loses the frame's credits, then the
-//! header, then what the row does, before the rest. The frame takes the
+//! the compact form, and a low one loses the header, then what the row
+//! does, then the page's list, keeping the credits, which go only when not
+//! even the row chosen and the keys fit with them. The frame takes the
 //! console's height too: the page's list grows by empty rows, so that the
 //! keys and the credits sit on its last rows.
 
@@ -85,9 +86,9 @@ pub(crate) fn render(
     let mut lines = Vec::new();
     for (parts, credits) in [
         (Parts::All, true),
-        (Parts::All, false),
-        (Parts::Lower, false),
-        (Parts::Bare, false),
+        (Parts::Lower, true),
+        (Parts::Bare, true),
+        (Parts::Least, true),
         (Parts::Least, false),
     ] {
         lines = draw(parts, credits, 0);
@@ -1061,12 +1062,13 @@ mod tests {
     /// clear of its last column, on every page. A framed screen fills every
     /// row of the console but its last, at every height, on the settings
     /// page with a setting or a download chosen, the saves and the log
-    /// page: a console too low for the whole frame loses its credits first,
-    /// keeping its plain bottom edge, then the header, then what the row
-    /// does, and keeps the settings, the saves page's actions or the logs,
-    /// and the keys, then only the row chosen and the keys, cut below the
-    /// least of them; a taller console grows the page's list by empty rows,
-    /// so that the keys and the frame's end sit on its last rows.
+    /// page: a console too low for the whole frame loses the header first,
+    /// then what the row does, then the settings, the saves page's actions
+    /// or the logs, keeping the row chosen, the keys and the credits, and
+    /// loses the credits only when those three do not fit, keeping its plain
+    /// bottom edge, cut below the least of them; a taller console grows the
+    /// page's list by empty rows, so that the keys and the frame's end sit
+    /// on its last rows.
     #[test]
     fn fits_the_console() {
         let logged = logged(screen());
@@ -1128,9 +1130,9 @@ mod tests {
         for (page, [header, about, list, chosen], keys) in pages {
             let forms = [
                 own_height(page, Parts::All, true),
-                own_height(page, Parts::All, false),
-                own_height(page, Parts::Lower, false),
-                own_height(page, Parts::Bare, false),
+                own_height(page, Parts::Lower, true),
+                own_height(page, Parts::Bare, true),
+                own_height(page, Parts::Least, true),
                 own_height(page, Parts::Least, false),
             ];
             assert_eq!(forms[4], 7);
@@ -1143,12 +1145,12 @@ mod tests {
                     assert_eq!(lines, least[..rows - 1], "{rows}");
                     continue;
                 };
-                assert_eq!(shows("Released under"), form == 0, "{rows}");
-                assert_eq!(shows(header), form < 2, "{rows}: {header}");
-                assert_eq!(shows(about), form < 3, "{rows}: {about}");
-                assert_eq!(shows(list), form < 4, "{rows}: {list}");
+                assert_eq!(shows("Released under"), form < 4, "{rows}");
+                assert_eq!(shows(header), form < 1, "{rows}: {header}");
+                assert_eq!(shows(about), form < 2, "{rows}: {about}");
+                assert_eq!(shows(list), form < 3, "{rows}: {list}");
                 assert!(shows(chosen) && shows(keys), "{rows}: {lines:#?}");
-                let ending = if form == 0 { 4 } else { 2 };
+                let ending = if form < 4 { 4 } else { 2 };
                 assert!(
                     lines[rows - 1 - ending].contains(keys),
                     "{rows}: {lines:#?}"
