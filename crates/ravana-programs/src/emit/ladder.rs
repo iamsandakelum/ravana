@@ -73,7 +73,7 @@ const SCENE_KERNELS: [[u8; 16]; 10] = [
 /// each give half of every result, which shows as blocks aligned to the
 /// screen; so the ladder widens each as it was built, its skips kept,
 /// before any other rung, whatever its switch says but `never`.
-pub(crate) const WHOLE_WAVE: [[u8; 16]; 51] = [
+pub(crate) const WHOLE_WAVE: [[u8; 16]; 53] = [
     digest(b"dd607f0436e0f39e27c6adf6fe0cbf34"),
     digest(b"919fa8da66a6eee03bbca04385f0fc36"),
     digest(b"92328756091f4dd762494dc07e8d80ac"),
@@ -87,6 +87,8 @@ pub(crate) const WHOLE_WAVE: [[u8; 16]; 51] = [
     digest(b"aaae5257e0f784e51f3fb8c73439f192"),
     digest(b"cba79ed7e1b4e5273fa4895a502cef0a"),
     digest(b"89a7c0c9801f34103ade39dfec004736"),
+    digest(b"1b09e725510ea697d0b52aff4bdfaf72"),
+    digest(b"dc5a0dfd197a4c50f3c75b8a48244246"),
     digest(b"8d4befccef0989da2a9313b1d8f56de7"),
     digest(b"b15447e459a98d5cef0e93994dfb847d"),
     digest(b"ee4b3370e5d2bc1956a1eeb15421ebbf"),
