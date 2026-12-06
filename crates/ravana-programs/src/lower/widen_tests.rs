@@ -80,6 +80,12 @@ const ROUNDS_LEFT: u16 = 4;
 /// The first of the two SGPRs holding a permlane's selectors.
 const SELECTOR: u32 = 30;
 
+/// The SGPR pair a lane mask is kept in from one block to a later one.
+const KEPT: u32 = 28;
+
+/// The SGPR a count of a mask's lanes is made in.
+const COUNTED: u32 = 34;
+
 /// The `op_sel` bits of a permlane fetching inactive lanes, the
 /// destination's half select set too, as the console's code sets it.
 const FETCH_INACTIVE: u32 = 0b1001 << 11;
@@ -633,6 +639,57 @@ fn loops_each_console_wave_goes_round_its_own_times() {
                 let doubled = a.wrapping_add(b).wrapping_mul(1 << (rounds - 1));
                 assert_eq!(got, [doubled, rounds, 0, 0], "thread {thread}, s0 {start}");
             }
+        }
+    }
+}
+
+/// The words of a program in which the lanes below 20 of each console wave
+/// set a mask, a branch on an SCC every lane holds alike ends the block,
+/// and a block after it counts the mask's lanes, which every lane stores.
+fn counted_later() -> Vec<u32> {
+    vec![
+        vopc("v_cmp_gt_u32", int(20), LANE),
+        sop1("s_mov_b64", KEPT, VCC_LOW),
+        sopc("s_cmp_eq_u32", 0, 0),
+        sopp("s_cbranch_scc0", 1),
+        vop1("v_mov_b32", RESULTS + 1, int(0)),
+        sop1("s_bcnt1_i32_b64", COUNTED, KEPT),
+        vop1("v_mov_b32", RESULTS, COUNTED),
+        vop1("v_mov_b32", RESULTS + 1, int(0)),
+        vop1("v_mov_b32", RESULTS + 2, int(0)),
+        vop1("v_mov_b32", RESULTS + 3, int(0)),
+    ]
+}
+
+/// A count of a mask's lanes in a block after the one that set it, in a
+/// group of two console waves whose halves meet on their own: the mask is
+/// exchanged at the end of its own block, where a meeting can still start
+/// new blocks, so the program lowers, validates, and every lane stores the
+/// count of the lanes below 20 of its console wave.
+#[test]
+fn counts_a_mask_set_in_an_earlier_block() {
+    let native = program(&words(&counted_later()), THREADS, 0);
+    let prepared = prepare(&native).unwrap();
+    let made = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: LowerModes {
+            pairs: true,
+            ..LowerModes::default()
+        },
+    });
+    let output = made.outcome.unwrap();
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+    for mut gpu in gpus_of_wave(32) {
+        let dwords = ran(&mut gpu, &output, &[0; 8], &vec![0; 4 * THREADS as usize]);
+        for (thread, got) in (0..THREADS).zip(dwords.chunks(4)) {
+            assert_eq!(got, [20, 0, 0, 0], "thread {thread}");
         }
     }
 }
