@@ -600,24 +600,146 @@ impl Sheet {
     /// The header's rows, each `inner` columns wide: the label in its
     /// column and the value wrapped under itself.
     fn header_lines(&self, inner: usize, palette: &Palette) -> Vec<String> {
-        let mut lines = Vec::new();
-        for (label, value) in &self.header {
-            if inner < LABEL + TEXT_LEAST {
-                let head = panel::fit(&[(Tone::Quiet, label.clone())], inner, palette);
-                lines.extend(stacked(head, value, "", &[], inner, palette));
-                continue;
-            }
-            let room = inner - LABEL;
-            for (index, line) in panel::wrap_pieces(value, room, room).iter().enumerate() {
-                lines.push(if index == 0 {
-                    panel::label_row(label, line, inner, palette)
-                } else {
-                    format!("{}{}", " ".repeat(LABEL), panel::fit(line, room, palette))
-                });
-            }
-        }
-        lines
+        self.header
+            .iter()
+            .flat_map(|(label, value)| fact_lines(&Fact::new(label, value.clone()), inner, palette))
+            .collect()
     }
+}
+
+/// The lines of `fact`, each `width` columns wide: its label quietly in
+/// its column and its value wrapped under itself; on a line too narrow for
+/// both, the value goes under the label.
+fn fact_lines(fact: &Fact, width: usize, palette: &Palette) -> Vec<String> {
+    if width < LABEL + TEXT_LEAST {
+        let head = panel::fit(&[(Tone::Quiet, fact.label.clone())], width, palette);
+        return stacked(head, &fact.value, "", &[], width, palette);
+    }
+    let room = width - LABEL;
+    panel::wrap_pieces(&fact.value, room, room)
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                panel::label_row(&fact.label, line, width, palette)
+            } else {
+                format!("{}{}", " ".repeat(LABEL), panel::fit(line, room, palette))
+            }
+        })
+        .collect()
+}
+
+/// The width of a left pane or column asked to be `split` columns wide
+/// in a frame `inner` columns wide inside, leaving room for the divider.
+fn divider(split: usize, inner: usize) -> usize {
+    split.min(inner.saturating_sub(DIVIDER))
+}
+
+/// The lines a pair of facts takes in a band `inner` columns wide inside
+/// whose left column is `split` wide, as the band draws it.
+pub fn pair_height(first: &Fact, second: &Fact, split: usize, inner: usize) -> usize {
+    pair_lines(first, second, divider(split, inner), inner, &PLAIN).len()
+}
+
+/// The lines of a band of `pairs` of facts, each `inner` columns wide.
+fn pairs_lines(pairs: &[(Fact, Fact)], split: usize, inner: usize, palette: &Palette) -> Vec<String> {
+    pairs
+        .iter()
+        .flat_map(|(first, second)| pair_lines(first, second, split, inner, palette))
+        .collect()
+}
+
+/// The lines of a pair of facts, each `inner` columns wide: the first in
+/// the left `split` columns and the second where the right pane of panes
+/// split there starts, as tall as the taller; a first fact whose second
+/// says nothing takes the whole line.
+fn pair_lines(first: &Fact, second: &Fact, split: usize, inner: usize, palette: &Palette) -> Vec<String> {
+    if second.is_empty() {
+        return fact_lines(first, inner, palette);
+    }
+    let right = inner - split - DIVIDER;
+    let gap = " ".repeat(DIVIDER);
+    let left_lines = fact_lines(first, split, palette);
+    let right_lines = fact_lines(second, right, palette);
+    (0..left_lines.len().max(right_lines.len()))
+        .map(|index| {
+            let left_line = left_lines
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| " ".repeat(split));
+            let right_line = right_lines
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| " ".repeat(right));
+            format!("{left_line}{gap}{right_line}")
+        })
+        .collect()
+}
+
+/// The lines of two panes in a frame `inner` columns wide inside, each
+/// with the frame's edges: the left pane `split` columns wide with its
+/// blocks and a rule across it between each two, the right one with its
+/// rows, the shorter pane filled out with blank lines to the taller's
+/// height.
+fn panes_lines(
+    left: &[Vec<Row>],
+    right: &[Row],
+    split: usize,
+    inner: usize,
+    palette: &Palette,
+) -> Vec<String> {
+    let width = inner - split - DIVIDER;
+    let mut lefts: Vec<Option<String>> = Vec::new();
+    for (index, block) in left.iter().enumerate() {
+        if index > 0 {
+            lefts.push(None);
+        }
+        lefts.extend(block_lines(block, split, palette).into_iter().map(Some));
+    }
+    let rights = block_lines(right, width, palette);
+    (0..lefts.len().max(rights.len()))
+        .map(|index| {
+            let right_line = rights
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| " ".repeat(width));
+            match lefts.get(index) {
+                Some(None) => panel::left_rule(split, &right_line, palette),
+                Some(Some(left_line)) => panel::panes(left_line, &right_line, palette),
+                None => panel::panes(&" ".repeat(split), &right_line, palette),
+            }
+        })
+        .collect()
+}
+
+/// The rule of a frame `width` columns wide between two blocks: plain, or
+/// meeting the divider of panes ending `above` it or starting `below` it,
+/// each the width of its left pane, crossing it where the two are one.
+fn rule_between(
+    width: usize,
+    above: Option<usize>,
+    below: Option<usize>,
+    palette: &Palette,
+) -> String {
+    let joints: Vec<(usize, char)> = match (above, below) {
+        (None, None) => return panel::rule(width, palette),
+        (Some(above), Some(below)) if above == below => vec![(above + 3, '┼')],
+        (above, below) => above
+            .map(|split| (split + 3, '┴'))
+            .into_iter()
+            .chain(below.map(|split| (split + 3, '┬')))
+            .collect(),
+    };
+    panel::split_rule(width, &joints, palette)
+}
+
+/// The bottom edge of a frame `width` columns wide that ends under panes,
+/// `joint` where their divider meets it.
+fn base_under(width: usize, joint: (usize, char), palette: &Palette) -> String {
+    let line: String = (1..width.saturating_sub(1))
+        .map(|column| if column == joint.0 { joint.1 } else { '─' })
+        .collect();
+    palette.paint(Tone::Quiet, &format!("╰{line}╯"))
 }
 
 /// Adds `text` after `pieces`, quietly behind a separator, when it fits
@@ -652,9 +774,13 @@ fn trimmed(line: &str) -> String {
     line.trim_end_matches(' ').to_owned()
 }
 
-/// The text of `pieces`, without their tones.
+/// The text of `pieces`, without their tones, glue shown as spaces.
 fn text_of(pieces: &[Piece]) -> String {
-    pieces.iter().map(|(_, text)| text.as_str()).collect()
+    pieces
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<String>()
+        .replace('\u{a0}', " ")
 }
 
 /// The lines of the rows of `block`, each `inner` columns wide.
@@ -961,7 +1087,7 @@ fn with_detail(mut line: String, detail: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Row, Sheet, Under};
+    use super::{Fact, Row, Sheet, Under};
     use crate::panel::{
         BRAND, COLOURED, Glyphs, Mark, NAME, NARROWEST, PLAIN, Palette, Piece, Surface, Tone,
         WIDEST, bottom, frame_width, square_glyph, stray_glyphs, visible_width,
@@ -1172,7 +1298,7 @@ mod tests {
         for (_, value) in &sheet.header {
             add(value);
         }
-        for row in sheet.blocks.iter().flatten() {
+        for row in sheet.blocks.iter().flat_map(|block| block.holds.rows()) {
             let more: &[Under] = match row {
                 Row::Status { text, more, .. } => {
                     add(text);
@@ -1312,7 +1438,7 @@ mod tests {
         let rows: usize = sheet
             .blocks
             .iter()
-            .flatten()
+            .flat_map(|block| block.holds.rows())
             .map(|row| match row {
                 Row::Status { more, .. } | Row::Timed { more, .. } => 1 + more.len(),
                 Row::Item { .. } | Row::Text(_) | Row::Line(_) => 1,
@@ -1552,6 +1678,136 @@ mod tests {
         assert_eq!(uncredited[..uncredited.len() - 1], full[..full.len() - 3]);
         assert_eq!(uncredited.last(), full.last());
         assert_eq!(sheet.clone().credits(false).credits(true), sheet);
+    }
+
+    /// A sheet with a band of facts, joined to the title's section when
+    /// `joined`, two panes and rows under them, its facts and its left pane
+    /// 30 columns wide.
+    fn paned(joined: bool) -> Sheet {
+        let parts = |texts: &[&str]| -> Vec<Piece> {
+            crate::panel::glued_parts(
+                &texts
+                    .iter()
+                    .map(|text| piece(Tone::Plain, text))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let sheet = Sheet::new("ready to play").context("Xbox Series X").pairs(
+            vec![
+                (
+                    Fact::new("graphics", parts(&["RTX 5070 Laptop GPU"])),
+                    Fact::new("display", parts(&["2560x1600", "240 Hz"])),
+                ),
+                (
+                    Fact::new("", parts(&["8 GB", "driver 591.44"])),
+                    Fact::new("saves", parts(&["4 saves", "last written today"])),
+                ),
+            ],
+            30,
+        );
+        let sheet = if joined { sheet.joined() } else { sheet };
+        sheet
+            .panes(
+                vec![
+                    vec![
+                        Row::text(vec![piece(Tone::Plain, "  upscaling")]),
+                        Row::text(vec![piece(Tone::Plain, "  display")]),
+                    ],
+                    vec![Row::text(vec![piece(Tone::Plain, "  get DLSS")])],
+                ],
+                vec![
+                    Row::line(vec![piece(Tone::Bold, "upscaling")], "off by default"),
+                    Row::text(vec![piece(Tone::Plain, "  DLAA")]),
+                    Row::text(vec![piece(Tone::Plain, "  DLSS Quality")]),
+                    Row::text(vec![piece(Tone::Bold, "Enter starts the game")]),
+                ],
+                30,
+            )
+            .block(vec![Row::text(vec![piece(Tone::Quiet, "What it does.")])])
+            .block(vec![Row::line(
+                vec![piece(Tone::Bold, "Enter"), piece(Tone::Quiet, " play")],
+                "arrows choose",
+            )])
+    }
+
+    /// A band of facts lines its right column up with the right pane, a
+    /// fact wrapping only between its parts; two panes are drawn to one
+    /// height, the left one's rule running to the divider and the rules
+    /// above and below meeting it; a band joined to the title's section
+    /// has no rule over it; every line is as wide as the frame at every
+    /// width; and the compact form and the lines for scripts keep every
+    /// fact and row.
+    #[test]
+    fn bands_and_panes() {
+        let sheet = paned(false);
+        let shown: Vec<String> = sheet.framed(71, &PLAIN);
+        let line = |left: &str, gap: &str, right: &str| format!("│ {left:<30}{gap}{right:<33} │");
+        let pane = |left: &str, right: &str| line(left, " │ ", right);
+        let rule = |joint: &str| format!("├{}{joint}{}┤", "─".repeat(32), "─".repeat(35));
+        assert_eq!(
+            shown[2..14],
+            [
+                format!("├{}┤", "─".repeat(68)),
+                line(
+                    "graphics  RTX 5070 Laptop GPU",
+                    "   ",
+                    "display   2560x1600 · 240 Hz"
+                ),
+                line("          8 GB · driver 591.44", "   ", "saves     4 saves ·"),
+                line("", "   ", "          last written today"),
+                rule("┬"),
+                pane("  upscaling", "upscaling          off by default"),
+                pane("  display", "  DLAA"),
+                format!("├{}┤ {:<33} │", "─".repeat(32), "  DLSS Quality"),
+                pane("  get DLSS", "Enter starts the game"),
+                rule("┴"),
+                line("What it does.", "   ", ""),
+                format!("├{}┤", "─".repeat(68)),
+            ]
+        );
+        let joined = paned(true).framed(71, &PLAIN);
+        assert_eq!(joined[2], shown[3], "{joined:#?}");
+        assert_eq!(joined[3..], shown[4..]);
+        for width in NARROWEST..=WIDEST {
+            for palette in [&COLOURED, &PLAIN] {
+                for line in sheet.framed(width + 1, palette) {
+                    assert_eq!(visible_width(&line), width, "{width}: {line}");
+                }
+            }
+        }
+        let compact = sheet.compact(60, &PLAIN).join("\n");
+        let lines = sheet.lines().join("\n");
+        for text in [
+            "graphics  RTX 5070 Laptop GPU",
+            "8 GB · driver 591.44",
+            "upscaling",
+            "get DLSS",
+            "DLSS Quality",
+            "What it does.",
+        ] {
+            assert!(compact.contains(text), "{text}: {compact}");
+            assert!(lines.contains(text), "{text}: {lines}");
+        }
+        assert_eq!(Fact::new("saves", Vec::new()).height(40), 1);
+        assert!(Fact::default().is_empty());
+        let path = Fact::new(
+            "backups",
+            vec![piece(Tone::Plain, r"%LOCALAPPDATA%\Ravana\data\save-backups")],
+        );
+        let alone = Sheet::new("saves")
+            .pairs(vec![(path.clone(), Fact::default())], 30)
+            .framed(71, &PLAIN);
+        assert_eq!(
+            alone[3],
+            format!("│ {:<66} │", r"backups   %LOCALAPPDATA%\Ravana\data\save-backups")
+        );
+        assert_eq!(super::pair_height(&path, &Fact::default(), 30, 66), 1);
+        assert_eq!(
+            super::pair_height(&path, &path, 30, 66),
+            path.height(30).max(path.height(33))
+        );
+        assert!(path.height(30) > 1);
+        assert_eq!(Row::text(vec![piece(Tone::Plain, "a b c")]).height(40), 1);
     }
 
     /// The sheet draws only glyphs of the rounded set, and of the square

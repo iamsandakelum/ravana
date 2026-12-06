@@ -18,6 +18,7 @@
 
 mod logs;
 mod model;
+mod plan;
 mod render;
 mod saves;
 
@@ -133,7 +134,8 @@ pub(crate) struct Screen {
     pub(crate) build: Build,
     /// The game's saves and their backups.
     pub(crate) shelf: Shelf,
-    /// The logs of the game's last starts, read when the log page opens.
+    /// The logs of the game's last starts, read as the screen opens and
+    /// again when the log page opens, counted on a thread of their own.
     pub(crate) logs: Logs,
     /// The downloads whose files are here, read as the screen opens and
     /// after each fetch.
@@ -341,7 +343,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         game: found.map(|(game, _)| game),
         build,
         shelf,
-        logs: Logs::default(),
+        logs: Logs::read(&config.logs_dir()),
         kept: crate::get::kept(config),
         page: Page::Settings,
         row: first_row(),

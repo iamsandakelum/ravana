@@ -1,19 +1,21 @@
 //! What the launch screen shows and changes: the settings in the order the
 //! screen lists them, the presets that set several at once, what each value
-//! reads as on this PC, what each setting does, which settings the runtime
-//! honours, and the lines of `ravana.toml` a change writes. A
+//! reads as on this PC, every value a setting offers with what it would
+//! come to, what each setting does and is by default, which settings the
+//! runtime honours, and the lines of `ravana.toml` a change writes. A
 //! value at its default takes its key out of the file, so the file only
 //! ever holds what was chosen. A setting this build cannot honour yet is
 //! shown as the file holds it, and is never changed or cleared here. Under
 //! the settings come the downloads `ravana get` fetches, each reading ready
-//! with its release once its files are here, and what Enter fetches when
-//! they are not; they write nothing to the file.
+//! with its release once its files are here, and its size when they are
+//! not; they write nothing to the file.
 
 use ravana_core::display::{DisplayMode, FrameRate};
 use ravana_core::graphics::{
     DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, FrameGeneration, FrameKind, TextureDetail,
     Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit,
 };
+use ravana_core::panel;
 use ravana_core::settings::{Change, quoted};
 use ravana_core::{Config, Console, Output};
 
@@ -24,8 +26,14 @@ use crate::pc::Pc;
 /// comes to.
 pub(crate) const NOT_YET: &str = "not in this build yet";
 
+/// [`NOT_YET`] made short, for the list of settings.
+pub(crate) const NOT_YET_BRIEF: &str = "not yet";
+
 /// How far one step moves the dark areas' share.
 const DARK_AREAS_STEP: f32 = 0.1;
+
+/// The values listed of a setting that offers many, around the one set.
+const WINDOW: usize = 6;
 
 /// A setting the screen lists, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +207,27 @@ impl Preset {
         }
     }
 
+    /// What it sets, in parts.
+    fn sets(self) -> Vec<String> {
+        match self {
+            Self::Console => vec![String::from("the game's own upscaler")],
+            Self::Quality => vec![String::from("DLSS Quality")],
+            Self::Balanced => vec![String::from("DLSS Balanced")],
+            Self::Performance => vec![
+                String::from("DLSS Performance"),
+                String::from("textures on demand"),
+            ],
+        }
+    }
+
+    /// `config` with the preset's settings.
+    fn set(self, config: &mut Config) {
+        let (upscaling, frames, textures) = self.values();
+        config.graphics.upscaling = upscaling;
+        config.graphics.frame_generation = frames;
+        config.graphics.texture_detail = textures;
+    }
+
     /// Its upscaling, frame generation and textures.
     const fn values(self) -> (Upscaling, FrameGeneration, TextureDetail) {
         match self {
@@ -245,23 +274,60 @@ pub(crate) struct Here<'a> {
     pub(crate) kept: &'a [Extra],
 }
 
-/// A value as the screen shows it, and a quiet note on the right.
+/// A value as the screen shows it, and a quiet note after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shown {
     /// The value.
     pub(crate) value: String,
-    /// What it comes to or why, quietly; empty for none.
-    pub(crate) note: String,
+    /// What it comes to or why, in parts the screen joins with quiet dots,
+    /// leaving out the last where they do not fit; empty for none.
+    pub(crate) note: Vec<String>,
+    /// The note made short, for where not even its first part fits; empty
+    /// for none.
+    pub(crate) brief: String,
 }
 
 impl Shown {
-    /// `value` with `note`.
+    /// `value` with `note` in one part, or none when it is empty, short
+    /// as it is.
     fn new(value: impl Into<String>, note: impl Into<String>) -> Self {
+        let note: String = note.into();
         Self {
             value: value.into(),
-            note: note.into(),
+            brief: note.clone(),
+            note: if note.is_empty() {
+                Vec::new()
+            } else {
+                vec![note]
+            },
         }
     }
+
+    /// `value` with the note of `parts`, made short as `brief`.
+    fn parts(value: impl Into<String>, parts: &[&str], brief: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            note: parts.iter().map(|part| (*part).to_owned()).collect(),
+            brief: brief.into(),
+        }
+    }
+
+    /// The note in one line, its parts joined by dots.
+    #[cfg(test)]
+    pub(crate) fn note_text(&self) -> String {
+        self.note.join(" · ")
+    }
+}
+
+/// A value a setting offers, as its list of choices shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Choice {
+    /// The value and what it would come to on this PC.
+    pub(crate) shown: Shown,
+    /// Whether it is the value set.
+    pub(crate) current: bool,
+    /// Whether a start honours it.
+    pub(crate) honoured: bool,
 }
 
 /// `upscaling` in words, as spec 15 3.1.4 shows the values.
@@ -302,18 +368,153 @@ fn frame_choices() -> [FrameGeneration; 6] {
     ]
 }
 
-/// How `row` reads with `config` where `here` says: what this build cannot
-/// honour yet reads so in place of its note, FSR upscaling, FSR's frame
-/// generation and DLSS choosing its frames among it.
+/// How `row` reads in the list of settings with `config` where `here`
+/// says: what this build cannot honour yet reads [`NOT_YET_BRIEF`] in place
+/// of its note, FSR upscaling, FSR's frame generation, DLSS choosing its
+/// frames and a borderless window among it.
 pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
     let mut shown = value(row, config, here);
     let fsr = row == Row::Upscaling && matches!(config.graphics.upscaling, Upscaling::Fsr(_));
     let frames =
         row == Row::FrameGeneration && !frame_choices().contains(&config.graphics.frame_generation);
-    if !row.honoured() || fsr || frames {
-        NOT_YET.clone_into(&mut shown.note);
+    let borderless = row == Row::Display && config.display == DisplayMode::Borderless;
+    if !row.honoured() || fsr || frames || borderless {
+        shown.note = vec![NOT_YET_BRIEF.to_owned()];
+        NOT_YET_BRIEF.clone_into(&mut shown.brief);
     }
     shown
+}
+
+/// What `row` is by default, in words, for the head of its choices; none
+/// for a download, which has no default.
+pub(crate) fn default_words(row: Row, config: &Config, here: Here<'_>) -> Option<String> {
+    if matches!(row, Row::Get(_)) {
+        return None;
+    }
+    let mut defaults = config.clone();
+    let _ = reset(&mut defaults);
+    defaults.graphics.texture_detail = TextureDetail::default();
+    Some(format!("{} by default", value(row, &defaults, here).value))
+}
+
+/// The values `row` offers with `config` where `here` says, in the order
+/// the arrows step through them, each with what it would come to: the value
+/// set among them, marked, and added at the end when the screen does not
+/// offer it, as one this build cannot honour; card memory and the dark
+/// areas' share listed only around the value set. A download offers none.
+pub(crate) fn choices(row: Row, config: &Config, here: Here<'_>) -> Vec<Choice> {
+    let graphics = &config.graphics;
+    let all = match row {
+        Row::Get(_) => Vec::new(),
+        Row::Preset => Preset::ALL
+            .into_iter()
+            .map(|preset| {
+                let mut copy = config.clone();
+                preset.set(&mut copy);
+                Choice {
+                    shown: value(row, &copy, here),
+                    current: Preset::of(config) == Some(preset),
+                    honoured: false,
+                }
+            })
+            .collect(),
+        Row::Upscaling => listed(row, config, here, &upscaling_choices(), graphics.upscaling, |copy, value| {
+            copy.graphics.upscaling = value;
+        }),
+        Row::FrameGeneration => listed(row, config, here, &frame_choices(), graphics.frame_generation, |copy, value| {
+            copy.graphics.frame_generation = value;
+        }),
+        Row::FrameRate => listed(row, config, here, &FrameRate::ALL, config.frame_rate, |copy, value| {
+            copy.frame_rate = value;
+        }),
+        Row::Display => listed(row, config, here, &display_choices(), config.display, |copy, value| {
+            copy.display = value;
+        }),
+        Row::Output => listed(row, config, here, &Output::ALL, config.output, |copy, value| {
+            copy.output = value;
+        }),
+        Row::Textures => listed(row, config, here, &TextureDetail::ALL, graphics.texture_detail, |copy, value| {
+            copy.graphics.texture_detail = value;
+        }),
+        Row::CardMemory => listed(row, config, here, &card_memory_choices(here.pc), graphics.vram_limit, |copy, value| {
+            copy.graphics.vram_limit = value;
+        }),
+        Row::DarkAreas => listed(row, config, here, &dark_area_choices(), dark_areas_now(config), |copy, value| {
+            copy.graphics.dark_areas = dark_areas_kept(value);
+        }),
+        Row::Console => listed(row, config, here, &Console::ALL, config.console, |copy, value| {
+            copy.console = value;
+        }),
+        Row::Warm => listed(row, config, here, &[true, false], config.warm, |copy, value| {
+            copy.warm = value;
+        }),
+    };
+    let fixed = row != Row::Output || config.console != Console::SeriesS;
+    let mut all: Vec<Choice> = all
+        .into_iter()
+        .map(|choice| Choice {
+            honoured: choice.honoured && row.honoured() && fixed,
+            ..choice
+        })
+        .collect();
+    if matches!(row, Row::CardMemory | Row::DarkAreas) && all.len() > WINDOW {
+        let at = all.iter().position(|choice| choice.current).unwrap_or(0);
+        let start = at.saturating_sub(2).min(all.len() - WINDOW);
+        all = all.split_off(start);
+        all.truncate(WINDOW);
+    }
+    all
+}
+
+/// The choices of `row` among `offered`, `now` the value set, each read
+/// from a copy of `config` that `set` gives that value: the value set
+/// added at the end when it is not offered, and honoured only when it is.
+fn listed<T: Copy + PartialEq>(
+    row: Row,
+    config: &Config,
+    here: Here<'_>,
+    offered: &[T],
+    now: T,
+    set: impl Fn(&mut Config, T),
+) -> Vec<Choice> {
+    let mut values = offered.to_vec();
+    if !values.contains(&now) {
+        values.push(now);
+    }
+    values
+        .into_iter()
+        .map(|choice| {
+            let mut copy = config.clone();
+            set(&mut copy, choice);
+            Choice {
+                shown: value(row, &copy, here),
+                current: choice == now,
+                honoured: offered.contains(&choice),
+            }
+        })
+        .collect()
+}
+
+/// The dark areas' shares offered: none to the most, a step apart.
+fn dark_area_choices() -> Vec<f32> {
+    (0_u16..)
+        .map(|step| f32::from(step) * DARK_AREAS_STEP)
+        .take_while(|share| *share <= DARK_AREAS_MOST + DARK_AREAS_STEP / 2.0)
+        .collect()
+}
+
+/// The dark areas' share `config` sets, as the offered shares have it.
+fn dark_areas_now(config: &Config) -> f32 {
+    let now = config.graphics.dark_areas.unwrap_or(DARK_AREAS_UNSET);
+    dark_area_choices()
+        .into_iter()
+        .find(|share| (share - now).abs() < DARK_AREAS_STEP / 2.0)
+        .unwrap_or(now)
+}
+
+/// The dark areas' setting that keeps `share`: none at Ravana's default.
+fn dark_areas_kept(share: f32) -> Option<f32> {
+    ((share - DARK_AREAS_UNSET).abs() > f32::EPSILON).then_some(share)
 }
 
 /// The upscaling this build offers: the game's own and DLSS's modes.
@@ -324,30 +525,46 @@ fn upscaling_choices() -> Vec<Upscaling> {
         .collect()
 }
 
-/// How `upscaling` reads with `config` where `here` says: DLSS's mode with
-/// the size the game then draws its scene at for the output, or that its
-/// files are not here yet.
+/// How `upscaling` reads with `config` where `here` says: the game's own as
+/// the console; DLSS's mode with the size the game then draws its scene at
+/// for the output and that size's share of the output's pixels, or that
+/// its files are not here yet; AMD FSR as not in this build yet.
 fn upscaling_shown(upscaling: Upscaling, config: &Config, here: Here<'_>) -> Shown {
     let words = upscaling_words(upscaling);
     let Upscaling::Dlss(mode) = upscaling else {
-        return Shown::new(words, "");
+        return match upscaling {
+            Upscaling::Fsr(_) => Shown::parts(words, &[NOT_YET], NOT_YET_BRIEF),
+            Upscaling::Game | Upscaling::Dlss(_) => {
+                Shown::parts(words, &["as the console"], "")
+            }
+        };
     };
     if !here.kept.contains(&Extra::Dlss) {
-        return Shown::new(words, "needs its files: get DLSS below");
+        return Shown::parts(words, &["needs its files", "get DLSS below"], "no files");
     }
     if config.console == Console::SeriesS {
-        return Shown::new(words, "at the Series S's own sizes");
-    }
-    if mode == DlssMode::Dlaa {
-        return Shown::new(words, "at the output's size");
+        return Shown::parts(words, &["at the Series S's own sizes"], "");
     }
     let output = config.output.resolve(here.pc.display).size();
-    match output.and_then(|output| upscaling.render_size(output).map(|render| (render, output))) {
-        Some(((width, height), (wide, high))) => {
-            Shown::new(words, format!("draws {width}x{height} for {wide}x{high}"))
-        }
-        None => Shown::new(words, ""),
+    let Some((output, render)) =
+        output.and_then(|output| upscaling.render_size(output).map(|render| (output, render)))
+    else {
+        return Shown::new(words, "");
+    };
+    let size = format!("{}x{}", render.0, render.1);
+    if mode == DlssMode::Dlaa {
+        return Shown::parts(words, &[&size, "every pixel"], size.as_str());
     }
+    let share = format!("{}% of the pixels", pixel_share(render, output));
+    Shown::parts(words, &[&size, &share], size.as_str())
+}
+
+/// The share of `output`'s pixels a picture `render` pixels in size has, in
+/// whole hundredths, rounded.
+fn pixel_share(render: (u32, u32), output: (u32, u32)) -> u64 {
+    let drawn = u64::from(render.0) * u64::from(render.1);
+    let whole = (u64::from(output.0) * u64::from(output.1)).max(1);
+    (drawn * 200 + whole) / (whole * 2)
 }
 
 /// How `row`'s value reads with `config` where `here` says, and what it
@@ -357,16 +574,20 @@ fn value(row: Row, config: &Config, here: Here<'_>) -> Shown {
     let pc = here.pc;
     match row {
         Row::Preset => match Preset::of(config) {
-            Some(preset) => Shown::new(preset.name(), ""),
+            Some(preset) => Shown {
+                value: preset.name().to_owned(),
+                note: preset.sets(),
+                brief: String::new(),
+            },
             None => Shown::new("custom", "the settings below"),
         },
         Row::Upscaling => upscaling_shown(graphics.upscaling, config, here),
         Row::FrameGeneration => Shown::new(frames_words(graphics.frame_generation), ""),
         Row::FrameRate => rate_shown(config.frame_rate, here.pc.refresh),
         Row::Display => match config.display {
-            DisplayMode::Fullscreen => Shown::new("fullscreen", ""),
-            DisplayMode::Borderless => Shown::new("borderless window", NOT_YET),
-            DisplayMode::Windowed => Shown::new("window", ""),
+            DisplayMode::Fullscreen => Shown::parts("fullscreen", &["straight to the display"], ""),
+            DisplayMode::Borderless => Shown::parts("borderless window", &[NOT_YET], NOT_YET_BRIEF),
+            DisplayMode::Windowed => Shown::parts("window", &["the desktop around it"], ""),
         },
         Row::Output => output(config, here),
         Row::Textures => {
@@ -395,52 +616,63 @@ fn value(row: Row, config: &Config, here: Here<'_>) -> Shown {
             Some(share) if share <= 0.0 => Shown::new("0.0", "the game's own light only"),
             Some(share) => Shown::new(format!("{share:.1}"), ""),
         },
-        Row::Console => Shown::new(config.console.name(), ""),
+        Row::Console => {
+            let memory = format!("{} GiB of memory", console_gib(config.console));
+            match config.console {
+                Console::SeriesX => Shown::parts(config.console.name(), &[&memory], ""),
+                Console::SeriesS => {
+                    Shown::parts(config.console.name(), &[&memory, "1920x1080"], "")
+                }
+            }
+        }
         Row::Warm => {
             if config.warm {
-                Shown::new("built before play", "")
+                Shown::parts("built before play", &["play does not stall"], "")
             } else {
-                Shown::new("built while playing", "play can stall")
+                Shown::parts("built while playing", &["play can stall"], "stalls")
             }
         }
         Row::Get(extra) => {
             if here.kept.contains(&extra) {
                 Shown::new("ready", extra.release())
             } else {
-                Shown::new(
-                    "not here",
-                    format!("Enter fetches it (about {} MB)", extra.megabytes()),
-                )
+                Shown::new("not here", format!("about {} MB", extra.megabytes()))
             }
         }
     }
+}
+
+/// The memory `console` gives the game, in gibibytes to one decimal.
+pub(crate) fn console_gib(console: Console) -> String {
+    let (optimal, standard) = console.title_memory();
+    panel::gib(u64::try_from(optimal + standard).unwrap_or(u64::MAX))
 }
 
 /// How the output reads, as a start makes it: a Series S and a build Ravana
 /// does not know make their own; auto follows the main display.
 fn output(config: &Config, here: Here<'_>) -> Shown {
     if config.console == Console::SeriesS {
-        return Shown::new("1920x1080", "the Series S makes its own");
+        return Shown::parts("1920x1080", &["the Series S makes its own"], "Series S's own");
     }
     let setting = match config.output {
         Output::Auto => String::from("auto"),
         output => size_words(output),
     };
     if !here.known {
-        return Shown::new(
+        return Shown::parts(
             setting,
-            "3840x2160, the game's own: Ravana does not know this build",
+            &["3840x2160, the game's own", "Ravana does not know this build"],
+            "3840x2160",
         );
     }
     match (config.output, here.pc.display) {
-        (Output::Auto, Some(_)) => Shown::new(
-            setting,
-            format!(
-                "{} for this display",
-                size_words(config.output.resolve(here.pc.display))
-            ),
-        ),
-        (Output::Auto, None) => Shown::new(setting, "3840x2160: no display was found"),
+        (Output::Auto, Some(_)) => {
+            let size = size_words(config.output.resolve(here.pc.display));
+            Shown::parts(setting, &[&format!("{size} for this display")], size)
+        }
+        (Output::Auto, None) => {
+            Shown::parts(setting, &["3840x2160: no display was found"], "3840x2160")
+        }
         _ => Shown::new(setting, ""),
     }
 }
@@ -493,19 +725,28 @@ fn stepped<T: Copy + PartialEq>(choices: &[T], now: T, back: bool) -> Option<T> 
 /// display's refreshes are no whole number of its frames, as for
 /// unlimited.
 fn rate_shown(rate: FrameRate, refresh: Option<f64>) -> Shown {
-    const VARIABLE: &str = "untested; wants variable refresh";
+    const VARIABLE: [&str; 2] = ["untested", "wants variable refresh"];
     match rate.per_second() {
         Some(30) => Shown::new("30 a second", "as the console"),
         Some(frames) => {
-            let refreshes = refresh.map(|hertz| hertz / f64::from(frames));
-            let uneven = refreshes.is_some_and(|share| (share - share.round()).abs() > 0.05);
-            Shown::new(
-                format!("{frames} a second"),
-                if uneven { VARIABLE } else { "untested" },
-            )
+            let words = format!("{frames} a second");
+            if uneven(frames, refresh) {
+                Shown::parts(words, &VARIABLE, VARIABLE[0])
+            } else {
+                Shown::new(words, VARIABLE[0])
+            }
         }
-        None => Shown::new("unlimited", VARIABLE),
+        None => Shown::parts("unlimited", &VARIABLE, VARIABLE[0]),
     }
+}
+
+/// Whether `frames` a second go unevenly onto a display refreshing
+/// `refresh` times a second, when that is known: its refreshes no whole
+/// number of frames.
+pub(crate) fn uneven(frames: u32, refresh: Option<f64>) -> bool {
+    refresh
+        .map(|hertz| hertz / f64::from(frames))
+        .is_some_and(|share| (share - share.round()).abs() > 0.05)
 }
 
 /// Moves `row` of `config` one value on, or back when `back`, where `here`
@@ -663,12 +904,151 @@ pub(crate) mod tests {
     use ravana_core::settings::Change;
     use ravana_core::{Config, ConfigOverrides, Console, Output};
 
-    use super::{Here, NOT_YET, Preset, Row, reset, shown, step, value, writes};
+    use super::{
+        Choice, Here, NOT_YET, NOT_YET_BRIEF, Preset, Row, choices, default_words, reset, shown,
+        step, value, writes,
+    };
     use crate::get::Extra;
     use crate::pc::Pc;
 
     /// No change to write.
     const NONE: Vec<Change> = Vec::new();
+
+    /// Each choice of `listed` as its words and its note in one line, the
+    /// current one marked with an asterisk.
+    fn read_out(listed: &[Choice]) -> Vec<String> {
+        listed
+            .iter()
+            .map(|choice| {
+                let mark = if choice.current { "*" } else { "" };
+                format!("{mark}{} | {}", choice.shown.value, choice.shown.note_text())
+            })
+            .collect()
+    }
+
+    /// Every value upscaling offers reads with what it comes to on the
+    /// laptop's 1440p output: the size DLSS draws and its share of the
+    /// output's pixels, DLAA every pixel, the game's own as the console;
+    /// the value set is marked; without DLSS's files each DLSS mode says
+    /// it needs them; an AMD FSR mode set by hand is listed at the end, not
+    /// honoured, as not in this build yet.
+    #[test]
+    fn upscaling_choices_read_for_this_pc() {
+        let pc = laptop();
+        let mut config = config(PathBuf::from("home"));
+        config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
+        let fetched = Here {
+            kept: &[Extra::Dlss],
+            ..here(&pc)
+        };
+        let listed = choices(Row::Upscaling, &config, fetched);
+        assert_eq!(
+            read_out(&listed),
+            [
+                "the game's own | as the console",
+                "DLAA | 2560x1440 · every pixel",
+                "DLSS Quality | 1706x960 · 44% of the pixels",
+                "*DLSS Balanced | 1484x835 · 34% of the pixels",
+                "DLSS Performance | 1280x720 · 25% of the pixels",
+                "DLSS Ultra Performance | 853x480 · 11% of the pixels",
+            ]
+        );
+        assert!(listed.iter().all(|choice| choice.honoured));
+        assert_eq!(listed[3].shown.brief, "1484x835");
+        let missing = choices(Row::Upscaling, &config, here(&pc));
+        assert_eq!(missing[2].shown.note_text(), "needs its files · get DLSS below");
+        assert_eq!(missing[2].shown.brief, "no files");
+        config.graphics.upscaling = Upscaling::Fsr(FsrMode::Quality);
+        let hand = choices(Row::Upscaling, &config, fetched);
+        assert_eq!(hand.len(), 7);
+        let last = &hand[6];
+        assert!(last.current && !last.honoured);
+        assert_eq!(
+            (last.shown.note_text().as_str(), last.shown.brief.as_str()),
+            (NOT_YET, NOT_YET_BRIEF)
+        );
+    }
+
+    /// The two-choice settings say briefly what each choice means; card
+    /// memory offers auto and the card's sizes; the dark areas' share
+    /// lists six values around the one set; the presets and textures,
+    /// which this build cannot honour, list theirs unhonoured; a download
+    /// offers none; and each setting names its default but a download.
+    #[test]
+    fn every_setting_lists_its_choices() {
+        let pc = laptop();
+        let config = config(PathBuf::from("home"));
+        let at = here(&pc);
+        let read = |row| read_out(&choices(row, &config, at));
+        assert_eq!(
+            read(Row::Display),
+            [
+                "*fullscreen | straight to the display",
+                "window | the desktop around it"
+            ]
+        );
+        assert_eq!(
+            read(Row::Console),
+            [
+                "*Xbox Series X | 13.5 GiB of memory",
+                "Xbox Series S | 7.6 GiB of memory · 1920x1080"
+            ]
+        );
+        assert_eq!(
+            read(Row::Warm),
+            [
+                "*built before play | play does not stall",
+                "built while playing | play can stall"
+            ]
+        );
+        assert_eq!(
+            read(Row::CardMemory),
+            [
+                "*auto | 8 GB on this card",
+                "6 GB | ",
+                "7 GB | ",
+                "8 GB | "
+            ]
+        );
+        assert_eq!(
+            read(Row::DarkAreas),
+            [
+                "0.6 | ",
+                "0.7 | ",
+                "*0.8 | Ravana's default",
+                "0.9 | ",
+                "1.0 | ",
+                "1.1 | "
+            ]
+        );
+        let mut far = config.clone();
+        far.graphics.dark_areas = Some(4.0);
+        let top = read_out(&choices(Row::DarkAreas, &far, at));
+        assert_eq!(top.first().map(String::as_str), Some("3.5 | "));
+        assert_eq!(top.last().map(String::as_str), Some("*4.0 | "));
+        let presets = choices(Row::Preset, &config, at);
+        assert_eq!(
+            read_out(&presets),
+            [
+                "*as the console | the game's own upscaler",
+                "quality | DLSS Quality",
+                "balanced | DLSS Balanced",
+                "performance | DLSS Performance · textures on demand"
+            ]
+        );
+        assert!(presets.iter().all(|choice| !choice.honoured));
+        assert!(choices(Row::Textures, &config, at).iter().all(|choice| !choice.honoured));
+        assert!(choices(Row::Get(Extra::Dlss), &config, at).is_empty());
+        assert_eq!(read(Row::FrameRate).len(), 6);
+        assert_eq!(read(Row::FrameGeneration).len(), 6);
+        assert_eq!(read(Row::Output)[0], "*auto | 2560x1440 for this display");
+        let words = |row| default_words(row, &config, at);
+        assert_eq!(words(Row::Upscaling).as_deref(), Some("the game's own by default"));
+        assert_eq!(words(Row::Preset).as_deref(), Some("as the console by default"));
+        assert_eq!(words(Row::DarkAreas).as_deref(), Some("0.8 by default"));
+        assert_eq!(words(Row::Warm).as_deref(), Some("built before play by default"));
+        assert_eq!(words(Row::Get(Extra::Fsr)), None);
+    }
 
     /// The settings with nothing chosen, Ravana's home in `home`.
     pub(crate) fn config(home: PathBuf) -> Config {
@@ -723,13 +1103,14 @@ pub(crate) mod tests {
         };
         let read = |row| {
             let read = shown(row, &config, at);
-            (read.value, read.note)
+            let note = read.note_text();
+            (read.value, note)
         };
         assert_eq!(
             read(Row::Get(Extra::Dlss)),
             (
                 String::from("not here"),
-                String::from("Enter fetches it (about 67 MB)")
+                String::from("about 67 MB")
             )
         );
         assert_eq!(
@@ -738,7 +1119,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             read(Row::Get(Extra::D3d12)).1,
-            "Enter fetches it (about 3 MB)"
+            "about 3 MB"
         );
         assert_eq!(
             Row::ALL[11..],
@@ -773,8 +1154,8 @@ pub(crate) mod tests {
         assert_eq!(Preset::of(&config), None);
         let read = shown(Row::Preset, &config, here(&pc));
         assert_eq!(
-            (read.value.as_str(), read.note.as_str()),
-            ("custom", NOT_YET)
+            (read.value.as_str(), read.note_text().as_str()),
+            ("custom", NOT_YET_BRIEF)
         );
         assert_eq!(step(Row::Preset, &mut config, here(&pc), false), NONE);
     }
@@ -787,7 +1168,7 @@ pub(crate) mod tests {
         let pc = laptop();
         let config = config(PathBuf::from("home"));
         let old = here(&pc);
-        let note = |row| value(row, &config, old).note;
+        let note = |row| value(row, &config, old).note_text();
         assert_eq!(note(Row::Output), "2560x1440 for this display");
         assert_eq!(note(Row::Textures), "on demand on this 8 GB card");
         assert_eq!(note(Row::CardMemory), "8 GB on this card");
@@ -800,11 +1181,11 @@ pub(crate) mod tests {
         };
         let desktop = here(&big);
         assert_eq!(
-            value(Row::Textures, &config, desktop).note,
+            value(Row::Textures, &config, desktop).note_text(),
             "all detail on this 16 GB card"
         );
         assert_eq!(
-            shown(Row::Output, &config, desktop).note,
+            shown(Row::Output, &config, desktop).note_text(),
             "3840x2160: no display was found"
         );
         let unknown = Here {
@@ -813,7 +1194,7 @@ pub(crate) mod tests {
         };
         assert!(
             shown(Row::Output, &config, unknown)
-                .note
+                .note_text()
                 .ends_with("Ravana does not know this build")
         );
         let mut small = config.clone();
@@ -837,35 +1218,35 @@ pub(crate) mod tests {
         let at = here(&pc);
         let upscaling = shown(Row::Upscaling, &config, at);
         assert_eq!(
-            (upscaling.value.as_str(), upscaling.note.as_str()),
-            ("DLSS Quality", "needs its files: get DLSS below")
+            (upscaling.value.as_str(), upscaling.note_text().as_str()),
+            ("DLSS Quality", "needs its files · get DLSS below")
         );
         let fetched = Here {
             kept: &[Extra::Dlss],
             ..at
         };
         assert_eq!(
-            shown(Row::Upscaling, &config, fetched).note,
-            "draws 1706x960 for 2560x1440"
+            shown(Row::Upscaling, &config, fetched).note_text(),
+            "1706x960 · 44% of the pixels"
         );
         let mut fsr = config.clone();
         fsr.graphics.upscaling = Upscaling::Fsr(FsrMode::Quality);
-        assert_eq!(shown(Row::Upscaling, &fsr, at).note, NOT_YET);
+        assert_eq!(shown(Row::Upscaling, &fsr, at).note_text(), NOT_YET_BRIEF);
         let frames = shown(Row::FrameGeneration, &config, at);
         assert_eq!(frames.value, "DLSS 4x");
-        assert_eq!(frames.note, "");
+        assert_eq!(frames.note_text(), "");
         let mut fsr_frames = config.clone();
         fsr_frames.graphics.frame_generation = FrameGeneration::Fsr2x;
-        assert_eq!(shown(Row::FrameGeneration, &fsr_frames, at).note, NOT_YET);
-        assert_eq!(shown(Row::FrameRate, &config, at).note, "as the console");
-        assert_eq!(shown(Row::Textures, &config, at).note, NOT_YET);
-        assert_eq!(shown(Row::DarkAreas, &config, at).note, "Ravana's default");
-        assert_eq!(shown(Row::Display, &config, at).note, NOT_YET);
+        assert_eq!(shown(Row::FrameGeneration, &fsr_frames, at).note_text(), NOT_YET_BRIEF);
+        assert_eq!(shown(Row::FrameRate, &config, at).note_text(), "as the console");
+        assert_eq!(shown(Row::Textures, &config, at).note_text(), NOT_YET_BRIEF);
+        assert_eq!(shown(Row::DarkAreas, &config, at).note_text(), "Ravana's default");
+        assert_eq!(shown(Row::Display, &config, at).note_text(), NOT_YET_BRIEF);
         assert!(Row::Warm.honoured());
         let warm = shown(Row::Warm, &config, at);
         assert_eq!(
-            (warm.value.as_str(), warm.note.as_str()),
-            ("built before play", "")
+            (warm.value.as_str(), warm.note_text().as_str()),
+            ("built before play", "play does not stall")
         );
         let before = config.clone();
         assert_eq!(step(Row::Textures, &mut config, at, false), NONE);
@@ -910,9 +1291,10 @@ pub(crate) mod tests {
         let mut written = Vec::new();
         while let Some(change) = step(Row::FrameRate, &mut config, at, false).pop() {
             let read = shown(Row::FrameRate, &config, at);
-            written.push((change.value, read.value, read.note));
+            let note = read.note_text();
+            written.push((change.value, read.value, note));
         }
-        let variable = "untested; wants variable refresh";
+        let variable = "untested · wants variable refresh";
         let expected = [
             ("40", "40 a second", "untested"),
             ("60", "60 a second", "untested"),
@@ -936,7 +1318,7 @@ pub(crate) mod tests {
         assert_eq!(config.frame_rate, FrameRate::Thirty);
         let read = shown(Row::FrameRate, &config, at);
         assert_eq!(
-            (read.value.as_str(), read.note.as_str()),
+            (read.value.as_str(), read.note_text().as_str()),
             ("30 a second", "as the console")
         );
     }
