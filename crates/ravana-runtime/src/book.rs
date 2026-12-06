@@ -130,8 +130,9 @@ fn took_line(label: &str, value: &str, took: Option<Takes>) -> String {
 
 /// What the settings' values are read against in the game's process: the
 /// main display and its refresh, the card's memory, its RTX series by its
-/// name, whether Ravana knows the build, `known`, whether
-/// the game's ray-tracing structures are built and whether DLSS started.
+/// name, whether Ravana knows the build, `known`, whether the game's
+/// ray-tracing structures are built, whether DLSS started and whether
+/// AMD's FidelityFX libraries loaded.
 fn context(known: bool) -> Context {
     let card = ravana_d3d::probe::preferred_card().ok();
     let output = ravana_d3d::probe::main_output();
@@ -148,7 +149,8 @@ fn context(known: bool) -> Context {
         card_memory: card.map_or(0, |card| card.memory),
         known,
         structures: ravana_graphics::structures::on(),
-        dlss: ravana_graphics::upscale::started().is_ok(),
+        dlss: ravana_graphics::upscale::library::dlss().is_some(),
+        fsr: ravana_graphics::upscale::ffx::api().is_some(),
     }
 }
 
@@ -553,6 +555,7 @@ mod tests {
                 known: true,
                 structures: false,
                 dlss: false,
+                fsr: false,
             },
             file: None,
             game: game_settings(),

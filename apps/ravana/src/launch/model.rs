@@ -65,7 +65,7 @@ impl Row {
                 "NVIDIA DLSS for any RTX card, frame generation for RTX 40 and 50 cards, from NVIDIA's GitHub and checked by NVIDIA's signature. DLSS upscaling uses it."
             }
             Self::Get(Extra::Fsr) => {
-                "AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's signature. Nothing uses it yet."
+                "AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's signature. FSR upscaling uses it."
             }
             Self::Get(Extra::D3d12) => {
                 "Microsoft's newer Direct3D 12 runtime, from nuget.org and checked by known hashes and Microsoft's signature. Windows 11 has a current one already."
@@ -106,6 +106,7 @@ impl Here<'_> {
             known: self.known,
             structures: false,
             dlss: self.kept.contains(&Extra::Dlss),
+            fsr: self.kept.contains(&Extra::Fsr),
         }
     }
 }

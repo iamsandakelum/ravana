@@ -339,7 +339,7 @@ fn dlss_runs_where_it_can() {
 
 /// A texture of the test's own: `size`, DXGI `format`, `flags`, made in
 /// `state`.
-fn stand_in(
+pub(super) fn stand_in(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     size: [u32; 2],
     format: i32,
@@ -481,7 +481,7 @@ fn run_on_stand_ins(
 
 /// Closes `list`, runs it on a queue of its own and waits for the card,
 /// at most 30 seconds, the device still there after.
-fn run_and_wait(
+pub(super) fn run_and_wait(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
 ) {

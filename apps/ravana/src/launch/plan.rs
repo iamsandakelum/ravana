@@ -9,7 +9,7 @@
 use ravana_core::choices::{self, Setting};
 use ravana_core::display::{DisplayMode, Vrr};
 use ravana_core::graphics::{
-    DARK_AREAS_UNSET, DlssMode, DlssModel, FrameKind, RayTracing, Upscaling, VramLimit,
+    DARK_AREAS_UNSET, DlssMode, DlssModel, FrameKind, FsrMode, RayTracing, Upscaling, VramLimit,
 };
 use ravana_core::panel::Tone;
 use ravana_core::{Console, Output};
@@ -235,14 +235,15 @@ fn output_size(screen: &Screen) -> (u32, u32) {
 /// The picture's step: which upscaler makes the output, and from what
 /// size, the upscaling set or Ravana's choice for the card and DLSS's
 /// files, DLSS naming the model it runs with unless it is DLSS's own; the
-/// game's own where DLSS's files are not here or AMD FSR is asked for, as a
-/// start then runs it, until D gets DLSS's files where an RTX card would
-/// use them.
+/// game's own where the files of the DLSS or AMD FSR mode set are not
+/// here, as a start then runs it, until D gets DLSS's files where an RTX
+/// card would use them.
 fn picture(screen: &Screen) -> String {
     let config = &screen.config;
     let output = output_size(screen);
     let size = format!("{}x{}", output.0, output.1);
     let dlss = screen.kept.contains(&Extra::Dlss);
+    let fsr = screen.kept.contains(&Extra::Fsr);
     let rtx = screen.pc.rtx();
     let upscaling = config.graphics.upscaling_runs(screen.pc.series(), dlss);
     let model = match config.graphics.model_runs(screen.pc.series()) {
@@ -260,7 +261,15 @@ fn picture(screen: &Screen) -> String {
             format!("the game's own upscaler makes {size} until D gets DLSS")
         }
         Upscaling::Game => format!("the game's own upscaler makes {size}"),
-        Upscaling::Fsr(_) => format!("the game's own upscaler makes {size}, not AMD FSR"),
+        Upscaling::Fsr(_) if !fsr => format!("the game's own upscaler makes {size}, not FSR"),
+        Upscaling::Fsr(_) if config.console == Console::SeriesS => {
+            String::from("FSR works at the Series S's own sizes")
+        }
+        Upscaling::Fsr(FsrMode::Native) => format!("FSR smooths all of {size}"),
+        Upscaling::Fsr(_) => match upscaling.render_size(output) {
+            Some((width, height)) => format!("FSR rebuilds {width}x{height} to {size}"),
+            None => format!("FSR rebuilds the picture to {size}"),
+        },
         Upscaling::Dlss(_) if !dlss => {
             format!("the game's own upscaler makes {size}, not DLSS")
         }

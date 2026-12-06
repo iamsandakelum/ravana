@@ -1993,20 +1993,20 @@ mod tests {
 │ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and NVIDIA's model rebuilds the │
 │   DLSS model          auto · M                     │ detail at the output's size; the game's own upscaler is the  │
 │   sharpening          auto · 0.5 with DLSS         │ one the console uses.                                        │
-│   frame generation    off                          │ ● auto                    DLSS Balanced · 1484x835           │
-│   ray tracing         off · no rays                │   the game's own          as the console                     │
-│   frame rate          30 a second · as the console │   DLAA                    2560x1440 · every pixel            │
-│   display             fullscreen                   │   DLSS Quality            1706x960 · 44% of the pixels       │
-│   output              auto · 2560x1440             │   DLSS Balanced           1484x835 · 34% of the pixels       │
-│   textures            auto · on demand             │   DLSS Performance        1280x720 · 25% of the pixels       │
-│   card memory         auto · 8 GB on this card     │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
-│   dark areas          0.8 · Ravana's default       │ Enter starts the game                                        │
-│   console             Xbox Series X                │ · the 4 saves are backed up first                            │
-│   pipelines           built before play            │ · the pipelines are built before play                        │
-├────────────────────────────────────────────────────┤ · DLSS rebuilds 1484x835 to 2560x1440 with model M           │
-│   get DLSS            ready · Streamline v2.14.16  │ · NIS sharpens DLSS's picture at 0.5                         │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · fullscreen on the 2560x1600 display                        │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · 30 frames a second, each shown 8 times                     │
+│   frame generation    off                          │ ● auto                       DLSS Balanced · 1484x835        │
+│   ray tracing         off · no rays                │   the game's own             as the console                  │
+│   frame rate          30 a second · as the console │   DLAA                       2560x1440 · every pixel         │
+│   display             fullscreen                   │   DLSS Quality               1706x960 · 44% of the pixels    │
+│   output              auto · 2560x1440             │   DLSS Balanced              1484x835 · 34% of the pixels    │
+│   textures            auto · on demand             │   DLSS Performance           1280x720 · 25% of the pixels    │
+│   card memory         auto · 8 GB on this card     │   DLSS Ultra Performance     853x480 · 11% of the pixels     │
+│   dark areas          0.8 · Ravana's default       │   AMD FSR Native AA          2560x1440 · every pixel         │
+│   console             Xbox Series X                │   AMD FSR Quality            1706x960 · 44% of the pixels    │
+│   pipelines           built before play            │   AMD FSR Balanced           1505x847 · 35% of the pixels    │
+├────────────────────────────────────────────────────┤   AMD FSR Performance        1280x720 · 25% of the pixels    │
+│   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Ultra Performance  853x480 · 11% of the pixels     │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ Enter starts the game                                        │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440 with model M           │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset                               arrows choose and change │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2026,16 +2026,16 @@ mod tests {
 │   frame generation    off                          │ upscaler is the one the console uses.  │
 │   ray tracing         off · no rays                │ ● auto                                 │
 │   frame rate          30 a second · as the console │   the game's own                       │
-│   display             fullscreen                   │   DLAA                    2560x1440    │
-│   output              auto · 2560x1440             │   DLSS Quality            1706x960     │
-│   textures            auto · on demand             │   DLSS Balanced           1484x835     │
-│   card memory         auto · 8 GB on this card     │   DLSS Performance        1280x720     │
-│   dark areas          0.8 · Ravana's default       │   DLSS Ultra Performance  853x480      │
-│   console             Xbox Series X                │ Enter starts the game                  │
-│   pipelines           built before play            │ · the 4 saves are backed up first      │
-├────────────────────────────────────────────────────┤ · the pipelines are built before play  │
-│   get DLSS            ready · Streamline v2.14.16  │ · DLSS rebuilds 1484x835 to 2560x1440  │
-│   and 2 more                                       │   with model M                         │
+│   display             fullscreen                   │   DLAA                       2560x1440 │
+│   output              auto · 2560x1440             │   DLSS Quality               1706x960  │
+│   textures            auto · on demand             │   DLSS Balanced              1484x835  │
+│   card memory         auto · 8 GB on this card     │   DLSS Performance           1280x720  │
+│   dark areas          0.8 · Ravana's default       │   DLSS Ultra Performance     853x480   │
+│   console             Xbox Series X                │   AMD FSR Native AA          2560x1440 │
+│   pipelines           built before play            │   AMD FSR Quality            1706x960  │
+├────────────────────────────────────────────────────┤   AMD FSR Balanced           1505x847  │
+│   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Performance        1280x720  │
+│   and 2 more                                       │   AMD FSR Ultra Performance  853x480   │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2181,11 +2181,11 @@ mod tests {
         let (row, rays) = (at("dark areas"), at("ray tracing"));
         assert_eq!(
             lines[row],
-            "│   dark areas          0.8 · not with ray tracing   │ Enter starts the game                                        │"
+            "│   dark areas          0.8 · not with ray tracing   │   AMD FSR Native AA          2560x1440 · every pixel         │"
         );
         assert_eq!(
             lines[rays],
-            "│   ray tracing         hardware · not yet           │   the game's own          as the console                     │"
+            "│   ray tracing         hardware · not yet           │   the game's own             as the console                  │"
         );
         for (index, line) in lines
             .iter()
@@ -2690,7 +2690,7 @@ mod tests {
 │   preset              balanced · DLSS Balanced     │ get FSR                                   AMD FSR SDK v2.4.0 │
 │   upscaling           auto · DLSS Balanced         │ AMD FSR Upscaling and Frame Generation for any card,         │
 │   DLSS model          auto · M                     │ machine-learned on recent Radeon cards, checked by AMD's     │
-│   sharpening          auto · 0.5 with DLSS         │ signature. Nothing uses it yet.                              │
+│   sharpening          auto · 0.5 with DLSS         │ signature. FSR upscaling uses it.                            │
 │   frame generation    off                          │ Enter fetches FSR                                            │
 │   ray tracing         off · no rays                │ · about 83 MB from AMD's GitHub                              │
 │   frame rate          30 a second · as the console │ · every file checked by AMD's signature                      │
