@@ -21,7 +21,8 @@ use ravana_core::switches::{Flag, Rule};
 
 use super::{
     ARCHIVE, BOOK_FOLDER, Card, Mode, Options, Order, Places, SAMPLER_ORDER, WORDS, Work,
-    book_source, fingerprint, marks_of, pending_of, plans, shipped, stages,
+    book_source, fingerprint, marks_of, pending_of, plans, shipped, stages, structures_kept,
+    with_structures,
 };
 use crate::run::Prepared;
 
@@ -137,6 +138,8 @@ pub(crate) fn prepare(config: &Config, game: &Prepared) -> Option<Ready> {
     }
     let card = Card::preferred();
     let translator = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
+    let kept = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
+    let translator = with_structures(translator, kept);
     let folder = config.cache_dir().join(BOOK_FOLDER);
     let archive = game.game_dir.join(ARCHIVE);
     let options = Options {
@@ -198,6 +201,7 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
         options,
         shipped,
         asked: Order::read(&folder).asked,
+        structures: structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok()),
         places,
         quiet: Some(quiet.clone()),
     };

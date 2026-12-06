@@ -425,6 +425,16 @@ pub fn read_book(folder: &Path) -> std::io::Result<(Vec<Entry>, ShaderIndex)> {
     Ok((entries, found))
 }
 
+/// The container of hash `hash` from the book's shaders `file`, found by
+/// the `shaders` index; none when it is not there or does not read.
+pub fn container(file: &mut File, shaders: &ShaderIndex, hash: &[u8; 32]) -> Option<Vec<u8>> {
+    let &(_, at, bytes) = shaders.get(hash)?;
+    let mut container = vec![0_u8; usize::try_from(bytes).ok()?];
+    file.seek(SeekFrom::Start(at)).ok()?;
+    file.read_exact(&mut container).ok()?;
+    Some(container)
+}
+
 /// The record of the pipeline `entry` read back from the book in
 /// `folder`, its shaders interned from their containers there, given the
 /// `shaders` index; none when a shader or the state does not read.
@@ -432,10 +442,7 @@ pub fn record_of(folder: &Path, entry: &Entry, shaders: &ShaderIndex) -> Option<
     let mut file = File::open(folder.join(SHADERS)).ok()?;
     let mut stages = Vec::with_capacity(entry.stages.len());
     for (number, hash) in &entry.stages {
-        let &(_, at, bytes) = shaders.get(hash)?;
-        let mut container = vec![0_u8; usize::try_from(bytes).ok()?];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut container).ok()?;
+        let container = container(&mut file, shaders, hash)?;
         stages.push(intern(stage_name(*number)?, &container));
     }
     let state = match &entry.state {
