@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::nameless::Why;
-use super::slabs::{give_range, scratch_size, take_range};
+use super::slabs::{give_range, let_go, scratch_size, take_range};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, COMPACTED, COUNTS, Inputs, Instances, Job,
     Refusal, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES, at,
@@ -42,6 +42,18 @@ fn ranges_are_cut_first_fit_and_joined() {
     give_range(&mut ranges, 0, 1024);
     give_range(&mut ranges, 1024, 512);
     assert_eq!(ranges, BTreeMap::from([(0, 4096)]));
+}
+
+/// Of the buffers of structures no range of is taken, those made for one
+/// structure go, and shared ones but the first; buffers in use stay.
+#[test]
+fn idle_buffers_go_but_one_spare() {
+    let mut spare = false;
+    let gone: Vec<bool> = [(true, false), (false, false), (true, false), (true, true)]
+        .into_iter()
+        .map(|(idle, own)| let_go(idle, own, &mut spare))
+        .collect();
+    assert_eq!(gone, [false, false, true, true]);
 }
 
 /// Scratch comes in powers of two from 1 MiB.

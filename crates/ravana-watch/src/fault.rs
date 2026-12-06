@@ -55,12 +55,15 @@ thread_local! {
 }
 
 /// Puts the handler first in the process's chain, once; true when it is
-/// in place.
+/// in place. The plain handler of the fault-tolerant routines is told it
+/// is not wanted, so one asked for later is not put in front of it.
 pub fn install() -> bool {
     *INSTALLED.get_or_init(|| {
-        ravana_sys::fault::add(handle, Position::First).is_some_and(|registration| {
-            registration.keep();
-            true
+        ravana_sys::safe::handled_by(|| {
+            ravana_sys::fault::add(handle, Position::First).is_some_and(|registration| {
+                registration.keep();
+                true
+            })
         })
     })
 }

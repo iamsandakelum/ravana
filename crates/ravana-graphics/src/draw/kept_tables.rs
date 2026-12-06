@@ -85,7 +85,7 @@ fn checks() -> bool {
 const CHECKED_ONE_IN: u32 = 16;
 
 /// Whether the kept table this thread just copied in is to be checked:
-/// with checks on, the first of every [`CHECKED_ONE_IN`] it copies.
+/// with checks on, the first of every `CHECKED_ONE_IN` (16) it copies.
 pub fn check_due() -> bool {
     checks()
         && COPIED_HERE.with(|copied| {
