@@ -7,20 +7,23 @@
 //! transition ends in as the copy can take it, and an unordered-access
 //! barrier naming a texture with a copy waits for every unordered access.
 //! Pipeline syncs and enhanced barrier groups wait for every unordered
-//! access; the groups are not read.
+//! access; the groups are not read. Records run as made, where the device
+//! takes enhanced barriers, are ordered after earlier work by one global
+//! barrier to the argument fetch.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
-    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_GLOBAL, D3D12_FEATURE_D3D12_OPTIONS12,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_ALIASING_BARRIER,
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_UAV,
-    D3D12_RESOURCE_UAV_BARRIER, ID3D12Device, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList7,
+    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
+    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_GLOBAL_BARRIER,
+    D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
 };
 use windows::core::Interface;
 
@@ -157,7 +160,7 @@ fn any_aliasing() -> D3D12_RESOURCE_BARRIER {
 static ENHANCED: OnceLock<bool> = OnceLock::new();
 
 /// Whether `device` takes enhanced barriers; not when it does not say.
-fn takes_enhanced(device: &ID3D12Device) -> bool {
+pub(crate) fn takes_enhanced(device: &ID3D12Device) -> bool {
     let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>()).unwrap_or(0);
     let pointer = (&raw mut data).cast::<c_void>();
@@ -190,6 +193,38 @@ pub fn everything(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) {
         return;
     }
     unsafe { list.ResourceBarrier(&[any_aliasing(), every_access()]) };
+}
+
+/// Records on `list` that what shaders wrote before it is read as indirect
+/// arguments after it, where `device` takes enhanced barriers: one global
+/// barrier from the unordered accesses of all work to the argument fetches
+/// of the indirect executions after it, buffers having no state there to
+/// move, as a global barrier refuses any access before with a named one
+/// after. Whether it was recorded; not without enhanced barriers, where
+/// executions read their records clamped instead.
+pub fn arguments_after_writes(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) -> bool {
+    let enhanced = *ENHANCED.get_or_init(|| takes_enhanced(device));
+    let Some(newer) = enhanced
+        .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+        .flatten()
+    else {
+        return false;
+    };
+    let fetch = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+    }];
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pGlobalBarriers: fetch.as_ptr(),
+        },
+    };
+    unsafe { newer.Barrier(&[group]) };
+    true
 }
 
 /// Records what `plan` comes to on `host` in one call, if anything.

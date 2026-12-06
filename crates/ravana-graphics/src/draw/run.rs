@@ -1127,10 +1127,12 @@ fn stamp(
 /// `kind`, `stride` bytes apart, at title `arguments`, at card address
 /// `source` in its copy, with the card address `counted` of its count when
 /// it has one and the place of a folded dispatch's word where its program
-/// takes one, reads its records on `recording`: clamped by the list's pass
-/// of many when it runs one record with no count, else alone, the card's
-/// clock stamped for the clamp first. None, recording nothing more, when
-/// neither can clamp them.
+/// takes one, reads its records on `recording`: from the record as made
+/// where it runs one record with no count and `RAVANA_CLAMP_MADE=1` lets
+/// it, as [`as_made`] says; else clamped by the list's pass of many when it
+/// runs one record with no count, else alone, the card's clock stamped for
+/// the clamp first. None, recording nothing more, when neither can clamp
+/// them.
 fn clamped_reading(
     host: &Host,
     pc: &mut HostList,
@@ -1138,6 +1140,14 @@ fn clamped_reading(
     (kind, stride, most, number): (u32, u32, u32, u64),
     (arguments, source, counted, place): (u64, u64, Option<u64>, Option<(u32, u32)>),
 ) -> Option<Reading> {
+    if most == 1
+        && counted.is_none()
+        && place.is_none()
+        && super::clamp::made_on()
+        && let Some(reading) = as_made(host, pc, recording, (arguments, source, kind))
+    {
+        return Some(reading);
+    }
     stamp(host, pc, || {
         crate::output::card_times::Program::Own("indirect clamp")
     });
@@ -1157,6 +1167,37 @@ fn clamped_reading(
         fold: place.is_some(),
     };
     batched.or_else(|| clamped(host, pc, recording, &records))
+}
+
+/// Where the execution of the one record of `kind` at title `arguments`,
+/// at card address `source` in its copy, reads it as the title made it,
+/// with `RAVANA_CLAMP_MADE=1`: in the copy itself, the list ordered after
+/// what may have written the record (`ListIndirect::made`); none, the
+/// record then clamped as before, where the copy's buffer cannot be had,
+/// the record lies off four bytes, which an execution cannot read, or
+/// the host takes no enhanced barriers.
+fn as_made(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    (arguments, source, kind): (u64, u64, u32),
+) -> Option<Reading> {
+    let buffer = table::find(host, arguments, 1)?.shader_buffer().clone();
+    let offset = source
+        .checked_sub(buffer.gpu)
+        .filter(|offset| offset.is_multiple_of(4))?;
+    let writes = if super::batch::ON_CALLS.on() {
+        pc.title_calls()
+    } else {
+        pc.title_writes()
+    };
+    pc.indirect.made(host, recording, (kind, writes))?;
+    Some(Reading {
+        arguments: buffer.resource,
+        offset,
+        most: 1,
+        count: None,
+    })
 }
 
 /// Records on `pc` the indirect execution by `signature` of what
