@@ -8,6 +8,7 @@
 //! not watched, for good, and taken whole every time.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock, Weak};
 
@@ -20,6 +21,38 @@ use super::factory::Buffer;
 /// Whether ranges a copy took whole stand for the pages they hold in
 /// part: `RAVANA_LIGHT_REFRESH`, on unless 0.
 static LIGHT_REFRESH: Flag = Flag::new("RAVANA_LIGHT_REFRESH", Rule::OnUnlessZero);
+
+/// Whether a copy notes the 4 KiB parts of a page it took only in part, so
+/// a refresh of those parts alone finds them taken: `RAVANA_NOTE_PARTS`,
+/// only with 1, until a run has shown it.
+static NOTE_PARTS: Flag = Flag::new("RAVANA_NOTE_PARTS", Rule::OnlyIfOne);
+
+/// Whether the copies the tests make note parts whatever the switch says.
+#[cfg(test)]
+pub(crate) static NOTE_PARTS_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether copies made now note the parts of pages they take in part:
+/// `RAVANA_NOTE_PARTS=1`, or a test's word.
+fn note_parts() -> bool {
+    #[cfg(test)]
+    if NOTE_PARTS_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    NOTE_PARTS.on()
+}
+
+/// The stamps of a page's parts, one per 4 KiB part.
+const PART_STAMPS: usize = 16;
+
+/// The parts of `page` that `[from, to)` reaches, bit `n` for part `n`.
+fn parts_reached(page: u64, (from, to): (u64, u64)) -> u16 {
+    let (low, high) = (from.max(page * PAGE), to.min((page + 1) * PAGE));
+    if low >= high {
+        return 0;
+    }
+    let (first, last) = ((low - page * PAGE) / PART, (high - 1 - page * PAGE) / PART);
+    (first..=last).fold(0, |mask, part| mask | (1 << part))
+}
 
 /// Whether every copy with a card side takes only the dwords title memory
 /// changed, as copies that keep stores do: `RAVANA_SEND_CHANGED`, set to
@@ -361,6 +394,13 @@ pub struct Notes {
     /// The pages the copy held that the last planning found written since,
     /// each with the stamp it was taken at, in page order.
     pub again: Vec<(u64, u64)>,
+    /// With [`Notes::note_parts`], per page from the one holding the copy's
+    /// start, of the pages taken only in part, the stamp after which each
+    /// of its parts was last taken, 0 for never.
+    pub parts: HashMap<usize, [u64; PART_STAMPS]>,
+    /// Whether the parts of pages taken in part are noted,
+    /// `RAVANA_NOTE_PARTS=1` as the copy was made.
+    pub note_parts: bool,
 }
 
 /// A run of stale bytes to take: title addresses, and whether the copy
@@ -380,7 +420,9 @@ impl Notes {
     /// `written` (page, stamp), for a copy starting at `start`, in page
     /// order with the stamp each was taken at, 0 for never: a page is stale
     /// when it was never taken or written since; with light refresh, a
-    /// whole-range note holding the range counts as its taking. Nothing is
+    /// whole-range note holding the range counts as its taking, and of a
+    /// page taken only in part the oldest stamp of the parts the range
+    /// reaches does, 0 where one of them was never taken. Nothing is
     /// noted.
     pub fn stale_pages(
         &self,
@@ -409,7 +451,10 @@ impl Notes {
                 .filter(|&&&(found, _)| found == page)
                 .map_or(0, |&&(_, stamp)| stamp);
             let index = usize::try_from(page - base).unwrap_or(usize::MAX);
-            let taken = self.taken.get(index).copied().unwrap_or(0).max(ranged);
+            let mut taken = self.taken.get(index).copied().unwrap_or(0).max(ranged);
+            if taken == 0 {
+                taken = self.part_stamp(index, page, (from, to));
+            }
             if taken == 0 || stamp > taken {
                 out.push((page, taken));
             }
@@ -420,7 +465,10 @@ impl Notes {
     /// Notes each of `pages` taken at `now` whose part in the copy of
     /// bounds `(start, end)` lies wholly inside `[from, to)`, spec 01 3.9: a
     /// copy that starts or ends off a 64 KiB line has its first and last
-    /// pages noted by a range holding its part of them.
+    /// pages noted by a range holding its part of them. With
+    /// [`Notes::note_parts`], a page never taken whole whose part in the
+    /// copy the range holds only some of has those of its 4 KiB parts noted
+    /// whose part in the copy lies wholly inside the range.
     pub fn note_taken(
         &mut self,
         (start, end): (u64, u64),
@@ -432,13 +480,40 @@ impl Notes {
         for &page in pages {
             let index = usize::try_from(page - base).unwrap_or(usize::MAX);
             let (low, high) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
-            if from <= low
-                && high <= to
-                && let Some(slot) = self.taken.get_mut(index)
-            {
-                *slot = now;
+            if from <= low && high <= to {
+                if let Some(slot) = self.taken.get_mut(index) {
+                    *slot = now;
+                }
+                self.parts.remove(&index);
+            } else if self.note_parts && self.taken.get(index) == Some(&0) {
+                let stamps = self.parts.entry(index).or_insert([0; PART_STAMPS]);
+                for (part, stamp) in (0..PARTS).zip(stamps.iter_mut()) {
+                    let part_low = (page * PAGE + part * PART).max(start);
+                    let part_high = (page * PAGE + (part + 1) * PART).min(end);
+                    if part_low < part_high && from <= part_low && part_high <= to {
+                        *stamp = now;
+                    }
+                }
             }
         }
+    }
+
+    /// The stamp after which `[from, to)` was taken on `page`, at `index`
+    /// among the copy's pages, by the parts of a page taken only in part:
+    /// the oldest stamp of the parts the range reaches, 0 where one of
+    /// them was never taken or no part of the page was.
+    pub fn part_stamp(&self, index: usize, page: u64, range: (u64, u64)) -> u64 {
+        let Some(stamps) = self.parts.get(&index) else {
+            return 0;
+        };
+        let reached = parts_reached(page, range);
+        stamps
+            .iter()
+            .enumerate()
+            .filter(|&(part, _)| reached & (1 << part) != 0)
+            .map(|(_, &stamp)| stamp)
+            .min()
+            .unwrap_or(0)
     }
 
     /// The runs of `[from, to)` that are stale against the write log's
@@ -920,6 +995,7 @@ impl Copy {
         let pages = (start + length.max(1) - 1) / PAGE - start / PAGE + 1;
         let notes = Notes {
             taken: vec![0; usize::try_from(pages).unwrap_or(0)],
+            note_parts: note_parts(),
             ..Notes::default()
         };
         Self {
@@ -2176,8 +2252,9 @@ impl Copy {
     /// The write log's answer, held by `reading`, whether nothing was
     /// written in title memory `[from, to)` of the copy since it took those
     /// pages: the range quiet or inside a standing query's coverage, every
-    /// page taken, and none found written after its taking or after a
-    /// whole-range note holding the range.
+    /// page taken, or of a page taken only in part every part the range
+    /// reaches, and none found written after its taking, the oldest of
+    /// those parts', or after a whole-range note holding the range.
     fn log_knows_nothing_new(&self, reading: &ravana_watch::Reading, from: u64, to: u64) -> bool {
         let first = from / PAGE;
         let last = to.div_ceil(PAGE);
@@ -2197,6 +2274,20 @@ impl Copy {
             .map(|note| note.stamp)
             .max()
             .unwrap_or(0);
-        reading.nothing_new(first, last, pages, whole)
+        if notes.parts.is_empty() {
+            return reading.nothing_new(first, last, pages, whole);
+        }
+        let by_parts: Vec<u64> = (first..last)
+            .zip(pages)
+            .enumerate()
+            .map(|(at, (page, &taken))| {
+                if taken == 0 {
+                    notes.part_stamp(offset + at, page, (from, to))
+                } else {
+                    taken
+                }
+            })
+            .collect();
+        reading.nothing_new(first, last, &by_parts, whole)
     }
 }
