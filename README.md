@@ -1321,9 +1321,11 @@ vehicle, and `invert_y` swaps up and down.
 
 With `RAVANA_MOUSE_CAMERA=1` the mouse turns the camera itself instead, one to
 one, at any speed and any frame rate: a count turns `sensitivity` times 0.022
-degrees (a whole turn in 4091 counts at the default 4), times `aiming` while
-you aim and `vehicles` in a vehicle, and the game's zoom slows it while you
-aim through a sight or scope unless `zoom_slows` is off. In a vehicle the
+degrees (a whole turn in 4091 counts at the default 4, about 13 cm of an 800
+dpi mouse and half that at 1600 dpi, whatever the screen's resolution and
+refresh), times `aiming` while you aim and `vehicles` in a vehicle, and the
+game's zoom slows it while you aim through a sight or scope unless
+`zoom_slows` is off. In a vehicle the
 camera swings back behind it once the mouse has been still for
 `recentre_after` seconds with `recentre = "after_idle"`, never while you drive
 with `"never"`, and as soon as the game would with `"always"`.
