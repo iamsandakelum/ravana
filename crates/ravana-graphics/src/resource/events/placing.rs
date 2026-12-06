@@ -89,7 +89,7 @@ static QUEUE: Mutex<Vec<Arc<Late>>> = Mutex::new(Vec::new());
 static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Where [`COUNTS`] counts views of address 0.
-const NO_MEMORY: usize = 4;
+const NO_ADDRESS: usize = 4;
 /// Where it counts descriptions with no shape.
 const NO_LAYOUT: usize = 5;
 /// Where it counts textures with no footprints.
@@ -166,7 +166,7 @@ pub fn event(view: &TitleView) -> bool {
     tell();
     let address = address_of(view);
     if address == 0 {
-        COUNTS[NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+        COUNTS[NO_ADDRESS].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let (_, key) = crate::resource::placed::key_of(address, resource);
@@ -488,7 +488,10 @@ fn copied_next(hosted: &Arc<Hosted>) -> bool {
 
 /// Whether the registry serves the placed view of `resource` over `view`
 /// or will once its upload is drained: an entry at the view's address with
-/// its description key, when it serves slots.
+/// its description key whose host texture the card did not refuse, when it
+/// serves slots; one the card had no room for is served from title memory
+/// as before, so a slot of it never shows nothing for want of the card's
+/// memory.
 pub fn takes(resource: &[u32; 14], view: &[u32; 16]) -> bool {
     if !serving() || resource[0] == BUFFER {
         return false;
@@ -497,7 +500,7 @@ pub fn takes(resource: &[u32; 14], view: &[u32; 16]) -> bool {
     let (_, key) = crate::resource::placed::key_of(address, resource);
     registry()
         .get(address)
-        .is_some_and(|entry| entry.key == key)
+        .is_some_and(|entry| entry.key == key && !entry.hosted.unmade())
 }
 
 /// Keeps `hosted` alive for `list`, which may read it, until the list has
@@ -560,7 +563,7 @@ fn speak(_frames: u64, _long: bool) {
         levels = events[Kind::Levels as usize],
         other = events[Kind::Other as usize],
         again = events[Kind::Again as usize],
-        no_memory = events[NO_MEMORY],
+        address_zero = events[NO_ADDRESS],
         no_layout = events[NO_LAYOUT],
         refused = events[REFUSED],
         thread_mb = read[0] >> 20,

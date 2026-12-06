@@ -33,6 +33,7 @@ mod phases;
 mod rays;
 mod releases;
 mod settings;
+mod slots;
 mod stacks;
 mod streamed;
 mod structures;
@@ -40,6 +41,7 @@ mod stubs;
 mod tables;
 mod unbuilt;
 mod upscaler;
+mod video;
 mod waits;
 mod watchdog;
 
@@ -381,6 +383,8 @@ fn install_hooks(base: usize) -> Result<(), String> {
     tables::install(base, BUILD.get());
     waits::install(base, BUILD.get());
     unbuilt::install(base, BUILD.get());
+    slots::install(base, BUILD.get());
+    video::install(base, BUILD.get());
     Ok(())
 }
 

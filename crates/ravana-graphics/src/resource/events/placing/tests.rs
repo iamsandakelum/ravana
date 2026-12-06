@@ -23,6 +23,19 @@ fn placed(address: u64, first: u32) -> TitleView {
     }
 }
 
+/// Lets go of the object standing for the placed texture `resource` at
+/// `address`, if one does, as a test's memory may land where an earlier
+/// test placed the same texture and made a copy of it.
+fn placed_gone(address: u64, resource: &[u32; 14]) {
+    let Some(made) = crate::resource::placed::take(address, resource) else {
+        return;
+    };
+    let object = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(made);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { crate::tests::method(object, 0x10) };
+    unsafe { release(object) };
+}
+
 /// On the card, in shadow: a placed view from its third level is a new
 /// entry whose host texture holds 64 by 32 with seven levels, its bytes
 /// read whole and let go at the next drain; the same view again fills the
@@ -249,6 +262,7 @@ fn registry_views_are_never_polled() {
     let TitleView::Placed { resource, view, .. } = placed(address, 1) else {
         unreachable!("a placed view");
     };
+    placed_gone(address, &resource);
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
     let heap: &DescriptorHeap = state;
     let handle = state.handle(0).unwrap();
@@ -413,5 +427,72 @@ fn bakes_take_textures_their_drain_fills() {
     TESTED.store(0, Ordering::Relaxed);
     drop(hosted);
     unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }.unwrap();
+    drop(title);
+}
+
+/// On the card, serving, with the card's memory full: a placed view whose
+/// registry texture the card refuses is served from title memory as before,
+/// its slot showing a copy, never nothing, so a full card leaves no black
+/// world behind.
+#[test]
+fn full_cards_leave_slots_showing_copies() {
+    use crate::descriptor::heap::{DescriptorHeap, heap_of};
+    use crate::descriptor::pc::rebuild_slot;
+    use crate::descriptor::write::placed_resource;
+    use crate::object::Object;
+    use crate::resource::events::hosted::REFUSE_TESTED;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let views = view_heap();
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        return;
+    };
+    TESTED.store(2, Ordering::Relaxed);
+    REFUSE_TESTED.store(true, Ordering::Relaxed);
+    let title = vec![4_u8; (512 << 10) + (64 << 10)];
+    let address = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10) as u64;
+    let TitleView::Placed { resource, view, .. } = placed(address, 1) else {
+        unreachable!("a placed view");
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let handle = state.handle(0).unwrap();
+    unsafe {
+        placed_resource(
+            std::ptr::null_mut(),
+            &raw const resource,
+            &raw const view,
+            handle,
+        );
+    }
+    let hosted = hosted_at(address).unwrap();
+    if let Some(drained) = drain(host) {
+        drained.recycle();
+    }
+    assert!(hosted.unmade());
+    assert!(!super::takes(&resource, &view));
+    rebuild_slot(host, &card, heap, 0, true);
+    assert!(card.shows(0));
+    assert_eq!(
+        card.holding_registry(|shown| Arc::ptr_eq(shown, &hosted)),
+        Vec::<u32>::new()
+    );
+    REFUSE_TESTED.store(false, Ordering::Relaxed);
+    super::released(address, 1 << 20);
+    placed_gone(address, &resource);
+    TESTED.store(0, Ordering::Relaxed);
+    drop((hosted, card));
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { crate::tests::method(views, 0x10) };
+    assert_eq!(unsafe { release(views) }, 0);
     drop(title);
 }

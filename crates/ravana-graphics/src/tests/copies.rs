@@ -1741,3 +1741,113 @@ fn small_textures_take_four_kib() {
     }
     drop((plain, placed));
 }
+
+/// The object's `Map(0, null, out)` and `Unmap` through its table.
+fn map_and_unmap_lock(object: *mut c_void) {
+    let map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32 =
+        unsafe { method(object, 8 * 8) };
+    let unmap: unsafe extern "system" fn(*mut c_void) = unsafe { method(object, 9 * 8) };
+    let mut out = std::ptr::null_mut();
+    assert_eq!(unsafe { map(object, 0, std::ptr::null(), &raw mut out) }, 0);
+    assert!(!out.is_null());
+    unsafe { unmap(object) };
+}
+
+/// On the card, while the registry serves slots: a lock that only reads
+/// leaves a filled copy as it is; the last Unmap after a lock that writes
+/// takes it as never uploaded, so its next upload reads the memory whole;
+/// without serving, Map and Unmap do nothing.
+#[test]
+fn write_locks_fill_copies_again() {
+    use super::copy_slots::{pattern, release, title_texture};
+    use crate::resource::copies::{Ask, copy_of};
+    use crate::resource::events::placing::TESTED;
+    use crate::resource::locks::{filled, unlocking};
+    use std::sync::atomic::Ordering;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = title_texture(&pattern(61));
+    let resource = texture.expose_provenance();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(copy.filled());
+    unlocking(Some(2));
+    map_and_unmap_lock(texture);
+    assert!(copy.filled());
+    TESTED.store(2, Ordering::Relaxed);
+    let before = filled();
+    unlocking(Some(1));
+    map_and_unmap_lock(texture);
+    assert!(copy.filled());
+    unlocking(Some(2));
+    map_and_unmap_lock(texture);
+    unlocking(None);
+    assert!(!copy.filled());
+    assert_eq!(filled(), before + 1);
+    TESTED.store(0, Ordering::Relaxed);
+    drop(copy);
+    assert_eq!(release(texture), 0);
+    drop(memory);
+}
+
+/// On the card, while the registry serves slots: the video player's
+/// write-back of a plane takes the copy of the texture object the title
+/// fills at the plane's address as never uploaded, so its next upload reads
+/// the memory whole; without serving it does nothing.
+#[test]
+fn video_write_backs_fill_planes_again() {
+    use super::copy_slots::{pattern, release, title_texture};
+    use crate::resource::events::placing::TESTED;
+    use crate::resource::locks::{video, video_written};
+    use crate::resource::objects::Resource;
+    use std::sync::atomic::Ordering;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = title_texture(&pattern(71));
+    let resource = texture.expose_provenance();
+    let address = unsafe { crate::object::Object::<Resource>::state(texture) }.address();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(copy.filled());
+    video_written(address);
+    assert!(copy.filled());
+    TESTED.store(2, Ordering::Relaxed);
+    let before = video();
+    video_written(address);
+    assert!(!copy.filled());
+    assert_eq!(video(), before + 1);
+    TESTED.store(0, Ordering::Relaxed);
+    drop(copy);
+    assert_eq!(release(texture), 0);
+    drop(memory);
+}

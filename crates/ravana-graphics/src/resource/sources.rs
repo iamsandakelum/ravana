@@ -110,9 +110,106 @@ const CAME: usize = 6;
 /// is counted.
 const NEVER: usize = 7;
 
+/// Where a source not waited for, a page mapping not made yet covering
+/// its memory, is counted.
+const MAPPING: usize = 8;
+
+/// Where a source read through the pool memory page mappings not made yet
+/// will show at its address is counted.
+const AHEAD: usize = 9;
+
 /// Bake sources by what came of their memory, and the milliseconds they
 /// waited, since the start.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// The title addresses of the textures bakes start their targets from, the
+/// slots at words 0x20 and 0x40 of their material constants.
+static BASE_TEXTURES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The most bases remembered, the set emptied when it would grow past
+/// them.
+const MOST_BASES: usize = 4_096;
+
+/// Whether a bake's data map, a source in BC7 unorm the material's own
+/// constants name rather than its decoration records, takes the neutral
+/// blank when it reads as nothing, a middling roughness rather than none:
+/// `RAVANA_BAKE_DATA_GREY`, only when set to 1.
+static DATA_GREY: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_BAKE_DATA_GREY",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether a test has data maps take the neutral blank whatever the switch
+/// says.
+#[cfg(test)]
+pub(crate) static DATA_GREY_TESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The title addresses of the textures the material constants of bakes
+/// name, their data maps and bases among them.
+static MATERIAL_TEXTURES: LazyLock<Mutex<HashSet<u64>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The host format of a data map: BC7 unorm.
+const DATA_MAP: u32 = 98;
+
+/// Notes the texture whose memory starts at `address` as one the material
+/// constants of a bake name.
+pub fn note_material(address: u64) {
+    let mut material = MATERIAL_TEXTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if material.len() >= MOST_BASES {
+        material.clear();
+    }
+    material.insert(address);
+}
+
+/// The blank a bake's source of host format `format` whose memory starts at
+/// `address` reads when nothing of its memory is there: the neutral blank
+/// for a base, and with `RAVANA_BAKE_DATA_GREY` for a data map the
+/// material's constants name; else the bake's own, zeros but for a flat
+/// normal, as decoration layers keep.
+pub fn blank_for(address: u64, format: u32) -> &'static [u8] {
+    let data_grey = {
+        #[cfg(test)]
+        let tested = DATA_GREY_TESTED.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let tested = false;
+        tested || DATA_GREY.on()
+    };
+    let data = format == DATA_MAP
+        && data_grey
+        && MATERIAL_TEXTURES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&address);
+    if data || is_base(address) {
+        super::copies::blank_of(format)
+    } else {
+        super::copies::bake_blank_of(format)
+    }
+}
+
+/// Notes the texture whose memory starts at `address` as one a bake starts
+/// its targets from.
+pub fn note_base(address: u64) {
+    let mut bases = BASE_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    if bases.len() >= MOST_BASES {
+        bases.clear();
+    }
+    bases.insert(address);
+}
+
+/// Whether the texture whose memory starts at `address` is one a bake
+/// starts its targets from: one that reads as nothing takes the neutral
+/// blank, not black, so a skin baked over it is grey until it is right.
+pub fn is_base(address: u64) -> bool {
+    BASE_TEXTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&address)
+}
 
 /// The sources staged with their memory missing, watched until it comes:
 /// address, bytes and when they were staged.
@@ -131,17 +228,20 @@ const WATCH_FOR: Duration = Duration::from_secs(30);
 /// that waited for it and got it, those staged with it still missing,
 /// those filled and kept as they were while it was partly gone, those
 /// whose read found it there only in part, the milliseconds they all
-/// waited, and of those staged missing, those whose memory came later and
-/// those whose memory had not come 30 seconds on.
-pub fn counts() -> [u64; 8] {
+/// waited, of those staged missing, those whose memory came later and
+/// those whose memory had not come 30 seconds on, those not waited for as
+/// a page mapping not made yet covered them, and those read through such
+/// mappings' pool memory.
+pub fn counts() -> [u64; 10] {
     COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
 }
 
 /// Whether the upload of the bake source `upload`, whose copy holds the
 /// title memory `(from, size)`, reads that memory in frame `frame`: at
 /// once where it is all there; never for a copy an upload filled, kept as
-/// it is; else once its memory is there or its time has run out, as
-/// `wait` says.
+/// it is; at once where the pages with no view yet will be shown from pool
+/// memory that is there by page mappings not made yet, read through it;
+/// else once its memory is there or its time has run out, as `wait` says.
 pub fn ready(upload: &Upload, (from, size): (usize, usize), frame: Option<u64>) -> bool {
     if crate::memory::copy::whole_there(from, size) {
         COUNTS[THERE].fetch_add(1, Ordering::Relaxed);
@@ -150,6 +250,10 @@ pub fn ready(upload: &Upload, (from, size): (usize, usize), frame: Option<u64>) 
     if upload.copy.filled() {
         COUNTS[KEPT].fetch_add(1, Ordering::Relaxed);
         return false;
+    }
+    if crate::memory::copy::whole_there_ahead(from, size) {
+        COUNTS[AHEAD].fetch_add(1, Ordering::Relaxed);
+        return true;
     }
     if wait((from, size), frame) {
         COUNTS[WAITED].fetch_add(1, Ordering::Relaxed);
@@ -162,11 +266,17 @@ pub fn ready(upload: &Upload, (from, size): (usize, usize), frame: Option<u64>) 
 /// Waits for title memory `(from, size)` to be all there, looking every
 /// two milliseconds, for the source's time or what is left of frame
 /// `frame`'s, whichever is less; memory that waited out its time once is
-/// not waited for again. Whether it came.
+/// not waited for again, nor memory a page mapping not made yet covers, as
+/// the thread that would make it is the one staging this upload. Whether
+/// it came.
 fn wait((from, size): (usize, usize), frame: Option<u64>) -> bool {
     let each = source_wait_ms();
     let waited_out = || WAITED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
     if each == 0 || waited_out().contains(&from) {
+        return false;
+    }
+    if crate::queue::pages::pending_over(from as u64, size as u64).is_some() {
+        COUNTS[MAPPING].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let most = Duration::from_millis(each.min(room(frame.unwrap_or(0), each)));

@@ -460,3 +460,88 @@ fn bake_targets_on_the_card() {
     );
     assert_eq!([targets, drawn, refused].map(release), [0; 3]);
 }
+
+/// On the card, as a skin baked over a base that reads as nothing is grey
+/// rather than black until it is right: a bake's base texture whose memory
+/// is not there takes the neutral blank, and another source takes the
+/// bake's blank, zeros.
+#[test]
+fn bake_bases_read_neutral_when_missing() {
+    use crate::resource::sources::{TEST_WAIT_MS, forget_waits, note_base};
+    use std::sync::atomic::Ordering;
+    use windows::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    forget_waits();
+    TEST_WAIT_MS.store(1, Ordering::Relaxed);
+    let (description, image) = title_image(&pattern(81));
+    let size = image.len();
+    let mut shown = Vec::new();
+    let reserved = [true, false].map(|base| {
+        let memory = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!memory.is_null());
+        (base, memory)
+    });
+    for (base, memory) in reserved {
+        let address = memory.expose_provenance();
+        if base {
+            note_base(address as u64);
+        }
+        let texture = title_texture_at(address, &description);
+        let (made, views) = heap(0, 64, 1, (0, 0));
+        assert_eq!(made, S_OK);
+        let title = unsafe { Object::<DescriptorHeap>::state(views) };
+        let slot = title.handle(9).unwrap();
+        unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), slot) };
+        bake_from_slot(host, views, || ());
+        let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
+        shown.push(read_back(host, &copy));
+        drop(copy);
+        assert_eq!((release(views), release(texture)), (0, 0));
+    }
+    for (_, memory) in reserved {
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
+    }
+    TEST_WAIT_MS.store(0, Ordering::Relaxed);
+    assert!(
+        shown[0]
+            .chunks(4)
+            .all(|texel| texel == [0x80, 0x80, 0x80, 0x7F])
+    );
+    assert!(shown[1].iter().all(|&byte| byte == 0));
+}
+
+/// A bake's source that reads as nothing takes the neutral blank when it is
+/// a base, or, with data maps asked grey, a BC7 unorm texture its material
+/// names; other sources, and data maps without the switch, take the bake's
+/// blank.
+#[test]
+fn data_maps_read_neutral_where_asked() {
+    use crate::resource::copies::{bake_blank_of, blank_of};
+    use crate::resource::sources::{DATA_GREY_TESTED, blank_for, note_base, note_material};
+    use std::sync::atomic::Ordering;
+    let (map, other, base) = (
+        0x7A10_0000_0000_u64,
+        0x7A10_0001_0000_u64,
+        0x7A10_0002_0000_u64,
+    );
+    note_material(map);
+    note_material(base);
+    note_base(base);
+    assert_ne!(blank_of(98), bake_blank_of(98));
+    assert_eq!(blank_for(map, 98), bake_blank_of(98));
+    DATA_GREY_TESTED.store(true, Ordering::Relaxed);
+    assert_eq!(blank_for(map, 98), blank_of(98));
+    assert_eq!(blank_for(map, 71), bake_blank_of(71));
+    assert_eq!(blank_for(other, 98), bake_blank_of(98));
+    assert_eq!(blank_for(base, 71), blank_of(71));
+    DATA_GREY_TESTED.store(false, Ordering::Relaxed);
+}
