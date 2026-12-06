@@ -68,15 +68,16 @@ impl Pending {
     }
 }
 
-/// Slots of a heap, a bit each, put in and taken out with no lock: the
-/// slots copied into a heap in Ravana's own memory while copies are left
-/// to the rounds, which take them.
+/// Slots of a heap, a bit each, marked, unmarked, looked at and taken
+/// with no lock: the slots copied into a heap in Ravana's own memory while
+/// copies are left to the rounds, which take them, and a view heap's slots
+/// showing buffer views, with those made since the buffer pass looked.
 #[derive(Debug, Default)]
 pub struct Marked {
     /// A bit per slot.
     bits: Box<[AtomicU64]>,
-    /// Whether a bit may be set: set after a put sets one, cleared before
-    /// the bits are taken, so a put the taking misses leaves it set.
+    /// Whether a bit may be set: set after a mark sets one, cleared before
+    /// the bits are taken, so a mark the taking misses leaves it set.
     any: AtomicBool,
 }
 
@@ -89,10 +90,54 @@ impl Marked {
         }
     }
 
-    /// Puts slots `[first, end)` in, a word of them at a time, those past
+    /// The word holding slot `slot`'s bit, and the bit; none past the
+    /// room.
+    fn bit(&self, slot: u32) -> Option<(&AtomicU64, u64)> {
+        let word = self.bits.get(usize::try_from(slot / 64).ok()?)?;
+        Some((word, 1 << (slot % 64)))
+    }
+
+    /// Marks slot `slot`, nothing past the room.
+    pub fn mark_one(&self, slot: u32) {
+        self.mark(slot, slot.saturating_add(1));
+    }
+
+    /// Unmarks slot `slot`: whether it was marked. A slot not marked costs
+    /// one load; whoever marks and unmarks one slot does it under that
+    /// slot's own gate, so the load sees the last.
+    pub fn unmark(&self, slot: u32) -> bool {
+        let Some((word, bit)) = self.bit(slot) else {
+            return false;
+        };
+        word.load(Ordering::Acquire) & bit != 0 && word.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+    }
+
+    /// Whether slot `slot` is marked.
+    pub fn is_marked(&self, slot: u32) -> bool {
+        self.bit(slot)
+            .is_some_and(|(word, bit)| word.load(Ordering::Acquire) & bit != 0)
+    }
+
+    /// The marked slots `which` keeps, in order, all left marked.
+    pub fn marked(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for (word, bits) in (0_u32..).zip(self.bits.iter()) {
+            let mut left = bits.load(Ordering::Acquire);
+            while left != 0 {
+                let slot = word * 64 + left.trailing_zeros();
+                left &= left - 1;
+                if which(slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+        slots
+    }
+
+    /// Marks slots `[first, end)`, a word of them at a time, those past
     /// its room left out; each word is set by one atomic step after the
     /// copy's bytes, so a round that takes the slot reads them.
-    pub fn put(&self, first: u32, end: u32) {
+    pub fn mark(&self, first: u32, end: u32) {
         let mut slot = u64::from(first);
         let end = u64::from(end);
         let mut new = false;
@@ -116,9 +161,9 @@ impl Marked {
         }
     }
 
-    /// Takes every slot in, in order, leaving none; nothing to look at
-    /// when no put set a bit since the last taking.
-    pub fn take(&self) -> Vec<u32> {
+    /// Takes every marked slot, in order, leaving none marked; nothing to
+    /// look at when no mark set a bit since the last taking.
+    pub fn take_marked(&self) -> Vec<u32> {
         let mut slots = Vec::new();
         if !self.any.swap(false, Ordering::AcqRel) {
             return slots;
@@ -305,7 +350,7 @@ impl DescriptorHeap {
             }
         }
         if !self.placed() && matches!(self.card.get(), Some(Some(_))) {
-            self.copied.put(first, end);
+            self.copied.mark(first, end);
         }
     }
 
@@ -625,7 +670,7 @@ pub fn make_copied(host: &Host) {
         if heap.placed() {
             return;
         }
-        let slots = heap.copied.take();
+        let slots = heap.copied.take_marked();
         if slots.is_empty() {
             return;
         }

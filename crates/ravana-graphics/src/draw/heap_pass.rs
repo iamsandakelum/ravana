@@ -29,7 +29,7 @@
 //! more copies, the pass refreshes only textures that have their copies
 //! and holds the other slots back until room comes back, spec 06 3.20.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -42,7 +42,7 @@ use super::footprints::{Footprints, Levels, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
 use super::{away, notices};
 use crate::descriptor::VIEWS;
-use crate::descriptor::heap::{DescriptorHeap, heap_of};
+use crate::descriptor::heap::{DescriptorHeap, Marked, heap_of};
 use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot};
 use crate::descriptor::standin::{self, Until};
 use crate::descriptor::view::TitleView;
@@ -436,13 +436,11 @@ fn count_time(began: Instant, baking: bool) {
 /// A range of title memory and the copy holding it.
 type Range = (Arc<TitleCopy>, u64, u64);
 
-/// The buffer slots of a view heap and what the buffer pass learnt.
+/// What the buffer pass of a view heap learnt, its own: the slots showing
+/// buffer views are kept beside it, a bit each, as every slot made changes
+/// them.
 #[derive(Debug, Default)]
 struct BufferSlots {
-    /// The slots showing buffer views.
-    all: BTreeSet<u32>,
-    /// The slots made since the last pass that show buffer views or did.
-    changed: BTreeSet<u32>,
     /// The copy and range of title memory each slot looked at reads.
     ranges: HashMap<u32, Range>,
     /// The passes run.
@@ -463,8 +461,14 @@ pub struct HeapState {
     pub shadow: Arc<Shadow>,
     /// Its table stamps.
     pub stamps: Stamps,
-    /// Its buffer slots.
+    /// What its buffer pass learnt, locked by the pass alone.
     buffers: Mutex<BufferSlots>,
+    /// The slots showing buffer views, a bit each, changed with no lock as
+    /// slots are made.
+    buffer_slots: Marked,
+    /// The slots made since the last buffer pass that show buffer views or
+    /// did, a bit each, taken by the pass.
+    changed_buffers: Marked,
     /// Where its placed texture views lie.
     footprints: Mutex<Footprints>,
     /// The slots that may be noted in the footprints, a bit each: set
@@ -483,6 +487,8 @@ impl HeapState {
             shadow,
             stamps: Stamps::new(slots),
             buffers: Mutex::new(BufferSlots::default()),
+            buffer_slots: Marked::new(slots),
+            changed_buffers: Marked::new(slots),
             footprints: Mutex::new(Footprints::new(Staleness::chosen())),
             spanned: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
@@ -882,15 +888,11 @@ pub fn slot_made(
             backlog.remove(old);
         }
     }
-    {
-        let buffer = view.and_then(buffer_memory).is_some();
-        let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
-        if buffer {
-            buffers.all.insert(slot);
-            buffers.changed.insert(slot);
-        } else if buffers.all.remove(&slot) {
-            buffers.changed.insert(slot);
-        }
+    if view.and_then(buffer_memory).is_some() {
+        state.buffer_slots.mark_one(slot);
+        state.changed_buffers.mark_one(slot);
+    } else if state.buffer_slots.unmark(slot) {
+        state.changed_buffers.mark_one(slot);
     }
     outdated
 }
@@ -909,7 +911,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         return false;
     };
     let frame = crate::frames_begun();
-    let look: Vec<u32> = {
+    let (whole, part) = {
         let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         if buffers.frame == Some(frame) {
             return false;
@@ -918,16 +920,16 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         let whole = buffers.passes == 0 || !HEAP_SPREAD.on();
         let part = buffers.passes % SPREAD_PARTS;
         buffers.passes = buffers.passes.wrapping_add(1);
-        let mut look: BTreeSet<u32> = std::mem::take(&mut buffers.changed);
-        look.extend(
-            buffers
-                .all
-                .iter()
-                .copied()
-                .filter(|slot| whole || slot % SPREAD_PARTS == part),
-        );
-        look.into_iter().collect()
+        (whole, part)
     };
+    let mut look = state.changed_buffers.take_marked();
+    look.extend(
+        state
+            .buffer_slots
+            .marked(|slot| whole || slot % SPREAD_PARTS == part),
+    );
+    look.sort_unstable();
+    look.dedup();
     let found: Vec<(u32, Option<Range>)> = look
         .into_iter()
         .map(|slot| {
@@ -940,7 +942,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         .collect();
     let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
     for (slot, range) in found {
-        let kept = range.filter(|_| buffers.all.contains(&slot));
+        let kept = range.filter(|_| state.buffer_slots.is_marked(slot));
         if let Some(range) = kept {
             buffers.ranges.insert(slot, range);
         } else {

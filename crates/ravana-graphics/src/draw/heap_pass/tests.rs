@@ -335,3 +335,35 @@ fn token_views_are_no_addresses() {
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }
+
+/// A slot made showing a buffer view is marked among the buffer slots and
+/// those changed; made again showing no buffer it leaves the first and is
+/// changed again; a slot that never showed one changes nothing; the
+/// pass's taking leaves none changed. No lock is taken for any of it.
+#[test]
+fn marks_buffer_slots_without_a_lock() {
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let mut resource = [0; 14];
+    resource[0] = 1;
+    resource[4] = 256;
+    let mut view = [0; 16];
+    view[10] = 0x5000;
+    view[11] = 0x2;
+    let buffer = TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    };
+    slot_made(heap, 4, Some(&buffer), false);
+    let state = state_of(heap).unwrap();
+    assert!(state.buffer_slots.is_marked(4));
+    assert_eq!(state.changed_buffers.take_marked(), [4]);
+    slot_made(heap, 4, None, false);
+    assert!(!state.buffer_slots.is_marked(4));
+    assert_eq!(state.changed_buffers.take_marked(), [4]);
+    slot_made(heap, 5, None, false);
+    assert_eq!(state.changed_buffers.take_marked(), Vec::<u32>::new());
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+}
