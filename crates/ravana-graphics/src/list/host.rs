@@ -868,8 +868,10 @@ impl HostList {
     /// copies joins into one range, from the lowest address asked to the
     /// highest end. Nothing for the title's graphics heap fed on the card,
     /// which the title's statements feed, nor for a copy only the card's
-    /// bytes fill; a range first asked over a buffer taken as the card's is
-    /// counted, as title memory there is not what the card wrote.
+    /// bytes fill; a range first asked over the alias pool is counted, as
+    /// title memory there is not what the card wrote. One over a buffer
+    /// taken as the card's is not: the refresh leaves the take's bytes alone
+    /// and the submission copies them in from the take's copy.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
             if let Some(object) = copy.object().filter(|object| object.lock_open()) {
@@ -885,7 +887,6 @@ impl HostList {
             *to = (*to).max(end);
             return;
         }
-        memory::taken::note_read(memory::taken::Reader::Refresh, address, length);
         memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
         self.refreshing.insert(copy.serial(), self.steps.len());
         self.steps.push(Step::Refresh {
