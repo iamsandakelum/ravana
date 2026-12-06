@@ -9,7 +9,10 @@ use windows::core::Interface;
 
 use super::copy_slots::{pattern, title_texture};
 use super::method;
-use crate::descriptor::heap::{DescriptorHeap, create};
+use crate::descriptor::SAMPLERS;
+use crate::descriptor::aside::hold_off;
+use crate::descriptor::copy::{TESTED, simple};
+use crate::descriptor::heap::{DescriptorHeap, Marked, create};
 use crate::descriptor::pc::rebuild_slot;
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::round::{
@@ -143,6 +146,101 @@ fn rounds_follow_raw_writes() {
     round(host);
     assert!(!own_card.shows(2));
     assert_eq!((release(scratch), release(placed), release(own)), (0, 0, 0));
+    drop(memory);
+}
+
+/// A heap's marked slots: ranges put in across words and single slots are
+/// taken together, in order and each once, and a second taking finds none;
+/// the room is the slots rounded up to a whole 64, what lies past it left
+/// out.
+#[test]
+fn marks_slots_without_a_lock() {
+    let marked = Marked::new(200);
+    assert_eq!(marked.take(), Vec::<u32>::new());
+    marked.put(60, 70);
+    marked.put(3, 4);
+    marked.put(64, 65);
+    marked.put(250, 300);
+    marked.put(9, 9);
+    let mut expected = vec![3];
+    expected.extend(60..70);
+    expected.extend(250..256);
+    assert_eq!(marked.take(), expected);
+    assert_eq!(marked.take(), Vec::<u32>::new());
+    marked.put(0, 64);
+    assert_eq!(marked.take(), (0..64).collect::<Vec<u32>>());
+    assert_eq!(Marked::default().take(), Vec::<u32>::new());
+}
+
+/// On the card, with copies left to the rounds on the copying thread: a
+/// sampler record copied through the device's simple copy into a placed
+/// heap with a card side is made by the next round, not by the copy, and
+/// two copied as one range into a heap in Ravana's own memory are made by
+/// the round from the copy's marks; one copied into a heap with no card
+/// side yet waits for it and is made with it. With copies made at once,
+/// as by default, a copy shows at once. Unasked rounds are kept off
+/// meanwhile.
+#[test]
+fn copies_left_to_rounds() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let _calm = hold_off();
+    let state = |this: *mut c_void| unsafe { Object::<DescriptorHeap>::state(this) };
+    let (made, scratch) = heap(1, 4, 0, (0, 0));
+    assert_eq!(made, S_OK);
+    let source = state(scratch).start();
+    let words = point_sampler();
+    for slot in 0..2 {
+        unsafe { sampler(std::ptr::null_mut(), &raw const words, source + slot * 16) };
+    }
+    let mut memory = vec![0_u64; 16 * 2];
+    let at = memory.as_mut_ptr().expose_provenance();
+    let (made, placed) = heap(1, 16, 1, (at as u64, 16 * 16));
+    assert_eq!(made, S_OK);
+    let Some(card) = state(placed).card_side() else {
+        panic!("no card side of a placed sampler heap");
+    };
+    let (made, own) = heap(1, 16, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let unplaced = state(own);
+    let Some(own_card) = unplaced.card_side() else {
+        panic!("no card side of a sampler heap");
+    };
+    let (made, later) = heap(1, 16, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let waiting = state(later);
+    let none = std::ptr::null_mut();
+    TESTED.set(true);
+    unsafe { simple(none, 1, at + 5 * 16, source, SAMPLERS) };
+    unsafe { simple(none, 2, unplaced.start() + 2 * 16, source, SAMPLERS) };
+    unsafe { simple(none, 1, waiting.start() + 3 * 16, source, SAMPLERS) };
+    TESTED.set(false);
+    assert!(!card.shows(5));
+    assert!(!own_card.shows(2) && !own_card.shows(3));
+    assert_eq!(waiting.pending(), vec![3]);
+    round(host);
+    assert!(card.shows(5) && !card.shows(4));
+    assert!(own_card.shows(2) && own_card.shows(3) && !own_card.shows(4));
+    let Some(waiting_card) = waiting.card_side() else {
+        panic!("no card side of a sampler heap made after its copy");
+    };
+    assert!(waiting_card.shows(3));
+    unsafe { simple(none, 1, unplaced.start() + 7 * 16, source, SAMPLERS) };
+    assert!(own_card.shows(7));
+    drop((card, own_card, waiting_card));
+    assert_eq!(
+        (
+            release(scratch),
+            release(placed),
+            release(own),
+            release(later)
+        ),
+        (0, 0, 0, 0)
+    );
     drop(memory);
 }
 
