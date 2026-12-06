@@ -416,7 +416,7 @@ mod tests {
 
     /// An environment with only `LOCALAPPDATA` set.
     fn local_app_data(key: &str) -> Option<OsString> {
-        (key == "LOCALAPPDATA").then(|| OsString::from("C:\\Users\\u\\AppData\\Local"))
+        (key == "LOCALAPPDATA").then(|| OsString::from("C:\\Users\\you\\AppData\\Local"))
     }
 
     /// With nothing configured, the home is `%LOCALAPPDATA%\Ravana`.
@@ -425,7 +425,7 @@ mod tests {
         let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
         assert_eq!(
             config.home,
-            PathBuf::from("C:\\Users\\u\\AppData\\Local").join("Ravana")
+            PathBuf::from("C:\\Users\\you\\AppData\\Local").join("Ravana")
         );
         assert_eq!(config.game_dir, None);
     }
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(found[0], PathBuf::from("ravana.toml"));
         assert_eq!(
             found[2],
-            PathBuf::from("C:\\Users\\u\\AppData\\Local")
+            PathBuf::from("C:\\Users\\you\\AppData\\Local")
                 .join("Ravana")
                 .join("ravana.toml")
         );

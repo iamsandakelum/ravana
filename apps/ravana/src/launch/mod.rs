@@ -56,6 +56,10 @@ const BACKUPS_SHOWN: usize = 5;
 /// asked to change it.
 const KEPT: &str = "Not in this build yet: the setting stays as ravana.toml holds it.";
 
+/// What the screen says of a setting that takes effect only with ray tracing
+/// off when asked to change it with ray tracing on.
+const RAYS_KEPT: &str = "Only with ray tracing off: the setting stays as ravana.toml holds it, and the game's rays light dark areas.";
+
 /// The work of fetching a download into Ravana's extras as the screen asks
 /// it: what was kept, in words, or why nothing was.
 type Fetch = fn(&Config, Extra) -> Result<String>;
@@ -688,14 +692,19 @@ fn game_key(screen: &mut Screen, key: Key) -> Next {
 }
 
 /// Moves the setting chosen one value on, or back when `back`, and writes
-/// it; a setting this build cannot honour yet stays, and the news says
-/// so.
+/// it; a setting this build cannot honour yet stays, and so does one that
+/// takes effect only with ray tracing off while it is on, the news saying
+/// which.
 fn change(screen: &mut Screen, back: bool) {
     let Some(&row) = Row::ALL.get(screen.row) else {
         return;
     };
     if !row.honoured() {
         screen.news = Some((Tone::Warning, String::from(KEPT)));
+        return;
+    }
+    if model::why_not(row, &screen.config, screen.here()).is_some() {
+        screen.news = Some((Tone::Warning, String::from(RAYS_KEPT)));
         return;
     }
     let before = screen.config.clone();
@@ -868,7 +877,7 @@ pub(crate) mod tests {
     use ravana_core::Config;
     use ravana_core::choices::Setting;
     use ravana_core::display::DisplayMode;
-    use ravana_core::graphics::TextureDetail;
+    use ravana_core::graphics::{RayTracing, TextureDetail};
     use ravana_core::panel::Tone;
     use ravana_sys::keys::Key;
 
@@ -877,8 +886,8 @@ pub(crate) mod tests {
     use super::model::tests::{config, laptop};
     use super::saves::{Places, Shelf};
     use super::{
-        Build, Game, KEPT, Next, Opening, Page, Row, Screen, answer, fetched, first_row, moved,
-        wanted,
+        Build, Game, KEPT, Next, Opening, Page, RAYS_KEPT, Row, Screen, answer, fetched, first_row,
+        moved, wanted,
     };
     use crate::cli::{Cli, parse_from};
     use crate::get::Extra;
@@ -1288,6 +1297,30 @@ pub(crate) mod tests {
         let (tone, said) = screen.news.clone().unwrap();
         assert_eq!(tone, Tone::Warning);
         assert!(said.starts_with("Kept for this start only"), "{said}");
+    }
+
+    /// With ray tracing on the card's ray-tracing hardware the arrows leave
+    /// the dark areas as they are, writing nothing, and the news says they
+    /// take effect only with ray tracing off; with it off they change as
+    /// before.
+    #[test]
+    fn dark_areas_keep_their_value_with_ray_tracing() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        screen.config.graphics.ray_tracing = RayTracing::Hardware;
+        screen.row = Row::ALL
+            .iter()
+            .position(|row| *row == Row::Setting(Setting::DarkAreas))
+            .unwrap();
+        let before = screen.config.clone();
+        answer(&mut screen, Key::Right);
+        assert_eq!(screen.config, before);
+        assert_eq!(screen.news, Some((Tone::Warning, String::from(RAYS_KEPT))));
+        assert!(!home.path().join("ravana.toml").exists());
+        screen.config.graphics.ray_tracing = RayTracing::Off;
+        answer(&mut screen, Key::Right);
+        assert_eq!(screen.news, None);
+        assert_eq!(screen.config.graphics.dark_areas, Some(0.9));
     }
 
     /// A change whose file would not read back as Ravana's settings, as
