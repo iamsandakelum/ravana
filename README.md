@@ -484,6 +484,9 @@ frame_rate = 30                   # or 40, 60, 90, 120, "unlimited"
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
 dark_areas = 0.8                  # light for places ray tracing would reach, 0 to 4
+
+[overlay]
+size = "medium"                   # or "small", "large": the in-game panels' text
 ```
 
 | Graphics setting | What it does |
@@ -506,6 +509,7 @@ place wins:
 | Output size | | `RAVANA_OUTPUT` | `[game] output` |
 | Card memory to plan for | | `RAVANA_VRAM_BUDGET_MB`, in MB (6144 for 6 GB) | `[graphics] vram_limit`, in GB |
 | Light in dark areas | | `RAVANA_AMBIENT` | `[graphics] dark_areas` |
+| In-game panels' size | | `RAVANA_OVERLAY_SIZE` | `[overlay] size` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail, when a bug report asks for it | | `RAVANA_LOG` | |
 | Start in a window | | `RAVANA_WINDOWED=1` | `[game] display = "windowed"` |
@@ -626,7 +630,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_HDR_INFO` | `1`, or `<darkest>,<brightest>,<brightest full screen>` in nits | the game's own range | The display range the game is given when it asks for HDR; `1` gives 0.01, 1000 and 1000. Frames are still presented in SDR |
 | `RAVANA_HDR_ENABLED` | `1` | off | Tells the game its HDR request succeeded, though frames stay SDR. For tests |
 | `RAVANA_KEEP_AWAKE` | `0` | on | `0` lets Windows sleep the PC and the display while the game runs. They stay awake by default, as a controller alone does not reset Windows' idle timer |
-| `RAVANA_OVERLAY` | `0` | on | `0` turns Ravana's in-game panels off: <kbd>F1</kbd> and <kbd>F2</kbd> then show nothing. Hidden, the panels cost the game nothing either way |
+| `RAVANA_OVERLAY` | `0` | on | `0` turns Ravana's in-game panels off: <kbd>F1</kbd> to <kbd>F3</kbd> then show nothing. Hidden, the panels cost the game nothing either way |
+| `RAVANA_OVERLAY_SIZE` | `small`, `medium`, `large` | `[overlay] size`, else `medium` | How large the in-game panels' text is: `medium` is the size of text at the display's own scale in Windows (about 3.5 mm a line on a 16-inch 2560x1600 laptop at 150 to 175 per cent), `small` a little smaller and `large` a little larger. The panels shrink together to fit the screen, never below ten points |
 
 **Frames and pacing**
 
@@ -1063,9 +1068,14 @@ tracing; the milliseconds a frame the card's 3D engine works and its load, how
 long the game waits for the card, the draws a frame and any dropped; the
 game's memory, the card's memory against its budget and the shared GPU
 memory; the processors, the PC's free memory, the commit left and whether the
-pipelines are ready; the PC itself in small lines; history strips of the frame
-rate, the processors and both memories; and two bars, of where a frame's time
-goes and of what fills the card's memory. The colours are Ravana's own, gold
+pipelines are ready; the PC itself in lines of its own; history strips of the
+frame rate, the processors and both memories; and two bars, of where a frame's
+time goes and of what fills the card's memory. Every line's text is as large
+as a row's, titles and names included, and the rows' text is as large as text
+at the display's own scale in Windows: on a 16-inch 2560x1600 laptop at 150 to
+175 per cent a line is about 3.5 mm tall. `[overlay] size` in `ravana.toml`
+makes it a little smaller or larger; when the panels would not fit the screen
+they shrink together, never below ten points. The colours are Ravana's own, gold
 and sapphire on a warm near-black: gold for the frame rate and the titles,
 ember near a limit and crimson past it. The card's busy time counts its 3D
 engine alone, as Ravana keeps the card's clocks up with work on a compute

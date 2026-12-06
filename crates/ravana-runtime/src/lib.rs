@@ -348,6 +348,11 @@ fn bootstrap() -> Result<u32, String> {
     window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
     ravana_input::on_panel_key(panel_key);
+    if let Some(size) = std::env::var_os("RAVANA_CONFIG")
+        .and_then(|file| ravana_core::overlay::size_in(Path::new(&file)))
+    {
+        ravana_graphics::output::overlay::set_size(size);
+    }
     ravana_input::on_press(left_start_screen);
     ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
     ravana_graphics::output::meter::set_figures(figures);

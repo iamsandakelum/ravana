@@ -1,12 +1,12 @@
 //! What a panel holds before it is drawn, in the one look Ravana's panels
 //! share: a warm near-black box inside a thin edge, a strip running from
 //! gold through ember to maroon along its top, and lines of one monospace
-//! face in capitals at three sizes. A row has its label in light grey at
-//! the left and its value in white at the right, its units and second
-//! figures dim; a section opens under its title, a thin rule running on
-//! from it; a history strip is a filled area across the panel under a short
-//! underlined label; a stacked bar carries the names of its parts inside
-//! them. The colours are Ravana's own, gold and sapphire on the warm
+//! face in capitals, all as large as the rows. A row has its label in
+//! light grey at the left and its value in white at the right, its units
+//! and second figures quieter; a section opens under its gold title, a thin
+//! rule running on from it; a history strip is a filled area across the
+//! panel under a short underlined label; a stacked bar carries the names of
+//! its parts inside them. The colours are Ravana's own, gold and sapphire on the warm
 //! ground, and carry meaning only: the frame rate and the sections' titles
 //! in gold, frame generation's rate in sapphire, a figure near its line in
 //! ember and past it in crimson, and the strips and bars each part's own.
@@ -29,8 +29,9 @@ pub(super) const LABEL: Colour = [0xD2, 0xC7, 0xB8];
 /// Values, a warm white.
 pub(super) const VALUE: Colour = [0xFB, 0xF7, 0xF0];
 
-/// Units, second figures and the machine's lines.
-pub(super) const DIM: Colour = [0x8C, 0x80, 0x72];
+/// Units and second figures, a quieter warm grey that still reads clearly
+/// on the ground.
+pub(super) const DIM: Colour = [0xAD, 0xA1, 0x91];
 
 /// Gold: the frame rate and the sections' titles.
 pub(super) const GOLD: Colour = [0xFF, 0xC2, 0x3D];
@@ -54,15 +55,6 @@ pub(super) const MAROON: Colour = [0x9E, 0x1B, 0x42];
 
 /// The strip along the panel's top runs through these, left to right.
 pub(super) const STRIP: [Colour; 3] = [GOLD, EMBER, MAROON];
-
-/// The sizes letters are drawn at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Size {
-    /// The rows'.
-    Plain,
-    /// The machine's lines, a row that matters less, and the names in bars.
-    Small,
-}
 
 /// Text in a colour.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,18 +97,16 @@ pub(super) struct Part {
 /// A line of a panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Line {
-    /// Text at `size`: `left` from the left edge and `right` ending at the
-    /// right edge.
+    /// Text: `left` from the left edge and `right` ending at the right
+    /// edge.
     Text {
-        /// The letters' size.
-        size: Size,
         /// What starts at the left.
         left: Vec<Span>,
         /// What ends at the right.
         right: Vec<Span>,
     },
-    /// A section's title in gold, small, and a thin rule running on from it
-    /// to the right edge.
+    /// A section's title in gold, as large as a row, and a thin rule
+    /// running on from it to the right edge.
     Heading(String),
     /// A history strip: `label` underlined in `colour` at the left, then
     /// `values`, oldest first and the newest at the right, as an area
@@ -134,46 +124,37 @@ pub(super) enum Line {
     Bar(Vec<Part>),
 }
 
-/// A panel: its lines top down, at least `columns` letters of `size` wide.
+/// A panel: its lines top down, at least `columns` letters wide, every
+/// line's letters as large as the rows'.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Panel {
     /// Its least width, in letters.
     pub columns: u16,
-    /// The size its width is counted in.
-    pub size: Size,
     /// Its lines, top down.
     pub lines: Vec<Line>,
 }
 
 impl Panel {
-    /// An empty panel at least `columns` letters of `size` wide.
-    pub(super) const fn new(columns: u16, size: Size) -> Self {
+    /// An empty panel at least `columns` letters wide.
+    pub(super) const fn new(columns: u16) -> Self {
         Self {
             columns,
-            size,
             lines: Vec::new(),
         }
     }
 
-    /// Adds a line of `label` in the labels' colour at the left and `value`
-    /// at the right, at `size`.
-    pub(super) fn row_at(&mut self, size: Size, label: &str, value: Vec<Span>) {
+    /// Adds a row of `label` in the labels' colour at the left and `value`
+    /// at the right.
+    pub(super) fn row(&mut self, label: &str, value: Vec<Span>) {
         self.lines.push(Line::Text {
-            size,
             left: vec![span(label, LABEL)],
             right: value,
         });
     }
 
-    /// Adds a row of `label` and `value` at the rows' size.
-    pub(super) fn row(&mut self, label: &str, value: Vec<Span>) {
-        self.row_at(Size::Plain, label, value);
-    }
-
-    /// Adds a line of `text` in `colour` from the left, at `size`.
-    pub(super) fn note(&mut self, size: Size, text: &str, colour: Colour) {
+    /// Adds a line of `text` in `colour` from the left.
+    pub(super) fn note(&mut self, text: &str, colour: Colour) {
         self.lines.push(Line::Text {
-            size,
             left: vec![span(text, colour)],
             right: Vec::new(),
         });
