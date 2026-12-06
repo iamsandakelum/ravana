@@ -2,7 +2,8 @@
 //! use. A structure lies in a range of a buffer of 64 MiB kept in the
 //! structures' state, cut on 256 bytes from the first free range that
 //! takes it; one past half a buffer has a buffer of its own, let go once
-//! its range is. A range is free again once nothing holds it: not the book
+//! its range is, and one of 64 MiB no range of is taken let go once another
+//! such stands spare. A range is free again once nothing holds it: not the book
 //! of structures, no top level built over it and no list that built,
 //! copied or read it, until that list is reset. Structures take 1 GiB at
 //! most. A call's builds share one scratch buffer of the card's own memory,
@@ -168,12 +169,16 @@ pub(super) fn bytes() -> u64 {
 /// A range of `len` bytes for a structure on `host`, on [`ALIGNMENT`]: of
 /// the first buffer with room, else of one made for it, the size of
 /// [`SLAB`], or its own past half of one; buffers made for one structure
-/// whose range went are let go first. None when [`MOST`] would be passed or
-/// the device refuses the buffer.
+/// whose range went are let go first, and shared ones no range of is taken
+/// but the first such. None when [`MOST`] would be passed or the device
+/// refuses the buffer.
 pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
     let len = len.max(1).div_ceil(ALIGNMENT) * ALIGNMENT;
     let mut slabs = SLABS.lock().unwrap_or_else(PoisonError::into_inner);
-    let (idle, kept): (Vec<_>, Vec<_>) = slabs.drain(..).partition(|slab| slab.own && slab.idle());
+    let mut spare = false;
+    let (idle, kept): (Vec<_>, Vec<_>) = slabs
+        .drain(..)
+        .partition(|slab| let_go(slab.idle(), slab.own, &mut spare));
     *slabs = kept;
     if !idle.is_empty() {
         note_bytes(&slabs);
@@ -193,6 +198,15 @@ pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
     slabs.push(slab);
     note_bytes(&slabs);
     range
+}
+
+/// Whether a buffer of structures goes: `idle` when no range of it is
+/// taken, `own` when made for one structure, and `spare` whether an idle
+/// shared one stands kept already, which it then says.
+pub(super) fn let_go(idle: bool, own: bool, spare: &mut bool) -> bool {
+    let gone = idle && (own || *spare);
+    *spare |= idle && !own;
+    gone
 }
 
 /// The buffers of structures and their bytes.
@@ -270,6 +284,21 @@ fn made(host: &Host, size: u64, own: bool) -> Option<Slab> {
 /// The scratch buffers given back, and their bytes.
 static SCRATCH: Mutex<(Vec<Buffer>, u64)> = Mutex::new((Vec::new(), 0));
 
+/// The bytes of the scratch buffers made and not let go, read without a
+/// lock.
+static SCRATCH_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of the scratch buffers made and not let go, read without a
+/// lock.
+pub(super) fn scratch_made() -> u64 {
+    SCRATCH_MADE.load(Ordering::Relaxed)
+}
+
+/// The bytes of the scratch buffers the pool keeps.
+pub(super) fn scratch_kept() -> u64 {
+    SCRATCH.lock().unwrap_or_else(PoisonError::into_inner).1
+}
+
 /// The size of the scratch buffer for `len` bytes: the next power of two
 /// from 1 MiB.
 pub(super) fn scratch_size(len: u64) -> u64 {
@@ -299,6 +328,7 @@ pub(super) fn scratch(host: &Host, len: u64) -> Option<Buffer> {
     crate::removal::name(&buffer.resource, || {
         format!("ray-tracing build scratch, {} MiB", size >> 20)
     });
+    SCRATCH_MADE.fetch_add(buffer.size, Ordering::Relaxed);
     Some(buffer)
 }
 
@@ -308,6 +338,7 @@ pub(super) fn scratch_back(buffer: Buffer) {
     let mut pool = SCRATCH.lock().unwrap_or_else(PoisonError::into_inner);
     if pool.1 + buffer.size > SCRATCH_KEPT {
         drop(pool);
+        SCRATCH_MADE.fetch_sub(buffer.size, Ordering::Relaxed);
         crate::resource::release::elsewhere(buffer);
         return;
     }

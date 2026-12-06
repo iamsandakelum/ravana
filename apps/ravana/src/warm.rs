@@ -1800,12 +1800,13 @@ fn slow_of(text: &str) -> HashMap<String, (u32, u32)> {
 
 /// The variables a warm's process takes for `config`'s `[graphics]`
 /// settings, spec 15 3.1.1: the game's own, by the game's rule, the
-/// upscaling left to Ravana resolved as a start resolves it, those that
+/// upscaling left to Ravana and the frame generation the card makes, as a
+/// start resolves them, those that
 /// Ravana's own environment, as `set` says of each, does not set, so that
 /// the warm builds what the game runs.
 fn warm_environment(config: &Config, set: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
-    let (rtx, dlss) = crate::run::upscaling_facts(config);
-    crate::run::unset(config.graphics.environment(rtx, dlss), set)
+    let (series, dlss) = crate::run::dlss_facts(config);
+    crate::run::unset(config.graphics.environment(series, dlss), set)
 }
 
 /// A process of the image building `records`, or telling the keys of the

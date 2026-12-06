@@ -93,6 +93,7 @@ pub fn view_mapped(at: usize, len: usize, section: u64, offset: u64) {
 /// allocation at `at`, told before the free: what was noted there would
 /// otherwise be taken for true of the next memory at the address.
 pub fn freed(at: usize, len: usize) {
+    crate::held::forget(at, len);
     crate::combined::forget(at, len);
     crate::reservations::forget(at, len);
     hooks::tell(Told::Freed, at, len);

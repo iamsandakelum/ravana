@@ -248,15 +248,18 @@ impl PcTexture {
 
     /// Its state after the lists submitted so far as legacy barriers know
     /// it: a laid copy's whole layout as the state that stands for it, the
-    /// common state where its subresources differ.
+    /// common state where its subresources differ; a layout no state stands
+    /// for exactly, and subresources apart, counted.
     pub fn state_now(&self) -> u32 {
         self.laid().map_or_else(
             || self.state(),
             |kept| {
-                kept.lock()
+                let layout = kept
+                    .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .layout_of(layouts::WHOLE)
-                    .map_or(COMMON, layouts::state_of)
+                    .layout_of(layouts::WHOLE);
+                laid::near_state(layout);
+                layout.map_or(COMMON, layouts::state_of)
             },
         )
     }
@@ -449,6 +452,14 @@ thread_local! {
     /// Whether a copy this thread makes that the pool's blocks could take
     /// is made only there, none apart when they do not.
     static POOL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the copy this thread makes now is made only in the pool's free
+/// space or a block under the card's line, to be made small instead where
+/// neither takes it; else a texture the pool cannot place in free space has
+/// a block made for it all the same, as a texture the title shows.
+pub fn pool_only() -> bool {
+    POOL_ONLY.with(std::cell::Cell::get)
 }
 
 /// Runs `work` with the copies this thread makes and asks holding exactly
@@ -689,6 +700,9 @@ pub struct Totals {
     /// The card-level textures made for tokens on the card, and their
     /// bytes.
     pub card_levels: (u64, u64),
+    /// Of those, the ones made apart from the pool's blocks, and their
+    /// bytes.
+    pub card_levels_apart: (u64, u64),
 }
 
 /// The live copies' totals, the copies that went forgotten on the way.
@@ -736,6 +750,10 @@ pub fn totals() -> Totals {
     {
         totals.card_levels.0 += 1;
         totals.card_levels.1 += copy.bytes;
+        if !super::pool::pooled(&copy.texture) {
+            totals.card_levels_apart.0 += 1;
+            totals.card_levels_apart.1 += copy.bytes;
+        }
     }
     totals
 }
@@ -913,8 +931,8 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
 /// blocks cannot take, none having a free piece for it and no other block
 /// fitting under the card's line, is made from the levels that fit 256 KiB
 /// instead, as [`super::levels::small_base`] says, in the blocks' free space
-/// if any or else apart, counted, and noted coarse for room, so it grows
-/// once the card has room for another block.
+/// if any or else in a block made for it all the same, counted, and noted
+/// coarse for room, so it grows once the card has room for another block.
 fn make_copy(
     host: &Host,
     state: &Resource,

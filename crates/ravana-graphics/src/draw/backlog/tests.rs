@@ -575,6 +575,29 @@ fn batches_take_the_same_change_once() {
     assert!(queued_now(5));
 }
 
+/// A slot marked taken at the write it is queued at counts as not queued
+/// at once, its shadow saying 0, while one marked at a write it was
+/// written again past stays queued; the next look takes the marked one out
+/// and serves the other; a slot past the shadow is not marked.
+#[test]
+fn marked_slots_go_at_the_next_look() {
+    let shadow = Arc::new(Shadow::new(64));
+    let mut marked = Backlog::new(Arc::clone(&shadow));
+    marked.write(3, 1, 0, false);
+    marked.write(5, 1, 0, false);
+    let (three, five) = (write_of(&marked, 3), write_of(&marked, 5));
+    assert!(shadow.mark_taken(3, three));
+    assert!(!marked.queued(3));
+    assert_eq!(shadow.untaken(3), Some(0));
+    marked.write(5, 2, 0, false);
+    assert!(shadow.mark_taken(5, five));
+    assert!(marked.queued(5));
+    assert_eq!(marked.census(10).entries, 1);
+    assert_eq!(served(&mut marked, 10, 8), [5]);
+    assert_eq!(marked.len(), 1);
+    assert!(!shadow.mark_taken(64, three));
+}
+
 /// A batch takes a slot out while it is still at the write it was found
 /// queued at, leaves one written again since, and takes one out whatever
 /// its write when told to.
@@ -602,4 +625,22 @@ fn batches_take_out_slots_found_queued() {
     assert!(!queued.queued(3));
     assert!(queued.queued(5));
     assert!(!queued.queued(7));
+}
+
+/// The shadow agrees with the backlog held for a slot queued, one marked
+/// taken and one not queued; a shadow out of step with the backlog does
+/// not.
+#[test]
+fn shadow_agrees_with_the_backlog_held() {
+    let shadow = Arc::new(Shadow::new(64));
+    let mut held = Backlog::new(Arc::clone(&shadow));
+    held.write(3, 10, 0, false);
+    held.write(4, 10, 0, false);
+    assert!(held.agrees(3) && held.agrees(4) && held.agrees(5));
+    let write = shadow.write(4).unwrap();
+    assert!(shadow.mark_taken(4, write));
+    assert!(held.agrees(4) && !held.queued(4));
+    shadow.set(5, write + 100);
+    assert!(!held.agrees(5));
+    assert!(held.agrees(1000));
 }

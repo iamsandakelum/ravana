@@ -20,13 +20,52 @@ use std::hash::BuildHasherDefault;
 
 use crate::list::host::Spread;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
 /// Whether the shadow holds slots' write numbers: `RAVANA_QUEUE_MARKS`,
 /// on unless 0; off, every question takes the lock.
 static QUEUE_MARKS: Flag = Flag::new("RAVANA_QUEUE_MARKS", Rule::OnUnlessZero);
+
+/// Whether a table's read of a queued slot marks it taken in the shadow,
+/// with no lock, for the texture pass to take out at its next look:
+/// `RAVANA_TABLED_MARKS`, only with 1.
+static TABLED_MARKS: Flag = Flag::new("RAVANA_TABLED_MARKS", Rule::OnlyIfOne);
+
+/// Whether one slot marked taken in 16 is found again the locked way and
+/// compared: `RAVANA_TABLED_MARKS_CHECK`, only with 1.
+static TABLED_MARKS_CHECK: Flag = Flag::new("RAVANA_TABLED_MARKS_CHECK", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// What the tests take [`marks_on`] to say on their thread.
+    pub(crate) static MARKS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// What the tests take [`marks_checked`] to say on their thread.
+    pub(crate) static MARKS_CHECK_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether slots marked taken are checked against the backlog under its
+/// lock: `RAVANA_TABLED_MARKS_CHECK=1`, or the tests' say.
+pub fn marks_checked() -> bool {
+    #[cfg(test)]
+    if MARKS_CHECK_TESTED.get() {
+        return true;
+    }
+    TABLED_MARKS_CHECK.on()
+}
+
+/// Whether table reads mark the slots they take out rather than take
+/// them out under the backlog's lock: `RAVANA_TABLED_MARKS=1`, or the
+/// tests' say.
+pub fn marks_on() -> bool {
+    #[cfg(test)]
+    if MARKS_TESTED.get() {
+        return true;
+    }
+    TABLED_MARKS.on()
+}
 
 /// The flag of an entry fingerprinted.
 const FINGERPRINTED: u8 = 1;
@@ -174,12 +213,17 @@ impl Waited {
 
 /// What the PC heap reads of the backlog without its lock: each slot's
 /// write number, 0 when not queued, the write counter and whether any
-/// slot is held for room. Values are stored under the backlog's lock;
-/// a reader sees one from just before or just after any change.
+/// slot is held for room, stored under the backlog's lock, a reader seeing
+/// one from just before or just after any change; and with
+/// [`marks_on`], the write each slot was marked taken at, stored with no
+/// lock.
 #[derive(Debug)]
 pub struct Shadow {
     /// Each slot's write number.
     writes: Box<[AtomicU64]>,
+    /// The write each slot was marked taken at, 0 for none, made at the
+    /// first mark.
+    taken: OnceLock<Box<[AtomicU64]>>,
     /// The write counter.
     counter: AtomicU64,
     /// Whether any slot is held for room.
@@ -193,6 +237,7 @@ impl Shadow {
         let size = if QUEUE_MARKS.on() { slots } else { 0 };
         Self {
             writes: (0..size).map(|_| AtomicU64::new(0)).collect(),
+            taken: OnceLock::new(),
             counter: AtomicU64::new(0),
             any_held: AtomicBool::new(false),
         }
@@ -204,6 +249,44 @@ impl Shadow {
         self.writes
             .get(usize::try_from(slot).ok()?)
             .map(|write| write.load(Ordering::Acquire))
+    }
+
+    /// The write number of `slot` as the backlog counts it: 0 when it is
+    /// not queued or was marked taken at the write it is queued at; none
+    /// past the shadow.
+    pub fn untaken(&self, slot: u32) -> Option<u64> {
+        let write = self.write(slot)?;
+        Some(if self.is_taken(slot, write) { 0 } else { write })
+    }
+
+    /// Marks `slot`, queued at `write`, taken: it counts as not queued
+    /// from now on, and the texture pass takes it out at its next look;
+    /// whether the shadow holds the slot, else the caller takes it out.
+    pub fn mark_taken(&self, slot: u32, write: u64) -> bool {
+        let Some(at) = usize::try_from(slot)
+            .ok()
+            .filter(|&at| at < self.writes.len())
+        else {
+            return false;
+        };
+        let taken = self
+            .taken
+            .get_or_init(|| (0..self.writes.len()).map(|_| AtomicU64::new(0)).collect());
+        taken.get(at).is_some_and(|place| {
+            place.store(write, Ordering::Release);
+            true
+        })
+    }
+
+    /// Whether `slot` was marked taken at `write`.
+    fn is_taken(&self, slot: u32, write: u64) -> bool {
+        write != 0
+            && self
+                .taken
+                .get()
+                .zip(usize::try_from(slot).ok())
+                .and_then(|(taken, at)| taken.get(at))
+                .is_some_and(|taken| taken.load(Ordering::Acquire) == write)
     }
 
     /// The write counter.
@@ -287,14 +370,27 @@ impl Backlog {
         self.entries.is_empty()
     }
 
-    /// Whether `slot` is queued.
+    /// Whether `slot` is queued, and not marked taken at its write.
     pub fn queued(&self, slot: u32) -> bool {
-        self.index.contains_key(&slot)
+        self.entry(slot)
+            .is_some_and(|entry| !self.shadow.is_taken(slot, entry.write))
     }
 
     /// The write number `slot` is queued at.
     pub fn write_of(&self, slot: u32) -> Option<u64> {
         self.entry(slot).map(|entry| entry.write)
+    }
+
+    /// Whether the shadow, read with the backlog held, says of `slot` what
+    /// the backlog holds: the write it is queued at, unless marked taken
+    /// at it, else 0; true for a slot past the shadow.
+    pub fn agrees(&self, slot: u32) -> bool {
+        let held = if self.queued(slot) {
+            self.write_of(slot).unwrap_or(0)
+        } else {
+            0
+        };
+        self.shadow.untaken(slot).is_none_or(|write| write == held)
     }
 
     /// The last write number given: what changed since a moment is told
@@ -516,19 +612,37 @@ impl Backlog {
 
     /// The census of the backlog in `frame`.
     pub fn census(&self, frame: u64) -> Census {
-        let mut census = Census {
-            entries: self.entries.len(),
-            ..Census::default()
-        };
-        for entry in &self.entries {
+        let mut census = Census::default();
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| !self.shadow.is_taken(entry.slot, entry.write))
+        {
+            census.entries += 1;
             count(&mut census, entry, frame);
         }
         census
     }
 
+    /// Takes out the slots marked taken at the writes they are queued at.
+    fn take_out_marked(&mut self) {
+        if self.shadow.taken.get().is_none() {
+            return;
+        }
+        let mut at = 0;
+        while let Some(&entry) = self.entries.get(at) {
+            if self.shadow.is_taken(entry.slot, entry.write) {
+                self.remove(entry.slot);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
     /// The slots due in `frame`, looked at before and fresh, unordered,
     /// with the census, in one pass over the entries.
     pub fn scan(&mut self, frame: u64) -> Scan {
+        self.take_out_marked();
         let room = |hint: usize| hint + (hint / 8).max(16);
         let mut scan = Scan {
             census: Census {
@@ -666,6 +780,11 @@ impl<'a> Batch<'a> {
             changes: Vec::with_capacity(BATCH),
             bloom: 0,
         }
+    }
+
+    /// The backlog the changes go to.
+    pub fn backlog(&self) -> &'a Mutex<Backlog> {
+        self.backlog
     }
 
     /// Whether a change is held for `slot`.

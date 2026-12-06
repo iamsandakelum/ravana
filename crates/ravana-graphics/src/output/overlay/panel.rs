@@ -7,7 +7,8 @@
 //! rule running on from it; a history strip is a filled area across the
 //! panel under a short underlined label; a stacked bar carries the names of
 //! its parts inside them; a row of tabs stands over a rule, the open tab
-//! framed and joined to what lies under it. The colours are Ravana's own,
+//! framed and joined to what lies under it; the foot carries Ravana's name
+//! and, where it has room, where Ravana is made. The colours are Ravana's own,
 //! gold and sapphire on the warm ground, and carry meaning only: the frame
 //! rate and the sections' titles in gold, frame generation's rate in
 //! sapphire, a figure near its line in ember and past it in crimson, and
@@ -164,16 +165,47 @@ pub(super) enum Line {
     /// A row of tabs over a rule across the panel, the rule broken under
     /// the open tab, which opens into what lies under it.
     Tabs(Vec<Tab>),
+    /// The foot: `left` from the left edge and, where the line has room
+    /// for both [`CREDIT_GAP`] letters apart, `credit` ending at the right
+    /// edge; the credit never widens the panel and goes before anything
+    /// else when the panel is narrow.
+    Foot {
+        /// What starts at the left, Ravana's name.
+        left: Vec<Span>,
+        /// What ends at the right where it fits.
+        credit: Vec<Span>,
+    },
+}
+
+/// The fewest letters between the foot's left and its credit.
+pub(super) const CREDIT_GAP: u32 = 2;
+
+/// Where Ravana is made, as the foot credits it: the heart in crimson,
+/// the words dim.
+pub(super) fn credit() -> Vec<Span> {
+    vec![
+        span("MADE WITH ", DIM),
+        span("♥", CRIMSON),
+        span(" IN SRI LANKA", DIM),
+    ]
 }
 
 /// A panel: its lines top down, at least `columns` letters wide, every
-/// line's letters as large as the rows'.
+/// line's letters as large as the rows'; in groups each ranked by how
+/// readily it goes when the panel must be shorter, and in one column or
+/// two.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Panel {
     /// Its least width, in letters.
     pub columns: u16,
     /// Its lines, top down.
     pub lines: Vec<Line>,
+    /// Where each group of lines starts and its rank: a group of a higher
+    /// rank goes before one of a lower when the panel must be shorter, and
+    /// one of rank 0, as the lines before the first group, never does.
+    pub ranks: Vec<(usize, u8)>,
+    /// The line its second column starts at; 0 for one column.
+    pub fold: usize,
 }
 
 impl Panel {
@@ -182,7 +214,70 @@ impl Panel {
         Self {
             columns,
             lines: Vec::new(),
+            ranks: Vec::new(),
+            fold: 0,
         }
+    }
+
+    /// Starts a group of lines of rank `rank`, from the next line on.
+    pub(super) fn rank(&mut self, rank: u8) {
+        self.ranks.push((self.lines.len(), rank));
+    }
+
+    /// The rank of the line at `index`.
+    pub(super) fn rank_of(&self, index: usize) -> u8 {
+        self.ranks
+            .iter()
+            .rev()
+            .find(|&&(from, _)| from <= index)
+            .map_or(0, |&(_, rank)| rank)
+    }
+
+    /// The highest rank of its lines; 0 when none can go.
+    pub(super) fn least_useful(&self) -> u8 {
+        (0..self.lines.len())
+            .map(|index| self.rank_of(index))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// It without its lines of rank `rank` and above, in one column; as it
+    /// is for rank 0.
+    pub(super) fn without(&self, rank: u8) -> Self {
+        if rank == 0 {
+            return self.clone();
+        }
+        let mut kept = Self::new(self.columns);
+        let mut last = None;
+        for (index, line) in self.lines.iter().enumerate() {
+            let own = self.rank_of(index);
+            if own >= rank {
+                continue;
+            }
+            if last != Some(own) {
+                kept.ranks.push((kept.lines.len(), own));
+                last = Some(own);
+            }
+            kept.lines.push(line.clone());
+        }
+        kept
+    }
+
+    /// Where its groups and sections start: each group's first line and
+    /// each title's, the first line left out.
+    pub(super) fn starts(&self) -> Vec<usize> {
+        let mut starts: Vec<usize> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches!(line, Line::Heading(_)))
+            .map(|(index, _)| index)
+            .chain(self.ranks.iter().map(|&(from, _)| from))
+            .filter(|&index| index > 0 && index < self.lines.len())
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        starts
     }
 
     /// Adds a row of `label` in the labels' colour at the left and `value`
@@ -199,6 +294,15 @@ impl Panel {
         self.lines.push(Line::Text {
             left: vec![span(text, colour)],
             right: Vec::new(),
+        });
+    }
+
+    /// Adds the foot: Ravana's name and version in sand at the left, and
+    /// where it fits the credit at the right, [`credit`].
+    pub(super) fn foot(&mut self) {
+        self.lines.push(Line::Foot {
+            left: vec![span(ravana_core::panel::BRAND, SAND)],
+            credit: credit(),
         });
     }
 

@@ -6,7 +6,9 @@ use std::sync::PoisonError;
 use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7;
 use windows::core::Interface;
 
-use super::{FULL, Read, Scope, TitleBuffer, TitleGroup, TitleTexture, read, record};
+use super::{
+    FULL, Read, Scope, TitleBuffer, TitleGroup, TitleTexture, orders_arguments, read, record,
+};
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -14,6 +16,28 @@ use crate::memory::factory::{Kind, make};
 /// A scope of `sync` and `access`.
 const fn scope(sync: [u32; 2], access: [u32; 2]) -> Scope {
     Scope { sync, access }
+}
+
+/// A scope orders the argument fetch after shaders' writes when it waits
+/// for some work's unordered writes, or any access, and holds every stage
+/// or the fetch after it, with any access or the argument read; one for
+/// shaders' reads after, one after copies' writes alone, and one of no
+/// work before do not, and of several one is enough.
+#[test]
+fn scopes_that_order_argument_fetches() {
+    assert!(orders_arguments(&[FULL]));
+    let fetch = scope([0x80, 0x800], [0x10, 0x200]);
+    assert!(orders_arguments(&[fetch]));
+    assert!(orders_arguments(&[scope([0x80, 0x1], [0x10, 0])]));
+    let reads = scope([0x80, 0x80], [0x10, 0x80]);
+    assert!(!orders_arguments(&[reads]));
+    assert!(!orders_arguments(&[scope([0x200, 0x800], [0x400, 0x200])]));
+    assert!(!orders_arguments(&[scope(
+        [0, 0x800],
+        [0x8000_0000, 0x200]
+    )]));
+    assert!(orders_arguments(&[reads, fetch]));
+    assert!(!orders_arguments(&[]));
 }
 
 /// A buffer entry of `sync` and `access`.

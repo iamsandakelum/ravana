@@ -44,9 +44,13 @@ use super::finals::Lock;
 use super::uploaded::Creating;
 use crate::host::Host;
 
-/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, only
-/// with 1, until refreshes of windows over a take read its copy too.
-static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnlyIfOne);
+/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, on
+/// unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests take buffers only where a test turns it on")
+)]
+static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -212,14 +216,17 @@ fn taken_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Taken
     TAKEN.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, or a
-/// test that turned them on.
+/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, on
+/// unless 0; in tests only where a test turned them on.
 pub fn wanted() -> bool {
     #[cfg(test)]
-    if TESTED.get() {
-        return true;
+    {
+        TESTED.get()
     }
-    TAKEN_BUFFERS.on()
+    #[cfg(not(test))]
+    {
+        TAKEN_BUFFERS.on()
+    }
 }
 
 /// The takes sharing a byte with `[at, end)`.
@@ -286,19 +293,22 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
         open: AtomicU32::new(0),
         copy: Mutex::new(None),
     });
-    let stale = {
+    let (stale, span) = {
         let mut map = taken_mut();
         let over: Vec<usize> = meeting(&map, (start, start + length))
             .map(|known| known.start)
             .collect();
+        let mut span = (start, start + length);
         for gone in &over {
-            map.remove(gone);
+            if let Some(old) = map.remove(gone) {
+                span = (span.0.min(old.start), span.1.max(old.start + old.length));
+            }
         }
         map.insert(start, take);
-        over.len()
+        (over.len(), span)
     };
     ANY.store(true, Ordering::Release);
-    super::table::answers_moved();
+    super::table::answers_moved_between(span.0, span.1);
     tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
     tally(Counted::Taken, 1);
     tally(Counted::TakenBytes, u64::try_from(length).unwrap_or(0));
@@ -322,22 +332,31 @@ pub fn let_go_over(start: usize, length: usize) {
     let over: Vec<usize> = meeting(&map, (start, start + length))
         .map(|known| known.start)
         .collect();
+    let mut span: Option<(usize, usize)> = None;
     for gone in &over {
-        map.remove(gone);
+        if let Some(old) = map.remove(gone) {
+            let (from, to) = span.unwrap_or((old.start, old.start + old.length));
+            span = Some((from.min(old.start), to.max(old.start + old.length)));
+        }
     }
     drop(map);
-    super::table::answers_moved();
+    if let Some((from, to)) = span {
+        super::table::answers_moved_between(from, to);
+    }
     tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
 }
 
 /// Takes the take at `memory` out, its copy let go, which lists keep;
 /// whether one was there.
 fn take_out(memory: usize) -> bool {
-    let out = memory != 0 && ANY.load(Ordering::Acquire) && taken_mut().remove(&memory).is_some();
-    if out {
-        super::table::answers_moved();
+    if memory == 0 || !ANY.load(Ordering::Acquire) {
+        return false;
     }
-    out
+    let Some(take) = taken_mut().remove(&memory) else {
+        return false;
+    };
+    super::table::answers_moved_between(take.start, take.start + take.length);
+    true
 }
 
 /// The game gives back the memory at `memory`: the take there, if any,
@@ -641,6 +660,7 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
     let size = u64::try_from(take.length).ok()?.next_multiple_of(COPY_STEP);
     let Some((buffer, on_card)) = factory::placeable(host, size) else {
         tally(Counted::NoMemory, 1);
+        super::table::answers_moved_between(take.start, take.start + take.length);
         return None;
     };
     if !on_card {
@@ -659,6 +679,7 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
         if !super::uploaded::queue_range(take.start, take.length, &copy) {
             take.pending.store(true, Ordering::Release);
             tally(Counted::NoMemory, 1);
+            super::table::answers_moved_between(take.start, take.start + take.length);
             return None;
         }
         tally(Counted::FirstUploads, 1);

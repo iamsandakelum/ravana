@@ -43,6 +43,16 @@ const ALLOWED_BINARIES: &[&str] = &[
     ".github/logo-ink.png",
 ];
 
+/// Third-party sources the repository carries unchanged under their own
+/// licence, by path, whatever their extension: NVIDIA's NIS SDK 1.0.3
+/// shader and header, with its MIT licence beside them. They still keep to
+/// every text check.
+const THIRD_PARTY: &[&str] = &[
+    "crates/ravana-graphics/src/upscale/nis/LICENSE.txt",
+    "crates/ravana-graphics/src/upscale/nis/NIS_Main.hlsl",
+    "crates/ravana-graphics/src/upscale/nis/NIS_Scaler.h",
+];
+
 /// Leading signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -131,7 +141,7 @@ fn read_content(root: &Path, path: &str, staged: bool) -> Result<Vec<u8>, String
 fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let binary = ALLOWED_BINARIES.contains(&path);
-    if !binary && !is_allowed_name(path) {
+    if !binary && !THIRD_PARTY.contains(&path) && !is_allowed_name(path) {
         problems.push(String::from("file type is not on the allowlist"));
     }
     if content.len() > MAX_FILE_BYTES {
@@ -351,6 +361,21 @@ mod tests {
             ),
             none
         );
+    }
+
+    /// NVIDIA's NIS header is allowed by its path alone, still held to the
+    /// text checks; a header anywhere else is not.
+    #[test]
+    fn third_party_sources_are_allowed_by_path() {
+        let none: Vec<String> = Vec::new();
+        let header = "crates/ravana-graphics/src/upscale/nis/NIS_Scaler.h";
+        assert_eq!(check(header, b"#define NIS_SCALER 1\n"), none);
+        assert_ne!(
+            check("crates/ravana-graphics/src/other.h", b"int a;\n"),
+            none
+        );
+        assert_ne!(check(header, b"MZ\x90\x00"), none);
+        assert_ne!(check(header, &[0xFF, 0xFE, 0x00]), none);
     }
 
     /// A binary signature is refused even under an allowed extension.

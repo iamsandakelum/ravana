@@ -252,8 +252,8 @@ pub(crate) mod tests {
 │ » doctor      checks this PC and the game dump; changes nothing              │
 │ » paths       shows where Ravana reads the game and keeps its own files      │
 │ » controls    lists every key of every situation and what it presses         │
-│ » get         downloads dlss, fsr or d3d12 from its maker, or imports bcpack │
-│               FILE                                                           │
+│ » get         downloads dlss, fsr, d3d12 or aftermath from its maker, or     │
+│               imports bcpack FILE                                            │
 │ » census      lists what the game's program and libraries ask of the system  │
 │ » shaders     decodes and translates every shader the game ships; changes    │
 │               nothing in the game's folder                                   │
@@ -376,6 +376,8 @@ pub(crate) mod tests {
         for said in [
             "» dlss        NVIDIA DLSS Super Resolution and Frame Generation, through Streamline",
             "» d3d12       Microsoft's Direct3D 12 Agility runtime, for older Windows builds",
+            "» aftermath   NVIDIA's Nsight Aftermath library, for the graphics driver's dumps of \
+             a lost card",
             "» bcpack      FILE: Microsoft's BCPack decoder tables, which the game's streamed \
              textures need, from a file you have, checked by their SHA-256 hash",
         ] {
@@ -409,7 +411,7 @@ pub(crate) mod tests {
         );
         assert!(warm.contains("\x1b[1m--jobs     \x1b[0m"), "{warm}");
         let all = sheet(&line, None).framed(81, &COLOURED).join("\n");
-        assert!(all.contains("or imports bcpack"), "{all}");
+        assert!(all.contains("imports bcpack"), "{all}");
         assert!(all.contains("\x1b[90mFILE\x1b[0m"), "{all}");
         assert!(
             all.contains("\x1b[90mFOLDER\x1b[0m: your game dump"),

@@ -13,8 +13,10 @@
 //! chosen row marked at its left and its value gold, between arrows where
 //! it can change, the groups under titles of their own; under a rule what
 //! the chosen row does and the parts of its note the row does not say
-//! already, or the line the last change left; and at the foot Ravana's name
-//! with the keys at the right. It is as wide as its tabs, its foot or the
+//! already, or the line the last change left; the keys at the right; and
+//! at the foot Ravana's name with, where it fits, where Ravana is made at
+//! the right, as on the other panels. It is as wide as its tabs, its keys
+//! with Ravana's name beside them, or the
 //! widest row of every page, so it keeps its width from page to page, no
 //! wider than the output, and as tall as the page needs. What lies where is
 //! kept for the pointer.
@@ -23,7 +25,7 @@ use ravana_sys::font::Letters;
 
 use super::super::paint::{Look, Picture, paint};
 use super::super::panel::{
-    CRIMSON, Colour, DIM, GOLD, LABEL, Line, Panel, SAND, Span, Tab, TabKind, VALUE, span,
+    CRIMSON, Colour, DIM, GOLD, LABEL, Line, Panel, Span, Tab, TabKind, VALUE, span,
 };
 use super::state::{Menu, Place, Spot};
 use super::{Applies, Outcome, Row};
@@ -46,8 +48,8 @@ const WHEN_LETTERS: usize = 10;
 
 /// The lines of text beside the tabs, the list's rows, a group's title
 /// and the words: the search, the rule over the words, the room over the
-/// foot and the foot.
-const TEXT_LINES: usize = 4;
+/// keys, the keys and the foot.
+const TEXT_LINES: usize = 5;
 
 /// The marker before the chosen row's name, and the room it takes before
 /// the other rows'.
@@ -81,7 +83,8 @@ const PAD_CAPS: (&str, &str) = ("LB", "RB");
 /// The marks at the cut ends of tabs that do not all fit.
 const CUT: (&str, &str) = ("«", "»");
 
-/// The fewest letters between Ravana's name and the keys at the foot.
+/// The letters the menu keeps for Ravana's name and the keys beside one
+/// another, between the two, as its width counts them.
 const FOOT_GAP: usize = 4;
 
 /// What keeps the menu's size from row to row and page to page.
@@ -365,8 +368,8 @@ fn keys_width(keys: &[(&str, &str)]) -> usize {
 }
 
 /// The shape of `menu` on an output with room for `most` letters across:
-/// as wide as its tabs with either key caps, its foot and the widest of its
-/// rows chosen, the tabs and rows at most [`MOST_COLUMNS`], and never wider
+/// as wide as its tabs with either key caps, its keys with Ravana's name
+/// beside them and the widest of its rows chosen, the tabs and rows at most [`MOST_COLUMNS`], and never wider
 /// than `most`; its words given as many lines as the longest words and note
 /// of the rows its list holds take at that width, within [`WORDS`]; titled
 /// on a page of groups while no search is typed.
@@ -409,6 +412,11 @@ pub(in super::super) fn shape(menu: &Menu, most: usize) -> Shape {
         words,
         titled,
     }
+}
+
+/// The letters across `menu` takes with all the room it wants.
+pub(in super::super) fn columns(menu: &Menu) -> usize {
+    shape(menu, usize::MAX).columns
 }
 
 /// How many of the list's rows fit an output `height` pixels high with
@@ -597,8 +605,9 @@ fn right_of(menu: &Menu, row: &Row, index: usize, timed: bool) -> (Vec<Span>, Op
 }
 
 /// The line of `menu`'s row at `index` of its list, at `place`, its value
-/// before a column of when where `timed`, cut to `columns` letters; with
-/// what it is for the pointer.
+/// before a column of when where `timed`, cut to `columns` letters, a
+/// value too long for them cut too, its arrows then left out; with what it
+/// is for the pointer.
 fn row_line(
     menu: &Menu,
     (index, place): (usize, Place),
@@ -611,7 +620,12 @@ fn row_line(
     let chosen = index == menu.cursor();
     let lit =
         chosen || matches!(menu.hover(), Some(Spot::Row(at) | Spot::Arrow(at, _)) if at == index);
-    let (right, arrows) = right_of(menu, row, index, timed);
+    let (mut right, mut arrows) = right_of(menu, row, index, timed);
+    let most = columns.saturating_sub(count(CHOSEN.0) + 2);
+    if letters_of(&right) > most {
+        cut(&mut right, most);
+        arrows = None;
+    }
     let room = columns.saturating_sub(letters_of(&right) + 1);
     let mut left = vec![
         span(if chosen { CHOSEN.0 } else { CHOSEN.1 }, GOLD),
@@ -661,16 +675,20 @@ fn words(menu: &Menu, shape: Shape) -> Vec<Line> {
     lines
 }
 
-/// The foot: Ravana's name, and at the right the keys, a pad's while the
-/// last press came from a pad.
-fn foot(menu: &Menu) -> Line {
-    let named = if menu.by_pad() {
+/// The keys within `columns` letters, at the right, a pad's while the last
+/// press came from a pad; where they do not all fit, the first keys go.
+fn keys(menu: &Menu, columns: usize) -> Line {
+    let named: &[(&str, &str)] = if menu.by_pad() {
         &PAD_KEYS
     } else {
         &KEYBOARD_KEYS
     };
+    let mut first = 0;
+    while first + 1 < named.len() && keys_width(&named[first..]) > columns {
+        first += 1;
+    }
     let mut right = Vec::new();
-    for (key, does) in named {
+    for (key, does) in &named[first..] {
         if !right.is_empty() {
             right.push(span("  ", DIM));
         }
@@ -678,7 +696,7 @@ fn foot(menu: &Menu) -> Line {
         right.push(span(&format!(" {does}"), DIM));
     }
     Line::Text {
-        left: vec![span(ravana_core::panel::BRAND, SAND)],
+        left: Vec::new(),
         right,
     }
 }
@@ -723,7 +741,9 @@ fn panel(menu: &Menu, shape: Shape, fits: usize) -> (Panel, Vec<Part>) {
     }
     panel.lines.push(note_line("", LABEL));
     parts.push(Part::Other);
-    panel.lines.push(foot(menu));
+    panel.lines.push(keys(menu, shape.columns));
+    parts.push(Part::Other);
+    panel.foot();
     parts.push(Part::Other);
     (panel, parts)
 }
@@ -886,6 +906,7 @@ mod tests {
     fn read(line: &Line) -> (String, String) {
         match line {
             Line::Text { left, right } => (text(left), text(right)),
+            Line::Foot { left, credit } => (text(left), text(credit)),
             Line::Heading(title) => (format!("# {title}"), String::new()),
             Line::Tabs(tabs) => {
                 let pieces: Vec<String> = tabs
@@ -916,6 +937,11 @@ mod tests {
                 .chain(right)
                 .find(|span| span.text == piece)
                 .map(|span| span.colour),
+            Line::Foot { left, credit } => left
+                .iter()
+                .chain(credit)
+                .find(|span| span.text == piece)
+                .map(|span| span.colour),
             Line::Tabs(tabs) => tabs
                 .iter()
                 .find(|tab| tab.span.text == piece)
@@ -929,11 +955,14 @@ mod tests {
         format!("  {word:<10}")
     }
 
-    /// The keys a keyboard's foot names.
+    /// The keys a keyboard's line of keys names.
     const KEYS: &str = "UP DOWN CHOOSE  LEFT RIGHT CHANGE  / SEARCH  ESC CLOSE";
 
-    /// The letters of the foot: Ravana's name, four letters' room and the
-    /// keys.
+    /// Where Ravana is made, as the foot credits it.
+    const CREDIT: &str = "MADE WITH ♥ IN SRI LANKA";
+
+    /// The letters the menu keeps for its keys: Ravana's name, four
+    /// letters' room and the keys.
     fn foot() -> usize {
         ravana_core::panel::BRAND.chars().count() + 4 + KEYS.len()
     }
@@ -958,8 +987,9 @@ mod tests {
     /// title repeating its name, the chosen one marked and its value gold
     /// between arrows, every value before a column of when its change takes
     /// hold in the quiet colour; under a rule what the chosen row does with
-    /// the note's parts those words do not hold; and after a line's room
-    /// Ravana's name with the keys at the right.
+    /// the note's parts those words do not hold; after a line's room the
+    /// keys at the right; and at the foot Ravana's name with where it is
+    /// made at the right, the heart crimson.
     #[test]
     fn lays_out_a_page() {
         let menu = menu(10);
@@ -984,7 +1014,8 @@ mod tests {
             ("can switch to the graphics card.", String::new()),
             ("240 Hz", String::new()),
             ("", String::new()),
-            (ravana_core::panel::BRAND, String::from(KEYS)),
+            ("", String::from(KEYS)),
+            (ravana_core::panel::BRAND, String::from(CREDIT)),
         ];
         assert_eq!(lines.len(), expected.len());
         for (at, (left, right)) in expected.iter().enumerate() {
@@ -1002,9 +1033,11 @@ mod tests {
         assert_eq!(colour_of(&panel.lines[6], &lines[6].0), Some(LABEL));
         assert_eq!(colour_of(&panel.lines[8], "240 Hz"), Some(DIM));
         assert_eq!(
-            colour_of(&panel.lines[10], ravana_core::panel::BRAND),
+            colour_of(&panel.lines[11], ravana_core::panel::BRAND),
             Some(SAND)
         );
+        assert_eq!(colour_of(&panel.lines[11], "♥"), Some(CRIMSON));
+        assert_eq!(colour_of(&panel.lines[11], "MADE WITH "), Some(DIM));
     }
 
     /// The menu keeps one width from page to page: as wide as the widest
@@ -1057,6 +1090,47 @@ mod tests {
                 titled: false
             }
         );
+    }
+
+    /// Given less room than it wants, the menu keeps within it: rows and
+    /// a value too long for it cut, the tabs scrolled, and the first keys
+    /// gone where they do not all fit; the foot keeps Ravana's name.
+    #[test]
+    fn keeps_within_its_room() {
+        let letters = blocks((10, 20));
+        let look = Look::of(&letters);
+        let mut menu = menu(10);
+        let narrow = shape(&menu, 50);
+        let (panel, _) = panel(&menu, narrow, 10);
+        assert_eq!(look.size(&panel).0, 2 * look.margin() + 500);
+        let keys = read(&panel.lines[panel.lines.len() - 2]);
+        assert_eq!(
+            (keys.0.as_str(), keys.1.as_str()),
+            ("", "LEFT RIGHT CHANGE  / SEARCH  ESC CLOSE")
+        );
+        let foot = read(panel.lines.last().unwrap());
+        assert_eq!(
+            (foot.0.as_str(), foot.1.as_str()),
+            (ravana_core::panel::BRAND, CREDIT)
+        );
+        for _ in 0..2 {
+            menu.press(Press::NextPage, false, None, Instant::now());
+        }
+        let (panel, _) = super::panel(&menu, narrow, 10);
+        assert_eq!(
+            look.size(&panel).0,
+            2 * look.margin() + 500,
+            "a long value cut"
+        );
+        let tight = shape(&menu, 20);
+        let (panel, _) = super::panel(&menu, tight, 10);
+        let keys = read(&panel.lines[panel.lines.len() - 2]);
+        assert_eq!(
+            (keys.0.as_str(), keys.1.as_str()),
+            ("", "/ SEARCH  ESC CLOSE")
+        );
+        let foot = read(panel.lines.last().unwrap());
+        assert_eq!(foot.0, ravana_core::panel::BRAND);
     }
 
     /// Words break at spaces within the width, a longer word cut; kept to
@@ -1247,9 +1321,9 @@ mod tests {
         };
         let lines = (700 - 2 * 16 - look.frame() - look.tabs()) / look.line();
         let lines = usize::try_from(lines).unwrap();
-        assert_eq!(rows_fit(&look, 700, 16, shape), lines - 7);
-        shape.titled = true;
         assert_eq!(rows_fit(&look, 700, 16, shape), lines - 8);
+        shape.titled = true;
+        assert_eq!(rows_fit(&look, 700, 16, shape), lines - 9);
         assert_eq!(rows_fit(&look, 100, 16, shape), LEAST_ROWS);
         assert_eq!(rows_fit(&look, 4_000, 16, shape), MOST_ROWS);
     }

@@ -1,4 +1,6 @@
-//! The one fault handler, first in the process's chain. It sends faults in
+//! The one fault handler, first in the process's chain. It lands a run of
+//! the game's memory held back from it at the run's first touch, read or
+//! write, [`crate::held`], sends faults in
 //! Ravana's fault-tolerant routines to their failure exits, the alarm of a
 //! guard page they touch among them, with the guard put back, lets the
 //! platform make views kept in its books real, opens guarded blocks the
@@ -53,12 +55,15 @@ thread_local! {
 }
 
 /// Puts the handler first in the process's chain, once; true when it is
-/// in place.
+/// in place. The plain handler of the fault-tolerant routines is told it
+/// is not wanted, so one asked for later is not put in front of it.
 pub fn install() -> bool {
     *INSTALLED.get_or_init(|| {
-        ravana_sys::fault::add(handle, Position::First).is_some_and(|registration| {
-            registration.keep();
-            true
+        ravana_sys::safe::handled_by(|| {
+            ravana_sys::fault::add(handle, Position::First).is_some_and(|registration| {
+                registration.keep();
+                true
+            })
         })
     })
 }
@@ -89,6 +94,16 @@ fn handle(fault: &mut Fault<'_>) -> Verdict {
     let Some(address) = fault.address() else {
         return fail_or_pass(fault, ours);
     };
+    let touch = match fault.access() {
+        Some(Access::Read) => Some(false),
+        Some(Access::Write) => Some(true),
+        _ => None,
+    };
+    if fault.is_access_violation()
+        && touch.is_some_and(|write| crate::held::take_fault(address, ours, write))
+    {
+        return Verdict::Resume;
+    }
     if fault.is_access_violation() && hooks::take_fault(address, fault.instruction()) {
         return Verdict::Resume;
     }

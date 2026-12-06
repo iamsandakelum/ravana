@@ -333,7 +333,8 @@ pub(crate) enum Command {
         #[arg(long)]
         defaults: bool,
     },
-    /// downloads dlss, fsr or d3d12 from its maker, or imports bcpack FILE.
+    /// downloads dlss, fsr, d3d12 or aftermath from its maker, or imports
+    /// bcpack FILE.
     ///
     /// downloads an optional extra from its maker into Ravana's home,
     /// keeping each file once its checks pass, or imports the BCPack tables
@@ -405,6 +406,9 @@ pub(crate) enum Download {
     Fsr,
     /// Microsoft's Direct3D 12 Agility runtime, for older Windows builds.
     D3d12,
+    /// NVIDIA's Nsight Aftermath library, for the graphics driver's dumps of
+    /// a lost card.
+    Aftermath,
     /// FILE: Microsoft's BCPack decoder tables, which the game's streamed
     /// textures need, from a file you have, checked by their SHA-256 hash.
     Bcpack,
@@ -417,6 +421,7 @@ impl Download {
             Self::Dlss => "dlss",
             Self::Fsr => "fsr",
             Self::D3d12 => "d3d12",
+            Self::Aftermath => "aftermath",
             Self::Bcpack => "bcpack",
         }
     }
@@ -492,7 +497,7 @@ mod tests {
             said(&["ravana", "get", "dlsss"]),
             owned(
                 "get",
-                "dlsss is not a value of WHAT: dlss, fsr, d3d12 or bcpack",
+                "dlsss is not a value of WHAT: dlss, fsr, d3d12, aftermath or bcpack",
                 "ravana get --help"
             )
         );

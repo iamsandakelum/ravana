@@ -22,8 +22,12 @@ use super::factory;
 use super::taken::{READERS, Reader};
 use crate::host::Host;
 
-/// Whether the alias pool is the card's: `RAVANA_OWNED_POOL`, only with 1.
-static OWNED_POOL: Flag = Flag::new("RAVANA_OWNED_POOL", Rule::OnlyIfOne);
+/// Whether the alias pool is the card's: `RAVANA_OWNED_POOL`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests own the pool only where a test turns it on")
+)]
+static OWNED_POOL: Flag = Flag::new("RAVANA_OWNED_POOL", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -72,14 +76,17 @@ fn count(at: usize, amount: u64) {
     COUNTS[at].fetch_add(amount, Ordering::Relaxed);
 }
 
-/// Whether the pool is the card's: `RAVANA_OWNED_POOL`, or a test on this
-/// thread that turned it on.
+/// Whether the pool is the card's: `RAVANA_OWNED_POOL`, on unless 0; in
+/// tests only where a test on the thread turned it on.
 pub fn wanted() -> bool {
     #[cfg(test)]
-    if TESTED.get() {
-        return true;
+    {
+        TESTED.get()
     }
-    OWNED_POOL.on()
+    #[cfg(not(test))]
+    {
+        OWNED_POOL.on()
+    }
 }
 
 /// Whether all of `[start, start + length)` lies in one reservation of the

@@ -256,21 +256,23 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
         digest: AtomicU64::new(title_digest(start, length).unwrap_or(0)),
         pending: AtomicBool::new(true),
     });
-    let stale = {
+    let (stale, span) = {
         let mut map = objects_mut();
         let over: Vec<usize> = meeting(&map, (start, start + length))
             .map(|known| known.start)
             .collect();
+        let mut span = (start, start + length);
         for gone in &over {
             if let Some(old) = map.remove(gone) {
                 old.alive.store(false, Ordering::Release);
+                span = (span.0.min(old.start), span.1.max(old.start + old.length));
             }
         }
         map.insert(start, object);
-        over.len()
+        (over.len(), span)
     };
     ANY.store(true, Ordering::Release);
-    super::table::answers_moved();
+    super::table::answers_moved_between(span.0, span.1);
     tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
     tally(Counted::Made, 1);
     tally(Counted::MadeBytes, u64::try_from(length).unwrap_or(0));
@@ -291,13 +293,18 @@ pub fn let_go_over(start: usize, length: usize) {
     let over: Vec<usize> = meeting(&map, (start, start + length))
         .map(|known| known.start)
         .collect();
+    let mut span: Option<(usize, usize)> = None;
     for gone in &over {
         if let Some(old) = map.remove(gone) {
             old.alive.store(false, Ordering::Release);
+            let (from, to) = span.unwrap_or((old.start, old.start + old.length));
+            span = Some((from.min(old.start), to.max(old.start + old.length)));
         }
     }
     drop(map);
-    super::table::answers_moved();
+    if let Some((from, to)) = span {
+        super::table::answers_moved_between(from, to);
+    }
     tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
 }
 
@@ -311,7 +318,7 @@ fn take_out(memory: usize) -> bool {
         return false;
     };
     object.alive.store(false, Ordering::Release);
-    super::table::answers_moved();
+    super::table::answers_moved_between(object.start, object.start + object.length);
     true
 }
 
@@ -444,6 +451,7 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
         .next_multiple_of(COPY_STEP);
     let Some(buffer) = factory::make(host, Kind::Unordered, size) else {
         tally(Counted::NoMemory, 1);
+        super::table::answers_moved_between(object.start, object.start + object.length);
         return None;
     };
     crate::removal::name(&buffer.resource, || {
@@ -459,6 +467,7 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
         if !super::uploaded::queue_range(object.start, object.length, &copy) {
             object.pending.store(true, Ordering::Release);
             tally(Counted::NoMemory, 1);
+            super::table::answers_moved_between(object.start, object.start + object.length);
             return None;
         }
         let left = title_digest(object.start, object.length).unwrap_or(0);

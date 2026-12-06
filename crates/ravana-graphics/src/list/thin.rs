@@ -94,7 +94,8 @@ impl<'a, const N: usize> Laps<'a, N> {
         }
     }
 
-    /// Counts the time since the last lap, or the beginning, as `part`.
+    /// Counts the time since the last lap, or the beginning, as `part`;
+    /// a `part` past the last lets that time go uncounted.
     pub fn lap(&mut self, part: usize) {
         let Some(at) = self.at.as_mut() else {
             return;
@@ -757,6 +758,10 @@ fn speak(frames: u64, _long: bool) {
     if calls + dropped + binds == 0 {
         return;
     }
+    crate::output::overlay::lists_second(
+        per_frame(calls, frames),
+        per_frame(micros, frames) / 1000.0,
+    );
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
     tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN)");

@@ -635,14 +635,16 @@ mod tests {
     }
 
     /// The copies back's functions lie in the code with starts a jump fits
-    /// in, their moved displacements inside them, the call site and the
-    /// functions they call in the code and their globals in the data; the
-    /// check names the first function that differs, and the call site when
-    /// only it does.
+    /// in, their moved displacements inside them, nothing moved in the
+    /// read-back item's two, which run on to the game's own; the call site
+    /// and the functions they call in the code, their globals in the data,
+    /// and the context's list past what its beginning takes; the check
+    /// names the first function that differs, an item function when only
+    /// it does, and the call site when only it does.
     #[test]
     fn the_copies_back_lie_where_they_belong() {
         let back = HOOKS_1_0_2_1.copy_back;
-        for (_, function) in back.functions() {
+        for (_, function) in back.functions().into_iter().chain(back.items()) {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));
             assert!(
@@ -652,6 +654,9 @@ mod tests {
                     .all(|&at| at + 4 <= function.start.len())
             );
         }
+        for (_, function) in back.items() {
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
         let calls = back.calls;
         assert!(
             [
@@ -660,6 +665,7 @@ mod tests {
                 calls.target_create,
                 calls.square_target_create,
                 calls.item_buffer,
+                calls.list_begin,
                 back.query_read.offset,
             ]
             .into_iter()
@@ -679,10 +685,16 @@ mod tests {
             .chain(globals.views)
             .all(|offset| offset >= DATA_START)
         );
+        assert!(globals.list_begin_at < globals.list_at);
         let base = 0x1_4000_0000;
         assert_eq!(back.verify(base, |_, _| true), None);
         let first = back.functions()[0].1.offset;
         assert_eq!(back.verify(base, |_, _| false), Some(first));
+        let freeing = base + back.item_free.offset;
+        assert_eq!(
+            back.verify(base, |address, _| address != freeing),
+            Some(back.item_free.offset)
+        );
         let site = base + back.query_read.offset;
         assert_eq!(
             back.verify(base, |address, _| address != site),

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    Tally, batch, begin_submission, end_standing, hold, merged, more, query, rest_of_submission,
-    submission, take_tally,
+    Tally, batch, begin_submission, end_standing, hold, merged, more, query, query_now,
+    rest_of_submission, submission, take_tally,
 };
 use crate::log::LOG;
 use crate::quiet::block_of;
@@ -101,6 +101,28 @@ fn the_rest_has_a_stamp_of_its_own() {
     poke(memory.at(500, 8), 2);
     rest_of_submission(&ranges);
     assert!(stamp_at(memory.at(500, 0)) > copied);
+    end_standing();
+}
+
+/// A query asked now sees a write made inside a range a standing
+/// submission query covers, which a plain query answers from the coverage
+/// without, and moves the coverage up to its stamp, so the plain query's
+/// answer stays at least every stamp it lists.
+#[test]
+fn queries_asked_now_see_writes_under_a_standing_query() {
+    let _serial = serial();
+    let memory = Watched::new(4);
+    let range = (memory.at(0, 0), memory.at(2, 0));
+    submission(&[range]);
+    let mut found = Vec::new();
+    let covered = query(range.0, range.1, false, &mut found).unwrap();
+    poke(memory.at(1, 40), 1);
+    assert_eq!(query(range.0, range.1, false, &mut found), Some(covered));
+    assert!(found.iter().all(|&(_, stamp)| stamp <= covered));
+    let now = query_now(range.0, range.1, &mut found).unwrap();
+    assert!(now > covered);
+    assert!(found.contains(&(block_of(memory.at(1, 0)), now)));
+    assert!(query(range.0, range.1, false, &mut found).unwrap() >= now);
     end_standing();
 }
 

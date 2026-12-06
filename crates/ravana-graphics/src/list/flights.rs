@@ -457,8 +457,8 @@ fn join(into: &mut Vec<(u64, u64)>, ranges: &[(u64, u64)]) {
 /// `value` behind it, `written` the title memory it may write, `lists` the
 /// PC lists it ran, at least one counted, and `land` what lands it once
 /// the card has run it. The relay and the helper start with the first.
-/// Once the line holds the most lists allowed, it waits for landings
-/// until it holds fewer, spec 03 3.7.
+/// The submitting side then waits for landings while the line is
+/// [`crowded`], spec 03 3.7, counted as one of preparing's flight waits.
 pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     start();
     let values = land.values();
@@ -482,8 +482,13 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     MOVED.notify_all();
-    let most = most_lists();
-    settle(Why::Most, || line().lists >= most);
+}
+
+/// Whether the line holds as many PC lists in the air as it lets fly,
+/// `RAVANA_LATE_WAIT_LISTS`, or more: the submitting side then waits for
+/// landings before it goes on, as the card runs that far behind.
+pub fn crowded() -> bool {
+    line().lists >= most_lists()
 }
 
 /// The most PC lists in the air, read once: `RAVANA_LATE_WAIT_LISTS`, 256
@@ -1253,7 +1258,7 @@ mod tests {
         touching_in,
     };
     use crate::host::Host;
-    use crate::list::handoff::{Turn, settle_due, sweep_turn};
+    use crate::list::handoff::{Turn, settle_due, settle_every, sweep_turn};
     use crate::list::host::Deferred;
     use crate::list::wait::ValueWait;
     use crate::queue::values::Written;
@@ -1342,16 +1347,20 @@ mod tests {
     }
 
     /// The sweep's waits for the flights are spaced by
-    /// `RAVANA_SWEEP_SETTLE_MS`: unset, or before its first wait, it may
-    /// wait whenever it is due; set, not before that many milliseconds have
-    /// passed since its last.
+    /// `RAVANA_SWEEP_SETTLE_MS`, five seconds unset and as set otherwise,
+    /// 0 waiting whenever the sweep is due: before its first wait it may
+    /// wait whenever it is due; after, not before that many milliseconds
+    /// have passed since its last.
     #[test]
     fn the_sweeps_waits_are_spaced() {
+        assert_eq!(settle_every(None), Some(5000));
+        assert_eq!(settle_every(Some(0)), Some(0));
+        assert_eq!(settle_every(Some(250)), Some(250));
         assert!(settle_due(10, 5, None));
-        assert!(settle_due(10, 0, Some(5000)));
-        assert!(!settle_due(4000, 1000, Some(5000)));
-        assert!(settle_due(6000, 1000, Some(5000)));
-        assert!(settle_due(1500, 1000, Some(0)));
+        assert!(settle_due(10, 0, settle_every(None)));
+        assert!(!settle_due(4000, 1000, settle_every(None)));
+        assert!(settle_due(6000, 1000, settle_every(None)));
+        assert!(settle_due(1500, 1000, settle_every(Some(0))));
     }
 
     /// A write of `bytes` bytes of `written` at `address`.

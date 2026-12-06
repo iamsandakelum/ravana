@@ -129,11 +129,6 @@ pub(super) struct End<'a> {
 /// the plan, or the first check that failed.
 pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String> {
     let program = &prepared.program;
-    if program.wave64 {
-        return Err(String::from(
-            "a program of 64 lanes a wave, its walks read for 32",
-        ));
-    }
     let first = first_ordinal(listed.key);
     let mut spare = program
         .vgprs
@@ -797,10 +792,17 @@ fn vcc_keeper(program: &Program, inside: &[bool], range: &Range) -> Result<Optio
         range_ops(program, range)
             .any(|op| op.read(register).is_some() || written(op, register).is_some())
     };
+    let free = |code: u8| {
+        let register = Register::scalar(u16::from(code));
+        by_walk(register) && !in_body(register)
+    };
     (0..VCC)
         .find(|&code| {
-            let register = Register::scalar(u16::from(code));
-            by_walk(register) && !in_body(register)
+            if program.wave64 {
+                code % 2 == 0 && free(code) && free(code + 1)
+            } else {
+                free(code)
+            }
         })
         .map(Some)
         .ok_or_else(|| {
@@ -1131,18 +1133,30 @@ fn side_effects(program: &Program, inside: &[bool]) -> Result<(), String> {
 /// Whether EXEC at X is EXEC at E as the query leaves it: X's first
 /// instruction sets EXEC from a register without reading it, or every edge
 /// from the walk into X carries E's EXEC. The latter by a must-analysis
-/// over the walk of the registers holding E's EXEC: a copy carries it, a
-/// save of EXEC its old value, an AND or OR of two such registers is it
-/// again, and any other write ends it.
+/// over the walk of the registers holding E's EXEC, in a wave of 64 lanes
+/// the SGPR pairs by their low dwords: a copy carries it, a save of EXEC
+/// its old value, an AND or OR of two such registers is it again, and any
+/// other write, of either dword of a pair, ends it.
 fn exec_kept(program: &Program, inside: &[bool], e: usize, x: usize) -> bool {
     let exec = Register::scalar(u16::from(EXEC));
+    let width = if program.wave64 { "_b64" } else { "_b32" };
+    let (mov, and, or) = (
+        format!("s_mov{width}"),
+        format!("s_and{width}"),
+        format!("s_or{width}"),
+    );
     if let Some(first) = program.blocks[x].ops.first()
-        && first.machine.name() == "s_mov_b32"
+        && first.machine.name() == mov
         && written(first, exec).is_some()
         && first.read(exec).is_none()
     {
         return true;
     }
+    let low = |registers: &[Register]| match *registers {
+        [register] => Some(register),
+        [register, _] if program.wave64 => Some(register),
+        _ => None,
+    };
     let transfer = |held: &mut BTreeSet<Register>, op: &Op| {
         let name = op.machine.name();
         let before = held.clone();
@@ -1151,29 +1165,28 @@ fn exec_kept(program: &Program, inside: &[bool], e: usize, x: usize) -> bool {
         } else {
             Vec::new()
         };
-        let single = |place: usize| match sources.get(place).map(Vec::as_slice) {
-            Some(&[register]) => Some(register),
-            _ => None,
-        };
+        let single = |place: usize| sources.get(place).and_then(|registers| low(registers));
         let destination = if is_scalar_alu(op) {
-            match op.fields.destination.map(registers_of).as_deref() {
-                Some(&[register]) => Some(register),
-                _ => None,
-            }
+            op.fields
+                .destination
+                .map(registers_of)
+                .and_then(|registers| low(&registers))
         } else {
             None
         };
-        let carried = match name {
-            "s_mov_b32" => single(0).is_some_and(|source| before.contains(&source)),
-            "s_and_b32" | "s_or_b32" => {
-                single(0).is_some_and(|source| before.contains(&source))
-                    && single(1).is_some_and(|source| before.contains(&source))
-            }
-            _ if name.contains("saveexec") => before.contains(&exec),
-            _ => false,
+        let carried = if name == mov {
+            single(0).is_some_and(|source| before.contains(&source))
+        } else if name == and || name == or {
+            single(0).is_some_and(|source| before.contains(&source))
+                && single(1).is_some_and(|source| before.contains(&source))
+        } else {
+            name.contains("saveexec") && before.contains(&exec)
         };
         for (register, _) in &op.writes {
             held.remove(register);
+            if program.wave64 && !register.is_vector() && register.0 % 2 == 1 {
+                held.remove(&Register(register.0 - 1));
+            }
         }
         if carried && let Some(destination) = destination {
             held.insert(destination);

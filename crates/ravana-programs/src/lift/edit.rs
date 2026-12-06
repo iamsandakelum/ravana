@@ -24,6 +24,9 @@ const V_MOV: u32 = 0x7E00_0000 | (1 << 9);
 /// The SOP1 dword of `s_mov_b32` with no registers named.
 const S_MOV: u32 = 0xBE80_0000 | (3 << 8);
 
+/// The SOP1 dword of `s_mov_b64` with no registers named.
+const S_MOV_64: u32 = 0xBE80_0000 | (4 << 8);
+
 /// The VOPC dword of `v_cmp_ne_u32` with no registers named.
 const V_CMP_NE: u32 = 0x7C00_0000 | (0xC5 << 17);
 
@@ -295,18 +298,23 @@ fn body_loop(
         blocks[j.0].exit = Exit::Jump(commit);
     }
     let vcc = u32::from(VCC);
+    let (mov, name) = if wave64 {
+        (S_MOV_64, "s_mov_b64")
+    } else {
+        (S_MOV, "s_mov_b32")
+    };
     let (save, restore) = match planned.vcc {
         Some(keeper) => (
             vec![encoded(
-                S_MOV | (u32::from(keeper) << 16) | vcc,
-                "s_mov_b32",
+                mov | (u32::from(keeper) << 16) | vcc,
+                name,
                 walk.entry,
                 wave64,
                 vgprs,
             )?],
             vec![encoded(
-                S_MOV | (vcc << 16) | u32::from(keeper),
-                "s_mov_b32",
+                mov | (vcc << 16) | u32::from(keeper),
+                name,
                 walk.exit,
                 wave64,
                 vgprs,
