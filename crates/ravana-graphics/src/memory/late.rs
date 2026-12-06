@@ -450,7 +450,7 @@ pub fn land_over(start: usize, length: usize) -> usize {
 )]
 fn speak(frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
-    let watch = ravana_watch::held::take_counts();
+    let watch = ravana_watch::held::tallied();
     let held_now = ravana_watch::held::runs().len();
     if held_now == 0 && counts.iter().all(|&amount| amount == 0) {
         return;

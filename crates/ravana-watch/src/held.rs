@@ -118,7 +118,7 @@ fn tally(what: Counted) {
 }
 
 /// The counts since they were last taken, by [`Counted`], starting again.
-pub fn take_counts() -> [u64; COUNTED] {
+pub fn tallied() -> [u64; COUNTED] {
     COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
@@ -319,7 +319,7 @@ pub fn forget(at: usize, len: usize) {
         return;
     }
     let end = if len == 0 {
-        allocation_end(at)
+        reach(at)
     } else {
         at.saturating_add(len)
     };
@@ -340,8 +340,9 @@ pub fn forget(at: usize, len: usize) {
     ANY.store(!runs.is_empty(), Ordering::Release);
 }
 
-/// The end of the allocation starting at `at`, walking its regions.
-fn allocation_end(at: usize) -> usize {
+/// How far the memory the game reserved at `at` reaches: the end of its
+/// last region, walked one region at a time.
+fn reach(at: usize) -> usize {
     let mut end = at;
     while let Ok(region) = ravana_sys::vm::query(end) {
         if region.allocation_base != at || region.size == 0 {
