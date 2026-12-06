@@ -4,8 +4,10 @@
 //! memory: an ocean region map's view, the water query's views of the
 //! region maps, a water target's pointer, the clearing of the first set of
 //! water targets through their pointers, and a water query item's making;
-//! and the one call of the water query's step that asks for a texture's
-//! memory, retargeted.
+//! the one call of the water query's step that asks for a texture's
+//! memory, retargeted; and a read-back item's copy into its destination
+//! and the destination's freeing, run through Ravana first, so an item over
+//! a texture the card writes copies into a block of Ravana's.
 
 use super::Function;
 
@@ -38,6 +40,9 @@ pub struct CopyBackCalls {
     /// The three fills of the water query's processor sampler views, in the
     /// order its setup calls them.
     pub view_fills: [usize; 3],
+    /// `fn(begin)`: a graphics context's list begun, given the context's
+    /// place at [`CopyBackGlobals::list_begin_at`].
+    pub list_begin: usize,
 }
 
 /// The globals and offsets the replacements read.
@@ -58,10 +63,15 @@ pub struct CopyBackGlobals {
     pub thread_id_at: usize,
     /// In a thread's block of the game's: whether the thread id is kept.
     pub thread_id_set_at: usize,
+    /// In a graphics context of the game's: its list, none until begun.
+    pub list_at: usize,
+    /// In a graphics context of the game's: what its list's beginning
+    /// takes.
+    pub list_begin_at: usize,
 }
 
-/// The functions Ravana replaces for the copies back, the call it
-/// retargets, and what the replacements use.
+/// The functions Ravana replaces for the copies back, those it runs first,
+/// the call it retargets, and what they use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyBack {
     /// `fn(view, rtgt, _)`: a region map's processor view.
@@ -81,6 +91,14 @@ pub struct CopyBack {
     /// The water query step's call of `fn(memory, resource) -> address`, a
     /// texture's memory, read right after.
     pub query_read: CallSite,
+    /// `fn(context, item)`: a read-back item's copy into its destination at
+    /// +0x50, nothing without one: the copy of its texture's memory at +0x30,
+    /// as many bytes as +0x24 says, recorded in the context's list, which
+    /// is begun first when there is none.
+    pub item_copy: Function,
+    /// `fn(item)`: a read-back item's destination at +0x50, if any, freed
+    /// to the game's heap and cleared.
+    pub item_free: Function,
     /// The game's functions the replacements call.
     pub calls: CopyBackCalls,
     /// The globals and offsets the replacements read.
@@ -120,6 +138,16 @@ pub(super) const COPY_BACK_1_0_2_1: CopyBack = CopyBack {
         offset: 0x149_1356,
         bytes: [0xE8, 0xE5, 0x15, 0xB4, 0x03],
     },
+    item_copy: Function {
+        offset: 0x97_9650,
+        start: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30],
+        moved: &[],
+    },
+    item_free: Function {
+        offset: 0x1F7_9130,
+        start: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+        moved: &[],
+    },
     calls: CopyBackCalls {
         bits: 0x4D9_F3C0,
         thread_id: 0x63F0,
@@ -127,6 +155,7 @@ pub(super) const COPY_BACK_1_0_2_1: CopyBack = CopyBack {
         square_target_create: 0x291_34B0,
         item_buffer: 0x1FB_66C0,
         view_fills: [0xB_4760, 0xB_46E0, 0xB_4670],
+        list_begin: 0x18_8430,
     },
     globals: CopyBackGlobals {
         region_layout: 0x7EC_8940,
@@ -136,6 +165,8 @@ pub(super) const COPY_BACK_1_0_2_1: CopyBack = CopyBack {
         thread_index: 0x6E0_8B2C,
         thread_id_at: 0x1438,
         thread_id_set_at: 0x1440,
+        list_at: 0x1_27C8,
+        list_begin_at: 0x1_2780,
     },
 };
 
@@ -152,6 +183,16 @@ impl CopyBack {
         ]
     }
 
+    /// The read-back item's functions Ravana runs first, each going on to
+    /// the game's own for what is not Ravana's, in the order it places
+    /// them, each with its name for the log.
+    pub fn items(&self) -> [(&'static str, Function); 2] {
+        [
+            ("the read-back item's copy", self.item_copy),
+            ("the read-back item's freeing", self.item_free),
+        ]
+    }
+
     /// Checks every function's start and the call site in the image at
     /// `base` with `holds`, which says whether the bytes at an address are
     /// the ones given: the first that differs, as its offset from the base,
@@ -159,6 +200,7 @@ impl CopyBack {
     pub fn verify(&self, base: usize, holds: impl Fn(usize, &[u8]) -> bool) -> Option<usize> {
         self.functions()
             .iter()
+            .chain(self.items().iter())
             .map(|&(_, function)| function)
             .find(|function| !holds(base + function.offset, function.start))
             .map(|function| function.offset)
