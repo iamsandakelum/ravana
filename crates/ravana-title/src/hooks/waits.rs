@@ -54,12 +54,36 @@ pub struct Waits {
     /// the scheduler's queues through their slots, which calls this
     /// function again for the queue underneath.
     pub card_wait: Function,
+    /// `fence_wait(fence, id, blocking)`: what [`Waits::card_wait`] goes on
+    /// to for a queue of its own: asks the fence for its value's address
+    /// through the method at [`FENCE_VALUE_METHOD`] of its table, then,
+    /// until the value reaches the id's low 56 bits, watches the value's
+    /// line and waits on it with the console's monitor and wait
+    /// instructions, sleeping no time between looks when blocking and a
+    /// millisecond when not; a value of all ones is a lost device, which it
+    /// reports.
+    pub fence_wait: Function,
 }
 
 /// The word of a list ring's semaphore with one list free: the count of
 /// free lists stands from bit 32, and a word below this one, read signed
 /// as the game reads it, has none.
 pub const RING_ONE_FREE: i64 = 1 << 32;
+
+/// The byte of a fence's table holding its method that gives the address
+/// of its value.
+pub const FENCE_VALUE_METHOD: usize = 0x60;
+
+/// The bits of a card wait's id that hold the fence value it waits for;
+/// the top byte names the queue.
+pub const ID_VALUE_MASK: u64 = (1 << 56) - 1;
+
+/// The bit of a fence value less its target that, clear, says the value
+/// has reached the target, as the game compares them.
+pub const REACHED_BIT: u64 = 1 << 55;
+
+/// A fence value of all ones: the device is lost.
+pub const DEVICE_LOST: u64 = u64::MAX;
 
 /// Build 1.0.2.1's: each start whole instructions, none relative to `rip`
 /// and none a branch lands inside.
@@ -124,6 +148,11 @@ pub(super) const WAITS_1_0_2_1: Waits = Waits {
         start: &[0x48, 0x89, 0xC8, 0x41, 0x89, 0xD0],
         moved: &[],
     },
+    fence_wait: Function {
+        offset: 0x4FB_0A90,
+        start: &[0x48, 0x83, 0xEC, 0x48, 0x45, 0x89, 0xC1],
+        moved: &[],
+    },
 };
 
 impl Waits {
@@ -155,5 +184,38 @@ impl Waits {
             .into_iter()
             .find(|(_, function)| !holds(base + function.offset, function.start))
             .map(|(_, function)| function.offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEVICE_LOST, ID_VALUE_MASK, REACHED_BIT, WAITS_1_0_2_1};
+
+    /// The end of build 1.0.2.1's code, as an offset from the image's base.
+    const CODE_END: usize = 0x5F4_1000;
+
+    /// The fence wait lies in the code apart from the timed functions, its
+    /// start whole instructions a jump fits in with nothing moved.
+    #[test]
+    fn the_fence_wait_lies_in_the_code() {
+        let wait = WAITS_1_0_2_1.fence_wait;
+        assert!(wait.offset < CODE_END);
+        assert!((5..=19).contains(&wait.start.len()));
+        assert_eq!(wait.moved, &[] as &[usize]);
+        assert!(
+            WAITS_1_0_2_1
+                .functions()
+                .iter()
+                .all(|(_, function)| function.offset != wait.offset)
+        );
+    }
+
+    /// An id's value is its low 56 bits, the reached bit lies inside them,
+    /// and a lost device's value has every bit set.
+    #[test]
+    fn ids_and_values_split_as_the_game_splits_them() {
+        assert_eq!(0x0500_0000_0000_1234 & ID_VALUE_MASK, 0x1234);
+        assert_eq!(REACHED_BIT & ID_VALUE_MASK, REACHED_BIT);
+        assert_eq!(DEVICE_LOST.count_ones(), 64);
     }
 }

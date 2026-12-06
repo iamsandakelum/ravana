@@ -10,7 +10,11 @@
 //! milliseconds of each, the card's waits within the frame-end wait, the
 //! flushes that wait and the async batches, and the faults the processor
 //! took on the console's monitor and wait instructions, which the card
-//! wait spins on and `crate::cpu` answers one at a time.
+//! wait spins on and `crate::cpu` answers one at a time. With
+//! `RAVANA_FENCE_SLEEP=1` the fence wait behind the card wait sleeps on the
+//! fence value's address instead of spinning ([`sleep`]).
+
+mod sleep;
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -456,18 +460,31 @@ fn table(build: Option<&str>) -> Option<Waits> {
 
 /// Puts code in the place of the functions the game waits in or hands its
 /// work over through, in the image at `base` whose executable hashes to
-/// `build`, with `RAVANA_TITLE_WAITS=1`: every start is checked first and
-/// none is taken over when one differs; one that still cannot be placed
-/// leaves its function untimed, said. The line joins the meter's. Called
-/// before the game runs.
+/// `build`: the timing with `RAVANA_TITLE_WAITS=1`, the slept fence wait
+/// with `RAVANA_FENCE_SLEEP=1` ([`sleep`]), each start checked first.
+/// Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !TITLE_WAITS.on() {
+    let timing = TITLE_WAITS.on();
+    let sleeping = sleep::asked();
+    if !timing && !sleeping {
         return;
     }
     let Some(waits) = table(build) else {
-        tracing::info!(target: "host", "this build is unknown to Ravana; the game's waits are not timed (RAVANA_TITLE_WAITS)");
+        tracing::info!(target: "host", "this build is unknown to Ravana; the game's waits are left as they are (RAVANA_TITLE_WAITS, RAVANA_FENCE_SLEEP)");
         return;
     };
+    if sleeping {
+        sleep::install(base, &waits);
+    }
+    if timing {
+        time(base, &waits);
+    }
+}
+
+/// Puts the timing code in the place of every function of `waits` in the
+/// image at `base`: none when one start differs; one that still cannot be
+/// placed goes untimed, said. The line joins the meter's.
+fn time(base: usize, waits: &Waits) {
     if let Some(offset) = waits.verify(base, patch::holds) {
         tracing::warn!(target: "host", function = format_args!("{offset:#x}"), "a function the game waits in differs from the known build's; the game's waits are not timed");
         return;
