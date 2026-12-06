@@ -17,6 +17,7 @@ mod settings;
 mod streamed;
 mod structures;
 mod tables;
+mod unbuilt;
 mod waits;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
@@ -35,6 +36,7 @@ pub use settings::{
 pub use streamed::VertexCopyFills;
 pub use structures::StructureMemory;
 pub use tables::{TableFills, TableLayout};
+pub use unbuilt::UnbuiltWork;
 pub use waits::{RING_ONE_FREE, Waits};
 
 /// A function of the game's that Ravana's code takes the place of.
@@ -184,6 +186,8 @@ pub struct Hooks {
     pub table_fills: TableFills,
     /// The functions the game waits in or hands its work over through.
     pub waits: Waits,
+    /// The ray-tracing work only the game's structures need.
+    pub unbuilt_work: UnbuiltWork,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -287,6 +291,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     constant_uploads: constants::CONSTANT_UPLOADS_1_0_2_1,
     table_fills: tables::TABLE_FILLS_1_0_2_1,
     waits: waits::WAITS_1_0_2_1,
+    unbuilt_work: unbuilt::UNBUILT_WORK_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
