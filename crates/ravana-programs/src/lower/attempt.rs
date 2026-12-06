@@ -9,6 +9,7 @@ use super::alike::Alike;
 use super::ballot::{host_wave_read, reads_mask_number, uniform_test};
 use super::cross::{crosses_halves, reads_console_lanes, reads_lanes};
 use super::exchange::{reserve_exchanges, reserve_mesh_pairs};
+use super::gone::{Marked, Marks, reserve_answers};
 use super::halves::{HALF, Halves, Numbers, Pairs, WIDE, Weighed, decide};
 use super::joined::IndexJoin;
 use super::operand::Unchosen;
@@ -71,7 +72,7 @@ pub(super) enum Form {
 }
 
 /// How an attempt ends without a program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Failure {
     /// The program cannot be lowered.
     Refused(Refusal),
@@ -85,6 +86,9 @@ pub(super) enum Failure {
     /// The program must be lowered again with the host lanes the
     /// console's, as a lane needs its own bit of a mask held as a number.
     ConsoleLanes,
+    /// The program must be lowered again with what the marks of its
+    /// stripped form were found to need.
+    Marks(Marked),
 }
 
 /// The failure that refuses the program at byte `offset` for `reason`.
@@ -300,6 +304,9 @@ pub(super) struct Attempt<'a> {
     /// its structure register's place from the first: its table's root
     /// parameter and the dword its descriptor starts at.
     pub(super) structures: BTreeMap<u32, (u32, u32)>,
+    /// The marks of the branches a stripped form left out, and what the
+    /// lowering made of them.
+    pub(super) marks: Marks,
 }
 
 /// The values a program of `stage` reads as lane masks its host wave's
@@ -450,6 +457,7 @@ impl<'a> Attempt<'a> {
             host_mask_reads,
             balloting: FastSet::default(),
             sampler_slots: Vec::new(),
+            marks: Marks::new(laid.answers),
         })
     }
 
@@ -471,6 +479,9 @@ impl<'a> Attempt<'a> {
             } else {
                 failure
             };
+            return (Err(failure), self.needs);
+        }
+        if let Err(failure) = self.settle_marks() {
             return (Err(failure), self.needs);
         }
         if self.native.stage == Stage::Ps
@@ -514,6 +525,7 @@ impl<'a> Attempt<'a> {
     pub(super) fn walk(&mut self) -> Result<(), Failure> {
         let (order, place) = reverse_postorder(self.ir);
         self.place = place;
+        self.find_marks();
         for &block in &order {
             self.blocks[block] = Some(self.out.module.block());
         }
@@ -597,6 +609,7 @@ impl<'a> Attempt<'a> {
                 None => place += 1,
             }
         }
+        self.close_span();
         self.numbers_at_end(block);
         if self.planned_meeting(block, false) {
             self.meet();
@@ -644,13 +657,27 @@ impl<'a> Attempt<'a> {
     /// Lowers the instruction `op`, the halves meeting first where the
     /// order of an LDS access needs it, and where each console wave's
     /// halves meet on their own the numbers of the masks it reads made
-    /// first. When it fails, an effect or a node test refuses the program
+    /// first; a load behind a mark in the run of loads a wave with no lane
+    /// left skips, and any other instruction ending that run. When it fails, an effect or a node test refuses the program
     /// at its offset; otherwise every value it writes is missing for the
     /// reason, which is also why a lane's bit of it is.
     fn instruction(&mut self, op: &'a Op) -> Result<(), Failure> {
+        let live = self
+            .skipped_load(op)
+            .map_err(|reason| refused(op.machine.offset, reason))?;
+        let quiet = live.is_some()
+            && op.machine.encoding != Encoding::Ds
+            && !reads_mask_number(op, self.lanes);
+        if !quiet {
+            self.close_span();
+        }
         self.split_meeting(op);
         self.numbers_first(op);
-        let Err(reason) = self.dispatch(op) else {
+        let dispatched = match live {
+            Some(live) => self.spanned(op, live, |attempt| attempt.dispatch(op)),
+            None => self.dispatch(op),
+        };
+        let Err(reason) = dispatched else {
             return Ok(());
         };
         if has_effect(op) || op.machine.name().starts_with("image_bvh") {
@@ -852,6 +879,9 @@ struct Laid {
     halves: Option<Halves>,
     /// The blocks the form decision found needing every lane.
     needs: BTreeSet<usize>,
+    /// The first of the shared dwords the group answers through at the
+    /// marks of a stripped form, one a host wave.
+    answers: Option<u32>,
 }
 
 impl Laid {
@@ -902,6 +932,7 @@ impl Laid {
             (threads, &order, &alike),
             &mut needs,
         );
+        let answers = reserve_answers(out, ir, threads);
         let fallen = lone && matches!(laid, Ok((_, None)));
         if fallen {
             needs.clear();
@@ -916,8 +947,8 @@ impl Laid {
         } else if console_lanes {
             exchanges.clear();
         }
-        match laid {
-            Ok((wave, halves)) => Ok(Self {
+        match (laid, answers) {
+            (Ok((wave, halves)), Ok(answers)) => Ok(Self {
                 console_lanes: console_lanes && !fallen,
                 exchanges,
                 mesh_pairs,
@@ -925,8 +956,9 @@ impl Laid {
                 wave,
                 halves,
                 needs,
+                answers,
             }),
-            Err(reason) => Err((Refusal { offset: 0, reason }, needs)),
+            (Err(reason), _) | (_, Err(reason)) => Err((Refusal { offset: 0, reason }, needs)),
         }
     }
 }

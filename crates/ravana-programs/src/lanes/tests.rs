@@ -8,6 +8,7 @@ use crate::encode::{
     LITERAL, Random, built, int, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vopc,
 };
 use crate::front::FrontError;
+use crate::front::forms::without_early_outs_marked;
 use crate::front::ir::{Block, Exit, Op, Program, Value};
 use crate::isa::effects::Register;
 
@@ -509,4 +510,38 @@ fn takes_exec_moved_a_dword_at_a_time_for_its_lanes() {
     let upper = form.store.atom(Atom::Constant(0xFFFF_FFFF_0000_0000), 0);
     assert_eq!(form.guards[0][first], Some(alternate));
     assert_eq!(form.guards[0][second], Some(upper));
+}
+
+/// A mark keeps EXEC at its branch, the lanes the saveexec left, and its
+/// region, which narrows EXEC no further, wakes no lane; one that sets
+/// every lane of EXEC before a vector instruction wakes the lanes the
+/// saveexec left out.
+#[test]
+fn marks_keep_the_lanes_left_at_their_branch() {
+    let words = |inside: &[u32]| {
+        [
+            vec![
+                vopc("v_cmp_gt_u32", 0, 0),
+                sop1("s_and_saveexec_b64", 2, 106),
+                sopp("s_cbranch_execz", i16::try_from(inside.len() + 1).unwrap()),
+            ],
+            inside.to_vec(),
+            vec![sopp("s_endpgm", 0), sopp("s_endpgm", 0)],
+        ]
+        .concat()
+    };
+    for (inside, wakes) in [
+        (vec![vop1("v_mov_b32", 1, int(1))], false),
+        (
+            vec![sop1("s_mov_b64", 126, 193), vop1("v_mov_b32", 1, int(1))],
+            true,
+        ),
+    ] {
+        let program = built(&words(&inside), true, 4);
+        let form = without_early_outs_marked(&program).unwrap();
+        let lanes = LaneForm::of(&form, &BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let mark = lanes.marks.get(&0).copied().unwrap();
+        assert_ne!(mark.exec, Node::TRUE);
+        assert_eq!(mark.wakes, wakes);
+    }
 }

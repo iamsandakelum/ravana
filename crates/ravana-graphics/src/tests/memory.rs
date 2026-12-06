@@ -4361,3 +4361,38 @@ fn placeable_buffers_follow_the_card_room() {
     let (under, on_card) = under.expect("no buffer under four fifths");
     assert!(on_card && under.cpu == 0);
 }
+
+/// A move over a range is kept against its regions: an answer for memory
+/// there found before it no longer stands by its regions, while one for
+/// memory in a region far off still does, unless a move over a region
+/// hashed to the same place came between, which the retries ride out; a
+/// move everywhere, or over more regions than are kept apart, reaches
+/// every answer.
+#[test]
+fn answers_move_by_region() {
+    use crate::memory::table::{answers, answers_moved, answers_moved_over, answers_over};
+    let (near, far) = (0x7E57_0000_0000_u64, 0x7E57_4000_0000_u64);
+    let mut stood = false;
+    for _ in 0..64 {
+        let at = answers();
+        answers_moved_over(near + 0x100, 0x40);
+        if answers_over(far, 0x1000) <= at {
+            stood = true;
+            assert!(answers_over(near, 0x1000) > at);
+            break;
+        }
+    }
+    assert!(stood, "a move over one region reached a far one every time");
+    let at = answers();
+    answers_moved_over(near + 0xFFF0, 0x20);
+    assert!(answers_over(near, 0x1_0000) > at);
+    assert!(answers_over(near + 0x1_0000, 0x10) > at);
+    let at = answers();
+    answers_moved_over(near, 1 << 40);
+    assert!(answers_over(far, 0x10) > at);
+    let at = answers();
+    answers_moved();
+    assert!(answers_over(far + 0x1234_5678, 0x10) > at);
+    let now = answers();
+    assert!(answers_over(0, u64::MAX) >= now);
+}

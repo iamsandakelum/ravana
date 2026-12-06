@@ -12,10 +12,11 @@
 //! list put on the host's queue afterwards goes behind what was sent
 //! before it, the host's queue waiting on that fence unless it was told to
 //! wait for as much already or the fence has passed it. A send's lists,
-//! their allocators and the upload buffers of its own the copies read are
-//! kept until the fence has passed it.
+//! their allocators, the upload buffers of its own the copies read and the
+//! buffers they write are kept until the fence has passed it, as the
+//! owners of the buffers written may let them go as soon as it is made.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -70,9 +71,10 @@ static WAITED: Mutex<u64> = Mutex::new(0);
 /// of the send it went in.
 static LISTS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
-/// The upload buffers kept until the fence passes the value of the send
-/// that read them.
-static HELD: Mutex<Vec<(u64, Buffer)>> = Mutex::new(Vec::new());
+/// For each send, the upload buffers of its own its copies read and, once
+/// each, the buffers they write, kept with the send's value until the
+/// fence passes it.
+static HELD: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
 
 /// Since the meter last spoke: sends, copies, bytes, calls, waits of the
 /// host's queue, and copies joined to the one before them.
@@ -115,10 +117,11 @@ pub fn finished() -> u64 {
 }
 
 /// Sends `ups` on `host`'s copy queue in the order given, the order their
-/// bytes were taken, as the module says, keeping `held` until they have
-/// run: the value of the fence signalled behind them, which every list put
-/// on the host's queue afterwards waits for; none when there is nothing to
-/// send or no queue, `held` let go at once then.
+/// bytes were taken, as the module says, keeping `held` and the buffers
+/// the copies write until they have run: the value of the fence signalled
+/// behind them, which every list put on the host's queue afterwards waits
+/// for; none when there is nothing to send or no queue, `held` let go at
+/// once then.
 pub fn send(host: &Host, ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
     if ups.is_empty() {
         return None;
@@ -170,9 +173,15 @@ pub fn send(host: &Host, ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
         ));
     }
     SENT.store(value, Ordering::Release);
+    let mut written = HashSet::new();
+    let kept = held.into_iter().map(|buffer| buffer.resource).chain(
+        ups.iter()
+            .filter(|up| written.insert(up.to.as_raw().addr()))
+            .map(|up| up.to.clone()),
+    );
     HELD.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .extend(held.into_iter().map(|buffer| (value, buffer)));
+        .extend(kept.map(|resource| (value, resource)));
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
@@ -211,8 +220,8 @@ pub fn behind(queue: &ID3D12CommandQueue) {
 }
 
 /// A list of the copy queue's, open on its allocator: one whose send has
-/// run, reset, or a new one; the upload buffers held for sends that have
-/// run let go on the way. None where the device makes none.
+/// run, reset, or a new one; the buffers held for sends that have run let
+/// go on the way. None where the device makes none.
 fn fresh_list(host: &Host) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
     let done = finished();
     HELD.lock()

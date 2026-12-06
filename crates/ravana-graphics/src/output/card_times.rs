@@ -262,6 +262,28 @@ pub fn landed(stamps: Stamps) {
     slabs.push(stamps.slab);
 }
 
+/// Gives the slab of `stamps`, a list's let go before the card ran what
+/// they stamp, back for the lists to come, counting nothing: its query
+/// heap stays, as a list recorded with it may still name it.
+pub fn give_back(stamps: Stamps) {
+    SLABS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(stamps.slab);
+}
+
+/// The query heap of `stamps`, by its address, for the tests.
+#[cfg(test)]
+pub fn heap_of(stamps: &Stamps) -> usize {
+    windows::core::Interface::as_raw(&stamps.slab.heap).addr()
+}
+
+/// The slabs kept for the lists to come, for the tests.
+#[cfg(test)]
+pub fn kept() -> usize {
+    SLABS.lock().unwrap_or_else(PoisonError::into_inner).len()
+}
+
 /// The `told` programs of `totals` the card spent longest on, longest first.
 pub fn top<S: std::hash::BuildHasher>(
     totals: &HashMap<String, (u64, u64), S>,

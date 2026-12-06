@@ -485,13 +485,59 @@ fn core_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u8 {
     unsafe { record.Anonymous.CpuSet.CoreIndex }
 }
 
+/// The logical processor within its group of a CPU set record of type
+/// `CpuSetInformation`.
+fn logical_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u8 {
+    unsafe { record.Anonymous.CpuSet.LogicalProcessorIndex }
+}
+
+/// Every logical processor by its group and number in the group, with
+/// whether it sits on one of the fastest cores; all of them do on a
+/// processor of one core kind.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets.
+pub fn fast_processors() -> SysResult<Vec<((u16, u8), bool)>> {
+    let records = cpu_set_records()?;
+    let fastest = records
+        .iter()
+        .map(efficiency_class_of)
+        .max()
+        .unwrap_or_default();
+    Ok(records
+        .iter()
+        .map(|record| {
+            (
+                (group_of(record), logical_of(record)),
+                efficiency_class_of(record) == fastest,
+            )
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Extension, Priority, base_megahertz, brand, core_layout, cores, current_thread,
-        efficiency_sets, fast_sets, keep_current_thread_on, set_current_thread_eco,
-        set_current_thread_level, set_current_thread_priority, times,
+        efficiency_sets, fast_processors, fast_sets, keep_current_thread_on,
+        set_current_thread_eco, set_current_thread_level, set_current_thread_priority, times,
     };
+
+    /// Every logical processor is named once by its group and number, and
+    /// as many sit on the fastest cores as the layout counts.
+    #[test]
+    fn each_processor_knows_its_core_kind() {
+        let layout = core_layout().unwrap();
+        let processors = fast_processors().unwrap();
+        assert_eq!(processors.len(), layout.logical);
+        let fast = processors.iter().filter(|&&(_, fast)| fast).count();
+        assert_eq!(fast, layout.performance);
+        let mut named: Vec<(u16, u8)> = processors.iter().map(|&(at, _)| at).collect();
+        named.sort_unstable();
+        named.dedup();
+        assert_eq!(named.len(), layout.logical);
+    }
 
     /// The processor times read, the PC's busy time within its total, and
     /// none going back after some work of this process's.

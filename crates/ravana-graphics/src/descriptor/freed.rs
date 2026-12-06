@@ -7,8 +7,9 @@
 //! memory until the slot is written again, but here the slot's next view
 //! is of a host texture its submission's drain fills, and a list sent
 //! before would read it unfilled. So a slot freed goes back to the pool
-//! once three frames have begun since and every submission started by then
-//! has finished, its host slot showing what it showed until then and made
+//! once three frames have begun since and every submission given a value
+//! by then has finished, those published to be sent and not yet signalled
+//! among them, its host slot showing what it showed until then and made
 //! null just before; only while the registry serves slots, else at once.
 
 use std::collections::VecDeque;
@@ -25,7 +26,8 @@ const FRAMES: u64 = 3;
 static PUSH: OnceLock<fn(usize)> = OnceLock::new();
 
 /// The slots held back, oldest first: each record's address, the frames
-/// begun at its free and the last submission started then.
+/// begun at its free and the highest value of the submit fence handed out
+/// then.
 static WAITING: Mutex<VecDeque<(usize, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// Slots held back and slots given back since the start.
@@ -71,7 +73,7 @@ pub fn freeing(handle: usize) {
         push(handle);
         return;
     }
-    let started = crate::host::signalled();
+    let started = crate::host::numbered();
     WAITING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -81,8 +83,9 @@ pub fn freeing(handle: usize) {
 }
 
 /// Gives back to the title's pool, oldest first, the slots held back since
-/// three frames have begun and every submission started at their free has
-/// finished, each one's host slot made null first, as the title may write
+/// three frames have begun and every submission given a value by their
+/// free has finished, those published and not yet signalled then among
+/// them, each one's host slot made null first, as the title may write
 /// another view in it the moment it is back.
 pub fn give_back() {
     let (Some(&push), Some(host)) = (PUSH.get(), crate::host::made()) else {

@@ -89,7 +89,7 @@ impl Kit {
     }
 
     /// Records `record` on the list and runs it on the queue, waiting for
-    /// it.
+    /// it; a card lost by then is reported as met on this queue.
     ///
     /// # Errors
     ///
@@ -116,6 +116,7 @@ impl Kit {
             })?;
             let _ = unsafe { WaitForSingleObject(self.event.0, INFINITE) };
         }
+        crate::failure::if_lost(|| String::from("a fetch on the landing's copy queue, waited for"));
         Ok(())
     }
 }
@@ -178,3 +179,6 @@ pub fn run(host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

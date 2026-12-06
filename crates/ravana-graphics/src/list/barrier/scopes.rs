@@ -367,6 +367,25 @@ pub fn wanted() -> bool {
     level() >= SCOPES
 }
 
+/// Unordered access, shaders' writes.
+const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+
+/// Whether one of `kept`, passed as a global barrier, orders what shaders
+/// wrote before the argument fetches of indirect executions after it: work
+/// of some stage before, with any access or unordered access, and after
+/// every stage or the argument fetch, with any access or the argument
+/// read.
+pub fn orders_arguments(kept: &[Scope]) -> bool {
+    kept.iter().any(|scope| {
+        let [sync_before, sync_after] = scope.sync;
+        let [access_before, access_after] = scope.access;
+        sync_before != SYNC_NONE
+            && (access_before == ACCESS_COMMON || access_before & ACCESS_UNORDERED_ACCESS != 0)
+            && sync_after & (SYNC_ALL | SYNC_EXECUTE_INDIRECT) != 0
+            && (access_after == ACCESS_COMMON || access_after & ACCESS_INDIRECT_ARGUMENT != 0)
+    })
+}
+
 /// Records `scopes` on `list` as one call of one group of global
 /// barriers; nothing for none.
 pub fn record(list: &ID3D12GraphicsCommandList7, scopes: &[Scope]) {
