@@ -8,20 +8,28 @@
 //! of 32 by 32 pixels, 128 threads. The output's first subresource is
 //! copied into a texture of Ravana's, made again when its size or format
 //! changes, which the pass reads while it writes the output through a typed
-//! unordered view: in NVIDIA's linear HDR mode, unclamped, for an upscaler
-//! made for high dynamic range, else in its SDR mode, clamped. Its
-//! constants are those NVIDIA's `NVSharpenUpdateConfig` gives for the
-//! strength, set with each dispatch, so a strength the in-game menu sets
-//! takes hold at the next upscaling. The pass is compiled the first time it
-//! runs; a refusal on the way, a format it cannot write among them, is said
-//! once and the pass given up for the run, the picture left as DLSS made
-//! it.
+//! unordered view, in NVIDIA's SDR mode, clamped. For an upscaler made for
+//! high dynamic range, whose picture comes before the game's exposure and
+//! tone mapping with sunlit edges far past the 0 to 12.5 NVIDIA tunes its
+//! linear HDR mode for, every value the pass reads is first bounded to 0 to
+//! 1, each channel x / (1 + x), and every value it writes opened again,
+//! y / (1 - y), held between the least and the most of the bounded picture
+//! in the three by three pixels around it, so the pass neither sees
+//! unbounded values nor leaves a value past those around it: a flat part
+//! comes back as it was and an edge is made steeper without a brighter rim
+//! (`RAVANA_SHARPENING_LINEAR=1` keeps NVIDIA's linear HDR mode, unclamped,
+//! on DLSS's own values). Its constants are those NVIDIA's
+//! `NVSharpenUpdateConfig` gives for the strength, set with each dispatch,
+//! so a strength the in-game menu sets takes hold at the next upscaling.
+//! The pass is compiled the first time it runs; a refusal on the way, a
+//! format it cannot write among them, is said once and the pass given up
+//! for the run, the picture left as DLSS made it.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -58,6 +66,91 @@ const SCALER: &str = include_str!("nis/NIS_Scaler.h");
 
 /// The shader's line that includes the header.
 const INCLUDE: &str = "#include \"NIS_Scaler.h\"";
+
+/// The header's first function, which the bounded mode's reads and writes
+/// go in front of, after the header's own texture macros.
+const FIRST_FUNCTION: &str = "NVF getY(NVF3 rgba)";
+
+/// The bounded mode's reads and writes: every value the pass samples
+/// bounded to 0 to 1, each channel x / (1 + x) of the value held to the
+/// largest half float, and every value it stores opened again, y / (1 -
+/// y), held first between the least and the most of the bounded picture in
+/// the three by three pixels around it, which keeps it below 1.
+const BOUNDED: &str = "#undef NVTEX_SAMPLE
+#define NVTEX_SAMPLE(x, sampler, pos) BoundedTexel(x.SampleLevel(sampler, pos, 0))
+#undef NVTEX_STORE
+#define NVTEX_STORE(x, pos, v) x[pos] = OpenedTexel(v, pos)
+float4 BoundedTexel(float4 c)
+{
+    float3 v = clamp(c.rgb, 0.0f, 65504.0f);
+    return float4(v / (1.0f + v), c.a);
+}
+float4 OpenedTexel(float4 v, float2 at)
+{
+    float3 least = 1.0f;
+    float3 most = 0.0f;
+    [unroll] for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll] for (int dx = -1; dx <= 1; ++dx)
+        {
+            float2 uv = (at + float2(dx, dy) + 0.5f) * float2(kSrcNormX, kSrcNormY);
+            float3 seen = BoundedTexel(in_texture.SampleLevel(samplerLinearClamp, uv, 0)).rgb;
+            least = min(least, seen);
+            most = max(most, seen);
+        }
+    }
+    float3 held = clamp(v.rgb, least, most);
+    return float4(held / (1.0f - held), v.a);
+}
+";
+
+/// What NIS is built for: the values of the picture it sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// A picture of standard dynamic range: NVIDIA's SDR mode, clamped.
+    Sdr,
+    /// A picture of high dynamic range in linear light, bounded to 0 to 1
+    /// on the way in and opened again on the way out, [`BOUNDED`]:
+    /// NVIDIA's SDR mode, clamped, between the two.
+    Bounded,
+    /// A picture of high dynamic range in linear light as DLSS made it:
+    /// NVIDIA's linear HDR mode, unclamped.
+    Linear,
+}
+
+impl Mode {
+    /// The modes, in the order [`Kept`]'s kits are kept.
+    const ALL: [Self; 3] = [Self::Sdr, Self::Bounded, Self::Linear];
+
+    /// The mode for a picture of high dynamic range when `hdr`, with
+    /// `RAVANA_SHARPENING_LINEAR=1` keeping such a picture in NVIDIA's
+    /// linear HDR mode when `linear`.
+    pub const fn of(hdr: bool, linear: bool) -> Self {
+        match (hdr, linear) {
+            (false, _) => Self::Sdr,
+            (true, false) => Self::Bounded,
+            (true, true) => Self::Linear,
+        }
+    }
+
+    /// The place of the mode's kit in [`Kept`].
+    fn place(self) -> usize {
+        Self::ALL.iter().position(|&mode| mode == self).unwrap_or(0)
+    }
+
+    /// The mode's name in the log.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR",
+            Self::Bounded => "SDR on HDR bounded to 0..1",
+            Self::Linear => "linear HDR",
+        }
+    }
+}
+
+/// `RAVANA_SHARPENING_LINEAR`, on only at 1: a picture of high dynamic
+/// range is sharpened in NVIDIA's linear HDR mode as DLSS made it.
+static LINEAR: Flag = Flag::new("RAVANA_SHARPENING_LINEAR", Rule::OnlyIfOne);
 
 /// The pixels a block of the pass covers on a side, as NVIDIA's optimizer
 /// gives NVIDIA cards for sharpening alone.
@@ -136,7 +229,7 @@ struct Tuning {
 }
 
 /// NVIDIA's tuning for a picture of standard dynamic range.
-const SDR: Tuning = Tuning {
+const SDR_TUNING: Tuning = Tuning {
     threshold: 64.0 / 1024.0,
     contrast: [2.0, 10.0],
     luma: [0.45, 0.9],
@@ -145,7 +238,7 @@ const SDR: Tuning = Tuning {
 };
 
 /// NVIDIA's tuning for a picture of high dynamic range in linear light.
-const LINEAR: Tuning = Tuning {
+const LINEAR_TUNING: Tuning = Tuning {
     threshold: 32.0 / 1024.0,
     contrast: [1.5, 5.0],
     luma: [0.3, 0.5],
@@ -243,16 +336,20 @@ fn one_over(side: u32) -> f32 {
     1.0 / f32::from(u16::try_from(side.max(1)).unwrap_or(u16::MAX))
 }
 
-/// NIS's constants for `strength` over a picture of `size`, in its linear
-/// HDR mode when `hdr`: as NVIDIA's `NVSharpenUpdateConfig` makes them,
-/// the whole texture the viewport, the strength held to 0 to 1 and mapped
-/// to -0.5 to 0.5, each half of that with scales of its own.
-pub fn config(strength: f32, hdr: bool, size: [u32; 2]) -> Config {
+/// NIS's constants for `strength` over a picture of `size` in `mode`, as
+/// NVIDIA's `NVSharpenUpdateConfig` makes them for its linear HDR mode or
+/// its SDR one: the whole texture the viewport, the strength held to 0 to
+/// 1 and mapped to -0.5 to 0.5, each half of that with scales of its own.
+pub fn config(strength: f32, mode: Mode, size: [u32; 2]) -> Config {
     let slider = held_to_range(strength) - 0.5;
     let upper = slider >= 0.0;
     let most_scale = if upper { 1.25 } else { 1.75 };
     let least_scale = if upper { 1.25 } else { 1.0 };
-    let tuning = if hdr { LINEAR } else { SDR };
+    let tuning = if mode == Mode::Linear {
+        LINEAR_TUNING
+    } else {
+        SDR_TUNING
+    };
     let strength_min = (tuning.strength[0] + slider * least_scale * tuning.strength[1]).max(0.0);
     let strength_max = tuning.strength[2] + slider * most_scale * 1.8;
     let limit_min = (tuning.limit[0] + slider * least_scale * tuning.limit[1]).max(tuning.limit[2]);
@@ -307,24 +404,42 @@ pub fn sharpened_since() -> u64 {
     SHARPENED.swap(0, Ordering::Relaxed)
 }
 
-/// The pass's source in NVIDIA's linear HDR mode, unclamped, when `hdr`,
-/// else in its SDR mode, clamped: the settings it is built with, then
-/// NVIDIA's shader with its header where it includes it, lines numbered as
-/// in each file; none when the shader does not include the header.
-fn source(hdr: bool) -> Option<String> {
+/// NVIDIA's header as the pass in `mode` takes it: whole, or for the
+/// bounded mode with [`BOUNDED`] in front of its first function, the line
+/// after numbered as in the header; none when the header has no such
+/// function.
+fn header(mode: Mode) -> Option<String> {
+    if mode != Mode::Bounded {
+        return Some(String::from(SCALER));
+    }
+    let at = SCALER.find(FIRST_FUNCTION)?;
+    let (before, after) = SCALER.split_at(at);
+    let line = before.lines().count() + 1;
+    Some(format!(
+        "{before}{BOUNDED}#line {line} \"NIS_Scaler.h\"\n{after}"
+    ))
+}
+
+/// The pass's source in `mode`: the settings it is built with, NVIDIA's
+/// linear HDR mode unclamped or its SDR mode clamped, then NVIDIA's shader
+/// with its header where it includes it, lines numbered as in each file;
+/// none when the shader does not include the header.
+fn source(mode: Mode) -> Option<String> {
     let (before, after) = MAIN.split_once(INCLUDE)?;
     let line = before.lines().count() + 2;
+    let header = header(mode)?;
+    let linear = mode == Mode::Linear;
     Some(format!(
         "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n\
          #define NIS_BLOCK_WIDTH {BLOCK}\n#define NIS_BLOCK_HEIGHT {BLOCK}\n\
          #define NIS_THREAD_GROUP_SIZE {THREADS}\n#line 1 \"NIS_Main.hlsl\"\n{before}\
-         #line 1 \"NIS_Scaler.h\"\n{SCALER}\n#line {line} \"NIS_Main.hlsl\"{after}",
-        u8::from(hdr),
-        u8::from(!hdr),
+         #line 1 \"NIS_Scaler.h\"\n{header}\n#line {line} \"NIS_Main.hlsl\"{after}",
+        u8::from(linear),
+        u8::from(!linear),
     ))
 }
 
-/// The pass's objects on a device, for one range of colour.
+/// The pass's objects on a device, for one mode.
 #[derive(Debug)]
 struct Kit {
     /// Its root signature.
@@ -340,10 +455,10 @@ struct Kit {
 }
 
 impl Kit {
-    /// Makes the pass's objects on `device`, in NVIDIA's linear HDR mode
-    /// when `hdr`, else in its SDR mode; why not when one is refused.
-    fn make(device: &ID3D12Device, hdr: bool) -> Result<Self, String> {
-        let source = source(hdr).ok_or("NVIDIA's shader does not include its header")?;
+    /// Makes the pass's objects on `device` in `mode`; why not when one is
+    /// refused.
+    fn make(device: &ID3D12Device, mode: Mode) -> Result<Self, String> {
+        let source = source(mode).ok_or("NVIDIA's shader does not include its header")?;
         let code = ravana_d3d::compile_hlsl(&source, "main", "cs_5_1")
             .map_err(|error| format!("NVIDIA's shader did not compile: {error}"))?;
         let signature = ravana_d3d::compile_hlsl(SIGNATURE, "SIGNATURE", "rootsig_1_1")
@@ -358,10 +473,10 @@ impl Kit {
             },
             ..Default::default()
         };
-        let made = unsafe { device.CreateComputePipelineState(&raw const description) };
+        let created = unsafe { device.CreateComputePipelineState(&raw const description) };
         drop(ManuallyDrop::into_inner(description.pRootSignature));
         let pipeline: ID3D12PipelineState =
-            made.map_err(|error| format!("its pipeline was refused: {error}"))?;
+            created.map_err(|error| format!("its pipeline was refused: {error}"))?;
         let heap_description = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             NumDescriptors: PAIRS * 2,
@@ -449,12 +564,12 @@ struct Held {
     size: (u64, u32),
 }
 
-/// What the pass keeps on a device: its kits, the SDR mode's and the HDR
-/// mode's, each made the first time it is wanted, and the copy it reads.
+/// What the pass keeps on a device: a kit for each mode, each made the
+/// first time it is wanted, and the copy it reads.
 #[derive(Debug)]
 struct Kept {
-    /// The kits, by whether they are the HDR mode's.
-    kits: [Option<Arc<Kit>>; 2],
+    /// The kits, by [`Mode::place`].
+    kits: [Option<Arc<Kit>>; 3],
     /// The copy, once made.
     held: Option<Arc<Held>>,
 }
@@ -463,19 +578,19 @@ impl Kept {
     /// Nothing kept yet.
     const fn new() -> Self {
         Self {
-            kits: [None, None],
+            kits: [None, None, None],
             held: None,
         }
     }
 
-    /// The kit of the HDR mode when `hdr`, else of the SDR mode, on
-    /// `device`, made the first time; why it could not be.
-    fn kit(&mut self, device: &ID3D12Device, hdr: bool) -> Result<Arc<Kit>, String> {
-        let slot = &mut self.kits[usize::from(hdr)];
+    /// The kit of `mode` on `device`, made the first time; why it could
+    /// not be.
+    fn kit(&mut self, device: &ID3D12Device, mode: Mode) -> Result<Arc<Kit>, String> {
+        let slot = &mut self.kits[mode.place()];
         if let Some(kit) = slot {
             return Ok(Arc::clone(kit));
         }
-        let kit = Arc::new(Kit::make(device, hdr)?);
+        let kit = Arc::new(Kit::make(device, mode)?);
         *slot = Some(Arc::clone(&kit));
         Ok(kit)
     }
@@ -667,12 +782,12 @@ fn give_back(
 }
 
 /// Records into `list` on `device` the pass at `strength` over `output`,
-/// which is in `state` before and is left in it, in the HDR mode when
-/// `hdr`, with the kit and copy `kept` holds there, made or made again as
-/// needed: the copy, to keep until the list has run; none at strength 0,
-/// which records nothing. Why the pass cannot run, said before anything is
-/// recorded: a picture that is not a plain 2D texture, takes no unordered
-/// views or is in a format the pass cannot store, or an object refused.
+/// which is in `state` before and is left in it, in `mode`, with the kit
+/// and copy `kept` holds there, made or made again as needed: the copy, to
+/// keep until the list has run; none at strength 0, which records nothing.
+/// Why the pass cannot run, said before anything is recorded: a picture
+/// that is not a plain 2D texture, takes no unordered views or is in a
+/// format the pass cannot store, or an object refused.
 fn record_on(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
@@ -680,7 +795,7 @@ fn record_on(
     output: &ID3D12Resource,
     state: u32,
     strength: f32,
-    hdr: bool,
+    mode: Mode,
 ) -> Result<Option<Arc<Held>>, String> {
     if held_to_range(strength) <= 0.0 {
         return Ok(None);
@@ -695,13 +810,13 @@ fn record_on(
     if description.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         return Err(String::from("the picture takes no unordered views"));
     }
-    let kit = kept.kit(device, hdr)?;
+    let kit = kept.kit(device, mode)?;
     let held = kept.held(device, &description)?;
     let size = [
         u32::try_from(description.Width).unwrap_or(u32::MAX),
         description.Height,
     ];
-    let words = config(strength, hdr, size).words();
+    let words = config(strength, mode, size).words();
     copy_in(list, output, state, &held.texture);
     let table = kit.views(device, &held.texture, output, typed);
     dispatch(list, &kit, table, &words, size);
@@ -716,22 +831,21 @@ fn give_up(why: &str) {
     }
 }
 
-/// Says the strength the pass runs at, in the HDR mode when `hdr`, the
-/// first time it runs and each time the strength changes.
-fn said(strength: f32, hdr: bool) {
+/// Says the strength the pass runs at, in `mode`, the first time it runs
+/// and each time the strength changes.
+fn said(strength: f32, mode: Mode) {
     let bits = strength.to_bits();
     if RAN_AT.swap(bits, Ordering::Relaxed) != bits {
-        let mode = if hdr { "linear HDR" } else { "SDR" };
-        tracing::info!(target: "d3d12", strength, mode, "NIS sharpens DLSS's picture");
+        tracing::info!(target: "d3d12", strength, mode = mode.name(), "NIS sharpens DLSS's picture");
     }
 }
 
 /// The pass after DLSS's evaluation into `list` on `host`, over `output`,
-/// which DLSS was told is in `state` and leaves there, in NVIDIA's linear
-/// HDR mode for an upscaler made for high dynamic range, `hdr`: nothing
-/// while the strength is 0 or once the pass was given up; a refusal said
-/// once and the pass given up for the run, the picture left as DLSS made
-/// it.
+/// which DLSS was told is in `state` and leaves there, for an upscaler made
+/// for high dynamic range when `hdr`: bounded, or with
+/// `RAVANA_SHARPENING_LINEAR=1` in NVIDIA's linear HDR mode; nothing while
+/// the strength is 0 or once the pass was given up; a refusal said once and
+/// the pass given up for the run, the picture left as DLSS made it.
 pub(super) fn after_dlss(
     host: &Host,
     list: &mut HostList,
@@ -746,6 +860,7 @@ pub(super) fn after_dlss(
     if crate::output::card_times::on() {
         list.time_work(host, crate::output::card_times::Program::Own("nis"));
     }
+    let mode = Mode::of(hdr, LINEAR.on());
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     let recorded = record_on(
         host.device(),
@@ -754,14 +869,14 @@ pub(super) fn after_dlss(
         output.texture(),
         state,
         strength,
-        hdr,
+        mode,
     );
     drop(kept);
     match recorded {
         Ok(Some(held)) => {
             list.keep_alive(held);
             SHARPENED.fetch_add(1, Ordering::Relaxed);
-            said(strength, hdr);
+            said(strength, mode);
         }
         Ok(None) => {}
         Err(why) => give_up(&why),

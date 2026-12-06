@@ -1,10 +1,12 @@
 //! NIS's sharpening: its constants against NVIDIA's formulas, the strength
-//! read from text, the source built from NVIDIA's files whole, and on WARP
-//! and the card the pass over a picture flat on the left and striped on
-//! the right, in the SDR mode and in the HDR one: the stripes change while
-//! the flat part stays as it was, above 1 in the HDR mode, which clamps
-//! nothing; strength 0 records nothing, and a format the pass cannot store
-//! gives it up before anything is made.
+//! read from text, the source built from NVIDIA's files whole, the bounded
+//! mode's reads and writes in front of the header's first function, and on
+//! WARP and the card the pass over a picture flat on the left and striped
+//! on the right in each mode: the stripes change while the flat part stays
+//! as it was, above 1 in the HDR modes; over a sunlit sawtooth the linear
+//! HDR mode raises pixels past those around them while the bounded mode leaves
+//! no pixel past those around it; strength 0 records nothing, and a format
+//! the pass cannot store gives it up before anything is made.
 
 use std::f32::consts::TAU;
 use std::ops::Range;
@@ -23,8 +25,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use super::{
-    BLOCK, Config, INCLUDE, Kept, MAIN, SCALER, between, config, first_of, record_on, source,
-    strength_of,
+    BLOCK, BOUNDED, Config, FIRST_FUNCTION, INCLUDE, Kept, MAIN, Mode, SCALER, between, config,
+    first_of, record_on, source, strength_of,
 };
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -80,11 +82,18 @@ fn tuned(config: &Config) -> Expected {
     ]
 }
 
-/// The constants are NVIDIA's at strengths 0, 0.5 and 1 in both modes: the
-/// strength and limit as its formulas give them, the edge and contrast
+/// The mode NVIDIA's linear HDR tuning is given for `hdr`, its SDR
+/// tuning otherwise.
+const fn tuning_of(hdr: bool) -> Mode {
+    if hdr { Mode::Linear } else { Mode::Sdr }
+}
+
+/// The constants are NVIDIA's at strengths 0, 0.5 and 1 in its two modes:
+/// the strength and limit as its formulas give them, the edge and contrast
 /// terms and the luma ramp of each mode, the whole texture the viewport
-/// and its size the norms; a strength past either end reads as that end,
-/// and the words lay out as NVIDIA's constant buffer, the reserved two 0.
+/// and its size the norms; the bounded mode takes the SDR mode's; a
+/// strength past either end reads as that end, and the words lay out as
+/// NVIDIA's constant buffer, the reserved two 0.
 #[test]
 fn constants_follow_nvidia_s_formulas() {
     let cases: [(bool, f32, Expected); 6] = [
@@ -96,7 +105,7 @@ fn constants_follow_nvidia_s_formulas() {
         (true, 1.0, [1.0875, 2.2375, 0.275, 0.7]),
     ];
     for (hdr, strength, wanted) in cases {
-        let made = config(strength, hdr, [2560, 1440]);
+        let made = config(strength, tuning_of(hdr), [2560, 1440]);
         let found = tuned(&made);
         assert!(
             found
@@ -124,10 +133,25 @@ fn constants_follow_nvidia_s_formulas() {
         assert_eq!(made.input_viewport, [0, 0, 2560, 1440]);
         assert_eq!(made.output_viewport, made.input_viewport);
     }
-    assert_eq!(config(1.5, false, [8, 8]), config(1.0, false, [8, 8]));
-    assert_eq!(config(-1.0, true, [8, 8]), config(0.0, true, [8, 8]));
-    assert_eq!(config(f32::NAN, true, [8, 8]), config(0.0, true, [8, 8]));
-    let words = config(0.5, false, [2560, 1440]).words();
+    for strength in [0.0, 0.5, 1.0] {
+        assert_eq!(
+            config(strength, Mode::Bounded, [2560, 1440]),
+            config(strength, Mode::Sdr, [2560, 1440])
+        );
+    }
+    assert_eq!(
+        config(1.5, Mode::Sdr, [8, 8]),
+        config(1.0, Mode::Sdr, [8, 8])
+    );
+    assert_eq!(
+        config(-1.0, Mode::Linear, [8, 8]),
+        config(0.0, Mode::Linear, [8, 8])
+    );
+    assert_eq!(
+        config(f32::NAN, Mode::Linear, [8, 8]),
+        config(0.0, Mode::Linear, [8, 8])
+    );
+    let words = config(0.5, Mode::Sdr, [2560, 1440]).words();
     assert_eq!(words[0], (2.0_f32 * 1127.0 / 1024.0).to_bits());
     assert_eq!(words[8], 0.4_f32.to_bits());
     assert_eq!(words[16], (1.0_f32 / 2560.0).to_bits());
@@ -151,21 +175,40 @@ fn strengths_read_from_text() {
 
 /// The pass is built from NVIDIA's files whole: its header in the place
 /// of the shader's one include, the sharpen-only pass in 32 by 32 blocks
-/// of 128 threads, the HDR mode unclamped and the SDR one clamped, and the
-/// line after the header numbered as in NVIDIA's shader.
+/// of 128 threads, the linear HDR mode unclamped and the SDR and bounded
+/// ones clamped in the SDR mode, and the line after the header numbered as
+/// in NVIDIA's shader; the bounded mode's reads and writes stand once in
+/// front of the header's first function, after its texture macros, the
+/// header's two parts whole around them and the function's line numbered
+/// as in the header.
 #[test]
 fn the_source_holds_nvidia_s_files_whole() {
     assert_eq!(MAIN.matches(INCLUDE).count(), 1);
+    assert_eq!(SCALER.matches(FIRST_FUNCTION).count(), 1);
     assert_eq!(BLOCK, 32);
-    for hdr in [false, true] {
-        let built = source(hdr).unwrap();
-        assert!(built.contains(SCALER));
+    for mode in [Mode::Sdr, Mode::Bounded, Mode::Linear] {
+        let built = source(mode).unwrap();
+        let (head, tail) = SCALER.split_at(SCALER.find(FIRST_FUNCTION).unwrap());
+        if mode == Mode::Bounded {
+            let bounded = built.find(BOUNDED).unwrap();
+            assert_eq!(built.matches(BOUNDED).count(), 1);
+            assert!(built.find(head).unwrap() < bounded);
+            assert!(bounded < built.find(tail).unwrap());
+            assert!(head.find("#define NVTEX_STORE").is_some());
+            let number = head.lines().count() + 1;
+            let directive = format!("#line {number} \"NIS_Scaler.h\"\n{FIRST_FUNCTION}");
+            assert!(built.contains(&directive));
+            assert_eq!(SCALER.lines().nth(number - 1), Some(FIRST_FUNCTION));
+        } else {
+            assert!(built.contains(SCALER));
+            assert!(!built.contains(BOUNDED));
+        }
         assert!(!built.contains(INCLUDE));
         assert!(built.contains("#define NIS_SCALER 0\n"));
         assert!(built.contains("#define NIS_BLOCK_WIDTH 32\n#define NIS_BLOCK_HEIGHT 32\n"));
         assert!(built.contains("#define NIS_THREAD_GROUP_SIZE 128\n"));
-        let (mode, clamp) = if hdr { (1, 0) } else { (0, 1) };
-        assert!(built.contains(&format!("#define NIS_HDR_MODE {mode}\n")));
+        let (hdr, clamp) = if mode == Mode::Linear { (1, 0) } else { (0, 1) };
+        assert!(built.contains(&format!("#define NIS_HDR_MODE {hdr}\n")));
         assert!(built.contains(&format!("#define NIS_CLAMP_OUTPUT {clamp}\n")));
         let back = built.rfind("#line ").unwrap();
         let mut rest = built[back..].lines();
@@ -177,6 +220,17 @@ fn the_source_holds_nvidia_s_files_whole() {
             .unwrap();
         assert_eq!(rest.next(), MAIN.lines().nth(number - 1));
         assert_eq!(rest.next(), MAIN.lines().nth(number));
+    }
+}
+
+/// Each mode's source compiles to a compute program, the bounded mode's
+/// reads and writes with NVIDIA's code around them.
+#[test]
+fn every_mode_compiles() {
+    for mode in [Mode::Sdr, Mode::Bounded, Mode::Linear] {
+        let built = source(mode).unwrap();
+        let code = ravana_d3d::compile_hlsl(&built, "main", "cs_5_1");
+        assert!(code.is_ok_and(|code| !code.is_empty()), "{mode:?}");
     }
 }
 
@@ -297,12 +351,10 @@ fn footprint(buffer: &Buffer, format: i32) -> D3D12_TEXTURE_COPY_LOCATION {
     }
 }
 
-/// Fills the processor-visible `buffer` with the picture of `greys` in DXGI
-/// `format`, row after row.
-fn fill(buffer: &Buffer, format: i32, greys: (f32, f32)) {
-    let row: Vec<u8> = (0..SIDE)
-        .flat_map(|x| pixel(format, grey(x, greys)))
-        .collect();
+/// Fills the processor-visible `buffer` with the picture in DXGI `format`
+/// whose column `x` is `grey_at(x)`, row after row.
+fn fill(buffer: &Buffer, format: i32, grey_at: &dyn Fn(u32) -> f32) {
+    let row: Vec<u8> = (0..SIDE).flat_map(|x| pixel(format, grey_at(x))).collect();
     let start = std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu);
     for y in 0..SIDE {
         let at = usize::try_from(y).unwrap() * row.len();
@@ -333,21 +385,21 @@ fn reds(buffer: &Buffer, format: i32) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// The picture in DXGI `format` of `greys`, after the pass at `strength`
-/// in the HDR mode when `hdr` on `host`, DLSS's unordered access state
-/// around it, run and read back: its red channel row by row, with what the
-/// pass recorded, a copy to keep or none, or why it refused.
-fn sharpened(
+/// The picture in DXGI `format` whose column `x` is `grey_at(x)`, after
+/// the pass at `strength` in `mode` on `host`, DLSS's unordered access
+/// state around it, run and read back: its red channel row by row, with
+/// what the pass recorded, a copy to keep or none, or why it refused.
+fn sharpened_columns(
     host: &Host,
     format: i32,
-    greys: (f32, f32),
+    grey_at: &dyn Fn(u32) -> f32,
     strength: f32,
-    hdr: bool,
+    mode: Mode,
 ) -> (Vec<Vec<f32>>, Result<bool, String>) {
     let bytes = u64::from(SIDE * SIDE * pixel_bytes(format));
     let upload = factory::make(host, Kind::Upload, bytes).unwrap();
     let back = factory::make(host, Kind::ReadBack, bytes).unwrap();
-    fill(&upload, format, greys);
+    fill(&upload, format, grey_at);
     let shown = picture(host, format, true);
     let mut list = HostList::make(host).unwrap();
     let pc: ID3D12GraphicsCommandList = list.list().clone();
@@ -363,7 +415,7 @@ fn sharpened(
         &shown,
         UNORDERED,
         strength,
-        hdr,
+        mode,
     );
     unsafe { pc.ResourceBarrier(&[between(&shown, UNORDERED, COPY_SOURCE)]) };
     let out = footprint(&back, format);
@@ -373,6 +425,19 @@ fn sharpened(
     host.run_now(&[list.command_list()]).unwrap();
     let outcome = recorded.map(|held| held.is_some());
     (reds(&back, format), outcome)
+}
+
+/// The picture in DXGI `format` of `greys`, flat then striped, after the
+/// pass at `strength` in `mode` on `host`, as [`sharpened_columns`] gives
+/// it.
+fn sharpened(
+    host: &Host,
+    format: i32,
+    greys: (f32, f32),
+    strength: f32,
+    mode: Mode,
+) -> (Vec<Vec<f32>>, Result<bool, String>) {
+    sharpened_columns(host, format, &|x| grey(x, greys), strength, mode)
 }
 
 /// The red channel of column `x` of the picture of `greys` in DXGI
@@ -416,32 +481,92 @@ fn changes(
 
 /// On WARP and the card, NIS at strength 1 over a picture flat on the left
 /// and striped on the right changes the stripes and leaves the flat part
-/// as it was: grey 0.4 in 8-bit channels in the SDR mode, and grey 2 in
-/// floats in the HDR mode, unclamped; the copy is kept for the list.
+/// as it was: grey 0.4 in 8-bit channels in the SDR mode, grey 2 in floats
+/// in the linear HDR mode, unclamped, and in the bounded mode, where the
+/// way in and out again rounds it by no more than a part in 10,000; the
+/// copy is kept for the list.
 #[test]
 fn sharpens_stripes_and_leaves_flat_parts() {
     for host in hosts() {
-        for (format, greys, hdr, least) in [
-            (BYTES, (0.4, 0.2), false, 1.0 / 255.0),
-            (FLOATS, (2.0, 0.8), true, 0.001),
+        for (format, greys, mode, least, rounding) in [
+            (BYTES, (0.4, 0.2), Mode::Sdr, 1.0 / 255.0, 1.0e-6),
+            (FLOATS, (2.0, 0.8), Mode::Linear, 0.001, 1.0e-6),
+            (FLOATS, (2.0, 0.8), Mode::Bounded, 0.001, 2.0e-4),
         ] {
-            let (found, outcome) = sharpened(&host, format, greys, 1.0, hdr);
-            assert_eq!(outcome, Ok(true), "hdr {hdr}");
+            let (found, outcome) = sharpened(&host, format, greys, 1.0, mode);
+            assert_eq!(outcome, Ok(true), "{mode:?}");
             for y in ROWS {
                 for x in FLAT {
                     let made = at(&found, x, y);
                     assert!(
-                        (made - before(format, x, greys)).abs() < 1.0e-6,
-                        "hdr {hdr}: the flat part at {x},{y} became {made}"
+                        (made - before(format, x, greys)).abs() < rounding,
+                        "{mode:?}: the flat part at {x},{y} became {made}"
                     );
                 }
             }
             let (largest, share) = changes(&found, (format, greys), STRIPED, least);
             assert!(
                 largest > 4.0 * least && share >= 0.25,
-                "hdr {hdr}: the stripes changed by at most {largest}, {share} of them"
+                "{mode:?}: the stripes changed by at most {largest}, {share} of them"
             );
         }
+    }
+}
+
+/// The grey of column `x` of a sunlit picture: 300 on the flat part, then
+/// a sawtooth of 100, 300 and 500, one pixel each, whose two sides of every
+/// pixel differ as much as each other, so NIS's hold on ringing lets it
+/// sharpen there.
+fn sunlit(x: u32) -> f32 {
+    if x < STRIPES {
+        return 300.0;
+    }
+    match x % 3 {
+        0 => 100.0,
+        1 => 300.0,
+        _ => 500.0,
+    }
+}
+
+/// The least and the most of the picture whose column `x` is `grey_at(x)`
+/// in the three columns around column `x`, which are all the pixels around
+/// it as its rows are alike.
+fn around(x: u32, grey_at: &dyn Fn(u32) -> f32) -> (f32, f32) {
+    (x.saturating_sub(1)..=(x + 1).min(SIDE - 1))
+        .map(grey_at)
+        .fold((f32::MAX, f32::MIN), |(least, most), value| {
+            (least.min(value), most.max(value))
+        })
+}
+
+/// On WARP and the card, over a sawtooth as bright as sunlit glass, 100 to
+/// 500 where NVIDIA tunes its linear HDR mode for 0 to 12.5, the linear
+/// HDR mode at strength 1 raises pixels past every pixel around them, by
+/// more than a hundredth, while the bounded mode leaves every pixel between
+/// the least and the most of those around it, to a part in 10,000.
+#[test]
+fn bounded_sharpening_keeps_sunlit_values_within_their_neighbours() {
+    for host in hosts() {
+        let (linear, outcome) = sharpened_columns(&host, FLOATS, &sunlit, 1.0, Mode::Linear);
+        assert_eq!(outcome, Ok(true));
+        let (bounded, outcome) = sharpened_columns(&host, FLOATS, &sunlit, 1.0, Mode::Bounded);
+        assert_eq!(outcome, Ok(true));
+        let mut raised = 0.0_f32;
+        for y in ROWS {
+            for x in STRIPED {
+                let (least, most) = around(x, &sunlit);
+                raised = raised.max(at(&linear, x, y) / most);
+                let kept = at(&bounded, x, y);
+                assert!(
+                    kept >= least * (1.0 - 1.0e-4) && kept <= most * (1.0 + 1.0e-4),
+                    "the bounded mode made {kept} at {x},{y}, outside {least} to {most}"
+                );
+            }
+        }
+        assert!(
+            raised > 1.01,
+            "the linear HDR mode raised the sawtooth past those around it by at most {raised}"
+        );
     }
 }
 
@@ -451,7 +576,7 @@ fn sharpens_stripes_and_leaves_flat_parts() {
 fn strength_zero_leaves_the_picture() {
     for host in hosts() {
         let greys = (0.4, 0.2);
-        let (found, outcome) = sharpened(&host, BYTES, greys, 0.0, false);
+        let (found, outcome) = sharpened(&host, BYTES, greys, 0.0, Mode::Sdr);
         assert_eq!(outcome, Ok(false));
         for y in 0..SIDE {
             for x in 0..SIDE {
@@ -480,7 +605,7 @@ fn unstorable_formats_give_the_pass_up() {
             &shown,
             0x8,
             1.0,
-            false,
+            Mode::Sdr,
         );
         let why = refused.unwrap_err();
         assert!(why.contains("67"), "{why}");
