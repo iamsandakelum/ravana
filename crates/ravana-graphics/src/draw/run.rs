@@ -1867,14 +1867,15 @@ fn found<'a>(
 /// The command signature an indirect execution of records of `kind`,
 /// `stride` bytes apart, by `made` runs with, and where its program takes
 /// the word of a folded dispatch: the folded dispatches' signature for a
-/// dispatch whose program takes the word, else the signature of one
+/// dispatch whose program takes the word, unless such dispatches run
+/// unfolded, as [`super::clamp::unfolded`] says, else the signature of one
 /// argument.
 fn execution_signature<'a>(
     host: &Host,
     made: &'a HostPipeline,
     (kind, stride): (u32, u32),
 ) -> (Option<&'a ID3D12CommandSignature>, Option<(u32, u32)>) {
-    let place = if kind == DISPATCH {
+    let place = if kind == DISPATCH && !super::clamp::unfolded(host) {
         fold::word_place(made)
     } else {
         None

@@ -8,7 +8,9 @@
 //! hold it, whatever the case: those named so first, then those of a page
 //! named so, then those whose words hold it. A heading is never chosen:
 //! the arrows, the wheel and the pages pass over it, and a search leaves
-//! headings out.
+//! headings out. Q and E turn the page while no search is typed, as the
+//! key caps at the ends of the tabs say, and so do a click on a key cap and
+//! the wheel over the tabs.
 
 use std::time::{Duration, Instant};
 
@@ -20,11 +22,18 @@ const LINE_STAYS: Duration = Duration::from_secs(4);
 /// The most letters a search holds.
 const MOST_SEARCHED: usize = 24;
 
+/// The letters that turn the page back and on while no search is typed.
+const TURNS: (char, char) = ('q', 'e');
+
 /// Where a press lands on the menu as last drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum Spot {
     /// A page's tab, by its place.
     Tab(usize),
+    /// A key cap at an end of the tabs; true for the one turning back.
+    Turn(bool),
+    /// Elsewhere on the row of tabs.
+    Strip,
     /// A row of the list, by its place in the list.
     Row(usize),
     /// The arrow before or after the chosen row's value, by the row's place
@@ -410,15 +419,7 @@ impl Menu {
                 kept.pop();
                 self.type_into(Some(kept));
             }
-            Press::Letter(letter) => {
-                if self.search.chars().count() < MOST_SEARCHED
-                    && (letter != ' ' || !self.search.is_empty())
-                {
-                    let mut typed = self.search.clone();
-                    typed.push(letter.to_ascii_lowercase());
-                    self.type_into(Some(typed));
-                }
-            }
+            Press::Letter(letter) => self.letter(letter),
             Press::Point(..) => {
                 let spot = spot.filter(|spot| match spot {
                     Spot::Row(at) | Spot::Arrow(at, _) => self.choosable(&self.list(), *at),
@@ -430,9 +431,33 @@ impl Menu {
                 }
             }
             Press::Click(..) => return self.click(spot, now),
-            Press::Wheel(turn) => self.move_by(-isize::from(turn), false),
+            Press::Wheel(turn) => {
+                if matches!(self.hover, Some(Spot::Tab(_) | Spot::Turn(_) | Spot::Strip)) {
+                    self.turn(-isize::from(turn));
+                } else {
+                    self.move_by(-isize::from(turn), false);
+                }
+            }
         }
         Ask::Nothing
+    }
+
+    /// `letter` typed: with no search typed, Q turns the page back and E
+    /// on; any other letter, figure or space but a leading space goes into
+    /// the search.
+    fn letter(&mut self, letter: char) {
+        let small = letter.to_ascii_lowercase();
+        if self.search.is_empty() && small == TURNS.0 {
+            self.turn(-1);
+        } else if self.search.is_empty() && small == TURNS.1 {
+            self.turn(1);
+        } else if self.search.chars().count() < MOST_SEARCHED
+            && (letter != ' ' || !self.search.is_empty())
+        {
+            let mut typed = self.search.clone();
+            typed.push(small);
+            self.type_into(Some(typed));
+        }
     }
 
     /// Sets the search to `search`, none clearing it, the list's first row
@@ -445,11 +470,12 @@ impl Menu {
         self.dirty = true;
     }
 
-    /// A click landing on `spot` at `now`: a tab opens its page, a row is
-    /// chosen, an arrow steps its row's value.
+    /// A click landing on `spot` at `now`: a tab opens its page, a key cap
+    /// turns the page, a row is chosen, an arrow steps its row's value.
     fn click(&mut self, spot: Option<Spot>, now: Instant) -> Ask {
         match spot {
             Some(Spot::Tab(page)) if page < self.pages.len() => self.open_page(page),
+            Some(Spot::Turn(back)) => self.turn(if back { -1 } else { 1 }),
             Some(Spot::Row(place)) if self.choosable(&self.list(), place) => self.choose(place),
             Some(Spot::Arrow(place, back)) if self.choosable(&self.list(), place) => {
                 self.choose(place);
@@ -596,6 +622,40 @@ mod tests {
         menu.press(Press::Letter('f'), false, None, now);
         assert_eq!(menu.press(Press::Back, false, None, now), Ask::Nothing);
         assert_eq!(menu.searching(), None);
+    }
+
+    /// Q and E turn the page while no search is typed, in either case, and
+    /// go into a search once one is; a click on a key cap turns the page,
+    /// and the wheel turns it while the pointer is over the tabs, moving
+    /// the rows elsewhere.
+    #[test]
+    fn turns_pages_by_keys_caps_and_the_wheel() {
+        let mut menu = menu();
+        let now = Instant::now();
+        menu.press(Press::Letter('e'), false, None, now);
+        assert_eq!(menu.page(), 1);
+        menu.press(Press::Letter('Q'), false, None, now);
+        assert_eq!(menu.page(), 0);
+        menu.press(Press::Letter('q'), false, None, now);
+        assert_eq!(menu.page(), 1, "round");
+        menu.press(Press::Letter('r'), false, None, now);
+        menu.press(Press::Letter('e'), false, None, now);
+        assert_eq!(menu.searching(), Some("re"));
+        menu.press(Press::Back, false, None, now);
+        menu.press(Press::Click(1, 1), false, Some(Spot::Turn(false)), now);
+        assert_eq!(menu.page(), 0);
+        menu.press(Press::Click(1, 1), false, Some(Spot::Turn(true)), now);
+        assert_eq!(menu.page(), 1);
+        menu.press(Press::Point(1, 1), false, Some(Spot::Strip), now);
+        menu.press(Press::Wheel(-1), false, None, now);
+        assert_eq!(menu.page(), 0, "the wheel toward the player turns on");
+        menu.press(Press::Point(1, 1), false, Some(Spot::Row(1)), now);
+        menu.press(Press::Wheel(-1), false, None, now);
+        assert_eq!(
+            (menu.page(), menu.cursor()),
+            (0, 1),
+            "over the rows it moves them"
+        );
     }
 
     /// Typing searches every page by a row's name, its page or its words,
