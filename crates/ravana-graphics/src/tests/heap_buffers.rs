@@ -202,6 +202,55 @@ fn kept_buffer_ranges_stand_while_their_rest_stands() {
     drop(title);
 }
 
+/// With ranges kept by region: a buffer slot keeps its range through a
+/// move of the answers over memory far off, standing by its regions alone,
+/// found again by the check of answers and the same; after a move over its
+/// buffer's memory it is found again.
+#[test]
+fn kept_buffer_ranges_stand_by_region() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(16);
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+        return;
+    };
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let buffer = buffer_at(start, 8192);
+    show(heap, 2, buffer);
+    let slots = [2];
+    KEEP_TESTED.set((true, false));
+    crate::memory::table::BY_REGION_TESTED.set((true, true));
+    assert_eq!(pass_over(host, heap, &slots), [(start, start + 8192)]);
+    let before = crate::memory::table::region_counted();
+    let mut stood = false;
+    for _ in 0..64 {
+        crate::memory::table::answers_moved_over(0x7E57_4000_0000, 0x40);
+        assert_eq!(pass_over(host, heap, &slots), [(start, start + 8192)]);
+        if crate::memory::table::region_counted()[0] > before[0] {
+            stood = true;
+            break;
+        }
+    }
+    assert!(stood, "no range stood by its regions");
+    let counted = crate::memory::table::region_counted();
+    assert!(counted[1] > before[1]);
+    assert_eq!(counted[2], before[2]);
+    let found = kept_counted()[1];
+    crate::memory::table::answers_moved_over(start, 8192);
+    assert_eq!(pass_over(host, heap, &slots), [(start, start + 8192)]);
+    assert_eq!(kept_counted()[1], found + 1);
+    crate::memory::table::BY_REGION_TESTED.set((false, false));
+    KEEP_TESTED.set((false, false));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    drop(title);
+}
+
 /// Buffer slots in the bench's view heaps.
 const BENCH_SLOTS: u32 = 1 << 18;
 

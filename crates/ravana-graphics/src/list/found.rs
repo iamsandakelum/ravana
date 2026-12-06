@@ -7,8 +7,13 @@
 //! place; the kept answers go when the table's answers move, read before
 //! a kept one is trusted, and when the list is reset, so a window of
 //! memory outside buffers is held no longer than the list's own refreshes
-//! hold it. With `RAVANA_FIND_MEMO_CHECK=1` every kept answer used is
-//! found again, the found one used, and a difference counted and said.
+//! hold it. With `RAVANA_ANSWERS_BY_REGION=1` the kept answers stay
+//! through the table's moves and each stands while none came over its own
+//! memory, `table::kept`, or while it is the fed heap's and the heap is
+//! fed; with that check one standing so alone is found again and
+//! compared. With `RAVANA_FIND_MEMO_CHECK=1`
+//! every kept answer used is found again, the found one used, and a
+//! difference counted and said.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -106,8 +111,9 @@ fn speak(frames: u64, _long: bool) {
     tracing::info!(target: "host", kept = format_args!("{:.1}", kept as f64 / frames), asked = format_args!("{:.1}", asked as f64 / frames), differed, "copies of title memory binds found, kept by their lists and asked of the table, a frame (RAVANA_FIND_MEMO)");
 }
 
-/// An answer kept: the address and bytes asked and the copy found.
-type Kept = (u64, u64, Arc<Copy>);
+/// An answer kept: the address and bytes asked, the copy found, and the
+/// moves of the table's answers it was found after.
+type Kept = (u64, u64, Arc<Copy>, u64);
 
 /// A copy found: the one the list keeps, borrowed, or one found with the
 /// list keeping none.
@@ -152,6 +158,19 @@ impl Default for Found {
     }
 }
 
+/// How the copy `copy` found for `[address, address + length)` after the
+/// table's answers' moves were `at` stands, [`table::kept`]: by region too
+/// while it is the fed heap's and the heap is fed, as the heap answers
+/// every address it holds before any other.
+fn standing(copy: &Copy, at: u64, (address, length): (u64, u64)) -> table::Kept {
+    match table::kept(at, (address, length)) {
+        table::Kept::Moved if table::by_region() && copy.is_fed() && crate::memory::feed::on() => {
+            table::Kept::ByRegion
+        }
+        standing => standing,
+    }
+}
+
 /// The place `address` and `length` pick.
 fn place(address: u64, length: u64) -> usize {
     let mixed =
@@ -184,28 +203,39 @@ impl Found {
             return table::find(host, address, length).map(Answer::Found);
         }
         let stamp = table::answers();
-        if stamp != self.stamp {
+        if stamp != self.stamp && !table::by_region() {
             self.clear();
             self.stamp = stamp;
         }
         let at = place(address, length);
-        let held = self.places[at]
+        let standing = self.places[at]
             .as_ref()
-            .is_some_and(|(known, bytes, _)| (*known, *bytes) == (address, length));
-        if held {
+            .filter(|(known, bytes, _, _)| (*known, *bytes) == (address, length))
+            .map_or(table::Kept::Moved, |(_, _, copy, found_at)| {
+                standing(copy, *found_at, (address, length))
+            });
+        if standing != table::Kept::Moved {
             count(KEPT);
-            if !CHECK.on() {
+            let by_region = standing == table::Kept::ByRegion;
+            if by_region {
+                table::region_used();
+            }
+            let region_check = by_region && table::checks_by_region();
+            if !CHECK.on() && !region_check {
                 return self.places[at]
                     .as_ref()
-                    .map(|(_, _, copy)| Answer::Kept(copy));
+                    .map(|(_, _, copy, _)| Answer::Kept(copy));
             }
             let kept = self.places[at]
                 .as_ref()
-                .map(|(_, _, copy)| Arc::clone(copy));
+                .map(|(_, _, copy, _)| Arc::clone(copy));
             let found = table::find(host, address, length);
             let same =
                 matches!((&found, &kept), (Some(found), Some(kept)) if Arc::ptr_eq(found, kept));
-            if !same {
+            if region_check {
+                table::region_checked(same, (address, length));
+            }
+            if !same && CHECK.on() {
                 count(DIFFERED);
                 if SAID.fetch_add(1, Ordering::Relaxed) < MOST_SAID {
                     tracing::warn!(target: "host", address = format_args!("{address:#x}"), length, kept = ?kept.as_ref().map(|kept| kept.serial()), found = ?found.as_ref().map(|found| found.serial()), stamp, "a list kept another copy of title memory than the table gives now");
@@ -218,10 +248,10 @@ impl Found {
         if self.places[at].is_none() {
             self.filled += 1;
         }
-        self.places[at] = Some((address, length, found));
+        self.places[at] = Some((address, length, found, stamp));
         self.places[at]
             .as_ref()
-            .map(|(_, _, copy)| Answer::Kept(copy))
+            .map(|(_, _, copy, _)| Answer::Kept(copy))
     }
 }
 
