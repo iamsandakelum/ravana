@@ -124,7 +124,7 @@ static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The title addresses of the textures bakes start their targets from, the
 /// slots at words 0x20 and 0x40 of their material constants.
-static BASES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static BASE_TEXTURES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// The most bases remembered, the set emptied when it would grow past
 /// them.
@@ -133,7 +133,7 @@ const MOST_BASES: usize = 4_096;
 /// Notes the texture whose memory starts at `address` as one a bake starts
 /// its targets from.
 pub fn note_base(address: u64) {
-    let mut bases = BASES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut bases = BASE_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
     if bases.len() >= MOST_BASES {
         bases.clear();
     }
@@ -144,7 +144,7 @@ pub fn note_base(address: u64) {
 /// starts its targets from: one that reads as nothing takes the neutral
 /// blank, not black, so a skin baked over it is grey until it is right.
 pub fn is_base(address: u64) -> bool {
-    BASES
+    BASE_TEXTURES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .contains(&address)
