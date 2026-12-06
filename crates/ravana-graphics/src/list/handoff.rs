@@ -334,6 +334,7 @@ impl Run {
                 steps,
                 tokens: drained,
                 readbacks,
+                spent: Vec::new(),
             };
             queue_stamped(host, &mut lists, &cuts, &mut landing);
             landing.publish(host, round);
@@ -354,6 +355,7 @@ impl Run {
             steps,
             tokens: drained,
             readbacks,
+            spent: Vec::new(),
         };
         let running = Instant::now();
         queue_stamped(host, &mut lists, &cuts, &mut landing);
@@ -996,6 +998,8 @@ struct Landing {
     /// The list copying what its lists declared written in read-back
     /// objects behind them, and the copies to land once it has run.
     readbacks: Option<Behind>,
+    /// Lists whose work has landed, recycled with the rest.
+    spent: Vec<HostList>,
 }
 
 /// A list copying what a submission's lists declared written in read-back
@@ -1009,10 +1013,16 @@ impl super::flights::Lands for Landing {
         self.plan.take()
     }
 
-    /// Lands the rest once its batch's plans are merged, the slots of grown
-    /// copies left due for the submitting side.
-    fn land(self: Box<Self>, host: &Host) {
-        self.land_parts(host);
+    /// Lands what title memory and the next binds find of it once its
+    /// batch's plans are merged, before the signals behind it are set.
+    fn land_memory(&mut self, host: &Host) {
+        self.land_shown(host);
+    }
+
+    /// Lands the rest on the lander, the slots of grown copies left due for
+    /// the submitting side.
+    fn land(self: Box<Self>, _host: &Host) {
+        self.land_rest();
         super::flights::levels_due();
     }
 
@@ -1139,33 +1149,34 @@ impl Landing {
         drop(calm);
     }
 
-    /// Lands the submission on `host` once the card has run it: the first
-    /// uploads noted finished, the lead-ins, the steps done on the card and
-    /// the streamed levels' drain list recycled, what the drain sent noted
-    /// sent if no value was given, the copies of read-back objects written
-    /// into title memory and their list recycled, what shaders wrote
-    /// brought back unless the relay took its plan for its batch, each
-    /// list's deferred writes done in the order the lists ran, their upload
-    /// memory given back and the lists to the pool.
-    fn land_parts(self, host: &Host) {
+    /// Lands the submission on `host` once the card has run it, as
+    /// [`Landing::land_shown`] and then [`Landing::land_rest`] do.
+    fn land_parts(mut self, host: &Host) {
+        self.land_shown(host);
+        self.land_rest();
+    }
+
+    /// Lands what title memory and the binds after it find of the
+    /// submission on `host`, once the card has run it: the first uploads
+    /// noted finished, what the streamed levels' drain sent noted sent if
+    /// no value was given and its list recycled, the copies of read-back
+    /// objects written into title memory, what shaders wrote brought back
+    /// unless the relay took its plan for its batch, and each list's
+    /// deferred writes done in the order the lists ran, its stand-ins told
+    /// it landed.
+    fn land_shown(&mut self, host: &Host) {
         let finished = host.finished();
-        for copy in self.firsts {
+        for copy in self.firsts.drain(..) {
             copy.note_uploaded(finished);
         }
-        for lead in self.leads {
-            lead.recycle();
-        }
-        if let Some(steps) = self.steps {
-            steps.landed();
-        }
-        if let Some(tokens) = self.tokens {
+        if let Some(tokens) = self.tokens.take() {
             tokens.landed(host);
         }
-        if let Some((list, landings)) = self.readbacks {
+        if let Some((list, landings)) = self.readbacks.take() {
             crate::memory::readbacks::land(landings);
-            list.recycle();
+            self.spent.push(list);
         }
-        if let Some(plan) = self.plan {
+        if let Some(plan) = self.plan.take() {
             let bringing_back = Instant::now();
             crate::memory::back::after(host, plan);
             costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
@@ -1175,6 +1186,22 @@ impl Landing {
                 side.host.finish();
                 crate::descriptor::standin::landed(side.host.number());
             }
+        }
+    }
+
+    /// The rest of the submission's landing, once what it shows has landed:
+    /// the lead-ins, the steps done on the card and the lists spent
+    /// recycled, its lists' upload memory given back and the lists to the
+    /// pool.
+    fn land_rest(self) {
+        for lead in self.leads {
+            lead.recycle();
+        }
+        if let Some(steps) = self.steps {
+            steps.landed();
+        }
+        for list in self.spent {
+            list.recycle();
         }
         for side in self.sides {
             for blocks in side.uploads {
