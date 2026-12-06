@@ -1313,22 +1313,85 @@ fn stage_once(
         .flatten()
         .map(|(_, found)| found.buffer.size)
         .sum();
-    for (index, upload) in waiting {
-        if !copies::may_stage() || super::staging::carries(bytes) {
-            copies::carry(&upload);
-            continue;
+    stage_waiting(host, waiting, &mut staged, &mut bytes);
+    costs::add(Cost::Textures, staging.elapsed(), bytes);
+    staged
+}
+
+/// The uploads that may wait staged together on the wide helpers in one
+/// round, with `RAVANA_STAGING_WIDE=1`.
+const STAGING_ROUND: usize = 8;
+
+/// Stages `waiting`, uploads that may wait for a later submission, in their
+/// order while the staging budget allows and the cap on lead-ins' staging
+/// is not passed, what each staged put among its list's in `staged` and its
+/// bytes added to `bytes`, the rest carried: one at a time on this thread,
+/// or with `RAVANA_STAGING_WIDE=1` a round of [`STAGING_ROUND`] at a time on
+/// the wide helpers, the budget and the cap looked at before each round, so
+/// the submitting thread waits for the slowest of a round, not for all.
+pub(crate) fn stage_waiting(
+    host: &Host,
+    waiting: Vec<ListUpload>,
+    staged: &mut [Vec<(copies::Upload, Staged)>],
+    bytes: &mut u64,
+) {
+    if !staging_wide() {
+        for (index, upload) in waiting {
+            if !copies::may_stage() || super::staging::carries(*bytes) {
+                copies::carry(&upload);
+                continue;
+            }
+            let began = Instant::now();
+            if let Some(found) = copies::staged(host, &upload) {
+                copies::spend(found.buffer.size, began.elapsed());
+                *bytes += found.buffer.size;
+                if let Some(side) = staged.get_mut(index) {
+                    side.push((upload, found));
+                }
+            }
         }
-        let began = Instant::now();
-        if let Some(found) = copies::staged(host, &upload) {
-            copies::spend(found.buffer.size, began.elapsed());
-            bytes += found.buffer.size;
+        return;
+    }
+    let mut left = waiting.into_iter();
+    loop {
+        let round: Vec<ListUpload> = if copies::may_stage() && !super::staging::carries(*bytes) {
+            left.by_ref().take(STAGING_ROUND).collect()
+        } else {
+            Vec::new()
+        };
+        if round.is_empty() {
+            break;
+        }
+        for ((index, upload), found) in stage_wide(round) {
+            let Some(found) = found else {
+                continue;
+            };
+            *bytes += found.buffer.size;
             if let Some(side) = staged.get_mut(index) {
                 side.push((upload, found));
             }
         }
     }
-    costs::add(Cost::Textures, staging.elapsed(), bytes);
-    staged
+    for (_, upload) in left {
+        copies::carry(&upload);
+    }
+}
+
+/// Whether uploads that may wait are staged a round at a time on the wide
+/// helpers, `RAVANA_STAGING_WIDE=1`.
+fn staging_wide() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = STAGING_WIDE_FORCED.get() {
+        return forced;
+    }
+    STAGING_WIDE.on()
+}
+
+/// Has the calling test's uploads that may wait staged on the wide helpers
+/// or not, whatever `RAVANA_STAGING_WIDE` says; none goes back to it.
+#[cfg(test)]
+pub(crate) fn force_staging_wide(forced: Option<bool>) {
+    STAGING_WIDE_FORCED.set(forced);
 }
 
 /// Puts the registry's drain list `drained`, when there is one, ahead of
@@ -1352,7 +1415,21 @@ fn put_ahead(
 }
 
 /// A list's place in its submission and an upload for it.
-type ListUpload = (usize, copies::Upload);
+pub(crate) type ListUpload = (usize, copies::Upload);
+
+/// Whether uploads that may wait are staged a round at a time on the wide
+/// helpers: `RAVANA_STAGING_WIDE`, only with 1, until a run has shown it.
+static STAGING_WIDE: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_STAGING_WIDE",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, on staging uploads that
+    /// may wait on the wide helpers: none as `RAVANA_STAGING_WIDE` says.
+    static STAGING_WIDE_FORCED: Cell<Option<bool>> = const { Cell::new(None) };
+}
 
 /// Whether `upload`, whose copy's first upload is on its way ahead of the
 /// lists, is staged in its own submission all the same: one a draw or a

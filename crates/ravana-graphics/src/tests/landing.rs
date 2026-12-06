@@ -71,11 +71,12 @@ fn within_seconds(done: impl Fn() -> bool) -> bool {
     true
 }
 
-/// On the card, spec 03 3.10 with flights on: a title fence's signal given
-/// behind a flight held on the card goes into the line, and once the card
-/// has run the flight it is set as soon as what title memory shows of the
-/// flight has landed, while the rest of the landing, held by the test,
-/// still waits on the lander; let go, the rest lands too.
+/// On the card, spec 03 3.10 with flights and the lander on: a title
+/// fence's signal given behind a flight held on the card goes into the
+/// line, and once the card has run the flight it is set as soon as what
+/// title memory shows of the flight has landed, while the rest of the
+/// landing, held by the test, still waits on the lander; let go, the rest
+/// lands too.
 #[test]
 fn signals_are_set_before_the_rest_of_a_landing() {
     let _turn = super::host::CARD
@@ -102,6 +103,7 @@ fn signals_are_set_before_the_rest_of_a_landing() {
     unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
     let value = host.signal_next().unwrap();
     flights::force(true);
+    flights::force_lander(Some(true));
     let shown = Arc::new(AtomicBool::new(false));
     let rested = Arc::new(AtomicBool::new(false));
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -120,6 +122,7 @@ fn signals_are_set_before_the_rest_of_a_landing() {
     moved.notify_all();
     flights::drain();
     let rest_landed = within_seconds(|| rested.load(Ordering::SeqCst));
+    flights::force_lander(None);
     flights::force(false);
     let release: Count = unsafe { method(fence, 0x10) };
     assert_eq!(unsafe { release(fence) }, 0);
