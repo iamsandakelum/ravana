@@ -1000,6 +1000,7 @@ unsafe fn run(
     if recorded_call {
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
+        crate::phase::ran(call == Call::Dispatch);
         if call == Call::Dispatch {
             fill_light::after_dispatch(host, pc, (state, *heaps), &made, false);
         }
@@ -1758,6 +1759,7 @@ fn after_indirect(
     pc.indirect.keep(Arc::clone(made));
     RAN.fetch_add(1, Ordering::Relaxed);
     INDIRECT.fetch_add(1, Ordering::Relaxed);
+    crate::phase::ran(kind == DISPATCH);
     if kind == DISPATCH {
         fill_light::after_dispatch(host, pc, (state, heaps), made, true);
     }

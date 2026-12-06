@@ -11,6 +11,7 @@ mod game_settings;
 mod heap;
 mod levels;
 mod loaded;
+mod passes;
 mod phases;
 mod releases;
 mod settings;
@@ -28,6 +29,7 @@ pub use game_settings::{
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
+pub use passes::{Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
@@ -190,6 +192,8 @@ pub struct Hooks {
     pub waits: Waits,
     /// The ray-tracing work only the game's structures need.
     pub unbuilt_work: UnbuiltWork,
+    /// The render phases' records as the game runs them.
+    pub passes: Passes,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -294,6 +298,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     table_fills: tables::TABLE_FILLS_1_0_2_1,
     waits: waits::WAITS_1_0_2_1,
     unbuilt_work: unbuilt::UNBUILT_WORK_1_0_2_1,
+    passes: passes::PASSES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to

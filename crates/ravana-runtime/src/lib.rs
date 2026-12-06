@@ -31,6 +31,7 @@ mod output;
 mod pager;
 mod phases;
 mod rays;
+mod records;
 mod releases;
 mod settings;
 mod stacks;
@@ -381,6 +382,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     tables::install(base, BUILD.get());
     waits::install(base, BUILD.get());
     unbuilt::install(base, BUILD.get());
+    records::install(base, BUILD.get());
     Ok(())
 }
 
