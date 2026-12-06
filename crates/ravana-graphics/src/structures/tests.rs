@@ -406,9 +406,10 @@ fn top_levels_bind_on_the_card() {
     assert_eq!(empty_after, empty_before + 2);
 }
 
-/// On the card: a bottom level's copy holds its count of geometries, its
-/// geometry's first triangle and the total, then its one triangle's corners
-/// in index order; the top level naming it has an instance array of its
+/// On the card, the title's vertices and indices brought to their copies
+/// first as a submission does: a bottom level's copy holds its count of
+/// geometries, its geometry's first triangle and the total, then its one
+/// triangle's corners in index order; the top level naming it has an instance array of its
 /// count of instances, then for the instance naming it that copy's place
 /// and its transform, and for one naming nothing none; a copy of the bottom
 /// level gets a copy of its triangles with the same corners elsewhere.
@@ -443,6 +444,17 @@ fn triangles_are_copied_on_the_card() {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         [bottom, top, copied].map(|address| book.get(&address).unwrap().copy.clone().unwrap())
     };
+    for (at, bytes) in [
+        (
+            vertices.as_ptr().expose_provenance(),
+            size_of_val(&vertices),
+        ),
+        (indices.as_ptr().expose_provenance(), size_of_val(&indices)),
+    ] {
+        let (address, bytes) = (u64::try_from(at).unwrap(), u64::try_from(bytes).unwrap());
+        let copy = crate::memory::table::find(host, address, bytes).unwrap();
+        assert_eq!(copy.refresh(address, bytes), bytes);
+    }
     assert!(list.close().is_ok());
     assert!(host.run_now(&[list.command_list()]).is_ok());
     assert_eq!(host.removed(), None);

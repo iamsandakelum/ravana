@@ -61,7 +61,7 @@ uint half_at(uint at)
     return (vertices.Load(at & ~3u) >> ((at & 2u) * 8u)) & 0xFFFFu;
 }
 
-float unorm(uint value, float most)
+float unit_of(uint value, float most)
 {
     return float(value) / most;
 }
@@ -88,9 +88,9 @@ float3 corner(uint vertex)
     case 34u:
         return float3(f16tof32(uint2(half_at(at), half_at(at + 2u))), 0.0);
     case 11u:
-        return float3(unorm(half_at(at), 65535.0), unorm(half_at(at + 2u), 65535.0), unorm(half_at(at + 4u), 65535.0));
+        return float3(unit_of(half_at(at), 65535.0), unit_of(half_at(at + 2u), 65535.0), unit_of(half_at(at + 4u), 65535.0));
     case 35u:
-        return float3(unorm(half_at(at), 65535.0), unorm(half_at(at + 2u), 65535.0), 0.0);
+        return float3(unit_of(half_at(at), 65535.0), unit_of(half_at(at + 2u), 65535.0), 0.0);
     case 13u:
         return float3(snorm16(half_at(at)), snorm16(half_at(at + 2u)), snorm16(half_at(at + 4u)));
     case 37u:
@@ -98,14 +98,14 @@ float3 corner(uint vertex)
     case 24u:
     {
         uint word = vertices.Load(at);
-        return float3(unorm(word & 0x3FFu, 1023.0), unorm((word >> 10) & 0x3FFu, 1023.0), unorm((word >> 20) & 0x3FFu, 1023.0));
+        return float3(unit_of(word & 0x3FFu, 1023.0), unit_of((word >> 10) & 0x3FFu, 1023.0), unit_of((word >> 20) & 0x3FFu, 1023.0));
     }
     case 28u:
-        return float3(unorm(byte_at(at), 255.0), unorm(byte_at(at + 1u), 255.0), unorm(byte_at(at + 2u), 255.0));
+        return float3(unit_of(byte_at(at), 255.0), unit_of(byte_at(at + 1u), 255.0), unit_of(byte_at(at + 2u), 255.0));
     case 31u:
         return float3(snorm8(byte_at(at)), snorm8(byte_at(at + 1u)), snorm8(byte_at(at + 2u)));
     case 49u:
-        return float3(unorm(byte_at(at), 255.0), unorm(byte_at(at + 1u), 255.0), 0.0);
+        return float3(unit_of(byte_at(at), 255.0), unit_of(byte_at(at + 1u), 255.0), 0.0);
     case 51u:
         return float3(snorm8(byte_at(at)), snorm8(byte_at(at + 1u)), 0.0);
     default:
@@ -115,28 +115,30 @@ float3 corner(uint vertex)
 
 uint index_of(uint place)
 {
-    if (INDEX_BYTES == 0u)
-    {
-        return place;
-    }
+    uint index = place;
     if (INDEX_BYTES == 2u)
     {
         uint at = INDEX_BIAS + 2u * place;
-        return (indices.Load(at & ~3u) >> ((at & 2u) * 8u)) & 0xFFFFu;
+        index = (indices.Load(at & ~3u) >> ((at & 2u) * 8u)) & 0xFFFFu;
     }
-    return indices.Load(INDEX_BIAS + 4u * place);
+    else if (INDEX_BYTES != 0u)
+    {
+        index = indices.Load(INDEX_BIAS + 4u * place);
+    }
+    return index;
 }
 
 float3 placed(float3 at)
 {
-    if (TRANSFORMED == 0u)
+    float3 moved = at;
+    if (TRANSFORMED != 0u)
     {
-        return at;
+        float4 x = asfloat(transform.Load4(TRANSFORM_BIAS));
+        float4 y = asfloat(transform.Load4(TRANSFORM_BIAS + 16u));
+        float4 z = asfloat(transform.Load4(TRANSFORM_BIAS + 32u));
+        moved = float3(dot(x.xyz, at) + x.w, dot(y.xyz, at) + y.w, dot(z.xyz, at) + z.w);
     }
-    float4 x = asfloat(transform.Load4(TRANSFORM_BIAS));
-    float4 y = asfloat(transform.Load4(TRANSFORM_BIAS + 16u));
-    float4 z = asfloat(transform.Load4(TRANSFORM_BIAS + 32u));
-    return float3(dot(x.xyz, at) + x.w, dot(y.xyz, at) + y.w, dot(z.xyz, at) + z.w);
+    return moved;
 }
 
 [RootSignature(SIGNATURE)]
