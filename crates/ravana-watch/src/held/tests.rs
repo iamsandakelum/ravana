@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ravana_sys::vm;
 
-use super::{forget, hold, install, land_over, runs};
+use super::{Touch, forget, hold, install, land_over, runs};
 use crate::tests::{COMMIT, HIGH, peek, poke, release, serial};
 
 /// A page.
@@ -26,6 +26,9 @@ static PUT: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
 /// touched each.
 static ASKED: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
 
+/// Whether each touch the lander was told of was a write.
+static WRITES: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
 /// The runs the forgetter was told of.
 static FORGOTTEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
@@ -41,8 +44,9 @@ fn forgetter(start: usize, end: usize) {
 
 /// The test's lander: puts in every run of bytes kept for the run's pages
 /// and notes the ask.
-fn lander(start: usize, end: usize, ours: bool) {
-    lock(&ASKED).push((start, end, ours));
+fn lander(start: usize, end: usize, touch: Touch) {
+    lock(&ASKED).push((start, end, touch.ours));
+    lock(&WRITES).push(touch.write);
     for (at, bytes) in lock(&PUT).iter() {
         if *at >= start && at + bytes.len() <= end {
             assert!(ravana_sys::safe::write(*at, bytes));
@@ -64,6 +68,7 @@ impl Pages {
         let _ = install(lander, forgetter);
         lock(&PUT).clear();
         lock(&ASKED).clear();
+        lock(&WRITES).clear();
         lock(&FORGOTTEN).clear();
         let base = vm::allocate(None, 4 * PAGE, RESERVE | COMMIT, READ_WRITE, HIGH).unwrap();
         Self { base }
@@ -126,6 +131,7 @@ fn the_game_s_touches_land_first() {
             (pages.page(0), pages.page(1), false)
         ]
     );
+    assert_eq!(*lock(&WRITES), [true, false]);
 }
 
 /// Ranges that share a page join one run, and a range meeting two runs

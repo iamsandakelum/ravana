@@ -27,9 +27,19 @@ const NO_ACCESS: u32 = 0x01;
 const COMMITTED: u32 = 0x1000;
 
 /// What the card's side installs to put in what it holds for a run: the
-/// run's first byte and its end, and whether one of Ravana's own routines
-/// touched it. The run's pages hold their protection again while it runs.
-pub type Lander = fn(usize, usize, bool);
+/// run's first byte and its end, and the touch that landed it. The run's
+/// pages hold their protection again while it runs.
+pub type Lander = fn(usize, usize, Touch);
+
+/// The touch that landed a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Touch {
+    /// One of Ravana's own routines touched it, or a reader that cannot
+    /// fault asked for it.
+    pub ours: bool,
+    /// The touch was a write.
+    pub write: bool,
+}
 
 /// What the card's side installs to let go of what it holds for a run the
 /// game freed: the run's first byte and its end.
@@ -209,12 +219,12 @@ pub fn hold(start: usize, end: usize) -> Option<(usize, usize)> {
 }
 
 /// Gives the run at `start` its protection back, has the lander put its
-/// bytes in, and lets it go, remembered as landed lately; under the runs'
-/// lock, `runs`.
-fn land_locked(runs: &mut BTreeMap<usize, Run>, start: usize, run: Run, ours: bool) {
+/// bytes in for `touch`, and lets it go, remembered as landed lately;
+/// under the runs' lock, `runs`.
+fn land_locked(runs: &mut BTreeMap<usize, Run>, start: usize, run: Run, touch: Touch) {
     let _ = unsafe { ravana_sys::vm::protect(start, run.end - start, run.protection) };
     if let Some((lander, _)) = LANDER.get() {
-        lander(start, run.end, ours);
+        lander(start, run.end, touch);
     }
     runs.remove(&start);
     ANY.store(!runs.is_empty(), Ordering::Release);
@@ -267,7 +277,7 @@ pub(crate) fn take_fault(address: usize, ours: bool, write: bool) -> bool {
         drop(runs);
         return landed_lately(address, write);
     };
-    land_locked(&mut runs, start, run, ours);
+    land_locked(&mut runs, start, run, Touch { ours, write });
     tally(if ours {
         Counted::OwnTouches
     } else {
@@ -291,7 +301,11 @@ pub fn land_over(start: usize, end: usize) -> usize {
         .map(|(&at, &run)| (at, run))
         .collect();
     for &(at, run) in &met {
-        land_locked(&mut runs, at, run, true);
+        let touch = Touch {
+            ours: true,
+            write: false,
+        };
+        land_locked(&mut runs, at, run, touch);
         tally(Counted::Asked);
     }
     met.len()

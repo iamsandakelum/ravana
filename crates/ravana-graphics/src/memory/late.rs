@@ -286,7 +286,8 @@ fn forget(start: usize, end: usize) {
 /// The watch's lander: puts every kept run in `[start, end)` into title
 /// memory, whose pages hold their protection again, notes the block
 /// touched and the run's notices to give, and counts it, by whose touch.
-fn land(start: usize, end: usize, ours: bool) {
+fn land(start: usize, end: usize, touch: ravana_watch::held::Touch) {
+    let ours = touch.ours;
     let mut bytes = 0;
     for (at, run) in take_kept(start, end) {
         let target = std::ptr::with_exposed_provenance_mut::<u8>(at);
