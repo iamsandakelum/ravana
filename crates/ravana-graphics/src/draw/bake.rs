@@ -429,11 +429,14 @@ pub unsafe fn bound_targets(state: &DrawState) -> (Vec<usize>, bool) {
 }
 
 /// Brings up the sources `slots` of the title view heap at `view_heap`
-/// for a bake recorded into `list` on `host`: each slot made on the card
-/// for a draw, which makes its texture's copy, and made readable by the
-/// list, its texture asked to be uploaded from title memory in the list's
-/// own lead-in whatever the staging window has spent, and wanted in the
-/// shader-read states. The slots brought up; none for no view heap.
+/// for a bake recorded into `list` on `host`: each slot made again on the
+/// card for a draw, which makes its texture's copy holding exactly the levels
+/// its view asks, a coarser one taken out, never coarse for want of room
+/// or for memory not there yet, as the bake keeps what it makes of its
+/// sources for the run, and made readable by the list, its texture asked
+/// to be uploaded from title memory in the list's own lead-in whatever the
+/// staging window has spent and whatever of it a read finds, and wanted in
+/// the shader-read states. The slots brought up; none for no view heap.
 pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32]) -> usize {
     if view_heap == 0 {
         return 0;
@@ -443,13 +446,15 @@ pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32
     let Some(card) = heap.card_side() else {
         return 0;
     };
-    for &slot in slots {
-        pc::rebuild_slot(host, &card, heap, slot, true);
-        pc::readable(host, list, heap, slot, false);
-        if let Some(texture) = texture_in(heap, slot) {
-            unsafe { copies::ask_upload_now(list, texture) };
+    copies::exact_levels(|| {
+        for &slot in slots {
+            pc::remake_slot(host, &card, heap, slot, true);
+            pc::readable(host, list, heap, slot, false);
+            if let Some(texture) = texture_in(heap, slot) {
+                unsafe { copies::ask_upload_now(list, texture) };
+            }
         }
-    }
+    });
     slots.len()
 }
 
