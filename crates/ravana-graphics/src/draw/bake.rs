@@ -727,6 +727,7 @@ pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
     if first {
         BAKE_SPENT.store(0, Ordering::Relaxed);
         crate::resource::sources::look_again();
+        crate::descriptor::freed::give_back();
     }
     let shaders = ahead
         .pipeline

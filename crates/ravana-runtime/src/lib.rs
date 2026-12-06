@@ -31,6 +31,7 @@ mod phases;
 mod rays;
 mod releases;
 mod settings;
+mod slots;
 mod stacks;
 mod structures;
 mod stubs;
@@ -323,6 +324,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     phases::install(base, BUILD.get());
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
+    slots::install(base, BUILD.get());
     Ok(())
 }
 

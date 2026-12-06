@@ -12,6 +12,7 @@ mod levels;
 mod phases;
 mod releases;
 mod settings;
+mod slots;
 mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
@@ -23,6 +24,7 @@ pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use phases::RenderPhases;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
+pub use slots::SlotFree;
 pub use structures::StructureMemory;
 
 /// A function of the game's that Ravana's code takes the place of.
@@ -162,6 +164,8 @@ pub struct Hooks {
     pub render_phases: RenderPhases,
     /// The streaming pager's statements that memory is given back.
     pub pager_releases: PagerReleases,
+    /// The view heap's pool of single views giving a slot back.
+    pub slot_free: SlotFree,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -260,6 +264,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     mip_levels: levels::MIP_LEVELS_1_0_2_1,
     render_phases: phases::RENDER_PHASES_1_0_2_1,
     pager_releases: releases::PAGER_RELEASES_1_0_2_1,
+    slot_free: slots::SLOT_FREE_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -330,6 +335,7 @@ mod tests {
             .into_iter()
             .chain([("write-back", pager.write_back)])
             .chain(HOOKS_1_0_2_1.pager_releases.functions())
+            .chain(HOOKS_1_0_2_1.slot_free.functions())
         {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));
