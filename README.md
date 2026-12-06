@@ -52,7 +52,7 @@ game's own code on your PC.
 
 <div align="center">
 
-### One person. 26,000 shaders. No shortcuts.
+### One person. A whole console. No shortcuts.
 
 </div>
 
@@ -60,26 +60,31 @@ game's own code on your PC.
 > **Thank you for being here.** Ravana is the work of one developer, and none of it
 > was rushed.
 >
-> The console's graphics chip runs more than **26,000 shader programs**, almost
+> Running the game on a PC means standing in for the whole console, not only its
+> graphics chip. Ravana provides the console's memory, drives and files, its
+> streaming and texture packing, its sound chip with Opus and XMA2 decoding, saves
+> and an offline store, and the console's Direct3D on top of the PC's, while the
+> game never reaches the internet. The console has one pool of memory where a PC
+> has two, so Ravana decides where each kind of data lives, and keeps an 8 GB card
+> within its room while the game streams its world. The keyboard and mouse are
+> placed on the game's own actions, situation by situation, and its prompts show
+> your keys in the game's own style.
+>
+> The graphics chip alone runs more than **26,000 shader programs**, almost
 > **44 million machine instructions**, and not one of them can run on a PC as it is.
 > Each is taken apart instruction by instruction and rebuilt for your graphics card,
 > matching the console's arithmetic, rounding, half-precision maths and texture
-> formats wherever a PC card can. The whole set is translated again after every
-> change, and every translated program is checked by Microsoft's own shader
-> validator. Today the translator turns 25,682 of the 25,694 programs it takes
-> into PC shaders, and all of them pass except 71 mesh programs whose output is
-> larger than the validator allows. The last 12 are being worked on now.
+> formats wherever a PC card can, and every translated program is checked by
+> Microsoft's own shader validator. The game asks for about 85,000 pipelines, and
+> they are built on background threads, never on the game's own.
 >
-> Nothing is taken on trust. **More than 1,900 tests** check Ravana, and all of
-> them pass. Hundreds of them run the translated code on a software GPU and on a
-> real RTX card and compare it lane by lane and pixel by pixel with a model of the
-> console's chip: exactly for sums, products, rounding and conversions, and closely
-> for the few functions, such as square roots and sines, that a PC card works out
-> its own way. Pipelines are built on background threads, never on the game's own,
-> and the ones your play asked for are built before your next start. Pacing
-> follows the game's own frame rate, and the runtime gives the graphics card its
-> own copies of the game's memory, so each kind of data sits where it runs
-> fastest.
+> Nothing is taken on trust. **More than 2,500 tests** check Ravana, and a change
+> goes in only once its tests pass. Hundreds of them run the translated code on a
+> software GPU and on a real RTX card and compare it lane by lane and pixel by
+> pixel with a model of the console's chip: exactly for sums, products, rounding
+> and conversions, and closely for the few functions, such as square roots and
+> sines, that a PC card works out its own way. A fix becomes the default only
+> after a run of the story itself, measured frame by frame.
 >
 > In a world full of vibe-coded ports thrown together over a weekend, Ravana is, as
 > far as I know, the first AI-assisted port built the slow way: careful design,
@@ -97,13 +102,12 @@ game's own code on your PC.
 </div>
 
 > [!IMPORTANT]
-> **Ravana is in early development and the story is not playable yet.** Ravana's
-> runtime is built to play the story at a steady 30 frames per second, with less
-> memory and no stutter. Today it runs the game through a five-minute test at the
-> game's own 30 frames per second without a crash, with sound, a controller or the
-> keyboard and mouse, and it draws the game's menus and plays the intro video.
-> Loading into the story is what is being fixed now. [Status](#status) lists
-> exactly what works.
+> **Ravana is in early development and the story does not play smoothly yet.**
+> Ravana's runtime is built to play the story at a steady 30 frames per second,
+> with less memory and no stutter. Today it loads the story and draws it on the
+> graphics card, upscaled by DLSS, with sound, a controller or the keyboard and
+> mouse. The frame rate, still well short of 30, and the last faults in the
+> picture are what is being fixed now. [Status](#status) lists exactly what works.
 
 > [!NOTE]
 > Ravana contains no game files and never will. You need your own legally
@@ -1662,7 +1666,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Full screen on the NVIDIA card at the display's own resolution, with frames straight to the display
 - [x] Saves, kept safe in Ravana's data folder
 - [x] The story, loaded and drawn on the graphics card, upscaled by DLSS
-- [ ] **The story's picture and speed** ← faces, dark interiors, the last flickering blocks and the frame rate are what is being fixed now
+- [ ] **The story's picture and speed** ← dark bars in sunlit rooms, surfaces missing for a moment at camera cuts, and the frame rate are what is being fixed now
 
 <details>
 <summary><b>In detail</b></summary>
@@ -1859,7 +1863,7 @@ Finally it runs the game's start-up code as normal.
 | `apps/ravana` | The program: `run`, `warm`, `doctor`, `controls`, `get`, `paths`, `census`, `shaders` | Working |
 | `crates/ravana-runtime` | The runtime's library inside the game's process: binds the game's imports, loads its libraries and starts it | Runs the game |
 | `crates/ravana-platform` | The runtime's console services: memory manager, drives and files, DirectStorage, sound, the game runtime's services, window, network guard | Runs the game through a five-minute test at 30 frames per second |
-| `crates/ravana-graphics` | The runtime's console Direct3D 12 on the PC's: copies of the game's memory, descriptors, lists and draws, textures, pipelines, the picture | Being built; draws the menus and the intro |
+| `crates/ravana-graphics` | The runtime's console Direct3D 12 on the PC's: copies of the game's memory, descriptors, lists and draws, textures, pipelines, the picture | Being built; draws the story |
 | `crates/ravana-programs` | The shader translator: the console GPU's archives, containers and machine code read, and its programs lowered from 64-lane to 32-lane waves and written as DXIL | 25,682 of 25,694 programs |
 | `crates/ravana-watch` | What the game writes to its memory, and when, so the card's copies stay current | Working |
 | `crates/ravana-input` | The console's input system: controllers through XInput, and the keyboard and mouse placed on the game's own actions, situation by situation | Working; one-to-one aim next |
@@ -1885,7 +1889,7 @@ cargo xtask ci               # formatting, lints, tests and docs, then licence a
 
 The tests check the programs Ravana writes with Microsoft's DXIL validator,
 `dxil.dll` from the Windows SDK, which Visual Studio's C++ build tools install,
-and some of them run on the graphics card. The full check runs more than 1,900
+and some of them run on the graphics card. The full check runs more than 2,500
 tests.
 
 Two commands look inside the game without changing anything:
