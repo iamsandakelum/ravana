@@ -67,8 +67,8 @@ game's own code on your PC.
 > game never reaches the internet. The console has one pool of memory where a PC
 > has two, so Ravana decides where each kind of data lives, and keeps an 8 GB card
 > within its room while the game streams its world. The keyboard and mouse are
-> placed on the game's own actions, situation by situation, and its prompts show
-> your keys in the game's own style.
+> placed on the game's own actions, situation by situation, and the game's prompts
+> show your keys in its own style.
 >
 > The graphics chip alone runs more than **26,000 shader programs**, almost
 > **44 million machine instructions**, and not one of them can run on a PC as it is.
