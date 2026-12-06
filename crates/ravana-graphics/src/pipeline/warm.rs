@@ -9,9 +9,14 @@
 //! process at a time does. The request is `keys`, `hosts:` and the numbers
 //! to tell the host pipelines' own hashes of without making them,
 //! `<first>+<count>`, or numbers of the book's pipelines listed with
-//! commas.
+//! commas; put after the name of a book the game's files give and a colon,
+//! `shipped:` or `pack:`, it is of that book instead, in its folder under
+//! the book's own. `ship` writes the book of the compute pipelines the game
+//! ships, [`super::shipped`], of the archive in `RAVANA_GAME_DIR` and of
+//! this process's image.
 //!
 //! ```text
+//! shipped <pipelines>                that book written, when asked to ship
 //! warm <pipelines>                   the book's pipelines, first of all
 //! key <n> <key>                      each one's key, when asked
 //! host <n> <hash>                    a host pipeline's own hash, when asked
@@ -25,12 +30,13 @@
 //! `<mib>` is the physical memory the build took at its most beyond what
 //! the process held before it, as a thread looking every 10 ms saw it. The
 //! process ends with 0 once every pipeline asked for was tried, 1 when
-//! whoever asked stops listening, 2 when the request does not read and 3
-//! when the book does not.
+//! whoever asked stops listening, 2 when the request does not read, 3
+//! when the book does not, and 4 when the game's files do not read or the
+//! book of its compute pipelines cannot be written.
 
 use std::fmt::Write as _;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -38,7 +44,7 @@ use std::time::{Duration, Instant};
 use ravana_core::switches::{Flag, Rule};
 
 use super::book::{self, Entry, ShaderIndex};
-use super::{host_build, library};
+use super::{host_build, library, shipped};
 
 /// Keeps what the process makes in the pipeline library and saves it at
 /// the end: `RAVANA_WARM_LIBRARY=1`.
@@ -61,6 +67,10 @@ const UNREAD_REQUEST: u32 = 2;
 /// The exit code of a book that does not read.
 const UNREAD_BOOK: u32 = 3;
 
+/// The exit code of game files that do not read, or a book of its compute
+/// pipelines that cannot be written.
+const UNREAD_FILES: u32 = 4;
+
 /// What the launcher asks of a process.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
@@ -70,19 +80,35 @@ enum Request {
     Hosts(Vec<usize>),
     /// Build these pipelines, in this order.
     Build(Vec<usize>),
+    /// Write the book of the compute pipelines the game ships.
+    Ship,
 }
 
-/// The request `spec` names: `keys`, `hosts:` and the numbers, or the
-/// numbers to build.
-fn parse(spec: &str) -> Option<Request> {
+/// The book `spec` asks of, by its folder under the book's own, none for
+/// the book of created pipelines, and what it asks: `keys`, `hosts:` and
+/// the numbers, or the numbers to build, after a book's name and a colon
+/// or not; or `ship`, alone.
+fn parse(spec: &str) -> Option<(Option<&'static str>, Request)> {
     let spec = spec.trim();
-    if spec == "keys" {
-        return Some(Request::Keys);
+    if spec == "ship" {
+        return Some((None, Request::Ship));
     }
-    if let Some(numbers) = spec.strip_prefix("hosts:") {
-        return numbers_of(numbers).map(Request::Hosts);
-    }
-    numbers_of(spec).map(Request::Build)
+    let (named, spec) = shipped::BOOKS
+        .iter()
+        .find_map(|&name| {
+            spec.strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .map(|rest| (Some(name), rest))
+        })
+        .unwrap_or((None, spec));
+    let request = if spec == "keys" {
+        Request::Keys
+    } else if let Some(numbers) = spec.strip_prefix("hosts:") {
+        Request::Hosts(numbers_of(numbers)?)
+    } else {
+        Request::Build(numbers_of(spec)?)
+    };
+    Some((named, request))
 }
 
 /// The numbers `text` names: `<first>+<count>`, or listed with commas.
@@ -220,14 +246,47 @@ fn tell_hosts(
     true
 }
 
+/// Writes the book of the compute pipelines the game in `RAVANA_GAME_DIR`
+/// ships, of its shader archive and of this process's image, the game's
+/// own prepared, and tells how many it holds; the process's exit code.
+fn ship() -> u32 {
+    let game = std::env::var_os("RAVANA_GAME_DIR").map(PathBuf::from);
+    let image = std::env::current_exe().ok();
+    let (Some(folder), Some(game), Some(image)) = (book::folder(), game, image) else {
+        return UNREAD_FILES;
+    };
+    let written = shipped::write(
+        &folder.join(shipped::FOLDER),
+        &game.join(shipped::ARCHIVE),
+        &image,
+    );
+    match written {
+        Ok(count)
+            if say(
+                &mut std::io::stdout().lock(),
+                format_args!("shipped {count}"),
+            ) =>
+        {
+            0
+        }
+        Ok(_) => UNHEARD,
+        Err(_) => UNREAD_FILES,
+    }
+}
+
 /// Builds the pipelines of the book `spec` names, telling standard output
-/// of each, or tells their keys; the process's exit code.
+/// of each, or tells their keys, or writes the book of the game's compute
+/// pipelines; the process's exit code.
 pub fn run(spec: &str) -> u32 {
-    let Some(request) = parse(spec) else {
+    let Some((named, request)) = parse(spec) else {
         return UNREAD_REQUEST;
     };
-    let Some((folder, (entries, shaders))) =
-        book::folder().and_then(|folder| Some((folder.clone(), book::read_book(&folder).ok()?)))
+    if request == Request::Ship {
+        return ship();
+    }
+    let Some((folder, (entries, shaders))) = book::folder()
+        .map(|folder| named.map_or_else(|| folder.clone(), |name| folder.join(name)))
+        .and_then(|folder| Some((folder.clone(), book::read_book(&folder).ok()?)))
     else {
         return UNREAD_BOOK;
     };
@@ -242,6 +301,7 @@ pub fn run(spec: &str) -> u32 {
             return u32::from(!tell_hosts(book, &numbers, &mut stdout.lock()));
         }
         Request::Build(numbers) => numbers,
+        Request::Ship => return UNREAD_REQUEST,
     };
     let into_library = WARM_LIBRARY.on();
     if !into_library {
