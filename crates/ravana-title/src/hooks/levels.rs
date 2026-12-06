@@ -46,13 +46,114 @@ pub struct MipLevels {
     pub readback_once: Function,
     /// `rewrite_view(view, first level, mode)`.
     pub rewrite_view: Function,
+    /// `address(texture) -> address`: a texture's resource object's
+    /// address, else its memory field.
+    pub address: Function,
     /// A byte, the streaming's pressure.
     pub pressure: usize,
     /// The pointer to the slots, 16 bytes each, a texinfo's +6 their index.
     pub slots: usize,
     /// The class table, 56 bytes an entry.
     pub classes: usize,
+    /// The functions the card levels call.
+    pub calls: LevelCalls,
+    /// The globals the card levels read and write.
+    pub globals: LevelGlobals,
 }
+
+/// The game's functions the card levels call, by their offsets from the
+/// image's base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelCalls {
+    /// `pool_release(bytes)`: the stream pool's use less `bytes`.
+    pub pool_release: usize,
+    /// `round_size(bytes) -> bytes`: a level set's size as the pool hands
+    /// it out.
+    pub round_size: usize,
+    /// `file_offset(texinfo, level entry) -> offset`.
+    pub file_offset: usize,
+    /// `file_object(file index) -> file`.
+    pub file_object: usize,
+    /// `read_to_address(file, offset, destination, destination offset,
+    /// bytes)`: a storage read the stream issues.
+    pub read_to_address: usize,
+    /// `issued_seq() -> sequence`: the stream's sequence of reads issued.
+    pub issued_seq: usize,
+    /// `create(owner, description, cpu, mapping, placement, bind, gpu,
+    /// clear, packed, existing) -> texture`.
+    pub create: usize,
+    /// `name_hash(texinfo) -> hash`.
+    pub name_hash: usize,
+    /// `take_storage(texture, from)`: a texture takes another's storage, or
+    /// lets its own go later.
+    pub take_storage: usize,
+    /// `release_ref(texture)`.
+    pub release_ref: usize,
+    /// `set_min_mip(texture, 2, first)`: a texture's views from `first`.
+    pub set_min_mip: usize,
+    /// `slot_set_min_mip(slot index, first)`.
+    pub slot_set_min_mip: usize,
+    /// `class_level_bytes(class key, level entry) -> bytes`.
+    pub class_level_bytes: usize,
+    /// `requested_bytes(class key, slot index) -> bytes`.
+    pub requested_bytes: usize,
+    /// `push_free(texinfo)`: a slot back on the free list.
+    pub push_free: usize,
+    /// `d3d_description(out, description, bind, swizzle)`.
+    pub d3d_description: usize,
+    /// `view_words(out, view)`: a view's 16 words for the device.
+    pub view_words: usize,
+    /// `create_srv(resource, view, slot)`.
+    pub create_srv: usize,
+    /// `create_placed_srv(resource words, view words, slot)`, which ends in
+    /// the publishing of the slot's record.
+    pub create_placed_srv: usize,
+    /// `dictionary_ready(id) -> bool`.
+    pub dictionary_ready: usize,
+    /// `texture_by_hash(dictionary, hash) -> texture`.
+    pub texture_by_hash: usize,
+    /// `item_create(...) -> item`: a readback item.
+    pub item_create: usize,
+    /// `item_destination_free(item)`.
+    pub item_destination_free: usize,
+    /// `item_destructor(item)`.
+    pub item_destructor: usize,
+    /// `bits(format) -> bits per element`.
+    pub bits: usize,
+    /// The linear offset of the game's plain layout objects, their
+    /// table's fourth function.
+    pub linear_offset: usize,
+    /// The thread's static storage made.
+    pub thread_storage: usize,
+}
+
+/// The game's globals the card levels read and write, by their offsets
+/// from the image's base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelGlobals {
+    /// The class table, 56 bytes an entry.
+    pub classes: usize,
+    /// The pointer to the slots, 16 bytes each.
+    pub slots: usize,
+    /// The head of the jobs pending.
+    pub jobs_pending: usize,
+    /// The head of the jobs reading.
+    pub jobs_reading: usize,
+    /// The tail of the jobs reading.
+    pub jobs_reading_tail: usize,
+    /// A word, the textures with resource objects of their own.
+    pub tracked: usize,
+    /// The mip files' records, by a texinfo's +4.
+    pub files: usize,
+    /// The readback's dictionary id; its done byte, texture, item and
+    /// table follow at +4, +8, +0x10 and +0x20.
+    pub readback: usize,
+    /// The game's thread-storage index.
+    pub thread_index: usize,
+}
+
+/// The name hash of the one streamed texture the processor reads.
+pub const READ_BACK_HASH: u64 = 0xC4A9_C59F_29BB_24DD;
 
 /// Build 1.0.2.1.
 pub(super) const MIP_LEVELS_1_0_2_1: MipLevels = MipLevels {
@@ -131,9 +232,54 @@ pub(super) const MIP_LEVELS_1_0_2_1: MipLevels = MipLevels {
         start: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
         moved: &[],
     },
+    address: Function {
+        offset: 0x4EC_C8F0,
+        start: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xC8],
+        moved: &[],
+    },
     pressure: 0x98C_C2A6,
     slots: 0x9C3_E108,
     classes: 0x9C3_E1D0,
+    calls: LevelCalls {
+        pool_release: 0x221_C130,
+        round_size: 0x4FD_2840,
+        file_offset: 0x4ED_31E0,
+        file_object: 0x55C_4FE0,
+        read_to_address: 0x19_41B0,
+        issued_seq: 0x19_40C0,
+        create: 0x520_4E60,
+        name_hash: 0x50E_2130,
+        take_storage: 0x545_4CA0,
+        release_ref: 0x4FB_0380,
+        set_min_mip: 0x555_EB70,
+        slot_set_min_mip: 0x4EC_C4F0,
+        class_level_bytes: 0x3BD_D2C0,
+        requested_bytes: 0x43C_5080,
+        push_free: 0x516_B6B0,
+        d3d_description: 0x4EC_C7F0,
+        view_words: 0x4EC_C890,
+        create_srv: 0x16_4EE0,
+        create_placed_srv: 0x4EC_C800,
+        dictionary_ready: 0x4E3_EE00,
+        texture_by_hash: 0x2E_7220,
+        item_create: 0x5CA_C460,
+        item_destination_free: 0x1F7_9130,
+        item_destructor: 0x18E_F680,
+        bits: 0x4D9_F3C0,
+        linear_offset: 0x248_4B50,
+        thread_storage: 0x55D_B994,
+    },
+    globals: LevelGlobals {
+        classes: 0x9C3_E1D0,
+        slots: 0x9C3_E108,
+        jobs_pending: 0x9C3_D808,
+        jobs_reading: 0x9C3_D818,
+        jobs_reading_tail: 0x9C3_D820,
+        tracked: 0xA94_3AB8,
+        files: 0x929_CF20,
+        readback: 0x8D4_2B40,
+        thread_index: 0x6E0_8B2C,
+    },
 };
 
 impl MipLevels {
@@ -175,12 +321,66 @@ impl MipLevels {
         ]
     }
 
-    /// Checks every function of the image at `base` with `holds`: the first
-    /// whose start differs, as its offset from the base, or `None` when all
-    /// are as expected.
+    /// The functions the card levels take the place of, and the address
+    /// getter they watch, each with its name for the log.
+    pub fn replaced(&self) -> [(&'static str, Function); 9] {
+        [
+            ("residency update", self.residency_update),
+            ("level release", self.release_levels),
+            ("release check", self.release_ready),
+            ("drop check", self.drop_ready),
+            ("swap", self.swap_in),
+            ("slot memory release", self.slot_free_memory),
+            ("one readback", self.readback_once),
+            ("view rewrite", self.rewrite_view),
+            ("address", self.address),
+        ]
+    }
+
+    /// The offsets of every function the card levels call, and of the one
+    /// whose address the reader compares.
+    #[cfg(test)]
+    pub(crate) fn called(&self) -> [usize; 27] {
+        let c = &self.calls;
+        [
+            c.pool_release,
+            c.round_size,
+            c.file_offset,
+            c.file_object,
+            c.read_to_address,
+            c.issued_seq,
+            c.create,
+            c.name_hash,
+            c.take_storage,
+            c.release_ref,
+            c.set_min_mip,
+            c.slot_set_min_mip,
+            c.class_level_bytes,
+            c.requested_bytes,
+            c.push_free,
+            c.d3d_description,
+            c.view_words,
+            c.create_srv,
+            c.create_placed_srv,
+            c.dictionary_ready,
+            c.texture_by_hash,
+            c.item_create,
+            c.item_destination_free,
+            c.item_destructor,
+            c.bits,
+            c.linear_offset,
+            c.thread_storage,
+        ]
+    }
+
+    /// Checks every function of the image at `base` with `holds`, those
+    /// watched, those taken over and the address getter: the first whose
+    /// start differs, as its offset from the base, or `None` when all are
+    /// as expected.
     pub fn verify(&self, base: usize, holds: impl Fn(usize, &[u8]) -> bool) -> Option<usize> {
         self.functions()
             .into_iter()
+            .chain(std::iter::once(("address", self.address)))
             .find(|(_, function)| !holds(base + function.offset, function.start))
             .map(|(_, function)| function.offset)
     }
