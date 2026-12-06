@@ -14,9 +14,9 @@
 //! no list refreshes the heap or declares its shaders' writes there, and
 //! the write log is not asked of it. Ravana's own writes into title memory
 //! there go up as an announcement does. Without the hooks, all in, the
-//! heap is not fed, nor without `RAVANA_HEAP_FEED=1`: off by default since
-//! combined-22's card was removed at 172 s with the feed on, 0x887a0001,
-//! an invalid call, no list in the removal records and no page fault.
+//! heap is not fed, nor with `RAVANA_HEAP_FEED=0`; it is fed by default,
+//! on in every combined run since combined-27 and cleared of combined-22's
+//! card removal.
 //!
 //! The feed's lock holds what the feed holds; upload memory is made with
 //! no lock held, as every submission takes the lock, and a range waiting
@@ -33,8 +33,8 @@ use super::copy_queue::{self, Up};
 use super::factory::{self, Kind};
 use crate::host::Host;
 
-/// Whether the heap may be fed: `RAVANA_HEAP_FEED`, on only with 1.
-static HEAP_FEED: Flag = Flag::new("RAVANA_HEAP_FEED", Rule::OnlyIfOne);
+/// Whether the heap may be fed: `RAVANA_HEAP_FEED`, on unless 0.
+static HEAP_FEED: Flag = Flag::new("RAVANA_HEAP_FEED", Rule::OnUnlessZero);
 
 /// Whether the tests feed the heap whatever the switch says.
 #[cfg(test)]
@@ -170,9 +170,9 @@ fn count(at: usize, amount: u64) {
     COUNTS[at].fetch_add(amount, Ordering::Relaxed);
 }
 
-/// Whether the heap may be fed at all, `RAVANA_HEAP_FEED`: unless it is
-/// 1 the title-side hooks are not even put in, and the game's heap is
-/// copied as the rest of its memory.
+/// Whether the heap may be fed at all, `RAVANA_HEAP_FEED`: at 0 the
+/// title-side hooks are not even put in, and the game's heap is copied as
+/// the rest of its memory.
 pub fn wanted() -> bool {
     switched_on()
 }
@@ -212,7 +212,7 @@ pub fn feeding(start: u64, length: u64) -> bool {
         return true;
     }
     if !switched_on() {
-        refused(start, length, "RAVANA_HEAP_FEED is not 1");
+        refused(start, length, "RAVANA_HEAP_FEED is 0");
         return false;
     }
     if !HOOKED.load(Ordering::Relaxed) {

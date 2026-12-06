@@ -23,7 +23,7 @@
 //! buffer. A copy or upload memory that cannot be had takes it out too,
 //! so no copy is ever read before its bytes are there. Its release takes
 //! it out of the registry; lists holding its copy keep it.
-//! `RAVANA_BUFFER_OBJECTS=1` turns the class on, and with
+//! The class is on unless `RAVANA_BUFFER_OBJECTS=0`, and with
 //! `RAVANA_BUFFER_OBJECTS_COUNT=1` objects are registered and counted only,
 //! their buffers copied as before. With `RAVANA_BUFFER_OBJECTS_CHECK=1`
 //! each object's bytes are digested at its registration, at every upload
@@ -46,9 +46,9 @@ use super::factory::{self, Kind};
 use super::finals::{Buffer, Lock};
 use crate::host::Host;
 
-/// Whether buffer objects are registered: `RAVANA_BUFFER_OBJECTS`, only
-/// with 1.
-static BUFFER_OBJECTS: Flag = Flag::new("RAVANA_BUFFER_OBJECTS", Rule::OnlyIfOne);
+/// Whether buffer objects are registered: `RAVANA_BUFFER_OBJECTS`, on
+/// unless 0.
+static BUFFER_OBJECTS: Flag = Flag::new("RAVANA_BUFFER_OBJECTS", Rule::OnUnlessZero);
 
 /// Whether objects are registered and counted only, their buffers copied
 /// as before: `RAVANA_BUFFER_OBJECTS_COUNT`, only with 1.
