@@ -182,6 +182,18 @@ pub fn io_of(process: BorrowedHandle<'_>) -> Option<Io> {
     })
 }
 
+/// What this process has read and written so far; `None` when Windows
+/// does not say.
+pub fn own_io() -> Option<Io> {
+    let mut counters = IO_COUNTERS::default();
+    let process = unsafe { GetCurrentProcess() };
+    unsafe { GetProcessIoCounters(process, &raw mut counters) }.ok()?;
+    Some(Io {
+        read: counters.ReadTransferCount,
+        written: counters.WriteTransferCount,
+    })
+}
+
 /// A copy of `handle` that the processes started from now on inherit,
 /// under the same number in them.
 ///
@@ -221,7 +233,18 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
 
-    use super::{inheritable, inherited_pipe, io_of};
+    use super::{inheritable, inherited_pipe, io_of, own_io};
+
+    /// This process's reads are counted, and grow with a file read.
+    #[test]
+    fn counts_its_own_reads() {
+        let before = own_io().unwrap();
+        let mut file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let mut bytes = vec![0_u8; 4096];
+        file.read_exact(&mut bytes).unwrap();
+        let after = own_io().unwrap();
+        assert!(after.read >= before.read + 4096);
+    }
 
     /// The test program holds its own code, and nothing holds address 16.
     #[test]
