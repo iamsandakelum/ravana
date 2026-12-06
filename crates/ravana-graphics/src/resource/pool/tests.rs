@@ -1,7 +1,7 @@
 //! The pool's free ranges and kept blocks, with values of its own.
 
 use super::{
-    PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, block_fits, kept_for, order, pc_grows,
+    PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, block_fits, chosen, kept_for, order, pc_grows,
 };
 
 /// Ranges are cut at their alignment where least is left over, an exact
@@ -51,6 +51,29 @@ fn card_blocks_stay_under_the_line() {
     assert!(!block_fits(true, (9_000 * mib, 6_410 * mib), block));
     assert!(block_fits(true, (9_000 * mib, 0), block));
     assert!(block_fits(false, (9_000 * mib, 6_410 * mib), block));
+}
+
+/// The blocks given back are those holding something whose every held
+/// byte an idle copy holds, emptiest first and no more than asked; a block
+/// a copy still in use shares is kept.
+#[test]
+fn emptiest_idle_blocks_are_given_back() {
+    let held = [
+        ((0, 0), 40),
+        ((0, 1), 10),
+        ((0, 2), 30),
+        ((1, 0), 5),
+        ((0, 3), 0),
+    ];
+    let idle = std::collections::HashMap::from([
+        ((0, 0), 40),
+        ((0, 1), 10),
+        ((0, 2), 20),
+        ((1, 0), 5),
+        ((0, 3), 0),
+    ]);
+    assert_eq!(chosen(&held, &idle, 2), [(1, 0), (0, 1)]);
+    assert_eq!(chosen(&held, &idle, 9), [(1, 0), (0, 1), (0, 0)]);
 }
 
 /// The PC's pool makes blocks up to 64, a GiB, and none while the PC is

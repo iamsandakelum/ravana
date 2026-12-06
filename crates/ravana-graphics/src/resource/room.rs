@@ -158,8 +158,8 @@ static TARGETS_SETTLE: Number = Number::new("RAVANA_CARD_ROOM_FOR_TARGETS_SETTLE
 /// `RAVANA_ROOM_REAL`, on unless 0.
 static ROOM_REAL: Flag = Flag::new("RAVANA_ROOM_REAL", Rule::OnUnlessZero);
 
-/// Whether a texture the title shows is never held back for room, as the
-/// reference never refuses one: with no room on the card or in the PC's
+/// Whether a texture the title shows is never held back for room: with no
+/// room on the card or in the PC's
 /// memory its copy is made from the levels that fit 256 KiB and grows once
 /// there is room, the room kept for buffer copies and render targets left
 /// to them, so a texture with no room outside it is made small rather than
@@ -810,7 +810,7 @@ fn tell(now: u64, short: bool) {
     let exact = crate::memory::exact::totals();
     let pooled = crate::memory::exact::pooled();
     let (sides, window_sides, _, _) = crate::memory::card::totals();
-    let blocks = super::pool::block_bytes();
+    let blocks = super::pool::card_blocks();
     let blocks_bytes: u64 = blocks.iter().map(|pool| pool.0).sum();
     let blocks_free: u64 = blocks.iter().map(|pool| pool.2 + pool.3).sum();
     let mib = |bytes: u64| bytes >> 20;

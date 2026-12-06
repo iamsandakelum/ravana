@@ -28,8 +28,8 @@
 //! 3.21. While neither the card nor the PC's memory it reads has room for
 //! more copies, the pass refreshes only textures that have their copies
 //! and holds the other slots back until room comes back, spec 06 3.20;
-//! with `RAVANA_SHOWN_ALWAYS=1` it holds none back, as the reference never
-//! refuses a texture the title shows: their copies are made from the levels
+//! with `RAVANA_SHOWN_ALWAYS=1` it holds back no texture the title shows:
+//! their copies are made from the levels
 //! that fit 256 KiB, 512 a pass, and grow once there is room, and a cut's
 //! burst of due slots takes three times the pass's time and bytes.
 
