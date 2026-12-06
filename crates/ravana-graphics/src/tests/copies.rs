@@ -357,6 +357,7 @@ fn narrow_rows_are_staged() {
         address: base as u64,
         description,
         now: false,
+        source: false,
         kept: false,
         changed: false,
     };
@@ -1379,7 +1380,7 @@ fn carried_uploads_run_next() {
 /// once a submission has finished rather than a stand-in for ever.
 #[test]
 fn urgent_and_given_up_uploads() {
-    use crate::resource::copies::{ask_upload_now, shown_yet};
+    use crate::resource::copies::{ask_bake_source, ask_upload_now, shown_yet};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1400,7 +1401,10 @@ fn urgent_and_given_up_uploads() {
     assert!(unsafe { ask_upload_now(&mut list, resource) });
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert_eq!(list.uploads().len(), 1);
-    assert!(list.uploads()[0].now);
+    assert!(list.uploads()[0].now && !list.uploads()[0].source);
+    assert!(unsafe { ask_bake_source(&mut list, resource) });
+    assert_eq!(list.uploads().len(), 1);
+    assert!(list.uploads()[0].now && list.uploads()[0].source);
     let mut upload = list.uploads()[0].clone();
     drop(list);
     assert_eq!(upload.copy.uploaded_in(), 0);
@@ -1665,6 +1669,7 @@ fn rereads_are_taken_only_while_memory_holds_them() {
         address: base as u64,
         description,
         now: false,
+        source: false,
         kept: false,
         changed: true,
     };
