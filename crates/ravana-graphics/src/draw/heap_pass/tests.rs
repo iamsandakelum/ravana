@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    Budget, HeapState, admission, caught_up, every_state, forget_heap, frame_bytes, frame_cap,
-    hold_back, nulled, placed_at, placed_span, slot_made, span_left, state_of, table_slot,
-    texture_object,
+    Admitted, Budget, HeapState, admission, bursts, caught_up, every_state, forget_heap,
+    frame_bytes, frame_cap, hold_back, nulled, placed_at, placed_span, slot_made, span_left,
+    state_of, table_slot, texture_object,
 };
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
@@ -204,21 +204,43 @@ fn heaps_keep_states_of_their_own() {
 /// 16 to 256; with room on the card a slot is made on the card; without
 /// it a slot whose texture has its copy is refreshed there while copies
 /// are refreshed when full, the others made in the PC's memory while it
-/// has room and held back while it has none.
+/// has room and held back while it has none, or made small on the card
+/// when textures shown are never held back.
 #[test]
 fn holds_slots_back_without_room() {
     assert_eq!(hold_back(0), 256);
     assert_eq!(hold_back(16), 250);
     assert_eq!(hold_back(100), 40);
     assert_eq!(hold_back(1_000), 16);
-    assert_eq!(admission((true, false), false, true), Some(false));
-    assert_eq!(admission((true, false), true, false), Some(false));
-    assert_eq!(admission((false, false), true, true), Some(false));
-    assert_eq!(admission((false, true), true, true), Some(false));
-    assert_eq!(admission((false, true), false, true), Some(true));
-    assert_eq!(admission((false, true), true, false), Some(true));
-    assert_eq!(admission((false, false), true, false), None);
-    assert_eq!(admission((false, false), false, true), None);
+    for shown in [false, true] {
+        let small = shown.then_some(Admitted::Small);
+        assert_eq!(
+            admission((true, false), false, true, shown),
+            Some(Admitted::Card)
+        );
+        assert_eq!(
+            admission((true, false), true, false, shown),
+            Some(Admitted::Card)
+        );
+        assert_eq!(
+            admission((false, false), true, true, shown),
+            Some(Admitted::Card)
+        );
+        assert_eq!(
+            admission((false, true), true, true, shown),
+            Some(Admitted::Card)
+        );
+        assert_eq!(
+            admission((false, true), false, true, shown),
+            Some(Admitted::Pc)
+        );
+        assert_eq!(
+            admission((false, true), true, false, shown),
+            Some(Admitted::Pc)
+        );
+        assert_eq!(admission((false, false), true, false, shown), small);
+        assert_eq!(admission((false, false), false, true, shown), small);
+    }
 }
 
 /// The pass's rooms: with the card full and the PC's memory under its
@@ -292,9 +314,14 @@ fn frame_passes_share_their_time_and_bytes() {
 /// A pass catches up with its switch on, 1,024 or more slots due, room
 /// for copies and the PC not short of memory: three times its time and
 /// bytes; not with fewer due, for a bake, without room, while short, or
-/// with the switch off.
+/// with the switch off. With textures shown never held back a pass takes
+/// a burst of 256 or more due slots so, but not for a bake.
 #[test]
 fn passes_catch_up_on_long_backlogs() {
+    assert!(bursts(256, false, true));
+    assert!(!bursts(255, false, true));
+    assert!(!bursts(4_096, true, true));
+    assert!(!bursts(4_096, false, false));
     let budget = Budget {
         milliseconds: 16,
         bytes: 192 << 20,
