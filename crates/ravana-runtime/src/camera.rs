@@ -3,12 +3,13 @@
 //! input, the one function both of its player cameras call each frame to
 //! fill their look block with the turn the stick asks for, and adds the
 //! mouse's turn for the frame to the block's heading and pitch, slowed by
-//! the block's zoom as the stick's turn is. While the mouse moves, and in
-//! a vehicle for as long as the recentre setting asks, it marks the block
-//! as a held stick does, so the vehicles' cameras hold off swinging back.
-//! The fill's start and both calls are checked first; on a build Ravana
-//! does not know, or one whose look input differs, nothing is changed and
-//! the mouse pushes the stick.
+//! the block's zoom as the stick's turn is, and marks the block as a held
+//! stick does while the mouse moves. In a vehicle, for as long as the
+//! recentre setting asks, code in place of the camera's swing back keeps
+//! the camera where the mouse put it, as the swing back's own reset does.
+//! The fill's start, both its calls, the swing back's call and its start
+//! are checked first; on a build Ravana does not know, or one whose look
+//! input differs, nothing is changed and the mouse pushes the stick.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,7 +18,9 @@ use ravana_input::camera::{self, Turn};
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::{
     CAMERA_HELD_AT as HELD_AT, CAMERA_LOOKING as LOOKING, CAMERA_STRENGTH as STRENGTH,
-    CAMERA_TURN as TURN, CAMERA_ZOOM as ZOOM, LookInput,
+    CAMERA_SWING_ANGLES as SWING_ANGLES, CAMERA_SWING_COPY as SWING_COPY,
+    CAMERA_SWING_OUTPUT as SWING_OUTPUT, CAMERA_SWING_SHARE as SWING_SHARE,
+    CAMERA_SWING_SPRINGS as SWING_SPRINGS, CAMERA_TURN as TURN, CAMERA_ZOOM as ZOOM, LookInput,
 };
 
 /// `RAVANA_MOUSE_CAMERA`, on only when 1 until a run proves it: the mouse
@@ -26,6 +29,9 @@ static MOUSE_CAMERA: Flag = Flag::new("RAVANA_MOUSE_CAMERA", Rule::OnlyIfOne);
 
 /// The fill as it was.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The swing back as it is.
+static RECENTRE: AtomicUsize = AtomicUsize::new(0);
 
 /// The address of the game's frame count, set before the code goes in.
 static FRAME_COUNT_AT: AtomicUsize = AtomicUsize::new(0);
@@ -36,6 +42,9 @@ static CLOCK_AT: AtomicUsize = AtomicUsize::new(0);
 /// The game's look input: a look block, whether the camera is new to it,
 /// and two registers more.
 type Fill = extern "system" fn(u64, u64, u64, u64) -> u64;
+
+/// The swing back: its state, whether it resets, and two registers more.
+type Recentre = extern "system" fn(u64, u64, u64, u64) -> u64;
 
 /// The `N` bytes at `address`, read through the guarded copy; `None` at no
 /// address or when they cannot be read.
@@ -60,12 +69,26 @@ fn pair(address: usize) -> Option<(f32, f32)> {
     Some((float(0)?, float(4)?))
 }
 
-/// Writes the two floats `(a, b)` at `address`; whether they went.
-fn put_pair(address: usize, (a, b): (f32, f32)) -> bool {
-    let mut out = [0_u8; 8];
-    out[..4].copy_from_slice(&a.to_le_bytes());
-    out[4..].copy_from_slice(&b.to_le_bytes());
-    ravana_sys::safe::write(address, &out)
+/// The pointer at `address`, when it can be one to the game's heap.
+fn pointer(address: usize) -> Option<usize> {
+    let value = usize::try_from(u64::from_le_bytes(bytes::<8>(address)?)).ok()?;
+    (value >= 0x1_0000 && value >> 47 == 0).then_some(value)
+}
+
+/// The float at `address`.
+fn float(address: usize) -> Option<f32> {
+    bytes::<4>(address).map(f32::from_le_bytes)
+}
+
+/// Writes the floats `values`, four at most, from `address`; whether they
+/// went.
+fn put_floats(address: usize, values: &[f32]) -> bool {
+    let mut out = [0_u8; 16];
+    for (slot, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *slot = value.to_le_bytes();
+    }
+    let length = values.len().min(4) * 4;
+    ravana_sys::safe::write(address, out.get(..length).unwrap_or_default())
 }
 
 /// Whether `block` can be a look block: canonical, past the first 64 KiB
@@ -84,7 +107,7 @@ fn apply(block: usize, turn: Turn, clock: Option<u32>) -> Option<(f32, f32)> {
     {
         let (heading, pitch) = turn.zoomed(zoom);
         let sum = |held: f32, more: f32| if held.is_finite() { held + more } else { more };
-        if put_pair(block + TURN, (sum(held.0, heading), sum(held.1, pitch))) {
+        if put_floats(block + TURN, &[sum(held.0, heading), sum(held.1, pitch)]) {
             added = Some((heading, pitch));
         }
     }
@@ -96,6 +119,59 @@ fn apply(block: usize, turn: Turn, clock: Option<u32>) -> Option<(f32, f32)> {
         let _ = ravana_sys::safe::write(block + LOOKING, &[1]);
     }
     added
+}
+
+/// Keeps the camera of the swing back at `swing` where it is, as the swing
+/// back's own reset does: it hands the camera its own heading and pitch,
+/// its heading and pitch springs rest at them and its swing springs at
+/// nothing; whether it could.
+fn hold(swing: usize) -> bool {
+    let (Some(heading_at), Some(pitch_at), Some(output)) = (
+        pointer(swing + SWING_ANGLES),
+        pointer(swing + SWING_ANGLES + 8),
+        pointer(swing + SWING_OUTPUT),
+    ) else {
+        return false;
+    };
+    let (Some(heading), Some(pitch)) = (float(heading_at), float(pitch_at)) else {
+        return false;
+    };
+    if !heading.is_finite() || !pitch.is_finite() || !output.is_multiple_of(16) {
+        return false;
+    }
+    let held = [heading, pitch, heading, heading];
+    let [swing_heading, swing_pitch, rest_heading, rest_pitch] = SWING_SPRINGS;
+    let springs = [
+        (swing_heading, 0.0),
+        (swing_pitch, 0.0),
+        (rest_heading, heading),
+        (rest_pitch, pitch),
+    ];
+    put_floats(output, &held)
+        && put_floats(swing + SWING_COPY, &held)
+        && springs.iter().all(|&(at, value)| {
+            put_floats(swing + at, &[value, 0.0])
+                && put_floats(swing + at + 0x10, &[value])
+                && put_floats(swing + at + 0x18, &[1.0])
+        })
+        && put_floats(swing + SWING_SHARE, &[0.0])
+}
+
+/// In place of the game's swing back, from its one call: while a vehicle's
+/// camera is held, it stays where the mouse put it; otherwise the swing
+/// back as it is.
+extern "system" fn recentre(swing: u64, reset: u64, r8: u64, r9: u64) -> u64 {
+    if reset.to_le_bytes()[0] == 0
+        && camera::holds()
+        && let Ok(at) = usize::try_from(swing)
+        && block_like(at)
+        && hold(at)
+    {
+        return 0;
+    }
+    let at = RECENTRE.load(Ordering::Acquire);
+    let original = unsafe { std::mem::transmute::<usize, Recentre>(at) };
+    original(swing, reset, r8, r9)
 }
 
 /// In place of the game's look input: the fill as it was, then the
@@ -117,10 +193,11 @@ extern "system" fn fill(block: u64, first: u64, r8: u64, r9: u64) -> u64 {
     filled
 }
 
-/// Puts Ravana's code after the game's look input in the image at `base`
-/// whose executable hashes to `build`, with `RAVANA_MOUSE_CAMERA=1`: the
-/// fill and both its calls checked first, nothing changed when one
-/// differs. Called before the game runs.
+/// Puts Ravana's code after the game's look input and in place of the
+/// swing back's call in the image at `base` whose executable hashes to
+/// `build`, with `RAVANA_MOUSE_CAMERA=1`: every part checked first,
+/// nothing changed when one differs, and the camera taking the mouse only
+/// once both are in. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     if !MOUSE_CAMERA.on() {
         return;
@@ -138,6 +215,18 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     }
     FRAME_COUNT_AT.store(base + look.frame_count, Ordering::Release);
     CLOCK_AT.store(base + look.engine_clock, Ordering::Release);
+    RECENTRE.store(base + look.recentre(), Ordering::Release);
+    let swing = unsafe {
+        patch::retarget(
+            base + look.recentre_call.0,
+            base + look.recentre(),
+            recentre as *const () as usize,
+        )
+    };
+    if let Err(error) = swing {
+        tracing::warn!(target: "host", %error, "the vehicles' swing back could not be reached; the mouse turns the camera through the stick (RAVANA_MOUSE_CAMERA)");
+        return;
+    }
     let placed = unsafe {
         detour::detour(
             base + look.fill.offset,
@@ -160,7 +249,10 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HELD_AT, LOOKING, STRENGTH, TURN, ZOOM, apply, block_like};
+    use super::{
+        HELD_AT, LOOKING, STRENGTH, SWING_ANGLES, SWING_COPY, SWING_OUTPUT, SWING_SHARE,
+        SWING_SPRINGS, TURN, ZOOM, apply, block_like, hold,
+    };
     use ravana_input::camera::Turn;
 
     /// A look block of the fill's size, on 16 bytes.
@@ -211,6 +303,51 @@ mod tests {
         let at = std::ptr::from_mut(&mut *still).addr();
         assert_eq!(apply(at, Turn::default(), Some(1)), None);
         assert!(still.0.iter().all(|&byte| byte == 0));
+    }
+
+    /// A swing back of the game's size, on 16 bytes.
+    #[repr(C, align(16))]
+    struct Swing([u8; 0x180]);
+
+    /// Holding a swing back hands its camera its own heading and pitch,
+    /// rests its heading and pitch springs at them and its swing springs at
+    /// nothing, and clears its share; one whose pointers are not there is
+    /// left be.
+    #[test]
+    fn a_held_swing_back_keeps_the_camera() {
+        #[repr(C, align(16))]
+        struct Out([f32; 4]);
+        let angles = Box::new([0.75_f32, -0.25]);
+        let mut out = Box::new(Out([9.0; 4]));
+        let mut swing = Box::new(Swing([0x55; 0x180]));
+        let put = |swing: &mut Swing, at: usize, value: usize| {
+            swing.0[at..at + 8].copy_from_slice(&u64::try_from(value).unwrap().to_le_bytes());
+        };
+        let heading_at = std::ptr::from_ref(&angles[0]).addr();
+        put(&mut swing, SWING_ANGLES, heading_at);
+        put(&mut swing, SWING_ANGLES + 8, heading_at + 4);
+        put(
+            &mut swing,
+            SWING_OUTPUT,
+            std::ptr::from_mut(&mut *out).addr(),
+        );
+        let at = std::ptr::from_mut(&mut *swing).addr();
+        assert!(hold(at));
+        assert_eq!(out.0, [0.75, -0.25, 0.75, 0.75]);
+        let float =
+            |swing: &Swing, at: usize| f32::from_le_bytes(swing.0[at..at + 4].try_into().unwrap());
+        assert!((float(&swing, SWING_COPY) - 0.75).abs() < f32::EPSILON);
+        assert!((float(&swing, SWING_COPY + 4) + 0.25).abs() < f32::EPSILON);
+        for (spring, value) in SWING_SPRINGS.into_iter().zip([0.0, 0.0, 0.75, -0.25]) {
+            assert!((float(&swing, spring) - value).abs() < f32::EPSILON);
+            assert!(float(&swing, spring + 4).abs() < f32::EPSILON);
+            assert!((float(&swing, spring + 0x10) - value).abs() < f32::EPSILON);
+            assert!((float(&swing, spring + 0x18) - 1.0).abs() < f32::EPSILON);
+        }
+        assert!(float(&swing, SWING_SHARE).abs() < f32::EPSILON);
+        let mut empty = Box::new(Swing([0; 0x180]));
+        assert!(!hold(std::ptr::from_mut(&mut *empty).addr()));
+        assert!(empty.0.iter().all(|&byte| byte == 0));
     }
 
     /// Only an address that can be a look block counts.

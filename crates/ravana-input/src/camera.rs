@@ -5,9 +5,9 @@
 //! asks for, slowed by the camera's zoom as the stick is. Every camera the
 //! game fills in a frame gets the frame's turn; a camera filled again gets
 //! what came since. The game counts the player as looking around while
-//! the mouse moves, and in a vehicle for as long as the recentre setting
-//! keeps the camera where the mouse put it. While the game's cameras stop
-//! asking, the mouse pushes the stick again.
+//! the mouse moves, and in a vehicle the camera stays where the mouse put
+//! it, its swing back held, for as long as the recentre setting says.
+//! While the game's cameras stop asking, the mouse pushes the stick again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -239,20 +239,26 @@ impl Shared {
         self.hold = Hold::Moving;
     }
 
-    /// The turn gathered, taken at `now`, with whether the player counts as
-    /// looking around.
-    fn drain(&mut self, now: Micros) -> Turn {
-        let held = match self.hold {
+    /// Whether the hold keeps the player looking around at `now`, the mouse
+    /// still or not: for ever, until the wait after it last moved, or not
+    /// past its motion.
+    fn held(&self, now: Micros) -> bool {
+        match self.hold {
             Hold::Moving => false,
             Hold::For(span) => self
                 .moved_at
                 .is_some_and(|at| now.saturating_sub(at) < span),
             Hold::Always => true,
-        };
+        }
+    }
+
+    /// The turn gathered, taken at `now`, with whether the player counts as
+    /// looking around.
+    fn drain(&mut self, now: Micros) -> Turn {
         let turn = Turn {
             heading: self.pending.0,
             pitch: self.pending.1,
-            looking: self.moved || held,
+            looking: self.moved || self.held(now),
             zoom_slows: self.zoom_slows,
         };
         self.pending = (0.0, 0.0);
@@ -290,6 +296,15 @@ impl Shared {
             self.report.looking += 1;
         }
         turn
+    }
+
+    /// Whether the recentre setting holds a vehicle's camera where the mouse
+    /// put it at `now`, the look input `hooked` or not: while the camera
+    /// takes the motion, for ever when it never recentres, until the wait
+    /// after the mouse last moved when it does after one, never when the
+    /// game decides.
+    fn holds(&self, hooked: bool, now: Micros) -> bool {
+        self.takes(hooked, now) && self.held(now)
     }
 
     /// Whether the game's camera takes the mouse's motion at `now`, the
@@ -342,6 +357,13 @@ pub(crate) fn clear() {
 /// input, on the game's thread.
 pub fn take(block: usize, frame: Option<u32>) -> Turn {
     shared().take(block, frame, crate::gameinput::now())
+}
+
+/// Whether a vehicle's camera is to stay where the mouse put it now, its
+/// swing back held: called by Ravana's code in place of the swing back, on
+/// the game's thread.
+pub fn holds() -> bool {
+    shared().holds(HOOKED.load(Ordering::Acquire), crate::gameinput::now())
 }
 
 /// Notes the turn a camera was given, `heading` and `pitch` in radians
@@ -529,6 +551,47 @@ mod tests {
             ..turn
         };
         assert_eq!(steady.zoomed((0.5, 0.25)), (1.0, -2.0));
+    }
+
+    /// A vehicle's camera is held while the mouse moves and the wait after
+    /// when it recentres after one, for ever when it never does, never when
+    /// the game decides or on foot, and only while the camera takes the
+    /// motion.
+    #[test]
+    fn the_recentre_setting_holds_the_swing_back() {
+        let held = |recentre, layer, after: u64| {
+            let mouse = Mouse {
+                recentre,
+                recentre_after: 1.5,
+                ..Mouse::default()
+            };
+            let look = Look::new(&mouse, layer, false);
+            let mut shared = fresh();
+            shared.take(0x1000, Some(1), 1_000_000);
+            shared.feed((5, 0), look, (layer, &mouse), 1_000_000);
+            shared.holds(true, 1_000_000 + after)
+        };
+        assert!(held(Recentre::AfterIdle, Layer::Driving, 1_000_000));
+        assert!(!held(Recentre::AfterIdle, Layer::Driving, 1_600_000));
+        assert!(held(Recentre::Never, Layer::Aircraft, 1_900_000));
+        assert!(!held(Recentre::Always, Layer::Driving, 0));
+        assert!(!held(Recentre::Never, Layer::OnFoot, 0));
+        assert!(!held(Recentre::Never, Layer::Driving, 2_500_000));
+        let mouse = Mouse {
+            recentre: Recentre::Never,
+            ..Mouse::default()
+        };
+        let mut shared = fresh();
+        shared.take(0x1000, Some(1), 1_000);
+        shared.feed(
+            (0, 0),
+            Look::new(&mouse, Layer::Driving, false),
+            (Layer::Driving, &mouse),
+            1_000,
+        );
+        assert!(shared.holds(true, 2_000) && !shared.holds(false, 2_000));
+        shared.clear();
+        assert!(!shared.holds(true, 3_000));
     }
 
     /// The camera takes the motion only once hooked and while it asked in

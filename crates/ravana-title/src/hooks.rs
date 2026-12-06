@@ -27,7 +27,9 @@ mod waits;
 
 pub use camera::{
     HELD_AT as CAMERA_HELD_AT, LOOKING as CAMERA_LOOKING, LookInput, STRENGTH as CAMERA_STRENGTH,
-    TURN as CAMERA_TURN, ZOOM as CAMERA_ZOOM,
+    SWING_ANGLES as CAMERA_SWING_ANGLES, SWING_COPY as CAMERA_SWING_COPY,
+    SWING_OUTPUT as CAMERA_SWING_OUTPUT, SWING_SHARE as CAMERA_SWING_SHARE,
+    SWING_SPRINGS as CAMERA_SWING_SPRINGS, TURN as CAMERA_TURN, ZOOM as CAMERA_ZOOM,
 };
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
@@ -217,7 +219,8 @@ pub struct Hooks {
     pub passes: Passes,
     /// The movie slots' update and the timelines' clock.
     pub movie_cards: MovieCards,
-    /// The look input both player cameras fill their turn from.
+    /// The look input both player cameras fill their turn from, and the
+    /// vehicles' cameras' swing back.
     pub look_input: LookInput,
 }
 
