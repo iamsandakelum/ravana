@@ -7,16 +7,19 @@
 //! runs is refused with its block needed; a program whose halves nothing
 //! ties needs no wave size, and one whose LDS no meeting can order keeps
 //! waves of 64. A group of 8 by 6 threads, a host wave of 32 and one of
-//! 16, runs each of its console threads once.
+//! 16, runs each of its console threads once; with the switch, a program
+//! whose only first-lane read reads a value made of scalars keeps its host
+//! lanes.
 
 use super::card::{
     Around, DESCRIPTOR, UAV_VIEW, descriptor, gpus, gpus_of_wave, lowered_for, ran, rows_ran,
-    validated_for, viewing,
+    validated_for, validated_with, viewing,
 };
 use super::halves::HALF_FIRST_LANE;
 use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::{LowerInput, lower};
 use crate::emit::console_signature::ConsoleSignatures;
+use crate::emit::switches::lower_switches;
 use crate::encode::{
     LITERAL, ds, int, mubuf, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc,
 };
@@ -818,6 +821,60 @@ fn partial_host_waves_take_the_last_console_threads() {
         for (slot, got) in (0..).zip(dwords.chunks(4)) {
             let (group, thread) = (slot / threads, slot % threads);
             assert_eq!(got, [group, thread, 1, 0], "group {group}, thread {thread}");
+        }
+    }
+}
+
+/// The words of [`tile_words`] with the first-lane read taking a value
+/// made of root constant 0 alone: s0 plus 5, times 4, in a VGPR.
+fn alike_tile_words() -> Vec<u32> {
+    let words = tile_words();
+    let read = vop1("v_readfirstlane_b32", 21, vgpr(14));
+    let at = words.iter().position(|&word| word == read).unwrap();
+    [
+        &words[..at],
+        &[
+            vop1("v_mov_b32", 16, 0),
+            vop2("v_add_nc_u32", 16, int(5), 16),
+            vop2("v_lshlrev_b32", 16, int(2), 16),
+            vop1("v_readfirstlane_b32", 21, vgpr(16)),
+        ],
+        &words[at + 1..],
+    ]
+    .concat()
+}
+
+/// With the switch, a program in console waves of 64 lanes in a group of 8
+/// by 6 whose only read of other lanes is a first-lane read of a value
+/// made of a root constant keeps its host lanes: it needs no wave size and
+/// no counter, and each console thread of every group runs once, reading
+/// the value the constant makes. Without the switch it runs in halves.
+#[test]
+fn first_lane_reads_of_values_made_of_scalars_keep_host_lanes() {
+    let mut native = program(&alike_tile_words(), TILES[0] * TILES[1], 0);
+    native.io = native::StageIo::Compute(native::Dispatch {
+        rsrc2: (6 << 1) | (1 << 7) | (1 << 11),
+        threads: TILES,
+    });
+    let halves = validated_for(&native, host());
+    assert_eq!(halves.finished.wave_size, Some(32));
+    let switches =
+        lower_switches(|name| (name == "RAVANA_FIRSTLANE_ALIKE").then(|| String::from("1")));
+    let output = validated_with(&native, host(), switches);
+    assert_eq!(output.finished.wave_size, None);
+    let threads = TILES[0] * TILES[1];
+    let start = vec![0; 4 * (threads * TILE_GROUPS) as usize];
+    let mut user_data = [0; 8];
+    user_data[0] = 9;
+    for mut gpu in gpus() {
+        let dwords = rows_ran(&mut gpu, &output, &user_data, &start, (TILE_GROUPS, 1));
+        for (slot, got) in (0..).zip(dwords.chunks(4)) {
+            let (group, thread) = (slot / threads, slot % threads);
+            assert_eq!(
+                got,
+                [group, thread, 1, 56],
+                "group {group}, thread {thread}"
+            );
         }
     }
 }
