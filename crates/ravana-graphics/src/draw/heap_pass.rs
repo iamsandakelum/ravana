@@ -43,7 +43,7 @@ use super::stamps::{Stamps, Switches};
 use super::{away, notices};
 use crate::descriptor::VIEWS;
 use crate::descriptor::heap::{DescriptorHeap, Marked, heap_of};
-use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot};
+use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot, rebuild_slot_with};
 use crate::descriptor::standin::{self, Until};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::view_at;
@@ -837,6 +837,16 @@ pub fn slot_made(
     view: Option<&TitleView>,
     seen: bool,
 ) -> Vec<u32> {
+    slot_made_with(heap, (slot, view, seen), None)
+}
+
+/// [`slot_made`] with the pick backlog's change held in `batch` when there
+/// is one, to be applied with a table's others.
+pub fn slot_made_with(
+    heap: &DescriptorHeap,
+    (slot, view, seen): (u32, Option<&TitleView>, bool),
+    batch: Option<&mut Batch<'_>>,
+) -> Vec<u32> {
     let Some(state) = state_of(heap) else {
         return Vec::new();
     };
@@ -846,7 +856,7 @@ pub fn slot_made(
         (slot, shows_texture(view), seen),
         frame,
         state.queue(),
-        (None, switches),
+        (batch, switches),
     );
     let span = view
         .and_then(placed_span)
@@ -1060,19 +1070,21 @@ pub fn note_open_objects(list: &mut HostList, heap: &DescriptorHeap) {
 /// a draw on `list` read it through a table made afresh, which took it out
 /// of the backlog, and it shows a texture the pass brings up to date: a
 /// copy made within the last second and not filled yet shows the stand-in
-/// until a lead-in fills it or `list`'s submission has run.
+/// until a lead-in fills it or `list`'s submission has run. The slot's
+/// pick backlog change goes through the table's `batch` when there is one.
 pub fn mirror_tabled(
     host: &Host,
     list: &HostList,
     (pc, heap): (&PcHeap, &DescriptorHeap),
     slot: u32,
+    batch: Option<&mut Batch<'_>>,
 ) {
     let view = heap
         .handle(slot)
         .and_then(|handle| unsafe { view_at(handle) });
     if shows_texture(view.as_ref()) {
         standin::after(Until::List(list.number()), true, || {
-            rebuild_slot(host, pc, heap, slot, true);
+            rebuild_slot_with(host, pc, heap, (slot, true), batch);
         });
     }
 }

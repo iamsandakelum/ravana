@@ -634,8 +634,8 @@ impl Change {
 }
 
 /// Writes and removals held back to be applied 64 to a lock: one change
-/// a slot, a second for the same slot applying those held first; applied
-/// when dropped.
+/// a slot, a second for the same slot applying those held first unless it
+/// is the same as the last held for it; applied when dropped.
 #[derive(Debug)]
 pub struct Batch<'a> {
     /// The backlog they go to.
@@ -662,10 +662,19 @@ impl<'a> Batch<'a> {
             && self.changes.iter().any(|change| change.slot() == slot)
     }
 
-    /// Holds `change`, applying those held first when one is held for its
-    /// slot, and all when the batch is full.
+    /// Holds `change`, applying those held first when another is held for
+    /// its slot, nothing more when the last held for its slot is the same,
+    /// and all when the batch is full.
     fn hold(&mut self, change: Change) {
         if self.holds(change.slot()) {
+            let last = self
+                .changes
+                .iter()
+                .rev()
+                .find(|held| held.slot() == change.slot());
+            if last == Some(&change) {
+                return;
+            }
             self.flush();
         }
         self.bloom |= 1 << (change.slot() & 63);

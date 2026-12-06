@@ -346,20 +346,24 @@ impl CardHeaps<'_> {
         );
     }
 
-    /// The resource, byte offset and bytes of the PC copy holding title
-    /// `address` for a raw view, unordered where it `writes`, all of it
-    /// asked to be brought up to date at submission, as [`skewed`] places
-    /// them; none when no copy holds it.
-    fn raw_range(&mut self, address: u64, writes: bool) -> Option<(ID3D12Resource, u64, u64)> {
-        let (gpu, rest) = self.list.find(self.host, address, 0)?;
-        let buffer = self
-            .list
-            .copy_at(self.host, address, 1)?
-            .shader_buffer()
-            .clone();
-        let offset = gpu.checked_sub(buffer.gpu)?;
+    /// The PC copy holding title `address` for a raw view, unordered where
+    /// it `writes`, all of it from there asked to be brought up to date at
+    /// submission, with the byte offset and bytes of the view in the
+    /// copy's shader buffer as [`skewed`] places them; none when no copy
+    /// holds it.
+    fn raw_range(
+        &mut self,
+        address: u64,
+        writes: bool,
+    ) -> Option<(Arc<crate::memory::copy::Copy>, u64, u64)> {
+        let copy = self.list.copy_at(self.host, address, 0)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        let rest = (start + bytes).checked_sub(address)?;
+        self.list.refresh(&copy, address, rest);
+        let offset = gpu.checked_sub(copy.shader_buffer().gpu)?;
         let (offset, rest) = skewed(offset, rest, writes)?;
-        Some((buffer.resource, offset, rest))
+        Some((copy, offset, rest))
     }
 }
 
@@ -403,27 +407,27 @@ impl Heaps for CardHeaps<'_> {
         let (title, pc) = self.view_heap()?;
         let device = self.host.device();
         let range = address.and_then(|address| self.raw_range(address, writes));
-        let range = range.filter(|(resource, _, _)| {
+        let range = range.filter(|(copy, _, _)| {
+            let resource = &copy.shader_buffer().resource;
             let writable = (unsafe { resource.GetDesc() }.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0;
             if writes && !writable && !UNWRITABLE_SAID.swap(true, Ordering::Relaxed) {
                 tracing::warn!(target: "d3d12", "a root unordered-access view over a copy shaders cannot write binds nothing");
             }
             writable || !writes
         });
-        let (resource, first, elements) = range.map_or((None, 0, 0), |(resource, offset, rest)| {
+        let (copy, first, elements) = range.map_or((None, 0, 0), |(copy, offset, rest)| {
             (
-                Some(resource),
+                Some(copy),
                 offset / 4,
                 u32::try_from(rest / 4).unwrap_or(u32::MAX),
             )
         });
+        let resource = copy.as_ref().map(|copy| &copy.shader_buffer().resource);
         let view = OneView {
             heap: std::ptr::from_ref(pc).addr(),
             address: address.unwrap_or(0),
             writes,
-            resource: resource
-                .as_ref()
-                .map_or(0, |resource| resource.as_raw().addr()),
+            resource: resource.map_or(0, |resource| resource.as_raw().addr()),
             first,
             elements,
         };
@@ -448,7 +452,7 @@ impl Heaps for CardHeaps<'_> {
             };
             unsafe {
                 device.CreateUnorderedAccessView(
-                    resource.as_ref(),
+                    resource,
                     None::<&ID3D12Resource>,
                     Some(&raw const description),
                     at,
@@ -469,14 +473,10 @@ impl Heaps for CardHeaps<'_> {
                 },
             };
             unsafe {
-                device.CreateShaderResourceView(
-                    resource.as_ref(),
-                    Some(&raw const description),
-                    at,
-                );
+                device.CreateShaderResourceView(resource, Some(&raw const description), at);
             }
         }
-        self.list.keep_one_view(view, slot, resource);
+        self.list.keep_one_view(view, slot, resource.cloned());
         Some(pc.gpu(slot))
     }
 
@@ -514,6 +514,7 @@ impl Heaps for CardHeaps<'_> {
     }
 
     fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32> {
+        let mut laps = Laps::begin(&FRESH_SPENT);
         let (heap, pc) = self.view_heap()?;
         let start = usize::try_from(table.handle).ok()?;
         let first_title = heap.slot(start)?;
@@ -541,6 +542,7 @@ impl Heaps for CardHeaps<'_> {
             self.list.tables.insert(key, (first, table.handle));
             (first, true, false)
         };
+        laps.lap(FreshPart::Found as usize);
         let mut batch = heap_pass::backlog_batch(heap);
         if made || moved {
             for number in (0..table.count).filter(|&number| !table.reads(number)) {
@@ -549,12 +551,20 @@ impl Heaps for CardHeaps<'_> {
         }
         constants::table(made);
         self.list.tables.took(table.plan.slot, first, table.count);
-        for number in (0..table.count).filter(|&number| table.reads(number)) {
-            let slot = first_title + number;
+        let read = (0..table.count)
+            .filter(|&number| table.reads(number))
+            .map(|number| first_title + number);
+        for slot in read.clone() {
             table_slot(heap, slot, true, batch.as_mut());
-            if made || moved {
-                heap_pass::mirror_tabled(self.host, self.list, (pc, heap), slot);
+        }
+        laps.lap(FreshPart::Noted as usize);
+        if made || moved {
+            for slot in read.clone() {
+                heap_pass::mirror_tabled(self.host, self.list, (pc, heap), slot, batch.as_mut());
             }
+        }
+        laps.lap(FreshPart::Mirrored as usize);
+        for slot in read {
             let Some(handle) = heap.handle(slot) else {
                 continue;
             };
@@ -565,6 +575,8 @@ impl Heaps for CardHeaps<'_> {
             }
             unsafe { views::slot(self.list.number(), handle) };
         }
+        drop(batch);
+        laps.lap(FreshPart::Readied as usize);
         first.checked_mul(DESCRIPTOR_BYTES)
     }
 
@@ -788,6 +800,38 @@ const BIND_PART_NAMES: [&str; BIND_PARTS] = ["ahead", "binder", "buffers"];
 /// Since the parts line: the nanoseconds of each part of binding.
 static BIND_SPENT: [AtomicU64; BIND_PARTS] = [const { AtomicU64::new(0) }; BIND_PARTS];
 
+/// The parts of a table made afresh the parts line times, with
+/// `RAVANA_THIN_COSTS=1`.
+#[derive(Debug, Clone, Copy)]
+enum FreshPart {
+    /// The records hashed and the table found in the list or made.
+    Found = 0,
+    /// The slots' stamps noted and their backlog changes held.
+    Noted = 1,
+    /// The texture slots read made in the PC heap for programs picking
+    /// them by index.
+    Mirrored = 2,
+    /// The views read made readable and noted for kept frames, and the
+    /// backlog changes applied.
+    Readied = 3,
+}
+
+/// How many [`FreshPart`] there are.
+pub const FRESH_PARTS: usize = 4;
+
+/// The parts' names of a table made afresh on the line, in their order.
+pub const FRESH_PART_NAMES: [&str; FRESH_PARTS] = ["found", "noted", "mirrored", "readied"];
+
+/// Since the parts line: the nanoseconds of each part of the tables made
+/// afresh.
+static FRESH_SPENT: [AtomicU64; FRESH_PARTS] = [const { AtomicU64::new(0) }; FRESH_PARTS];
+
+/// The nanoseconds each part of the tables made afresh took since the last
+/// ask, by [`FRESH_PART_NAMES`], each counted from zero again.
+pub fn take_fresh_parts() -> [u64; FRESH_PARTS] {
+    take_laps(&FRESH_SPENT)
+}
+
 /// Since the parts line, with `RAVANA_THIN_COSTS=1`: the nanoseconds the
 /// buffer passes over view heaps took, at the first binds of their stride
 /// tables in a frame.
@@ -901,8 +945,9 @@ impl Timed {
 /// The parts line each meter second, with `RAVANA_THIN_COSTS=1`: for each
 /// kind of call run on Ravana's threads, its calls a frame and the
 /// milliseconds a frame each part of running them took; then the
-/// milliseconds a frame of binding's parts, of the binder's, and of the
-/// texture passes ahead of draws and the buffer passes over view heaps.
+/// milliseconds a frame of binding's parts, of the binder's, of the
+/// tables made afresh, and of the texture passes ahead of draws and the
+/// buffer passes over view heaps.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
@@ -943,6 +988,7 @@ fn speak_parts(frames: u64, _long: bool) {
     };
     let binding = told(&BIND_PART_NAMES, &take_laps(&BIND_SPENT));
     let binder = told(&binder::PART_NAMES, &binder::take_parts());
+    let fresh = told(&FRESH_PART_NAMES, &take_fresh_parts());
     let [buffers] = take_laps(&SWEEP_SPENT);
     let passes = format!(
         "{} buffers {:.2}",
@@ -952,7 +998,7 @@ fn speak_parts(frames: u64, _long: bool) {
     if kinds.is_empty() {
         return;
     }
-    tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding, binder_ms = %binder, passes_ms = %passes, "the parts of running the game's draws and dispatches on Ravana's threads, a frame (RAVANA_THIN_COSTS)");
+    tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding, binder_ms = %binder, fresh_ms = %fresh, passes_ms = %passes, "the parts of running the game's draws and dispatches on Ravana's threads, a frame (RAVANA_THIN_COSTS)");
 }
 
 /// The host pipeline of `pipeline` for a call, and whether it is the

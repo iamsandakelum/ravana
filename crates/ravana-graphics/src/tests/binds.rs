@@ -704,6 +704,7 @@ fn bind_crowded(host: &Host, scene: &Scene, made: (&HostPipeline, Ways)) -> Vec<
 )]
 fn parts(calls: usize) -> Option<String> {
     let nanos = crate::draw::binder::take_parts();
+    let fresh = crate::draw::run::take_fresh_parts();
     if nanos.iter().all(|&spent| spent == 0) {
         return None;
     }
@@ -711,6 +712,7 @@ fn parts(calls: usize) -> Option<String> {
     let told: Vec<String> = crate::draw::binder::PART_NAMES
         .iter()
         .zip(nanos)
+        .chain(crate::draw::run::FRESH_PART_NAMES.iter().zip(fresh))
         .map(|(name, spent)| format!("{name} {:.2}", spent as f64 / 1e3 / calls))
         .collect();
     Some(told.join(" "))
@@ -752,6 +754,7 @@ fn binds_frames_of_dispatches() {
         ] {
             let made = pipeline(host, read);
             let _ = crate::draw::binder::take_parts();
+            let _ = crate::draw::run::take_fresh_parts();
             tell(
                 &format!("{name}, {}", ways.told()),
                 &bind_frames(host, &scene, (&made, ways)),
@@ -769,6 +772,7 @@ fn binds_frames_of_dispatches() {
             let made = pipeline(host, read);
             let told = format!("{name} on {THREADS} threads, {}", ways.told());
             let _ = crate::draw::binder::take_parts();
+            let _ = crate::draw::run::take_fresh_parts();
             tell(
                 &told,
                 &bind_crowded(host, &scene, (&made, ways)),

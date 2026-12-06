@@ -862,6 +862,18 @@ fn staging_slot(
 /// the record it is made from now, so a thread that waited there while
 /// another made the same record leaves the slot as that one made it.
 pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, for_draw: bool) {
+    rebuild_slot_with(host, pc, heap, (slot, for_draw), None);
+}
+
+/// [`rebuild_slot`] with the pick backlog's change held in `batch` when
+/// there is one, to be applied with a table's others.
+pub fn rebuild_slot_with(
+    host: &Host,
+    pc: &PcHeap,
+    heap: &DescriptorHeap,
+    (slot, for_draw): (u32, bool),
+    batch: Option<&mut crate::draw::backlog::Batch<'_>>,
+) {
     let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) else {
         return;
     };
@@ -890,7 +902,8 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         })
         .flatten();
     let view = unsafe { view_at(handle) };
-    let stale = crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw);
+    let stale =
+        crate::draw::heap_pass::slot_made_with(heap, (slot, view.as_ref(), for_draw), batch);
     let slot_now = make_slot_in(host, pc, heap, (slot, slot), for_draw, old.as_ref());
     let made = slot_now == Slot::Made;
     let interim = levels::take_interim();
@@ -2525,7 +2538,9 @@ mod tests {
     /// On the card: a buffer's and a texture's views kept per record are
     /// the views made from their records, byte for byte, the kept one
     /// given at the second asking with what it shows; a record let go, or
-    /// a view of a texture's copy that gives way, is made again.
+    /// a view of a texture's copy that gives way, is made again. The keys
+    /// are of a generation no record of the suite reaches, so the records
+    /// other tests let go meanwhile take none of them.
     #[test]
     fn kept_views_are_the_views_made() {
         let _turn = crate::tests::host::CARD
@@ -2579,7 +2594,8 @@ mod tests {
                 description: None,
             },
         ];
-        for (key, view) in (0x5101_u64..).zip(views) {
+        let first = (0x7E57_u64 << 32) | 0x5101;
+        for (key, view) in (first..).zip(views) {
             let direct = make_view(host, staging, &view, true);
             assert!(direct.is_some(), "{view:?} is not made");
             let expected = bytes(staging);
