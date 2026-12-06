@@ -8,11 +8,19 @@
 //! entries kept for good. `RAVANA_VIEW_INLINE=0` makes every view an
 //! entry but a view of a token's texture, which is always named whole, as
 //! a token is no address and an entry for each would be kept for good.
+//! Records are decoded with no lock unless `RAVANA_VIEW_TABLE_UNLOCKED=0`,
+//! from the entries and patterns kept again for it, `unlocked`; with
+//! `RAVANA_VIEW_TABLE_CHECK=1` every such read is read under the lock too
+//! and a difference counted and said.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ravana_core::switches::{Flag, Rule};
+
+mod unlocked;
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::record::{self, LOW_30, MOST_PATTERNS, Named};
 use super::view::{TitleView, normalized, placed_address, with_address};
@@ -21,6 +29,36 @@ use crate::resource::tokens;
 /// Whether constant and placed views are named whole in their records:
 /// `RAVANA_VIEW_INLINE`, on unless 0.
 static VIEW_INLINE: Flag = Flag::new("RAVANA_VIEW_INLINE", Rule::OnUnlessZero);
+
+/// Whether records are decoded with no lock: `RAVANA_VIEW_TABLE_UNLOCKED`,
+/// on unless 0.
+static UNLOCKED: Flag = Flag::new("RAVANA_VIEW_TABLE_UNLOCKED", Rule::OnUnlessZero);
+
+/// Whether every record decoded with no lock is decoded under it too and
+/// compared: `RAVANA_VIEW_TABLE_CHECK`, only with 1.
+static CHECK: Flag = Flag::new("RAVANA_VIEW_TABLE_CHECK", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the tests decode records under the lock on their thread.
+    pub(crate) static LOCKED_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether records are decoded with no lock: `RAVANA_VIEW_TABLE_UNLOCKED`
+/// unless 0, and unless the tests say otherwise.
+fn unlocked_on() -> bool {
+    #[cfg(test)]
+    if LOCKED_TESTED.get() {
+        return false;
+    }
+    UNLOCKED.on()
+}
+
+/// Records decoded with no lock that the lock found to differ.
+static DIFFERED: AtomicU64 = AtomicU64::new(0);
+
+/// The most differences said.
+const MOST_SAID: u64 = 16;
 
 /// A placed view without its address: whether it is unordered, the
 /// resource's words and the view's words with 10 and 11 zero.
@@ -103,6 +141,7 @@ impl ViewTable {
             });
             (index, 1)
         };
+        unlocked::write_entry(index, generation, &view);
         for resource in resources {
             self.by_resource.entry(resource).or_default().push(index);
         }
@@ -121,6 +160,7 @@ impl ViewTable {
             .filter(|&number| number < MOST_PATTERNS)?;
         self.patterns.push(pattern);
         self.numbers.insert(pattern, number);
+        unlocked::write_pattern(number, pattern);
         Some(number)
     }
 }
@@ -228,8 +268,56 @@ fn pattern_number(pattern: Pattern) -> Option<u32> {
 }
 
 /// The view the record words `(i, g)` name: `None` for an entry at an
-/// old generation, an unknown pattern, or nothing.
+/// old generation, an unknown pattern, or nothing; read with no lock
+/// unless `RAVANA_VIEW_TABLE_UNLOCKED=0`, and under it too, compared, with
+/// `RAVANA_VIEW_TABLE_CHECK=1`.
 pub fn decode(i: u32, g: u32) -> Option<TitleView> {
+    if !unlocked_on() {
+        return decode_locked(i, g);
+    }
+    let read = match record::named(i, g) {
+        Named::Entry { index, generation } => match unlocked::read_entry(index, generation) {
+            unlocked::Read::View(view) => Some(view),
+            unlocked::Read::Gone => None,
+            unlocked::Read::Locked => return decode_locked(i, g),
+        },
+        Named::Placed { address, pattern } => {
+            let Some((unordered, resource, view)) = unlocked::read_pattern(pattern) else {
+                return decode_locked(i, g);
+            };
+            Some(TitleView::Placed {
+                unordered,
+                resource,
+                view: with_address(view, address),
+            })
+        }
+        Named::Token { bits, pattern } => {
+            let Some((unordered, resource, view)) = unlocked::read_pattern(pattern) else {
+                return decode_locked(i, g);
+            };
+            Some(TitleView::Placed {
+                unordered,
+                resource,
+                view: with_address(view, tokens::from_record(bits)),
+            })
+        }
+        Named::Constant { .. } | Named::Nothing => return decode_locked(i, g),
+    };
+    if CHECK.on() {
+        let locked = decode_locked(i, g);
+        if locked != read {
+            let differed = DIFFERED.fetch_add(1, Ordering::Relaxed) + 1;
+            if differed <= MOST_SAID {
+                tracing::warn!(target: "d3d12", i, g, differed, unlocked = ?read, locked = ?locked, "a record decoded with no lock differs from the view table's");
+            }
+            return locked;
+        }
+    }
+    read
+}
+
+/// The view the record words `(i, g)` name, read under the table's lock.
+fn decode_locked(i: u32, g: u32) -> Option<TitleView> {
     match record::named(i, g) {
         Named::Entry { index, generation } => shared()
             .entries
@@ -282,7 +370,9 @@ pub fn released(resource: usize) {
         }
         table.reverse.remove(&view);
         if let Some(entry) = table.entries.get_mut(at(index)) {
+            super::kept::forget(u64::from(entry.generation) << 32 | u64::from(index));
             entry.generation = next_generation(entry.generation);
+            unlocked::write_entry(index, entry.generation, &entry.view);
         }
         table.free.push(index);
     }

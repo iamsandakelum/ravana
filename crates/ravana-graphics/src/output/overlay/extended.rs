@@ -43,6 +43,10 @@ pub(super) const PART_NAMES: [(&str, &str, Colour); PARTS + 1] = [
     ("LEAD-INS", "LEAD-INS", EMBER),
     ("REMAKES", "SLOT REMAKES", [0xC8, 0x5A, 0x1E]),
     ("FLIGHTS", "FLIGHT WAITS", MAROON),
+    ("CLEARING", "CLEARING THE WAY", [0x8C, 0xB4, 0x9A]),
+    ("PLANS", "PLANS OF WRITES", [0x9A, 0x82, 0xC8]),
+    ("AHEAD", "SENT AHEAD", [0x6E, 0xA8, 0xB8]),
+    ("QUEUEING", "QUEUEING", [0xD8, 0xB0, 0x6A]),
     ("OTHER", "OTHER", DIM),
 ];
 
@@ -257,7 +261,7 @@ pub(super) fn panel(figures: &Figures) -> Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMNS, Figures, Line, PART_NAMES, Second, panel};
+    use super::{COLUMNS, Figures, Line, PART_NAMES, PARTS, Second, panel};
     use crate::output::overlay::panel::{
         DIM, EMBER, GOLD, LABEL, Line as Row, MAROON, Panel, SAND, Span, VALUE,
     };
@@ -288,7 +292,7 @@ mod tests {
         parts[1] = 12.0;
         parts[11] = 9.0;
         parts[2] = 6.0;
-        parts[12] = 3.0;
+        parts[PARTS] = 3.0;
         parts[4] = 0.01;
         Second {
             frame: 40.0,

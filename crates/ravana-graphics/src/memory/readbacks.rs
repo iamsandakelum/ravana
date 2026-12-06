@@ -270,6 +270,7 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
         over.len()
     };
     ANY.store(true, Ordering::Release);
+    super::table::answers_moved();
     tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
     tally(Counted::Made, 1);
     tally(Counted::MadeBytes, u64::try_from(length).unwrap_or(0));
@@ -296,6 +297,7 @@ pub fn let_go_over(start: usize, length: usize) {
         }
     }
     drop(map);
+    super::table::answers_moved();
     tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
 }
 
@@ -309,6 +311,7 @@ fn take_out(memory: usize) -> bool {
         return false;
     };
     object.alive.store(false, Ordering::Release);
+    super::table::answers_moved();
     true
 }
 

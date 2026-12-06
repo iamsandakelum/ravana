@@ -24,7 +24,7 @@ use super::{
     Bind, Fresh, Heaps, Inputs, Recorder, Table, bind_stage, ordered_tables, prepare_draw, table_of,
 };
 use crate::draw::buffers::{Copies, Held};
-use crate::draw::plan::{Entry, SlotPlan};
+use crate::draw::plan::{Entry, SlotPlan, TablePlan};
 use crate::draw::words::{BoundHeap, HostWords};
 use crate::list::state::{DrawState, Root};
 use crate::memory::address::{Ready, ReadyInputs, Use};
@@ -104,8 +104,8 @@ struct Asked {
 }
 
 impl Heaps for Slots {
-    fn pc_heaps(&mut self, _title: [usize; 2]) -> Vec<ID3D12DescriptorHeap> {
-        Vec::new()
+    fn pc_heaps(&mut self, _title: [usize; 2]) -> Option<[&'static ID3D12DescriptorHeap; 2]> {
+        None
     }
 
     fn bound(&self, _title: usize) -> Option<BoundHeap> {
@@ -241,7 +241,7 @@ impl HostWords for Zero {
 struct Kept(Vec<(bool, Bind)>, Vec<u64>, Option<u64>);
 
 impl Recorder for Kept {
-    fn heaps(&mut self, _heaps: &[ID3D12DescriptorHeap]) {}
+    fn heaps(&mut self, _heaps: [&ID3D12DescriptorHeap; 2]) {}
 
     fn root_signature(&mut self, _compute: bool, _root: &ID3D12RootSignature) {}
 
@@ -308,6 +308,7 @@ fn stage_storing(
     };
     StageBinding {
         shader: intern("pixel", &[0xB1; 32]),
+        plan: TablePlan::of(&resources, &program.views),
         translation: Arc::new(Translation {
             program,
             stores,

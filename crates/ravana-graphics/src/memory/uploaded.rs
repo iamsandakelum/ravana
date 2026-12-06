@@ -251,6 +251,7 @@ impl Object {
         {
             return;
         }
+        super::table::answers_moved();
         count(LEFT + why as usize - 1, 1);
         if let Some(copy) = self.copy() {
             LEFT_COPIES
@@ -550,6 +551,7 @@ fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Obje
         over.len()
     };
     ANY.store(true, Ordering::Release);
+    super::table::answers_moved();
     tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
     super::taken::let_go_over(start, length);
     super::readbacks::let_go_over(start, length);
@@ -584,6 +586,7 @@ fn let_go_over(start: usize, length: usize) {
         map.remove(gone);
     }
     drop(map);
+    super::table::answers_moved();
     tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
 }
 
@@ -769,6 +772,7 @@ pub fn released(memory: usize) {
     if map.get(&memory).is_some_and(|object| !object.borrowed) {
         map.remove(&memory);
         drop(map);
+        super::table::answers_moved();
         tally(Counted::Released, 1);
     }
 }
@@ -786,6 +790,7 @@ pub fn buffer_released(buffer: Buffer) {
     {
         map.remove(&buffer.memory);
         drop(map);
+        super::table::answers_moved();
         tally(Counted::Released, 1);
     }
 }
