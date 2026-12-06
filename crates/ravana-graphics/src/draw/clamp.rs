@@ -38,7 +38,7 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -76,6 +76,34 @@ static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
 /// the record as made, as `RAVANA_CLAMP_MADE` says.
 pub fn made_for(kind: u32) -> bool {
     made_by(MADE.get(), kind)
+}
+
+/// Whether an indirect dispatch whose program takes the folded dispatch's
+/// word runs by the dispatch's own signature on a card that runs wide
+/// dispatches, its word 0 as the bind leaves it: one of one record with no
+/// count then runs from the record as made, as other dispatches do, and
+/// others are clamped unfolded. Such a card folds nothing it runs, so the
+/// clamps' pass took every such dispatch for nothing, some 260 a frame and
+/// 3.3 ms of the card's in the prison: `RAVANA_UNFOLDED_INDIRECT`, only
+/// when set to 1. D3D12 documents 65,535 groups along an axis and nothing
+/// checks an indirect record against it, so this stands only on a card
+/// [`widest`] finds running wider; any other keeps the fold.
+static UNFOLDED: Flag = Flag::new("RAVANA_UNFOLDED_INDIRECT", Rule::OnlyIfOne);
+
+/// Whether the tests run indirect dispatches unfolded whatever the switch
+/// says.
+#[cfg(test)]
+pub(crate) static UNFOLDED_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether indirect dispatches of programs that take the folded dispatch's
+/// word run unfolded on `host`: with `RAVANA_UNFOLDED_INDIRECT=1`, or a
+/// test having it, on a card whose widest dispatch passes 65,535 groups.
+pub fn unfolded(host: &Host) -> bool {
+    #[cfg(test)]
+    let on = UNFOLDED_TESTED.load(Ordering::Relaxed) || UNFOLDED.on();
+    #[cfg(not(test))]
+    let on = UNFOLDED.on();
+    on && run_widest(host) > fold::ROW
 }
 
 /// Whether the text `switch` of `RAVANA_CLAMP_MADE`, `None` when unset,

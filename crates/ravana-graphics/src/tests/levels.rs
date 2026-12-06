@@ -545,6 +545,58 @@ fn shown_textures_come_small_when_full() {
     drop(title);
 }
 
+/// On the card, with the pool's blocks kept under the card's line and
+/// full: a draw's copy the blocks cannot take, neither a free piece nor
+/// another block, is made from the levels that fit 256 KiB, apart from the
+/// blocks, and shown by its slot; once the blocks may take it, the sweep's
+/// growing makes the slot again with a copy of every level cut from them.
+#[test]
+fn budget_copies_come_small_when_blocks_cannot_grow() {
+    use crate::resource::levels::{MOST_GROWN, grow_coarse, small_base};
+    use crate::resource::pool::{BUDGET_TESTED, FULL_TESTED, pooled};
+    use crate::resource::room::{has_room, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(2048, 2048, 12, 28, 9, 0);
+    let (title, out) = placed(&description);
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, out, &raw const from_first, state.handle(0).unwrap()) };
+    read((0, 0), (0, 0), false);
+    assert!(has_room());
+    BUDGET_TESTED.store(true, Ordering::Relaxed);
+    FULL_TESTED.store(true, Ordering::Relaxed);
+    rebuild_slot(host, &card, heap, 0, true);
+    FULL_TESTED.store(false, Ordering::Relaxed);
+    let (small, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(small.base(), small_base(&description, 0));
+    assert!(small.base() >= 3);
+    assert!(!pooled(small.texture()));
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &small)), [0]);
+    assert!(grow_coarse(host, MOST_GROWN) >= 1);
+    BUDGET_TESTED.store(false, Ordering::Relaxed);
+    let (grown, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(grown.base(), 0);
+    assert!(pooled(grown.texture()));
+    drop((small, grown, card));
+    release(out);
+    release(views);
+    drop(title);
+}
+
 /// On the card, spec 07 3.5 as the spec keeps what the card wrote: a copy
 /// holding the levels from the third that the card wrote is not grown for
 /// a view from the first level, as the copy made in its place would be

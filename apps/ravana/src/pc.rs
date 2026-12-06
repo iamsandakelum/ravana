@@ -48,6 +48,14 @@ impl Pc {
     pub(crate) fn card_gigabytes(&self) -> Option<u64> {
         ravana_core::choices::card_gigabytes(self.card_memory)
     }
+
+    /// Whether the card is an NVIDIA RTX card, which DLSS needs: its name
+    /// says RTX, as no other maker's does.
+    pub(crate) fn rtx(&self) -> bool {
+        self.card
+            .as_deref()
+            .is_some_and(|card| card.to_ascii_uppercase().contains("RTX"))
+    }
 }
 
 #[cfg(test)]
@@ -77,6 +85,23 @@ mod tests {
             Some(8)
         );
         assert_eq!(pc(0).card_gigabytes(), None);
+    }
+
+    /// An NVIDIA RTX card is told by its name, in any case; other cards,
+    /// and a PC whose card is not known, are not RTX cards.
+    #[test]
+    fn rtx_cards_by_name() {
+        assert!(pc(8).rtx());
+        let named = |name: &str| Pc {
+            card: Some(String::from(name)),
+            ..Pc::default()
+        };
+        assert!(named("NVIDIA RTX A2000").rtx());
+        assert!(named("quadro rtx 4000").rtx());
+        assert!(!named("NVIDIA GeForce GTX 1660 SUPER").rtx());
+        assert!(!named("AMD Radeon RX 7900 XTX").rtx());
+        assert!(!named("Intel(R) Arc(TM) A770 Graphics").rtx());
+        assert!(!Pc::default().rtx());
     }
 
     /// This PC is looked up without a device, and what it finds has a
