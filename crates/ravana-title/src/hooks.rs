@@ -5,6 +5,7 @@
 
 use crate::identity;
 
+mod camera;
 mod combined;
 mod constants;
 mod game_settings;
@@ -24,6 +25,10 @@ mod unbuilt;
 mod video;
 mod waits;
 
+pub use camera::{
+    HELD_AT as CAMERA_HELD_AT, LOOKING as CAMERA_LOOKING, LookInput, STRENGTH as CAMERA_STRENGTH,
+    TURN as CAMERA_TURN, ZOOM as CAMERA_ZOOM,
+};
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
 pub use game_settings::{
@@ -212,6 +217,8 @@ pub struct Hooks {
     pub passes: Passes,
     /// The movie slots' update and the timelines' clock.
     pub movie_cards: MovieCards,
+    /// The look input both player cameras fill their turn from.
+    pub look_input: LookInput,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -320,6 +327,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     video_planes: video::VIDEO_PLANES_1_0_2_1,
     passes: passes::PASSES_1_0_2_1,
     movie_cards: movies::MOVIE_CARDS_1_0_2_1,
+    look_input: camera::LOOK_INPUT_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to

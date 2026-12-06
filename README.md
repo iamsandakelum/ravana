@@ -801,7 +801,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_PROMPTS` | `keyboard`, `controller` | `[controls] prompts` | Pins whose buttons the prompts show, whatever the setting says |
 | `RAVANA_NO_CAPTURE` | `1` | off | Never keeps the pointer in the game's window |
 | `RAVANA_KEEP_ACCESSIBILITY` | `1` | off | Leaves the Sticky Keys shortcut on while the game runs |
-| `RAVANA_INPUT_TRACE` | `1`, `2` | off | `1` logs each change of situation with the signals behind it, each pad the keys make and how long the game took to read it, changes of device and the screens shown; `2` also the game's own input values for menus and the pointer. Keys are never logged by name |
+| `RAVANA_INPUT_TRACE` | `1`, `2` | off | `1` logs each change of situation with the signals behind it, each pad the keys make and how long the game took to read it, changes of device and the screens shown, and while the mouse turns the camera itself a line a second of the frames it turned, its counts and the degrees turned; `2` also the game's own input values for menus and the pointer. Keys are never logged by name |
+| `RAVANA_MOUSE_CAMERA` | `1` | off | The mouse turns the game's camera itself, one to one, on the supported build: each frame the game's look input fills a camera's turn from the stick, Ravana adds the mouse's motion since the last frame, as `[controls.mouse]` scales it and slowed by the camera's zoom as the stick is, with no top speed and nothing lost at a low frame rate. While the mouse moves, and in a vehicle as `recentre` says, the camera counts the player as looking around and holds off swinging back. On the wheels, in menus and on the map the mouse does what it did, and while no camera has asked for a turn for two seconds, as in a cutscene, it pushes the right stick. Off until a run proves it; meanwhile the mouse pushes the right stick |
 | `RAVANA_PRESS` | presses such as `A@12,key:Enter@46,mouse:Left@52+0.5` | none | Presses at set seconds after the game opens its input, for runs nobody sits at: pad buttons, sticks (`LS-Up`, `RS-Down`) and triggers (`LT`, `RT`), keys (`key:`), mouse buttons (`mouse:`), the wheel (`wheel:Down*3`) and motion (`move:+300,0`). After `+` comes a hold in seconds |
 
 **Logs**
@@ -1250,7 +1251,7 @@ included.
 | | Works today | Still to come |
 |---|---|---|
 | Menus and the first screens | Keys (<kbd>Enter</kbd> accepts, <kbd>Esc</kbd> goes back, the arrows move), a left click to accept, a right click to go back, the wheel to scroll | A pointer that hovers over items: the game's menus read none, so the full map's own pointer comes first |
-| Playing | | Trying every key below in play, once the story runs at a playable frame rate: each is already placed on the game's own pad layout and tested against it. The mouse turning the camera one-to-one (until then it turns it through the right stick) |
+| Playing | | Trying every key below in play, once the story runs at a playable frame rate: each is already placed on the game's own pad layout and tested against it. The mouse turning the camera one to one, built and on with `RAVANA_MOUSE_CAMERA=1` until a run proves it (until then it turns it through the right stick) |
 | Prompts | Every hint drawn as *your* key in the game's own icon style while you use the keyboard and mouse, and the game's controller buttons while you use a controller, switching on screen the moment you pick up the other: the letter or word on the cap, the signs a keyboard prints (↵ Enter, ⇧ Shift, ⟵ Backspace, ↹ Tab, ⇪ Caps Lock, the arrows), the mouse with its button or wheel filled. Checked in menus and the first screens | Checking the prompts in play, once the story runs at a playable frame rate |
 | Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F4</kbd> menu; one in the game's own settings menu is being looked into |
 
@@ -1311,6 +1312,15 @@ than the game's full stick turns it. `sensitivity` sets how far a speed
 pushes the stick (all the way at 600 counts a second at the default 4),
 `aiming` and `vehicles` multiply it while you aim and in any seat of a
 vehicle, and `invert_y` swaps up and down.
+
+With `RAVANA_MOUSE_CAMERA=1` the mouse turns the camera itself instead, one to
+one, at any speed and any frame rate: a count turns `sensitivity` times 0.022
+degrees (a whole turn in 4091 counts at the default 4), times `aiming` while
+you aim and `vehicles` in a vehicle, and the game's zoom slows it while you
+aim through a sight or scope unless `zoom_slows` is off. In a vehicle the
+camera swings back behind it once the mouse has been still for
+`recentre_after` seconds with `recentre = "after_idle"`, never while you drive
+with `"never"`, and as soon as the game would with `"always"`.
 
 Ravana also turns off the shortcut that opens the Sticky Keys dialog when you
 press <kbd>Shift</kbd> five times. It changes this only for your current
@@ -1381,6 +1391,9 @@ sensitivity = 4.0         # how fast the mouse turns the camera
 aiming = 1.0              # times the sensitivity while aiming
 vehicles = 1.0            # times the sensitivity in vehicles
 invert_y = false          # true: moving the mouse up looks down
+zoom_slows = true         # the game's zoom slows the mouse as it slows the stick
+recentre = "after_idle"   # when a vehicle's camera swings back: after_idle, never or always
+recentre_after = 1.5      # seconds the mouse is still before it does
 wheel_cursor = 1.0        # how fast it moves the pointer on the weapon and radio wheels
 
 [controls.on_foot]

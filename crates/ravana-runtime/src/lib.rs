@@ -15,6 +15,7 @@
 mod allocator;
 mod bind;
 mod book;
+mod camera;
 mod changes;
 mod combined;
 mod constants;
@@ -362,8 +363,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 
 /// Puts Ravana's hooks into the title's executable mapped at `base`, for
 /// the build it is: input, prompts, the pager, streamed levels, heaps,
-/// combined passes, rays, settings, render phases, structures and the
-/// pager's releases.
+/// combined passes, rays, settings, render phases, structures, the
+/// pager's releases and the mouse's camera.
 ///
 /// # Errors
 ///
@@ -389,6 +390,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     video::install(base, BUILD.get());
     records::install(base, BUILD.get());
     title_pace::install(base, BUILD.get());
+    camera::install(base, BUILD.get());
     Ok(())
 }
 
