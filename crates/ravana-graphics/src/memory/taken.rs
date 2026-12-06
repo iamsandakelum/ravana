@@ -94,7 +94,7 @@ pub enum Reader {
 }
 
 /// How many [`Reader`] there are.
-const READERS: usize = 3;
+pub(crate) const READERS: usize = 3;
 
 /// A buffer taken as the card's.
 #[derive(Debug)]

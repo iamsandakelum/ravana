@@ -46,6 +46,22 @@ const KEPT: [Count; 12] = [
     Count::KeptDifferent,
 ];
 
+/// The counts the loaded textures' line tells, in its order.
+const LOADED: [Count; 12] = [
+    Count::HandedLoaded,
+    Count::LoadedRefused,
+    Count::LoadedReleased,
+    Count::NamedByNothing,
+    Count::LoadedBytes,
+    Count::LoadedObjects,
+    Count::ImagesStaged,
+    Count::ImagesRead,
+    Count::ImagesWaitedMs,
+    Count::PagesDiscarded,
+    Count::PagesReset,
+    Count::PagesOutside,
+];
+
 /// Each count as the last line took it.
 static LAST: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -71,6 +87,7 @@ pub fn speak(_frames: u64, _long: bool) {
     if layer().keeps() {
         tell_kept();
     }
+    tell_loaded();
 }
 
 /// Says, once a meter second in which the run's layer counted anything,
@@ -190,5 +207,50 @@ fn tell_kept() {
         reserve_mib = figures.reserve() >> 20,
         free_mib = figures.free >> 20,
         "kept textures in the last second"
+    );
+}
+
+/// Says, once a meter second in which the layer counted anything of loaded
+/// textures, the loaded tokens handed out, the textures left on title
+/// memory, the tokens gone and those named by nothing when made, the
+/// megabytes detiled at placements, the objects made at tokens, the level
+/// images taken from upload memory and read back from the card with the
+/// milliseconds waited for them, and the megabytes of title pages given up
+/// by discarding and by resetting, and of those outside the arena kept, in
+/// that second.
+fn tell_loaded() {
+    let second = LOADED.map(moved);
+    if second.iter().all(|&value| value == 0) {
+        return;
+    }
+    let [
+        handed,
+        refused,
+        released,
+        named_by_nothing,
+        detiled_bytes,
+        objects,
+        images_staged,
+        images_read,
+        waited_ms,
+        discarded,
+        reset,
+        outside,
+    ] = second;
+    tracing::info!(
+        target: "d3d12",
+        handed,
+        refused,
+        released,
+        named_by_nothing,
+        detiled_mb = format_args!("{:.1}", megabytes(detiled_bytes)),
+        objects,
+        images_staged,
+        images_read,
+        waited_ms,
+        discarded_mb = format_args!("{:.1}", megabytes(discarded)),
+        reset_mb = format_args!("{:.1}", megabytes(reset)),
+        outside_mb = format_args!("{:.1}", megabytes(outside)),
+        "loaded textures in the last second"
     );
 }

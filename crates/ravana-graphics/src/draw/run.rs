@@ -36,6 +36,7 @@ use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Re
 use super::buffers::{Copies, Held};
 use super::clamp::Records;
 use super::clamped::Closed;
+use super::constants;
 use super::dispatch::{counts_threads, groups, mesh_groups};
 use super::drops::{self, Why};
 use super::fill_light;
@@ -256,7 +257,9 @@ impl CardHeaps<'_> {
 
     /// Makes the view of title slot `title_slot` of `heap` into slot
     /// `pc_slot` of `pc`, a scratch slot of a table made afresh: a constant
-    /// view over a copy of its bytes on 256 filled into the list's scratch
+    /// view where its copy holds it when that is on 256 bytes with room for
+    /// the view and constants are bound in place, `super::constants`,
+    /// else over a copy of its bytes on 256 filled into the list's scratch
     /// at submission, as the PC wants constant buffers there where the
     /// console has 16, and a null one when there is no scratch; any other
     /// as the PC heap makes it, a texture's over its copy at once, as the
@@ -277,13 +280,21 @@ impl CardHeaps<'_> {
         };
         let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
         let slot = pc.cpu(pc_slot).ptr;
-        let description = self
-            .list
-            .fill_for_slot(self.host, (address, u64::from(bytes)), (slot, bytes))
-            .map(|gpu| D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                BufferLocation: gpu,
-                SizeInBytes: bytes,
-            });
+        let place = constants::place(self.locate(address), u64::from(bytes), constants::aligned());
+        constants::counted(place);
+        let gpu = match place {
+            constants::Place::InCopy(_) => self
+                .list
+                .find(self.host, address, u64::from(bytes))
+                .map(|(gpu, _)| gpu),
+            _ => self
+                .list
+                .fill_for_slot(self.host, (address, u64::from(bytes)), (slot, bytes)),
+        };
+        let description = gpu.map(|gpu| D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: bytes,
+        });
         let described = description
             .as_ref()
             .map(|description| &raw const *description);
@@ -483,6 +494,7 @@ impl Heaps for CardHeaps<'_> {
             self.list.tables.insert(key, first);
             (first, true)
         };
+        constants::table(made);
         self.list.tables.took(table.plan.slot, first, table.count);
         for number in (0..table.count).filter(|&number| table.reads(number)) {
             let slot = first_title + number;
@@ -519,6 +531,10 @@ impl Heaps for CardHeaps<'_> {
 
     fn zeros(&mut self) -> Option<u64> {
         stand_ins::zeros(self.host)
+    }
+
+    fn structure(&mut self, address: Option<u64>) -> Option<u64> {
+        crate::structures::bound(self.host, self.list, address)
     }
 }
 

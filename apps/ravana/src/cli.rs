@@ -32,9 +32,10 @@ const STYLES: Styles = Styles::styled()
     bin_name = "ravana",
     version,
     override_usage = "ravana [OPTIONS] [COMMAND]",
-    after_help = "With no command, ravana runs the game, as ravana run does; started on a \
-                  console of its own, as a double click starts it, it first shows its settings, \
-                  saves and logs, and Enter starts the game.",
+    after_help = "With no command, ravana opens the launch screen on a console a person is at, \
+                  its own as a double click starts it or a shell's window, and Enter there \
+                  starts the game; from a script, or with --plain, it runs the game at once, as \
+                  ravana run does.",
     styles = STYLES
 )]
 pub(crate) struct Cli {
@@ -269,13 +270,14 @@ fn clap_words(error: &clap::Error) -> String {
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum Command {
     /// starts the game with Ravana underneath, building first the pipelines
-    /// not yet built on this PC; ravana alone does the same.
+    /// this PC lacks; ravana alone opens the launch screen.
     ///
     /// starts the game with Ravana underneath, its live panel in this window
     /// and every line of its log in a file, after building the pipelines
     /// earlier play waited for that this PC has not built yet; ravana alone
-    /// does the same, and started by a double click it first shows the
-    /// settings and saves.
+    /// does the same from a script or with --plain, and at a console first
+    /// opens the launch screen, with Ravana's settings, the game's own, the
+    /// downloads, the saves and the logs.
     Run {
         /// starts the game at once, leaving the pipelines not yet built to be
         /// built while it plays.

@@ -848,6 +848,7 @@ impl HostList {
             return;
         }
         memory::taken::note_read(memory::taken::Reader::Refresh, address, length);
+        memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
         self.refreshing.insert(copy.serial(), self.steps.len());
         self.steps.push(Step::Refresh {
             copy: Arc::clone(copy),

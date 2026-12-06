@@ -1,0 +1,492 @@
+//! The lift: the console compiler's inlined walks of its own ray-tracing
+//! structures, in the programs listed here by key, turned into host ray
+//! queries on host structures. A trace program is D3D12 inline ray tracing
+//! compiled for the console: each query is a walk of the console's node
+//! format inlined into the program. In a listed program, with the lift on,
+//! each listed walk is replaced in the program form by query steps the
+//! lowering makes ray queries of; everything else is translated as before.
+//! A program not listed, the lift off, or a program whose code fails any
+//! check, translates with its walks.
+//!
+//! A walk, in the program's console code (byte offsets):
+//! - **E**, the block its loop is entered at from outside, and **X**, the
+//!   block it leaves to; **W**, the blocks reachable from E without passing
+//!   X, is the walk;
+//! - the node test in W it starts at (`image_bvh64_intersect_ray`, or in the
+//!   32-bit form `image_bvh_intersect_ray` on the top level with a second
+//!   one on the bottom level), whose operands name the ray's registers;
+//! - the scalar load of the structure view it starts from, and the loads
+//!   outside W of the structure's root pointer, which become the constant
+//!   1: a root the host query finds empty or not instead;
+//! - the query's flags, instance mask and least distance;
+//! - the registers the code after X reads of what W wrote, each with what
+//!   it holds;
+//! - the loads after X of fields of the committed hit's instance and
+//!   triangle through the node pointers the walk leaves;
+//! - where the walk runs title code for each non-opaque candidate (a body):
+//!   its first instruction C and the instruction J where the walk takes over
+//!   again, the register deciding a commit and the value that commits, the
+//!   candidate registers the body reads, and its loads of the candidate's
+//!   fields;
+//! - the other walk of a pair: two walks one block after both reads.
+//!
+//! Every one of these is checked against the code before anything is
+//! replaced, each check named in the reason a program keeps its walks. A
+//! walk without a body becomes one query at E; one with a body becomes a
+//! per-lane loop of query steps around the body, which stays as it is.
+
+mod checks;
+mod edit;
+mod lanes;
+mod live;
+mod memory;
+pub(crate) mod query;
+mod table;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+
+use crate::front::ir::{Program, Site};
+use crate::isa::effects::Register;
+use crate::prepare::Prepared;
+
+/// The ray flag that takes every triangle as opaque.
+const FORCE_OPAQUE: u32 = 0x1;
+
+/// The ray flag that takes every triangle as not opaque.
+const FORCE_NON_OPAQUE: u32 = 0x2;
+
+/// The ray flag that ends a query at its first hit.
+const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
+
+/// The ray flag that skips triangles facing away.
+const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
+
+/// The ray flag that skips triangles facing the ray.
+const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+
+pub use crate::emit::binding::{FIRST_STRUCTURE, STRUCTURE_VIEWS};
+
+/// The spare VGPRs a walk with a body takes, above every register the
+/// program names: the proceed flag, then the candidate's fields, then the
+/// committed hit's.
+pub(crate) const SPARES: u8 = 16;
+
+/// The registers of a query's node fields, in [`NodeField::slot`] order.
+pub(crate) const FIELD_REGISTERS: u8 = 5;
+
+/// Among a walk's spares, the proceed flag.
+pub(crate) const PROCEED: u8 = 0;
+
+/// Among a walk's spares, the first of the candidate's fields.
+pub(crate) const CANDIDATE_FIELDS: u8 = 1;
+
+/// Among a walk's spares, the first of the committed hit's fields.
+pub(crate) const COMMITTED_FIELDS: u8 = CANDIDATE_FIELDS + FIELD_REGISTERS;
+
+/// Whether a translation lifts the listed programs' walks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Lift {
+    /// Every program keeps its walks.
+    #[default]
+    Off,
+    /// The listed programs' walks become host ray queries.
+    On,
+}
+
+/// What a register holds: after X, of the committed hit; at a body's first
+/// instruction, of the candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Meaning {
+    /// The walk's committed node pointer, 0 entering the walk and a
+    /// triangle's pointer after a commit (never 0, its kind bit 2 clear):
+    /// the query gives 1 on a hit and 0 on a miss. A candidate's triangle
+    /// pointer: 1.
+    Hit,
+    /// The instance's pointer: as [`Meaning::Hit`].
+    Instance,
+    /// The walk's round count, or a candidate's instance winding bit: 0.
+    Zero,
+    /// The walk's extent, which each commit shortens to the committed
+    /// distance: that distance on a hit, else the register's value at E.
+    Distance,
+    /// A candidate's distance.
+    CandidateDistance,
+    /// D3D12's hit kind, 0xFE for a front face and 0xFF for a back face;
+    /// committed, the register's value at E on a miss.
+    HitKind,
+    /// The first weight, of vertex 1; committed, the value at E on a miss.
+    WeightI,
+    /// The second weight, of vertex 2; committed, the value at E on a miss.
+    WeightJ,
+}
+
+impl Meaning {
+    /// Whether the query reads the register's value at E, kept on a miss.
+    const fn reads_entry(self) -> bool {
+        matches!(
+            self,
+            Self::Distance | Self::HitKind | Self::WeightI | Self::WeightJ
+        )
+    }
+
+    /// Whether it is a node pointer, read only by the status test and
+    /// address arithmetic.
+    const fn pointer(self) -> bool {
+        matches!(self, Self::Hit | Self::Instance)
+    }
+}
+
+/// A field of a console node a listed load reads, and what the query gives
+/// for it: of the candidate inside a body, of the committed hit after X.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeField {
+    /// Instance +48: the instance id in bits 0 to 23; the mask above it has
+    /// no query getter, reads 0, and every use must clear it.
+    InstanceId,
+    /// Instance +52: the hit-group contribution in bits 0 to 23; the flags
+    /// above it likewise.
+    Contribution,
+    /// Instance +56 or +60: only a base for further listed loads; 0.
+    Base,
+    /// Instance +112: the instance's index.
+    InstanceIndex,
+    /// Triangle +48: the geometry index shifted left 8; bit 0, the
+    /// console's opaque flag, reads 0 and every use must clear it.
+    Geometry,
+    /// Triangle +52 or +56 by the pointer's kind: the primitive's index.
+    Primitive,
+}
+
+impl NodeField {
+    /// Its register among a query's field registers; none for a constant.
+    pub(crate) const fn slot(self) -> Option<u8> {
+        match self {
+            Self::InstanceId => Some(0),
+            Self::Contribution => Some(1),
+            Self::InstanceIndex => Some(2),
+            Self::Geometry => Some(3),
+            Self::Primitive => Some(4),
+            Self::Base => None,
+        }
+    }
+
+    /// The bits the query does not give, which no use of the load may keep.
+    const fn unknown(self) -> u32 {
+        match self {
+            Self::InstanceId | Self::Contribution => 0xFF00_0000,
+            Self::Geometry => 1,
+            Self::Base | Self::InstanceIndex | Self::Primitive => 0,
+        }
+    }
+}
+
+/// A body: the title code a walk runs for a non-opaque candidate, kept as
+/// it is inside a per-lane loop of query steps. Offsets are instructions'.
+#[derive(Debug)]
+pub(crate) struct Body {
+    /// The body's first instruction.
+    pub(crate) c: u32,
+    /// Where the walk takes over again: the select that copies the
+    /// candidate into the committed registers where the decision register
+    /// holds the commit value; it and the walk after it go, a commit of the
+    /// candidate in its place.
+    pub(crate) j: u32,
+    /// The decision register, a VGPR.
+    pub(crate) decision: u8,
+    /// The decision register's values that commit.
+    pub(crate) commit: Commit,
+    /// The candidate registers the body reads, with what each holds.
+    pub(crate) candidates: &'static [(u8, Meaning)],
+    /// The loads through the candidate's pointers inside the body.
+    pub(crate) loads: &'static [(u32, NodeField)],
+}
+
+/// Which values of a body's decision register commit the candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Commit {
+    /// This value.
+    When(u32),
+    /// Any value but this one.
+    Unless(u32),
+}
+
+/// The least distance a query takes hits at.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Minimum {
+    /// A constant.
+    Constant(f32),
+    /// A VGPR the walk does not write, which its triangle test at `test`,
+    /// in W, compares the distance with: its value at E.
+    Register {
+        /// The VGPR.
+        register: u8,
+        /// The triangle test.
+        test: u32,
+    },
+}
+
+/// One walk of a listed program.
+#[derive(Debug)]
+pub(crate) struct Walk {
+    /// E's offset.
+    pub(crate) entry: u32,
+    /// X's offset.
+    pub(crate) exit: u32,
+    /// The node test in W the walk starts at, the top level's in the
+    /// 32-bit form.
+    pub(crate) test: u32,
+    /// The 32-bit form's node test of the bottom level; none for the
+    /// 64-bit form, one test for both levels.
+    pub(crate) bottom: Option<u32>,
+    /// The ray as the node test names it: extent, origin x y z, direction
+    /// x y z, all VGPRs.
+    pub(crate) ray: [u8; 7],
+    /// The `s_load_dwordx4` of the structure view.
+    pub(crate) view: u32,
+    /// The loads of the structure's root pointer outside W.
+    pub(crate) roots: &'static [u32],
+    /// The query's ray flags.
+    pub(crate) flags: u32,
+    /// The query's instance mask.
+    pub(crate) mask: u32,
+    /// The query's least distance.
+    pub(crate) minimum: Minimum,
+    /// The registers the code after X reads of what W wrote.
+    pub(crate) outputs: &'static [(u8, Meaning)],
+    /// The loads of committed fields after X; for a pair, those after both
+    /// walks, listed with the first.
+    pub(crate) loads: &'static [(u32, NodeField)],
+    /// The body, if the walk runs title code for its candidates.
+    pub(crate) body: Option<Body>,
+    /// The other walk of a pair, by its place in the program's list: the
+    /// two write the same field registers, each in its own lanes.
+    pub(crate) pair: Option<usize>,
+}
+
+/// A listed program: its key and its walks.
+#[derive(Debug)]
+pub(crate) struct Listed {
+    /// The first eight bytes of its container's BLAKE3, big-endian.
+    pub(crate) key: u64,
+    /// Its walks.
+    pub(crate) walks: &'static [Walk],
+}
+
+impl Walk {
+    /// What `register` holds after X, if it is an output.
+    fn meaning(&self, register: Register) -> Option<Meaning> {
+        let vgpr = vgpr_of(register)?;
+        self.outputs
+            .iter()
+            .find(|&&(output, _)| output == vgpr)
+            .map(|&(_, meaning)| meaning)
+    }
+
+    /// Whether `register` is one of the outputs.
+    fn output(&self, register: Register) -> bool {
+        self.meaning(register).is_some()
+    }
+
+    /// Whether `register` is one of the body's candidate registers.
+    fn candidate(&self, register: Register) -> bool {
+        match (vgpr_of(register), &self.body) {
+            (Some(vgpr), Some(body)) => body.candidates.iter().any(|&(held, _)| held == vgpr),
+            _ => false,
+        }
+    }
+
+    /// The registers the query's trace reads besides EXEC: the ray and the
+    /// least distance's register.
+    fn ray_inputs(&self) -> Vec<Register> {
+        let mut registers: Vec<Register> = self.ray.iter().map(|&vgpr| vector(vgpr)).collect();
+        if let Minimum::Register { register, .. } = self.minimum {
+            registers.push(vector(register));
+        }
+        unique(registers)
+    }
+
+    /// The outputs whose value at E the query keeps on a miss.
+    fn entry_outputs(&self) -> Vec<Register> {
+        self.outputs
+            .iter()
+            .filter(|(_, meaning)| meaning.reads_entry())
+            .map(|&(output, _)| vector(output))
+            .collect()
+    }
+
+    /// Whether the committed distance is an output.
+    pub(crate) fn needs_distance(&self) -> bool {
+        self.outputs
+            .iter()
+            .any(|&(_, meaning)| meaning == Meaning::Distance)
+    }
+
+    /// The registers the query reads besides EXEC: the ray, the least
+    /// distance's register, and the outputs it keeps on a miss.
+    fn inputs(&self) -> Vec<Register> {
+        unique(
+            self.ray_inputs()
+                .into_iter()
+                .chain(self.entry_outputs())
+                .collect(),
+        )
+    }
+}
+
+/// VGPR `vgpr`.
+pub(crate) const fn vector(vgpr: u8) -> Register {
+    Register::vector(vgpr as u16)
+}
+
+/// The VGPR `register` is, if it is one.
+pub(crate) fn vgpr_of(register: Register) -> Option<u8> {
+    register
+        .is_vector()
+        .then(|| u8::try_from(register.0 - Register::vector(0).0).ok())
+        .flatten()
+}
+
+/// `registers` without repeats, in order.
+pub(crate) fn unique(registers: Vec<Register>) -> Vec<Register> {
+    let mut out: Vec<Register> = Vec::with_capacity(registers.len());
+    for register in registers {
+        if !out.contains(&register) {
+            out.push(register);
+        }
+    }
+    out
+}
+
+/// The key of the container `data`: the first eight bytes of its BLAKE3,
+/// big-endian, which the logs print as a program's short hash.
+pub fn key(data: &[u8]) -> u64 {
+    let hash = blake3::hash(data);
+    let mut first = [0; 8];
+    first.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_be_bytes(first)
+}
+
+/// Whether the program of key `key` is listed.
+pub fn listed(key: u64) -> bool {
+    table::TABLE.iter().any(|listed| listed.key == key)
+}
+
+/// The listed programs' keys, in table order.
+pub fn keys() -> impl Iterator<Item = u64> {
+    table::TABLE.iter().map(|listed| listed.key)
+}
+
+/// The walk of ordinal `ordinal`, counted through the table.
+pub(crate) fn walk(ordinal: u32) -> Option<&'static Walk> {
+    table::TABLE
+        .iter()
+        .flat_map(|listed| listed.walks.iter())
+        .nth(ordinal as usize)
+}
+
+/// The structure view of the walk of ordinal `ordinal`: the place of its
+/// view load among the distinct view loads of its program's walks, in
+/// table order, so walks tracing one view share its register.
+pub(crate) fn view_slot(ordinal: u32) -> Option<u32> {
+    let mut first = 0_usize;
+    let wanted = usize::try_from(ordinal).ok()?;
+    for listed in table::TABLE {
+        let count = listed.walks.len();
+        if wanted < first + count {
+            let views = program_views(listed.walks);
+            let walk = listed.walks.get(wanted - first)?;
+            return views
+                .iter()
+                .position(|&view| view == walk.view)
+                .and_then(|place| u32::try_from(place).ok());
+        }
+        first += count;
+    }
+    None
+}
+
+/// The distinct view loads of a program's walks, in table order.
+fn program_views(walks: &[Walk]) -> Vec<u32> {
+    let mut views: Vec<u32> = Vec::new();
+    for walk in walks {
+        if !views.contains(&walk.view) {
+            views.push(walk.view);
+        }
+    }
+    views
+}
+
+/// The ordinal of the first walk of the program of key `key`.
+fn first_ordinal(key: u64) -> u32 {
+    let walks: usize = table::TABLE
+        .iter()
+        .take_while(|listed| listed.key != key)
+        .map(|listed| listed.walks.len())
+        .sum();
+    u32::try_from(walks).unwrap_or(u32::MAX)
+}
+
+/// What the lift did to a translated program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lifted {
+    /// This many walks became queries.
+    Walks(u32),
+    /// It kept its walks, for this reason.
+    Kept(String),
+}
+
+/// Whether every per-lane resource loop the trace of `plain` proved is
+/// proven in `lifted`, the same program with its walks made queries: every
+/// instruction of `lifted` at the offset of a compare proven in `plain`
+/// must be proven there, as copies of a block share their offsets.
+pub(crate) fn loops_kept(plain: &Prepared, lifted: &Prepared) -> bool {
+    let offsets: BTreeSet<u32> = plain
+        .trace
+        .waterfall
+        .compares
+        .iter()
+        .map(|&site| plain.program.op(site).machine.offset)
+        .collect();
+    let proven: BTreeSet<Site> = lifted.trace.waterfall.compares.iter().copied().collect();
+    lifted
+        .program
+        .blocks
+        .iter()
+        .enumerate()
+        .all(|(block, held)| {
+            held.ops.iter().enumerate().all(|(op, inst)| {
+                !offsets.contains(&inst.machine.offset) || proven.contains(&Site { block, op })
+            })
+        })
+}
+
+/// What the lift made of a program.
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    /// The program is not listed.
+    Unlisted,
+    /// It keeps its walks, for this reason.
+    Kept(String),
+    /// Its walks are queries: the program form, and how many walks.
+    Lifted(Program, usize),
+}
+
+/// The program of key `key`, readied as `prepared`, with its
+/// listed walks made queries when every check passes.
+pub(crate) fn lifted(key: u64, prepared: &Prepared) -> Outcome {
+    let Some(listed) = table::TABLE.iter().find(|listed| listed.key == key) else {
+        return Outcome::Unlisted;
+    };
+    let plan = match checks::plan(listed, prepared) {
+        Ok(plan) => plan,
+        Err(why) => return Outcome::Kept(why),
+    };
+    let walks = plan.len();
+    match edit::apply(&plan, &prepared.program) {
+        Ok(program) => Outcome::Lifted(program, walks),
+        Err(why) => Outcome::Kept(format!("the edit: {why}")),
+    }
+}

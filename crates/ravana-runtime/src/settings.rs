@@ -11,7 +11,7 @@
 //! then the values put in beside the game's own.
 //!
 //! The game's settings also change while it runs (`RAVANA_LIVE_SETTINGS`,
-//! only with 1): [`change`] keeps the new value among Ravana's and queues
+//! on unless 0): [`change`] keeps the new value among Ravana's and queues
 //! it, and code put at the start of the manager's check, which the game
 //! asks every frame on the thread that runs the manager's update, hands
 //! what is queued to the manager's own set in a copy of its current block,
@@ -33,8 +33,8 @@ use ravana_title::hooks::{BLOCK_SIZE, Choice, GameSetting, LiveChanges, Settings
 static GAME_SETTINGS: Text = Text::new("RAVANA_GAME_SETTINGS");
 
 /// Whether the game's settings change while it runs:
-/// `RAVANA_LIVE_SETTINGS`, only with 1.
-static LIVE_SETTINGS: Flag = Flag::new("RAVANA_LIVE_SETTINGS", Rule::OnlyIfOne);
+/// `RAVANA_LIVE_SETTINGS`, on unless 0.
+static LIVE_SETTINGS: Flag = Flag::new("RAVANA_LIVE_SETTINGS", Rule::OnUnlessZero);
 
 /// Code that writes into a block the game is about to apply.
 pub(crate) type Writer = fn(&mut [u8]);
@@ -241,10 +241,6 @@ unsafe extern "system" fn apply(manager: usize, block: usize, flag: u32) -> u64 
 }
 
 /// Whether the game's settings take Ravana's changes while it runs.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the in-game menu calls it once it lands")
-)]
 pub(crate) fn live() -> bool {
     LIVE.get().is_some()
 }
@@ -255,10 +251,6 @@ pub(crate) fn live() -> bool {
 /// at once, or at the frame reset the game asks for; refused, with why,
 /// for a key or value the setting does not take, or where the game takes
 /// no change while it runs, when it waits for the next start.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the in-game menu calls it once it lands")
-)]
 pub(crate) fn change(key: &str, value: Option<&str>) -> Result<Takes, String> {
     let (Some(offered), true) = (OFFERED.get().copied(), live()) else {
         return Err(String::from(
@@ -282,10 +274,6 @@ pub(crate) fn change(key: &str, value: Option<&str>) -> Result<Takes, String> {
 /// names among its values, or none for the game's own value, and the bits
 /// the setting takes: the choice's, or the game's own as `own` holds them
 /// for each offered setting in order.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the in-game menu calls it once it lands")
-)]
 fn changed(
     offered: &[GameSetting],
     own: Option<&[u32]>,

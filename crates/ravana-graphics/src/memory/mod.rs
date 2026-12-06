@@ -24,6 +24,7 @@ pub mod heaps;
 pub mod mapped;
 pub mod meter;
 pub mod own;
+pub mod owned;
 pub mod pieces;
 pub mod readbacks;
 pub mod table;

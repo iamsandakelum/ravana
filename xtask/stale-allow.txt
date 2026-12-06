@@ -45,7 +45,6 @@ dead crates/ravana-input LCTRL
 dead crates/ravana-input LEFT_SHOULDER
 dead crates/ravana-input LEFT_STICK
 dead crates/ravana-input LSHIFT
-dead crates/ravana-input MENU
 dead crates/ravana-input PAUSE
 dead crates/ravana-input RALT
 dead crates/ravana-input RIGHT
@@ -54,7 +53,6 @@ dead crates/ravana-input RIGHT_STICK
 dead crates/ravana-input RSHIFT
 dead crates/ravana-input SPACE
 dead crates/ravana-input STACKS
-dead crates/ravana-input TAB
 dead crates/ravana-input VIEW
 dead crates/ravana-input WHEEL_DOWN
 dead crates/ravana-input WHEEL_LEFT
@@ -98,7 +96,6 @@ dead crates/ravana-prompts round_rect
 dead crates/ravana-prompts turning
 dead crates/ravana-prompts twips
 dead crates/ravana-sys STUB_BYTES
-dead crates/ravana-sys call_stub
 dead crates/ravana-sys has_panel
 dead crates/ravana-sys leave_interrupts
 dead crates/ravana-sys map_read_only
@@ -106,4 +103,3 @@ dead crates/ravana-sys pagefiles
 dead crates/ravana-sys read_string
 dead crates/ravana-sys read_strings
 dead crates/ravana-sys rel32
-dead crates/ravana-sys stub

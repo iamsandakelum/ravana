@@ -50,6 +50,9 @@ static NOWHERE_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether a call dropped for want of descriptor heaps was said.
 static NO_HEAPS_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether a call dropped for a host structure it cannot have was said.
+static UNSTRUCTURED_SAID: AtomicBool = AtomicBool::new(false);
+
 /// Ravana's own root view slots.
 const OWN_SLOTS: [u32; 4] = [
     STRIDES_SLOT,
@@ -222,6 +225,10 @@ pub trait Heaps: Copies {
     /// The card address of 64 KiB of zeros, for a root view that names no
     /// memory; none without.
     fn zeros(&mut self) -> Option<u64>;
+    /// The card address of the host top level built at title `address`,
+    /// which the list keeps alive, or of the empty top level where none
+    /// was; none where host structures are not on.
+    fn structure(&mut self, address: Option<u64>) -> Option<u64>;
 }
 
 /// What a bind binds from.
@@ -422,6 +429,45 @@ fn bind_own(
         Bind::View {
             parameter: view.parameter,
             kind,
+            gpu,
+        },
+    );
+    true
+}
+
+/// Binds the host top level the structure view at root SRV `view` of
+/// `stage` traces: the one built at the title address of the view its
+/// translation names, the descriptor at its dword of the table its root
+/// parameter holds, read through `host`, or the empty one where none was.
+/// False, said once, where host structures are not on, as the program's
+/// queries would trace whatever the parameter held.
+fn bind_structure(
+    stage: &StageBinding,
+    view: &RootView,
+    inputs: &Inputs<'_>,
+    (heaps, host, recorder): (&mut dyn Heaps, &dyn HostWords, &mut dyn Recorder),
+) -> bool {
+    let address = stage
+        .translation
+        .program
+        .structures
+        .iter()
+        .find(|traced| traced.register == view.slot)
+        .and_then(|traced| match root(inputs.roots, traced.slot) {
+            Root::Table(handle) => host.view_address(*handle, traced.dword),
+            _ => None,
+        });
+    let Some(gpu) = heaps.structure(address) else {
+        if !UNSTRUCTURED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "a call of a program whose ray queries trace host structures, with none on, is dropped");
+        }
+        return false;
+    };
+    recorder.bind(
+        inputs.compute,
+        Bind::View {
+            parameter: view.parameter,
+            kind: ViewKind::Srv,
             gpu,
         },
     );
@@ -652,8 +698,9 @@ fn tables(
 
 /// Binds the stage `stage` from `inputs`, the bound heaps being `bound`:
 /// its tables, title memory by address when it reads it, its user data,
-/// then its root views; false when a table or a root view's table has no
-/// free slot or Ravana's own slots cannot be bound.
+/// its root views, then the host top levels its ray queries trace; false
+/// when a table or a root view's table has no free slot or Ravana's own
+/// slots or a top level cannot be bound.
 pub fn bind_stage(
     stage: &StageBinding,
     inputs: &Inputs<'_>,
@@ -723,7 +770,11 @@ pub fn bind_stage(
             return false;
         }
     }
-    true
+    stage
+        .roots
+        .structures
+        .iter()
+        .all(|view| bind_structure(stage, view, inputs, (&mut *heaps, host, &mut *recorder)))
 }
 
 #[cfg(test)]

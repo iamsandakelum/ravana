@@ -571,6 +571,7 @@ fn prepare_lists(
                     .is_some_and(|list| list.filled_on_card(*into))
                 {
                     memory::taken::note_read(memory::taken::Reader::Fill, *from, *length);
+                    memory::owned::note_read(memory::taken::Reader::Fill, *from, *length);
                     crate::draw::scratch::fill(*from, *into, *length);
                 }
                 Part::Fills
