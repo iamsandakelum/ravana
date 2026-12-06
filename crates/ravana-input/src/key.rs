@@ -72,6 +72,16 @@ impl Key {
             .flatten()
     }
 
+    /// The scan code of a keyboard key and whether it is sent with the
+    /// `E0` prefix; none for Pause, a mouse button or the wheel.
+    #[must_use]
+    pub(crate) const fn scan_code(self) -> Option<(u8, bool)> {
+        if self.0 >= 0x100 {
+            return None;
+        }
+        Some(((self.0 & 0x7F) as u8, self.0 & 0x80 != 0))
+    }
+
     /// Whether it is a direction of the wheel, which has no held state.
     #[must_use]
     pub const fn is_wheel(self) -> bool {

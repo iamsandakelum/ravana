@@ -1,0 +1,606 @@
+//! Ravana's settings menu as the input sees it. While the menu is open the
+//! keys, the mouse and the pads go to it and the game gets none of them:
+//! the arrows, Page Up and Down, Home and End, Enter, Esc, Tab and
+//! Backspace move through it, a held key repeating as Windows repeats it;
+//! letters and figures, read through the keyboard layout of the game's
+//! window, search it; the pointer, the primary button and the wheel point,
+//! click and scroll. On a pad the D-pad and the left stick move, repeating
+//! while held, A takes a row, B and Menu go back and the shoulders turn
+//! the pages. The left and right sticks pressed together open and close
+//! it, as F4 does. Buttons and triggers held as it closes stay from the
+//! game until let go. What the menu is told goes to the listener the
+//! runtime sets; with none the menu is never open. All of it runs on the
+//! input's own thread.
+
+use std::sync::OnceLock;
+
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyboardLayout, HKL, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetCursorPos, GetWindowThreadProcessId,
+};
+
+use crate::context::Micros;
+use crate::key::{self, Key, Stroke};
+use crate::pad::{self, Pad};
+
+/// How long a pad's direction is held before it repeats, in
+/// microseconds.
+const FIRST_REPEAT: Micros = 350_000;
+
+/// How often it repeats after that, in microseconds.
+const REPEAT: Micros = 90_000;
+
+/// How far a stick is pushed to count as a direction, of 1.
+const PUSHED: f32 = 0.5;
+
+/// How far a trigger is pulled to count as held, of 1.
+const PULLED: f32 = 0.1;
+
+/// What the menu is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    /// One row up.
+    Up,
+    /// One row down.
+    Down,
+    /// The row's value one step back.
+    Left,
+    /// The row's value one step on.
+    Right,
+    /// A page of rows up.
+    PageUp,
+    /// A page of rows down.
+    PageDown,
+    /// The first row.
+    Home,
+    /// The last row.
+    End,
+    /// The row taken: its value one step on.
+    Accept,
+    /// The search left, or the menu closed.
+    Back,
+    /// The next page.
+    NextPage,
+    /// The page before.
+    PreviousPage,
+    /// The search's last letter taken off.
+    Erase,
+    /// A letter, figure or space typed into the search.
+    Letter(char),
+    /// The pointer moved to a place in the window: its left and top in
+    /// 65,536ths of the window's width and height.
+    Point(u16, u16),
+    /// The primary button went down at a place in the window, as
+    /// [`Press::Point`] gives it.
+    Click(u16, u16),
+    /// The wheel turned notches, away from the player positive.
+    Wheel(i8),
+}
+
+/// The keys that move through the menu and what each tells it.
+const MOVES: [(Key, Press); 12] = [
+    (key::ESC, Press::Back),
+    (key::ENTER, Press::Accept),
+    (Key::scan(0x1C, true), Press::Accept),
+    (Key::scan(0x0E, false), Press::Erase),
+    (Key::scan(0x48, true), Press::Up),
+    (Key::scan(0x50, true), Press::Down),
+    (Key::scan(0x4B, true), Press::Left),
+    (Key::scan(0x4D, true), Press::Right),
+    (Key::scan(0x49, true), Press::PageUp),
+    (Key::scan(0x51, true), Press::PageDown),
+    (Key::scan(0x47, true), Press::Home),
+    (Key::scan(0x4F, true), Press::End),
+];
+
+/// The keys held while a letter is not typed: Ctrl and Alt.
+const NOT_TYPING: [Key; 4] = [key::LCTRL, Key::scan(0x1D, true), key::LALT, key::RALT];
+
+/// The pad's buttons that tell the menu something, and what.
+const BUTTONS: [(u32, Press); 5] = [
+    (pad::A, Press::Accept),
+    (pad::B, Press::Back),
+    (pad::MENU, Press::Back),
+    (pad::LEFT_SHOULDER, Press::PreviousPage),
+    (pad::RIGHT_SHOULDER, Press::NextPage),
+];
+
+/// The D-pad's directions and what each tells the menu.
+const DIRECTIONS: [(u32, Press); 4] = [
+    (pad::UP, Press::Up),
+    (pad::DOWN, Press::Down),
+    (pad::LEFT, Press::Left),
+    (pad::RIGHT, Press::Right),
+];
+
+/// Both sticks pressed, which opens and closes the menu.
+const BOTH_STICKS: u32 = pad::LEFT_STICK | pad::RIGHT_STICK;
+
+/// The menu: whether it is open, and where its presses go, each with
+/// whether a pad made it.
+#[derive(Debug, Clone, Copy)]
+pub struct Listener {
+    /// Whether the menu is open.
+    pub open: fn() -> bool,
+    /// Takes a press, and whether a pad made it.
+    pub press: fn(Press, bool),
+}
+
+/// The menu, once set.
+static LISTENER: OnceLock<Listener> = OnceLock::new();
+
+/// Sends the menu's presses to `listener`, which says whether it is open;
+/// only the first listener counts.
+pub fn on_menu(listener: Listener) {
+    let _ = LISTENER.set(listener);
+}
+
+/// Whether the menu is open; never without a listener.
+pub(crate) fn open() -> bool {
+    LISTENER.get().is_some_and(|listener| (listener.open)())
+}
+
+/// Tells the menu `press`, made by a pad when `by_pad`.
+fn send(press: Press, by_pad: bool) {
+    if let Some(listener) = LISTENER.get() {
+        (listener.press)(press, by_pad);
+    }
+}
+
+/// What `key` going down tells the menu, Shift held or not, `letter` the
+/// letter, figure or space it types; none for a key the menu does not
+/// take.
+#[must_use]
+pub(crate) fn key_press(key: Key, shifted: bool, letter: Option<char>) -> Option<Press> {
+    if key == key::TAB {
+        return Some(if shifted {
+            Press::PreviousPage
+        } else {
+            Press::NextPage
+        });
+    }
+    MOVES
+        .iter()
+        .find(|(moving, _)| *moving == key)
+        .map(|&(_, press)| press)
+        .or_else(|| letter.map(Press::Letter))
+}
+
+/// The letter or figure virtual key `code` stands for, small; none for
+/// another.
+fn letter_of(code: u32) -> Option<char> {
+    let c = char::from_u32(code)?;
+    (c.is_ascii_uppercase() || c.is_ascii_digit()).then(|| c.to_ascii_lowercase())
+}
+
+/// The direction `pad` holds: the D-pad's, else the left stick's further
+/// axis pushed past [`PUSHED`].
+fn direction(pad: &Pad) -> Option<Press> {
+    if let Some(&(_, press)) = DIRECTIONS.iter().find(|(bit, _)| pad.buttons & bit != 0) {
+        return Some(press);
+    }
+    let (x, y) = (pad.left_x, pad.left_y);
+    if x.abs().max(y.abs()) < PUSHED {
+        None
+    } else if y.abs() >= x.abs() {
+        Some(if y > 0.0 { Press::Up } else { Press::Down })
+    } else {
+        Some(if x > 0.0 { Press::Right } else { Press::Left })
+    }
+}
+
+/// `at` of `of` pixels in 65,536ths; none off the range.
+fn fraction(at: i32, of: i32) -> Option<u16> {
+    (of > 0 && (0..of).contains(&at))
+        .then(|| u16::try_from(i64::from(at) * 65_536 / i64::from(of)).unwrap_or(u16::MAX))
+}
+
+/// `window`, an address, as a handle.
+fn handle(window: usize) -> HWND {
+    HWND(std::ptr::with_exposed_provenance_mut(window))
+}
+
+/// Where the pointer is over the client area of `window`, an address, in
+/// 65,536ths of its width and height; none off it or when Windows does
+/// not say.
+fn pointer(window: usize) -> Option<(u16, u16)> {
+    let hwnd = handle(window);
+    let mut point = POINT::default();
+    let mut area = RECT::default();
+    unsafe { GetCursorPos(&raw mut point) }.ok()?;
+    if !unsafe { ScreenToClient(hwnd, &raw mut point) }.as_bool() {
+        return None;
+    }
+    unsafe { GetClientRect(hwnd, &raw mut area) }.ok()?;
+    Some((
+        fraction(point.x, area.right)?,
+        fraction(point.y, area.bottom)?,
+    ))
+}
+
+/// The keyboard layout of the thread of `window`, an address.
+fn layout_of(window: usize) -> HKL {
+    let thread = unsafe { GetWindowThreadProcessId(handle(window), None) };
+    unsafe { GetKeyboardLayout(thread) }
+}
+
+/// What the input's thread keeps for the menu from one read to the next.
+#[derive(Debug, Default)]
+pub(crate) struct Feed {
+    /// The pads' buttons at the last read.
+    buttons: u32,
+    /// The direction the pads hold, and when it repeats next.
+    held: Option<(Press, Micros)>,
+    /// Whether the menu was open at the last read.
+    was_open: bool,
+    /// The pointer's place as last told.
+    pointer: Option<(u16, u16)>,
+    /// The buttons held as the menu closed, kept from the game until let
+    /// go, and whether each trigger was.
+    kept: (u32, bool, bool),
+    /// The keyboard layout letters are read through, read as the menu
+    /// opens.
+    layout: Option<HKL>,
+}
+
+impl Feed {
+    /// Whether the pads' `pad` presses both sticks together where the last
+    /// read did not: the menu opens or closes.
+    pub(crate) const fn toggles(&self, pad: &Pad) -> bool {
+        pad.buttons & BOTH_STICKS == BOTH_STICKS && self.buttons & BOTH_STICKS != BOTH_STICKS
+    }
+
+    /// Takes the pads' `pad` at `now`: while the menu is `open`, the
+    /// buttons pressed since the last read and the direction held,
+    /// repeating, go to the menu.
+    pub(crate) fn pad(&mut self, pad: &Pad, open: bool, now: Micros) {
+        let pressed = pad.buttons & !self.buttons;
+        self.buttons = pad.buttons;
+        if !open || pad.buttons & BOTH_STICKS == BOTH_STICKS {
+            self.held = None;
+            return;
+        }
+        for &(bit, press) in &BUTTONS {
+            if pressed & bit != 0 {
+                send(press, true);
+            }
+        }
+        match (direction(pad), self.held) {
+            (None, _) => self.held = None,
+            (Some(press), Some((held, next))) if press == held => {
+                if now >= next {
+                    send(press, true);
+                    self.held = Some((press, now + REPEAT));
+                }
+            }
+            (Some(press), _) => {
+                send(press, true);
+                self.held = Some((press, now + FIRST_REPEAT));
+            }
+        }
+    }
+
+    /// The pads' `pad` as the game gets it: nothing while the menu is
+    /// `open`, and after it closes the buttons and triggers held as it
+    /// closed kept back until let go.
+    pub(crate) fn pass(&mut self, pad: Pad, open: bool) -> Pad {
+        if open {
+            self.was_open = true;
+            return Pad::default();
+        }
+        if std::mem::take(&mut self.was_open) {
+            self.kept = (
+                pad.buttons,
+                pad.left_trigger > PULLED,
+                pad.right_trigger > PULLED,
+            );
+            self.layout = None;
+            self.pointer = None;
+        }
+        self.kept.0 &= pad.buttons;
+        self.kept.1 &= pad.left_trigger > PULLED;
+        self.kept.2 &= pad.right_trigger > PULLED;
+        Pad {
+            buttons: pad.buttons & !self.kept.0,
+            left_trigger: if self.kept.1 { 0.0 } else { pad.left_trigger },
+            right_trigger: if self.kept.2 { 0.0 } else { pad.right_trigger },
+            ..pad
+        }
+    }
+
+    /// Tells the menu what the keys of `strokes` did, a held key's repeats
+    /// counted, with Shift, Ctrl and Alt as `held` has them, the letters
+    /// read through the keyboard layout of `window`, an address.
+    pub(crate) fn keys(&mut self, strokes: &[Stroke], held: &[bool], window: usize) {
+        let down = |key: Key| held.get(key.index()).copied().unwrap_or(false);
+        let shifted = down(key::LSHIFT) || down(key::RSHIFT);
+        let typing = !NOT_TYPING.iter().any(|&key| down(key));
+        for stroke in strokes {
+            let Stroke::Down(key) = *stroke else {
+                continue;
+            };
+            let letter = if typing {
+                self.letter(key, window)
+            } else {
+                None
+            };
+            if let Some(press) = key_press(key, shifted, letter) {
+                send(press, false);
+            }
+        }
+    }
+
+    /// The letter or figure the keyboard layout of `window`, an address,
+    /// types with `key`, small, or the space bar's space; none for another
+    /// key.
+    fn letter(&mut self, key: Key, window: usize) -> Option<char> {
+        if key == key::SPACE {
+            return Some(' ');
+        }
+        let (code, extended) = key.scan_code()?;
+        if extended {
+            return None;
+        }
+        let layout = *self.layout.get_or_insert_with(|| layout_of(window));
+        letter_of(unsafe { MapVirtualKeyExW(u32::from(code), MAPVK_VSC_TO_VK_EX, Some(layout)) })
+    }
+
+    /// Tells the menu where the pointer is over `window`, an address, when
+    /// it moved, and while it is `over` the window each press of the
+    /// primary button among `strokes` and each notch among `notches`.
+    pub(crate) fn mouse(&mut self, strokes: &[Stroke], notches: &[Key], window: usize, over: bool) {
+        let place = pointer(window);
+        if let Some((x, y)) = place
+            && self.pointer != place
+        {
+            self.pointer = place;
+            send(Press::Point(x, y), false);
+        }
+        if !over {
+            return;
+        }
+        if let Some((x, y)) = place {
+            for stroke in strokes {
+                if *stroke == Stroke::Down(Key::mouse(1)) {
+                    send(Press::Click(x, y), false);
+                }
+            }
+        }
+        for notch in notches {
+            let turn = match *notch {
+                Key::WHEEL_UP => 1,
+                Key::WHEEL_DOWN => -1,
+                _ => continue,
+            };
+            send(Press::Wheel(turn), false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::{Feed, Listener, Press, direction, fraction, key_press, letter_of, on_menu, open};
+    use crate::key::{self, Key, Stroke};
+    use crate::pad::{self, Pad};
+
+    /// What the test's menu was told.
+    static TOLD: Mutex<Vec<(Press, bool)>> = Mutex::new(Vec::new());
+
+    /// The test's menu, always open.
+    const fn always_open() -> bool {
+        true
+    }
+
+    /// Notes what the test's menu is told.
+    fn note(press: Press, by_pad: bool) {
+        TOLD.lock().unwrap().push((press, by_pad));
+    }
+
+    /// What the test's menu was told since the last look.
+    fn told() -> Vec<(Press, bool)> {
+        std::mem::take(&mut *TOLD.lock().unwrap())
+    }
+
+    /// An open menu is told of keys going down and their repeats, Tab
+    /// with Shift held as the page before, a letter typed unless Ctrl is
+    /// held, the wheel's notches, a pad's new buttons, and a pad's
+    /// direction at once, again after a while held and then more often.
+    #[test]
+    fn tells_the_menu() {
+        on_menu(Listener {
+            open: always_open,
+            press: note,
+        });
+        assert!(open());
+        let mut feed = Feed::default();
+        let mut held = vec![false; key::KEYS];
+        let strokes = [
+            Stroke::Down(key::ESC),
+            Stroke::Up(key::ESC),
+            Stroke::Down(Key::scan(0x50, true)),
+            Stroke::Down(Key::scan(0x50, true)),
+        ];
+        feed.keys(&strokes, &held, 0);
+        assert_eq!(
+            told(),
+            [
+                (Press::Back, false),
+                (Press::Down, false),
+                (Press::Down, false)
+            ]
+        );
+        held[key::LSHIFT.index()] = true;
+        feed.keys(&[Stroke::Down(key::TAB)], &held, 0);
+        feed.keys(&[Stroke::Down(key::SPACE)], &held, 0);
+        assert_eq!(
+            told(),
+            [(Press::PreviousPage, false), (Press::Letter(' '), false)]
+        );
+        feed.keys(&[Stroke::Down(Key::scan(0x1E, false))], &held, 0);
+        let typed = told();
+        assert!(
+            matches!(typed.as_slice(), [(Press::Letter(c), false)] if c.is_ascii_lowercase()),
+            "{typed:?}"
+        );
+        held[key::LCTRL.index()] = true;
+        feed.keys(&[Stroke::Down(Key::scan(0x1E, false))], &held, 0);
+        assert_eq!(told(), Vec::<(Press, bool)>::new());
+        feed.mouse(&[], &[Key::WHEEL_UP, Key::WHEEL_DOWN], 0, true);
+        feed.mouse(&[], &[Key::WHEEL_UP], 0, false);
+        assert_eq!(
+            told(),
+            [(Press::Wheel(1), false), (Press::Wheel(-1), false)]
+        );
+        let a = Pad {
+            buttons: pad::A,
+            ..Pad::default()
+        };
+        feed.pad(&a, true, 0);
+        feed.pad(&a, true, 10_000);
+        assert_eq!(told(), [(Press::Accept, true)]);
+        let down = Pad {
+            buttons: pad::DOWN,
+            ..Pad::default()
+        };
+        for now in [20_000, 300_000, 370_000, 400_000, 460_000, 549_000, 551_000] {
+            feed.pad(&down, true, now);
+        }
+        assert_eq!(told(), [(Press::Down, true); 4]);
+        feed.pad(&down, false, 600_000);
+        assert_eq!(told(), Vec::<(Press, bool)>::new());
+    }
+
+    /// The arrows, Page Up and Down, Home and End, Enter of either kind,
+    /// Esc and Backspace move through the menu; Tab turns the page, back
+    /// with Shift; a letter types; other keys tell nothing.
+    #[test]
+    fn keys_move_through_the_menu() {
+        assert_eq!(
+            key_press(Key::scan(0x48, true), false, None),
+            Some(Press::Up)
+        );
+        assert_eq!(
+            key_press(Key::scan(0x51, true), false, None),
+            Some(Press::PageDown)
+        );
+        assert_eq!(key_press(key::ENTER, false, None), Some(Press::Accept));
+        assert_eq!(
+            key_press(Key::scan(0x1C, true), false, None),
+            Some(Press::Accept)
+        );
+        assert_eq!(key_press(key::ESC, false, None), Some(Press::Back));
+        assert_eq!(
+            key_press(Key::scan(0x0E, false), false, None),
+            Some(Press::Erase)
+        );
+        assert_eq!(key_press(key::TAB, false, None), Some(Press::NextPage));
+        assert_eq!(key_press(key::TAB, true, None), Some(Press::PreviousPage));
+        assert_eq!(
+            key_press(Key::scan(0x1E, false), false, Some('a')),
+            Some(Press::Letter('a'))
+        );
+        assert_eq!(key_press(Key::scan(0x48, false), false, None), None);
+        assert_eq!(key_press(key::F9, false, None), None);
+    }
+
+    /// Letters and figures type small; other keys type nothing.
+    #[test]
+    fn letters_type_small() {
+        assert_eq!(letter_of(0x41), Some('a'));
+        assert_eq!(letter_of(0x5A), Some('z'));
+        assert_eq!(letter_of(0x37), Some('7'));
+        assert_eq!(letter_of(0x0D), None);
+        assert_eq!(letter_of(0xBD), None);
+    }
+
+    /// A pad's direction is the D-pad's, else the left stick's further
+    /// axis pushed past half way.
+    #[test]
+    fn pads_point_directions() {
+        let mut pad = Pad::default();
+        assert_eq!(direction(&pad), None);
+        pad.left_y = 0.8;
+        assert_eq!(direction(&pad), Some(Press::Up));
+        pad.left_x = -0.9;
+        assert_eq!(direction(&pad), Some(Press::Left));
+        pad.left_x = 0.3;
+        pad.left_y = -0.4;
+        assert_eq!(direction(&pad), None);
+        pad.buttons = pad::RIGHT;
+        assert_eq!(direction(&pad), Some(Press::Right));
+    }
+
+    /// Both sticks pressed together toggle the menu once, not while held.
+    #[test]
+    fn both_sticks_toggle_once() {
+        let mut feed = Feed::default();
+        let both = Pad {
+            buttons: pad::LEFT_STICK | pad::RIGHT_STICK,
+            ..Pad::default()
+        };
+        let one = Pad {
+            buttons: pad::LEFT_STICK,
+            ..Pad::default()
+        };
+        assert!(!feed.toggles(&one));
+        feed.pad(&one, false, 0);
+        assert!(feed.toggles(&both));
+        feed.pad(&both, false, 1);
+        assert!(!feed.toggles(&both));
+        feed.pad(&Pad::default(), false, 2);
+        assert!(feed.toggles(&both));
+    }
+
+    /// While the menu is open the game gets a pad at rest; after it closes
+    /// the buttons and triggers held then stay back until let go, the rest
+    /// passing at once.
+    #[test]
+    fn keeps_held_buttons_after_closing() {
+        let mut feed = Feed::default();
+        let held = Pad {
+            buttons: pad::B | pad::A,
+            right_trigger: 0.9,
+            left_x: 0.5,
+            ..Pad::default()
+        };
+        assert_eq!(feed.pass(held, true), Pad::default());
+        let closed = feed.pass(held, false);
+        assert_eq!(closed.buttons, 0);
+        assert!(closed.right_trigger.abs() < f32::EPSILON);
+        assert!((closed.left_x - 0.5).abs() < f32::EPSILON);
+        let a_only = Pad {
+            buttons: pad::A | pad::X,
+            right_trigger: 0.9,
+            ..Pad::default()
+        };
+        assert_eq!(feed.pass(a_only, false).buttons, pad::X);
+        let none = feed.pass(Pad::default(), false);
+        assert_eq!(none.buttons, 0);
+        let again = Pad {
+            buttons: pad::B,
+            right_trigger: 0.7,
+            ..Pad::default()
+        };
+        let passed = feed.pass(again, false);
+        assert_eq!(passed.buttons, pad::B);
+        assert!((passed.right_trigger - 0.7).abs() < f32::EPSILON);
+    }
+
+    /// A place in the window is told in 65,536ths of its size; off it,
+    /// none.
+    #[test]
+    fn places_in_fractions() {
+        assert_eq!(fraction(0, 2560), Some(0));
+        assert_eq!(fraction(1280, 2560), Some(32_768));
+        assert_eq!(fraction(2559, 2560), Some(65_510));
+        assert_eq!(fraction(2560, 2560), None);
+        assert_eq!(fraction(-1, 2560), None);
+        assert_eq!(fraction(5, 0), None);
+    }
+}

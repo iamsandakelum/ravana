@@ -269,6 +269,47 @@ fn panel_key(number: u8) {
     pressed(key);
 }
 
+/// Gives Ravana's panels and menu their keys and the input's presses, and
+/// the panels the size the settings file sets.
+fn wire_panels() {
+    ravana_input::on_panel_key(panel_key);
+    if let Some(size) = std::env::var_os("RAVANA_CONFIG")
+        .and_then(|file| ravana_core::overlay::size_in(Path::new(&file)))
+    {
+        ravana_graphics::output::overlay::set_size(size);
+    }
+    ravana_input::on_menu(ravana_input::menu::Listener {
+        open: ravana_graphics::output::overlay::menu_open,
+        press: menu_press,
+    });
+}
+
+/// Hands the settings menu a press the input made, by a pad when `by_pad`.
+fn menu_press(press: ravana_input::menu::Press, by_pad: bool) {
+    use ravana_graphics::output::overlay::menu::Press as Menu;
+    use ravana_input::menu::Press as Input;
+    let press = match press {
+        Input::Up => Menu::Up,
+        Input::Down => Menu::Down,
+        Input::Left => Menu::Left,
+        Input::Right => Menu::Right,
+        Input::PageUp => Menu::PageUp,
+        Input::PageDown => Menu::PageDown,
+        Input::Home => Menu::Home,
+        Input::End => Menu::End,
+        Input::Accept => Menu::Accept,
+        Input::Back => Menu::Back,
+        Input::NextPage => Menu::NextPage,
+        Input::PreviousPage => Menu::PreviousPage,
+        Input::Erase => Menu::Erase,
+        Input::Letter(letter) => Menu::Letter(letter),
+        Input::Point(x, y) => Menu::Point(x, y),
+        Input::Click(x, y) => Menu::Click(x, y),
+        Input::Wheel(turn) => Menu::Wheel(turn),
+    };
+    ravana_graphics::output::overlay::menu_press(press, by_pad);
+}
+
 /// The folder the prepared executable was started from, where the
 /// launcher prepares the title's libraries too.
 ///
@@ -347,12 +388,7 @@ fn bootstrap() -> Result<u32, String> {
     lifecycle::on_end(ravana_graphics::pipeline::build_queue::save_now);
     window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
-    ravana_input::on_panel_key(panel_key);
-    if let Some(size) = std::env::var_os("RAVANA_CONFIG")
-        .and_then(|file| ravana_core::overlay::size_in(Path::new(&file)))
-    {
-        ravana_graphics::output::overlay::set_size(size);
-    }
+    wire_panels();
     ravana_input::on_press(left_start_screen);
     ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
     ravana_graphics::output::meter::set_figures(figures);
