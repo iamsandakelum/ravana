@@ -19,9 +19,10 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::nameless::Why;
 use super::slabs::{Need, beyond, fitting, give_range, let_go, scratch_size, take_range};
 use super::{
-    ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, COMPACTED, COUNTS, Inputs, Instances, Job,
-    Refusal, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES, at,
-    block_made, given_back, overlapping, record_copy, record_jobs, shape_of,
+    ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, BUILDS, COMPACTED, COPIED_FLOATS, COPIED_INDICES,
+    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Refusal, Triangles, UNCOMPACTED, UNPACKED_INDICES,
+    UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made, bounded_transform, given_back,
+    overlapping, record_copy, record_jobs, shape_of,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -126,6 +127,30 @@ fn scratch_kept_follows_the_need_and_the_line() {
     assert_eq!(need.kept(Some((5 * gib, 7 * gib))), 40 * mib);
     need.roll(start + Duration::from_secs(30), 0);
     assert_eq!(need.kept(None), 0);
+}
+
+/// A geometry's transform is given as it comes while every value is
+/// finite and within 1e10, 1e10 itself included, and as zeros once one is
+/// not.
+#[test]
+fn transforms_past_bounds_become_zeros() {
+    let bytes = |values: [f32; 12]| -> [u8; 48] {
+        let mut bytes = [0_u8; 48];
+        for (into, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            *into = value.to_le_bytes();
+        }
+        bytes
+    };
+    let mut values = [0.0_f32; 12];
+    values[0] = 1.0;
+    values[5] = 1.0;
+    values[10] = 1.0;
+    values[3] = -1.0e10;
+    assert_eq!(bounded_transform(bytes(values)), bytes(values));
+    for unbounded in [f32::NAN, f32::INFINITY, -f32::INFINITY, 2.0e10] {
+        values[7] = unbounded;
+        assert_eq!(bounded_transform(bytes(values)), [0; 48], "{unbounded}");
+    }
 }
 
 /// The host builds from 16 and 32-bit indices or none, and from the
@@ -268,10 +293,10 @@ fn sizes_on_the_card(host: &crate::host::Host, mut list: HostList, built: &[u64]
 /// On the card: a top level and the bottom level it names, asked in that
 /// order, are built bottom first, the top level holding the bottom level's
 /// range among those standing and an instance naming nothing counted by
-/// the card once the list ran; an update in place keeps
-/// the bottom level's range, a copy clones it into another, and the card
-/// gives each a size within its range. A structure refused takes out what
-/// stood at its address.
+/// the card once the list ran; an update in place keeps the bottom level's
+/// range, one asked of a structure of another shape is built whole, a copy
+/// clones it into another, and the card gives each a size within its range.
+/// A structure refused takes out what stood at its address.
 #[test]
 fn structures_are_built_on_the_card() {
     let _turn = crate::tests::host::CARD
@@ -312,6 +337,19 @@ fn structures_are_built_on_the_card() {
     record_jobs(host, &mut list, &[update], false);
     assert_eq!(at(bottom).unwrap().0, bottom_gpu);
     assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
+    let builds = COUNTS[BUILDS].load(Ordering::Relaxed);
+    let reshaped = job(
+        bottom,
+        ALLOW_UPDATE | UPDATE,
+        bottom,
+        Inputs::Bottom(vec![Triangles {
+            flags: 0,
+            ..triangles
+        }]),
+    );
+    record_jobs(host, &mut list, &[reshaped], false);
+    assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
+    assert_eq!(COUNTS[BUILDS].load(Ordering::Relaxed), builds + 1);
     record_copy(host, &mut list, (copied, bottom), false);
     let (copy_gpu, copy_top) = at(copied).unwrap();
     assert!(!copy_top && copy_gpu != bottom_gpu);
@@ -398,6 +436,64 @@ fn packed_geometries_are_built_on_the_card() {
         COUNTS[UNPACKED_POSITIONS].load(Ordering::Relaxed),
         positions + 1
     );
+    let sizes = sizes_on_the_card(host, list, &[destination]);
+    assert!(sizes[0] > 0, "{sizes:?}");
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: a bottom level whose 16-bit indices name a vertex past its
+/// count and whose float positions hold an infinity, a NaN and a coordinate
+/// past 1e10 is built from the copies the passes write: counted as passing
+/// its count, its indices and positions as copied, and the card gives it a
+/// size; the debug layer says nothing. Given the title's own, the card's
+/// builder would read past the vertices and meet positions it cannot bound.
+#[test]
+fn unsafe_geometries_are_built_safe_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [
+        0.0_f32,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        f32::INFINITY,
+        0.0,
+        0.0,
+        0.0,
+        f32::NAN,
+        0.0,
+        0.0,
+        0.0,
+        1.0e30,
+    ];
+    let indices = [0_u16, 1, 2, 3, 4, 5, 0, 1, 9, 0];
+    let triangles = Triangles {
+        indices: 9,
+        vertices: 6,
+        ..triangle(&vertices, &indices)
+    };
+    let destination = 0x7E00_0040_0000_u64;
+    let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
+    let mut list = HostList::fresh(host).unwrap();
+    let built = job(destination, 0, 0, Inputs::Bottom(vec![triangles]));
+    record_jobs(host, &mut list, &[built], false);
+    assert!(at(destination).is_some());
+    let now = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
+    assert_eq!(now[PAST], given[PAST] + 1);
+    assert_eq!(now[COPIED_INDICES], given[COPIED_INDICES] + 1);
+    assert_eq!(now[COPIED_FLOATS], given[COPIED_FLOATS] + 1);
     let sizes = sizes_on_the_card(host, list, &[destination]);
     assert!(sizes[0] > 0, "{sizes:?}");
     assert_eq!(crate::removal::layer_messages(host.device()), None);
