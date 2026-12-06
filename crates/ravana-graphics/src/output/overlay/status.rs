@@ -597,7 +597,7 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     panel.heading("HISTORY");
     strips(&mut panel, sources.history);
     panel.rank(0);
-    panel.note(ravana_core::panel::BRAND, SAND);
+    panel.foot();
     panel
 }
 
@@ -625,13 +625,14 @@ mod tests {
     }
 
     /// The text lines of `panel`, each its left and right joined by a
-    /// stroke.
+    /// stroke, the foot by its left alone.
     fn texts(panel: &Panel) -> Vec<String> {
         panel
             .lines
             .iter()
             .filter_map(|line| match line {
                 Line::Text { left, right } => Some(format!("{}|{}", joined(left), joined(right))),
+                Line::Foot { left, .. } => Some(format!("{}|", joined(left))),
                 Line::Heading(_) | Line::Strip { .. } | Line::Bar(_) | Line::Tabs(_) => None,
             })
             .collect()
@@ -657,6 +658,9 @@ mod tests {
             .flat_map(|line| match line {
                 Line::Text { left, right, .. } => {
                     left.iter().chain(right).map(|span| span.colour).collect()
+                }
+                Line::Foot { left, credit } => {
+                    left.iter().chain(credit).map(|span| span.colour).collect()
                 }
                 Line::Strip { colour, .. } => vec![*colour],
                 Line::Bar(parts) => parts.iter().map(|part| part.colour).collect(),
@@ -909,6 +913,7 @@ mod tests {
             .iter()
             .filter_map(|line| match line {
                 Line::Text { left, right } if right.is_empty() => Some(left[0].colour),
+                Line::Foot { left, .. } => Some(left[0].colour),
                 _ => None,
             })
             .collect();

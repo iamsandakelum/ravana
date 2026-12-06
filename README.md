@@ -1371,10 +1371,12 @@ game waits for the card, the draws a frame and any dropped; the game's memory,
 the card's memory against its budget and the shared GPU memory; the
 processors, the PC's free memory, the commit left and whether the pipelines
 are ready; the PC itself in lines of its own; and history strips of the frame
-rate, the processors and both memories. Every line's text is as large as a
-row's, titles and names included, and the rows' text is as large as text at
-the display's own scale in Windows: on a 16-inch 2560x1600 laptop at 150 to
-175 per cent a line is about 3.5 mm tall. `[overlay] size` in `ravana.toml`
+rate, the processors and both memories. At its foot, as at the foot of the
+extended figures and the menu, stand Ravana's name and version and, at the
+right where the line has room, MADE WITH ♥ IN SRI LANKA. Every line's text is
+as large as a row's, titles and names included, and the rows' text is as
+large as text at the display's own scale in Windows: on a 16-inch 2560x1600
+laptop at 150 to 175 per cent a line is about 3.5 mm tall. `[overlay] size` in `ravana.toml`
 makes it a little smaller or larger. When the panels would not fit the screen
 they shrink together to ten points; then a panel too tall folds into two
 columns where the width allows, the panels and the menu narrow to their lines,
@@ -1530,7 +1532,8 @@ takes hold: **LIVE** at once, **AT RESET** at the game's next frame reset,
 **NEXT START**, **FIXED** when a switch sets it, **NOT YET** when this build
 cannot honour it yet. The chosen row is marked `»`, its value in gold between
 arrows; under the rows stand what it does and its note, or what the last
-change did, and at the foot the keys. **Display**, **Graphics**, **Lighting**
+change did, then the keys, and at the foot Ravana's name with where it is
+made, as on the other panels. **Display**, **Graphics**, **Lighting**
 and **Performance** hold the settings the launch screen offers, read the same
 way for your PC; a change is saved to `ravana.toml` at once and takes hold at
 the next start; the dark areas' light says when it takes hold only with ray
