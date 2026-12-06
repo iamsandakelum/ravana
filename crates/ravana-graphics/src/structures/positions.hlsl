@@ -20,9 +20,6 @@
 //
 // move_quads: QUADS pieces of 16 bytes from SOURCE to TARGET of the pool,
 // for a copied structure's copy.
-//
-// place_words: QUADS pieces of 16 bytes from the start of t0 to TARGET,
-// for a top level's instance array.
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0)"
 
@@ -174,15 +171,5 @@ void move_quads(uint3 id : SV_DispatchThreadID)
     for (uint quad = id.x; quad < QUADS; quad += THREADS)
     {
         pool.Store4(TARGET + 16u * quad, pool.Load4(SOURCE + 16u * quad));
-    }
-}
-
-[RootSignature(SIGNATURE)]
-[numthreads(64, 1, 1)]
-void place_words(uint3 id : SV_DispatchThreadID)
-{
-    for (uint quad = id.x; quad < QUADS; quad += THREADS)
-    {
-        pool.Store4(TARGET + 16u * quad, vertices.Load4(16u * quad));
     }
 }

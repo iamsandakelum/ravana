@@ -1,0 +1,122 @@
+//! The pass making host instances: it compiles; the sample's places are
+//! read oldest first and only those not written over; and on the card an
+//! instance naming a bottom level the table holds is given its card
+//! address and its array entry the copy's place, its mask kept, one naming
+//! none is given no structure, a mask of 0 and no copy and is counted with
+//! its address in the sample, of the flags only the host's four stay, and
+//! the array holds the count and each instance's transform, the debug
+//! layer, when it is on, saying nothing.
+
+use std::sync::{Arc, PoisonError};
+
+use super::super::positions::NONE;
+use super::{Making, SOURCE, Standing, fresh_places, missed, record, sampled, table};
+use crate::list::host::HostList;
+use crate::memory::factory::{self, Kind, make};
+
+/// The pass compiles, with the compiler's words where it does not.
+#[test]
+fn pass_compiles() {
+    let made = ravana_d3d::compile_hlsl(SOURCE, "make_instances", "cs_5_1");
+    assert!(made.is_ok(), "{:?}", made.err());
+}
+
+/// The places written since a count of groups are read oldest first, and
+/// of more than the sample keeps only the last of them, the count
+/// wrapping as the card's does.
+#[test]
+fn the_sample_reads_its_places_in_turn() {
+    assert_eq!(fresh_places(0, 3).collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(fresh_places(3, 3).count(), 0);
+    let around: Vec<usize> = fresh_places(250, 260).collect();
+    assert_eq!(around, [250, 251, 252, 253, 254, 255, 0, 1, 2, 3]);
+    let over: Vec<usize> = fresh_places(0, 600).collect();
+    assert_eq!((over.len(), over[0], over[255]), (256, 88, 87));
+    let wrapped: Vec<usize> = fresh_places(u32::MAX - 1, 1).collect();
+    assert_eq!(wrapped, [254, 255, 0]);
+}
+
+/// The words of `bytes` bytes of the processor's view of `cpu`.
+fn words(cpu: usize, bytes: usize) -> Vec<u32> {
+    let pointer = std::ptr::with_exposed_provenance::<u32>(cpu);
+    unsafe { std::slice::from_raw_parts(pointer, bytes / 4) }.to_vec()
+}
+
+/// On the card: of three instances, the one naming a bottom level with no
+/// copy and the one naming a bottom level with a copy take their host
+/// structures, the one naming neither none, counted once with its address
+/// sampled; masks, flags and transforms as the module says.
+#[test]
+fn instances_are_made_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    assert!(super::ready(host));
+    let standing = Standing {
+        names: vec![0x1000, 0xAAAA_0000, 0x2000, 0xBBBB_0000],
+        offsets: vec![64, NONE],
+        holds: Arc::default(),
+        copies: Arc::default(),
+    };
+    let table = table(host, &standing).unwrap();
+    let mut written = [[0_u8; 64]; 3];
+    let named = [(0x2000_u64, 0x0F_u8), (0x1234, 0xC5), (0x1000, 0x03)];
+    for (instance, (name, flags)) in written.iter_mut().zip(named) {
+        for (at, word) in (0..48).step_by(4).zip(1_u32..) {
+            instance[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        instance[48..52].copy_from_slice(&0xFF00_0007_u32.to_le_bytes());
+        instance[55] = flags;
+        instance[56..].copy_from_slice(&name.to_le_bytes());
+    }
+    let source = factory::upload(host, 256).unwrap();
+    super::super::write(&source, 0, written.as_flattened());
+    let (made, array) = (
+        make(host, Kind::Shared, 256).unwrap(),
+        make(host, Kind::Shared, 256).unwrap(),
+    );
+    let (counted, turns) = missed();
+    let mut list = HostList::fresh(host).unwrap();
+    let making = Making {
+        source: source.gpu,
+        count: 3,
+        into: made.gpu,
+        array: Some(array.gpu),
+    };
+    record(host, list.list(), &table, &[making]);
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    list.recycle();
+    factory::give_back(source);
+    factory::give_back(table.upload);
+    let instances = words(made.cpu, 192);
+    let transform: Vec<u32> = (1..=12).collect();
+    for (place, (name, mask, flags)) in [
+        (0xBBBB_0000_u32, 0xFF_u32, 0x0F_u32),
+        (0, 0, 0x05),
+        (0xAAAA_0000, 0xFF, 0x03),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let instance = &instances[16 * place..16 * place + 16];
+        assert_eq!(instance[..12], transform);
+        assert_eq!(instance[12], mask << 24 | 7, "instance {place}");
+        assert_eq!(instance[13] >> 24, flags, "instance {place}");
+        assert_eq!(instance[14..], [name, 0], "instance {place}");
+    }
+    let entries = words(array.cpu, 160);
+    assert_eq!(entries[0], 3);
+    for (place, copy) in [NONE, NONE, 64].into_iter().enumerate() {
+        let entry = &entries[1 + 13 * place..14 + 13 * place];
+        assert_eq!((entry[0], &entry[1..]), (copy, transform.as_slice()));
+    }
+    let (now, turned) = missed();
+    assert_eq!(now.wrapping_sub(counted), 1);
+    assert_eq!(sampled(turns, turned), [0x1234]);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
