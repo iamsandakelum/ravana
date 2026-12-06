@@ -34,6 +34,10 @@
 //! the parts of the object its write locks reached since the last, the
 //! rest of its copy standing as it was, where a write lock's close and a
 //! use under an open lock took the whole object; never with the check.
+//! With `RAVANA_WRITTEN_PARTS=1` an upload after the first takes only the
+//! 4 KiB parts of the object the write log found written since the last,
+//! asked over the object alone, the whole object where the log cannot say;
+//! never with the check.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -77,6 +81,29 @@ static LOCKED_PARTS: Flag = Flag::new("RAVANA_LOCKED_PARTS", Rule::OnUnlessZero)
 /// says.
 #[cfg(test)]
 pub(crate) static PARTS_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether an object's uploads after its first take only the 4 KiB parts
+/// of it the write log found written since its last:
+/// `RAVANA_WRITTEN_PARTS`, only with 1, until a run has shown it.
+static WRITTEN_PARTS: Flag = Flag::new("RAVANA_WRITTEN_PARTS", Rule::OnlyIfOne);
+
+/// Whether the tests upload the parts the write log found written
+/// whatever the switch says.
+#[cfg(test)]
+pub(crate) static WRITTEN_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether uploads take only the parts the write log found written:
+/// `RAVANA_WRITTEN_PARTS=1` or a test's word, and never with the check.
+fn written_wanted() -> bool {
+    #[cfg(test)]
+    if WRITTEN_TESTED.load(Ordering::Relaxed) {
+        return !checking();
+    }
+    WRITTEN_PARTS.on() && !checking()
+}
+
+/// The bytes of one of the write log's parts of a page.
+const LOG_PART: usize = ravana_watch::BLOCK / 16;
 
 /// Whether uploads take only the parts write locks wrote:
 /// `RAVANA_LOCKED_PARTS=1` or a test's word, and never with the check,
@@ -244,6 +271,9 @@ pub struct Object {
     /// What its write locks did since its last upload, with
     /// `RAVANA_LOCKED_PARTS=1`.
     parts: Mutex<Parts>,
+    /// With `RAVANA_WRITTEN_PARTS=1`, the write log's answer its last
+    /// upload was taken after; 0 for none known.
+    stamp: AtomicU64,
 }
 
 /// What an object's write locks did since its last upload: the title
@@ -421,15 +451,20 @@ const LEFT: usize = Counted::Left as usize;
 const OUT: usize = Counted::Out as usize;
 
 /// Where [`COUNTS`] counts the bytes uploads left out as no write lock
-/// wrote them since the last, with `RAVANA_LOCKED_PARTS=1`.
+/// wrote them since the last, with `RAVANA_LOCKED_PARTS=1`, or the write
+/// log found none of them written, with `RAVANA_WRITTEN_PARTS=1`.
 const SAVED: usize = OUT + 6;
 
 /// Where [`COUNTS`] counts the write locks opened on objects that reach
 /// all of their object, then those that reach only part of it.
 const LOCK_SHAPES: usize = OUT + 7;
 
+/// Where [`COUNTS`] counts the uploads that went whole as the write log
+/// could not say what was written, with `RAVANA_WRITTEN_PARTS=1`.
+const WRITTEN_UNKNOWN: usize = OUT + 9;
+
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = OUT + 9;
+const COUNTED: usize = OUT + 10;
 
 /// What was counted since the meter last spoke, in the order of
 /// [`Counted`].
@@ -620,6 +655,7 @@ fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Obje
         }),
         copy: Mutex::new(None),
         parts: Mutex::new(Parts::default()),
+        stamp: AtomicU64::new(0),
     });
     let stale = {
         let mut map = objects_mut();
@@ -1242,26 +1278,41 @@ pub(crate) fn waiting_into(copy: &Copy) -> bool {
         .any(|upload| upload.to == *to)
 }
 
-/// What `object`'s write locks wrote since its last upload taken from
-/// title memory now and queued for the same places of `copy`, counted as
-/// `kind`, the bytes of the rest counted as saved, with
-/// `RAVANA_LOCKED_PARTS=1`; the whole object where they wrote nothing
-/// known, or without the switch. Whether it was queued: not without a
-/// host or upload memory.
+/// What `object` holds new since its last upload taken from title memory
+/// now and queued for the same places of `copy`, counted as `kind`, the
+/// bytes of the rest counted as saved: with `RAVANA_WRITTEN_PARTS=1` the
+/// parts the write log found written, as [`written_runs`] finds them;
+/// else, or where the log cannot say, with `RAVANA_LOCKED_PARTS=1` what
+/// its write locks reached, the whole object where they reached nothing
+/// known; else the whole object. What the locks reached is taken at every
+/// upload either way. Whether it was queued: not without a host or upload
+/// memory.
 fn queue_written(object: &Object, copy: &Copy, kind: Counted) -> bool {
-    if !parts_wanted() {
-        return queue_whole(object, copy, kind);
+    let locked = parts_wanted().then(|| {
+        object
+            .parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    });
+    if written_wanted()
+        && let Some(runs) = written_runs(object)
+    {
+        return queue_runs(object, copy, kind, &runs);
     }
-    let ranges = object
-        .parts
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if ranges.is_empty() {
-        return queue_whole(object, copy, kind);
+    match locked {
+        Some(ranges) if !ranges.is_empty() => queue_runs(object, copy, kind, &ranges),
+        _ => queue_whole(object, copy, kind),
     }
+}
+
+/// The `runs` of `object`, title ranges in order and apart, taken from
+/// title memory now and queued for the same places of `copy`, counted as
+/// `kind`, the bytes of the rest counted as saved. Whether they were
+/// queued: not without a host or upload memory.
+fn queue_runs(object: &Object, copy: &Copy, kind: Counted, runs: &[(usize, usize)]) -> bool {
     let mut bytes = 0;
-    for &(from, to) in &ranges {
+    for &(from, to) in runs {
         let at = u64::try_from(from - object.start).unwrap_or(0);
         if !queue_read_at(from, to - from, (copy, at), |_| {}) {
             return false;
@@ -1278,11 +1329,56 @@ fn queue_written(object: &Object, copy: &Copy, kind: Counted) -> bool {
     true
 }
 
+/// The write log's answer over all of `object` now, the kernel asked
+/// whatever a submission query covers, as the game's writes inside a lock
+/// may postdate it, noted in it for its next upload, and the pages found
+/// written with their stamps; none where the log cannot say.
+fn ask_log(object: &Object) -> Option<(u64, Vec<(u64, u64)>)> {
+    let mut found = Vec::new();
+    let end = object.start.saturating_add(object.length);
+    let answer = ravana_watch::ask::query_now(object.start, end, &mut found);
+    object.stamp.store(answer.unwrap_or(0), Ordering::Release);
+    answer.map(|stamp| (stamp, found))
+}
+
+/// The runs of `object` in the write log's 4 KiB parts written since its
+/// last upload, in order and apart, the log asked over the object alone
+/// and its answer kept for the next; none, counted, where the log cannot
+/// say or knows no upload of it before, so the whole object goes up.
+fn written_runs(object: &Object) -> Option<Vec<(usize, usize)>> {
+    let since = object.stamp.load(Ordering::Acquire);
+    let found = ask_log(object).map(|(_, found)| found);
+    let (Some(found), true) = (found, since != 0) else {
+        count(WRITTEN_UNKNOWN, 1);
+        return None;
+    };
+    let end = object.start.saturating_add(object.length);
+    let reading = ravana_watch::reading();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (page, _) in found.into_iter().filter(|&(_, stamp)| stamp > since) {
+        let parts = reading.parts_after(page, since);
+        let base = usize::try_from(page)
+            .ok()?
+            .checked_mul(ravana_watch::BLOCK)?;
+        for part in (0..16).filter(|&part| parts & (1 << part) != 0) {
+            let low = base + part * LOG_PART;
+            let (from, to) = (low.max(object.start), (low + LOG_PART).min(end));
+            if from < to {
+                joined(&mut runs, (from, to));
+            }
+        }
+    }
+    Some(runs)
+}
+
 /// The whole of `object` taken from title memory now and its copy into
 /// `copy` queued ahead of the next submission, counted as `kind`, its
 /// digest kept with the check. Whether it was queued: not without a host
 /// or upload memory.
 fn queue_whole(object: &Object, copy: &Copy, kind: Counted) -> bool {
+    if written_wanted() {
+        let _ = ask_log(object);
+    }
     let queued = queue_read(object.start, object.length, copy, |place| {
         if checking() {
             let digest = crate::resource::copies::digest_of(place).max(1);
@@ -1403,6 +1499,7 @@ fn speak(_frames: u64, _long: bool) {
         parts_saved_kib = counts[SAVED] >> 10,
         whole_locks = counts[LOCK_SHAPES],
         part_locks = counts[LOCK_SHAPES + 1],
+        written_unknown = counts[WRITTEN_UNKNOWN],
         "buffer objects in the last second"
     );
 }
