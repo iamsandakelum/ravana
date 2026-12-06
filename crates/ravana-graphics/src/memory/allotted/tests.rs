@@ -5,7 +5,8 @@
 //! finished what was sent before, while the processor's reads at it read
 //! the arena; the device's calls name an allotment only inside the making
 //! of its buffer, at its bytes' address; and a buffer object made over
-//! another's bytes shares its allotment.
+//! another's bytes shares its allotment; and a fill sends only the part
+//! it wrote, so what the card wrote elsewhere in the allotment stays.
 
 use super::{
     SLOT, TESTED, UNIT, answer, ended, filled, give_units, holds, make, making, named, of_object,
@@ -28,6 +29,28 @@ fn units_are_taken_first_fit_and_joined_again() {
     assert_eq!(free, BTreeMap::from([(0, 4), (10, 20)]));
     give_units(&mut free, 4, 6);
     assert_eq!(free, BTreeMap::from([(0, 30)]));
+}
+
+/// Writes 16 bytes of `byte` into the buffer of `copy` at its title
+/// address `at` on the card, as a shader would, and waits for the card.
+fn card_writes(host: &crate::host::Host, copy: &crate::memory::copy::Copy, at: u64, byte: u8) {
+    use crate::memory::factory::{Kind, make};
+    let upload = make(host, Kind::Upload, 16).unwrap();
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { into.write_bytes(byte, 16) };
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list().CopyBufferRegion(
+            &copy.shader_buffer().resource,
+            at - copy.range().0,
+            &upload.resource,
+            0,
+            16,
+        );
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
 }
 
 /// `bytes` bytes of the buffer of `copy` at its title address `at`, read
@@ -126,6 +149,12 @@ fn allotments_hold_their_bytes_and_serve_again_once_ended() {
     assert_eq!(again[..0x10], pattern[0xF0..0x100]);
     assert_eq!(again[0x10..0x50], [0xEE; 0x40]);
     assert_eq!(again[0x50..], pattern[0x140..0x150]);
+    card_writes(host, &copy, first + 0x2000, 0x3C);
+    assert!(ravana_sys::safe::write(memory + 0x180, &[0xDD; 0x10]));
+    filled(memory + 0x180, 0x10);
+    send(host);
+    assert_eq!(read_back(host, &copy, first + 0x2000, 16), [0x3C; 16]);
+    assert_eq!(read_back(host, &copy, first + 0x180, 16), [0xDD; 16]);
     ended(0xA110_0001);
     assert_eq!(system(first), None);
     let _ = read_back(host, &copy, first, 16);

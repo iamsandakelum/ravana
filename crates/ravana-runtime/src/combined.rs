@@ -280,16 +280,18 @@ extern "system" fn object_ring_making(
     )
 }
 
-/// In place of the unlock: the end of the window told to read-back
-/// objects, taken buffers and buffer objects in turn with the lock as it
-/// stands, and to final ranges when it is on none of theirs, then the
-/// function, the lock's mode left meanwhile for the Unmap it makes
+/// In place of the unlock: the end of the window told to the streamed
+/// buffers' allotments (`crate::allotted`), then to read-back objects,
+/// taken buffers and buffer objects in turn with the lock as it stands,
+/// and to final ranges when it is on none of theirs, then the function,
+/// the lock's mode left meanwhile for the Unmap it makes
 /// (`ravana_graphics::resource::locks`).
 extern "system" fn unlocking(lock: usize) -> u64 {
     let mut mode = None;
     if let Some((table, _)) = TABLE.get() {
         let held = lock_at(&table.layout, lock);
         mode = Some(held.mode);
+        crate::allotted::unlocking(held.pointer, held.size, held.mode);
         if !readbacks::unlocking(&held)
             && !taken::unlocking(&held)
             && !uploaded::unlocking(&held)

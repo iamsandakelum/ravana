@@ -207,6 +207,8 @@ enum Rest {
 struct Queued {
     /// The upload memory.
     piece: Piece,
+    /// The address of the allotment it goes to.
+    owner: u64,
     /// The first slot of the buffer written.
     slot: u32,
     /// Where in it.
@@ -582,16 +584,17 @@ impl State {
         Some(allotment)
     }
 
-    /// Cuts upload memory for `length` bytes of the making `id` going to
-    /// `at` of the buffer at `slot`, its copy queued with its bytes not yet
-    /// taken, `made` taken first: where the bytes go and the copy's number.
+    /// Cuts upload memory for `length` bytes of the making `id` of the
+    /// allotment at `owner` going to `at` of the buffer at `slot`, its copy
+    /// queued with its bytes not yet taken, `made` taken first: where the
+    /// bytes go and the copy's number.
     ///
     /// # Errors
     ///
     /// What is wanted where that needs upload memory not made yet.
     fn cut(
         &mut self,
-        (slot, at, length): (u32, u64, u64),
+        (owner, slot, at, length): (u64, u32, u64, u64),
         id: u64,
         made: &mut Option<Made>,
     ) -> Result<(usize, u64), Want> {
@@ -601,6 +604,7 @@ impl State {
         self.next_number += 1;
         self.queued.push(Queued {
             piece,
+            owner,
             slot,
             at,
             length,
@@ -636,11 +640,23 @@ fn take_bytes(system: usize, used: usize, into: usize, length: usize) {
     rest.fill(0);
 }
 
-/// Queues the bytes of the allotment `allotment` at `slot` and its offset
-/// to go up ahead of the next submission: upload memory cut under the
-/// lock, made on `host` with the lock let go where none is free, and the
-/// bytes taken with the lock let go. Whether they were queued.
-fn queue(host: &Host, allotment: Allotment) -> bool {
+/// Queues `[from, to)` of the bytes of the allotment `allotment`, a part
+/// of the arena its bytes lie in or, at its making, all of it with the
+/// zeros past its bytes, to go up ahead of the next submission: upload
+/// memory cut under the lock, made on `host` with the lock let go where
+/// none is free, and the bytes taken with the lock let go. Whether they
+/// were queued.
+fn queue(host: &Host, allotment: Allotment, (from, to): (usize, usize)) -> bool {
+    let Some(skip) = from.checked_sub(allotment.system) else {
+        return false;
+    };
+    let (Ok(at), Ok(length)) = (u64::try_from(skip), u64::try_from(to.saturating_sub(from))) else {
+        return false;
+    };
+    if length == 0 || at + length > allotment.length {
+        return false;
+    }
+    let owner = slot_address(allotment.slot) + allotment.offset;
     let mut made: Option<Made> = None;
     loop {
         let cut = {
@@ -649,15 +665,16 @@ fn queue(host: &Host, allotment: Allotment) -> bool {
                 return false;
             };
             state.cut(
-                (allotment.slot, allotment.offset, allotment.length),
+                (owner, allotment.slot, allotment.offset + at, length),
                 allotment.id,
                 &mut made,
             )
         };
         match cut {
             Ok((into, number)) => {
-                let length = usize::try_from(allotment.length).unwrap_or(0);
-                take_bytes(allotment.system, allotment.used, into, length);
+                let bytes = usize::try_from(length).unwrap_or(0);
+                let used = (allotment.system + allotment.used).saturating_sub(from);
+                take_bytes(from, used, into, bytes);
                 if let Some(state) = state().as_mut() {
                     state.mark(number);
                 }
@@ -727,13 +744,15 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
     };
     count(Counted::Made, 1);
     count(Counted::MadeBytes, allotment.length);
-    queue(host, allotment);
+    let whole = usize::try_from(allotment.length).unwrap_or(0);
+    queue(host, allotment, (system, system + whole));
     Some(slot_address(allotment.slot) + allotment.offset)
 }
 
 /// The game wrote `[system, system + length)` of the arena on the
-/// processor, a fill of a vertex copy: each allotment whose bytes meet it
-/// goes up again whole ahead of the next submission.
+/// processor, a fill of a vertex copy or a lock that may write: the part
+/// of it each allotment's bytes hold goes up again ahead of the next
+/// submission.
 pub fn filled(system: usize, length: usize) {
     if RANGE[1].load(Ordering::Acquire) == 0 || length == 0 {
         return;
@@ -752,10 +771,18 @@ pub fn filled(system: usize, length: usize) {
             .filter_map(|at| state.allotments.get(&at).copied())
             .collect()
     };
+    let end = system.saturating_add(length);
     for allotment in found {
-        if queue(host, allotment) {
+        let part = (
+            system.max(allotment.system),
+            end.min(allotment.system + allotment.used),
+        );
+        if part.0 < part.1 && queue(host, allotment, part) {
             count(Counted::Refilled, 1);
-            count(Counted::RefilledBytes, allotment.length);
+            count(
+                Counted::RefilledBytes,
+                u64::try_from(part.1 - part.0).unwrap_or(0),
+            );
         }
     }
 }
@@ -856,7 +883,7 @@ pub fn send(host: &Host) {
     let live = |queued: &Queued| {
         state
             .allotments
-            .get(&(slot_address(queued.slot) + queued.at))
+            .get(&queued.owner)
             .is_some_and(|allotment| allotment.id == queued.id)
     };
     let ups: Vec<Up> = sending

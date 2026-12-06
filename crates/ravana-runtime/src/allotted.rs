@@ -11,7 +11,9 @@
 //! they meet; a lock of a buffer with no resource, which the game points
 //! at its card address, is pointed at the bytes in the arena instead; an
 //! unordered-access buffer the game makes over another buffer's bytes
-//! shares that buffer's allotment; and a buffer's release ends its own.
+//! shares that buffer's allotment; a lock that may write arena memory
+//! sends what it held up again at its end; and a buffer's release ends
+//! its own.
 //! The arena's releases and the fills of vertex copies are told by their
 //! own code (`crate::releases`, `crate::streamed`), which must be heard.
 //! Every site is checked against the known build before any is written;
@@ -163,6 +165,19 @@ pub(crate) fn locked(lock: usize) {
     let at = lock + layout.lock_pointer_at;
     if let Some(system) = allotted::system(qword(at)) {
         put(at, u64::try_from(system).unwrap_or(0));
+    }
+}
+
+/// The game is about to end a lock of `size` bytes at `pointer` in mode
+/// `mode`: what a lock that may write held of the arena goes up again to
+/// the allotments its bytes meet, as the game may have written it.
+pub(crate) fn unlocking(pointer: usize, size: usize, mode: u8) {
+    if ON.load(Ordering::Acquire)
+        && mode != 1
+        && size != 0
+        && ravana_platform::xmem::pager::holds(pointer, size)
+    {
+        allotted::filled(pointer, size);
     }
 }
 
