@@ -1,6 +1,6 @@
 //! Buffers of the game's write-combined heap the card writes, taken as the
-//! card's from their making to their release, unless
-//! `RAVANA_TAKEN_BUFFERS=0`: a buffer whose making allocates it all in
+//! card's from their making to their release, behind
+//! `RAVANA_TAKEN_BUFFERS=1`: a buffer whose making allocates it all in
 //! that heap, bound for a write of the card's (unordered access, or exactly
 //! a copy's destination; a member of the ring of buffer objects is judged
 //! without its copy-destination bit), of processor kind 0 or 1, no
@@ -34,9 +34,10 @@ use super::finals::Lock;
 use super::uploaded::Creating;
 use crate::host::Host;
 
-/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, on
-/// unless 0.
-static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnUnlessZero);
+/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, only
+/// with 1, until the processor's reads of a take's title memory read its
+/// copy instead.
+static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnlyIfOne);
 
 #[cfg(test)]
 thread_local! {
