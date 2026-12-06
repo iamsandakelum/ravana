@@ -2931,11 +2931,11 @@ fn fills_over_takes_read_their_copies() {
         taken_ring: false,
     });
     let at = u64::try_from(memory).unwrap();
-    registering(at, 0x2000);
+    registering(at, 0x1_0000);
     let took = created(Made {
         flags: 4,
         memory,
-        length: 0x2000,
+        length: 0x1_0000,
     });
     create_ended();
     let copy = crate::memory::taken::copy_for(host, at, 0x2000);
