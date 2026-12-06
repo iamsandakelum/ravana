@@ -729,11 +729,11 @@ fn first_uploads_go_ahead_of_the_lists() {
 
 /// On the card, the reference's upload ahead recording its staging buffer
 /// whatever it read: a texture of 64 KiB whose memory holds only its first
-/// page, all zero, stages nothing, so its upload ahead records zeros; the
-/// copy reads back zeros, is not taken as filled, and its next asking reads
-/// title memory again.
+/// page, all zero, stages nothing, so its upload ahead records the copy's
+/// blank; the copy reads back mid grey with cover just under a half, is
+/// not taken as filled, and its next asking reads title memory again.
 #[test]
-fn uploads_ahead_that_stage_nothing_record_zeros() {
+fn uploads_ahead_that_stage_nothing_record_the_blank() {
     use ravana_sys::vm::{self, Placement};
     let _turn = super::host::CARD
         .lock()
@@ -793,10 +793,13 @@ fn uploads_ahead_that_stage_nothing_record_zeros() {
     };
     run.run(host);
     let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let texels = unsafe { std::slice::from_raw_parts(read, 1024 * 64) };
     assert!(
-        unsafe { std::slice::from_raw_parts(read, 1024 * 64) }
+        texels
+            .as_chunks::<4>()
+            .0
             .iter()
-            .all(|&byte| byte == 0)
+            .all(|texel| *texel == [0x80, 0x80, 0x80, 0x7F])
     );
     drop(copy);
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
@@ -1181,6 +1184,19 @@ fn the_upload_pool_keeps_its_floor() {
     let kept = upload(host, 8 << 20).map(|buffer| buffer.size);
     assert_eq!(kept, Some(8 << 20));
     assert_eq!(trim_uploads(0), (4 << 20) + (64 << 10));
+}
+
+/// The pool of upload buffers keeps its 256 MiB while the PC is short of
+/// memory, as it does otherwise, since each buffer made again costs an
+/// allocation and a residency call; it keeps 16 MiB while short only with
+/// `RAVANA_UPLOAD_TRIM=1`.
+#[test]
+fn the_upload_pool_stays_while_short() {
+    use crate::memory::factory::pool_limit;
+    assert_eq!(pool_limit(false, false), 256 << 20);
+    assert_eq!(pool_limit(true, false), 256 << 20);
+    assert_eq!(pool_limit(false, true), 256 << 20);
+    assert_eq!(pool_limit(true, true), 16 << 20);
 }
 
 /// Spec 07 3.13's staging budget with values of our own: by the card's

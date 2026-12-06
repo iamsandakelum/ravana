@@ -148,7 +148,8 @@ pub fn card_bytes() -> u64 {
 }
 
 /// The frames shown for each the title presented, over the last second
-/// told, while frame generation runs and once that was told.
+/// told, as the library counted the frames it presented: only while frame
+/// generation runs and made frames of its own that second, never a guess.
 pub fn shown_per_frame() -> Option<f64> {
     let per_frame = f64::from_bits(PER_FRAME.load(Ordering::Relaxed));
     (running() && per_frame > 0.0).then_some(per_frame)
@@ -512,7 +513,8 @@ pub(crate) fn resizing() {
 
 /// Tells, over `frames` frames, the presents with generation on and off
 /// and the frames it presented for each, keeping the frames shown for each
-/// the title presented for Ravana's panels; nothing while it does not run.
+/// the title presented for Ravana's panels when generation made frames of
+/// its own; nothing while it does not run.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of presents a few seconds long are exact in a float"
@@ -530,7 +532,7 @@ pub fn line(frames: u64) {
     } else {
         shown as f64 / on as f64
     };
-    let per_frame = if on + off == 0 {
+    let per_frame = if on == 0 || shown <= on {
         0.0
     } else {
         (shown + off) as f64 / (on + off) as f64

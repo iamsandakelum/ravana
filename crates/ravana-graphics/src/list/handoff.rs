@@ -1013,7 +1013,10 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// and else staged while the budget allows, the rest carried to the next
 /// submission, as all are when there is no list. With `RAVANA_PASS_LOOKS`
 /// at 0 a copy's first ask stands and nothing goes ahead from here, as
-/// before. Per list, its uploads with what was staged.
+/// before. A list that reads a copy in its own submission whose upload
+/// staged nothing, its memory not there yet, records the copy's blank
+/// once, so it reads a neutral surface rather than black. Per list, its
+/// uploads with what was staged.
 fn stage_once(
     host: &Host,
     carried: Vec<copies::Upload>,
@@ -1055,6 +1058,7 @@ fn stage_once(
     let mut staged: Vec<Vec<(copies::Upload, Staged)>> =
         std::iter::repeat_with(Vec::new).take(sides.len()).collect();
     for ((index, upload), found) in stage_wide(wide) {
+        let found = found.or_else(|| copies::staged_blank_for(host, &upload));
         if let (Some(found), Some(side)) = (found, staged.get_mut(index)) {
             side.push((upload, found));
         }

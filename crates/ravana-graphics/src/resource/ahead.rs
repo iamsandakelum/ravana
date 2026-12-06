@@ -285,9 +285,9 @@ impl Worker {
 
     /// Stages `batch`, copies it on the queue as the fence's `value`, waits
     /// for it, and notes each texture filled; an upload with nothing staged
-    /// lands unfilled, as does one the queue refused, and with
-    /// `RAVANA_PARTIAL_UPLOADS` set one of a copy never filled is recorded
-    /// as zeros first, as before.
+    /// of a copy never filled records the copy's blank, a neutral surface,
+    /// or zeros with `RAVANA_PARTIAL_UPLOADS` set, as before, and lands
+    /// unfilled, as does one the queue refused.
     fn run(&self, batch: &[Job], value: u64) {
         let Some(host) = crate::host::made() else {
             land(batch);
@@ -301,10 +301,8 @@ impl Worker {
                 let staged = copies::staged(host, upload)
                     .map(|staged| (staged, true))
                     .or_else(|| {
-                        copies::partial_uploads()
-                            .then(|| copies::staged_zeros(host, upload))
-                            .flatten()
-                            .map(|staged| (staged, false))
+                        let neutral = !copies::partial_uploads();
+                        copies::staged_blank(host, upload, neutral).map(|staged| (staged, false))
                     });
                 if let Some((staged, filled)) = staged {
                     let (buffer, held) = copies::record_ahead(&self.list, &upload.copy, staged);

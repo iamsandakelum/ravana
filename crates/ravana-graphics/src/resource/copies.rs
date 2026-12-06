@@ -153,6 +153,13 @@ pub struct PcTexture {
     /// found the memory of only the levels from there on all there before
     /// any upload filled it; 0 for none.
     coarser: AtomicU32,
+    /// Whether a list or an upload ahead recorded its blank, as it was read
+    /// before any upload filled it.
+    blanked: AtomicBool,
+    /// Whether it was told as still unfilled long after its making.
+    stuck_told: AtomicBool,
+    /// Whether it was made coarse while the card had no room.
+    coarse_for_room: bool,
     /// When it was made.
     made: Instant,
     /// Whether it holds a token's levels, which no title memory stands
@@ -364,6 +371,27 @@ static TEXTURES_IN_PC: ravana_core::switches::Flag = ravana_core::switches::Flag
 thread_local! {
     /// Whether copies this thread makes go to the PC's memory.
     static PC_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether copies this thread makes and asks hold exactly the levels
+    /// their views ask, for a bake.
+    static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` with the copies this thread makes and asks holding exactly
+/// the levels their views ask, neither coarse for want of room nor for
+/// memory not there yet, and their uploads staging what a read finds, as a
+/// bake reads its sources once for the run and keeps what it made of them;
+/// its answer.
+pub fn exact_levels<T>(work: impl FnOnce() -> T) -> T {
+    let before = EXACT.with(|mode| mode.replace(true));
+    let answer = work();
+    EXACT.with(|mode| mode.set(before));
+    answer
+}
+
+/// Whether this thread makes and asks copies for a bake.
+fn exact() -> bool {
+    EXACT.with(std::cell::Cell::get)
 }
 
 /// Copies made in the PC's memory that may still be alive, with their
@@ -747,6 +775,9 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             behind: AtomicU32::new(0),
             grown: AtomicBool::new(side.grown.swap(false, Ordering::AcqRel)),
             coarser: AtomicU32::new(0),
+            blanked: AtomicBool::new(false),
+            stuck_told: AtomicBool::new(false),
+            coarse_for_room: coarse,
             made: Instant::now(),
             card_held: false,
         };
@@ -834,14 +865,15 @@ fn note_made(resource: usize, copy: &Arc<PcTexture>, (coarse, floored): (bool, b
 /// than black or other textures' bytes while the finer ones stream in,
 /// unless `RAVANA_PARTIAL_UPLOADS` is set. While the card has no room, a
 /// copy this thread does not make for the PC's memory starts coarser
-/// still, at the first level of 256 texels a side or fewer, blurred until
+/// still, at the first level of 1024 texels a side or fewer, blurred until
 /// it grows once the card has room, rather than taking room the card lacks
-/// or memory the PC lacks. With whether it starts coarse for room, and
-/// whether for memory not there.
+/// or memory the PC lacks. A copy made for a bake starts at the views'
+/// base whatever the room and memory. With whether it starts coarse for
+/// room, and whether for memory not there.
 fn held_base(state: &Resource, side: &PcSide) -> (u32, bool, bool) {
     let (base, start) = base_and_start(state, side);
     super::levels::note_start(start);
-    if !start.may_hold() {
+    if !start.may_hold() || exact() {
         return (base, false, false);
     }
     let there = if partial_uploads() {
@@ -861,7 +893,8 @@ fn held_base(state: &Resource, side: &PcSide) -> (u32, bool, bool) {
 
 /// The first base level from `base` on, as [`super::levels::base_level`]
 /// holds it, of a copy of the texture `state` describes whose memory the
-/// game has mapped whole; `base` when no level's is.
+/// game has mapped whole; the coarsest when no level's is, so the copy is
+/// small and fills as soon as its smallest levels' memory comes.
 fn whole_base(state: &Resource, base: u32) -> u32 {
     let description = state.description();
     let (Some(texture), Ok(address)) = (layout(description), usize::try_from(state.address()))
@@ -871,7 +904,7 @@ fn whole_base(state: &Resource, base: u32) -> u32 {
     super::levels::first_there(description, &texture, base, |bytes| {
         usize::try_from(bytes).is_ok_and(|bytes| crate::memory::copy::whole_there(address, bytes))
     })
-    .unwrap_or(base)
+    .unwrap_or_else(|| super::levels::coarsest(description).max(base))
 }
 
 /// Whether the live title texture at `resource` names `copy` as its copy
@@ -992,7 +1025,10 @@ pub unsafe fn floor_lifted(resource: usize, copy: &Arc<PcTexture>) -> Option<boo
 /// the texture's slot, so the next use makes one with the levels asked,
 /// and kept beside it for the views that show it until that one is
 /// filled, as is one holding levels below every level asked and viewed
-/// with levels by views on; but never one the card wrote, as the spec
+/// with levels by views on; a copy made coarse for want of room is kept
+/// while the card has none, as the one made in its place would be as
+/// coarse, and a bake's views take out any copy coarser than they ask,
+/// whatever the floor; but never one the card wrote, as the spec
 /// uploads no title memory over the card's writes once a texture has any,
 /// and the copy made in its place would be filled from title memory. The
 /// copy taken out; none otherwise.
@@ -1020,7 +1056,15 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
     if copy.is_written() {
         return None;
     }
-    let needed = lifted(state, side, copy, side.base_for(state.description(), first));
+    let views = side.base_for(state.description(), first);
+    if copy.coarse_for_room && copy.base > views && !exact() && !super::room::has_room() {
+        return None;
+    }
+    let needed = if exact() {
+        views
+    } else {
+        lifted(state, side, copy, views)
+    };
     let first = if copy.base > needed {
         first
     } else {
@@ -1051,13 +1095,13 @@ const LOWER_LOOKS: u64 = 64;
 
 /// The frames between two looks of one texture, by views asking levels
 /// below its floor, at whether their memory has come.
-const FLOOR_LOOKS: u64 = 8;
+const FLOOR_LOOKS: u64 = 2;
 
 /// The base level views of the texture `state` with `side` asking for the
 /// levels from base `needed` may have of a copy now, its copy `copy`:
 /// `needed`, or the texture's floor where that lies above it, lowered
 /// first to the first base from `needed` whose memory the game has mapped
-/// whole, looked at once every 8 frames a texture while the copy is
+/// whole, looked at once every 2 frames a texture while the copy is
 /// filled, the floor going where that is `needed` itself.
 fn lifted(state: &Resource, side: &PcSide, copy: &PcTexture, needed: u32) -> u32 {
     let floor = side.floor.load(Ordering::Acquire);
@@ -1329,9 +1373,9 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         )
     };
     let resident = made.as_ref().is_some_and(|texture| {
-        texture
-            .cast::<ID3D12Pageable>()
-            .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok())
+        texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+            residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
+        })
     }) && host.mapped().wait(device).is_ok();
     let Some(texture) = made.filter(|_| created.is_ok() && resident) else {
         crate::failure::if_lost(|| {
@@ -1383,6 +1427,9 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         behind: AtomicU32::new(0),
         grown: AtomicBool::new(false),
         coarser: AtomicU32::new(0),
+        blanked: AtomicBool::new(true),
+        stuck_told: AtomicBool::new(true),
+        coarse_for_room: false,
         made: Instant::now(),
         card_held: false,
     }))
@@ -1438,6 +1485,9 @@ pub fn card_levels(
         grown: AtomicBool::new(false),
         coarser: AtomicU32::new(0),
         made: Instant::now(),
+        blanked: AtomicBool::new(true),
+        stuck_told: AtomicBool::new(true),
+        coarse_for_room: false,
         card_held: true,
     }))
 }
@@ -1708,9 +1758,9 @@ fn make_texture(
             }
         },
     };
-    let resident = texture
-        .cast::<ID3D12Pageable>()
-        .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok());
+    let resident = texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+        residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
+    });
     if !resident || host.mapped().wait(device).is_err() {
         tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, "a host texture could not be made resident");
         return None;
@@ -2298,9 +2348,10 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         count_upload(LEFT_OUT);
         return None;
     }
-    if still_partly(copy, (from, size)) {
+    if !upload.now && still_partly(copy, (from, size), &texture, description) {
         count_upload(LEFT_OUT);
         super::unread::note(Why::Waiting, (from, size), description, base);
+        note_stuck(upload);
         return None;
     }
     let mut title = vec![0_u8; size];
@@ -2308,6 +2359,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         && left_partly(upload, (from, size), frame, (&texture, gap, &title))
     {
         count_upload(LEFT_OUT);
+        note_stuck(upload);
         return None;
     }
     let digest = if check == Check::Written && !pass_looks() {
@@ -2353,10 +2405,12 @@ pub fn partial_uploads() -> bool {
 /// partial, and for a copy no upload filled with the coarser level its
 /// next copy starts at, as [`note_coarser`] says, so views show what is
 /// there rather than zeros where pages are missing, or a shine where a
-/// normal map's are. With `RAVANA_PARTIAL_UPLOADS` set, only memory read
-/// partly again within 30 frames of the last such read, unless asked to
-/// go now, and a read that found only zeros are left out, the rest staged
-/// with zeros for what is missing, as before.
+/// normal map's are. With `RAVANA_PARTIAL_UPLOADS` set, and for an upload
+/// asked to go now, a bake's, which reads its sources once for the run as
+/// they are, only memory read partly again within 30 frames of the last
+/// such read, unless asked to go now, and a read that found only zeros
+/// are left out, the rest staged with zeros for what is missing, as
+/// before.
 fn left_partly(
     upload: &Upload,
     (from, size): (usize, usize),
@@ -2365,7 +2419,7 @@ fn left_partly(
 ) -> bool {
     let (copy, description) = (&upload.copy, &upload.description);
     let base = copy.base();
-    if !partial_uploads() {
+    if !partial_uploads() && !upload.now {
         copy.partly_at
             .store(frame.map_or(1, |frame| frame + 1), Ordering::Release);
         super::unread::note(Why::Partial, (from, size), description, base);
@@ -2387,14 +2441,69 @@ fn left_partly(
     false
 }
 
-/// Whether the memory `(from, size)` of `copy`, found not all there by a
-/// read before, is still not all mapped, asked without reading it, so it
-/// is not read again; never with `RAVANA_PARTIAL_UPLOADS` set, which waits
-/// out 30 frames between such reads instead.
-fn still_partly(copy: &PcTexture, (from, size): (usize, usize)) -> bool {
-    !partial_uploads()
-        && copy.partly_at.load(Ordering::Acquire) != 0
-        && !crate::memory::copy::whole_there(from, size)
+/// How long a copy may stay unfilled while asked before it is told.
+const STUCK: Duration = Duration::from_secs(2);
+
+/// Copies told as still unfilled two seconds after their making, since
+/// the start.
+static STUCK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// The copies told as still unfilled two seconds after their making, their
+/// memory not all there.
+pub fn stuck_count() -> u64 {
+    STUCK_COUNT.load(Ordering::Relaxed)
+}
+
+/// Tells the copy of `upload`, left out as its memory is not all there,
+/// once, when it is still unfilled two seconds after its making: the first
+/// 32 and every power of two after, by address, format, size, levels, the
+/// level it starts at, its age and whether its blank was read; counted for
+/// the census.
+fn note_stuck(upload: &Upload) {
+    let copy = &upload.copy;
+    if copy.filled() || copy.made.elapsed() < STUCK || copy.stuck_told.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let seen = STUCK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen > 32 && !seen.is_power_of_two() {
+        return;
+    }
+    let description = &upload.description;
+    tracing::warn!(target: "d3d12", seen, address = format_args!("{:#x}", upload.address), format = description.format, width = description.width, height = description.height, levels = description.mips, base = copy.base, age_ms = copy.made.elapsed().as_millis(), blanked = copy.blanked.load(Ordering::Relaxed), "a copy of the title's texture still unfilled two seconds after its making, its memory not all there");
+}
+
+/// Whether the memory `(from, size)` of `copy`, of a texture of
+/// `description` laid out as `texture`, found not all there by a read
+/// before, is still not all mapped, asked without reading it, so it is not
+/// read again; a copy no upload filled then takes note of the first coarser
+/// level whose memory, with every smaller level's, is mapped now, so its
+/// next asking makes a copy from there that fills at once. Never with
+/// `RAVANA_PARTIAL_UPLOADS` set, which waits out 30 frames between such
+/// reads instead.
+fn still_partly(
+    copy: &PcTexture,
+    (from, size): (usize, usize),
+    texture: &Texture,
+    description: &ResourceDescription,
+) -> bool {
+    if partial_uploads()
+        || copy.partly_at.load(Ordering::Acquire) == 0
+        || crate::memory::copy::whole_there(from, size)
+    {
+        return false;
+    }
+    if !copy.filled() && copy.coarser().is_none() && super::levels::shape_fits(description) {
+        let there = |bytes: u64| {
+            usize::try_from(bytes).is_ok_and(|bytes| crate::memory::copy::whole_there(from, bytes))
+        };
+        if let Some(level) =
+            super::levels::first_there(description, texture, copy.base() + 1, there)
+        {
+            copy.coarser.fetch_max(level, Ordering::AcqRel);
+        }
+    }
+    true
 }
 
 /// Notes on `copy`, of a texture of `description` laid out as `texture`,
@@ -2441,15 +2550,82 @@ fn parts_of(upload: &Upload, texture: &Texture) -> Option<u32> {
     Some(planes * levels * slices_of(&upload.description))
 }
 
-/// A staging buffer of zeros at the host's footprints of `upload`'s copy,
-/// for a copy no upload has filled whose upload staged nothing, as the
-/// reference's upload ahead records its staging buffer whatever it read:
-/// the copy then holds zeros, never what its memory held before. Stamp and
-/// digest 0, so the copy stays never taken and the next asking reads title
-/// memory again. None for a copy taken before, one the card writes, a
-/// video plane, a texture without a console layout, no footprints, or no
-/// staging memory now.
-pub fn staged_zeros(host: &Host, upload: &Upload) -> Option<Staged> {
+/// A BC1 block of mid grey: both colours grey in 5:6:5, the first the
+/// larger so no texel is transparent black, every texel the first.
+const BC1_GREY: [u8; 8] = [0x10, 0x84, 0x0F, 0x84, 0, 0, 0, 0];
+
+/// A BC2 block of mid grey with cover just under a half.
+const BC2_GREY: [u8; 16] = [
+    0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x10, 0x84, 0x0F, 0x84, 0, 0, 0, 0,
+];
+
+/// A BC3 block of mid grey with cover just under a half.
+const BC3_GREY: [u8; 16] = [
+    0x7F, 0x7F, 0, 0, 0, 0, 0, 0, 0x10, 0x84, 0x0F, 0x84, 0, 0, 0, 0,
+];
+
+/// A BC4 block of one half.
+const BC4_HALF: [u8; 8] = [0x80, 0x80, 0, 0, 0, 0, 0, 0];
+
+/// A BC5 block of one half in both channels: a normal map's flat normal.
+const BC5_HALF: [u8; 16] = [0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0x80, 0, 0, 0, 0, 0, 0];
+
+/// A BC7 block of mid grey with cover just under a half: mode 6, both
+/// endpoints grey with cover 127 out of 255, their low bits set, every
+/// texel the first endpoint.
+const BC7_GREY: [u8; 16] = (1_u128 << 6
+    | 0x40 << 7
+    | 0x40 << 14
+    | 0x40 << 21
+    | 0x40 << 28
+    | 0x40 << 35
+    | 0x40 << 42
+    | 0x3F << 49
+    | 0x3F << 56
+    | 1 << 63
+    | 1 << 64)
+    .to_le_bytes();
+
+/// What one element or block of a copy in host format `format` holds
+/// before any upload fills it, so a view of it reads a neutral surface
+/// rather than black or another texture's bytes: mid grey for colours,
+/// with cover just under a half where the format has it, a middling
+/// roughness or smoothness wherever a material keeps one there, while hair,
+/// beards and leaves drawn where their cover reaches a half stay unseen for
+/// the frame or two until their texture comes rather than standing as grey
+/// sheets; halves for one and two channel formats, as a flat normal reads
+/// from a normal map; zeros for floating point formats, so nothing glows,
+/// for signed and integer formats and the rest.
+pub const fn blank_of(format: u32) -> &'static [u8] {
+    match format {
+        70..=72 => &BC1_GREY,
+        73..=75 => &BC2_GREY,
+        76..=78 => &BC3_GREY,
+        79 | 80 => &BC4_HALF,
+        82 | 83 => &BC5_HALF,
+        97..=99 => &BC7_GREY,
+        27 | 28 | 29 | 87 | 90 | 91 => &[0x80, 0x80, 0x80, 0x7F],
+        88 | 92 | 93 => &[0x80, 0x80, 0x80, 0xFF],
+        24 => &[0x00, 0x02, 0x08, 0x60],
+        48 | 49 => &[0x80, 0x80],
+        60 | 61 => &[0x80],
+        85 => &[0x10, 0x84],
+        86 => &[0x10, 0x42],
+        115 => &[0x88, 0x78],
+        _ => &[0],
+    }
+}
+
+/// A staging buffer at the host's footprints of `upload`'s copy holding
+/// the copy's blank, [`blank_of`] its host format, element after element,
+/// or zeros where `neutral` is false, for a copy no upload has filled
+/// whose upload staged nothing: the copy then reads a neutral surface, or
+/// zeros, never what its memory held before. Stamp and digest 0, so the
+/// copy stays never taken and the next asking reads title memory again.
+/// None for a copy taken before, one the card writes, a video plane, a
+/// texture without a console layout, no footprints, or no staging memory
+/// now.
+pub fn staged_blank(host: &Host, upload: &Upload, neutral: bool) -> Option<Staged> {
     let (copy, description) = (&upload.copy, &upload.description);
     let written = copy.is_written()
         || host_flags(description.flags) & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0;
@@ -2467,13 +2643,44 @@ pub fn staged_zeros(host: &Host, upload: &Upload) -> Option<Staged> {
             length,
         )
     };
-    bytes.fill(0);
+    let blank = if neutral { blank_of(copy.format) } else { &[0] };
+    for piece in bytes.chunks_mut(blank.len()) {
+        piece.copy_from_slice(&blank[..piece.len()]);
+    }
+    copy.blanked.store(true, Ordering::Release);
     Some(Staged {
         buffer,
         placed,
         stamp: 0,
         digest: 0,
     })
+}
+
+/// The blank of `upload`'s copy, staged once for it, when a list reads the
+/// copy in its own submission, a draw's, a title copy's or a bake's, and
+/// the upload staged nothing for a copy no upload has filled, its memory
+/// not there yet: the list then reads a neutral surface in place of black
+/// or another texture's bytes until the copy is filled; none otherwise, or
+/// with `RAVANA_PARTIAL_UPLOADS` set.
+pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
+    let copy = &upload.copy;
+    if !(upload.kept || upload.now) || partial_uploads() || copy.filled() || copy.uploads() != 0 {
+        return None;
+    }
+    if copy.blanked.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    BLANKED.fetch_add(1, Ordering::Relaxed);
+    staged_blank(host, upload, true)
+}
+
+/// Copies whose blank a list or an upload ahead recorded since the start.
+static BLANKED: AtomicU64 = AtomicU64::new(0);
+
+/// The copies whose blank was recorded since the start, read before any
+/// upload filled them.
+pub fn blanked_count() -> u64 {
+    BLANKED.load(Ordering::Relaxed)
 }
 
 /// `title`, the bytes of `upload`'s texture laid out as `texture` from the

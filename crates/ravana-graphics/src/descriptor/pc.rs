@@ -876,12 +876,20 @@ pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> b
             return;
         };
         for slot in pc.holding(&picked) {
-            if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
-                built.store(0, Ordering::Release);
-            }
-            rebuild_slot(host, &pc, title, slot, true);
+            remake_slot(host, &pc, title, slot, true);
         }
     });
+}
+
+/// Makes the slot `slot` of `heap`, whose PC side is `pc`, again from its
+/// record whatever it was made from, for draws when `for_draw`, its record
+/// taken as never built: a slot whose copy gave way, or a bake's source
+/// made again for a copy holding exactly the levels its view asks.
+pub fn remake_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, for_draw: bool) {
+    if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
+        built.store(0, Ordering::Release);
+    }
+    rebuild_slot(host, pc, heap, slot, for_draw);
 }
 
 /// Makes again from their records, for draws, the PC slots of every
@@ -981,9 +989,10 @@ fn make_slot_in(
         .as_ref()
         .and_then(|view| make_view(host, staging, view, for_draw));
     let made = shows.is_some();
-    if !made
-        && !for_draw
-        && let (Some(old), Some(new)) = (before, view.as_ref())
+    if let (Some(old), Some(new)) = (before, view.as_ref())
+        && ((!made && !for_draw)
+            || held_for(shows.as_ref(), old, new, handle)
+            || token_waits(shows.as_ref(), new))
         && super::kin::keeps(old, new)
     {
         return Slot::Kept;
@@ -1001,6 +1010,43 @@ fn make_slot_in(
     }
     pc.hold(pc_slot, shows.and_then(|shows| shows.held));
     if made { Slot::Made } else { Slot::Null }
+}
+
+/// Whether a slot at title handle `handle` showing `old`, rewritten with
+/// `new`, whose view now `shows`, keeps showing `old`, as the reference
+/// holds a slot: holds on, both views of placed textures or texture
+/// objects that read as one another, and the copy `new` shows one the
+/// title fills that no upload has filled yet, so the slot is held until it
+/// is, the hold noted. The draw that rewrote the slot still asks the new
+/// copy's upload from its record.
+fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usize) -> bool {
+    let Some(Shows {
+        held: Some(Held::Texture(copy)),
+    }) = shows
+    else {
+        return false;
+    };
+    let filled_by_title =
+        copy.flags() & (copies::RENDER_TARGET | copies::DEPTH_STENCIL | copies::UNORDERED) == 0;
+    if !standin::holds()
+        || !filled_by_title
+        || copies::shown_yet(copy)
+        || !super::kin::keeps(old, new)
+    {
+        return false;
+    }
+    standin::hold(handle, copy);
+    true
+}
+
+/// Whether `new`, a view of a token's texture, `shows` a stand-in, the
+/// token having no texture ahead of its readers yet: a slot keeps what it
+/// showed where the two views read as one another, as a held slot does,
+/// and is made again at its next asking.
+fn token_waits(shows: Option<&Shows>, new: &TitleView) -> bool {
+    matches!(shows, Some(Shows { held: None }))
+        && matches!(new, TitleView::Placed { unordered: false, resource, view }
+            if resource[0] != 1 && tokens::is_token(placed_address(view)))
 }
 
 /// The title address and bytes of the constant view recorded at the

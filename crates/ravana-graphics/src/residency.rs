@@ -9,7 +9,9 @@
 //! work that runs later and that only lists sent after it wait for; a list
 //! sent before reads its descriptor heaps as they are and faults on a slot
 //! that names new memory, and making memory resident alone came back
-//! before the mapping.
+//! before the mapping. Each meter second that made memory resident or
+//! waited for mappings says how often and for how long, by what the
+//! memory was made for.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -59,6 +61,90 @@ const COPIED: u64 = 16;
 /// The longest a wait for mappings may take, in milliseconds.
 const WAIT_LIMIT_MS: u32 = 10_000;
 
+/// What new memory is made resident for, as the line a second tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maker {
+    /// An upload buffer for lists sent after it.
+    Upload,
+    /// A buffer of another kind for lists sent after it.
+    ForLists,
+    /// A buffer descriptors may name.
+    Named,
+    /// A texture with memory of its own: a copy, a twin or a target.
+    Texture,
+    /// A block copies of textures are cut from.
+    Block,
+    /// A heap buffers are cut from.
+    Heap,
+    /// A buffer host structures lie in.
+    Structure,
+}
+
+/// The makers.
+const MAKERS: usize = 7;
+
+/// The makers' names in the line a second, in [`Maker`]'s order.
+const MAKER_NAMES: [&str; MAKERS] = [
+    "upload",
+    "for_lists",
+    "named",
+    "texture",
+    "block",
+    "heap",
+    "structure",
+];
+
+/// Memory made resident by maker since the run began.
+static MADE: [AtomicU64; MAKERS] = [const { AtomicU64::new(0) }; MAKERS];
+
+/// Calls and microseconds of making memory resident by maker since the
+/// last line a second.
+static SECOND: [[AtomicU64; 2]; MAKERS] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0)] }; MAKERS];
+
+/// The longest call making memory resident since the last line a second,
+/// in microseconds.
+static SECOND_LONGEST: AtomicU64 = AtomicU64::new(0);
+
+/// Mapping waits and their microseconds since the last line a second.
+static SECOND_MAPPED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Gives the line a second to the meter, once.
+static TELLING: std::sync::Once = std::sync::Once::new();
+
+/// Memory made resident for `maker` since the run began.
+pub fn made_by(maker: Maker) -> u64 {
+    MADE[maker as usize].load(Ordering::Relaxed)
+}
+
+/// Says for the second just measured how often memory was made resident
+/// and for how long, by maker, with the mapping waits: nothing when
+/// neither happened.
+fn speak(_frames: u64, _long: bool) {
+    let taken: [[u64; 2]; MAKERS] = std::array::from_fn(|maker| {
+        [
+            SECOND[maker][0].swap(0, Ordering::Relaxed),
+            SECOND[maker][1].swap(0, Ordering::Relaxed),
+        ]
+    });
+    let longest = SECOND_LONGEST.swap(0, Ordering::Relaxed);
+    let mapped = SECOND_MAPPED[0].swap(0, Ordering::Relaxed);
+    let mapped_us = SECOND_MAPPED[1].swap(0, Ordering::Relaxed);
+    let calls: u64 = taken.iter().map(|counts| counts[0]).sum();
+    if calls == 0 && mapped == 0 {
+        return;
+    }
+    let micros: u64 = taken.iter().map(|counts| counts[1]).sum();
+    let makers = taken
+        .iter()
+        .zip(MAKER_NAMES)
+        .filter(|(counts, _)| counts[0] > 0)
+        .map(|(counts, name)| format!("{name} {} ({} ms)", counts[0], counts[1] / 1000))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!(target: "d3d12", calls, ms = micros / 1000, longest_us = longest, mapped, mapped_ms = mapped_us / 1000, %makers, "memory made resident this second");
+}
+
 /// How often something was done and how long it took, in microseconds.
 #[derive(Debug)]
 struct Timings {
@@ -80,10 +166,9 @@ impl Timings {
         }
     }
 
-    /// Adds a call since `started`; the calls so far, its total and its
-    /// longest, in microseconds.
-    fn add(&self, started: Instant) -> (u64, u64, u64) {
-        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    /// Adds a call of `micros` microseconds; the calls so far, its total
+    /// and its longest, in microseconds.
+    fn add(&self, micros: u64) -> (u64, u64, u64) {
         let calls = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
         let total = self
             .total
@@ -113,21 +198,32 @@ pub fn heap_flags(flags: D3D12_HEAP_FLAGS) -> D3D12_HEAP_FLAGS {
     }
 }
 
-/// Makes `object` resident on `device` while the rule holds; counted and
-/// timed, and told every 1,000 calls.
+/// Makes `object`, new memory made for `maker`, resident on `device` while
+/// the rule holds; counted and timed by maker, told every 1,000 calls and
+/// in a line each meter second that had any.
 ///
 /// # Errors
 ///
 /// [`GraphicsError::Call`] when the device refuses.
-pub fn make_resident(device: &ID3D12Device, object: &ID3D12Pageable) -> Result<(), GraphicsError> {
+pub fn make_resident(
+    device: &ID3D12Device,
+    object: &ID3D12Pageable,
+    maker: Maker,
+) -> Result<(), GraphicsError> {
     if !wanted() {
         return Ok(());
     }
+    TELLING.call_once(|| crate::output::meter::add_speaker(speak));
     let started = Instant::now();
     check("MakeResident", unsafe {
         device.MakeResident(&[Some(object.clone())])
     })?;
-    let (calls, total, longest) = RESIDENT.add(started);
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let (calls, total, longest) = RESIDENT.add(micros);
+    MADE[maker as usize].fetch_add(1, Ordering::Relaxed);
+    SECOND[maker as usize][0].fetch_add(1, Ordering::Relaxed);
+    SECOND[maker as usize][1].fetch_add(micros, Ordering::Relaxed);
+    SECOND_LONGEST.fetch_max(micros, Ordering::Relaxed);
     if calls.is_multiple_of(RESIDENT_EVERY) {
         tracing::info!(target: "d3d12", calls, total_ms = total / 1000, longest_us = longest, "memory made resident before it is named");
     }
@@ -346,12 +442,16 @@ impl MappedWait {
         if !wanted() {
             return Ok(());
         }
+        TELLING.call_once(|| crate::output::meter::add_speaker(speak));
         let started = Instant::now();
         let ticket = self.asked.fetch_add(1, Ordering::AcqRel) + 1;
         if !self.run_for(device, ticket)? {
             SHARED.fetch_add(1, Ordering::Relaxed);
         }
-        let (calls, total, longest) = MAPPED.add(started);
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        SECOND_MAPPED[0].fetch_add(1, Ordering::Relaxed);
+        SECOND_MAPPED[1].fetch_add(micros, Ordering::Relaxed);
+        let (calls, total, longest) = MAPPED.add(micros);
         if calls == 1 || calls.is_multiple_of(MAPPED_EVERY) {
             let shared = SHARED.load(Ordering::Relaxed);
             tracing::info!(target: "d3d12", calls, shared, total_ms = total / 1000, longest_us = longest, "the card's mappings waited for");
