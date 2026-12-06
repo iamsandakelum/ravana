@@ -75,10 +75,7 @@ const PACKED_KEPT: usize = 1;
 /// under its line: `RAVANA_POOL_BUDGET`, on unless 0.
 #[cfg_attr(
     test,
-    expect(
-        dead_code,
-        reason = "tests budget the pool only where a test has it"
-    )
+    expect(dead_code, reason = "tests budget the pool only where a test has it")
 )]
 static POOL_BUDGET: Flag = Flag::new("RAVANA_POOL_BUDGET", Rule::OnUnlessZero);
 
@@ -132,10 +129,7 @@ pub fn note_made_small() {
 /// `RAVANA_POOL_GIVE_BACK`, on unless 0.
 #[cfg_attr(
     test,
-    expect(
-        dead_code,
-        reason = "tests give blocks back only where a test has it"
-    )
+    expect(dead_code, reason = "tests give blocks back only where a test has it")
 )]
 static GIVE_BACK: Flag = Flag::new("RAVANA_POOL_GIVE_BACK", Rule::OnUnlessZero);
 
