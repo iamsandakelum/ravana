@@ -6,11 +6,12 @@
 
 use std::collections::HashMap;
 
-use ravana_input::action::Kind;
+use ravana_input::action::{Control, Kind};
 use ravana_input::bindings::Table;
+use ravana_input::hint::{self, INPUTS, PLACES};
 use ravana_input::icon::{self, ICONS};
 use ravana_input::key::Key;
-use ravana_input::layer::Stack;
+use ravana_input::layer::{Layer, Stack};
 
 use crate::art::{Form, Ink, Picture};
 
@@ -24,6 +25,26 @@ pub const NUMBERS: usize = 64;
 /// One row of a remap: for each of the game's icon numbers, the number of
 /// the picture shown instead, or 0 to keep the game's.
 pub type Row = [i32; NUMBERS];
+
+/// The picture of the key one of a game input's actions shows, with the
+/// control the action presses and the situation it is from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    /// The control the action presses.
+    pub control: Control,
+    /// The picture's number.
+    pub picture: i32,
+    /// The situation the action is from.
+    pub layer: Layer,
+}
+
+/// The pictures of a game input's actions in one situation, the likeliest
+/// first.
+pub type Choices = [Option<Choice>; PLACES];
+
+/// For each input of [`INPUTS`], the pictures of its actions in one
+/// situation.
+pub type Hints = Vec<Choices>;
 
 /// The pictures drawn, each with its number and ink.
 #[derive(Debug, Default)]
@@ -99,6 +120,13 @@ impl Catalogue {
         self.numbers.get(picture).copied()
     }
 
+    /// The picture of `number`, when it holds it.
+    #[must_use]
+    pub fn picture(&self, number: i32) -> Option<&Picture> {
+        let at = usize::try_from(number.checked_sub(FIRST)?).ok()?;
+        self.entries.get(at).map(|(picture, _)| picture)
+    }
+
     /// The remap for `table`: for each situation, in the order of
     /// [`Stack::all`], the picture each icon shows; 0 where the keys have
     /// no picture here, so the icon stays the game's.
@@ -121,6 +149,39 @@ impl Catalogue {
             })
             .collect()
     }
+
+    /// The pictures of the game inputs' actions under `table`: for each
+    /// situation, in the order of [`Stack::all`], and each input of
+    /// [`INPUTS`], the picture of each action's key, as
+    /// [`hint::choices`] orders them while the keys follow the situation's
+    /// base; none where a key has no picture here.
+    #[must_use]
+    pub(crate) fn hints(&self, table: &Table) -> Vec<Hints> {
+        Stack::all()
+            .into_iter()
+            .map(|stack| {
+                INPUTS
+                    .iter()
+                    .map(|input| {
+                        let mut choices: Choices = [None; PLACES];
+                        let found = hint::choices(table, input, stack.base());
+                        for (slot, (layer, control, _, key)) in choices.iter_mut().zip(found) {
+                            let picture = Picture {
+                                form: Form::Single,
+                                keys: vec![key],
+                            };
+                            *slot = self.number(&picture).map(|picture| Choice {
+                                control,
+                                picture,
+                                layer,
+                            });
+                        }
+                        choices
+                    })
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -128,11 +189,14 @@ mod tests {
     use super::{Catalogue, FIRST};
     use crate::art::{self, Ink};
     use crate::layout::tests::Squares;
+    use ravana_input::action::Control;
     use ravana_input::bindings::Table;
+    use ravana_input::hint;
     use ravana_input::icon::ICONS;
     use ravana_input::key::Key;
     use ravana_input::layer::{Layer, Stack};
     use ravana_input::settings::Controls;
+    use ravana_title::sites::name_hash;
 
     /// Draws with the stand-in font.
     fn draw(picture: &art::Picture) -> Option<Ink> {
@@ -159,6 +223,70 @@ mod tests {
         let numbers: Vec<i32> = catalogue.entries().map(|(number, _, _)| number).collect();
         let expected: Vec<i32> = (FIRST..).take(catalogue.len()).collect();
         assert_eq!(numbers, expected);
+    }
+
+    /// Each situation holds the pictures of the game inputs' actions: of
+    /// the situation's own actions in the world, and of every action's own
+    /// situation in menus and the map. Entering a car shows F on foot and in
+    /// menus alike, the handbrake Space in menus and nothing on foot, where
+    /// its button's key is shown, ducking at the wheel X beside the
+    /// headlights' H on the same button.
+    #[test]
+    fn holds_the_inputs_actions() {
+        let table = Table::build(&Controls::default()).unwrap();
+        let catalogue = Catalogue::new(&table, &draw);
+        let hints = catalogue.hints(&table);
+        assert_eq!(hints.len(), Stack::all().len());
+        let single = |name: &str| {
+            let picture = art::Picture::of(30, &[Key::named(name).unwrap()]).unwrap();
+            catalogue.number(&picture).unwrap()
+        };
+        let choice = |stack: Stack, name: &str| {
+            let input = hint::position(name_hash(name)).unwrap();
+            hints[stack.index()][input][0]
+                .map(|choice| (choice.control, choice.picture, choice.layer))
+        };
+        let first = |stack: Stack, name: &str| choice(stack, name).unwrap();
+        let on_foot = [
+            Stack::Base(Layer::OnFoot, None),
+            Stack::Base(Layer::OnFoot, Some(Layer::Wheel)),
+        ];
+        let menus = [Stack::Exclusive(Layer::Menu), Stack::Exclusive(Layer::Map)];
+        for stack in on_foot.into_iter().chain(menus) {
+            assert_eq!(
+                first(stack, "INPUT_ENTER"),
+                (Control::Y, single("F"), Layer::OnFoot)
+            );
+        }
+        for stack in menus {
+            assert_eq!(
+                first(stack, "INPUT_VEH_HANDBRAKE"),
+                (Control::A, single("Space"), Layer::Driving)
+            );
+        }
+        for stack in on_foot {
+            assert_eq!(choice(stack, "INPUT_VEH_HANDBRAKE"), None);
+        }
+        let driving = Stack::Base(Layer::Driving, None);
+        assert_eq!(
+            first(driving, "INPUT_VEH_DUCK"),
+            (Control::X, single("X"), Layer::Driving)
+        );
+        assert_eq!(
+            first(driving, "INPUT_VEH_HEADLIGHT"),
+            (Control::X, single("H"), Layer::Driving)
+        );
+        let bicycle = Stack::Base(Layer::Bicycle, None);
+        assert_eq!(
+            first(bicycle, "INPUT_VEH_EXIT"),
+            (Control::Y, single("F"), Layer::Bicycle)
+        );
+        assert!(
+            catalogue
+                .hints(&table)
+                .iter()
+                .all(|situation| situation.len() == hint::INPUTS.len())
+        );
     }
 
     /// Pictures that cannot be drawn are left out and remap to nothing.

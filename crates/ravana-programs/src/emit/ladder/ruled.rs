@@ -2,11 +2,13 @@
 //! other, by their short keys: a program whose console wave is its unit of
 //! work, a probe, a tile, a sprite or a block of clusters whose 64 lanes
 //! reduce, test or walk together, is widened as built before anything
-//! else; a program whose wave-wide values steer its branches is widened
-//! after its exact forms and before any approximate one; and a program
-//! whose waves only allocate is taken in local waves first, where its
-//! halves' exchange of the reservation through shared memory was seen to
-//! lose tiles on the host. Every other program reaches widening last of
+//! else, as is one with no exact local form whose lanes choose a whole
+//! tile's, cell's or box's result, where an approximate form draws blocks
+//! out of place; a program whose wave-wide values steer its branches is
+//! widened after its exact forms and before any approximate one; and a
+//! program whose waves only allocate is taken in local waves first, where
+//! its halves' exchange of the reservation through shared memory was seen
+//! to lose tiles on the host. Every other program reaches widening last of
 //! all, after the approximate local forms, as widening puts group barriers
 //! inside branches and loops.
 
@@ -26,8 +28,22 @@ pub(super) enum Ruled {
 /// the light atlas sprites, the sky probe fallbacks, the light clusters,
 /// the six tiled shadow renderers whose wave-wide tests pick one filter
 /// for a block, and the triangle heap's relocations, whose scan reads the
-/// whole group's counts.
-const WAVE_FIRST: [u64; 14] = [
+/// whole group's counts; then the seven other tiled cascade and misc
+/// shadow renderers, whose local forms are not exact, so that every tile
+/// of the sun's shadow takes its filter as the console does; then the
+/// programs of the whole-wave table whose local forms are not exact and
+/// whose lanes choose a whole tile's, cell's or box's result: the shadow
+/// cascades' two tile clears, the traced shadows' tile classification and
+/// screen-space rays, the sun shadow's vertical denoise, the deferred
+/// indirect light's three fallbacks, its voxel resolve, ray bin offsets
+/// and probe irradiance, the traced reflections' two tilings, ray bin
+/// offsets and volumetrics resolve, the material tiles' first classifier,
+/// the intensity-based light clusters, the light atlas trail, the
+/// scattering gathers and ray tile sort, the water's optical depth, the
+/// two fire resolves and the four liquid trail decal spawns. The table's
+/// distant vehicle light culls and lens flare scans, which choose sprites
+/// and no tile, take the order every other program takes.
+const WAVE_FIRST: [u64; 49] = [
     0x0A5E_CFEE_6B79_E13B,
     0xA53A_7977_FE76_2268,
     0xBE14_E72D_8636_2031,
@@ -42,6 +58,41 @@ const WAVE_FIRST: [u64; 14] = [
     0x922E_1D0E_E1E1_9A85,
     0xBE6C_E5D8_49D5_1127,
     0x0238_4A60_FDA6_F2D0,
+    0xD7DB_5773_1ADA_919B,
+    0xAB54_55FC_6ABB_804F,
+    0x191E_CAED_66EE_A3B1,
+    0x31D7_0320_7B51_549A,
+    0xABD7_A221_0689_8C66,
+    0x1D44_A723_BDEB_BF27,
+    0xB4B0_4272_3270_7598,
+    0xEAB9_6ED5_D168_4967,
+    0x0C02_8454_B585_43F0,
+    0x2620_6188_6907_2A85,
+    0xEB9A_057A_81D1_8C42,
+    0x58EA_F4A1_7110_2E0A,
+    0xF8F7_1293_0C60_6707,
+    0x40BC_5FD0_52AC_FDF4,
+    0x294E_7CDD_91EB_D1F1,
+    0xA893_B565_F109_94B2,
+    0x2809_DB6C_31DE_483D,
+    0x0A5D_4F90_47B3_DCE4,
+    0xA14C_1DA4_BE7B_9837,
+    0x5E7C_D6D3_557A_6C35,
+    0x9D1D_228B_02E5_6A96,
+    0x89ED_0B98_1F99_573C,
+    0xBAD0_1F53_F532_48E5,
+    0x55D2_BCE9_1EC9_ABCC,
+    0xC06A_A621_12FF_BA4C,
+    0xB271_1644_CA55_66CC,
+    0x0903_8027_4598_5664,
+    0xA1BF_269D_5B19_F025,
+    0xA929_1095_52CE_1E84,
+    0x2E92_491C_2AE5_472B,
+    0xDA90_3250_B26C_2B55,
+    0x13FE_788A_3C12_362F,
+    0x6D0D_87C9_4738_9C8D,
+    0xA90B_4F95_3443_A7F4,
+    0xEC19_B58C_520A_DD6C,
 ];
 
 /// The programs widened after their exact forms: the two decal resolves,
@@ -83,6 +134,8 @@ mod tests {
         assert_eq!(ruled(0xD3E5_B737_EA7C_C150), Some(Ruled::WaveFirst));
         assert_eq!(ruled(0x8DD8_D739_047F_E557), Some(Ruled::AfterExact));
         assert_eq!(ruled(0x1AA2_47ED_3653_B616), Some(Ruled::LocalFirst));
-        assert_eq!(ruled(0xBAD0_1F53_F532_48E5), None);
+        assert_eq!(ruled(0x191E_CAED_66EE_A3B1), Some(Ruled::WaveFirst));
+        assert_eq!(ruled(0xBAD0_1F53_F532_48E5), Some(Ruled::WaveFirst));
+        assert_eq!(ruled(0x3C19_6D81_ECA7_FF15), None);
     }
 }

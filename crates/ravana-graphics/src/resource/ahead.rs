@@ -693,6 +693,7 @@ pub fn retry() {
                 address: entry.address,
                 description: entry.description,
                 now: false,
+                source: false,
                 kept: false,
                 changed: false,
             };

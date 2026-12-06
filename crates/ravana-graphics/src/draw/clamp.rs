@@ -36,12 +36,13 @@
 //! when a dispatch or a storing draw came since the list last waited for
 //! every unordered access, as the title's waits and its barriers on
 //! buffers make it, and is followed by one enhanced barrier from compute's
-//! writes to the argument fetches. With `RAVANA_CLAMP_MADE=1` such executions run from the record
-//! where it lies instead, unclamped, where the host takes enhanced
-//! barriers, and with `dispatches` only the dispatches among them: one
-//! barrier orders them after what may have written their records until
-//! what closes a pass comes. How each execution was clamped
-//! is counted for a line a second, `draw::clamped`.
+//! writes to the argument fetches. Unless `RAVANA_CLAMP_MADE=0` such
+//! executions but mesh dispatches run from the record where it lies
+//! instead, unclamped, where the host takes enhanced barriers, and with
+//! `dispatches` only the dispatches among them: one barrier orders them
+//! after what may have written their records until what closes a pass
+//! comes. How each execution was clamped is counted for a line a second,
+//! `draw::clamped`.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,11 +78,11 @@ static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
 
 /// Which executions of one record with no count run from the record as
 /// made, unclamped, where the host takes enhanced barriers:
-/// `RAVANA_CLAMP_MADE`, 1 for every kind but mesh dispatches, `dispatches`
-/// for dispatches alone; none otherwise. A console mesh record names only
-/// its X, its Y and Z often 0, which the card would run as no groups, so
-/// mesh dispatches are always clamped, the clamp writing them as X by one
-/// by one.
+/// `RAVANA_CLAMP_MADE`, every kind but mesh dispatches unless set or with
+/// `1`, `dispatches` for dispatches alone, none with `0` or any other
+/// text. A console mesh record names only its X, its Y and Z often 0,
+/// which the card would run as no groups, so mesh dispatches are always
+/// clamped, the clamp writing them as X by one by one.
 static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
 
 /// Whether an execution of one record of `kind` with no count runs from
@@ -91,10 +92,11 @@ pub fn made_for(kind: u32) -> bool {
 }
 
 /// Whether the text `switch` of `RAVANA_CLAMP_MADE`, `None` when unset,
-/// runs an execution of `kind` from the record as made.
+/// runs an execution of `kind` from the record as made: in the prison's
+/// sunlit rooms the checks took 724-766 ms of the card's second a frame.
 fn made_by(switch: Option<&str>, kind: u32) -> bool {
     match switch {
-        Some("1") => kind != indirect::MESH,
+        None | Some("1") => kind != indirect::MESH,
         Some("dispatches") => kind == indirect::DISPATCH,
         _ => false,
     }

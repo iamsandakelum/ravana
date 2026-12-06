@@ -818,6 +818,10 @@ pub fn sweep(host: &Host) {
     let memory = host.adapter().and_then(crate::video::video_memory);
     let status = ravana_sys::memory::status().ok();
     let short = read_figures(memory, status);
+    if let Some(memory) = memory.filter(|memory| memory.budget != 0) {
+        let line = card_line(memory.budget);
+        super::detail::look(host, (memory.used, memory.budget, line), now);
+    }
     let frame = crate::queue::presents();
     let times = idle_times();
     let (idle, cap) = memory.map_or((times.unknown, None), |memory| {

@@ -187,6 +187,10 @@ struct FillUses {
     /// The table slots that read each piece, by its processor address:
     /// each slot's processor handle and its constant view's bytes.
     slots: HashMap<usize, Vec<(usize, u32)>>,
+    /// The bytes of each piece the title's views of its table slots read,
+    /// the most of any, by processor address: the piece is longer, as the
+    /// PC's views are made on 256 bytes.
+    read: HashMap<usize, u64>,
     /// The pieces something else reads, root views among them, by
     /// processor address.
     plain: HashSet<usize>,
@@ -1162,19 +1166,41 @@ impl HostList {
     }
 
     /// [`HostList::fill`] for the table slot at processor handle `slot`,
-    /// whose constant view reads `size` bytes of it: noted, so that the
-    /// fill may be done on the card and the slot pointed there.
+    /// whose constant view reads `size` bytes of it, of which the title's
+    /// view reads `read`: noted, so that the fill may be done on the card
+    /// and the slot pointed there.
     pub fn fill_for_slot(
         &mut self,
         host: &Host,
         (from, length): (u64, u64),
-        (slot, size): (usize, u32),
+        (slot, size, read): (usize, u32, u32),
     ) -> Option<u64> {
         let gpu = self.fill_piece(host, from, length)?;
         if let Some(&into) = self.fills.into.get(&gpu) {
             self.fills.slots.entry(into).or_default().push((slot, size));
+            let read = u64::from(read).min(length);
+            self.fills
+                .read
+                .entry(into)
+                .and_modify(|most| *most = (*most).max(read))
+                .or_insert(read);
         }
         Some(gpu)
+    }
+
+    /// The bytes of the piece at processor address `into`, `length` long,
+    /// that what reads it reads: with `RAVANA_FILL_TRUE_SIZE=1`, for a piece
+    /// only table slots read, the most the title's views of them read, as a
+    /// view's bytes past that are only there for the PC's 256; else all of
+    /// it.
+    pub fn fill_read(&self, into: usize, length: u64) -> u64 {
+        if !super::card_steps::true_size() || self.fills.plain.contains(&into) {
+            return length;
+        }
+        self.fills
+            .read
+            .get(&into)
+            .map_or(length, |&read| read.min(length))
     }
 
     /// The card address of the piece `length` bytes of title memory at
