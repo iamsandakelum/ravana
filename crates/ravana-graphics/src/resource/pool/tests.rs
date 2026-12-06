@@ -1,6 +1,6 @@
 //! The pool's free ranges and kept blocks, with values of its own.
 
-use super::{PC_KEPT, Ranges, SPARE, SPARE_KEPT, kept_for, pc_grows};
+use super::{PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, kept_for, order, pc_grows};
 
 /// Ranges are cut at their alignment where least is left over, an exact
 /// fit first, counted, and join their neighbours again as they come back,
@@ -48,16 +48,44 @@ fn pc_blocks_stop_at_a_gib() {
 }
 
 /// The card keeps 64 empty blocks while it uses under 85 % of its budget,
-/// else 2, and 2 with no figures read; the PC keeps at most 8, 1 while
-/// short and none while its commit is critical.
+/// else 2, and 2 with no figures read, or packed one, none at its budget;
+/// the PC keeps at most 8, 1 while short and none while its commit is
+/// critical, packed or not.
 #[test]
 fn blocks_kept_follow_the_cards_use() {
     assert_eq!(
-        kept_for(Some((80, 100)), false, false),
+        kept_for(Some((80, 100)), false, false, false),
         (SPARE_KEPT, PC_KEPT)
     );
-    assert_eq!(kept_for(Some((90, 100)), false, false), (SPARE, SPARE));
-    assert_eq!(kept_for(None, false, false), (SPARE, SPARE));
-    assert_eq!(kept_for(Some((10, 100)), true, false), (SPARE_KEPT, 1));
-    assert_eq!(kept_for(Some((10, 100)), true, true), (SPARE_KEPT, 0));
+    assert_eq!(
+        kept_for(Some((90, 100)), false, false, false),
+        (SPARE, SPARE)
+    );
+    assert_eq!(kept_for(None, false, false, false), (SPARE, SPARE));
+    assert_eq!(
+        kept_for(Some((10, 100)), true, false, false),
+        (SPARE_KEPT, 1)
+    );
+    assert_eq!(
+        kept_for(Some((10, 100)), true, true, false),
+        (SPARE_KEPT, 0)
+    );
+    assert_eq!(
+        kept_for(Some((80, 100)), false, false, true),
+        (PACKED_KEPT, PC_KEPT)
+    );
+    assert_eq!(kept_for(Some((100, 100)), false, false, true), (0, SPARE));
+    assert_eq!(kept_for(None, false, false, true), (PACKED_KEPT, SPARE));
+}
+
+/// Blocks are tried by their place, or packed the fullest first, a block
+/// with too little free passed over and a tie taken by place; a block
+/// let go is never tried.
+#[test]
+fn packed_pieces_come_from_the_fullest_block() {
+    let free = [Some(30), Some(10), None, Some(50), Some(5), Some(10)];
+    assert_eq!(order(&free, 8, false), [0, 1, 3, 4, 5]);
+    assert_eq!(order(&free, 8, true), [1, 5, 0, 3]);
+    assert_eq!(order(&free, 40, true), [3]);
+    assert_eq!(order(&[None, None], 1, true), [] as [usize; 0]);
 }
