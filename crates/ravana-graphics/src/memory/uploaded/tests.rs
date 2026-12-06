@@ -273,13 +273,30 @@ fn read_back(
         .to_vec()
 }
 
+/// Sweeps from `memory` until `done` holds, five seconds at most: a sweep,
+/// like a registration or a close, leaves bytes it cannot read in place
+/// unjudged, as while another test changes the game's mappings, and the
+/// object is read again by the next.
+fn sweep_until(memory: usize, done: impl Fn() -> bool) {
+    let began = std::time::Instant::now();
+    loop {
+        let _ = sweep_from(memory);
+        if done() || began.elapsed() > std::time::Duration::from_secs(5) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// With the check: an object's bytes digested at its registration are
 /// swept again; unchanged they count nothing, changed with no lock or
 /// upload between they count once as a write outside the locks and are
 /// known from then on, and a write under an open lock is not judged, its
 /// close before the first use digesting the bytes again. It takes the
 /// card's turn: a sweep digests every object of the class, and the card
-/// tests' objects in mapped memory must not be swept under its count.
+/// tests' objects in mapped memory must not be swept under its count. A
+/// sweep that must read the object is made again until it has, as one
+/// beside another test's change of mapping reads nothing.
 #[test]
 fn the_sweep_finds_writes_with_no_event() {
     let _turn = crate::tests::host::CARD
@@ -302,11 +319,17 @@ fn the_sweep_finds_writes_with_no_event() {
     let made = buffer(memory, 0x1000);
     assert!(make(asked(8, false, false), made, true));
     let unseen = || COUNTS[Counted::ChangedUnseen as usize].load(Ordering::Relaxed);
+    let known = || {
+        super::objects()
+            .get(&memory)
+            .is_some_and(|object| object.hash.load(Ordering::Acquire) != 0)
+    };
     let before = unseen();
-    let _ = sweep_from(memory);
+    sweep_until(memory, known);
+    assert!(known());
     assert_eq!(unseen(), before);
     assert!(ravana_sys::safe::write(memory + 0x40, &[0x22; 0x10]));
-    let _ = sweep_from(memory);
+    sweep_until(memory, || unseen() > before);
     let found = unseen();
     assert!(found > before);
     let _ = sweep_from(memory);

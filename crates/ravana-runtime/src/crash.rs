@@ -277,7 +277,7 @@ unsafe fn report(pointers: *mut EXCEPTION_POINTERS, ending_only: bool) -> Option
         start.Rsp += 8;
     }
     let mut frames = [0_u64; FRAMES];
-    let count = walk(start, own_stack(), &mut frames);
+    let count = walk(&start, own_stack(), &mut frames);
     for (index, &frame) in frames[..count].iter().enumerate() {
         let _ = writeln!(text, "  #{index:<2} {}", place(frame));
     }
@@ -466,19 +466,25 @@ pub(crate) fn own_stack() -> (usize, usize) {
     (low, high)
 }
 
+/// A thread's registers on sixteen bytes, as Windows reads, captures and
+/// unwinds them: the record alone is laid out on eight, and Windows'
+/// calls that fill it store its vector registers as aligned, refusing or
+/// faulting on a record that is not.
+#[repr(C, align(16))]
+pub(crate) struct Registers(pub(crate) CONTEXT);
+
 /// Walks the stack of `context` within `stack` (its lowest and highest
 /// addresses) into `frames` without allocating, as it may walk a frozen
 /// thread that holds the heap's lock; the number of frames found. A
-/// function without unwind data returns to the word at `rsp`.
-pub(crate) fn walk(
-    mut context: CONTEXT,
-    stack: (usize, usize),
-    frames: &mut [u64; FRAMES],
-) -> usize {
+/// function without unwind data returns to the word at `rsp`. The
+/// registers are unwound in a record of their own on sixteen bytes,
+/// [`Registers`].
+pub(crate) fn walk(context: &CONTEXT, stack: (usize, usize), frames: &mut [u64; FRAMES]) -> usize {
     let (low, high) = stack;
+    let mut registers = Registers(*context);
     let mut count = 0;
     for slot in frames.iter_mut() {
-        let pc = context.Rip;
+        let pc = registers.0.Rip;
         if pc == 0 {
             break;
         }
@@ -487,15 +493,15 @@ pub(crate) fn walk(
         let mut image_base = 0_u64;
         let entry = unsafe { RtlLookupFunctionEntry(pc, &raw mut image_base, None) };
         if entry.is_null() {
-            let Ok(rsp) = usize::try_from(context.Rsp) else {
+            let Ok(rsp) = usize::try_from(registers.0.Rsp) else {
                 break;
             };
             let mut word = [0_u8; 8];
             if rsp < low || rsp >= high || !ravana_sys::safe::read(rsp, &mut word) {
                 break;
             }
-            context.Rip = u64::from_le_bytes(word);
-            context.Rsp += 8;
+            registers.0.Rip = u64::from_le_bytes(word);
+            registers.0.Rsp += 8;
         } else {
             let mut handler_data: *mut c_void = std::ptr::null_mut();
             let mut establisher = 0_u64;
@@ -505,14 +511,14 @@ pub(crate) fn walk(
                     image_base,
                     pc,
                     entry,
-                    &raw mut context,
+                    &raw mut registers.0,
                     &raw mut handler_data,
                     &raw mut establisher,
                     None,
                 )
             };
         }
-        let rsp = usize::try_from(context.Rsp).unwrap_or(0);
+        let rsp = usize::try_from(registers.0.Rsp).unwrap_or(0);
         if rsp < low || rsp >= high {
             break;
         }

@@ -118,7 +118,7 @@ pub fn answers_moved() {
 /// Notes that what [`find`] answers may have changed for title memory
 /// within `[start, start + length)` alone, right after the change is
 /// seen: a move of the answers, kept against each region the range
-/// touches, or everywhere for a range over more than [`MOST_REGIONS`].
+/// touches, or everywhere for a range over more than `MOST_REGIONS` (4096).
 pub fn answers_moved_over(start: u64, length: u64) {
     let moved = ANSWERS.fetch_add(1, Ordering::AcqRel) + 1;
     let (first, last) = regions(start, length);

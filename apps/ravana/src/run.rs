@@ -3,6 +3,7 @@
 //! that takes one, else after a sheet of what it starts with, with the
 //! game's log lines as they come and its ending in the panel's words.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -154,8 +155,9 @@ pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<Exit
 /// Ravana's home and the game are, its build, the settings file read, the
 /// console to imitate, the `output` to make unless it makes its own, the
 /// variables of [`settings_environment`] where Ravana's own environment
-/// does not set them, the log `log` to write, and whether its lines on the
-/// console are in `colour`.
+/// does not set them, the folder of NVIDIA's crash dump library when it
+/// lies beside `ravana.exe`, [`aftermath_beside`], the log `log` to write,
+/// and whether its lines on the console are in `colour`.
 pub(crate) fn game_command(
     config: &Config,
     game: &Prepared,
@@ -186,7 +188,34 @@ pub(crate) fn game_command(
         std::env::var_os(variable).is_some()
     });
     command.envs(given);
+    let program = std::env::current_exe().ok();
+    let environment = |name: &str| std::env::var_os(name);
+    if let Some((variable, folder)) = aftermath_beside(environment, program.as_deref()) {
+        command.env(variable, folder);
+    }
     command
+}
+
+/// The folder of `program`, `ravana.exe`, as `RAVANA_AFTERMATH_PATH` for
+/// the game, when `environment` asks for the card driver's crash dumps
+/// with `RAVANA_AFTERMATH`, names no folder of NVIDIA's library and the
+/// library lies beside `ravana.exe`; none otherwise, and the game looks in
+/// the folder `ravana get aftermath` fills.
+pub(crate) fn aftermath_beside(
+    environment: impl Fn(&str) -> Option<OsString>,
+    program: Option<&Path>,
+) -> Option<(&'static str, PathBuf)> {
+    let set = |name: &str| {
+        environment(name).is_some_and(|text| !text.to_string_lossy().trim().is_empty())
+    };
+    if !set("RAVANA_AFTERMATH") || set("RAVANA_AFTERMATH_PATH") {
+        return None;
+    }
+    let folder = program?.parent()?;
+    folder
+        .join(crate::get::AFTERMATH_LIBRARY)
+        .is_file()
+        .then(|| ("RAVANA_AFTERMATH_PATH", folder.to_path_buf()))
 }
 
 /// What the fill light for dark areas takes beside the dark areas' share:
@@ -567,9 +596,46 @@ pub(crate) mod tests {
     use ravana_core::sheet::Sheet;
 
     use super::{
-        IMAGE_FORMAT, Start, game_settings, image_folder, settings_environment, sound, unset,
+        IMAGE_FORMAT, Start, aftermath_beside, game_settings, image_folder, settings_environment,
+        sound, unset,
     };
     use crate::guard::WIDEST;
+
+    /// The game is told `ravana.exe`'s folder for NVIDIA's crash dump
+    /// library only when the dumps are asked for, no folder of the library
+    /// is named, and the library lies beside `ravana.exe`.
+    #[test]
+    fn names_the_crash_dump_library_beside() {
+        let folder =
+            std::env::temp_dir().join(format!("ravana-aftermath-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("ravana.exe");
+        let given = |names: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                names
+                    .iter()
+                    .find(|(asked, _)| *asked == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        let asked: &[(&str, &str)] = &[("RAVANA_AFTERMATH", r"D:\dumps")];
+        assert_eq!(aftermath_beside(given(asked), Some(&program)), None);
+        std::fs::write(folder.join("GFSDK_Aftermath_Lib.x64.dll"), b"stand-in").unwrap();
+        assert_eq!(
+            aftermath_beside(given(asked), Some(&program)),
+            Some(("RAVANA_AFTERMATH_PATH", folder.clone()))
+        );
+        assert_eq!(aftermath_beside(given(&[]), Some(&program)), None);
+        let blank: &[(&str, &str)] = &[("RAVANA_AFTERMATH", " ")];
+        assert_eq!(aftermath_beside(given(blank), Some(&program)), None);
+        let named: &[(&str, &str)] = &[
+            ("RAVANA_AFTERMATH", r"D:\dumps"),
+            ("RAVANA_AFTERMATH_PATH", r"D:\tools"),
+        ];
+        assert_eq!(aftermath_beside(given(named), Some(&program)), None);
+        assert_eq!(aftermath_beside(given(asked), None), None);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     /// The sheet `ravana run --plain` prints before the game's lines on the
     /// reference PC, 80 columns wide and without colour, the lines that end
@@ -699,6 +765,42 @@ pub(crate) mod tests {
         let kept = unset(given.clone(), |variable| variable == "RAVANA_VRR");
         assert!(kept.iter().all(|(variable, _)| *variable != "RAVANA_VRR"));
         assert_eq!(kept.len(), given.len() - 1);
+    }
+
+    /// The game is told the sharpening as a strength, the one left to
+    /// Ravana resolved by the upscaling that runs: 0.5 with DLSS, Ravana's
+    /// choice on an RTX card with DLSS's files or DLAA set, and 0 with the
+    /// game's own upscaler, FSR or no files; one saved wins, off staying
+    /// off with DLSS.
+    #[test]
+    fn tells_the_game_the_sharpening() {
+        let folder = tempfile::tempdir().unwrap();
+        let told = |text: &str, rtx: bool, dlss: bool| {
+            let file = folder.path().join("ravana.toml");
+            std::fs::write(&file, text).unwrap();
+            let config = ravana_core::Config::load(&ravana_core::ConfigOverrides {
+                config_file: Some(file),
+                home: Some(folder.path().to_path_buf()),
+                ..ravana_core::ConfigOverrides::default()
+            })
+            .unwrap();
+            settings_environment(&config, rtx, dlss)
+                .into_iter()
+                .find(|(variable, _)| *variable == "RAVANA_SHARPENING")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(told("", true, true).as_deref(), Some("0.5"));
+        assert_eq!(told("", true, false).as_deref(), Some("0"));
+        let dlaa = "[graphics]\nupscaling = \"dlaa\"\n";
+        assert_eq!(told(dlaa, false, false).as_deref(), Some("0.5"));
+        let game = "[graphics]\nupscaling = \"game\"\n";
+        assert_eq!(told(game, true, true).as_deref(), Some("0"));
+        let fsr = "[graphics]\nupscaling = \"fsr-quality\"\n";
+        assert_eq!(told(fsr, true, true).as_deref(), Some("0"));
+        let off = "[graphics]\nupscaling = \"dlss-quality\"\nsharpening = \"off\"\n";
+        assert_eq!(told(off, true, true).as_deref(), Some("0"));
+        let saved = "[graphics]\nupscaling = \"game\"\nsharpening = 0.75\n";
+        assert_eq!(told(saved, true, true).as_deref(), Some("0.75"));
     }
 
     /// Each rate of the frame-rate ladder from `ravana.toml` to the game's

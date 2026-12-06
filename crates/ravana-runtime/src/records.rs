@@ -100,11 +100,13 @@ fn record_empty(record: usize, number: u16) -> Option<u64> {
 }
 
 /// In place of the invoke: the record's phase marked on this thread while
-/// its function runs, or the phase recorded empty when skipped.
+/// its function runs, or the phase recorded empty when skipped; timed for
+/// the game's split with `RAVANA_GAME_SPLIT=1` (`crate::split`).
 extern "system" fn invoke(record: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
     let at = usize::try_from(record).unwrap_or(0);
     let number = number_of(at);
     let before = phase::enter(number);
+    let entered = crate::split::phase_entered(number);
     let skipped = if skips(number) {
         record_empty(at, number)
     } else {
@@ -115,16 +117,18 @@ extern "system" fn invoke(record: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
             unsafe { std::mem::transmute::<usize, Invoke>(ORIGINAL.load(Ordering::Acquire)) };
         original(record, rdx, r8, r9)
     });
+    crate::split::phase_left(entered);
     phase::leave(before);
     result
 }
 
 /// Puts code in the place of the game's invoke, in the image at `base`
-/// whose executable hashes to `build`, with `RAVANA_PHASE_TIMES=1` or
-/// phases to skip named, its start checked first. Called before the game
-/// runs.
+/// whose executable hashes to `build`, with `RAVANA_PHASE_TIMES=1`, phases
+/// to skip named or `RAVANA_GAME_SPLIT=1`, its start checked first, and
+/// starts the game's split with that switch. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !phase::on() && SKIP_PHASES.get().is_none() {
+    crate::split::start(base);
+    if !phase::on() && SKIP_PHASES.get().is_none() && !crate::split::on() {
         return;
     }
     let Some(passes) = build

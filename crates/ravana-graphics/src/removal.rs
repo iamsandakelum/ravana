@@ -18,7 +18,9 @@
 //! the first error into the report, so a device the runtime removed over
 //! a call it refused, which the records cannot tell, names the call. With
 //! `2` the layer checks the card's work as it runs too, its GPU-based
-//! validation, at a far greater cost.
+//! validation, at a far greater cost. With `RAVANA_AFTERMATH` the report
+//! also waits for the card driver's own dump and names it with the fault
+//! it decodes to, [`crate::aftermath`].
 
 use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
@@ -242,14 +244,16 @@ fn message(queue: &ID3D12InfoQueue, index: u64) -> Option<(i32, i32, String)> {
     Some((message.Severity.0, message.ID.0, text))
 }
 
-/// Names `object` in the records by `text`, made only when they are
-/// kept.
+/// Names `object` in the records by `text`, made only when they are kept
+/// or the card driver's dumps are asked for, whose resource tracking is
+/// told the name too, [`crate::aftermath::named`].
 pub fn name(object: &ID3D12Object, text: impl FnOnce() -> String) {
-    if !KEPT.on() {
+    if !KEPT.on() && !crate::aftermath::wanted() {
         return;
     }
     let wide: Vec<u16> = text().encode_utf16().chain(std::iter::once(0)).collect();
     let _ = unsafe { object.SetName(PCWSTR(wide.as_ptr())) };
+    crate::aftermath::named(object);
 }
 
 /// The name `object` was given for the records; none when it has none.
@@ -279,6 +283,16 @@ pub fn names_of(lists: &[Option<ID3D12CommandList>]) -> String {
         .join(", ")
 }
 
+/// What is known of the lost `device`, a line each: what its records say,
+/// [`records`], then the card driver's dump when NVIDIA Aftermath's dumps
+/// were asked for, waited for, with its files and the fault it decodes
+/// to, [`crate::aftermath::told`].
+pub fn report(device: &ID3D12Device) -> Vec<String> {
+    let mut lines = records(device);
+    lines.extend(crate::aftermath::told());
+    lines
+}
+
 /// What the records of the lost `device` say, a line each: the state the
 /// runtime gives it; each list the card began and did not finish, with
 /// the operations around where it stopped, or the first it had not begun
@@ -288,7 +302,7 @@ pub fn names_of(lists: &[Option<ID3D12CommandList>]) -> String {
 /// nearest it, or that the records hold no fault; and the last indirect
 /// execution the card clamped. A line saying the records were off when
 /// they are.
-pub fn report(device: &ID3D12Device) -> Vec<String> {
+pub fn records(device: &ID3D12Device) -> Vec<String> {
     let mut lines = Vec::new();
     if !KEPT.on() {
         lines.push(String::from("the removal records were off (RAVANA_DRED=0)"));

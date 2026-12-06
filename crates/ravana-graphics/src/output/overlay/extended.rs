@@ -383,7 +383,7 @@ pub(super) fn panel(figures: &Figures) -> Panel {
     let mut panel = Panel::new(COLUMNS);
     let Some(second) = figures.second else {
         panel.note("WAITING FOR THE FIRST SECOND", LABEL);
-        panel.note(ravana_core::panel::BRAND, SAND);
+        panel.foot();
         return panel;
     };
     split(&mut panel, &second, figures);
@@ -402,7 +402,7 @@ pub(super) fn panel(figures: &Figures) -> Panel {
     panel.rank(RANKS[1]);
     draws(&mut panel, &second);
     panel.rank(0);
-    panel.note(ravana_core::panel::BRAND, SAND);
+    panel.foot();
     panel
 }
 
@@ -668,7 +668,7 @@ mod tests {
         assert_eq!(titles(&shortest), Vec::<String>::new());
         assert!(matches!(
             shortest.lines.last(),
-            Some(Row::Text { left, .. }) if joined(left) == ravana_core::panel::BRAND
+            Some(Row::Foot { left, .. }) if joined(left) == ravana_core::panel::BRAND
         ));
         assert_eq!(joined(right_of(&shortest, "FRAME TIME")), "40.0 MS");
     }

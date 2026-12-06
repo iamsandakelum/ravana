@@ -1,8 +1,9 @@
 //! Buffers cut from kept heaps: a table's pieces split, rest and join, the
 //! fullest heap first, one empty heap kept, a refused memory staying
 //! refused; and on the card, placed buffers that carry bytes, share a heap
-//! across submissions, come back once destroyed, and heaps made resident
-//! once for many buffers.
+//! across submissions, come back once destroyed, rest behind submissions
+//! given a value and not yet signalled, and heaps made resident once for
+//! many buffers.
 
 use std::sync::PoisonError;
 
@@ -50,8 +51,8 @@ fn pieces_split_a_heap() {
 }
 
 /// A piece given back rests until the card has finished the submission
-/// signalled when it came back, and only then is cut again; one put back
-/// unused is free at once.
+/// whose value it came back with, and only then is cut again; one put
+/// back unused is free at once.
 #[test]
 fn pieces_rest_until_the_card_is_done() {
     let mut table = table(1);
@@ -235,4 +236,45 @@ fn heaps_are_made_one_at_a_time() {
     assert!(made <= 2, "{made} heaps made for eight pieces of two heaps");
     drop(pieces);
     super::sweep(host);
+}
+
+/// On the card: a placed buffer destroyed while a submission given a value
+/// before has not yet been signalled, as one published to be sent apart
+/// is, gives its piece back to rest until the card has finished that
+/// value, counted: a sweep meanwhile leaves it resting, and one once a
+/// submission has taken that value and the card has run it joins it again.
+/// The buffer is never sent to the card.
+#[test]
+fn pieces_rest_behind_published_submissions() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let buffer = factory::cut(host, Kind::WriteBack, 2 * STEP).unwrap();
+    let waiting = std::time::Instant::now();
+    while host.finished() < crate::host::signalled()
+        && waiting.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let (behind, ahead) = (super::counts()[3], host.number_ahead());
+    drop(buffer);
+    let resting = |stamp: u64| {
+        super::lock(Place::WriteBack)
+            .resting
+            .iter()
+            .any(|&(rests, _)| rests == stamp)
+    };
+    let given = resting(ahead);
+    let counted = super::counts()[3] - behind;
+    super::sweep(host);
+    let kept = resting(ahead);
+    host.run_now(&[]).unwrap();
+    super::sweep(host);
+    assert!(given, "the piece did not rest until the value handed out");
+    assert!(counted >= 1);
+    assert!(kept, "a sweep let the piece go before its value ran");
+    assert!(!resting(ahead));
 }

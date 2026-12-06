@@ -21,8 +21,10 @@ game's own code on your PC.
 <img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
-<img alt="Keyboard and mouse in menus" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus-2EA043?style=flat-square">
+<img alt="Keyboard and mouse in menus and in play" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus%20%C2%B7%20play-2EA043?style=flat-square">
+<img alt="Key prompts that show your keys" src="https://img.shields.io/badge/key%20prompts-your%20keys-2EA043?style=flat-square">
 <img alt="In-game counter and panels on F1, F2 and F3" src="https://img.shields.io/badge/in--game%20panels-F1%20%C2%B7%20F2%20%C2%B7%20F3-2EA043?style=flat-square">
+<img alt="The in-game menu on F4, every page" src="https://img.shields.io/badge/in--game%20menu-F4%2C%20every%20page-2EA043?style=flat-square">
 <img alt="A launch screen with Ravana's settings and the game's own" src="https://img.shields.io/badge/launch%20screen-Ravana%27s%20%2B%20the%20game%27s%20settings-2EA043?style=flat-square">
 <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-2EA043?style=flat-square">
 <img alt="G-SYNC, FreeSync and VRR" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
@@ -31,8 +33,6 @@ game's own code on your PC.
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
 <img alt="Hardware ray tracing, in progress" src="https://img.shields.io/badge/hardware%20ray%20tracing-in%20progress-D29922?style=flat-square">
-<img alt="The in-game menu on F4, every page built, being checked in play" src="https://img.shields.io/badge/in--game%20menu%20%28F4%29-checking%20in%20play-D29922?style=flat-square">
-<img alt="Key prompts that show your keys, in progress" src="https://img.shields.io/badge/key%20prompts-in%20progress-D29922?style=flat-square">
 <img alt="DLSS Frame Generation 2x to 6x, 3x and up on RTX 50, being checked in play" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-D29922?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="AMD FSR upscaling and frame generation, planned" src="https://img.shields.io/badge/AMD%20FSR-planned-6E7681?style=flat-square&logo=amd&logoColor=white">
@@ -99,7 +99,7 @@ different on a PC:
 | Its own version of Direct3D 12 | A translation to the PC's Direct3D 12 |
 | Shader programs compiled for its AMD graphics chip | Those programs recompiled for your graphics card |
 | Fast storage with hardware decompression | A storage engine that uses every core of your processor |
-| Controllers only | Controllers, keyboard and mouse, with on-screen prompts that show your keys (in progress) |
+| Controllers only | Controllers, keyboard and mouse, with on-screen prompts that show your keys |
 
 The result is meant to be the console's picture, the console's frame rate or
 better, and proper PC controls.
@@ -329,24 +329,24 @@ nothing was:
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · ready to play                                        1.0.2.1 · Xbox Series X │
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
 │ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and       │
-│   frame generation    off                          │ NVIDIA's model rebuilds the detail at  │
-│   ray tracing         off · no rays                │ the output's size; the game's own      │
-│   frame rate          30 a second · as the console │ upscaler is the one the console uses.  │
-│   display             fullscreen                   │ ● auto                                 │
-│   output              auto · 2560x1440             │   the game's own                       │
-│   textures            auto · on demand             │   DLAA                    2560x1440    │
-│   card memory         auto · 8 GB on this card     │   DLSS Quality            1706x960     │
-│   dark areas          0.8 · Ravana's default       │   DLSS Balanced           1484x835     │
-│   console             Xbox Series X                │   DLSS Performance        1280x720     │
-│   pipelines           built before play            │   DLSS Ultra Performance  853x480      │
-├────────────────────────────────────────────────────┤ Enter starts the game                  │
-│   get DLSS            ready · Streamline v2.14.16  │ · the 4 saves are backed up first      │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
+│   sharpening          auto · 0.5 with DLSS         │ NVIDIA's model rebuilds the detail at  │
+│   frame generation    off                          │ the output's size; the game's own      │
+│   ray tracing         off · no rays                │ upscaler is the one the console uses.  │
+│   frame rate          30 a second · as the console │ ● auto                                 │
+│   display             fullscreen                   │   the game's own                       │
+│   output              auto · 2560x1440             │   DLAA                    2560x1440    │
+│   textures            auto · on demand             │   DLSS Quality            1706x960     │
+│   card memory         auto · 8 GB on this card     │   DLSS Balanced           1484x835     │
+│   dark areas          0.8 · Ravana's default       │   DLSS Performance        1280x720     │
+│   console             Xbox Series X                │   DLSS Ultra Performance  853x480      │
+│   pipelines           built before play            │ Enter starts the game                  │
+├────────────────────────────────────────────────────┤ · the 4 saves are backed up first      │
+│   get DLSS            ready · Streamline v2.14.16  │ · the pipelines are built before play  │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · DLSS rebuilds 1484x835 to 2560x1440  │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · NIS sharpens DLSS's picture at 0.5   │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -477,7 +477,7 @@ move on.
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game, where it keeps its own files, and which settings file it read |
 | `ravana controls [--defaults]` | Prints the settings of `[controls]`, then every key of every situation and what it presses on the controller, with your changes from `[controls]` marked (`--defaults` leaves them out) |
-| `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
+| `ravana get dlss` · `fsr` · `d3d12` · `aftermath` | Downloads an [optional extra](#optional-extras) from its maker |
 | `ravana get bcpack <file>` | Imports the [BCPack decoder tables](#optional-extras) the game's streamed textures need, from a file you have. Nothing is downloaded |
 
 Every command accepts these options:
@@ -515,6 +515,7 @@ water_reflection_width = "1024"   # is taken here, each with one of its values
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
 upscaling = "auto"                # or "game", "dlaa", "dlss-quality", ...
+sharpening = "auto"               # or "off", 0.25, 0.5, 0.75, 1: NIS on DLSS's picture
 ray_tracing = "off"               # or "software": the game's rays, slow
 dark_areas = 0.8                  # light for places ray tracing would reach, 0 to 4
 
@@ -659,6 +660,7 @@ the console's, given in the last column.
 |---|---|
 | `vram_limit` | How much of the card's memory Ravana plans for. `auto` takes what Windows reports for your card. Set it lower if other programs need the card too |
 | `upscaling` | How the picture is brought to the output's size. `auto`, the default, takes DLSS Balanced on an NVIDIA RTX card once DLSS's files are here (`ravana get dlss`, or D on the launch screen) and the game's own upscaler otherwise, and the launch screen says which and why; `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance` and `dlss-ultra-performance` choose one, and a choice saved wins. A change takes hold at the next start |
+| `sharpening` | How much NVIDIA Image Scaling (NIS) sharpens the picture DLSS makes, the step the console's upscaler leaves out. `auto`, the default, sharpens at 0.5, NVIDIA's middle strength, whenever the upscaling that runs is DLSS in any mode, DLAA too, and not at all with the game's own upscaler; `off` or a strength from 0.25 to 1 is kept as saved, so sharpening turned off stays off with DLSS. Higher brings out more detail and can ring at hard edges. The launch screen reads what `auto` comes to, and in the in-game menu a change takes hold at once while DLSS runs |
 | `ray_tracing` | How the game's traced light, reflections and shadows are made. `off`, the default, lights the world without rays and fills dark areas in (`dark_areas` below); `software` runs the game's own rays on the shader cores, the console's picture but slow; `hardware`, on the card's ray-tracing hardware, is not finished, and the launch screen and the in-game menu show it as not in this build yet. A change takes hold at the next start |
 | `texture_detail` | How much of each streamed texture the card holds. `auto`, the default, keeps every level on a card with 12 GB of its own or more, and on a smaller one asks for a level fewer of every streamed texture while the card's memory runs short, two while it is past its budget, giving them back as room returns, so a big scene stays on the card rather than slowing to a crawl; `on-demand` does that on any card, and `all` always keeps every level the game asks for |
 | `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors. Not used with `ray_tracing = "hardware"`: Ravana builds the structures then, and the game's own traced light reaches those places |
@@ -678,6 +680,7 @@ place wins:
 | Output size | | `RAVANA_OUTPUT` | `[game] output` |
 | Card memory to plan for | | `RAVANA_VRAM_BUDGET_MB`, in MB (6144 for 6 GB) | `[graphics] vram_limit`, in GB |
 | Light in dark areas | | `RAVANA_AMBIENT` | `[graphics] dark_areas` |
+| Sharpening of DLSS's picture | | `RAVANA_SHARPENING`, 0 to 1 | `[graphics] sharpening` |
 | In-game panels' size | | `RAVANA_OVERLAY_SIZE` | `[overlay] size` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail, when a bug report asks for it | | `RAVANA_LOG` | |
@@ -735,6 +738,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_GAME_SETTINGS` | `key=value` pairs, apart by commas | the game's settings `[game]` holds, else none | Writes the game's own settings, by the keys and values of the tables under [Settings](#settings), into every block of settings it applies, before anything reads them; at the first block the log gives every setting as the game holds it, then each value put in beside the game's own. The launcher sets it from `[game]`. Ray tracing, the output size and the frame rate keep their own switches. A save of the game's settings made meanwhile may keep what was put in: name the game's own value to put it back |
 | `RAVANA_LIVE_SETTINGS` | `0` | on | The game's own settings change while it runs: a change made in the in-game menu is handed to the game's settings manager the way its own menu pages hand one over, on the game's own thread, as a copy of the settings in force with the change written in. A setting the game reads at once takes effect in the same frame; one it rebuilds its renderer for waits for the frame reset the game then asks for itself. The log says what was handed over and whether the game took it. With `0`, or a build whose settings code differs from the known one, changes wait for the next start |
 | `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else Ravana's choice for the card; `game` for the runtime started on its own | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file or, with `upscaling` left to Ravana, to `dlss-balanced` on an NVIDIA RTX card whose DLSS files are here and `game` otherwise, and the runtime takes it once DLSS and FSR run |
+| `RAVANA_SHARPENING` | a strength from 0 to 1 | `[graphics] sharpening`, `auto` coming to 0.5 when the upscaling that runs is DLSS and 0 otherwise; 0 for the runtime started on its own | How much NVIDIA Image Scaling sharpens each picture DLSS makes: above 0, NIS's sharpen-only pass from NVIDIA's NIS SDK 1.0.3 runs behind DLSS in the same list, in its linear HDR mode when the game's upscaler works in high dynamic range and its SDR mode otherwise, at NVIDIA's constants for the strength; 0 runs nothing. The launcher sets it from the file, the in-game menu changes it as the game runs, and a pass the card refuses, a format it cannot write among them, is named once in the log and left off for the run, the picture staying as DLSS made it |
 | `RAVANA_STREAMLINE_DIR` | a folder | `data\redist\nvidia-streamline-v2.14.16` in Ravana's home | Where DLSS's Streamline files are loaded from. `sl.interposer.dll` must carry NVIDIA's valid signature, checked without going online, or DLSS stays off and the game's own upscaler runs |
 | `RAVANA_STREAMLINE_LOG` | a folder | none | Streamline writes its own detailed log into the folder |
 | `RAVANA_DLSS_PRESET` | `default`, `e`, `f`, `j`, `k`, `l`, `m` | `default` | The DLSS model for every mode; `default` lets DLSS pick its own |
@@ -761,6 +765,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_TITLE_WATCHDOG` | `1` | off | Leaves the game's own hang watchdog alone, so the game ends itself after any 30-second stall, a long pipeline build included. Ravana otherwise tells it to quit, on the supported build |
 | `RAVANA_DRED` | `0` | on | Keeps Direct3D 12's removal records, so a lost graphics device is logged with whether it hung or faulted, how far each list got and the page it faulted on. Set it before reproducing a device-removed crash for a report |
 | `RAVANA_D3D12_DEBUG` | `1` or `2` | off | Turns on Direct3D 12's debug layer, from Windows' optional Graphics Tools, which checks every call: what it refuses is logged after each submission, and the first error goes into the crash report, naming the call when the device was removed over one. Runs far slower; with `2` the layer also checks the card's work as it runs, its GPU-based validation, slower still |
+| `RAVANA_AFTERMATH` | a folder | off | Has NVIDIA's Nsight Aftermath keep the graphics driver's own dump of a lost card in that folder, a relative one in Ravana's home: `ravana-<pid>-<date>_<time>.nv-gpudmp`, its decode as a `.json` of the same name and the shaders' line tables as `shader-<id>.nvdbg`, which Nsight Graphics opens together. The crash report then names the files and the fault in one line: its kind, the card address, the resource there by Ravana's name for it, still alive or already destroyed, and the shaders at work. Needs an NVIDIA card and NVIDIA's `GFSDK_Aftermath_Lib.x64.dll` (`ravana get aftermath`); the driver then builds every shader with its line tables and tracks every resource, so shader builds and loading are slower. Unset, nothing of NVIDIA's is loaded |
+| `RAVANA_AFTERMATH_PATH` | a folder | beside `ravana.exe`, else `data\redist\nvidia-aftermath-2026.3.0` in Ravana's home | Where `RAVANA_AFTERMATH` loads `GFSDK_Aftermath_Lib.x64.dll` from. It must carry NVIDIA's valid signature, checked without going online, or the dumps stay off and the log says why |
 | `RAVANA_STACKS` | seconds after the start, comma-separated | off | Logs every thread's stack at that time, every thread's line kept, named by module and offset as crash reports are, to see where a game that stopped moving waits |
 | `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. |
 | `RAVANA_CAPTURE_EVERY` | a number of frames | `0`: none | Also saves every n-th frame. Shows when a black or frozen picture starts |
@@ -846,6 +852,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_SKIP_BVH_SKIN` | `1` | off | While no ray-tracing structures are built (neither the game's builder nor host structures, nor the resolves kept by `RAVANA_RT_RESOLVE`), the game's pass that skins the vertices its structures are built from, which it records every frame without asking, runs nothing; wherever structures are built it runs as the game has it. Settled once the card is known, on the supported build, its code checked first. Off until runs show it right |
 | `RAVANA_HOST_STRUCTURES` | `1` | off | Builds the game's ray-tracing structures with DXR 1.1 in Ravana's own card memory as the game records them: bottom levels from its triangles, the console's packed indices and quantised positions unpacked on the card first, top levels from its instances, updates in place, rehydrates and copies, each ending when the game gives its memory back. Ray tracing `hardware` builds them without this switch and traces against them; a lifted program's structure view binds the top level built at its address, or an empty one. Nothing is built on a card below DXR 1.1 or with ray tracing off; the log tells builds, binds and refusals |
 | `RAVANA_RT_POSITIONS_MB` | 1 to 4095 | 256 | The card memory, in MiB, for Ravana's copies of the triangles of the structures it builds, which lifted programs read their hits' corners from, and of each top level's instances; a structure whose copy finds no room is built without one, its hits' corners read as zeros |
+| `RAVANA_RT_OWN_COMPACTION` | `0` | on | With host structures, the bottom levels the game builds neither for updates nor to be compacted are built to be compacted and copied compacted once the card has written their compacted size, at most 64 a call; top levels built after that name the smaller copy and those built before keep the old one alive. `0` keeps them as built |
 | `RAVANA_RAY_LIFT` | `0` | on | With ray tracing `hardware`, keeps every listed trace program's walks of the game's structures, the host structures still built and bound, to tell a fault in the builds from one in the queries |
 | `RAVANA_ACTIVATE_RAYS` | `0` | on | `0` leaves out the pass that activates the screen probes' rays, its dispatches dropped |
 | `RAVANA_WARM_LIBRARY` | `1` | off | A `ravana warm` process keeps the pipelines it builds in the pipeline library and saves it when it ends, so a start loads them from there. For the one process that fills the library |
@@ -1059,6 +1066,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_TABLED_MARKS_CHECK` | `1` | off | With `RAVANA_TABLED_MARKS`, one slot in 16 marked taken is found again the locked way: the backlog's lock is taken and what it holds of the slot compared with what its shadow says, a difference counted on the marks' line and said |
 | `RAVANA_KEPT_TABLES` | `1` | off | A table a draw's list makes afresh, whose views all stand on their own (none left null or showing a stand-in, no constant view over bytes filled into the list's scratch), is kept in a heap of the processor's by its records, and a list making a table of the same records later copies its views in at once with one copy, where it made each view. A kept table stands while what its views show stands, as a view kept per record does. Off until runs show it right |
 | `RAVANA_KEPT_TABLES_CHECK` | `1` | off | With `RAVANA_KEPT_TABLES`, one kept table copied in 16 is made again into slots of its own and compared, every view's bytes and every entry's stride and hold, a difference counted on the kept tables' line and said and the table let go; the list's slots show the views made |
+| `RAVANA_TABLE_CENSUS` | `1` | off | A line a second on what the binds' tables hold and read: per frame the calls and the tables bound made afresh, read where the title put them or read where they lie for want of room, the slots made afresh and the descriptors programs read from tables and pick by a root constant, each also per call; the constant entries of tables made afresh whose bytes lie in the title's graphics heap fed on the card and those elsewhere, and the tables by the same; the distinct records the tables made afresh name in the last frame, the most in a frame this second and so far, and those of the second; the entries programs read other than whole as a descriptor, and the programs that do. For sizing tables bound as lists of slots; costs a bit set for each entry made afresh |
 | `RAVANA_SPANS_QUICK` | `0` | on | A view written into a slot that holds no placed texture view, and may hold none, leaves the lock of the heap's placed views alone. `0` takes it for every view written |
 | `RAVANA_HEAP_SPREAD` | `0` | on | The pass over buffers shaders pick by index looks at a sixteenth of them each frame, and at any new ones. `0` looks at all of them every frame |
 | `RAVANA_BUFFER_KEEP` | `1` | off | The pass over buffers shaders pick by index keeps the range of title memory a buffer slot reads, where it found it again each time it looked: while the slot's record is the one its range came from and still names a view, and what finding it rested on stands, the title's graphics heap while it is fed, else every answer the memory table gives; a range that fell back to the copy holding its buffer is never kept. The ranges are joined by copy as they change, where the pass joined them all each frame. Off until a story run with its check passes |
@@ -1115,11 +1123,12 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_CLAMP_PASS_CALLS` | `1` | off | The checks' shared pass closes on every call of the game's that records, its barriers and the state it sets among them, as it did before it closed on the game's copies and clears alone: many more passes, each a wait on the card, to set beside the default |
 | `RAVANA_CARD_AWAKE` | `0`, `turns` | on | Keeps the card's clocks up between the game's submissions: while one went out in the last quarter second, a small counting program runs on a compute queue of its own, so the driver never sees the card idle and lowers its clocks. `turns` keeps it on and off by turns of 20 seconds, said in the log at each change, to compare the two in one run |
 | `RAVANA_CARD_STAMPS` | `1` | off | Stamps each submission with the card's own clock and tells a line a second of how long the card worked on our submissions and stood between them, a frame, apart from the time Windows takes to hand each over, which the frame line's card time holds |
-| `RAVANA_CARD_TIMES` | `1` | off | Stamps the card's clock in the game's lists each time the program their work runs changes, and tells a line a second of the twenty programs the card spent longest on, by their stages' short hashes, with milliseconds and calls a frame and their share of the card time measured; Ravana's fill light counts as one. Read a frame or two late, for finding what holds the card |
+| `RAVANA_CARD_TIMES` | `1` | off | Stamps the card's clock in the game's lists each time the program their work runs changes, and tells a line a second of the twenty programs the card spent longest on, by their stages' short hashes, with milliseconds and calls a frame and their share of the card time measured; Ravana's fill light counts as one. A list's start counts from its reset to what it records first, Ravana's lead-in lists, their uploads and the moves of the copies their lists name, count as `lead-in`, and the game's barriers before a list's first work count apart as `title barriers before work`; the line also tells the lists started and the lead-ins a frame. Read a frame or two late, for finding what holds the card |
 | `RAVANA_TITLE_WAITS` | `1` | off | Times where the game's own threads wait, on the supported build: at each frame's end for the frame before, for every frame in flight, at the present, in flushes that wait for the card, synchronous read-backs, drains and waits for all queues, and on a list ring with no list free; its submissions and async batches too, and every wait on the card's fences, inside those or outside them. A line a second tells the calls and milliseconds of each, a frame, and the faults taken on the console's monitor and wait instructions the card waits spin on, for finding what the game stands behind |
 | `RAVANA_FENCE_SLEEP` | `1` | off | The game's waits on its card fences sleep until the fence's value is reached, woken the moment it is set, instead of the game's own loop, which watches the value with the console's monitor and wait instructions, two faults Ravana answers on each pass, and never gives its processor core away for the whole wait, the frame-end wait included. A lost device still goes to the game's own wait, which reports it. On the supported build, its code checked first. Off until runs show it right |
 | `RAVANA_PHASE_TIMES` | `1` | off | Tells the game's render phases apart, on the supported build: each list call carries the phase the game was recording when it made it, and a line a second tells the phases that made the most calls, each with its calls, draws, dispatches and, with `RAVANA_CARD_TIMES=1`, card milliseconds a frame, `-` for calls made outside every phase |
 | `RAVANA_SKIP_PHASES` | phase numbers, comma-separated | none | For measured comparisons only: the phases named record nothing but their begin and end, as the game's own empty phases do, so what they would draw keeps what an earlier frame left. The picture changes |
+| `RAVANA_GAME_SPLIT` | `1` | off | Splits the game's own time for a run to read before any of it is cut. The game's render thread, the one longest in its render phases, else the busiest thread the game started, is sampled about 500 times a second: frozen for a few microseconds, its registers and stack words read, and run again. Each sample counts as the game's own code, a call into Ravana running or waiting, a fault being handled, a wait the game made by the place in its code, the system's code, other libraries or nothing known. The phases are timed without the phases they call, with the share entered on the processor's fastest cores. Every thread of the process is read once a second for its processor time, name, whose code started it and the kind of core it would rather run on. Two lines a second: the render thread's frame in milliseconds by what it did, its longest waits and phases, how many samples and how long each froze it; and every thread's processor time a frame, by the game's, Ravana's and others', the busiest named. It also times the game's waits as `RAVANA_TITLE_WAITS=1` does. Off, nothing samples |
 | `RAVANA_TITLE_PACE` | `0` | on | Lets the opening's movie cards play to their end below 30 frames a second, on the supported build: a silent card's movie moves one frame a game frame while the scene that shows it runs by the clock, so at 15 frames a second the card closed halfway, before the game's name. While a card plays, every timeline moves at most a thirtieth of a second a frame, so the card waits for its movie; at 30 frames a second or more nothing changes. A line a second tells the frames held and the card with its frame, and a card that stops is told with the frame it reached. Off until runs show it right |
 | `RAVANA_SCISSOR_TEST` | `full` | the game's scissors | Widens every scissor to the whole target, to tell geometry that is clipped from geometry never drawn |
 | `RAVANA_LIST_POOL` | `0` | on | Command lists that have run are reset and kept, up to 512. `0` makes a new one every time, which costs tens of milliseconds a frame |
@@ -1269,8 +1278,8 @@ key of its button where you are.
 | | Works today | Still to come |
 |---|---|---|
 | Menus and the first screens | Keys (<kbd>Enter</kbd> accepts, <kbd>Esc</kbd> goes back, the arrows move), a left click to accept, a right click to go back, the wheel to scroll | A pointer that hovers over items: the game's menus read none, so the full map's own pointer comes first |
-| Playing | | Trying every key below in play, once the story runs at a playable frame rate: each is already placed on the game's own pad layout and tested against it. The mouse turning the camera one to one, built and on with `RAVANA_MOUSE_CAMERA=1` until a run proves it (until then it turns it through the right stick) |
-| Prompts | Every hint drawn as *your* key in the game's own icon style while you use the keyboard and mouse, and the game's controller buttons while you use a controller, switching on screen the moment you pick up the other: the letter or word on the cap, the signs a keyboard prints (↵ Enter, ⇧ Shift, ⟵ Backspace, ↹ Tab, ⇪ Caps Lock, the arrows), the mouse with its button or wheel filled. Checked in menus and the first screens | Checking the prompts in play, once the story runs at a playable frame rate |
+| Playing | Every key below, each placed on the game's own pad layout and tested against it | The mouse turning the camera one to one as the default: built, and on with `RAVANA_MOUSE_CAMERA=1` until a run proves it (until then it turns it through the right stick) |
+| Prompts | Every hint drawn as *your* key in the game's own icon style while you use the keyboard and mouse, and the game's controller buttons while you use a controller, switching on screen the moment you pick up the other: the letter or word on the cap, the signs a keyboard prints (↵ Enter, ⇧ Shift, ⟵ Backspace, ↹ Tab, ⇪ Caps Lock, the arrows), the mouse with its button or wheel filled. Checked in menus and in play | |
 | Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F4</kbd> menu; one in the game's own settings menu is being looked into |
 
 Keys count only while the game's window is in front, and Ravana never keeps
@@ -1376,10 +1385,12 @@ game waits for the card, the draws a frame and any dropped; the game's memory,
 the card's memory against its budget and the shared GPU memory; the
 processors, the PC's free memory, the commit left and whether the pipelines
 are ready; the PC itself in lines of its own; and history strips of the frame
-rate, the processors and both memories. Every line's text is as large as a
-row's, titles and names included, and the rows' text is as large as text at
-the display's own scale in Windows: on a 16-inch 2560x1600 laptop at 150 to
-175 per cent a line is about 3.5 mm tall. `[overlay] size` in `ravana.toml`
+rate, the processors and both memories. At its foot, as at the foot of the
+extended figures and the menu, stand Ravana's name and version and, at the
+right where the line has room, MADE WITH ♥ IN SRI LANKA. Every line's text is
+as large as a row's, titles and names included, and the rows' text is as
+large as text at the display's own scale in Windows: on a 16-inch 2560x1600
+laptop at 150 to 175 per cent a line is about 3.5 mm tall. `[overlay] size` in `ravana.toml`
 makes it a little smaller or larger. When the panels would not fit the screen
 they shrink together to ten points; then a panel too tall folds into two
 columns where the width allows, the panels and the menu narrow to their lines,
@@ -1460,19 +1471,24 @@ a file with a mistake is not applied, and the keys stay as they were.
 
 ## Optional extras
 
-Ravana fetches each download only when you ask, with `ravana get` or from its
-row on the launch screen, straight from the company that makes it; on an RTX
+Ravana fetches each download only when you ask, with `ravana get` or, but for
+the crash dump library, from its row on the launch screen, straight from the
+company that makes it; on an RTX
 card that lacks DLSS's files the launch screen says so and <kbd>D</kbd> fetches
 them. DLSS upscaling and DLAA run from `ravana get dlss`'s files, and with them
-here the upscaling left to Ravana is DLSS Balanced on an RTX card; FSR and
-frame generation are still planned. The BCPack tables are different: the game needs
-them, and you import them from a file you have.
+here the upscaling left to Ravana is DLSS Balanced on an RTX card; DLSS's
+picture is then sharpened by NVIDIA Image Scaling at 0.5 unless
+`[graphics] sharpening` says otherwise, from NVIDIA's NIS shader, which is
+part of Ravana and needs no download. FSR and frame generation are still
+planned. The BCPack tables are different: the game needs them, and you import
+them from a file you have.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
 | `ravana get dlss` | NVIDIA DLSS upscaling and DLAA, for any RTX card, and frame generation: 2x on RTX 40, up to 6x or dynamic on RTX 50 | NVIDIA's GitHub (Streamline v2.14.16) | ~67 MB | NVIDIA's signature on every file |
 | `ravana get fsr` | AMD FSR upscaling and frame generation for any card: AMD's ML upscaling on Radeon RX 6000 and newer (ML frame generation on RX 9000 with Windows 11), FSR 3.1 on other cards | AMD's GitHub (FSR SDK v2.4.0) | ~83 MB | AMD's signature on every file, and known SHA-256 hashes for two of the three |
 | `ravana get d3d12` | Microsoft's newer Direct3D 12 runtime, only for older Windows builds | nuget.org (Agility SDK 1.614.1) | ~3 MB | Known SHA-256 hashes and Microsoft's signature |
+| `ravana get aftermath` | NVIDIA's Nsight Aftermath library, for [`RAVANA_AFTERMATH`](#switches)'s dumps of a lost graphics card; for bug reports, on NVIDIA cards only | NVIDIA's developer site (Nsight Aftermath SDK 2026.3.0), which asks no login | ~5 MB | Known SHA-256 hashes and NVIDIA's signature |
 | `ravana get bcpack <file>` | Microsoft's BCPack decoder tables, which the game's streamed textures need | A file you already have; nothing is downloaded | 76 KB | Its known SHA-256 hash |
 
 The game streams textures packed as BCPack, the console's lossless texture
@@ -1502,6 +1518,11 @@ for each of NVIDIA's eight files, its size and NVIDIA's signature, such as
 `sl.interposer.dll` at 637.6 KiB and `nvngx_dlss.dll` at 56.2 MiB; the eight
 come to 66.5 MiB.
 
+NVIDIA offers the crash dump library, `GFSDK_Aftermath_Lib.x64.dll`, in the
+`lib\x64` folder of its Nsight Aftermath SDK at developer.nvidia.com/nsight-aftermath;
+Ravana never ships it. `ravana get aftermath` takes it from there, or put your
+own copy beside `ravana.exe`.
+
 Downloads go into `%LOCALAPPDATA%\Ravana\data\redist`, the BCPack tables into
 `data` itself. Each maker's licence is saved beside its files. A file that fails
 a check is deleted, never used.
@@ -1528,10 +1549,12 @@ takes hold: **LIVE** at once, **AT RESET** at the game's next frame reset,
 **NEXT START**, **FIXED** when a switch sets it, **NOT YET** when this build
 cannot honour it yet. The chosen row is marked `»`, its value in gold between
 arrows; under the rows stand what it does and its note, or what the last
-change did, and at the foot the keys. **Display**, **Graphics**, **Lighting**
+change did, then the keys, and at the foot Ravana's name with where it is
+made, as on the other panels. **Display**, **Graphics**, **Lighting**
 and **Performance** hold the settings the launch screen offers, read the same
 way for your PC; a change is saved to `ravana.toml` at once and takes hold at
-the next start; the dark areas' light says when it takes hold only with ray
+the next start, but the sharpening of DLSS's picture takes hold at once while
+DLSS runs; the dark areas' light says when it takes hold only with ray
 tracing off. **Game** holds the game's own settings in groups under gold
 titles, as the launch screen's game settings page groups them, the console's
 value marked `console`; a change is saved to `[game]` at once and the game
@@ -1679,6 +1702,13 @@ For a bug report, send the newest log from `%LOCALAPPDATA%\Ravana\logs`. If
 the report asks for more detail, set `RAVANA_LOG` as it says before running;
 the extra lines go to the log file and the panel stays as it is.
 
+When the graphics card is lost, the message says the card's device was
+removed, and the log holds what Direct3D's records say of it. For more, on an
+NVIDIA card, run `ravana get aftermath` once, set `RAVANA_AFTERMATH` to a folder
+(`$env:RAVANA_AFTERMATH = "C:\dumps"`) and play to the loss again. Send the
+newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
+`.json` and the `.nvdbg` files. Unset it afterwards, as it slows shader builds.
+
 ## Status
 
 **What plays today**
@@ -1688,8 +1718,10 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Controllers, and the keyboard and mouse in menus and the first screens, every key changeable in `ravana.toml`
 - [x] Full screen on the NVIDIA card at the display's own resolution, with frames straight to the display
 - [x] Saves, kept safe in Ravana's data folder
+- [x] The keyboard and mouse in play, with prompts that show your keys in the game's own icon style
+- [x] The in-game menu (<kbd>F4</kbd>): Ravana's settings and the game's own, taking hold while you play, with search, Stats and About
 - [x] The story, loaded and drawn on the graphics card, upscaled by DLSS
-- [ ] **The story's picture and speed** ← dark bars in sunlit rooms, surfaces missing for a moment at camera cuts, and the frame rate are what is being fixed now
+- [ ] **The story's picture and speed** ← the frame rate, still short of 30, surfaces missing for a moment at camera cuts, and bright window and door frames flickering under DLSS are what is being fixed now
 
 <details>
 <summary><b>In detail</b></summary>
@@ -1701,7 +1733,8 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Input system: one controller that is your controllers, keyboard and mouse together
 - [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables
 - [x] The store's queries, answered as an offline console: the game is owned outright, with no add-ons
-- [ ] The keyboard and mouse checked in play, one-to-one mouse aim, prompts checked in play, and a controls page in a menu
+- [x] The keyboard and mouse checked in play, with the prompts
+- [ ] One-to-one mouse aim as the default, and a controls page in a menu
 
 **Shader translator**
 - [ ] The console's 64-lane programs lowered to the PC's 32-lane waves
@@ -1721,6 +1754,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Ray tracing off, the default, or the game's own rays on the shader cores, chosen on the launch screen and in the in-game menu (`[graphics] ray_tracing`)
 - [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
 - [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline
+- [ ] NVIDIA Image Scaling's sharpening of DLSS's picture, 0.5 with DLSS unless set (`[graphics] sharpening`): built, being checked in play
 - [ ] DLSS Frame Generation, two to six frames shown for each drawn: built, being checked in play
 - [ ] Hardware ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card and its traced light run as ray queries (in progress)
 - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
@@ -1741,14 +1775,14 @@ the extra lines go to the log file and the panel stays as it is.
   - [x] The help: `ravana --help`, `ravana COMMAND --help` and `ravana help COMMAND`, built from the command line's own definition
 - [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the game's own with the console's values, the optional downloads, your saves and your logs
 - [x] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>)
+- [x] In-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller, with Ravana's own settings, the game's own (taking hold while you play), Stats and About
 
 **What comes after**
 - [ ] The start screen in full
 - [ ] The story at a steady 30 fps on the reference laptop
-- [ ] One-to-one mouse aim, and every key and prompt checked in play
+- [ ] One-to-one mouse aim as the default
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
-- [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, the game's own (taking hold while you play), Stats and About; checking in play next
 
 ## Measured on the reference laptop
 
@@ -1890,7 +1924,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-programs` | The shader translator: the console GPU's archives, containers and machine code read, and its programs lowered from 64-lane to 32-lane waves and written as DXIL | 25,682 of 25,694 programs |
 | `crates/ravana-watch` | What the game writes to its memory, and when, so the card's copies stay current | Working |
 | `crates/ravana-input` | The console's input system: controllers through XInput, and the keyboard and mouse placed on the game's own actions, situation by situation | Working; one-to-one aim next |
-| `crates/ravana-prompts` | Button prompts for the keyboard and mouse: pictures of your keys added to the game's own icons, in its style, shown for the situation you are in | Working in menus; in play not checked yet |
+| `crates/ravana-prompts` | Button prompts for the keyboard and mouse: pictures of your keys added to the game's own icons, in its style, shown for the situation you are in | Working, in menus and in play |
 | `crates/ravana-audio` | The console's audio hardware: co-processor, Opus and XMA2 decoding, effects | Working |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats, and BCPack unpacking | Done for textures |
 | `crates/ravana-loader` | Prepares the game's executable | Done |
@@ -1933,6 +1967,10 @@ tables are not part of Ravana either: you import your own copy.
 
 The GPU tiling tables in `crates/ravana-formats` come from AMD's open-source
 address library, under the MIT licence; its notice is kept in those files.
+
+The sharpening pass in `crates/ravana-graphics/src/upscale/nis` is NVIDIA's
+NIS SDK 1.0.3 shader and header, unchanged, under the MIT licence; NVIDIA's
+notice is kept beside them in `LICENSE.txt` and in each file.
 
 The XMA2 audio decoder in `crates/ravana-audio` reads frames as FFmpeg's WMA
 Pro decoder does and holds its code books, under the LGPL 2.1 or later, used

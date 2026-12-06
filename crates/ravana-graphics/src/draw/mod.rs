@@ -23,6 +23,7 @@ pub mod bake;
 pub mod batch;
 pub mod binder;
 pub mod buffers;
+pub mod census;
 pub mod clamp;
 pub mod clamped;
 pub mod constants;

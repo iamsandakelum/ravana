@@ -107,6 +107,24 @@ fn a_first_read_lands_its_run() {
     assert_eq!(runs(), Vec::<(usize, usize)>::new());
 }
 
+/// The plain handler of the fault-tolerant routines, asked for once the
+/// watch's handler is in place, as a test of another crate may ask for it
+/// at any moment, is not put in front of it: a read of one of Ravana's own
+/// routines still lands a held run rather than failing before the watch's
+/// handler sees it.
+#[test]
+fn the_plain_handler_stays_behind_the_watch() {
+    let _serial = serial();
+    let pages = Pages::new();
+    assert!(ravana_sys::safe::install());
+    let at = pages.page(3) + 32;
+    lock(&PUT).push((at, vec![0x5D; 16]));
+    assert!(hold(at, at + 16).is_some());
+    let mut out = [0_u8; 16];
+    assert!(ravana_sys::safe::read(at, &mut out));
+    assert_eq!(out, [0x5D; 16]);
+}
+
 /// The game's store lands the run first, its own byte going in after what
 /// was put in, the lander told it was the game's touch; the game's load of
 /// another held run lands that one.
