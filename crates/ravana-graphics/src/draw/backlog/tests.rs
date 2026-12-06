@@ -575,6 +575,29 @@ fn batches_take_the_same_change_once() {
     assert!(queued_now(5));
 }
 
+/// A slot marked taken at the write it is queued at counts as not queued
+/// at once, its shadow saying 0, while one marked at a write it was
+/// written again past stays queued; the next look takes the marked one out
+/// and serves the other; a slot past the shadow is not marked.
+#[test]
+fn marked_slots_go_at_the_next_look() {
+    let shadow = Arc::new(Shadow::new(64));
+    let mut marked = Backlog::new(Arc::clone(&shadow));
+    marked.write(3, 1, 0, false);
+    marked.write(5, 1, 0, false);
+    let (three, five) = (write_of(&marked, 3), write_of(&marked, 5));
+    assert!(shadow.mark_taken(3, three));
+    assert!(!marked.queued(3));
+    assert_eq!(shadow.untaken(3), Some(0));
+    marked.write(5, 2, 0, false);
+    assert!(shadow.mark_taken(5, five));
+    assert!(marked.queued(5));
+    assert_eq!(marked.census(10).entries, 1);
+    assert_eq!(served(&mut marked, 10, 8), [5]);
+    assert_eq!(marked.len(), 1);
+    assert!(!shadow.mark_taken(64, three));
+}
+
 /// A batch takes a slot out while it is still at the write it was found
 /// queued at, leaves one written again since, and takes one out whatever
 /// its write when told to.

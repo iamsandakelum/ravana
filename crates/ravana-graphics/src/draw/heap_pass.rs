@@ -980,7 +980,7 @@ pub fn slot_made_with(
     };
     if outdated
         .iter()
-        .any(|&old| state.shadow.write(old) != Some(0))
+        .any(|&old| state.shadow.untaken(old) != Some(0))
     {
         let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
         for &old in &outdated {
