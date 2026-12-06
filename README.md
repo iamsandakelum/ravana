@@ -21,8 +21,10 @@ game's own code on your PC.
 <img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
-<img alt="Keyboard and mouse in menus" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus-2EA043?style=flat-square">
+<img alt="Keyboard and mouse in menus and in play" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus%20%C2%B7%20play-2EA043?style=flat-square">
+<img alt="Key prompts that show your keys" src="https://img.shields.io/badge/key%20prompts-your%20keys-2EA043?style=flat-square">
 <img alt="In-game counter and panels on F1, F2 and F3" src="https://img.shields.io/badge/in--game%20panels-F1%20%C2%B7%20F2%20%C2%B7%20F3-2EA043?style=flat-square">
+<img alt="The in-game menu on F4, every page" src="https://img.shields.io/badge/in--game%20menu-F4%2C%20every%20page-2EA043?style=flat-square">
 <img alt="A launch screen with Ravana's settings and the game's own" src="https://img.shields.io/badge/launch%20screen-Ravana%27s%20%2B%20the%20game%27s%20settings-2EA043?style=flat-square">
 <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-2EA043?style=flat-square">
 <img alt="G-SYNC, FreeSync and VRR" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
@@ -31,8 +33,6 @@ game's own code on your PC.
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
 <img alt="Hardware ray tracing, in progress" src="https://img.shields.io/badge/hardware%20ray%20tracing-in%20progress-D29922?style=flat-square">
-<img alt="The in-game menu on F4, every page built, being checked in play" src="https://img.shields.io/badge/in--game%20menu%20%28F4%29-checking%20in%20play-D29922?style=flat-square">
-<img alt="Key prompts that show your keys, in progress" src="https://img.shields.io/badge/key%20prompts-in%20progress-D29922?style=flat-square">
 <img alt="DLSS Frame Generation 2x to 6x, 3x and up on RTX 50, being checked in play" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-D29922?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="AMD FSR upscaling and frame generation, planned" src="https://img.shields.io/badge/AMD%20FSR-planned-6E7681?style=flat-square&logo=amd&logoColor=white">
@@ -99,7 +99,7 @@ different on a PC:
 | Its own version of Direct3D 12 | A translation to the PC's Direct3D 12 |
 | Shader programs compiled for its AMD graphics chip | Those programs recompiled for your graphics card |
 | Fast storage with hardware decompression | A storage engine that uses every core of your processor |
-| Controllers only | Controllers, keyboard and mouse, with on-screen prompts that show your keys (in progress) |
+| Controllers only | Controllers, keyboard and mouse, with on-screen prompts that show your keys |
 
 The result is meant to be the console's picture, the console's frame rate or
 better, and proper PC controls.
@@ -1274,8 +1274,8 @@ key of its button where you are.
 | | Works today | Still to come |
 |---|---|---|
 | Menus and the first screens | Keys (<kbd>Enter</kbd> accepts, <kbd>Esc</kbd> goes back, the arrows move), a left click to accept, a right click to go back, the wheel to scroll | A pointer that hovers over items: the game's menus read none, so the full map's own pointer comes first |
-| Playing | | Trying every key below in play, once the story runs at a playable frame rate: each is already placed on the game's own pad layout and tested against it. The mouse turning the camera one to one, built and on with `RAVANA_MOUSE_CAMERA=1` until a run proves it (until then it turns it through the right stick) |
-| Prompts | Every hint drawn as *your* key in the game's own icon style while you use the keyboard and mouse, and the game's controller buttons while you use a controller, switching on screen the moment you pick up the other: the letter or word on the cap, the signs a keyboard prints (↵ Enter, ⇧ Shift, ⟵ Backspace, ↹ Tab, ⇪ Caps Lock, the arrows), the mouse with its button or wheel filled. Checked in menus and the first screens | Checking the prompts in play, once the story runs at a playable frame rate |
+| Playing | Every key below, each placed on the game's own pad layout and tested against it | The mouse turning the camera one to one as the default: built, and on with `RAVANA_MOUSE_CAMERA=1` until a run proves it (until then it turns it through the right stick) |
+| Prompts | Every hint drawn as *your* key in the game's own icon style while you use the keyboard and mouse, and the game's controller buttons while you use a controller, switching on screen the moment you pick up the other: the letter or word on the cap, the signs a keyboard prints (↵ Enter, ⇧ Shift, ⟵ Backspace, ↹ Tab, ⇪ Caps Lock, the arrows), the mouse with its button or wheel filled. Checked in menus and in play | |
 | Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F4</kbd> menu; one in the game's own settings menu is being looked into |
 
 Keys count only while the game's window is in front, and Ravana never keeps
@@ -1710,8 +1710,10 @@ newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 - [x] Controllers, and the keyboard and mouse in menus and the first screens, every key changeable in `ravana.toml`
 - [x] Full screen on the NVIDIA card at the display's own resolution, with frames straight to the display
 - [x] Saves, kept safe in Ravana's data folder
+- [x] The keyboard and mouse in play, with prompts that show your keys in the game's own icon style
+- [x] The in-game menu (<kbd>F4</kbd>): Ravana's settings and the game's own, taking hold while you play, with search, Stats and About
 - [x] The story, loaded and drawn on the graphics card, upscaled by DLSS
-- [ ] **The story's picture and speed** ← dark bars in sunlit rooms, surfaces missing for a moment at camera cuts, and the frame rate are what is being fixed now
+- [ ] **The story's picture and speed** ← the frame rate, still short of 30, surfaces missing for a moment at camera cuts, and bright window and door frames flickering under DLSS are what is being fixed now
 
 <details>
 <summary><b>In detail</b></summary>
@@ -1723,7 +1725,8 @@ newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 - [x] Input system: one controller that is your controllers, keyboard and mouse together
 - [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables
 - [x] The store's queries, answered as an offline console: the game is owned outright, with no add-ons
-- [ ] The keyboard and mouse checked in play, one-to-one mouse aim, prompts checked in play, and a controls page in a menu
+- [x] The keyboard and mouse checked in play, with the prompts
+- [ ] One-to-one mouse aim as the default, and a controls page in a menu
 
 **Shader translator**
 - [ ] The console's 64-lane programs lowered to the PC's 32-lane waves
@@ -1763,14 +1766,14 @@ newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
   - [x] The help: `ravana --help`, `ravana COMMAND --help` and `ravana help COMMAND`, built from the command line's own definition
 - [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the game's own with the console's values, the optional downloads, your saves and your logs
 - [x] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>)
+- [x] In-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller, with Ravana's own settings, the game's own (taking hold while you play), Stats and About
 
 **What comes after**
 - [ ] The start screen in full
 - [ ] The story at a steady 30 fps on the reference laptop
-- [ ] One-to-one mouse aim, and every key and prompt checked in play
+- [ ] One-to-one mouse aim as the default
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
-- [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, the game's own (taking hold while you play), Stats and About; checking in play next
 
 ## Measured on the reference laptop
 
@@ -1912,7 +1915,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-programs` | The shader translator: the console GPU's archives, containers and machine code read, and its programs lowered from 64-lane to 32-lane waves and written as DXIL | 25,682 of 25,694 programs |
 | `crates/ravana-watch` | What the game writes to its memory, and when, so the card's copies stay current | Working |
 | `crates/ravana-input` | The console's input system: controllers through XInput, and the keyboard and mouse placed on the game's own actions, situation by situation | Working; one-to-one aim next |
-| `crates/ravana-prompts` | Button prompts for the keyboard and mouse: pictures of your keys added to the game's own icons, in its style, shown for the situation you are in | Working in menus; in play not checked yet |
+| `crates/ravana-prompts` | Button prompts for the keyboard and mouse: pictures of your keys added to the game's own icons, in its style, shown for the situation you are in | Working, in menus and in play |
 | `crates/ravana-audio` | The console's audio hardware: co-processor, Opus and XMA2 decoding, effects | Working |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats, and BCPack unpacking | Done for textures |
 | `crates/ravana-loader` | Prepares the game's executable | Done |
