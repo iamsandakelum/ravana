@@ -682,7 +682,7 @@ fn served_at(program: &Program, block: usize) -> Option<Served> {
 /// compares of a first-lane read with the VGPR it read and `carried` not
 /// at all.
 fn narrowing(ops: &[Op], exec: Register, carried: Register) -> Option<(Vec<Value>, Vec<Value>)> {
-    let mut firsts: FastMap<Value, Value> = FastMap::default();
+    let mut read_from: FastMap<Value, Value> = FastMap::default();
     let (mut compares, mut reads) = (Vec::new(), Vec::new());
     for op in ops {
         let name = op.machine.name();
@@ -695,7 +695,7 @@ fn narrowing(ops: &[Op], exec: Register, carried: Register) -> Option<(Vec<Value
             else {
                 return None;
             };
-            firsts.insert(value, op.read(Register::vector(u16::from(register)))?);
+            read_from.insert(value, op.read(Register::vector(u16::from(register)))?);
             continue;
         }
         let Some(mask) = written(op, exec) else {
@@ -711,7 +711,7 @@ fn narrowing(ops: &[Op], exec: Register, carried: Register) -> Option<(Vec<Value
         };
         let first = op.read(Register::scalar(u16::from(code)))?;
         let lane = op.read(Register::vector(u16::from(register)))?;
-        if firsts.get(&first) != Some(&lane) {
+        if read_from.get(&first) != Some(&lane) {
             return None;
         }
         compares.push(mask);

@@ -617,13 +617,13 @@ fn trail(
     (block, op): (usize, usize),
 ) -> String {
     let program = kept.program;
-    let carries = |value: &Value| of.get(value).is_some_and(|&node| node != Node::FALSE);
+    let followed = |value: &Value| of.get(value).is_some_and(|&node| node != Node::FALSE);
     let held = &program.blocks[block].ops[op];
     let operands = operand_reads(program, held);
     let Some(&(register, first)) = held
         .reads
         .iter()
-        .find(|(register, value)| operands.contains(register) && carries(value))
+        .find(|(register, value)| operands.contains(register) && followed(value))
     else {
         return String::new();
     };
@@ -668,14 +668,14 @@ fn trail(
         let source = writer
             .reads
             .iter()
-            .find(|(register, read)| data.contains(register) && carries(read))
+            .find(|(register, read)| data.contains(register) && followed(read))
             .map(|&(_, read)| read);
         let old = writer
             .writes
             .iter()
             .find(|&&(_, written)| written == value)
             .and_then(|&(register, _)| writer.read(register))
-            .filter(|read| carries(read));
+            .filter(|read| followed(read));
         let (how, next) = match (source, old) {
             (Some(read), _) => ("", Some(read)),
             (None, Some(read)) => (" kept", Some(read)),
