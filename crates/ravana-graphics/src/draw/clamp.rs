@@ -85,7 +85,9 @@ pub fn made_for(kind: u32) -> bool {
 /// others are clamped unfolded. Such a card folds nothing it runs, so the
 /// clamps' pass took every such dispatch for nothing, some 260 a frame and
 /// 3.3 ms of the card's in the prison: `RAVANA_UNFOLDED_INDIRECT`, only
-/// when set to 1.
+/// when set to 1. D3D12 documents 65,535 groups along an axis and nothing
+/// checks an indirect record against it, so this stands only on a card
+/// [`widest`] finds running wider; any other keeps the fold.
 static UNFOLDED: Flag = Flag::new("RAVANA_UNFOLDED_INDIRECT", Rule::OnlyIfOne);
 
 /// Whether the tests run indirect dispatches unfolded whatever the switch
