@@ -697,18 +697,19 @@ fn fetched(thread: u32, wave: u32) -> [u32; 4] {
 /// console waves of 32 by widening it for the fetch; every lane below 16
 /// then stores the value of the lane the selectors pick in the other row,
 /// where no lane runs the branch. By default, as none of them is a scene
-/// kernel, none is widened.
+/// kernel, only the one in console waves of 64 skipped on SCC is widened,
+/// as built, its other forms all inexact; the others are not.
 #[test]
 fn fetches_inactive_lanes_in_a_branch_taken_whole() {
     let every = LadderSwitches {
         wide: WaveWide::Every,
         ..LadderSwitches::default()
     };
-    for (wave64, on_scc, rung) in [
-        (true, false, Rung::Skips),
-        (true, true, Rung::Widened),
-        (false, false, Rung::FetchWidened),
-        (false, true, Rung::FetchWidened),
+    for (wave64, on_scc, rung, widened) in [
+        (true, false, Rung::Skips, false),
+        (true, true, Rung::Widened, true),
+        (false, false, Rung::FetchWidened, false),
+        (false, true, Rung::FetchWidened, false),
     ] {
         let wave = if wave64 { WAVE } else { WAVE / 2 };
         let case = format!("wave64 {wave64}, on SCC {on_scc}");
@@ -727,8 +728,9 @@ fn fetches_inactive_lanes_in_a_branch_taken_whole() {
         assert!(refusal.outside_branch(), "{case}: {}", refusal.reason);
         assert!(!lowered.needs.is_empty(), "{case}");
         let (_, by_default) = laddered(&native, LadderSwitches::default());
-        assert!(
-            !matches!(by_default, Rung::Widened | Rung::FetchWidened),
+        assert_eq!(
+            matches!(by_default, Rung::Widened | Rung::FetchWidened),
+            widened,
             "{case}: {by_default:?}"
         );
         let (made, got) = laddered(&native, every);
@@ -861,9 +863,9 @@ fn widens_an_scc_set_in_a_branch() {
 /// widened as it was built before any other rung with the ladder's
 /// switches as they are by default, so the wave OR in a branch of each of
 /// a group's two console waves takes every lane of its console wave, as on
-/// the console; the same program by another digest takes a rung of local
-/// waves, each half on its own; and with the switch at `never` it is not
-/// widened either.
+/// the console; the same program by another digest is widened as built
+/// too, before the forms of local waves that would leave each half on its
+/// own; and with the switch at `never` it is not widened either.
 #[test]
 fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
     let native = program(&words(&ored_below(true)), THREADS, 0);
@@ -880,8 +882,9 @@ fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
             }
         }
     }
-    let (_, elsewhere) = laddered(&native, LadderSwitches::default());
-    assert_ne!(elsewhere, Rung::Widened);
+    let (elsewhere, other) = laddered(&native, LadderSwitches::default());
+    assert_eq!(other, Rung::Widened);
+    assert_eq!(elsewhere.unwrap().finished.inexact, [] as [&str; 0]);
     let never = LadderSwitches {
         wide: WaveWide::Never,
         ..LadderSwitches::default()
