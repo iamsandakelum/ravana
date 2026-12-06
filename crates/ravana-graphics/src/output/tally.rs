@@ -1,0 +1,70 @@
+//! Counts kept on each thread and added to shared totals in batches, so
+//! the list threads counting at once do not meet on one count's line of
+//! memory at every call: a thread adds what it holds to the totals at
+//! every [`BATCH`]th count of its own, so a total read meanwhile lacks at
+//! most that many of each thread's, which shows up at a later reading.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::LocalKey;
+
+/// The counts a thread holds before adding them to the totals; one in
+/// tests, whose figures are read at once.
+pub const BATCH: u32 = if cfg!(test) { 1 } else { 64 };
+
+/// A thread's held counts of `N` kinds, and how many it holds.
+pub type Held<const N: usize> = Cell<([u64; N], u32)>;
+
+/// Counts one of kind `which` in this thread's `held`, adding everything
+/// held to `totals` at every [`BATCH`]th.
+pub fn add<const N: usize>(
+    held: &'static LocalKey<Held<N>>,
+    totals: &[AtomicU64; N],
+    which: usize,
+) {
+    held.with(|cell| {
+        let (mut counts, mut since) = cell.get();
+        if let Some(count) = counts.get_mut(which) {
+            *count += 1;
+        }
+        since += 1;
+        if since >= BATCH {
+            for (total, count) in totals.iter().zip(&mut counts) {
+                if *count != 0 {
+                    total.fetch_add(*count, Ordering::Relaxed);
+                    *count = 0;
+                }
+            }
+            since = 0;
+        }
+        cell.set((counts, since));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{Held, add};
+
+    thread_local! {
+        /// The test's held counts.
+        static HELD: Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+    }
+
+    /// Counts reach the totals by kind, a kind past the counts adding to
+    /// none, and counts on other threads reach them too.
+    #[test]
+    fn counts_reach_their_totals() {
+        let totals = [const { AtomicU64::new(0) }; 3];
+        add(&HELD, &totals, 0);
+        add(&HELD, &totals, 2);
+        add(&HELD, &totals, 2);
+        add(&HELD, &totals, 7);
+        std::thread::scope(|scope| {
+            scope.spawn(|| add(&HELD, &totals, 1));
+        });
+        let read = totals.each_ref().map(|total| total.load(Ordering::Relaxed));
+        assert_eq!(read, [1, 1, 2]);
+    }
+}

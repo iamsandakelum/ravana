@@ -350,6 +350,9 @@ fn null_lingered(host: &Host) {
     if over.is_empty() {
         return;
     }
+    crate::descriptor::kept::forget_holding(
+        |held| matches!(held, crate::descriptor::pc::Held::Registry(shown) if over.iter().any(|gone| Arc::ptr_eq(shown, gone))),
+    );
     crate::descriptor::heap::each_visible(|heap| {
         let Some(pc) = heap.made_card_side() else {
             return;

@@ -64,12 +64,18 @@ static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// Counts one of `what`.
+thread_local! {
+    /// This thread's counts not yet added to [`COUNTS`].
+    static HELD: crate::output::tally::Held<COUNTED> =
+        const { std::cell::Cell::new(([0; COUNTED], 0)) };
+}
+
+/// Counts one of `what`, held on this thread a while.
 fn tally(what: Counted) {
-    if !SPEAKING.swap(true, Ordering::Relaxed) {
+    if !SPEAKING.load(Ordering::Relaxed) && !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    COUNTS[what as usize].fetch_add(1, Ordering::Relaxed);
+    crate::output::tally::add(&HELD, &COUNTS, what as usize);
 }
 
 /// Whether constants are on 256 bytes and bound in place:

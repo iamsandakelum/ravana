@@ -6,7 +6,9 @@
 //! title fills its tables, with constants, a root constant view and root
 //! views of buffers. It tells the microseconds a call took to bind, each
 //! frame, with all three tables, with the mirrored one alone, with the
-//! fresh ones alone and with none.
+//! fresh ones alone and with none, and with all three tables on eight
+//! threads at once, each with its own list and its own part of the ring,
+//! as the title's lists are bound.
 
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -29,6 +31,7 @@ use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::write::{constant, shader_resource, unordered};
 use crate::draw::binder::Call;
 use crate::draw::heap_pass::forget_heap;
+use crate::draw::plan::TablePlan;
 use crate::draw::run::bind_call;
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -49,6 +52,9 @@ const PER_LIST: usize = 20;
 
 /// Frames bound, the first warming what binding keeps.
 const FRAMES: usize = 4;
+
+/// Threads binding at once in the crowded frames.
+const THREADS: usize = 8;
 
 /// Materials the calls draw on.
 const MATERIALS: u32 = 64;
@@ -95,12 +101,17 @@ struct Scene {
     buffers: Vec<u64>,
     /// Where the buffers to write start.
     written: Vec<u64>,
-    /// Every object made, to let go at the end.
-    objects: Vec<*mut c_void>,
-    /// The heap of the materials' records.
-    records: *mut c_void,
-    /// The shader-visible heap the tables are filled into.
-    ring: *mut c_void,
+    /// Every object made, by address, to let go at the end.
+    objects: Vec<usize>,
+    /// The heap of the materials' records, by address.
+    records: usize,
+    /// The shader-visible heap the tables are filled into, by address.
+    ring: usize,
+}
+
+/// The title heap at `address`.
+fn heap_at<'a>(address: usize) -> &'a DescriptorHeap {
+    unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance_mut(address)) }
 }
 
 /// A title view heap of `count` slots, shader visible when `visible`.
@@ -292,14 +303,18 @@ fn scene() -> Scene {
     for material in 0..MATERIALS {
         write_material(heap, material, &named);
     }
-    let objects = [readable, writable, textures].concat();
+    let objects = [readable, writable, textures]
+        .concat()
+        .into_iter()
+        .map(<*mut c_void>::expose_provenance)
+        .collect();
     Scene {
         _memory: memory,
         buffers,
         written,
         objects,
-        records,
-        ring: view_heap(RING, true),
+        records: records.expose_provenance(),
+        ring: view_heap(RING, true).expose_provenance(),
     }
 }
 
@@ -404,8 +419,10 @@ fn pipeline(host: &Host, read: [bool; 3]) -> HostPipeline {
         structures: Vec::new(),
         lift: None,
     };
+    let plan = TablePlan::of(&resources, &program.views);
     let stage = StageBinding {
         shader: intern("compute", &[0xC5; 32]),
+        plan,
         translation: Arc::new(Translation {
             program,
             stores: Stores {
@@ -464,14 +481,16 @@ fn materials() -> Vec<u32> {
     picked
 }
 
-/// Fills the tables of call `call` of `material` into the ring of `scene`
-/// as the title does, by copies of the material's records: the handles of
-/// its three tables.
-fn fill(scene: &Scene, call: usize, material: u32) -> [u64; 3] {
-    let records = unsafe { Object::<DescriptorHeap>::state(scene.records) };
-    let ring = unsafe { Object::<DescriptorHeap>::state(scene.ring) };
-    let first =
-        u32::try_from(call % usize::try_from(RING / RECORDS).unwrap_or(1)).unwrap_or(0) * RECORDS;
+/// Fills the tables of call `call` of `material` into part `part` of
+/// `parts` of the ring of `scene` as the title does, by copies of the
+/// material's records: the handles of its three tables.
+fn fill(scene: &Scene, (part, parts): (usize, usize), call: usize, material: u32) -> [u64; 3] {
+    let records = heap_at(scene.records);
+    let ring = heap_at(scene.ring);
+    let room = usize::try_from(RING).unwrap_or(0) / parts;
+    let records_each = usize::try_from(RECORDS).unwrap_or(1);
+    let place = part * room + call % (room / records_each) * records_each;
+    let first = u32::try_from(place).unwrap_or(0);
     let mut handles = [0; 3];
     let mut offset = 0;
     for (table, &size) in TABLES.iter().enumerate() {
@@ -484,21 +503,125 @@ fn fill(scene: &Scene, call: usize, material: u32) -> [u64; 3] {
     handles
 }
 
-/// Binds [`FRAMES`] frames of calls of `pipeline` over `scene` on `host`:
-/// the microseconds a call took to bind, each frame.
-fn bind_frames(host: &Host, scene: &Scene, pipeline: &HostPipeline) -> Vec<f64> {
-    let picked = materials();
+/// The ways of binding a frame is bound with, each a switch of its own
+/// that the bench turns on for its thread alone.
+#[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a switch of its own the bench turns on for its thread"
+)]
+struct Ways {
+    /// Tables made afresh found again by their records alone,
+    /// `RAVANA_TABLES_BY_RECORDS`.
+    by_records: bool,
+    /// Copies of title memory kept by the lists that found them,
+    /// `RAVANA_FIND_MEMO`.
+    find_memo: bool,
+    /// Views made once per record and kept, `RAVANA_KEPT_VIEWS`.
+    kept_views: bool,
+    /// Records decoded with no lock, `RAVANA_VIEW_TABLE_UNLOCKED`.
+    unlocked: bool,
+    /// A record's view made readable once a list while nothing it rests
+    /// on moved, `RAVANA_READY_ONCE`.
+    ready_once: bool,
+}
+
+impl Ways {
+    /// Every way on.
+    const ALL: Self = Self {
+        by_records: true,
+        find_memo: true,
+        kept_views: true,
+        unlocked: true,
+        ready_once: true,
+    };
+
+    /// No way on.
+    const NONE: Self = Self {
+        by_records: false,
+        find_memo: false,
+        kept_views: false,
+        unlocked: false,
+        ready_once: false,
+    };
+
+    /// Turns the ways on for this thread, or off.
+    fn take(self) {
+        crate::draw::tables::TESTED.set(self.by_records);
+        crate::list::found::TESTED.set(self.find_memo);
+        crate::descriptor::kept::TESTED.set(self.kept_views);
+        crate::descriptor::table::LOCKED_TESTED.set(!self.unlocked);
+        crate::draw::tables::READY_TESTED.set(self.ready_once);
+    }
+
+    /// What the ways are called on the bench's lines.
+    fn told(self) -> &'static str {
+        match (
+            self.unlocked,
+            self.by_records,
+            self.find_memo,
+            self.kept_views,
+            self.ready_once,
+        ) {
+            (false, false, false, false, false) => "as before",
+            (true, false, false, false, false) => "records read unlocked",
+            (true, true, false, false, false) => "and tables by records",
+            (true, true, true, false, false) => "and copies kept",
+            (true, true, true, true, false) => "and views kept",
+            (true, true, true, true, true) => "every way on",
+            _ => "some ways on",
+        }
+    }
+}
+
+/// The ways the bench binds with, one more on at each step.
+const WAYS: [Ways; 6] = [
+    Ways::NONE,
+    Ways {
+        unlocked: true,
+        ..Ways::NONE
+    },
+    Ways {
+        unlocked: true,
+        by_records: true,
+        ..Ways::NONE
+    },
+    Ways {
+        unlocked: true,
+        by_records: true,
+        find_memo: true,
+        ..Ways::NONE
+    },
+    Ways {
+        ready_once: false,
+        ..Ways::ALL
+    },
+    Ways::ALL,
+];
+
+/// Binds [`FRAMES`] frames of calls of `pipeline` over part `part` of
+/// `parts` of the ring of `scene` on `host`, with a list of its own and
+/// the ways `ways`: the time binding took, each frame.
+fn bind_part(
+    host: &Host,
+    scene: &Scene,
+    (pipeline, ways): (&HostPipeline, Ways),
+    (part, parts): (usize, usize),
+) -> Vec<Duration> {
+    ways.take();
+    let mut picked = materials();
+    picked.rotate_left(part * 97 % CALLS);
     let mut list = HostList::fresh(host).unwrap();
     let mut state = DrawState {
         compute: vec![Root::None; 8],
         ..DrawState::default()
     };
-    let heaps = [scene.ring.expose_provenance(), 0];
+    let heaps = [scene.ring, 0];
     let mut frames = Vec::with_capacity(FRAMES);
     for frame in 0..FRAMES {
         let mut spent = Duration::ZERO;
         for (call, &material) in picked.iter().enumerate() {
-            let tables = fill(scene, frame * CALLS + call, material);
+            let tables = fill(scene, (part, parts), frame * CALLS + call, material);
             let index = u32::try_from(call).unwrap_or(0);
             state.compute[0] = Root::Constants(vec![index, index ^ 0x55, material, 0]);
             for (place, handle) in tables.into_iter().enumerate() {
@@ -525,18 +648,65 @@ fn bind_frames(host: &Host, scene: &Scene, pipeline: &HostPipeline) -> Vec<f64> 
                 list.reset().unwrap();
             }
         }
-        frames.push(spent.as_secs_f64() * 1e6 / f64::from(u32::try_from(CALLS).unwrap_or(1)));
+        frames.push(spent);
     }
     list.close().unwrap();
+    Ways::NONE.take();
     frames
+}
+
+/// The microseconds a call took, `spent` binding `calls` calls.
+fn per_call(spent: Duration, calls: usize) -> f64 {
+    spent.as_secs_f64() * 1e6 / f64::from(u32::try_from(calls).unwrap_or(1))
+}
+
+/// Binds [`FRAMES`] frames of calls of `pipeline` over `scene` on `host`
+/// the ways `ways`: the microseconds a call took to bind, each frame.
+fn bind_frames(host: &Host, scene: &Scene, made: (&HostPipeline, Ways)) -> Vec<f64> {
+    bind_part(host, scene, made, (0, 1))
+        .into_iter()
+        .map(|spent| per_call(spent, CALLS))
+        .collect()
+}
+
+/// Binds [`FRAMES`] frames of calls of `pipeline` over `scene` on `host`
+/// the ways `ways` on [`THREADS`] threads at once, each with its own list
+/// and part of the ring: the microseconds a call took to bind on its
+/// thread, each frame, the threads' together.
+fn bind_crowded(host: &Host, scene: &Scene, made: (&HostPipeline, Ways)) -> Vec<f64> {
+    let parts: Vec<Vec<Duration>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|part| scope.spawn(move || bind_part(host, scene, made, (part, THREADS))))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    (0..FRAMES)
+        .map(|frame| {
+            let spent = parts.iter().map(|part| part[frame]).sum();
+            per_call(spent, CALLS * THREADS)
+        })
+        .collect()
+}
+
+/// The line of `frames`' microseconds a call, `name`.
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn tell(name: &str, frames: &[f64]) {
+    let told: Vec<String> = frames.iter().map(|us| format!("{us:.2}")).collect();
+    println!(
+        "binding, {name}: {} us a call, frame by frame",
+        told.join(" ")
+    );
 }
 
 /// The bench: microseconds a call takes to bind, frame by frame, with all
 /// three tables, the mirrored table alone, the fresh tables alone and
-/// none.
+/// none, as before and with every way on, on one thread and then on
+/// [`THREADS`] threads at once.
 #[test]
 #[ignore = "a bench: run with --ignored --nocapture, in release"]
-#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
 fn binds_frames_of_dispatches() {
     let _turn = super::host::CARD
         .lock()
@@ -545,25 +715,40 @@ fn binds_frames_of_dispatches() {
         return;
     };
     let scene = scene();
-    for (name, read) in [
-        ("all three tables", [true; 3]),
-        ("the mirrored table", [false, true, false]),
-        ("the fresh tables", [true, false, true]),
-        ("no tables", [false; 3]),
-    ] {
-        let made = pipeline(host, read);
-        let frames = bind_frames(host, &scene, &made);
-        let told: Vec<String> = frames.iter().map(|us| format!("{us:.2}")).collect();
-        println!(
-            "binding, {name}: {} us a call, frame by frame",
-            told.join(" ")
-        );
+    for ways in WAYS {
+        for (name, read) in [
+            ("all three tables", [true; 3]),
+            ("the mirrored table", [false, true, false]),
+            ("the fresh tables", [true, false, true]),
+            ("no tables", [false; 3]),
+        ] {
+            let made = pipeline(host, read);
+            tell(
+                &format!("{name}, {}", ways.told()),
+                &bind_frames(host, &scene, (&made, ways)),
+            );
+        }
     }
-    let ring = unsafe { Object::<DescriptorHeap>::state(scene.ring) };
-    forget_heap(ring);
-    assert_eq!(unsafe { release::<DescriptorHeap>(scene.ring) }, 0);
-    assert_eq!(unsafe { release::<DescriptorHeap>(scene.records) }, 0);
+    for ways in WAYS {
+        for (name, read) in [
+            ("all three tables", [true; 3]),
+            ("the mirrored table", [false, true, false]),
+            ("the fresh tables", [true, false, true]),
+            ("no tables", [false; 3]),
+        ] {
+            let made = pipeline(host, read);
+            let told = format!("{name} on {THREADS} threads, {}", ways.told());
+            tell(&told, &bind_crowded(host, &scene, (&made, ways)));
+        }
+    }
+    forget_heap(heap_at(scene.ring));
+    let pointer = std::ptr::with_exposed_provenance_mut::<c_void>;
+    assert_eq!(unsafe { release::<DescriptorHeap>(pointer(scene.ring)) }, 0);
+    assert_eq!(
+        unsafe { release::<DescriptorHeap>(pointer(scene.records)) },
+        0
+    );
     for &made in &scene.objects {
-        assert_eq!(unsafe { release::<Resource>(made) }, 0);
+        assert_eq!(unsafe { release::<Resource>(pointer(made)) }, 0);
     }
 }

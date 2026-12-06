@@ -36,7 +36,7 @@ use crate::descriptor::write::{
     shader_resource, target_record, unordered, view_at,
 };
 use crate::descriptor::{increment, increment_size};
-use crate::list::host::{HostList, Step};
+use crate::list::host::{HostList, SLOT_BLOCK, Step};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Object, S_FALSE, S_OK};
 use crate::resource::copies::UNORDERED;
 use crate::resource::formats::ResourceDescription;
@@ -864,8 +864,9 @@ fn view_formats() {
 /// first asking, a sampler written before then made on it and one written
 /// after made at once, a slot never written left null; a table's card
 /// handle is its slot in the card side and none past the heap; a view
-/// heap keeps scratch after its title slots, taken in runs and given back
-/// when the list holding them is reset.
+/// heap keeps scratch after its title slots, taken in runs a list carves
+/// from a block of its own and given back when the list holding them is
+/// reset.
 #[test]
 fn card_sides_of_heaps() {
     let _turn = super::host::CARD
@@ -907,8 +908,8 @@ fn card_sides_of_heaps() {
     assert_eq!(next, first + 3);
     assert!(list.close().is_ok());
     assert!(list.reset().is_ok());
-    assert_eq!(view_card.take(5), Some(first + 5));
-    view_card.give_back(first + 5, 5);
+    assert_eq!(view_card.take(5), Some(first + SLOT_BLOCK));
+    view_card.give_back(first + SLOT_BLOCK, 5);
     assert_eq!((release(samplers), release(views)), (0, 0));
 }
 

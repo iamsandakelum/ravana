@@ -275,6 +275,7 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
         over.len()
     };
     ANY.store(true, Ordering::Release);
+    super::table::answers_moved();
     tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
     tally(Counted::Taken, 1);
     tally(Counted::TakenBytes, u64::try_from(length).unwrap_or(0));
@@ -302,13 +303,18 @@ pub fn let_go_over(start: usize, length: usize) {
         map.remove(gone);
     }
     drop(map);
+    super::table::answers_moved();
     tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
 }
 
 /// Takes the take at `memory` out, its copy let go, which lists keep;
 /// whether one was there.
 fn take_out(memory: usize) -> bool {
-    memory != 0 && ANY.load(Ordering::Acquire) && taken_mut().remove(&memory).is_some()
+    let out = memory != 0 && ANY.load(Ordering::Acquire) && taken_mut().remove(&memory).is_some();
+    if out {
+        super::table::answers_moved();
+    }
+    out
 }
 
 /// The game gives back the memory at `memory`: the take there, if any,
