@@ -2295,16 +2295,18 @@ impl Unwatched {
 /// called for, as before. A read that finds the memory not all there is
 /// never staged, as `left_partly` says, the copy left as it was and the
 /// texture due, and that memory is not read again until all of it is
-/// mapped. A copy holding the levels from its base on reads
-/// and watches only the bytes those levels lie in, spec 07 3.5, as the
-/// rest is other textures' memory. None as well where the upload is given
-/// up for good, for a texture without a console layout (said once), one
-/// in a pipe or bank mode, whose addresses follow the console's pipes and
-/// which the title lays out only for targets the host renders, spec 07
-/// 3.4 (said once), a copy the host gives no footprints of (said once),
-/// or a detile that fails, the copy noted as uploaded so that views show
-/// it as it is; and when the host gives no staging memory now, the upload
-/// then left for a later submission.
+/// mapped; a bake's source, asked to go now, waits for its memory or is
+/// kept as it was filled, as [`super::sources`] says. A copy holding the
+/// levels from its base on reads and watches only the bytes those levels
+/// lie in, spec 07 3.5, as the rest is other textures' memory. None as
+/// well where the upload is given up for good, for a texture without a
+/// console layout (said once), one in a pipe or bank mode, whose
+/// addresses follow the console's pipes and which the title lays out only
+/// for targets the host renders, spec 07 3.4 (said once), a copy the host
+/// gives no footprints of (said once), or a detile that fails, the copy
+/// noted as uploaded so that views show it as it is; and when the host
+/// gives no staging memory now, the upload then left for a later
+/// submission.
 pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let frame = crate::queue::presenting().then(crate::queue::presents);
     let copy = &upload.copy;
@@ -2332,6 +2334,10 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         frame,
         upload.now || upload.changed,
     )?;
+    if upload.now && !partial_uploads() && !super::sources::ready(upload, (from, size), frame) {
+        count_upload(LEFT_OUT);
+        return None;
+    }
     let unwatched = || {
         copy.unwatched
             .lock()
@@ -2419,6 +2425,9 @@ fn left_partly(
 ) -> bool {
     let (copy, description) = (&upload.copy, &upload.description);
     let base = copy.base();
+    if upload.now && !partial_uploads() {
+        super::sources::note_partly(upload, gap);
+    }
     if !partial_uploads() && !upload.now {
         copy.partly_at
             .store(frame.map_or(1, |frame| frame + 1), Ordering::Release);

@@ -242,6 +242,19 @@ pub(super) fn release(object: *mut c_void) {
     assert_eq!(unsafe { call(object) }, 0);
 }
 
+/// Lets go of the object standing for the placed texture `words` at
+/// `address`, if one does: the tests that place a texture in memory of
+/// their own call it first, as their memory may land where an earlier
+/// test's was, with a copy of its own levels, and last, with their memory.
+fn placed_gone(address: u64, words: &[u32; 14]) {
+    let Some(made) = crate::resource::placed::take(address, words) else {
+        return;
+    };
+    let object = std::ptr::with_exposed_provenance_mut::<c_void>(made);
+    let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(object, 0x10) };
+    unsafe { call(object) };
+}
+
 /// A texture of `description` placed in title memory of its own: that
 /// memory, which outlives the texture, and the texture's object.
 fn placed(description: &ResourceDescription) -> (Vec<u8>, *mut c_void) {
@@ -680,6 +693,7 @@ fn copies_start_at_the_level_the_heaps_view() {
     view[11] = u32::try_from(base >> 32).unwrap();
     let heap = unsafe { Object::<DescriptorHeap>::state(views) };
     forget_heap(heap);
+    placed_gone(base, &resource);
     let written = TitleView::Placed {
         unordered: false,
         resource,
@@ -695,6 +709,7 @@ fn copies_start_at_the_level_the_heaps_view() {
     drop(copy);
     forget_heap(heap);
     release(views);
+    placed_gone(base, &resource);
     drop(title);
 }
 
@@ -742,13 +757,15 @@ fn copies_follow_the_levels_the_heaps_view() {
     };
     let heap = unsafe { Object::<DescriptorHeap>::state(views) };
     forget_heap(heap);
+    let at = base + apart;
+    placed_gone(base, &resource);
+    placed_gone(at, &resource);
     slot_made(heap, 0, Some(&viewing(base, 2)), false);
     let object = placed_texture(base, &resource).unwrap();
     assert!(unsafe { want_level(object, 0) }.is_none());
     let (copy, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
     assert_eq!(copy.base(), 2);
     drop(copy);
-    let at = base + apart;
     forget_heap(heap);
     slot_made(heap, 1, Some(&viewing(at, 0)), false);
     let object = placed_texture(at, &resource).unwrap();
@@ -765,6 +782,8 @@ fn copies_follow_the_levels_the_heaps_view() {
     drop((held, taken, whole));
     forget_heap(heap);
     release(views);
+    placed_gone(base, &resource);
+    placed_gone(at, &resource);
     drop(title);
 }
 
@@ -1172,6 +1191,8 @@ fn slots_hold_only_the_same_texture() {
     let heap: &DescriptorHeap = state;
     let handle = state.handle(0).unwrap();
     let null = std::ptr::null_mut();
+    placed_gone(first, &resource);
+    placed_gone(second, &resource);
     let view = viewing(first);
     unsafe { placed_resource(null, &raw const resource, &raw const view, handle) };
     rebuild_slot(host, &card, heap, 0, true);
@@ -1209,6 +1230,8 @@ fn slots_hold_only_the_same_texture() {
     drop((old, new, card));
     release(object);
     release(views);
+    placed_gone(first, &resource);
+    placed_gone(second, &resource);
     drop(title);
     unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
 }

@@ -1,0 +1,185 @@
+//! The memory of the sources a bake reads, spec 06 3.19: the title bakes
+//! its characters' skin and decorations into textures once, for the run,
+//! from sources its card holds, so a bake must not read zeros where a
+//! source's pages are not mapped yet. The lead-in staging the upload of a
+//! bake's source that no upload has filled, whose memory is not all there,
+//! holds it until that memory is, up to `RAVANA_BAKE_SOURCE_WAIT_MS` (400,
+//! 0 turning the wait off) for the source and two and a half times that
+//! for a frame's sources together; a source an upload filled is kept as it
+//! is while its memory is partly gone, never staged again with zeros. A
+//! source still missing when its time runs out is staged as its memory
+//! reads, zeros where it is not there, as the console reads memory not
+//! there, told, and not waited for again.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use ravana_core::switches::Number;
+
+use super::copies::Upload;
+
+/// The longest the upload of one bake source waits for its memory, in
+/// milliseconds: `RAVANA_BAKE_SOURCE_WAIT_MS`, 400 when unset, 0 turning
+/// the wait off.
+static SOURCE_WAIT: Number = Number::new("RAVANA_BAKE_SOURCE_WAIT_MS");
+
+/// The milliseconds a source waits when `RAVANA_BAKE_SOURCE_WAIT_MS` is
+/// unset.
+const SOURCE_WAIT_MS: i64 = 400;
+
+/// The most a frame's bake sources wait for their memory together, in
+/// halves of a source's time.
+const FRAME_WAIT_HALVES: u64 = 5;
+
+/// How often the memory of a waiting source is looked at.
+const LOOK_EVERY: Duration = Duration::from_millis(2);
+
+/// The most sources remembered as having waited out their time, the set
+/// emptied when it would grow past them.
+const MOST_WAITED_OUT: usize = 4_096;
+
+/// The sources whose waits are told by address.
+const MOST_TOLD: u64 = 32;
+
+/// The frame whose sources' waits are being added up, and the
+/// milliseconds they waited.
+static FRAME_WAITED: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+
+/// The title addresses of sources that waited out their time.
+static WAITED_OUT: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Where in [`COUNTS`] a source whose memory was all there is counted.
+const THERE: usize = 0;
+
+/// Where a source that waited for its memory and got it is counted.
+const WAITED: usize = 1;
+
+/// Where a source staged with its memory still not all there is counted.
+const MISSING: usize = 2;
+
+/// Where a filled source kept as it was is counted.
+const KEPT: usize = 3;
+
+/// Where a source whose read found its memory there only in part is
+/// counted.
+const PARTLY: usize = 4;
+
+/// Where the milliseconds all sources waited are added up.
+const WAITED_MS: usize = 5;
+
+/// Bake sources by what came of their memory, and the milliseconds they
+/// waited, since the start.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The bake sources since the start whose memory was all there, those
+/// that waited for it and got it, those staged with it still missing,
+/// those filled and kept as they were while it was partly gone, those
+/// whose read found it there only in part, and the milliseconds they all
+/// waited.
+pub fn counts() -> [u64; 6] {
+    COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
+}
+
+/// Whether the upload of the bake source `upload`, whose copy holds the
+/// title memory `(from, size)`, reads that memory in frame `frame`: at
+/// once where it is all there; never for a copy an upload filled, kept as
+/// it is; else once its memory is there or its time has run out, as
+/// `wait` says.
+pub fn ready(upload: &Upload, (from, size): (usize, usize), frame: Option<u64>) -> bool {
+    if crate::memory::copy::whole_there(from, size) {
+        COUNTS[THERE].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if upload.copy.filled() {
+        COUNTS[KEPT].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if wait((from, size), frame) {
+        COUNTS[WAITED].fetch_add(1, Ordering::Relaxed);
+    } else {
+        note_missing(upload, size);
+    }
+    true
+}
+
+/// Waits for title memory `(from, size)` to be all there, looking every
+/// two milliseconds, for the source's time or what is left of frame
+/// `frame`'s, whichever is less; memory that waited out its time once is
+/// not waited for again. Whether it came.
+fn wait((from, size): (usize, usize), frame: Option<u64>) -> bool {
+    let each = u64::try_from(SOURCE_WAIT.or(SOURCE_WAIT_MS)).unwrap_or(0);
+    let waited_out = || WAITED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    if each == 0 || waited_out().contains(&from) {
+        return false;
+    }
+    let most = Duration::from_millis(each.min(room(frame.unwrap_or(0), each)));
+    if most.is_zero() {
+        return false;
+    }
+    let started = Instant::now();
+    let mut there = false;
+    while !there && started.elapsed() < most {
+        std::thread::sleep(LOOK_EVERY);
+        there = crate::memory::copy::whole_there(from, size);
+    }
+    spend(frame.unwrap_or(0), started.elapsed());
+    if there {
+        return true;
+    }
+    let mut out = waited_out();
+    if out.len() >= MOST_WAITED_OUT {
+        out.clear();
+    }
+    out.insert(from);
+    false
+}
+
+/// The milliseconds frame `frame`'s sources may still wait, each source
+/// waiting `each` at most.
+fn room(frame: u64, each: u64) -> u64 {
+    let most = each.saturating_mul(FRAME_WAIT_HALVES) / 2;
+    let waited = FRAME_WAITED.lock().unwrap_or_else(PoisonError::into_inner);
+    if waited.0 == frame {
+        most.saturating_sub(waited.1)
+    } else {
+        most
+    }
+}
+
+/// Adds `took` to what frame `frame`'s sources waited, and to what all
+/// sources waited.
+fn spend(frame: u64, took: Duration) {
+    let millis = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+    COUNTS[WAITED_MS].fetch_add(millis, Ordering::Relaxed);
+    let mut waited = FRAME_WAITED.lock().unwrap_or_else(PoisonError::into_inner);
+    if waited.0 == frame {
+        waited.1 = waited.1.saturating_add(millis);
+    } else {
+        *waited = (frame, millis);
+    }
+}
+
+/// Counts the bake source `upload` of `size` bytes staged with its memory
+/// still not all there, told among the first 32 by address, bytes,
+/// format, size and the level its copy starts at.
+fn note_missing(upload: &Upload, size: usize) {
+    let seen = COUNTS[MISSING].fetch_add(1, Ordering::Relaxed) + 1;
+    if seen > MOST_TOLD {
+        return;
+    }
+    let description = &upload.description;
+    tracing::warn!(target: "d3d12", seen, address = format_args!("{:#x}", upload.address), size, format = description.format, width = description.width, height = description.height, levels = description.mips, base = upload.copy.base(), "a bake's source is staged with its memory not all there");
+}
+
+/// Counts the bake source `upload` whose read found its memory there only
+/// up to `gap` bytes, staged with zeros for the rest, told among the first
+/// 32 by address, the bytes there and the level its copy starts at.
+pub fn note_partly(upload: &Upload, gap: usize) {
+    let seen = COUNTS[PARTLY].fetch_add(1, Ordering::Relaxed) + 1;
+    if seen > MOST_TOLD {
+        return;
+    }
+    tracing::warn!(target: "d3d12", seen, address = format_args!("{:#x}", upload.address), gap, base = upload.copy.base(), "a bake's source read its memory there only in part, zeros staged for the rest");
+}
