@@ -357,6 +357,35 @@ pub fn coarse_base(description: &ResourceDescription, base: u32) -> u32 {
     base_level(description, first).max(base)
 }
 
+/// The most bytes of the console's layout a copy made small for want of
+/// room holds: 256 KiB, a 256 by 256 texture of a byte a texel with its
+/// smaller levels.
+pub const SMALL_MOST: u64 = 256 << 10;
+
+/// The level a copy of a texture of `description` that would start at
+/// `base` starts at while the card has no room and textures the title
+/// shows are never held back: the first level from
+/// `base` on whose levels, with every smaller one, take [`SMALL_MOST`] or
+/// fewer bytes of the console's layout, as [`base_level`] holds it, the
+/// last level when none does; `base` for a shape that cannot hold some
+/// levels, which is made whole.
+pub fn small_base(description: &ResourceDescription, base: u32) -> u32 {
+    if !shape_fits(description) {
+        return base;
+    }
+    let Some(texture) = layout(description) else {
+        return base;
+    };
+    let Some(plane) = texture.planes.first().map(|plane| &plane.layout) else {
+        return base;
+    };
+    let last = levels(description).saturating_sub(1);
+    let first = (base..=last)
+        .find(|&level| plane.bytes_from(read_from(plane, level)) <= SMALL_MOST)
+        .unwrap_or(last);
+    base_level(description, first).max(base)
+}
+
 /// Notes `copy` of the title texture at `resource`, made coarse while the
 /// card had no room, to grow once it has room; told at the first and each
 /// power of two.

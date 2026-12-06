@@ -456,6 +456,95 @@ fn coarse_copies_grow_with_room() {
     drop(title);
 }
 
+/// A copy made small for want of room starts at the first level whose
+/// levels take 256 KiB or fewer of the console's layout: a 2048 by 2048
+/// texture of four bytes a texel and twelve levels at a level whose bytes
+/// from it on fit, the level before not fitting, and at its base when that
+/// is coarser; a texture that fits whole, or of one level, starts where it
+/// would.
+#[test]
+fn small_copies_fit_a_quarter_mebibyte() {
+    use crate::resource::levels::{SMALL_MOST, small_base};
+    let large = texture(2048, 2048, 12, 28, 9, 0);
+    let small = small_base(&large, 0);
+    let texture_layout = layout(&large).unwrap();
+    let plane = &texture_layout.planes[0].layout;
+    assert!(small > 0);
+    assert!(plane.bytes_from(read_from(plane, small)) <= SMALL_MOST);
+    assert!(plane.bytes_from(read_from(plane, small - 1)) > SMALL_MOST);
+    assert_eq!(small_base(&large, small + 1), small + 1);
+    assert_eq!(small_base(&texture(128, 128, 8, 28, 9, 0), 0), 0);
+    assert_eq!(small_base(&texture(2048, 2048, 1, 28, 9, 0), 0), 0);
+}
+
+/// On the card, with textures shown never held back: the texture pass
+/// takes the slot of a texture placed in title memory while neither the
+/// card nor the PC's memory has room and makes it at once, the copy
+/// holding the levels from the first whose levels fit 256 KiB and its
+/// upload asked of the pass's list, so the slot shows those levels once
+/// that submission has run, never the null; once the card has room the
+/// sweep's growing makes the slot again with a copy of every level.
+#[test]
+fn shown_textures_come_small_when_full() {
+    use crate::descriptor::write::view_at;
+    use crate::draw::heap_pass::{Budget, forget_heap, slot_made, texture_pass};
+    use crate::resource::levels::{MOST_GROWN, grow_coarse, small_base};
+    use crate::resource::room::{SHOWN_TESTED, has_room, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(2048, 2048, 12, 28, 9, 0);
+    let (title, out) = placed(&description);
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    forget_heap(heap);
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let handle = state.handle(0).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), out, &raw const from_first, handle) };
+    slot_made(heap, 0, unsafe { view_at(handle) }.as_ref(), false);
+    let full = (100_u64 << 30, 1_u64 << 30);
+    read(full, full, true);
+    assert!(!has_room());
+    SHOWN_TESTED.store(true, Ordering::Relaxed);
+    let mut list = HostList::fresh(host).unwrap();
+    let budget = Budget {
+        milliseconds: 1_000,
+        bytes: 1 << 30,
+        bake: false,
+        frame: false,
+    };
+    let served = unsafe { texture_pass(host, &mut list, views.expose_provenance(), budget, None) };
+    SHOWN_TESTED.store(false, Ordering::Relaxed);
+    assert!(served.bytes > 0);
+    let (small, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(small.base(), small_base(&description, 0));
+    assert!(small.base() >= 3);
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &small)), [0]);
+    assert!(list.close().is_ok());
+    submit(host, list);
+    assert!(small.filled());
+    read((0, 0), (0, 0), false);
+    assert!(has_room());
+    assert!(grow_coarse(host, MOST_GROWN) >= 1);
+    let (grown, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(grown.base(), 0);
+    drop((small, grown, card));
+    forget_heap(heap);
+    release(out);
+    release(views);
+    drop(title);
+}
+
 /// On the card, spec 07 3.5 as the spec keeps what the card wrote: a copy
 /// holding the levels from the third that the card wrote is not grown for
 /// a view from the first level, as the copy made in its place would be

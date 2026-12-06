@@ -5,6 +5,7 @@
 
 use crate::identity;
 
+mod camera;
 mod combined;
 mod constants;
 mod copy_back;
@@ -25,6 +26,12 @@ mod unbuilt;
 mod video;
 mod waits;
 
+pub use camera::{
+    HELD_AT as CAMERA_HELD_AT, LOOKING as CAMERA_LOOKING, LookInput, STRENGTH as CAMERA_STRENGTH,
+    SWING_ANGLES as CAMERA_SWING_ANGLES, SWING_COPY as CAMERA_SWING_COPY,
+    SWING_OUTPUT as CAMERA_SWING_OUTPUT, SWING_SHARE as CAMERA_SWING_SHARE,
+    SWING_SPRINGS as CAMERA_SWING_SPRINGS, TURN as CAMERA_TURN, ZOOM as CAMERA_ZOOM,
+};
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
 pub use copy_back::{CallSite, CopyBack, CopyBackCalls, CopyBackGlobals};
@@ -216,6 +223,9 @@ pub struct Hooks {
     pub movie_cards: MovieCards,
     /// The processor's views of textures the card writes.
     pub copy_back: CopyBack,
+    /// The look input both player cameras fill their turn from, and the
+    /// vehicles' cameras' swing back.
+    pub look_input: LookInput,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -325,6 +335,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     passes: passes::PASSES_1_0_2_1,
     movie_cards: movies::MOVIE_CARDS_1_0_2_1,
     copy_back: copy_back::COPY_BACK_1_0_2_1,
+    look_input: camera::LOOK_INPUT_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to

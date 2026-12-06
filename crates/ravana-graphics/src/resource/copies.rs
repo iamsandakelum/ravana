@@ -929,7 +929,10 @@ fn note_made(resource: usize, copy: &Arc<PcTexture>, (coarse, floored): (bool, b
 /// copy this thread does not make for the PC's memory starts coarser
 /// still, at the first level of 1024 texels a side or fewer, blurred until
 /// it grows once the card has room, rather than taking room the card lacks
-/// or memory the PC lacks. A copy made for a bake starts at the views'
+/// or memory the PC lacks; with `RAVANA_SHOWN_ALWAYS=1` at the first level
+/// whose levels fit 256 KiB of the console's layout, as
+/// [`super::levels::small_base`] says, as such a copy is made for every
+/// texture shown then. A copy made for a bake starts at the views'
 /// base whatever the room, and with `RAVANA_BAKE_COARSER=1` at the first
 /// level from there whose memory is all there, as [`bake_coarser`] says.
 /// With whether it starts coarse for room, and whether for memory not
@@ -959,7 +962,11 @@ fn held_base(state: &Resource, side: &PcSide) -> (u32, bool, bool) {
         side.floor.fetch_max(there, Ordering::AcqRel);
     }
     if !PC_MODE.with(std::cell::Cell::get) && !super::room::has_room() {
-        let coarse = super::levels::coarse_base(state.description(), there);
+        let coarse = if super::room::shown_always() {
+            super::levels::small_base(state.description(), there)
+        } else {
+            super::levels::coarse_base(state.description(), there)
+        };
         return (coarse, coarse > there, there > base);
     }
     (there, false, there > base)

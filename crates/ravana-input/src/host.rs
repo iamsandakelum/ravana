@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::bindings;
+use crate::camera;
 use crate::capture;
 use crate::context::{self, Context, Micros};
 use crate::device::{self, Device};
@@ -263,6 +264,7 @@ impl Input {
             }
         }
         self.keys_pad = keys;
+        camera::report(now, self.trace.on());
         self.trace.delivered(crate::gameinput::delivery());
         if let Some(game) = crate::game_view() {
             self.trace.game(game, now);
@@ -448,10 +450,12 @@ impl Input {
         }
     }
 
-    /// Adds the mouse's `motion` to the right stick where the situation
-    /// gives it one, the situation being `context` and whether the player
-    /// aims: on the wheels the pointer, in play the mouse's speed over the
-    /// frame the game is in, in menus and soft menus nothing.
+    /// Hands the mouse's `motion` on where the situation gives it a place,
+    /// the situation being `context` and whether the player aims: on the
+    /// wheels the pointer on the right stick; in play the game's camera
+    /// while it takes the motion, else the right stick by the mouse's
+    /// speed over the frame the game is in; in menus and soft menus
+    /// nowhere.
     fn move_sticks(
         &mut self,
         keys: &mut Pad,
@@ -467,14 +471,25 @@ impl Input {
             self.wheel_up = wheel;
         }
         let (x, y) = match context.stack {
-            Stack::Base(_, Some(Layer::Wheel)) => self.pointer.step(motion, mouse.wheel_cursor),
+            Stack::Base(_, Some(Layer::Wheel)) => {
+                camera::clear();
+                self.pointer.step(motion, mouse.wheel_cursor)
+            }
             Stack::Base(base, _) if !context.soft_menu => {
                 let look = Look::new(&mouse, base, aiming);
-                let read = crate::gameinput::delivery().at;
-                self.speed.step(motion, now, read, look)
+                if camera::takes(now) {
+                    self.speed.reset();
+                    camera::feed(motion, look, (base, &mouse), now);
+                    (0.0, 0.0)
+                } else {
+                    camera::clear();
+                    let read = crate::gameinput::delivery().at;
+                    self.speed.step(motion, now, read, look)
+                }
             }
             _ => {
                 self.speed.reset();
+                camera::clear();
                 (0.0, 0.0)
             }
         };

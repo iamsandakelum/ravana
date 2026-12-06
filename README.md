@@ -52,7 +52,7 @@ game's own code on your PC.
 
 <div align="center">
 
-### One person. 26,000 shaders. No shortcuts.
+### One person. A whole console. No shortcuts.
 
 </div>
 
@@ -60,26 +60,31 @@ game's own code on your PC.
 > **Thank you for being here.** Ravana is the work of one developer, and none of it
 > was rushed.
 >
-> The console's graphics chip runs more than **26,000 shader programs**, almost
+> Running the game on a PC means standing in for the whole console, not only its
+> graphics chip. Ravana provides the console's memory, drives and files, its
+> streaming and texture packing, its sound chip with Opus and XMA2 decoding, saves
+> and an offline store, and the console's Direct3D on top of the PC's, while the
+> game never reaches the internet. The console has one pool of memory where a PC
+> has two, so Ravana decides where each kind of data lives, and keeps an 8 GB card
+> within its room while the game streams its world. The keyboard and mouse are
+> placed on the game's own actions, situation by situation, and the game's prompts
+> show your keys in its own style.
+>
+> The graphics chip alone runs more than **26,000 shader programs**, almost
 > **44 million machine instructions**, and not one of them can run on a PC as it is.
 > Each is taken apart instruction by instruction and rebuilt for your graphics card,
 > matching the console's arithmetic, rounding, half-precision maths and texture
-> formats wherever a PC card can. The whole set is translated again after every
-> change, and every translated program is checked by Microsoft's own shader
-> validator. Today the translator turns 25,682 of the 25,694 programs it takes
-> into PC shaders, and all of them pass except 71 mesh programs whose output is
-> larger than the validator allows. The last 12 are being worked on now.
+> formats wherever a PC card can, and every translated program is checked by
+> Microsoft's own shader validator. The game asks for about 85,000 pipelines, and
+> they are built on background threads, never on the game's own.
 >
-> Nothing is taken on trust. **More than 1,900 tests** check Ravana, and all of
-> them pass. Hundreds of them run the translated code on a software GPU and on a
-> real RTX card and compare it lane by lane and pixel by pixel with a model of the
-> console's chip: exactly for sums, products, rounding and conversions, and closely
-> for the few functions, such as square roots and sines, that a PC card works out
-> its own way. Pipelines are built on background threads, never on the game's own,
-> and the ones your play asked for are built before your next start. Pacing
-> follows the game's own frame rate, and the runtime gives the graphics card its
-> own copies of the game's memory, so each kind of data sits where it runs
-> fastest.
+> Nothing is taken on trust. **More than 2,500 tests** check Ravana, and a change
+> goes in only once its tests pass. Hundreds of them run the translated code on a
+> software GPU and on a real RTX card and compare it lane by lane and pixel by
+> pixel with a model of the console's chip: exactly for sums, products, rounding
+> and conversions, and closely for the few functions, such as square roots and
+> sines, that a PC card works out its own way. A fix becomes the default only
+> after a run of the story itself, measured frame by frame.
 >
 > In a world full of vibe-coded ports thrown together over a weekend, Ravana is, as
 > far as I know, the first AI-assisted port built the slow way: careful design,
@@ -97,13 +102,12 @@ game's own code on your PC.
 </div>
 
 > [!IMPORTANT]
-> **Ravana is in early development and the story is not playable yet.** Ravana's
-> runtime is built to play the story at a steady 30 frames per second, with less
-> memory and no stutter. Today it runs the game through a five-minute test at the
-> game's own 30 frames per second without a crash, with sound, a controller or the
-> keyboard and mouse, and it draws the game's menus and plays the intro video.
-> Loading into the story is what is being fixed now. [Status](#status) lists
-> exactly what works.
+> **Ravana is in early development and the story does not play smoothly yet.**
+> Ravana's runtime is built to play the story at a steady 30 frames per second,
+> with less memory and no stutter. Today it loads the story and draws it on the
+> graphics card, upscaled by DLSS, with sound, a controller or the keyboard and
+> mouse. The frame rate, still well short of 30, and the last faults in the
+> picture are what is being fixed now. [Status](#status) lists exactly what works.
 
 > [!NOTE]
 > Ravana contains no game files and never will. You need your own legally
@@ -799,7 +803,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_PROMPTS` | `keyboard`, `controller` | `[controls] prompts` | Pins whose buttons the prompts show, whatever the setting says |
 | `RAVANA_NO_CAPTURE` | `1` | off | Never keeps the pointer in the game's window |
 | `RAVANA_KEEP_ACCESSIBILITY` | `1` | off | Leaves the Sticky Keys shortcut on while the game runs |
-| `RAVANA_INPUT_TRACE` | `1`, `2` | off | `1` logs each change of situation with the signals behind it, each pad the keys make and how long the game took to read it, changes of device and the screens shown; `2` also the game's own input values for menus and the pointer. Keys are never logged by name |
+| `RAVANA_INPUT_TRACE` | `1`, `2` | off | `1` logs each change of situation with the signals behind it, each pad the keys make and how long the game took to read it, changes of device and the screens shown, and while the mouse turns the camera itself a line a second of the frames it turned, its counts and the degrees turned; `2` also the game's own input values for menus and the pointer. Keys are never logged by name |
+| `RAVANA_MOUSE_CAMERA` | `1` | off | The mouse turns the game's camera itself, one to one, on the supported build: each frame the game's look input fills a camera's turn from the stick, Ravana adds the mouse's motion since the last frame, as `[controls.mouse]` scales it and slowed by the camera's zoom as the stick is, with no top speed and nothing lost at a low frame rate. While the mouse moves the camera counts the player as looking around, as with a held stick, and in a vehicle, for as long as `recentre` says, the game's swing back is held, so the camera stays where the mouse put it. On the wheels, in menus and on the map the mouse does what it did, and while no camera has asked for a turn for two seconds, as in a cutscene, it pushes the right stick. Off until a run proves it; meanwhile the mouse pushes the right stick |
 | `RAVANA_PROMPT_TRACE` | `1` | off | Logs each hint the game draws while the keyboard and mouse are in use, once for each hint, button, situation and key: the game's own input the hint names when it names one, the button the game drew, the situation the keys follow, the key shown, and whether that key is the input's action's or the button's |
 | `RAVANA_PRESS` | presses such as `A@12,key:Enter@46,mouse:Left@52+0.5` | none | Presses at set seconds after the game opens its input, for runs nobody sits at: pad buttons, sticks (`LS-Up`, `RS-Down`) and triggers (`LT`, `RT`), keys (`key:`), mouse buttons (`mouse:`), the wheel (`wheel:Down*3`) and motion (`move:+300,0`). After `+` comes a hold in seconds |
 
@@ -1083,6 +1088,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_ROOM_REAL` | `0` | on | No new texture copies while the card's use is within 256 MiB of its budget, whatever its line. `0` goes by the line alone |
 | `RAVANA_REUPLOAD_WHEN_FULL` | `0` | on | While neither the card's memory nor system memory has room for more texture copies, textures that have their copies are still refreshed. `0` turns them away with the rest |
 | `RAVANA_FULL_CARD_PASS` | `0` | on | While there is no room for more texture copies, the texture pass holds back the textures it turns away, until there is room or for 16 to 256 frames, fewer the longer since its last run, and stops after 1,024 of them. `0` leaves them due and stops after 256 |
+| `RAVANA_SHOWN_ALWAYS` | `1` | off | No texture the game shows is turned away for room: while neither the card's memory nor system memory has room for more copies, the texture pass makes each from its levels that fit 256 KiB, 512 a pass, as every copy made while the card is full starts then, and they grow to every level once there is room, so a camera cut shows blurred surfaces for a moment rather than missing ones. A cut's burst of 256 or more waiting textures takes three times the pass's time and bytes, and buffer copies stop taking the card past four fifths of its budget, leaving the rest to textures |
 | `RAVANA_UPLOAD_STAGE_MB` | MiB, 1 or more | by the card memory texture copies are kept under: 96 up to 6 GiB, 192 up to 12 GiB or when unknown, 256 under 20 GiB, 384 from 20 GiB; 128 at most with 32 GiB of memory or less | How much texture data one window, a frame or 33 ms at most, stages for upload while the game presents frames. Its first upload always goes; the rest wait for the next submission. While no frames come, everything due is staged at once |
 | `RAVANA_ROOT_UAV_WRITES` | `0` | on | What a shader stores through a root unordered view counts as written over the rest of its buffer's copy, so it is brought back into the game's memory and no refresh puts older bytes over it before then. `0` leaves such stores out, as before |
 | `RAVANA_WC_NO_BACK` | `0` | on | `0` brings back what shaders write into write-combined memory, which the game's processor writes and its card reads and never the other way; by default those writes stay on the card |
@@ -1265,7 +1271,7 @@ key of its button where you are.
 | | Works today | Still to come |
 |---|---|---|
 | Menus and the first screens | Keys (<kbd>Enter</kbd> accepts, <kbd>Esc</kbd> goes back, the arrows move), a left click to accept, a right click to go back, the wheel to scroll | A pointer that hovers over items: the game's menus read none, so the full map's own pointer comes first |
-| Playing | | Trying every key below in play, once the story runs at a playable frame rate: each is already placed on the game's own pad layout and tested against it. The mouse turning the camera one-to-one (until then it turns it through the right stick) |
+| Playing | | Trying every key below in play, once the story runs at a playable frame rate: each is already placed on the game's own pad layout and tested against it. The mouse turning the camera one to one, built and on with `RAVANA_MOUSE_CAMERA=1` until a run proves it (until then it turns it through the right stick) |
 | Prompts | Every hint drawn as *your* key in the game's own icon style while you use the keyboard and mouse, and the game's controller buttons while you use a controller, switching on screen the moment you pick up the other: the letter or word on the cap, the signs a keyboard prints (↵ Enter, ⇧ Shift, ⟵ Backspace, ↹ Tab, ⇪ Caps Lock, the arrows), the mouse with its button or wheel filled. Checked in menus and the first screens | Checking the prompts in play, once the story runs at a playable frame rate |
 | Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F4</kbd> menu; one in the game's own settings menu is being looked into |
 
@@ -1326,6 +1332,17 @@ than the game's full stick turns it. `sensitivity` sets how far a speed
 pushes the stick (all the way at 600 counts a second at the default 4),
 `aiming` and `vehicles` multiply it while you aim and in any seat of a
 vehicle, and `invert_y` swaps up and down.
+
+With `RAVANA_MOUSE_CAMERA=1` the mouse turns the camera itself instead, one to
+one, at any speed and any frame rate: a count turns `sensitivity` times 0.022
+degrees (a whole turn in 4091 counts at the default 4, about 13 cm of an 800
+dpi mouse and half that at 1600 dpi, whatever the screen's resolution and
+refresh), times `aiming` while you aim and `vehicles` in a vehicle, and the
+game's zoom slows it while you aim through a sight or scope unless
+`zoom_slows` is off. In a vehicle the
+camera swings back behind it once the mouse has been still for
+`recentre_after` seconds with `recentre = "after_idle"`, never while you drive
+with `"never"`, and as soon as the game would with `"always"`.
 
 Ravana also turns off the shortcut that opens the Sticky Keys dialog when you
 press <kbd>Shift</kbd> five times. It changes this only for your current
@@ -1396,6 +1413,9 @@ sensitivity = 4.0         # how fast the mouse turns the camera
 aiming = 1.0              # times the sensitivity while aiming
 vehicles = 1.0            # times the sensitivity in vehicles
 invert_y = false          # true: moving the mouse up looks down
+zoom_slows = true         # the game's zoom slows the mouse as it slows the stick
+recentre = "after_idle"   # when a vehicle's camera swings back: after_idle, never or always
+recentre_after = 1.5      # seconds the mouse is still before it does
 wheel_cursor = 1.0        # how fast it moves the pointer on the weapon and radio wheels
 
 [controls.on_foot]
@@ -1656,7 +1676,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Full screen on the NVIDIA card at the display's own resolution, with frames straight to the display
 - [x] Saves, kept safe in Ravana's data folder
 - [x] The story, loaded and drawn on the graphics card, upscaled by DLSS
-- [ ] **The story's picture and speed** ← faces, dark interiors, the last flickering blocks and the frame rate are what is being fixed now
+- [ ] **The story's picture and speed** ← dark bars in sunlit rooms, surfaces missing for a moment at camera cuts, and the frame rate are what is being fixed now
 
 <details>
 <summary><b>In detail</b></summary>
@@ -1853,7 +1873,7 @@ Finally it runs the game's start-up code as normal.
 | `apps/ravana` | The program: `run`, `warm`, `doctor`, `controls`, `get`, `paths`, `census`, `shaders` | Working |
 | `crates/ravana-runtime` | The runtime's library inside the game's process: binds the game's imports, loads its libraries and starts it | Runs the game |
 | `crates/ravana-platform` | The runtime's console services: memory manager, drives and files, DirectStorage, sound, the game runtime's services, window, network guard | Runs the game through a five-minute test at 30 frames per second |
-| `crates/ravana-graphics` | The runtime's console Direct3D 12 on the PC's: copies of the game's memory, descriptors, lists and draws, textures, pipelines, the picture | Being built; draws the menus and the intro |
+| `crates/ravana-graphics` | The runtime's console Direct3D 12 on the PC's: copies of the game's memory, descriptors, lists and draws, textures, pipelines, the picture | Being built; draws the story |
 | `crates/ravana-programs` | The shader translator: the console GPU's archives, containers and machine code read, and its programs lowered from 64-lane to 32-lane waves and written as DXIL | 25,682 of 25,694 programs |
 | `crates/ravana-watch` | What the game writes to its memory, and when, so the card's copies stay current | Working |
 | `crates/ravana-input` | The console's input system: controllers through XInput, and the keyboard and mouse placed on the game's own actions, situation by situation | Working; one-to-one aim next |
@@ -1879,7 +1899,7 @@ cargo xtask ci               # formatting, lints, tests and docs, then licence a
 
 The tests check the programs Ravana writes with Microsoft's DXIL validator,
 `dxil.dll` from the Windows SDK, which Visual Studio's C++ build tools install,
-and some of them run on the graphics card. The full check runs more than 1,900
+and some of them run on the graphics card. The full check runs more than 2,500
 tests.
 
 Two commands look inside the game without changing anything:
