@@ -312,8 +312,13 @@ pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared>
         LEFT_ON_CARD_TOTAL.fetch_add(bytes, Ordering::Relaxed);
         return None;
     }
-    copy.cut(address, length)
-        .map(|(from, to)| (Arc::clone(copy), from, to))
+    let declared = copy
+        .cut(address, length)
+        .map(|(from, to)| (Arc::clone(copy), from, to));
+    if declared.is_some() {
+        super::census::count(copy.class(), super::census::Work::Declared, 1);
+    }
+    declared
 }
 
 /// Submissions that declared writes so far, numbering them.
@@ -889,6 +894,7 @@ fn flags(
     let flags = std::ptr::with_exposed_provenance::<u32>(back.cpu);
     let mut flagged: Vec<(Arc<Copy>, u64)> = Vec::new();
     for (copy, (first, count), word) in passes {
+        super::census::count(copy.class(), super::census::Work::Compared, *count);
         for index in 0..*count {
             let at = usize::try_from(word + index).unwrap_or(usize::MAX);
             let word = flags.wrapping_add(at);
@@ -898,6 +904,9 @@ fn flags(
         }
     }
     CARD_PIECES.fetch_add(words, Ordering::Relaxed);
+    for (copy, _) in &flagged {
+        super::census::count(copy.class(), super::census::Work::Fetched, 1);
+    }
     flagged
 }
 
@@ -992,6 +1001,7 @@ fn snapshots_of(alone: Vec<Declared>) -> Vec<(Arc<Copy>, u64, Vec<u8>)> {
                 None => copy.hold_into(from, to, &mut held),
             }
             SNAPSHOTTED.fetch_add(to - from, Ordering::Relaxed);
+            super::census::count(copy.class(), super::census::Work::Snapshots, to - from);
             snapshots.push((Arc::clone(&copy), from, held));
         }
     }

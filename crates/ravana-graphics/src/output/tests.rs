@@ -107,7 +107,9 @@ fn record(window: usize, text: &str) -> bool {
 /// name and Ravana's, then the frame rate without decimals, the
 /// milliseconds a frame with one and the draws a frame, 0 while nothing
 /// gives them; parked captions are set by the caption thread, the newest
-/// replacing one not yet set.
+/// replacing one not yet set. Only the test's own window is looked at, as
+/// another test's meter may park a caption of its own window meanwhile,
+/// which then replaces the test's: parked again until one is set.
 #[test]
 fn sets_the_caption_from_its_thread() {
     assert_eq!(
@@ -123,20 +125,30 @@ fn sets_the_caption_from_its_thread() {
         "Americas | Ravana (30 fps, 33.3 ms/frame 0 draws/frame)"
     );
     let window = 0x5A0;
+    let ours = || -> Vec<String> {
+        SET.lock()
+            .unwrap()
+            .iter()
+            .filter(|(at, _)| *at == window)
+            .map(|(_, text)| text.clone())
+            .collect()
+    };
     caption::set_setter(record);
     caption::park(window, 12.0, 83.3, 10.0);
     caption::park(window, 25.0, 40.0, 20.0);
     let waited = Instant::now();
-    while SET.lock().unwrap().is_empty() && waited.elapsed() < Duration::from_secs(5) {
+    let mut parked = Instant::now();
+    while ours().is_empty() && waited.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(20));
+        if parked.elapsed() > Duration::from_millis(500) {
+            caption::park(window, 25.0, 40.0, 20.0);
+            parked = Instant::now();
+        }
     }
-    let set = SET.lock().unwrap().clone();
-    assert_eq!(set.len(), 1);
-    assert_eq!(set[0].0, window);
-    assert_eq!(
-        set[0].1,
-        "Americas | Ravana (25 fps, 40.0 ms/frame 20 draws/frame)"
-    );
+    let newest = "Americas | Ravana (25 fps, 40.0 ms/frame 20 draws/frame)";
+    let set = ours();
+    assert_eq!(set.last().map(String::as_str), Some(newest));
+    assert!(set.iter().all(|text| text == newest));
 }
 
 /// A plane of `format`: two-dimensional, one slice, one sample, readable.

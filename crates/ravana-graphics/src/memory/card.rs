@@ -498,10 +498,12 @@ pub fn send_then(
     if let Some(number) = number {
         SENDS.store(number, Ordering::Release);
     }
-    for (copy, _) in &sent {
+    for (copy, runs) in &sent {
         if copy.first_send() {
             super::meter::shown(copy.serial());
         }
+        let bytes = runs.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+        super::census::count(copy.class(), super::census::Work::Sent, bytes);
     }
     (sent, Some(list))
 }
