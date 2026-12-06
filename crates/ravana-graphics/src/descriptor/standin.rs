@@ -6,9 +6,11 @@
 //! made within the last second. Each is kept unbuilt, so its next asking
 //! makes it again, and waits until its copy is filled, or the submission
 //! of the list asking the upload has run, or the upload ahead of the lists
-//! has landed; then it is made again from its record before the next
-//! submission's lists run, whatever the copy holds, so a texture whose
-//! upload never comes is not grey for good. Every other slot shows its
+//! has landed, having filled the copy; then it is made again from its
+//! record before the next submission's lists run. A copy whose memory is
+//! not all there is made again from the coarser levels that are, so its
+//! upload comes; with `RAVANA_PARTIAL_UPLOADS` set the slot is made again
+//! once its wait is over whatever the copy holds, as before. Every other slot shows its
 //! copy at once: a draw's own, read at a dword of a table or a scratch
 //! slot of a table made afresh, as its list asks for the upload in its
 //! own submission, a bake's, and those the title's writes and the rounds
@@ -427,20 +429,28 @@ pub fn ahead(copy: &PcTexture) {
 }
 
 /// The submission of the list numbered `list` has run: the stand-ins
-/// waiting for it are made again at the next swap, whatever their copies
-/// hold.
+/// waiting for it are made again at the next swap, those whose copies no
+/// upload filled kept waiting for one, as an unfilled copy holds black or
+/// another texture's bytes; with `RAVANA_PARTIAL_UPLOADS` set, whatever
+/// their copies hold, as before.
 pub fn landed(list: u64) {
+    let any = copies::partial_uploads();
     let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
     for entry in waiting
         .iter_mut()
         .filter(|entry| entry.until == Until::List(list))
     {
-        entry.due = true;
+        entry.due |= any
+            || entry
+                .copy
+                .upgrade()
+                .is_none_or(|copy| copies::shown_yet(&copy));
     }
 }
 
-/// The upload of `copy` ahead of the lists has landed, filled or not: the
-/// stand-ins waiting for it are made again at the next swap.
+/// The upload of `copy` ahead of the lists has landed and filled it, or
+/// its stand-ins may show it as it is: the stand-ins waiting for it are
+/// made again at the next swap.
 pub fn landed_ahead(copy: &PcTexture) {
     let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
     for entry in waiting

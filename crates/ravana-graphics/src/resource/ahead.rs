@@ -20,9 +20,10 @@
 //! An upload ahead that lands with its copy unfilled, its memory not all
 //! there or all zero, keeps its stand-ins and goes again after 4 frames,
 //! then 8, 16 and 32, and then every 64, 64 a frame at most, until its
-//! copy is filled or let go; once 120 frames have passed since it first
-//! landed so, its stand-ins show its copy whatever it holds while it goes
-//! on trying, so a texture whose memory never comes is not grey for good.
+//! copy is filled, let go, or taken out for a coarser one whose memory is
+//! there. With `RAVANA_PARTIAL_UPLOADS` set, as before, such an upload
+//! records zeros into its copy, and once 120 frames have passed since it
+//! first landed so its stand-ins show its copy whatever it holds.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,16 +48,12 @@ use crate::residency::Event;
 /// unless 0.
 static AHEAD: Flag = Flag::new("RAVANA_UPLOAD_AHEAD", Rule::OnUnlessZero);
 
-/// Whether an upload ahead that stages nothing for a copy never filled
-/// records zeros into it, so its copy holds zeros rather than what its
-/// memory held before: `RAVANA_AHEAD_ZEROS`, on unless 0.
-static ZEROS: Flag = Flag::new("RAVANA_AHEAD_ZEROS", Rule::OnUnlessZero);
-
 /// The most bytes of title memory on their way.
 const MOST: u64 = 96 << 20;
 
 /// The frames the stand-ins of an upload ahead that landed with its copy
-/// unfilled wait before they show its copy whatever it holds.
+/// unfilled wait, with `RAVANA_PARTIAL_UPLOADS` set, before they show its
+/// copy whatever it holds.
 const KEEP_STANDING: u64 = 120;
 
 /// The longest gap, in frames, between two goes of an upload that landed
@@ -288,10 +285,9 @@ impl Worker {
 
     /// Stages `batch`, copies it on the queue as the fence's `value`, waits
     /// for it, and notes each texture filled; an upload with nothing staged
-    /// of a copy never filled is recorded as zeros, as the reference's job
-    /// records its staging buffer whatever it read, and lands unfilled,
-    /// showing zeros rather than what its memory held before; one the
-    /// queue refused lands unfilled too.
+    /// lands unfilled, as does one the queue refused, and with
+    /// `RAVANA_PARTIAL_UPLOADS` set one of a copy never filled is recorded
+    /// as zeros first, as before.
     fn run(&self, batch: &[Job], value: u64) {
         let Some(host) = crate::host::made() else {
             land(batch);
@@ -305,8 +301,7 @@ impl Worker {
                 let staged = copies::staged(host, upload)
                     .map(|staged| (staged, true))
                     .or_else(|| {
-                        ZEROS
-                            .on()
+                        copies::partial_uploads()
                             .then(|| copies::staged_zeros(host, upload))
                             .flatten()
                             .map(|staged| (staged, false))
@@ -415,25 +410,27 @@ fn park(upload: &Upload) {
 }
 
 /// Sends again, ahead of this frame's passes, the parked uploads whose gap
-/// has passed, 64 at most; lets the stand-ins of those still unfilled 120
-/// frames after they first landed show their copies whatever they hold;
-/// and forgets those filled or let go.
+/// has passed, 64 at most; with `RAVANA_PARTIAL_UPLOADS` set, lets the
+/// stand-ins of those still unfilled 120 frames after they first landed
+/// show their copies whatever they hold; and forgets those filled, let go
+/// or due to be taken out for coarser copies.
 pub fn retry() {
     let frame = crate::queue::presents();
     let listed = std::mem::take(&mut *PARKED.lock().unwrap_or_else(PoisonError::into_inner));
     if listed.is_empty() {
         return;
     }
+    let partial = copies::partial_uploads();
     let mut kept = Vec::with_capacity(listed.len());
     let mut sent = 0;
     for mut entry in listed {
         let Some(copy) = entry.copy.upgrade() else {
             continue;
         };
-        if copy.filled() {
+        if copy.filled() || copy.coarser().is_some() {
             continue;
         }
-        if !entry.released && frame >= entry.first + KEEP_STANDING {
+        if partial && !entry.released && frame >= entry.first + KEEP_STANDING {
             crate::descriptor::standin::landed_ahead(&copy);
             entry.released = true;
             PARKING[2].fetch_add(1, Ordering::Relaxed);
