@@ -1083,6 +1083,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_UPLOAD_STAGE_MS` | milliseconds, 1 or more | 8 | How long staging texture uploads may take in one window |
 | `RAVANA_STAGING_CAP_MB` | MiB; `0` turns it off | 256 | The most texture data staged for upload that submissions still on the card may hold. Past it, a submission that must upload a texture first waits until enough of them have come back, and uploads that may wait go with a later submission; a submission over it alone still goes. A line a second tells what was staged, what was held then and at most, and the waits with the longest |
 | `RAVANA_STAGING_WIDE` | `0` | on | The uploads of textures that may wait for a later submission, their first uploads with a stand-in shown meanwhile, are staged a round of eight at a time on the helper threads with the uploads that may not, the staging budget looked at between rounds, where the submitting thread staged them one by one |
+| `RAVANA_STAGING_BATCH` | `1` | off | The textures a submission's lead-ins stage are asked of the write log in one batched question before they are staged, the textures lying near each other in one call to the kernel, so the question staging asks for each, one 64 KiB block at a time after the submission's own question has ended, is answered from the log. The lead-ins line counts the uploads and those the batch answered for, as `uploads` and `batched`. Off until a run has shown it |
 
 **Draws, lists and queues**
 

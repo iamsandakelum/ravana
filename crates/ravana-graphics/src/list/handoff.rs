@@ -125,9 +125,10 @@ fn speak_clearing(frames: u64, _long: bool) {
 }
 
 /// Since its line last spoke: the microseconds the lead-ins spent staging
-/// their uploads and recording their lists, the lead-in lists made, and
-/// the lists that might have had one.
-static LEAD_INS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// their uploads and recording their lists, the lead-in lists made, the
+/// lists that might have had one, the uploads to stage, and those one
+/// batched question to the write log answered for.
+static LEAD_INS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Whether the lead-ins' line was given to the meter.
 static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -148,22 +149,30 @@ fn lead_ins_spent(
     LEAD_INS[3].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
 }
 
+/// Adds a submission's `uploads` to stage and of them those whose title
+/// memory one batched question to the write log answered for, `batched`.
+fn staging_asked(uploads: usize, batched: usize) {
+    LEAD_INS[4].fetch_add(u64::try_from(uploads).unwrap_or(0), Ordering::Relaxed);
+    LEAD_INS[5].fetch_add(u64::try_from(batched).unwrap_or(0), Ordering::Relaxed);
+}
+
 /// Tells once a meter second, a frame of `frames`, the milliseconds the
-/// lead-ins spent staging and recording, and the lead-in lists made of the
-/// lists that might have had one, when there were any.
+/// lead-ins spent staging and recording, the lead-in lists made of the
+/// lists that might have had one, and the uploads to stage with those one
+/// batched question answered for, when there were any.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak_lead_ins(frames: u64, _long: bool) {
-    let counts: [u64; 4] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 6] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
     if counts[3] == 0 {
         return;
     }
     let frames = frames.max(1) as f64;
     let ms = |at: usize| format!("{:.1}", counts[at] as f64 / frames / 1000.0);
     let per = |at: usize| format!("{:.1}", counts[at] as f64 / frames);
-    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), "the lead-ins, a frame: staging their uploads, recording their lists, and the lead-in lists made of the lists that might have had one");
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), "the lead-ins, a frame: staging their uploads, recording their lists, the lead-in lists made of the lists that might have had one, and the uploads with those one batched question to the write log answered for");
 }
 
 /// Since its line last spoke, the microseconds the rest of the landings
@@ -1547,6 +1556,8 @@ fn stage_once(
             named.push((index, upload));
         }
     }
+    let batched = staging_batch().then(|| ask_staged_together(&upload_spans(&named)));
+    staging_asked(named.len(), batched.unwrap_or(0));
     let (waiting, wide): (Vec<_>, Vec<_>) =
         named.into_iter().partition(|(_, upload)| may_wait(upload));
     let waiting: Vec<ListUpload> = waiting
@@ -1567,8 +1578,50 @@ fn stage_once(
         .map(|(_, found)| found.buffer.size)
         .sum();
     stage_waiting(host, waiting, &mut staged, &mut bytes);
+    if batched.is_some() {
+        ravana_watch::ask::end_batch();
+    }
     costs::add(Cost::Textures, staging.elapsed(), bytes);
     staged
+}
+
+/// The title memory each upload of `named` reads, as staging asks the
+/// write log about it.
+pub(crate) fn upload_spans(named: &[ListUpload]) -> Vec<(usize, usize)> {
+    named
+        .iter()
+        .filter_map(|(_, upload)| copies::upload_span(upload))
+        .filter_map(|(from, to)| Some((usize::try_from(from).ok()?, usize::try_from(to).ok()?)))
+        .collect()
+}
+
+/// Asks the write log about `spans` in one batch, spans near each other in
+/// one kernel call, so the question staging asks for each upload, after
+/// the submission's own question has ended, is answered from the log until
+/// the batch ends; how many of them it covers, none where it asked nothing,
+/// as fewer than two needed the kernel.
+pub(crate) fn ask_staged_together(spans: &[(usize, usize)]) -> usize {
+    ravana_watch::ask::batch(spans);
+    spans
+        .iter()
+        .filter(|&&(from, to)| ravana_watch::ask::covered(from, to))
+        .count()
+}
+
+/// Whether the uploads the lead-ins stage are asked of the write log in
+/// one batch before they are staged, so the question staging asks for
+/// each, one 64 KiB block at a time and after the submission's own
+/// question has ended, is answered from the log: `RAVANA_STAGING_BATCH`,
+/// only with 1, until a run has shown it.
+static STAGING_BATCH: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_STAGING_BATCH",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether the uploads the lead-ins stage are asked in one batch,
+/// `RAVANA_STAGING_BATCH=1`.
+fn staging_batch() -> bool {
+    STAGING_BATCH.on()
 }
 
 /// The uploads that may wait staged together on the wide helpers in one

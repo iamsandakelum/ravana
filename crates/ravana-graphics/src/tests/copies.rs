@@ -1133,6 +1133,133 @@ fn uploads_that_may_wait_stage_alike_on_the_helpers() {
     assert!(same, "the helpers staged other bytes");
 }
 
+/// On the card: ten textures in one write-watched allocation, asked of
+/// the write log in one batch, have the title memory each upload reads
+/// answered from the log while the batch stands and not once it ends, and
+/// stage the same bytes as the same uploads staged without a batch: as
+/// many, in the same order, each with the same digest and the same bytes
+/// in the footprints of its staging buffer.
+#[test]
+fn uploads_asked_in_one_batch_stage_alike() {
+    use super::copy_slots::{pattern, title_image, title_texture_at};
+    use crate::list::handoff::{ask_staged_together, stage_waiting, upload_spans};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let block = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_8000_0000,
+        highest: (1 << 37) - 1,
+        alignment: block,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, 20 * block, 0x20_3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    let made = |at: usize, seed: u8| {
+        let (description, image) = title_image(&pattern(seed));
+        assert!(ravana_sys::safe::write(at, &image));
+        let texture = title_texture_at(at, &description);
+        let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.unwrap();
+        let upload = Upload {
+            copy,
+            address: at as u64,
+            description,
+            now: false,
+            kept: false,
+            changed: false,
+            source: false,
+        };
+        (texture, upload)
+    };
+    let mut staged = Vec::new();
+    let mut kept = Vec::new();
+    for (round, batch) in [false, true].into_iter().enumerate() {
+        let set: Vec<_> = (0..10_u8)
+            .map(|seed| {
+                made(
+                    memory + (round * 10 + usize::from(seed)) * block,
+                    110 + seed,
+                )
+            })
+            .collect();
+        let waiting: Vec<_> = set.iter().map(|(_, upload)| (0, upload.clone())).collect();
+        let spans = upload_spans(&waiting);
+        assert_eq!(spans.len(), 10);
+        if batch {
+            assert_eq!(ask_staged_together(&spans), 10);
+            assert!(
+                spans
+                    .iter()
+                    .all(|&(from, to)| ravana_watch::ask::covered(from, to))
+            );
+        }
+        let mut sides = vec![Vec::new()];
+        let mut bytes = 0;
+        stage_waiting(host, waiting, &mut sides, &mut bytes);
+        if batch {
+            ravana_watch::ask::end_batch();
+            assert!(
+                !spans
+                    .iter()
+                    .any(|&(from, to)| ravana_watch::ask::covered(from, to))
+            );
+        }
+        staged.push((sides.pop().unwrap(), bytes));
+        kept.push(set);
+    }
+    let (counts, same) = staged_alike(staged);
+    for set in kept {
+        for (texture, upload) in set {
+            drop(upload);
+            assert_eq!(super::copy_slots::release(texture), 0);
+        }
+    }
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    assert_eq!(counts, (10, 10, true));
+    assert!(same, "the batch staged other bytes");
+}
+
+/// What two stagings of the same uploads in `staged`, each with its bytes,
+/// came to: how many each staged and whether their bytes agree, and
+/// whether every staged upload has the same digest and the same bytes in
+/// the footprints of its staging buffer as the other's; the staging
+/// buffers given back.
+fn staged_alike(
+    staged: Vec<(Vec<(Upload, crate::resource::copies::Staged)>, u64)>,
+) -> ((usize, usize, bool), bool) {
+    let read = |found: &crate::resource::copies::Staged| {
+        found
+            .placed
+            .iter()
+            .flat_map(|place| {
+                let footprint = place.Footprint;
+                let rows = u64::from(footprint.Height) * u64::from(footprint.Depth);
+                let length = u64::from(footprint.RowPitch) * rows;
+                let at = found.buffer.cpu + usize::try_from(place.Offset).unwrap();
+                let at = std::ptr::with_exposed_provenance::<u8>(at);
+                unsafe { std::slice::from_raw_parts(at, usize::try_from(length).unwrap()) }.to_vec()
+            })
+            .collect::<Vec<u8>>()
+    };
+    let (first, second) = (&staged[0], &staged[1]);
+    let same = first.0.len() == second.0.len()
+        && first.0.iter().zip(&second.0).all(|((_, one), (_, other))| {
+            one.digest() == other.digest() && read(one) == read(other)
+        });
+    let counts = (first.0.len(), second.0.len(), first.1 == second.1);
+    for (sides, _) in staged {
+        for (_, found) in sides {
+            crate::memory::factory::give_back(found.buffer);
+        }
+    }
+    (counts, same)
+}
+
 /// A 64 by 16 texture with one level in format 28 and `flags`, placed in
 /// title memory of its own: that memory, which outlives it, and its object.
 fn placed_square(flags: u32) -> (Vec<u8>, *mut c_void) {
