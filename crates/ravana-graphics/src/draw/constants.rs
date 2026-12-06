@@ -3,13 +3,16 @@
 //! its transient pool for blocks on 256 bytes, where the console needs 16
 //! (the runtime rewrites the six alignments before the game runs), and a
 //! table's constant view whose copy puts it on 256 bytes of the buffer
-//! shaders bind, with room there for the whole view, is bound where it
-//! lies, as a root constant view is: the draw reads the copy as the card
-//! leaves it, behind what earlier work wrote there, and nothing fills it
-//! into the list's scratch at submission or waits for flights to land
-//! before that fill. Any other is filled as before. A line a frame counts
-//! the views bound in place and those filled, by why, and the tables made
-//! afresh and found again.
+//! shaders bind, the copy holding the whole view, is bound where it lies,
+//! as a root constant view is: the draw reads the copy as the card leaves
+//! it, behind what earlier work wrote there, and nothing fills it into the
+//! list's scratch at submission or waits for flights to land before that
+//! fill. A view is bound only where the copy the draw's list brings up to
+//! date for all of it is that copy at that address, as another copy, a
+//! buffer taken as the card's say, can hold it off 256 bytes, where the PC
+//! refuses a constant view. Any other is filled as before. A line a frame
+//! counts the views bound in place and those filled, by why, and the
+//! tables made afresh and found again.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -28,8 +31,12 @@ pub enum Place {
     InCopy(u64),
     /// Filled into the list's scratch: the copy puts them off 256 bytes.
     OffAlignment,
-    /// Filled: the copy's buffer ends before the view does.
+    /// Filled: the copy ends before the view does, so what lies past its
+    /// end in its buffer is not the game's bytes there.
     NoRoom,
+    /// Filled: the copy the list brings up to date for the whole view is
+    /// not the one holding its first byte at that address.
+    Moved,
     /// Filled: no copy holds them.
     NoCopy,
     /// Filled: constants are not bound in place.
@@ -43,7 +50,7 @@ enum Counted {
     InPlace = 0,
     /// Views filled, their copy putting them off 256 bytes.
     OffAlignment = 1,
-    /// Views filled, their copy's buffer too short.
+    /// Views filled, their copy too short.
     NoRoom = 2,
     /// Views filled, no copy holding them.
     NoCopy = 3,
@@ -53,10 +60,12 @@ enum Counted {
     TablesMade = 5,
     /// Tables found again in the list.
     TablesFound = 6,
+    /// Views filled, the copy the list brings up to date for them another.
+    Moved = 7,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 7;
+const COUNTED: usize = 8;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -91,10 +100,23 @@ pub fn place(held: Option<Held>, bytes: u64, aligned: bool) -> Place {
         Place::Off
     } else if !held.gpu.is_multiple_of(CONSTANT_ALIGNMENT) {
         Place::OffAlignment
-    } else if held.room < bytes {
+    } else if held.rest < bytes {
         Place::NoRoom
     } else {
         Place::InCopy(held.gpu)
+    }
+}
+
+/// Where a view `place` says was read once the list found the copy it
+/// brings up to date for the whole view of `bytes` at `found`, with the
+/// bytes it holds from there: in place only where that is the copy and
+/// address `place` gave, holding the whole view, else moved and filled;
+/// any other place as it was.
+pub fn settled(place: Place, found: Option<(u64, u64)>, bytes: u64) -> Place {
+    match (place, found) {
+        (Place::InCopy(gpu), Some((at, rest))) if at == gpu && rest >= bytes => place,
+        (Place::InCopy(_), _) => Place::Moved,
+        (other, _) => other,
     }
 }
 
@@ -104,6 +126,7 @@ pub fn counted(place: Place) {
         Place::InCopy(_) => Counted::InPlace,
         Place::OffAlignment => Counted::OffAlignment,
         Place::NoRoom => Counted::NoRoom,
+        Place::Moved => Counted::Moved,
         Place::NoCopy => Counted::NoCopy,
         Place::Off => Counted::Off,
     });
@@ -137,6 +160,7 @@ fn speak(frames: u64, _long: bool) {
         in_place = %per(Counted::InPlace),
         off_256 = %per(Counted::OffAlignment),
         no_room = %per(Counted::NoRoom),
+        moved = %per(Counted::Moved),
         no_copy = %per(Counted::NoCopy),
         not_asked = %per(Counted::Off),
         tables_made = %per(Counted::TablesMade),

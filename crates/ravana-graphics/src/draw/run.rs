@@ -265,9 +265,11 @@ impl CardHeaps<'_> {
     /// console has 16, and a null one when there is no scratch; any other
     /// as the PC heap makes it, a texture's over its copy at once, as the
     /// draw's list asks for the upload in its own submission. The copy the
-    /// list finds for the whole view can be another than the one its first
-    /// byte showed on 256 (a buffer taken as the card's, say), so a place
-    /// it gives off 256 bytes is filled too: the PC refuses such a view.
+    /// list brings up to date for the whole view can be another than the
+    /// one its first byte showed on 256 (a buffer taken as the card's, say),
+    /// so a view is bound only where that copy holds all of it at the same
+    /// card address, and filled otherwise: the PC refuses a constant view
+    /// off 256 bytes, and a copy's buffer past its end holds no game bytes.
     fn make_fresh_slot(
         &mut self,
         pc: &PcHeap,
@@ -285,13 +287,14 @@ impl CardHeaps<'_> {
         let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
         let slot = pc.cpu(pc_slot).ptr;
         let place = constants::place(self.locate(address), u64::from(bytes), constants::aligned());
-        constants::counted(place);
         let found = match place {
-            constants::Place::InCopy(_) => self
-                .list
-                .find(self.host, address, u64::from(bytes))
-                .map(|(gpu, _)| gpu)
-                .filter(|gpu| gpu.is_multiple_of(256)),
+            constants::Place::InCopy(_) => self.list.find(self.host, address, u64::from(bytes)),
+            _ => None,
+        };
+        let settled = constants::settled(place, found, u64::from(bytes));
+        constants::counted(settled);
+        let found = match settled {
+            constants::Place::InCopy(gpu) => Some(gpu),
             _ => None,
         };
         let gpu = found.or_else(|| {
