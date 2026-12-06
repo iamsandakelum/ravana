@@ -84,6 +84,18 @@ pub fn placed_texture(address: u64, words: &[u32; 14]) -> Option<usize> {
     Some(made)
 }
 
+/// Takes the resource object standing for the placed texture `words` at
+/// `address` out of the table, for the caller to let go, as a test's
+/// memory may land where an earlier test placed a texture of the same
+/// description, whose object would stand for it with its copy.
+#[cfg(test)]
+pub(crate) fn take(address: u64, words: &[u32; 14]) -> Option<usize> {
+    PLACED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&key_of(address, words))
+}
+
 /// Placed textures made so far.
 pub fn count() -> usize {
     PLACED.lock().unwrap_or_else(PoisonError::into_inner).len()

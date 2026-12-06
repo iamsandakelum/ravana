@@ -1085,7 +1085,8 @@ fn mapping_waits_share_runs() {
 
 /// On the card, new memory made resident by hand is counted by what it was
 /// made for: an upload buffer for lists under uploads, a write-back one for
-/// lists under buffers for lists, and one descriptors may name under named.
+/// lists under buffers for lists, one descriptors may name under named, and
+/// a window's buffer under windows.
 #[test]
 fn residency_is_counted_by_maker() {
     use crate::memory::factory::{self, Kind};
@@ -1097,14 +1098,16 @@ fn residency_is_counted_by_maker() {
     if !residency::wanted() {
         return;
     }
-    let before = [Maker::Upload, Maker::ForLists, Maker::Named].map(made_by);
+    let makers = [Maker::Upload, Maker::ForLists, Maker::Named, Maker::Window];
+    let before = makers.map(made_by);
     let made = [
         factory::committed(host, Kind::Upload, 64 << 10, (false, true)),
         factory::committed(host, Kind::WriteBack, 64 << 10, (false, true)),
         factory::make(host, Kind::Shared, 64 << 10),
+        factory::make_for(host, Kind::Shared, 64 << 10, Maker::Window),
     ];
     assert!(made.iter().all(Option::is_some));
-    let after = [Maker::Upload, Maker::ForLists, Maker::Named].map(made_by);
+    let after = makers.map(made_by);
     assert!(
         after.iter().zip(before).all(|(&now, then)| now > then),
         "{before:?} {after:?}"

@@ -1033,11 +1033,14 @@ fn make_slot_in(
 
 /// Whether a slot at title handle `handle` showing `old`, rewritten with
 /// `new`, whose view now `shows`, keeps showing `old`, as the reference
-/// holds a slot: holds on, both views of placed textures or texture
-/// objects that read as one another, and the copy `new` shows one the
-/// title fills that no upload has filled yet, so the slot is held until it
-/// is, the hold noted. The draw that rewrote the slot still asks the new
-/// copy's upload from its record.
+/// holds a slot: holds on, both views of the same placed texture, at the
+/// same address with the same description, never another texture that
+/// took the slot, however alike, as a slot held on another texture of the
+/// same description shows that texture, a normal map on a face, for as
+/// long as the new one waits; and the copy `new` shows one the title fills
+/// that no upload has filled yet, so the slot is held until it is, the
+/// hold noted. The draw that rewrote the slot still asks the new copy's
+/// upload from its record.
 fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usize) -> bool {
     let Some(Shows {
         held: Some(Held::Texture(copy)),
@@ -1050,7 +1053,7 @@ fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usi
     if !standin::holds()
         || !filled_by_title
         || copies::shown_yet(copy)
-        || !super::kin::keeps(old, new)
+        || super::kin::kin(old, new) != super::kin::Kin::Same
     {
         return false;
     }

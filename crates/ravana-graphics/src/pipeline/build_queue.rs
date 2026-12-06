@@ -32,6 +32,10 @@
 //! ago with no result yet is made by the draw asking, so a worker that
 //! stopped or hangs, or a record the queue lost, does not leave it out for
 //! ever; a worker that takes a record made meanwhile does not make it again.
+//! A thread of the game's may be held until nothing is queued, for a
+//! longest time, as the making of its render phases is with
+//! `RAVANA_PHASES_HOLD=1`, and the records created and those started at
+//! their creation are counted for it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,6 +99,13 @@ const TOLD_PEAK: u64 = 10;
 
 /// Host pipelines made by the workers.
 static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Records created with stages and not left out, and those of them started
+/// at their creation.
+static CREATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The step a hold looks at the queue again after.
+const HOLD_STEP: Duration = Duration::from_millis(50);
 
 /// How long after a record was first asked for a draw makes it itself.
 const ASK_PATIENCE: Duration = Duration::from_secs(30);
@@ -255,6 +266,9 @@ pub struct Queue {
     work: Condvar,
     /// Whether screen passes have a list of their own.
     screen_waits: bool,
+    /// The records queued and not made, as last counted under the lock,
+    /// for Ravana's panels to read without taking it.
+    left: AtomicU64,
 }
 
 impl Queue {
@@ -265,6 +279,7 @@ impl Queue {
             lists: Mutex::new(Lists::default()),
             work: Condvar::new(),
             screen_waits,
+            left: AtomicU64::new(0),
         }
     }
 
@@ -296,6 +311,7 @@ impl Queue {
         if new {
             lists.queued += 1;
             lists.peak = lists.peak.max(lists.queued);
+            self.left.store(lists.queued, Ordering::Relaxed);
         }
         drop(lists);
         self.work.notify_all();
@@ -356,6 +372,7 @@ impl Queue {
             lists.slow_running = lists.slow_running.saturating_sub(1);
         }
         lists.queued = lists.queued.saturating_sub(1);
+        self.left.store(lists.queued, Ordering::Relaxed);
         let drained = (lists.queued == 0).then(|| std::mem::take(&mut lists.peak));
         drop(lists);
         if slow {
@@ -370,6 +387,11 @@ impl Queue {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .queued
+    }
+
+    /// Records queued and not made as last counted, read without the lock.
+    pub fn left(&self) -> u64 {
+        self.left.load(Ordering::Relaxed)
     }
 }
 
@@ -522,6 +544,13 @@ pub fn queued() -> u64 {
     QUEUE.queued()
 }
 
+/// Records queued and not made, as last counted, read without the queue's
+/// lock: for Ravana's panels, whose thread must take no lock a busy thread
+/// takes.
+pub fn left_to_make() -> u64 {
+    QUEUE.left()
+}
+
 /// Host pipelines the workers made so far.
 pub fn made_so_far() -> u64 {
     MADE.load(Ordering::Relaxed)
@@ -542,10 +571,72 @@ pub fn created(record: &Arc<Record>) {
     if record.left_out().is_some() || record.stages().is_empty() {
         return;
     }
+    CREATED[0].fetch_add(1, Ordering::Relaxed);
     if record.scene_input() {
+        CREATED[1].fetch_add(1, Ordering::Relaxed);
         start(record, REQUESTED);
     } else if EARLY_ALL.on() || super::history::wanted_early(&record.key_hex()) {
+        CREATED[1].fetch_add(1, Ordering::Relaxed);
         start(record, EARLY);
+    }
+}
+
+/// Records created so far with stages and not left out, and those of them
+/// started at their creation.
+pub fn creations() -> (u64, u64) {
+    (
+        CREATED[0].load(Ordering::Relaxed),
+        CREATED[1].load(Ordering::Relaxed),
+    )
+}
+
+/// What a hold until the queue drained found: the records queued at its
+/// start, those made while it lasted, how long it took and the records
+/// still queued when it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hold {
+    /// Records queued and not made at its start.
+    pub queued: u64,
+    /// Host pipelines the workers made while it lasted.
+    pub made: u64,
+    /// How long it lasted.
+    pub waited: Duration,
+    /// Records still queued at its end: none unless it gave up.
+    pub left: u64,
+}
+
+/// Holds the calling thread until no record is queued for making, or
+/// `longest` has passed, looking again every 50 ms.
+pub fn hold_until_built(longest: Duration) -> Hold {
+    hold_with(
+        queued,
+        made_so_far,
+        longest,
+        (HOLD_STEP, std::thread::sleep),
+    )
+}
+
+/// [`hold_until_built`] on the counts `queued` and `made` give, sleeping
+/// with `sleep` a `step` at a time.
+fn hold_with(
+    queued: impl Fn() -> u64,
+    made: impl Fn() -> u64,
+    longest: Duration,
+    (step, sleep): (Duration, impl Fn(Duration)),
+) -> Hold {
+    let started = Instant::now();
+    let at_start = queued();
+    let made_before = made();
+    let mut slept = Duration::ZERO;
+    while queued() > 0 && slept < longest {
+        sleep(step);
+        slept += step;
+    }
+    Hold {
+        queued: at_start,
+        made: made().saturating_sub(made_before),
+        waited: started.elapsed().max(slept),
+        left: queued(),
     }
 }
 
@@ -773,8 +864,8 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        Held, Kind, MOST_HELD, Queue, Spent, general_workers, hold_left, per_frame, reserve,
-        settle, slow_limit, within,
+        Held, Kind, MOST_HELD, Queue, Spent, general_workers, hold_left, hold_with, per_frame,
+        reserve, settle, slow_limit, within,
     };
     use crate::list::object::{List, make_list};
     use crate::list::state::{draw, set_pipeline};
@@ -794,6 +885,47 @@ mod tests {
     /// Whether `left` is the record `right`.
     fn same(left: Option<&Arc<Record>>, right: &Arc<Record>) -> bool {
         left.is_some_and(|left| Arc::ptr_eq(left, right))
+    }
+
+    /// A hold ends as soon as the queue holds nothing, counting the records
+    /// queued at its start and those made meanwhile; one whose queue never
+    /// drains gives up at its longest, saying what is left; one with
+    /// nothing queued does not sleep at all.
+    #[test]
+    fn a_hold_lasts_until_the_queue_drains_or_its_longest() {
+        use std::sync::atomic::Ordering;
+        let left = AtomicU64::new(3);
+        let made = AtomicU64::new(10);
+        let sleep = |_: Duration| {
+            left.fetch_sub(1, Ordering::Relaxed);
+            made.fetch_add(1, Ordering::Relaxed);
+        };
+        let hold = hold_with(
+            || left.load(Ordering::Relaxed),
+            || made.load(Ordering::Relaxed),
+            Duration::from_secs(60),
+            (Duration::from_millis(50), sleep),
+        );
+        assert_eq!((hold.queued, hold.made, hold.left), (3, 3, 0));
+        assert!(hold.waited >= Duration::from_millis(150));
+        let stuck = hold_with(
+            || 7,
+            || 0,
+            Duration::from_millis(200),
+            (Duration::from_millis(50), |_| {}),
+        );
+        assert_eq!((stuck.queued, stuck.made, stuck.left), (7, 0, 7));
+        assert!(stuck.waited >= Duration::from_millis(200));
+        let slept = AtomicU64::new(0);
+        let empty = hold_with(
+            || 0,
+            || 0,
+            Duration::from_secs(1),
+            (Duration::from_millis(50), |_| {
+                slept.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        assert_eq!((empty.left, slept.load(Ordering::Relaxed)), (0, 0));
     }
 
     /// Spec 09 case 6: worker counts.
@@ -832,10 +964,12 @@ mod tests {
         assert!(same(queue.pop(false, 4).as_ref(), &a));
         assert!(queue.pop(false, 4).is_none());
         assert_eq!(queue.queued(), 3);
+        assert_eq!(queue.left(), 3);
         assert_eq!(queue.done(false), None);
         assert_eq!(queue.done(false), None);
         assert_eq!(queue.done(false), Some(3));
         assert_eq!(queue.queued(), 0);
+        assert_eq!(queue.left(), 0);
     }
 
     /// Spec 09 case 11: with a limit of one, one slow record is made at a

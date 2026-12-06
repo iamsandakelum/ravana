@@ -26,6 +26,16 @@ fn handle(address: usize) -> HWND {
     HWND(std::ptr::with_exposed_provenance_mut(address))
 }
 
+/// The dots per inch `window`, an address, is drawn at, as its display's
+/// scale sets them: 96 at 100 per cent, 144 at 150; 96 when Windows does
+/// not say.
+pub fn dpi(window: usize) -> u32 {
+    match unsafe { GetDpiForWindow(handle(window)) } {
+        0 => USER_DEFAULT_SCREEN_DPI,
+        dpi => dpi,
+    }
+}
+
 /// The message every program knows as `name`; `None` if Windows refuses it.
 pub fn message(name: &str) -> Option<u32> {
     let name = to_wide(name);
@@ -74,15 +84,6 @@ pub fn set_text(window: usize, text: &str) -> bool {
     set.0 != 0
 }
 
-/// The dots per inch of the display `window`, an address, is on, 96 at the
-/// system's plain scale; `None` for a window Windows does not know.
-pub fn dpi(window: usize) -> Option<u32> {
-    match unsafe { GetDpiForWindow(handle(window)) } {
-        0 => None,
-        dpi => Some(dpi),
-    }
-}
-
 /// Gives `window`, an address, the icon group `group` of the process's
 /// executable: the large picture the taskbar and the task switcher show and
 /// the small one of its title bar, each at the size Windows draws at the
@@ -92,11 +93,8 @@ pub fn set_icon(window: usize, group: u16) -> bool {
     let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
         return false;
     };
+    let dpi = dpi(window);
     let window = handle(window);
-    let dpi = match unsafe { GetDpiForWindow(window) } {
-        0 => USER_DEFAULT_SCREEN_DPI,
-        dpi => dpi,
-    };
     let name = PCWSTR(std::ptr::without_provenance(usize::from(group)));
     let mut set = false;
     for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {

@@ -4,7 +4,7 @@
 //! write-back too, that shaders also write; buffers in the card's own
 //! memory that shaders write; read-back buffers. Each is committed, but a
 //! buffer for lists alone is placed in a kept heap with
-//! `RAVANA_PLACED_BUFFERS=1` where it can be. Buffers the processor
+//! `RAVANA_PLACED_BUFFERS` unless 0, where it can be. Buffers the processor
 //! reaches are mapped once, for good. New memory is made not resident,
 //! then resident and mapped before anything names it, where the residency
 //! rule asks. A buffer that cannot be made is warned of with its size, and
@@ -25,8 +25,8 @@ use std::sync::{Mutex, PoisonError};
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
@@ -52,6 +52,10 @@ pub enum Kind {
     Unordered,
     /// Memory the card writes and the processor reads.
     ReadBack,
+    /// The card's own memory, which the processor maps and writes through
+    /// its write-combining and shaders read and write at the card's speed:
+    /// a GPU upload heap, where the card has them.
+    CardMapped,
 }
 
 /// A PC buffer.
@@ -112,6 +116,11 @@ impl Kind {
                 D3D12_RESOURCE_FLAG_NONE,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             ),
+            Self::CardMapped => (
+                plain(D3D12_HEAP_TYPE_GPU_UPLOAD),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
         }
     }
 
@@ -120,13 +129,15 @@ impl Kind {
         !matches!(self, Self::Unordered)
     }
 
-    /// The memory of the kept heaps a buffer of this kind is cut from.
-    const fn place(self) -> heaps::Place {
+    /// The memory of the kept heaps a buffer of this kind is cut from;
+    /// none for the card's mapped memory, never cut from them.
+    const fn place(self) -> Option<heaps::Place> {
         match self {
-            Self::Upload => heaps::Place::Upload,
-            Self::ReadBack => heaps::Place::ReadBack,
-            Self::WriteBack | Self::Shared => heaps::Place::WriteBack,
-            Self::Unordered => heaps::Place::Card,
+            Self::Upload => Some(heaps::Place::Upload),
+            Self::ReadBack => Some(heaps::Place::ReadBack),
+            Self::WriteBack | Self::Shared => Some(heaps::Place::WriteBack),
+            Self::Unordered => Some(heaps::Place::Card),
+            Self::CardMapped => None,
         }
     }
 }
@@ -182,7 +193,7 @@ pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 }
 
 /// A buffer as [`make`] makes it for lists sent after it alone, never
-/// named in a descriptor heap: with `RAVANA_PLACED_BUFFERS=1` cut from a
+/// named in a descriptor heap: unless `RAVANA_PLACED_BUFFERS=0` cut from a
 /// kept heap where it can be, as [`cut`] cuts it, else committed and
 /// resident, its mapping not waited for, as the lists sent after a mapping
 /// wait for it themselves. Its callers write its bytes before anything
@@ -206,7 +217,7 @@ pub fn make_for_lists(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 /// made; its caller then makes it committed.
 pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     let size = size.max(1);
-    let (cut, heap) = heaps::take(host, kind.place(), size)?;
+    let (cut, heap) = heaps::take(host, kind.place()?, size)?;
     let (_, flags, state) = kind.shape();
     let description = description(size, flags);
     let mut made: Option<ID3D12Resource> = None;
@@ -247,6 +258,13 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     )
 }
 
+/// A buffer as [`make`] makes it, its residency counted under `maker` in
+/// the line a second: for makers the line tells apart from other named
+/// memory, windows on title memory among them.
+pub fn make_for(host: &Host, kind: Kind, size: u64, maker: residency::Maker) -> Option<Buffer> {
+    committed_as(host, kind, size, (true, true), maker)
+}
+
 /// A committed buffer of `kind` of `size` bytes on `host`'s device, at
 /// least one byte, made not resident and then resident at once when
 /// `by_hand` and the residency rule holds, else resident as it is made,
@@ -257,6 +275,22 @@ pub fn committed(
     kind: Kind,
     size: u64,
     (named, by_hand): (bool, bool),
+) -> Option<Buffer> {
+    let maker = match (named, kind) {
+        (true, _) => residency::Maker::Named,
+        (false, Kind::Upload) => residency::Maker::Upload,
+        (false, _) => residency::Maker::ForLists,
+    };
+    committed_as(host, kind, size, (named, by_hand), maker)
+}
+
+/// [`committed`], its residency counted under `maker`.
+fn committed_as(
+    host: &Host,
+    kind: Kind,
+    size: u64,
+    (named, by_hand): (bool, bool),
+    maker: residency::Maker,
 ) -> Option<Buffer> {
     let size = size.max(1);
     let (properties, flags, state) = kind.shape();
@@ -293,11 +327,6 @@ pub fn committed(
     crate::removal::name(&resource, || {
         format!("Ravana's {kind:?} buffer of {size} bytes")
     });
-    let maker = match (named, kind) {
-        (true, _) => residency::Maker::Named,
-        (false, Kind::Upload) => residency::Maker::Upload,
-        (false, _) => residency::Maker::ForLists,
-    };
     let refused = if by_hand {
         match resource.cast::<ID3D12Pageable>() {
             Ok(pageable) => residency::make_resident(device, &pageable, maker)

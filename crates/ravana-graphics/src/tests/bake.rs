@@ -9,7 +9,9 @@ use std::ffi::c_void;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
-use super::copy_slots::{pattern, read_back, release, title_texture};
+use super::copy_slots::{
+    pattern, read_back, release, title_image, title_texture, title_texture_at,
+};
 use super::rounds::heap;
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::SHADER_READ;
@@ -144,6 +146,91 @@ fn sources_come_up_from_title_memory() {
     drop(copy);
     assert_eq!((release(views), release(texture)), (0, 0));
     drop(memory);
+}
+
+/// Brings up slot 9 of the view heap at `views` for a bake on `host`, its
+/// list run to the end once `between` has been called after it closed:
+/// what `between` gave.
+fn bake_from_slot<T>(
+    host: &crate::host::Host,
+    views: *mut c_void,
+    between: impl FnOnce() -> T,
+) -> T {
+    let mut list = HostList::fresh(host).unwrap();
+    assert_eq!(
+        bring_up(host, &mut list, views.expose_provenance(), &[9]),
+        1
+    );
+    assert!(list.close().is_ok());
+    let given = between();
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    given
+}
+
+/// On the card, as a bake keeps what it makes for the run: a bake's source
+/// in memory none of which is mapped yet holds the bake's lead-in until
+/// another thread maps and writes it, and the list then reads what it
+/// wrote, never zeros; with that memory gone again, a later bake keeps the
+/// filled copy as it is rather than stage zeros over it.
+#[test]
+fn bake_sources_wait_for_their_memory() {
+    use crate::resource::sources::counts;
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let rows = pattern(41);
+    let (description, image) = title_image(&rows);
+    let size = image.len();
+    let memory = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!memory.is_null());
+    let address = memory.expose_provenance();
+    let texture = title_texture_at(address, &description);
+    let (made, views) = heap(0, 64, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let title = unsafe { Object::<DescriptorHeap>::state(views) };
+    let slot = title.handle(9).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), slot) };
+    let before = counts();
+    let writer = bake_from_slot(host, views, || {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let memory = std::ptr::with_exposed_provenance_mut::<c_void>(address);
+            let mapped = unsafe { VirtualAlloc(Some(memory), size, MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!mapped.is_null());
+            unsafe { std::ptr::copy_nonoverlapping(image.as_ptr(), memory.cast::<u8>(), size) };
+        })
+    });
+    writer.join().unwrap();
+    let waited = counts();
+    assert!(waited[1] > before[1]);
+    let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
+    assert!(copy.filled());
+    assert_eq!(read_back(host, &copy), rows);
+    unsafe { VirtualFree(memory, size, MEM_DECOMMIT) }.unwrap();
+    bake_from_slot(host, views, || ());
+    assert!(counts()[3] > waited[3]);
+    let (kept, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&kept, &copy));
+    assert_eq!(read_back(host, &kept), rows);
+    drop((kept, copy));
+    assert_eq!((release(views), release(texture)), (0, 0));
+    unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
 }
 
 /// A bake's pass runs only with time left: at the frame's first draw, when

@@ -1,8 +1,10 @@
 //! The game's settings manager, through which every block of graphics
 //! settings reaches the game; where a block keeps the fields that pick its
-//! ray tracing; and the globals that tell which of its own lighting runs.
+//! ray tracing, and the game's other settings Ravana can set; and the
+//! globals that tell which of its own lighting runs.
 
 use super::Function;
+use super::game_settings::{GAME_SETTINGS_1_0_2_1, GameSetting};
 
 /// The size of a settings block.
 pub const BLOCK_SIZE: usize = 0x6F8;
@@ -28,6 +30,8 @@ pub struct SettingsManager {
     pub current: usize,
     /// Where a block keeps its ray tracing fields.
     pub fields: RayFields,
+    /// The game's other settings Ravana can set in a block.
+    pub offered: &'static [GameSetting],
     /// The globals that tell which lighting runs.
     pub gates: LightGates,
 }
@@ -94,6 +98,7 @@ pub(super) const SETTINGS_1_0_2_1: SettingsManager = SettingsManager {
         illumination: 0x4A8,
         reflections: 0x4C4,
     },
+    offered: GAME_SETTINGS_1_0_2_1,
     gates: LightGates {
         probes: 0x876_D283,
         probe_word: 0x876_E0E0,

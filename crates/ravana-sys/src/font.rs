@@ -1,17 +1,21 @@
 //! Letters drawn by Windows for Ravana's own panels: a monospace system
-//! face, Cascadia Mono where Windows has it and Consolas otherwise, drawn
-//! by GDI with grey smoothing at a cell height in pixels, one cell of
-//! coverage for each printable ASCII character and a few marks every
-//! Windows face has. Nothing is shipped: the letters are the system's own,
-//! drawn once when a panel needs them.
+//! face, Cascadia Mono where Windows has it and Consolas otherwise, in its
+//! regular weight or a heavier cut, drawn by GDI with grey smoothing at a
+//! cell height in pixels, one cell of coverage for each printable ASCII
+//! character and a few marks every Windows face has; and short runs of
+//! text in a friendly face, the semibold Segoe UI, its figures set in
+//! slots of one width so they keep their places as they change. Nothing
+//! is shipped: the letters are the system's own, drawn when a panel needs
+//! them.
 
 use windows::Win32::Foundation::{COLORREF, SIZE};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, FF_MODERN, FIXED_PITCH, FW_NORMAL, GdiFlush, GetTextExtentPoint32W, GetTextFaceW,
-    GetTextMetricsW, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_TT_PRECIS, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, TEXTMETRICW, TextOutW,
+    DeleteObject, FF_MODERN, FF_SWISS, FIXED_PITCH, FW_BOLD, FW_NORMAL, GdiFlush,
+    GetTextExtentPoint32W, GetTextFaceW, GetTextMetricsW, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE,
+    OUT_TT_PRECIS, SelectObject, SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TextOutW,
+    VARIABLE_PITCH,
 };
 use windows::core::PCWSTR;
 
@@ -31,8 +35,33 @@ pub const MARKS: [char; 7] = ['·', '×', '»', '√', '●', '•', '♥'];
 /// The characters drawn.
 pub const COUNT: usize = ASCII + MARKS.len();
 
-/// The faces tried, in order.
-const FACES: [&str; 2] = ["Cascadia Mono", "Consolas"];
+/// How heavy letters are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weight {
+    /// The face's regular weight.
+    Regular,
+    /// A heavier cut: the semibold Cascadia Mono, or the bold Consolas.
+    Heavy,
+}
+
+impl Weight {
+    /// The faces tried for the weight, in order, each with the weight GDI
+    /// is asked to draw it at: Cascadia Mono's semibold is a face of its
+    /// own, so it is asked for at the regular weight and never thickened.
+    fn faces(self) -> [(&'static str, u32); 2] {
+        match self {
+            Self::Regular => [("Cascadia Mono", FW_NORMAL.0), ("Consolas", FW_NORMAL.0)],
+            Self::Heavy => [
+                ("Cascadia Mono SemiBold", FW_NORMAL.0),
+                ("Consolas", FW_BOLD.0),
+            ],
+        }
+    }
+}
+
+/// The friendly faces tried, in order: the semibold Segoe UI Variable cut
+/// for text, then the semibold Segoe UI.
+const FRIENDLY: [&str; 2] = ["Segoe UI Variable Text Semibold", "Segoe UI Semibold"];
 
 /// Cells across the sheet the letters are drawn on.
 const ACROSS: u32 = 16;
@@ -62,6 +91,23 @@ impl Letters {
         let area = usize::try_from(self.cell.0 * self.cell.1).ok()?;
         self.coverage.get(index * area..(index + 1) * area)
     }
+}
+
+/// Pieces of text drawn one after another in a friendly face.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    /// The face drawn.
+    pub face: String,
+    /// The width of the pieces together, in pixels.
+    pub width: u32,
+    /// Their height, the face's cell's.
+    pub height: u32,
+    /// The baseline, in pixels below the top.
+    pub baseline: u32,
+    /// Where each piece begins, in pixels from the left.
+    pub starts: Vec<u32>,
+    /// Coverage from 0 to 255, rows top down.
+    pub coverage: Vec<u8>,
 }
 
 /// Where `c` is among the characters drawn; none for one not drawn.
@@ -120,10 +166,10 @@ impl Sheet {
         }
     }
 
-    /// Chooses the face `name` at a cell `height` pixels high, letting the
-    /// last go: the face Windows chose, and whether it is the one asked;
-    /// none when GDI makes no font.
-    fn face(&mut self, name: &str, height: u32) -> Option<(String, bool)> {
+    /// Chooses the face `name` at a cell `height` pixels high, `weight` and
+    /// `pitch`, letting the last go: the face Windows chose, and whether it
+    /// is the one asked; none when GDI makes no font.
+    fn face(&mut self, name: &str, height: u32, weight: u32, pitch: u32) -> Option<(String, bool)> {
         let wide = to_wide(name);
         let font = unsafe {
             CreateFontW(
@@ -131,7 +177,7 @@ impl Sheet {
                 0,
                 0,
                 0,
-                i32::try_from(FW_NORMAL.0).unwrap_or(400),
+                i32::try_from(weight).unwrap_or(400),
                 0,
                 0,
                 0,
@@ -139,7 +185,7 @@ impl Sheet {
                 OUT_TT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
                 ANTIALIASED_QUALITY,
-                u32::from(FIXED_PITCH.0 | FF_MODERN.0),
+                pitch,
                 PCWSTR(wide.as_ptr()),
             )
         };
@@ -177,11 +223,24 @@ impl Sheet {
         Some((width, height, baseline))
     }
 
-    /// Draws every character white on black into a new top-down sheet of
-    /// `cell`s, sixteen across, and reads each cell's coverage back.
-    fn draw(&mut self, cell: (u32, u32)) -> Option<Vec<u8>> {
-        let rows = u32::try_from(COUNT).ok()?.div_ceil(ACROSS);
-        let (width, height) = (cell.0 * ACROSS, cell.1 * rows);
+    /// How far the chosen face moves on after `c`, in pixels; none for a
+    /// character of two UTF-16 units or when GDI does not say.
+    fn advance(&self, c: char) -> Option<u32> {
+        let mut unit = [0_u16; 2];
+        let [unit] = c.encode_utf16(&mut unit) else {
+            return None;
+        };
+        let mut size = SIZE::default();
+        if !unsafe { GetTextExtentPoint32W(self.context, &[*unit], &raw mut size) }.as_bool() {
+            return None;
+        }
+        u32::try_from(size.cx).ok()
+    }
+
+    /// A new top-down canvas `width` by `height` chosen into the context,
+    /// black, to draw white on: its pixels, blue, green, red and a spare
+    /// byte each; none when GDI makes none.
+    fn canvas(&mut self, width: u32, height: u32) -> Option<*mut [u8; 4]> {
         let header = BITMAPINFOHEADER {
             biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).ok()?,
             biWidth: i32::try_from(width).ok()?,
@@ -215,6 +274,15 @@ impl Sheet {
         let _ = unsafe { SetTextColor(self.context, COLORREF(0x00FF_FFFF)) };
         let _ = unsafe { SetBkColor(self.context, COLORREF(0)) };
         let _ = unsafe { SetBkMode(self.context, OPAQUE) };
+        Some(bits.cast::<[u8; 4]>())
+    }
+
+    /// Draws every character white on black into a new top-down sheet of
+    /// `cell`s, sixteen across, and reads each cell's coverage back.
+    fn draw(&mut self, cell: (u32, u32)) -> Option<Vec<u8>> {
+        let rows = u32::try_from(COUNT).ok()?.div_ceil(ACROSS);
+        let (width, height) = (cell.0 * ACROSS, cell.1 * rows);
+        let bits = self.canvas(width, height)?;
         for (index, unit) in (0_u32..).zip(drawn()) {
             let x = i32::try_from((index % ACROSS) * cell.0).ok()?;
             let y = i32::try_from((index / ACROSS) * cell.1).ok()?;
@@ -222,7 +290,7 @@ impl Sheet {
         }
         let _ = unsafe { GdiFlush() };
         let pixels = usize::try_from(width * height).ok()?;
-        let sheet = unsafe { std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), pixels) };
+        let sheet = unsafe { std::slice::from_raw_parts(bits.cast_const(), pixels) };
         let stride = usize::try_from(width).ok()?;
         let (cell_width, cell_height) =
             (usize::try_from(cell.0).ok()?, usize::try_from(cell.1).ok()?);
@@ -264,15 +332,16 @@ impl Drop for Sheet {
     }
 }
 
-/// The letters of the first of the faces Windows has, at a cell `height`
-/// pixels high, kept between 6 and 160; the face Windows puts in place of
-/// the last when it has neither. None when GDI draws nothing.
-pub fn monospace(height: u32) -> Option<Letters> {
+/// The letters of the first of the faces of `weight` Windows has, at a
+/// cell `height` pixels high, kept between 6 and 160; the face Windows puts
+/// in place of the last when it has neither. None when GDI draws nothing.
+pub fn monospace(height: u32, weight: Weight) -> Option<Letters> {
     let height = height.clamp(HEIGHTS.0, HEIGHTS.1);
     let mut sheet = Sheet::new()?;
     let mut face = String::new();
-    for name in FACES {
-        let (chosen, matched) = sheet.face(name, height)?;
+    for (name, asked) in weight.faces() {
+        let pitch = u32::from(FIXED_PITCH.0 | FF_MODERN.0);
+        let (chosen, matched) = sheet.face(name, height, asked, pitch)?;
         face = chosen;
         if matched {
             break;
@@ -288,16 +357,90 @@ pub fn monospace(height: u32) -> Option<Letters> {
     })
 }
 
+/// `pieces` drawn one after another in the first friendly face Windows
+/// has, at a cell `height` pixels high, kept between 6 and 160, each figure
+/// centred in a slot as wide as the widest figure so figures keep their
+/// places as they change; none when GDI draws nothing.
+pub fn friendly(pieces: &[&str], height: u32) -> Option<Run> {
+    let height = height.clamp(HEIGHTS.0, HEIGHTS.1);
+    let mut sheet = Sheet::new()?;
+    let mut face = String::new();
+    let pitch = u32::from(VARIABLE_PITCH.0 | FF_SWISS.0);
+    for name in FRIENDLY {
+        let (chosen, matched) = sheet.face(name, height, FW_NORMAL.0, pitch)?;
+        face = chosen;
+        if matched {
+            break;
+        }
+    }
+    let (_, cell, baseline) = sheet.metrics()?;
+    let figure = ('0'..='9').filter_map(|c| sheet.advance(c)).max()?;
+    let mut starts = Vec::with_capacity(pieces.len());
+    let mut glyphs: Vec<(u16, u32)> = Vec::new();
+    let mut x = 0_u32;
+    for piece in pieces {
+        starts.push(x);
+        for c in piece.chars() {
+            let mut unit = [0_u16; 2];
+            let [unit] = c.encode_utf16(&mut unit) else {
+                continue;
+            };
+            let own = sheet.advance(c)?;
+            let slot = if c.is_ascii_digit() { figure } else { own };
+            glyphs.push((*unit, x + slot.saturating_sub(own) / 2));
+            x += slot;
+        }
+    }
+    let width = x.max(1);
+    let bits = sheet.canvas(width, cell)?;
+    for (unit, at) in glyphs {
+        let at = i32::try_from(at).ok()?;
+        let _ = unsafe { TextOutW(sheet.context, at, 0, &[unit]) };
+    }
+    let _ = unsafe { GdiFlush() };
+    let pixels = usize::try_from(width * cell).ok()?;
+    let canvas = unsafe { std::slice::from_raw_parts(bits.cast_const(), pixels) };
+    Some(Run {
+        face,
+        width,
+        height: cell,
+        baseline,
+        starts,
+        coverage: canvas.iter().map(|pixel| pixel[1]).collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{COUNT, MARKS, monospace};
+    use super::{COUNT, MARKS, Weight, friendly, monospace};
+
+    /// Friendly text is drawn in the semibold Segoe UI, its pieces one
+    /// after another, inked, and its figures in slots of one width, so a
+    /// number keeps its width whatever its figures.
+    #[test]
+    fn draws_friendly_text() {
+        let run = friendly(&["30", " FPS"], 26).unwrap();
+        assert!(run.face.starts_with("Segoe UI"), "{}", run.face);
+        assert_eq!(run.starts.len(), 2);
+        assert_eq!(run.starts[0], 0);
+        assert!(run.starts[1] > 0 && run.starts[1] < run.width);
+        assert_eq!(
+            run.coverage.len(),
+            usize::try_from(run.width * run.height).unwrap()
+        );
+        assert!(run.coverage.iter().any(|&ink| ink > 200));
+        assert!(run.baseline > run.height / 2 && run.baseline <= run.height);
+        let ones = friendly(&["111"], 26).unwrap();
+        let eights = friendly(&["888"], 26).unwrap();
+        assert_eq!(ones.width, eights.width);
+    }
 
     /// A monospace face draws at the height asked: cells as high as asked,
     /// narrower than high, a cell for every character, the space blank and
     /// letters inked, and the same cells drawn again at the same height.
     #[test]
     fn draws_monospace_letters() {
-        let letters = monospace(20).unwrap();
+        let letters = monospace(20, Weight::Regular).unwrap();
         assert!(["Cascadia Mono", "Consolas"].contains(&letters.face.as_str()));
         let (width, height) = letters.cell;
         assert!((18..=22).contains(&height), "{height}");
@@ -316,8 +459,31 @@ mod tests {
         assert!(letters.cell_of('\u{7f}').is_none());
         assert!(letters.cell_of('\u{1f}').is_none());
         assert!(letters.cell_of('━').is_none());
-        assert_eq!(monospace(20), Some(letters));
-        let small = monospace(1).unwrap();
+        assert_eq!(monospace(20, Weight::Regular), Some(letters));
+        let small = monospace(1, Weight::Regular).unwrap();
         assert!(small.cell.1 >= 6);
+    }
+
+    /// The heavier cut is a face of its own, the semibold Cascadia Mono or
+    /// Consolas, and lays more ink on the same letters than the regular.
+    #[test]
+    fn draws_a_heavier_cut() {
+        let regular = monospace(24, Weight::Regular).unwrap();
+        let heavy = monospace(24, Weight::Heavy).unwrap();
+        assert!(
+            ["Cascadia Mono SemiBold", "Consolas"].contains(&heavy.face.as_str()),
+            "{}",
+            heavy.face
+        );
+        let ink = |letters: &super::Letters| -> u64 {
+            "ABCDEFGH0123"
+                .chars()
+                .filter_map(|c| letters.cell_of(c))
+                .flatten()
+                .map(|&ink| u64::from(ink))
+                .sum()
+        };
+        let (light, dark) = (ink(&regular), ink(&heavy));
+        assert!(dark * 100 > light * 108, "{light} {dark} {}", heavy.face);
     }
 }

@@ -7,7 +7,9 @@
 //! 512 texels. Ahead of one, every texture the draw can pick, a slot whose
 //! number is a word of its constants or of the records its last stage
 //! reads, is made on the card and brought up from title memory in the list's
-//! lead-in, before the draw runs. The first graphics draw of each frame
+//! lead-in, before the draw runs, the lead-in holding the bake a while for
+//! the memory of a source no upload has filled, as
+//! [`crate::resource::sources`] says. The first graphics draw of each frame
 //! runs the heap texture pass as the early pass, and a bake runs it again
 //! within what is left of the frame's bake time, both on the draw's own
 //! list, whose lead-in lands their uploads before the draw runs; the first
@@ -454,10 +456,12 @@ pub unsafe fn bound_targets(state: &DrawState) -> (Vec<usize>, bool) {
 /// or for memory not there yet, as the bake keeps what it makes of its
 /// sources for the run, and made readable by the list, its texture asked
 /// to be uploaded from title memory in the list's own lead-in whatever the
-/// staging window has spent and whatever of it a read finds, and wanted in
-/// the shader-read states; a texture the registry serves is held for the
-/// list as its drain filled it, with no upload asked. The slots brought
-/// up; none for no view heap.
+/// staging window has spent, the lead-in holding the bake for the memory
+/// of a source no upload filled and keeping a filled one whose memory is
+/// partly gone as it is, as [`crate::resource::sources`] says, and wanted
+/// in the shader-read states; a texture the registry serves is held for
+/// the list as its drain filled it, with no upload asked. The slots
+/// brought up; none for no view heap.
 pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32]) -> usize {
     if view_heap == 0 {
         return 0;
@@ -649,7 +653,8 @@ pub unsafe fn bake_pass(
     let bakes = BAKES.fetch_add(1, Ordering::Relaxed) + 1;
     let total = SOURCES.fetch_add(brought, Ordering::Relaxed) + brought;
     if bakes.is_power_of_two() {
-        tracing::info!(target: "d3d12", bakes, sources = total, "a bake draw's sources are brought up from title memory");
+        let [there, waited, missing, kept, partly, waited_ms] = crate::resource::sources::counts();
+        tracing::info!(target: "d3d12", bakes, sources = total, all_there = there, waited, ran_missing = missing, kept_filled = kept, partly_read = partly, waited_ms, "a bake draw's sources are brought up from title memory");
     }
     served
 }

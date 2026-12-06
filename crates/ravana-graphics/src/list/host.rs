@@ -197,6 +197,8 @@ pub struct HostList {
     /// When left open for the title's next reset: (title calls + 1, epoch
     /// + 1); zeros when not.
     left_open: (u64, u64),
+    /// Its stamps of the card's clock by program, `RAVANA_CARD_TIMES`.
+    card_times: Option<crate::output::card_times::Stamps>,
     /// Whether it is open, recording.
     open: bool,
     /// Buffers its commands read, kept until its next reset.
@@ -426,6 +428,7 @@ impl HostList {
             title_calls: 0,
             title_writes: 0,
             left_open: (0, 0),
+            card_times: None,
             open: true,
             held: Vec::new(),
             states: Vec::new(),
@@ -822,7 +825,9 @@ impl HostList {
     /// runs, spec 03 3.13: what one copy is asked for between two title
     /// copies joins into one range, from the lowest address asked to the
     /// highest end. Nothing for the title's graphics heap fed on the card,
-    /// which the title's statements feed.
+    /// which the title's statements feed, nor for a copy only the card's
+    /// bytes fill; a range first asked over a buffer taken as the card's is
+    /// counted, as title memory there is not what the card wrote.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
             if let Some(object) = copy.object().filter(|object| object.lock_open()) {
@@ -838,6 +843,7 @@ impl HostList {
             *to = (*to).max(end);
             return;
         }
+        memory::taken::note_read(memory::taken::Reader::Refresh, address, length);
         self.refreshing.insert(copy.serial(), self.steps.len());
         self.steps.push(Step::Refresh {
             copy: Arc::clone(copy),
@@ -996,11 +1002,12 @@ impl HostList {
 
     /// The card address of the piece `length` bytes of title memory at
     /// `from` are filled into: the one filled already, or a new one with
-    /// its fill step.
+    /// its fill step, a fill from a buffer taken as the card's counted.
     fn fill_piece(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
         if let Some(gpu) = self.scratch.filled(from, length) {
             return Some(gpu);
         }
+        memory::taken::note_read(memory::taken::Reader::Fill, from, length);
         let piece = self.scratch.take(host, length)?;
         self.worked = true;
         self.steps.push(Step::Fill {
@@ -1233,6 +1240,13 @@ impl HostList {
         self.close()
     }
 
+    /// Before a piece of work of `program` recorded into it on `host`: the
+    /// card's clock stamped when the program changes, with
+    /// `RAVANA_CARD_TIMES=1`.
+    pub fn time_work(&mut self, host: &Host, program: crate::output::card_times::Program) {
+        crate::output::card_times::work(host, &self.list, &mut self.card_times, program);
+    }
+
     /// Closes the list.
     ///
     /// # Errors
@@ -1242,6 +1256,7 @@ impl HostList {
         self.planes_given_back();
         self.left_open = (0, 0);
         self.indirect.close(&self.list);
+        crate::output::card_times::close(&self.list, &mut self.card_times);
         self.open = false;
         check("Close", unsafe { self.list.Close() })
     }
@@ -1258,6 +1273,9 @@ impl HostList {
     #[track_caller]
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
         self.wait_for_card(std::panic::Location::caller());
+        if let Some(stamps) = self.card_times.take() {
+            crate::output::card_times::landed(stamps);
+        }
         self.sent_under = 0;
         let marks = std::mem::take(&mut self.left_open);
         let untouched = marks != (0, 0)

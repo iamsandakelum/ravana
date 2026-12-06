@@ -1,8 +1,10 @@
 //! A drawn panel written as the back buffer's texels: the eight-bit and
 //! ten-bit formats take the colours as they are, as the game's picture
 //! holds display values there, the half-float format takes them made
-//! linear; every texel opaque. Rows are written front to back, each byte
-//! once, as upload memory is slow to read and best filled in order.
+//! linear; every texel opaque. A covered panel is written as red, green,
+//! blue and cover bytes, its colour premultiplied, for the card to lay over
+//! the picture. Rows are written front to back, each byte once, as upload
+//! memory is slow to read and best filled in order.
 
 use std::sync::LazyLock;
 
@@ -125,9 +127,30 @@ pub(super) fn encode(picture: &Picture, texel: Texel, out: &mut [u8], pitch: usi
     }
 }
 
+/// Writes the covered `picture` into `out` as red, green, blue and cover
+/// bytes, its colour premultiplied as it is kept, its rows `pitch` bytes
+/// apart; whatever of `out` is past the picture is left as it was.
+pub(super) fn encode_covered(picture: &Picture, out: &mut [u8], pitch: usize) {
+    let width = usize::try_from(picture.width).unwrap_or(0);
+    if width == 0 || pitch == 0 {
+        return;
+    }
+    let rows = picture
+        .pixels
+        .chunks_exact(width)
+        .zip(picture.alpha.chunks_exact(width));
+    for ((row, covers), out_row) in rows.zip(out.chunks_mut(pitch)) {
+        for ((&[red, green, blue], &cover), target) in
+            row.iter().zip(covers).zip(out_row.as_chunks_mut::<4>().0)
+        {
+            *target = [red, green, blue, cover];
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Texel, encode, half};
+    use super::{Texel, encode, encode_covered, half};
     use crate::output::overlay::paint::Picture;
 
     /// Back buffer formats map to their layouts, others to none.
@@ -160,6 +183,7 @@ mod tests {
             width: 2,
             height: 1,
             pixels: vec![[255, 0, 0], [0, 0, 255]],
+            alpha: Vec::new(),
         };
         let mut out = [0xEE_u8; 12];
         encode(&picture, Texel::Rgba8, &mut out, 12);
@@ -184,5 +208,23 @@ mod tests {
             [0x3C00, 0, 0, 0x3C00]
         );
         assert_eq!(channel(12), 0x3C00);
+    }
+
+    /// A covered picture is written as its colour, premultiplied as kept,
+    /// and its cover, rows a pitch apart and the bytes past each row left
+    /// alone.
+    #[test]
+    fn encodes_covered_pictures() {
+        let picture = Picture {
+            width: 2,
+            height: 2,
+            pixels: vec![[200, 100, 50], [64, 32, 16], [0, 0, 0], [9, 8, 7]],
+            alpha: vec![255, 128, 0, 10],
+        };
+        let mut out = [0xEE_u8; 24];
+        encode_covered(&picture, &mut out, 12);
+        assert_eq!(out[..8], [200, 100, 50, 255, 64, 32, 16, 128]);
+        assert_eq!(out[8..12], [0xEE; 4]);
+        assert_eq!(out[12..20], [0, 0, 0, 0, 9, 8, 7, 10]);
     }
 }
