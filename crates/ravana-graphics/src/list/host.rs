@@ -316,6 +316,9 @@ pub struct Noted {
     pub start: u32,
     /// The state the list leaves it in.
     pub end: u32,
+    /// Whether the list writes it: it took it in a state shaders, targets,
+    /// copies or resolves write.
+    pub written: bool,
 }
 
 /// Whether the title copy `next`, its destination, source and bytes, goes
@@ -768,6 +771,7 @@ impl HostList {
     /// Moves `copy` to `wanted` as [`HostList::want`] says, its twin left
     /// as it is.
     fn want_plain(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        let writes = wanted & crate::resource::read_backs::WRITE_STATES != 0;
         if let Some(noted) = self
             .states
             .iter_mut()
@@ -777,6 +781,7 @@ impl HostList {
                 transition(&self.list, copy.texture(), noted.end, wanted);
                 noted.end = wanted;
             }
+            noted.written |= writes;
             return;
         }
         self.worked = true;
@@ -784,6 +789,7 @@ impl HostList {
             copy: Arc::clone(copy),
             start: wanted,
             end: wanted,
+            written: writes,
         });
     }
 

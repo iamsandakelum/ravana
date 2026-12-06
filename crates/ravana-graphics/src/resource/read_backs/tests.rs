@@ -1,0 +1,151 @@
+//! Textures read back into buffers of their own, with a texture and memory
+//! of the test's own.
+
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use super::{COUNTS, Counted, TESTED, buffer_of};
+use crate::list::handoff::{Run, Side};
+use crate::list::host::HostList;
+use crate::memory::factory::{Kind, make};
+use crate::object::S_OK;
+use crate::resource::copies::{Ask, copy_of};
+use crate::resource::formats::{self, ResourceDescription};
+use crate::resource::objects::create_at;
+use crate::tests::method;
+
+/// The texels' rows: 64 texels of four bytes, one row of 256 bytes each.
+const ROW: usize = 256;
+
+/// The rows.
+const ROWS: usize = 16;
+
+/// Runs `list` as a submission of its own on `host`.
+fn submit(host: &crate::host::Host, list: HostList) {
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+}
+
+/// On the card: a texture the game reads on the processor has a buffer of
+/// zeros until a list writes it; behind that list's submission its first
+/// level is in the buffer, row by row at the buffer's pitch; a submission
+/// whose list only reads it copies nothing.
+#[test]
+fn written_textures_are_copied_into_their_buffers() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    TESTED.set(true);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    let cpu = unsafe { buffer_of(host, resource) }.unwrap();
+    let kept = || {
+        unsafe {
+            std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(cpu), ROW * ROWS)
+        }
+        .to_vec()
+    };
+    assert!(kept().iter().all(|&byte| byte == 0));
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    let rows: Vec<u8> = (0..ROW * ROWS)
+        .map(|at| u8::try_from((at * 7 + at / ROW) % 251).unwrap())
+        .collect();
+    let upload = make(host, Kind::Upload, u64::try_from(rows.len()).unwrap()).unwrap();
+    assert!(ravana_sys::safe::write(upload.cpu, &rows));
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&copy, 0x400);
+    let target = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(copy.texture().clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(upload.resource.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(28),
+                    Width: 64,
+                    Height: 16,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            },
+        },
+    };
+    unsafe {
+        list.list()
+            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
+    }
+    drop(ManuallyDrop::into_inner(target.pResource));
+    drop(ManuallyDrop::into_inner(source.pResource));
+    assert!(list.close().is_ok());
+    submit(host, list);
+    assert_eq!(kept(), rows);
+    let copies = COUNTS[Counted::Copies as usize].load(Ordering::Relaxed);
+    let mut reading = HostList::fresh(host).unwrap();
+    reading.want(&copy, 0x40);
+    assert!(reading.close().is_ok());
+    submit(host, reading);
+    assert_eq!(
+        COUNTS[Counted::Copies as usize].load(Ordering::Relaxed),
+        copies
+    );
+    drop(copy);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    drop(title);
+}
