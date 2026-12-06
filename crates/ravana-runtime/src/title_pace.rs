@@ -246,15 +246,18 @@ type Four = extern "system" fn(u64, u64, u64, u64) -> u64;
 /// registers more.
 type Clock = extern "system" fn(u64, f32, u64, u64) -> f32;
 
-/// In front of the movie thread's slot update: the slot noted, then the
-/// update as it was.
+/// Around the movie thread's slot update: the slot noted, the update as it
+/// was, then the slot handed to the cards' tracker with the update's time.
 extern "system" fn slot_update(slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
-    seen(usize::try_from(slot).unwrap_or(0));
-    note(usize::try_from(slot).unwrap_or(0));
-    crate::title_sync::slot_seen(usize::try_from(slot).unwrap_or(0));
+    let held = usize::try_from(slot).unwrap_or(0);
+    seen(held);
+    note(held);
     let at = ORIGINALS[SLOT].load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, Four>(at) };
-    original(slot, rdx, r8, r9)
+    let began = std::time::Instant::now();
+    let result = original(slot, rdx, r8, r9);
+    crate::title_sync::slot_seen(held, began.elapsed());
+    result
 }
 
 /// Counts a frame paced at game frame `frame`, whose step asked was
