@@ -772,8 +772,10 @@ pub unsafe extern "system" fn create_at(
 
 /// `Map(subresource, range, out)`: the memory is always mapped; its
 /// address is written to `out` when there is one, and the Map noted for the
-/// title's lock events, as [`super::locks::mapped`] says. An object at a
-/// loaded token has no memory the processor may reach: refused, and said.
+/// title's lock events, as [`super::locks::mapped`] says; a texture's
+/// read-back buffer in its place where [`super::read_backs::read_map`]
+/// answers with one. An object at a loaded token has no memory the
+/// processor may reach: refused, and said.
 ///
 /// # Safety
 ///
@@ -781,7 +783,7 @@ pub unsafe extern "system" fn create_at(
 unsafe extern "system" fn map(
     this: *mut c_void,
     _subresource: u32,
-    _range: *const c_void,
+    range: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
     let resource = unsafe { Object::<Resource>::state(this) };
@@ -793,7 +795,10 @@ unsafe extern "system" fn map(
         return E_INVALIDARG;
     }
     if !out.is_null() {
-        let address = usize::try_from(resource.address()).unwrap_or(0);
+        let answered = (!resource.is_buffer())
+            .then(|| unsafe { super::read_backs::read_map(this.addr(), range, out) })
+            .flatten();
+        let address = answered.unwrap_or_else(|| usize::try_from(resource.address()).unwrap_or(0));
         unsafe { out.write(std::ptr::with_exposed_provenance_mut(address)) };
     }
     super::locks::mapped(this.expose_provenance());

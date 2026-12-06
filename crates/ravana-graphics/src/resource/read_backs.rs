@@ -15,12 +15,19 @@
 //! copied from from then on while its first level keeps its size and
 //! format. A texture of several samples, or whose copy does not start at
 //! its first level, has no buffer. The textures copied behind a
-//! submission stay held until it has run. A line a frame counts the
-//! textures kept, the copies and their kibibytes.
+//! submission stay held until it has run. Once the runtime knows where
+//! the build running keeps a texture lock's texture and mode, a Map the
+//! game's lock of a texture makes for reading, of a texture the card
+//! writes or wrote, from its start, is answered with the texture's buffer
+//! in place of its memory, [`read_map`]: the game's own processor readers
+//! of such textures read what the card wrote. A line a frame counts the
+//! textures kept, the copies and their kibibytes, and the Maps answered
+//! and those left with title memory, by why.
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -86,10 +93,44 @@ enum Counted {
     Bytes = 2,
     /// Textures let go with their copies.
     Gone = 3,
+    /// Read Maps answered with a texture's buffer.
+    MapsAnswered = 4,
+    /// Read Maps of a texture the game fills, the card never wrote.
+    MapsFilled = 5,
+    /// Maps of a lock that may write.
+    MapsWriting = 6,
+    /// Maps whose out pointer is no lock of the texture's.
+    MapsUnlocked = 7,
+    /// Read Maps from past a texture's start.
+    MapsOffset = 8,
+    /// Read Maps of a texture that has no buffer.
+    MapsRefused = 9,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 4;
+const COUNTED: usize = 10;
+
+/// Where the game's lock of a texture keeps what a Map of it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockLayout {
+    /// The game's texture, in the lock.
+    pub texture: usize,
+    /// The texture's resource object, in the game's texture.
+    pub resource: usize,
+    /// The lock's mode, a byte: 1 read, 2 write, 3 read and write, 4
+    /// discard, 5 no overwrite.
+    pub mode: usize,
+}
+
+/// The lock layout of the build running, once the runtime has told it.
+static LOCKS: OnceLock<LockLayout> = OnceLock::new();
+
+/// A lock's mode that only reads.
+const READ_LOCK: u8 = 1;
+
+/// The flags of a texture the card writes: render target, depth target and
+/// unordered access.
+const CARD_WRITES: u32 = 0x1 | 0x2 | 0x4;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -200,6 +241,79 @@ pub unsafe fn buffer_of(host: &Host, resource: usize) -> Option<usize> {
     ANY.store(true, Ordering::Release);
     tally(Counted::Made, 1);
     Some(cpu)
+}
+
+/// Takes `layout` as where the build running keeps a texture lock's
+/// texture and mode, for [`read_map`]; the first told stands.
+pub fn read_maps(layout: LockLayout) {
+    let _ = LOCKS.set(layout);
+}
+
+/// The address a Map of the texture whose resource object is at `resource`,
+/// reading the range at `range` into `out`, is answered with in place of
+/// its memory: the texture's read-back buffer for a lock of the game's
+/// that only reads, `out` being the lock and its texture this one's, of a
+/// texture the card writes or wrote, read from its start, the buffer made
+/// at the first such Map, and copied into behind the next submission that
+/// writes the texture, or behind the next one for a texture that held a
+/// picture already. None for anything else, which keeps the texture's
+/// memory, counted by why, and none with read-backs off or the build's
+/// lock layout not told.
+///
+/// # Safety
+///
+/// `resource` is a live resource; `range` is null or a range; `out` is
+/// null or room for a pointer.
+pub unsafe fn read_map(
+    resource: usize,
+    range: *const c_void,
+    out: *mut *mut c_void,
+) -> Option<usize> {
+    let layout = LOCKS.get().filter(|_| wanted())?;
+    let lock = out.addr();
+    let (mut texture, mut mode, mut named) = ([0_u8; 8], [0_u8; 1], [0_u8; 8]);
+    let read = lock != 0
+        && ravana_sys::safe::read(lock + layout.texture, &mut texture)
+        && ravana_sys::safe::read(lock + layout.mode, &mut mode);
+    let texture = usize::from_le_bytes(texture);
+    let locked = read
+        && texture != 0
+        && ravana_sys::safe::read(texture + layout.resource, &mut named)
+        && usize::from_le_bytes(named) == resource;
+    if !locked {
+        tally(Counted::MapsUnlocked, 1);
+        return None;
+    }
+    if mode[0] != READ_LOCK {
+        tally(Counted::MapsWriting, 1);
+        return None;
+    }
+    let writes = unsafe { super::objects::description_at(resource) }
+        .is_some_and(|description| description.flags & CARD_WRITES != 0);
+    let wrote =
+        unsafe { copies::copy_of(resource, Ask::Peek) }.is_some_and(|(copy, _)| copy.is_written());
+    if !writes && !wrote {
+        tally(Counted::MapsFilled, 1);
+        return None;
+    }
+    let mut begin = [0_u8; 8];
+    let from_start = range.is_null()
+        || !ravana_sys::safe::read(range.addr(), &mut begin)
+        || u64::from_le_bytes(begin) == 0;
+    if !from_start {
+        tally(Counted::MapsOffset, 1);
+        return None;
+    }
+    let answer = crate::host::host().and_then(|host| unsafe { buffer_of(host, resource) });
+    tally(
+        if answer.is_some() {
+            Counted::MapsAnswered
+        } else {
+            Counted::MapsRefused
+        },
+        1,
+    );
+    answer
 }
 
 /// The first level's width, height and DXGI format of `copy`.
@@ -348,6 +462,12 @@ fn speak(frames: u64, _long: bool) {
         copies = format_args!("{:.1}", counts[Counted::Copies as usize] as f64 / frames),
         kib = format_args!("{:.1}", counts[Counted::Bytes as usize] as f64 / frames / 1024.0),
         gone = counts[Counted::Gone as usize],
+        maps = counts[Counted::MapsAnswered as usize],
+        maps_filled = counts[Counted::MapsFilled as usize],
+        maps_writing = counts[Counted::MapsWriting as usize],
+        maps_unlocked = counts[Counted::MapsUnlocked as usize],
+        maps_offset = counts[Counted::MapsOffset as usize],
+        maps_refused = counts[Counted::MapsRefused as usize],
         "textures read back per frame (RAVANA_TEXTURE_READBACKS)"
     );
 }

@@ -149,3 +149,114 @@ fn written_textures_are_copied_into_their_buffers() {
     assert_eq!(unsafe { release(out) }, 0);
     drop(title);
 }
+
+/// A title texture of 64 by 16 texels with `flags` at its own memory, held
+/// in `title`: its resource object and its memory's address.
+fn texture_with(flags: u32, title: &mut Vec<u8>) -> (usize, usize) {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        flags,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    *title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    (out.expose_provenance(), base)
+}
+
+/// The game's lock of the texture whose resource object is `resource`, in
+/// `mode`, as the lock layout the test tells places them, its texture at
+/// +0x30 the game's texture object `object`, the resource at its +0x20,
+/// and the mode at +0x3C.
+fn lock_of(resource: usize, mode: u8, object: &mut [u64; 8]) -> [u64; 8] {
+    object[4] = u64::try_from(resource).unwrap();
+    let mut lock = [0_u64; 8];
+    lock[6] = u64::try_from(object.as_ptr().expose_provenance()).unwrap();
+    lock[7] = u64::from(mode) << 32;
+    lock
+}
+
+/// Maps the texture whose resource object is `resource` through its
+/// object's Map with the read range `range` into `lock`, the game's lock:
+/// the address the Map gave.
+fn mapped(resource: usize, range: Option<[u64; 2]>, lock: &mut [u64; 8]) -> usize {
+    let object = std::ptr::with_exposed_provenance_mut::<c_void>(resource);
+    let map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32 =
+        unsafe { method(object, 0x40) };
+    let range = range.as_ref().map_or(std::ptr::null(), |range| {
+        std::ptr::from_ref(range).cast::<c_void>()
+    });
+    let out = lock.as_mut_ptr().cast::<*mut c_void>();
+    assert_eq!(unsafe { map(object, 0, range, out) }, S_OK);
+    usize::try_from(lock[0]).unwrap()
+}
+
+/// On the card, once the build's lock layout is told: a lock of the
+/// game's that only reads, mapping a texture the card writes from its
+/// start, is answered with the texture's read-back buffer; a lock that may
+/// write, a read from past the start, a Map whose out pointer names
+/// another texture, and a read of a texture the game fills that the card
+/// never wrote, keep the texture's memory.
+#[test]
+fn read_locks_of_card_written_textures_take_their_buffers() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    TESTED.set(true);
+    let Some(host) = crate::host::host() else {
+        TESTED.set(false);
+        return;
+    };
+    super::read_maps(super::LockLayout {
+        texture: 0x30,
+        resource: 0x20,
+        mode: 0x3C,
+    });
+    let (mut target_memory, mut filled_memory) = (Vec::new(), Vec::new());
+    let (target, target_at) = texture_with(0x1, &mut target_memory);
+    let (filled, filled_at) = texture_with(0, &mut filled_memory);
+    let mut object = [0_u64; 8];
+    let mut lock = lock_of(target, 1, &mut object);
+    let answered = mapped(target, None, &mut lock);
+    assert_eq!(Some(answered), unsafe { buffer_of(host, target) });
+    assert_ne!(answered, target_at);
+    let mut writing = lock_of(target, 2, &mut object);
+    assert_eq!(mapped(target, None, &mut writing), target_at);
+    let mut past = lock_of(target, 1, &mut object);
+    assert_eq!(mapped(target, Some([256, 512]), &mut past), target_at);
+    let mut other = lock_of(filled, 1, &mut object);
+    assert_eq!(mapped(target, None, &mut other), target_at);
+    let mut fills = lock_of(filled, 1, &mut object);
+    assert_eq!(mapped(filled, None, &mut fills), filled_at);
+    TESTED.set(false);
+    for resource in [target, filled] {
+        let object = std::ptr::with_exposed_provenance_mut::<c_void>(resource);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
+}

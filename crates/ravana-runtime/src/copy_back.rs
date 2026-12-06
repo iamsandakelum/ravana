@@ -87,13 +87,17 @@ fn buffer_of(resource: usize, what: &str) -> u64 {
     std::process::abort()
 }
 
-/// The resource object of the game's texture at `texture`, at its +0x20.
+/// Where the game's texture object keeps its resource object.
+const TEXTURE_RESOURCE_AT: usize = 0x20;
+
+/// The resource object of the game's texture at `texture`, at
+/// [`TEXTURE_RESOURCE_AT`].
 ///
 /// # Safety
 ///
 /// `texture` is the game's texture object.
 unsafe fn resource_of(texture: usize) -> usize {
-    unsafe { peek::<usize>(texture + 0x20) }
+    unsafe { peek::<usize>(texture + TEXTURE_RESOURCE_AT) }
 }
 
 /// A format's bytes per texel, as the game counts its bits.
@@ -317,6 +321,18 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     }
     if AT.set(At { back, base }).is_err() {
         return;
+    }
+    if let Some(layout) = build
+        .and_then(ravana_title::hooks::hooks)
+        .map(|hooks| hooks.write_combined.layout)
+    {
+        ravana_graphics::resource::read_backs::read_maps(
+            ravana_graphics::resource::read_backs::LockLayout {
+                texture: layout.lock_buffer_at,
+                resource: TEXTURE_RESOURCE_AT,
+                mode: layout.lock_mode_at,
+            },
+        );
     }
     let site = back.query_read;
     let stub = jump_to(query_target as *const () as usize);
