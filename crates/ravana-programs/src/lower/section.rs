@@ -319,7 +319,7 @@ pub(super) fn simulated(
 /// ends: the first later instruction writing `EXEC` from the mask the
 /// start saved; none where `start` starts no section or it does not end
 /// among `ops`.
-pub(super) fn section_end_in(ops: &[Op], start: usize) -> Option<usize> {
+pub(crate) fn section_end_in(ops: &[Op], start: usize) -> Option<usize> {
     let op = ops.get(start)?;
     if !starts_section(op) {
         return None;

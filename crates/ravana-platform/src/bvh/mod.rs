@@ -212,10 +212,11 @@ unsafe extern "system" fn build_batched(
 }
 
 /// A copy of a structure: with host structures on, the source's recorded
-/// on `list` as a clone at `to`, for a compaction too.
-extern "system" fn copy(_this: *mut u8, list: *mut c_void, to: u64, from: u64, _mode: u32) {
+/// on `list` at `to` in the copy's `mode`, a compaction where it asks one
+/// and the card wrote the source's compacted size, else a clone.
+extern "system" fn copy(_this: *mut u8, list: *mut c_void, to: u64, from: u64, mode: u32) {
     if structures::on() {
-        structures::copy(list.expose_provenance(), to, from);
+        structures::copy(list.expose_provenance(), to, from, mode);
     }
 }
 

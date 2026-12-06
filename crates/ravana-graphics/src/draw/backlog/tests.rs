@@ -626,3 +626,21 @@ fn batches_take_out_slots_found_queued() {
     assert!(queued.queued(5));
     assert!(!queued.queued(7));
 }
+
+/// The shadow agrees with the backlog held for a slot queued, one marked
+/// taken and one not queued; a shadow out of step with the backlog does
+/// not.
+#[test]
+fn shadow_agrees_with_the_backlog_held() {
+    let shadow = Arc::new(Shadow::new(64));
+    let mut held = Backlog::new(Arc::clone(&shadow));
+    held.write(3, 10, 0, false);
+    held.write(4, 10, 0, false);
+    assert!(held.agrees(3) && held.agrees(4) && held.agrees(5));
+    let write = shadow.write(4).unwrap();
+    assert!(shadow.mark_taken(4, write));
+    assert!(held.agrees(4) && !held.queued(4));
+    shadow.set(5, write + 100);
+    assert!(!held.agrees(5));
+    assert!(held.agrees(1000));
+}

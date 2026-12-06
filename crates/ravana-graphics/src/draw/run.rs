@@ -393,6 +393,9 @@ impl CardHeaps<'_> {
             })
         });
         if copied {
+            if let Some(key) = kept.filter(|_| super::kept_tables::check_due()) {
+                self.check_kept_table(pc, heap, key, (first_title, first));
+            }
             return;
         }
         let run = kept.and_then(|key| super::kept_tables::reserve(self.host, key));
@@ -413,6 +416,31 @@ impl CardHeaps<'_> {
             Some(run) => super::kept_tables::abandon(self.host, run),
             None => {}
         }
+    }
+
+    /// The kept table of records `key` just copied into slots `first` on of
+    /// `pc`, checked: each entry made again from title slot `first_title` on
+    /// of `heap` into those slots and, beside, into a run of the heap of
+    /// kept tables, and compared with the kept table, which a difference
+    /// lets go; the slots show the views made.
+    fn check_kept_table(
+        &mut self,
+        pc: &PcHeap,
+        heap: &DescriptorHeap,
+        key: (u64, u32),
+        (first_title, first): (u32, u32),
+    ) {
+        let Some(run) = super::kept_tables::reserve(self.host, key) else {
+            return;
+        };
+        let made: Vec<Option<super::kept_tables::Rest>> = (0..key.1)
+            .map(|number| {
+                let at = run.at(self.host, number);
+                self.make_fresh_slot(pc, heap, (first_title + number, first + number), at)
+            })
+            .collect();
+        super::kept_tables::compare(self.host, run, &made);
+        super::kept_tables::abandon(self.host, run);
     }
 
     /// The shader buffer of the PC copy holding title `address` for a raw
@@ -606,6 +634,9 @@ impl Heaps for CardHeaps<'_> {
                     .list
                     .take_from(pc, table.count, || heap.made_card_side())?;
                 self.fresh_slots(pc, heap, (key.hash, table.count), (first_title, first));
+                if super::census::on() {
+                    super::census::table(heap, first_title, table.count);
+                }
                 self.list.tables.insert(key, (first, table.handle));
                 (first, true, false, None)
             };

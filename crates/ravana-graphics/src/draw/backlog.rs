@@ -33,10 +33,27 @@ static QUEUE_MARKS: Flag = Flag::new("RAVANA_QUEUE_MARKS", Rule::OnUnlessZero);
 /// `RAVANA_TABLED_MARKS`, only with 1.
 static TABLED_MARKS: Flag = Flag::new("RAVANA_TABLED_MARKS", Rule::OnlyIfOne);
 
+/// Whether one slot marked taken in 16 is found again the locked way and
+/// compared: `RAVANA_TABLED_MARKS_CHECK`, only with 1.
+static TABLED_MARKS_CHECK: Flag = Flag::new("RAVANA_TABLED_MARKS_CHECK", Rule::OnlyIfOne);
+
 #[cfg(test)]
 thread_local! {
     /// What the tests take [`marks_on`] to say on their thread.
     pub(crate) static MARKS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// What the tests take [`marks_checked`] to say on their thread.
+    pub(crate) static MARKS_CHECK_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether slots marked taken are checked against the backlog under its
+/// lock: `RAVANA_TABLED_MARKS_CHECK=1`, or the tests' say.
+pub fn marks_checked() -> bool {
+    #[cfg(test)]
+    if MARKS_CHECK_TESTED.get() {
+        return true;
+    }
+    TABLED_MARKS_CHECK.on()
 }
 
 /// Whether table reads mark the slots they take out rather than take
@@ -362,6 +379,18 @@ impl Backlog {
     /// The write number `slot` is queued at.
     pub fn write_of(&self, slot: u32) -> Option<u64> {
         self.entry(slot).map(|entry| entry.write)
+    }
+
+    /// Whether the shadow, read with the backlog held, says of `slot` what
+    /// the backlog holds: the write it is queued at, unless marked taken
+    /// at it, else 0; true for a slot past the shadow.
+    pub fn agrees(&self, slot: u32) -> bool {
+        let held = if self.queued(slot) {
+            self.write_of(slot).unwrap_or(0)
+        } else {
+            0
+        };
+        self.shadow.untaken(slot).is_none_or(|write| write == held)
     }
 
     /// The last write number given: what changed since a moment is told
@@ -751,6 +780,11 @@ impl<'a> Batch<'a> {
             changes: Vec::with_capacity(BATCH),
             bloom: 0,
         }
+    }
+
+    /// The backlog the changes go to.
+    pub fn backlog(&self) -> &'a Mutex<Backlog> {
+        self.backlog
     }
 
     /// Whether a change is held for `slot`.

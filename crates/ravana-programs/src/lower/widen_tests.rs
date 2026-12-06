@@ -292,6 +292,10 @@ const CLUSTERS: u64 = 0xD3E5_B737_EA7C_C150;
 /// pairs run two console lanes a host thread.
 const PAIRED: u64 = 0xF133_E35E_FED2_A48A;
 
+/// The short key of a tree cull, a program whose stripped forms the
+/// switch's marks keep marks in.
+const MARKED: u64 = 0x5567_9A05_4764_9D0B;
+
 /// The ladder's result for `native`, whose container's short key is `key`,
 /// with the ladder's switches `ladder`, on a host whose waves have 32
 /// lanes.
@@ -1107,6 +1111,47 @@ fn runs_ruled_programs_two_console_lanes_a_host_thread() {
     assert_eq!(rung, Rung::LanePairs);
     let made = made.unwrap();
     assert_eq!(made.finished.wave_size, Some(32));
+    for below in [0, 1, 10, 33, 40, 64] {
+        for found in stored_by(&made, THREADS, below) {
+            for (thread, got) in (0..THREADS).zip(found) {
+                let expected = if thread % WAVE < below {
+                    ored(below)
+                } else {
+                    0
+                };
+                assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
+}
+
+/// With the switch's marks, a program ruled to keep them, a wave OR inside
+/// a branch skipped by `s_cbranch_execz`, is translated without the skip,
+/// kept as a mark: as the region holds the halves' exchange, the group
+/// answers whether a lane is left there, each console wave for itself in a
+/// group of two, and a wave with none walks the region storing nothing;
+/// each thread stores the OR of its console wave's bits below `s0` where
+/// its console lane is below `s0`, else 0, in a group of one console wave
+/// and of two.
+#[test]
+fn walks_skips_kept_as_marks_inert() {
+    let ladder = LadderSwitches {
+        forms: WaveForms {
+            marks: true,
+            ..WaveForms::default()
+        },
+        ..LadderSwitches::default()
+    };
+    let native = program(&words(&ored_below(false)), WAVE, 0);
+    let (made, rung) = laddered_keyed(&native, ladder, MARKED);
+    assert_eq!(rung, Rung::Skips);
+    let made = made.unwrap();
+    assert_eq!(made.finished.wave_size, Some(32));
+    ors_below(&made);
+    let group = program(&words(&ored_below(false)), THREADS, 0);
+    let (made, rung) = laddered_keyed(&group, ladder, MARKED);
+    assert_eq!(rung, Rung::Skips);
+    let made = made.unwrap();
     for below in [0, 1, 10, 33, 40, 64] {
         for found in stored_by(&made, THREADS, below) {
             for (thread, got) in (0..THREADS).zip(found) {

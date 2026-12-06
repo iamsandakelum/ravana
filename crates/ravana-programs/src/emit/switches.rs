@@ -341,6 +341,11 @@ pub struct WaveForms {
     /// The programs ruled to run two console lanes a host thread do so
     /// before any other form, a host wave holding a whole console wave.
     pub pairs: bool,
+    /// The stripped forms of the programs ruled so keep the branches they
+    /// leave out as marks: a console wave with no lane left ends at an
+    /// early-out or walks the region inert, and the skips whose loops it
+    /// would leave by their ways are left out too.
+    pub marks: bool,
 }
 
 impl WaveForms {
@@ -348,11 +353,12 @@ impl WaveForms {
     pub const ALL: Self = Self {
         idiom: true,
         pairs: true,
+        marks: true,
     };
 
     /// The setting `text` makes, spaces around each name ignored: `1` or
     /// `all` every form, else the forms of the names it holds, commas
-    /// between, `idiom` and `pairs`; none unset or for other names.
+    /// between, `idiom`, `pairs` and `marks`; none unset or for other names.
     pub fn parse(text: Option<&str>) -> Self {
         let names: Vec<&str> = text.unwrap_or_default().split(',').map(str::trim).collect();
         if names.iter().any(|&name| matches!(name, "1" | "all")) {
@@ -361,6 +367,7 @@ impl WaveForms {
         Self {
             idiom: names.contains(&"idiom"),
             pairs: names.contains(&"pairs"),
+            marks: names.contains(&"marks"),
         }
     }
 }
@@ -584,14 +591,14 @@ mod tests {
             WaveForms::parse(Some("other, idiom ")),
             WaveForms {
                 idiom: true,
-                pairs: false
+                ..WaveForms::default()
             }
         );
         assert_eq!(
             WaveForms::parse(Some("pairs")),
             WaveForms {
-                idiom: false,
-                pairs: true
+                pairs: true,
+                ..WaveForms::default()
             }
         );
     }

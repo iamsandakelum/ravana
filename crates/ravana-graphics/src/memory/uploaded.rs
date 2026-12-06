@@ -354,7 +354,7 @@ impl Object {
         {
             return;
         }
-        super::table::answers_moved();
+        super::table::answers_moved_between(self.start, self.start + self.length);
         count(LEFT + why as usize - 1, 1);
         if let Some(copy) = self.copy() {
             LEFT_COPIES
@@ -657,19 +657,22 @@ fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Obje
         parts: Mutex::new(Parts::default()),
         stamp: AtomicU64::new(0),
     });
-    let stale = {
+    let (stale, span) = {
         let mut map = objects_mut();
         let over: Vec<usize> = meeting(&map, (start, start + length))
             .map(|known| known.start)
             .collect();
+        let mut span = (start, start + length);
         for gone in &over {
-            map.remove(gone);
+            if let Some(old) = map.remove(gone) {
+                span = (span.0.min(old.start), span.1.max(old.start + old.length));
+            }
         }
         map.insert(start, Arc::clone(&object));
-        over.len()
+        (over.len(), span)
     };
     ANY.store(true, Ordering::Release);
-    super::table::answers_moved();
+    super::table::answers_moved_between(span.0, span.1);
     tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
     super::taken::let_go_over(start, length);
     super::readbacks::let_go_over(start, length);
@@ -700,11 +703,17 @@ fn let_go_over(start: usize, length: usize) {
     let over: Vec<usize> = meeting(&map, (start, start + length))
         .map(|known| known.start)
         .collect();
+    let mut span: Option<(usize, usize)> = None;
     for gone in &over {
-        map.remove(gone);
+        if let Some(old) = map.remove(gone) {
+            let (from, to) = span.unwrap_or((old.start, old.start + old.length));
+            span = Some((from.min(old.start), to.max(old.start + old.length)));
+        }
     }
     drop(map);
-    super::table::answers_moved();
+    if let Some((from, to)) = span {
+        super::table::answers_moved_between(from, to);
+    }
     tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
 }
 
@@ -887,10 +896,11 @@ pub fn released(memory: usize) {
         return;
     }
     let mut map = objects_mut();
-    if map.get(&memory).is_some_and(|object| !object.borrowed) {
-        map.remove(&memory);
+    if map.get(&memory).is_some_and(|object| !object.borrowed)
+        && let Some(object) = map.remove(&memory)
+    {
         drop(map);
-        super::table::answers_moved();
+        super::table::answers_moved_between(object.start, object.start + object.length);
         tally(Counted::Released, 1);
     }
 }
@@ -905,10 +915,10 @@ pub fn buffer_released(buffer: Buffer) {
     if map
         .get(&buffer.memory)
         .is_some_and(|object| object.borrowed)
+        && let Some(object) = map.remove(&buffer.memory)
     {
-        map.remove(&buffer.memory);
         drop(map);
-        super::table::answers_moved();
+        super::table::answers_moved_between(object.start, object.start + object.length);
         tally(Counted::Released, 1);
     }
 }
