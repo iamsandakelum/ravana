@@ -23,7 +23,7 @@ use super::sections_tests::reduction;
 use super::{LowerInput, LowerOutput, lower};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::ConsoleSignatures;
-use crate::emit::ladder::{Ladder, Rung};
+use crate::emit::ladder::{Ladder, Rung, WHOLE_WAVE};
 use crate::emit::switches::{LadderSwitches, WaveLocal, WaveWide};
 use crate::emit::translate::{HostProgram, Options};
 use crate::encode::{
@@ -272,6 +272,17 @@ fn laddered(
     native: &native::Program,
     ladder: LadderSwitches,
 ) -> (Result<HostProgram, Refusal>, Rung) {
+    laddered_as(native, ladder, [0; 16])
+}
+
+/// The ladder's result for `native`, whose container's digest is `digest`,
+/// with the ladder's switches `ladder`, on a host whose waves have 32
+/// lanes.
+fn laddered_as(
+    native: &native::Program,
+    ladder: LadderSwitches,
+    digest: [u8; 16],
+) -> (Result<HostProgram, Refusal>, Rung) {
     let options = Options {
         host: host(),
         switches: LowerSwitches::default(),
@@ -282,7 +293,7 @@ fn laddered(
         native,
         signatures: &ConsoleSignatures::default(),
         options: &options,
-        digest: [0; 16],
+        digest,
         accc_only: false,
         modes: LowerModes::default(),
     }
@@ -842,4 +853,37 @@ fn widens_an_scc_set_in_a_branch() {
             }
         }
     }
+}
+
+/// A program whose console wave is its unit of work, by its digest, is
+/// widened as it was built before any other rung with the ladder's
+/// switches as they are by default, so the wave OR in a branch of each of
+/// a group's two console waves takes every lane of its console wave, as on
+/// the console; the same program by another digest takes a rung of local
+/// waves, each half on its own; and with the switch at `never` it is not
+/// widened either.
+#[test]
+fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
+    let native = program(&words(&ored_below(true)), THREADS, 0);
+    let (made, rung) = laddered_as(&native, LadderSwitches::default(), WHOLE_WAVE[0]);
+    assert_eq!(rung, Rung::Widened);
+    let made = made.unwrap();
+    assert_eq!(made.finished.inexact, [] as [&str; 0]);
+    for below in [1, 10, 33, 40, 64] {
+        for found in stored_by(&made, THREADS, below) {
+            for (thread, got) in (0..THREADS).zip(found) {
+                let lane = thread % WAVE;
+                let expected = if lane < below { ored(below) } else { 0 };
+                assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
+    let (_, elsewhere) = laddered(&native, LadderSwitches::default());
+    assert_ne!(elsewhere, Rung::Widened);
+    let never = LadderSwitches {
+        wide: WaveWide::Never,
+        ..LadderSwitches::default()
+    };
+    let (_, unwidened) = laddered_as(&native, never, WHOLE_WAVE[0]);
+    assert_ne!(unwidened, Rung::Widened);
 }
