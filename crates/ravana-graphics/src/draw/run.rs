@@ -296,8 +296,11 @@ impl CardHeaps<'_> {
             _ => None,
         };
         let gpu = found.or_else(|| {
-            self.list
-                .fill_for_slot(self.host, (address, u64::from(bytes)), (slot, bytes))
+            self.list.fill_for_slot(
+                self.host,
+                (address, u64::from(bytes)),
+                (slot, bytes, size.clamp(1, MOST_CONSTANT)),
+            )
         });
         let description = gpu.map(|gpu| D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
