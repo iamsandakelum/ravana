@@ -230,6 +230,10 @@ impl WaveLocal {
 /// group past the card's two seconds in the story.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaveWide {
+    /// The default order: the programs ruled to be widened first or after
+    /// their exact forms are, and every other program stuck after the
+    /// approximate local forms is widened last of all.
+    Ruled,
     /// Every program in console waves of 64 on a host of 32 that is stuck
     /// otherwise.
     Every,
@@ -250,14 +254,16 @@ pub enum WaveWide {
 }
 
 impl WaveWide {
-    /// The setting `text` makes: unset or `scenes` the scene kernels and
-    /// the exact widenings, `kernels` the scene kernels alone, `1` every
+    /// The setting `text` makes: unset or `ruled` the default order,
+    /// `scenes` the earlier one with the scene kernels and the exact
+    /// widenings, `kernels` that with the scene kernels alone, `1` every
     /// program, `0` none, and anything else only programs reading a lane
     /// mask as data.
     pub fn parse(text: Option<&str>) -> Self {
         match text {
             Some("1") => Self::Every,
-            None | Some("scenes") => Self::Scenes,
+            None | Some("ruled") => Self::Ruled,
+            Some("scenes") => Self::Scenes,
             Some("kernels") => Self::Kernels,
             Some("0") => Self::Never,
             Some(_) => Self::MaskOnly,
@@ -310,7 +316,7 @@ impl Default for LadderSwitches {
     fn default() -> Self {
         Self {
             local: WaveLocal::On,
-            wide: WaveWide::Scenes,
+            wide: WaveWide::Ruled,
             deep_skips: true,
             loops: LoopsWave::Halves,
             exact_first: true,
@@ -517,7 +523,8 @@ mod tests {
         assert_eq!(WaveLocal::parse(Some("0")), WaveLocal::Off);
         assert_eq!(WaveLocal::parse(Some("idiom")), WaveLocal::Idiom);
         assert_eq!(WaveLocal::parse(Some("1")), WaveLocal::On);
-        assert_eq!(WaveWide::parse(None), WaveWide::Scenes);
+        assert_eq!(WaveWide::parse(None), WaveWide::Ruled);
+        assert_eq!(WaveWide::parse(Some("ruled")), WaveWide::Ruled);
         assert_eq!(WaveWide::parse(Some("1")), WaveWide::Every);
         assert_eq!(WaveWide::parse(Some("scenes")), WaveWide::Scenes);
         assert_eq!(WaveWide::parse(Some("kernels")), WaveWide::Kernels);

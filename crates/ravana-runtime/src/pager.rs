@@ -12,8 +12,8 @@
 //! mappings, which do nothing. All or none: every function's start is checked before the first
 //! is written over. The write-back of placed chunks' cache lines, which the
 //! game runs while its windows are one, as they now are, does nothing: the
-//! card reads copies. `RAVANA_STREAM_ARENA=1` turns it on; off by default
-//! until a run with it on stays up.
+//! card reads copies. On unless `RAVANA_STREAM_ARENA=0`, and only beside the
+//! card levels and the loaded textures on the card.
 
 use std::sync::OnceLock;
 
@@ -23,9 +23,9 @@ use ravana_platform::xmem::pager;
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::ReadBackCalls;
 
-/// `RAVANA_STREAM_ARENA`: `1` puts the arena in the place of the game's
-/// streaming pager; anything else leaves the game its own.
-static ARENA: Flag = Flag::new("RAVANA_STREAM_ARENA", Rule::OnlyIfOne);
+/// `RAVANA_STREAM_ARENA`: on unless `0`, the arena in the place of the
+/// game's streaming pager; `0` leaves the game its own.
+static ARENA: Flag = Flag::new("RAVANA_STREAM_ARENA", Rule::OnUnlessZero);
 
 /// Where the replacements find the game's globals and functions, as
 /// addresses.
@@ -307,8 +307,8 @@ unsafe extern "system" fn read_back(item: *mut u8) -> u64 {
 /// A message when a replacement after the first is refused, which would
 /// leave the pager half replaced.
 pub(crate) fn install(base: usize, build: Option<&str>) -> Result<(), String> {
-    if !ARENA.on() {
-        tracing::info!(target: "xmem", "the game's streaming pager stays its own (RAVANA_STREAM_ARENA=1 puts the arena in its place)");
+    if !ARENA.on() || !crate::levels::whole_set_asked() {
+        tracing::info!(target: "xmem", "the game's streaming pager stays its own (RAVANA_STREAM_ARENA, RAVANA_CARD_LEVELS or RAVANA_LOADED_ON_CARD is 0)");
         return Ok(());
     }
     let Some(hooks) = build.and_then(ravana_title::hooks::hooks) else {
