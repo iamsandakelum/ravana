@@ -58,6 +58,26 @@ game's own code on your PC.
 > mouse. The frame rate, still well short of 30, and the last faults in the
 > picture are what is being fixed now. [Status](#status) lists exactly what works.
 
+> [!WARNING]
+> **Graphics card with 8 GB of memory or less? Use the Series S profile.** Pick
+> Series S in the launch screen's console row, or set `console = "series-s"`
+> under `[game]` in `ravana.toml` (`--console series-s` for one start).
+>
+> The Series X profile, the default, tells the game it runs on an Xbox Series X.
+> The game then plans for the Series X's 13.5 GB of game memory, 10 GB of it the
+> console's fast graphics memory, makes its picture at up to 2160p, and Ravana
+> keeps 3 GB of the card for the game's render targets. It is meant for cards
+> with 10 GB or more. On an 8 GB card, of which Windows grants one program about
+> 7 GB, the game's textures and targets do not fit, so Windows moves memory
+> between the card and the PC on every frame: the frame rate drops and textures
+> arrive late.
+>
+> The Series S profile is the game as an Xbox Series S runs it: it plans for the
+> Series S's 7.6 GB of game memory, makes its own 1080p picture on every display
+> with the settings it uses on that console, and Ravana keeps 1.5 GB of the card
+> for its render targets, so it fits an 8 GB card. The picture is softer than
+> the Series X's.
+
 > [!NOTE]
 > Ravana contains no game files and never will. You need your own legally
 > obtained copy. Ravana works offline and never writes into your game folder.
@@ -116,7 +136,7 @@ being comfortably playable:
 | | Minimum | Recommended | Tested on (ASUS ROG Strix G16) |
 |---|---|---|---|
 | **Windows** | Windows 11, 64-bit (build 22000 or newer) | Windows 11 with this month's updates | Windows 11 Pro 26H2, build 26300 |
-| **Graphics card** | Direct3D 12 with shader model 6.6, mesh shaders and resource binding tier 3; 8 GB of video memory | NVIDIA GeForce RTX 40 or 50 series with 8 GB or more and a current Game Ready driver | NVIDIA GeForce RTX 5070 Laptop GPU, 8 GB, driver 621.47 |
+| **Graphics card** | Direct3D 12 with shader model 6.6, mesh shaders and resource binding tier 3; 8 GB of video memory, with the Series S profile | NVIDIA GeForce RTX 40 or 50 series with 10 GB or more for the Series X profile, and a current Game Ready driver | NVIDIA GeForce RTX 5070 Laptop GPU, 8 GB, driver 621.47 |
 | **Processor** | 64-bit with AVX2, FMA3, BMI2, F16C and MOVBE | 8 or more fast cores, like the console's 8 | Intel Core i9-14900HX: 8 performance and 16 efficiency cores |
 | **Memory (RAM)** | 24 GB | 32 GB | 32 GB |
 | **Page file** | Room for the game's commit, about 15 GB to the start screen; a system-managed page file gives this | System-managed, on an SSD | System-managed, 67.6 GiB commit limit |
