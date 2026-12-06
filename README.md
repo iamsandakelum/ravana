@@ -44,7 +44,8 @@ game's own code on your PC.
 <a href="#faq">FAQ</a> ·
 <a href="#troubleshooting">Troubleshooting</a> ·
 <a href="#status">Status</a> ·
-<a href="#for-developers">For developers</a>
+<a href="#for-developers">For developers</a> ·
+<a href="#forking">Forking</a>
 
 </div>
 
@@ -1920,6 +1921,31 @@ Two commands look inside the game without changing anything:
 |---|---|
 | `ravana census [--list]` | Lists what the game's program and libraries ask of the system |
 | `ravana shaders [--show <text>] [--check]` | Decodes every shader the game ships and translates it with the runtime's translator; `--show` prints the code of those whose name or digest matches, and `--check` also builds each translated program on this PC's graphics card |
+
+## Forking
+
+> [!CAUTION]
+> **A fork of Ravana must keep the game anonymous and credit the original work
+> at the top of its README.**
+
+Ravana is free software, and you are welcome to fork it. Every fork keeps
+these rules:
+
+1. **Keep the game anonymous.** Never name the game Ravana runs, its series,
+   its publisher or its studio, and never use their logos, characters, places
+   or other marks: not in code, commits, issues, releases, screenshots or
+   documentation. Ravana calls it "the game" or "a supported game"; do the
+   same. Never add the game's files, assets or any data taken from it.
+2. **Credit the original work.** Put this notice at the very top of your
+   fork's README, above everything else, and keep it there:
+
+   ```markdown
+   > [!NOTE]
+   > This project is a fork of [Ravana](https://github.com/iamsandakelum/ravana),
+   > the original work of Sandakelum Senevirathna.
+   ```
+3. **Keep the licence.** The fork stays under the GPL-3.0-or-later, with
+   `LICENSE` and `NOTICE` as they are, and its source stays open.
 
 ## Legal
 
