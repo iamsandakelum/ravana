@@ -255,6 +255,17 @@ fn left_start_screen(buttons: u32) {
     }
 }
 
+/// Hands a press of Ravana's panel key F`number`, 1 to 3, to the panels.
+fn panel_key(number: u8) {
+    use ravana_graphics::output::overlay::{Key, pressed};
+    let key = match number {
+        1 => Key::Menu,
+        2 => Key::Status,
+        _ => Key::Extended,
+    };
+    pressed(key);
+}
+
 /// The folder the prepared executable was started from, where the
 /// launcher prepares the title's libraries too.
 ///
@@ -330,6 +341,7 @@ fn bootstrap() -> Result<u32, String> {
     lifecycle::on_end(ravana_graphics::pipeline::build_queue::save_now);
     window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
+    ravana_input::on_panel_key(panel_key);
     ravana_input::on_press(left_start_screen);
     ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
     ravana_graphics::output::meter::set_figures(figures);

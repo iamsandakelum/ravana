@@ -178,6 +178,17 @@ static FILLED: AtomicU64 = AtomicU64::new(0);
 /// for render targets.
 static ROOM_KEPT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// The bytes of every copy of the title's textures on the card, those it
+/// fills and those the card writes with their twins, at the last sweep that
+/// counted them.
+static TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of every copy of the title's textures on the card at the last
+/// sweep that counted them, for Ravana's panels.
+pub fn texture_bytes() -> u64 {
+    TEXTURE_BYTES.load(Ordering::Relaxed)
+}
+
 /// The render targets' record: their bytes as recorded, and when they last
 /// grew a step, in milliseconds.
 static TARGETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -673,6 +684,7 @@ fn read_figures(
     read(card, pc, now_short);
     if let Some(memory) = memory.filter(|memory| memory.budget != 0) {
         let textures = copies::totals();
+        TEXTURE_BYTES.store(textures.filled + textures.written, Ordering::Relaxed);
         keep(
             memory.budget,
             textures.filled,
