@@ -5,9 +5,12 @@
 //! buffer of its own; once the card has run the list and it is reset, a
 //! frame or two later, each stretch between two stamps is counted for
 //! the program that ran in it, with its calls. A line a second tells the
-//! twenty programs the card spent longest on, each with its milliseconds
-//! and calls a frame and its share of the card time measured. Off, a call
-//! of work costs one load of the switch.
+//! forty programs the card spent longest on, each with its milliseconds
+//! and calls a frame and its share of the card time measured. Besides the
+//! title's programs and Ravana's passes, a list stamps its start, the
+//! clamps ahead of its indirect executions and the upscaler's evaluation,
+//! so the card's time between calls is told too. Off, a call of work
+//! costs one load of the switch.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +30,13 @@ use crate::pipeline::host_build::HostPipeline;
 /// only when 1.
 static TIMES: Flag = Flag::new("RAVANA_CARD_TIMES", Rule::OnlyIfOne);
 
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread stamps the card's clock whatever the
+    /// switch says.
+    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The stamps a list takes at most; work past them counts with the last
 /// stretch.
 const MOST: u32 = 4096;
@@ -35,7 +45,7 @@ const MOST: u32 = 4096;
 const STAMP: u64 = 8;
 
 /// The programs the line tells.
-const TOLD: usize = 20;
+const TOLD: usize = 40;
 
 /// A query heap and the read-back buffer its stamps are resolved into,
 /// kept for the lists to come once one is done with them.
@@ -109,6 +119,10 @@ static TELLING: AtomicBool = AtomicBool::new(false);
 
 /// Whether lists stamp the card's clock by program.
 pub fn on() -> bool {
+    #[cfg(test)]
+    if TESTED.get() {
+        return true;
+    }
     TIMES.on()
 }
 
@@ -175,6 +189,13 @@ pub fn work(
     stamps.taken += 1;
     stamps.stretches.push((program, 1));
     stamps.phases.push(phase);
+}
+
+/// As `list`, on `host`, opens for recording, its stamps `stamps`: the
+/// start stamped as Ravana's own "list start", so the card's time from the
+/// list's start to its first call is told; nothing with card times off.
+pub fn begun(host: &Host, list: &ID3D12GraphicsCommandList, stamps: &mut Option<Stamps>) {
+    work(host, list, stamps, Program::Own("list start"));
 }
 
 /// As `list` closes, its stamps `stamps`: a last stamp ending the last
@@ -255,7 +276,7 @@ pub fn top<S: std::hash::BuildHasher>(
     all
 }
 
-/// Says, a frame over the second's `frames`, the twenty programs the card
+/// Says, a frame over the second's `frames`, the forty programs the card
 /// spent longest on with their milliseconds, calls and share of the card
 /// time measured; nothing in a second with none.
 #[expect(
