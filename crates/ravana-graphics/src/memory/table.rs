@@ -301,20 +301,30 @@ fn window_copy(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
 /// The frames a window must also have stood idle before it goes.
 const IDLE_FRAMES: u64 = 4;
 
+/// How many times spec 03's term windows stand idle under 12 GiB of the
+/// PC's memory free unless `RAVANA_QUICK_IDLE=1`: a window let go after
+/// two seconds was as often as not made again at the next look back, with
+/// two committed buffers, their residency and mapping waits and a whole
+/// refresh, about ten a second in the last story run.
+const LONGER: u64 = 3;
+
 /// How long windows stand idle before they go with `available` bytes of
-/// the PC's memory free, spec 01 3.18 by spec 03's term: five minutes
-/// with 12 GiB or more, ten seconds under that, five under 4 GiB, two
-/// under 2 GiB.
-pub const fn idle_ms(available: u64) -> u64 {
+/// the PC's memory free, spec 01 3.18 by spec 03's term when `quick`:
+/// five minutes with 12 GiB or more, ten seconds under that, five under
+/// 4 GiB, two under 2 GiB; else three times those under five minutes,
+/// thirty, fifteen and six seconds.
+pub const fn idle_ms(available: u64, quick: bool) -> u64 {
     if available >= 12 << 30 {
-        300_000
-    } else if available >= 4 << 30 {
+        return 300_000;
+    }
+    let term = if available >= 4 << 30 {
         10_000
     } else if available >= 2 << 30 {
         5_000
     } else {
         2_000
-    }
+    };
+    if quick { term } else { term * LONGER }
 }
 
 /// Lets go of the windows idle `idle` milliseconds and four frames at time
