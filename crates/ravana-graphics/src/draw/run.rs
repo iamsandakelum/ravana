@@ -506,6 +506,9 @@ impl Heaps for CardHeaps<'_> {
         if sweep && heap_pass::buffer_pass(self.host, self.list, heap) {
             unsafe { bake::frame_pass(self.host, self.list, self.title[0]) };
         }
+        if sweep {
+            heap_pass::note_open_objects(self.list, heap);
+        }
         pc.strides()
     }
 

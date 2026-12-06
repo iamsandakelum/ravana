@@ -1,1 +1,227 @@
-//! Buffer objects.
+//! Buffer objects with reservations and memory of the tests' own, far from
+//! any other test's: the class decided as a buffer is made, its leaving,
+//! and its copy sent up whole at first use and at a close.
+
+use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+
+use super::{
+    Creating, Heap, Leave, Out, TESTED, buffer_released, copy_for, create_ended, created, creating,
+    decide, destination, hear_borrowed_releases, holding, locked, opened, our_write, registering,
+    released, send, take_left, unlocking,
+};
+use crate::memory::finals::{Buffer, Lock};
+
+/// The write-combined heap's flags and protection.
+const COMBINED: (u64, u32) = (0x283, 0x2404);
+
+/// A buffer of `length` bytes at `memory` whose making allocated it.
+const fn buffer(memory: usize, length: usize) -> Buffer {
+    Buffer {
+        flags: 4,
+        memory,
+        length,
+    }
+}
+
+/// A making bound `bind` that allocates its memory unless `borrowed`, a
+/// member of the ring of buffer objects when `object_ring`.
+const fn asked(bind: u16, borrowed: bool, object_ring: bool) -> Creating {
+    Creating {
+        bind,
+        flags: 0,
+        allocates: !borrowed,
+        initial_data: false,
+        ring: object_ring,
+        object_ring,
+    }
+}
+
+/// Makes `made` as `asking` says, the device making a resource over its
+/// memory inside the making when `resource`: whether an object holds it.
+fn make(asking: Creating, made: Buffer, resource: bool) -> bool {
+    creating(asking);
+    if resource {
+        registering(
+            u64::try_from(made.memory).unwrap(),
+            u64::try_from(made.length).unwrap(),
+        );
+    }
+    let object = created(made);
+    create_ended();
+    object
+}
+
+/// A lock of `mode` over the whole of `on`.
+const fn lock(on: Buffer, mode: u8) -> Lock {
+    Lock {
+        pointer: on.memory,
+        size: on.length,
+        mode,
+        buffer: Some(on),
+    }
+}
+
+/// The rule: a buffer bound for a write of the card's, marked as read back
+/// or lying outside both heaps is not of the class; one in the
+/// write-combined heap or in coherent memory is, a member of the ring of
+/// buffer objects judged without its copy-destination bit. An object is
+/// registered as the device makes its resource inside the making, or at
+/// the making's return when it makes none; memory handed to a making is
+/// one only while nothing else holds it, the device made no resource there
+/// and the releases of such buffers are heard, and only a buffer's release
+/// takes it out again. A making over an object lets it go. An object takes
+/// write locks open and closed, moving the count of locks opened, and
+/// leaves the class at a read lock, a title copy into it or a write of
+/// Ravana's; the release of its memory takes it out.
+#[test]
+fn the_class_is_decided_as_buffers_are_made() {
+    TESTED.store(true, Ordering::Relaxed);
+    let base = 0x7D_0000_0000_usize;
+    let coherent = base + (16 << 20);
+    ravana_watch::notices::reserved(base, 16 << 20, COMBINED);
+    ravana_watch::notices::reserved(coherent, 16 << 20, (0x183, 0x2_2004));
+    assert_eq!(decide(0x80, 4, (base, 64)), Err(Out::CardWrites));
+    assert_eq!(decide(0x104, 4, (base, 64)), Err(Out::CardWrites));
+    assert_eq!(decide(0x108, 4, (base, 64)), Err(Out::CardWrites));
+    assert_eq!(decide(8, 4 | 0x10, (base, 64)), Err(Out::ReadBack));
+    assert_eq!(decide(8, 4, (base - 64, 128)), Err(Out::Elsewhere));
+    assert_eq!(decide(8, 4, (base, 64)), Ok(Heap::WriteCombined));
+    assert_eq!(decide(8, 4, (coherent, 64)), Ok(Heap::Coherent));
+    let first = buffer(base, 0x1000);
+    assert!(make(asked(8, false, false), first, true));
+    let object = holding(base, 16).unwrap();
+    let before = opened();
+    assert!(locked(&lock(first, 2)) && object.lock_open() && opened() > before);
+    assert!(unlocking(&lock(first, 2)) && !object.lock_open());
+    assert!(locked(&lock(first, 1)) && !object.in_class());
+    assert!(!locked(&lock(first, 2)) && holding(base, 16).is_none());
+    let ring = buffer(base + 0x1000, 0x1000);
+    assert!(!make(asked(0x108, false, false), ring, true));
+    assert!(make(asked(0x108, false, true), ring, true));
+    destination(u64::try_from(ring.memory).unwrap() + 8, 8);
+    assert!(holding(ring.memory, 16).is_none());
+    let unregistered = buffer(base + 0x2000, 0x1000);
+    assert!(make(asked(8, false, false), unregistered, false));
+    our_write(unregistered.memory + 0xFFF, 1);
+    assert!(holding(unregistered.memory, 16).is_none());
+    let over = buffer(base + 0x3000, 0x1000);
+    assert!(make(asked(8, false, false), over, true));
+    assert!(!make(asked(0x80, false, false), over, true));
+    assert!(holding(over.memory, 16).is_none());
+    let handed = Buffer {
+        flags: 0,
+        ..buffer(base + 0x4000, 0x1000)
+    };
+    assert!(!make(asked(8, true, false), handed, false));
+    hear_borrowed_releases();
+    assert!(!make(asked(8, true, false), handed, true));
+    let held = buffer(base + 0x5000, 0x1000);
+    assert!(make(asked(8, false, false), held, true));
+    let inside = Buffer {
+        flags: 0,
+        ..buffer(base + 0x5800, 0x100)
+    };
+    assert!(!make(asked(8, true, false), inside, false));
+    assert!(make(asked(8, true, false), handed, false));
+    released(handed.memory);
+    assert!(holding(handed.memory, 16).is_some());
+    buffer_released(handed);
+    assert!(holding(handed.memory, 16).is_none());
+    let shader = buffer(coherent, 0x1000);
+    assert!(make(asked(8, false, false), shader, true));
+    let object = holding(coherent, 16).unwrap();
+    object.leave(Leave::ShaderWrites);
+    assert!(!object.in_class() && holding(coherent, 16).is_none());
+    let gone = buffer(coherent + 0x1000, 0x1000);
+    assert!(make(asked(8, false, false), gone, false));
+    released(gone.memory);
+    assert!(holding(gone.memory, 16).is_none());
+}
+
+/// On the card: an object's copy is made at its first use, the whole
+/// object queued before the copy is handed out and sent up ahead of the
+/// next lists, and sent up again whole at the close of a write lock, a
+/// list that reads it under that lock noted once and asked to bring
+/// nothing up; a list reads its bytes back each time. Once it leaves, its
+/// copy is handed on for the slots made on it to be made again, and the
+/// next ask finds no object.
+#[test]
+fn objects_go_up_whole_at_first_use_and_at_each_close() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    TESTED.store(true, Ordering::Relaxed);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_8000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    ravana_watch::notices::reserved(memory, size, COMBINED);
+    assert!(ravana_sys::safe::write(memory, &vec![0x31; size]));
+    let made = buffer(memory, 0x2000);
+    assert!(make(asked(8, false, false), made, true));
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at + 16, 64).unwrap();
+    assert!(copy.is_fed() && copy.object().is_some());
+    let found = crate::memory::table::find(host, at, 0x2000).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&copy, &found));
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    assert!(read.iter().all(|&byte| byte == 0x31));
+    assert!(locked(&lock(made, 2)));
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    list.refresh(&copy, at, 16);
+    list.refresh(&copy, at + 32, 16);
+    assert_eq!(list.open_uses().len(), 1);
+    assert!(list.steps().is_empty());
+    list.recycle();
+    assert!(ravana_sys::safe::write(memory + 0x100, &[0x42; 0x100]));
+    assert!(unlocking(&lock(made, 2)));
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    assert!(read[..0x100].iter().all(|&byte| byte == 0x31));
+    assert!(read[0x100..0x200].iter().all(|&byte| byte == 0x42));
+    assert!(read[0x200..].iter().all(|&byte| byte == 0x31));
+    let _ = take_left();
+    copy.object().unwrap().leave(Leave::CopyDestination);
+    let left = take_left();
+    assert!(
+        left.iter()
+            .any(|known| std::sync::Arc::ptr_eq(known, &copy))
+    );
+    assert!(copy_for(host, at + 16, 64).is_none());
+    released(memory);
+}
+
+/// The `bytes` bytes at the start of `resource` on the card, read back by
+/// a list run at once.
+fn read_back(
+    host: &crate::host::Host,
+    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    bytes: u64,
+) -> Vec<u8> {
+    use crate::memory::factory::{Kind, make};
+    let back = make(host, Kind::ReadBack, bytes).unwrap();
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&back.resource, 0, resource, 0, bytes);
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+    let length = usize::try_from(bytes).unwrap();
+    unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), length) }
+        .to_vec()
+}

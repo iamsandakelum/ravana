@@ -136,7 +136,20 @@ fn locks_and_unlocks_make_buffers_final() {
     locked(lock(2, other));
     unlocking(lock(2, other));
     assert!(in_class(class, other.memory));
-    created(other);
+    created(other, false);
+    assert!(!in_class(class, other.memory));
+    created(other, true);
+    assert!(in_class(class, other.memory));
+    locked(lock(2, other));
+    assert!(!in_class(class, other.memory));
+    unlocking(lock(2, other));
+    created(
+        Buffer {
+            flags: 4 | 0x980,
+            ..other
+        },
+        true,
+    );
     assert!(!in_class(class, other.memory));
     locked(lock(2, other));
     unlocking(lock(2, other));

@@ -689,11 +689,18 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 }
 
 /// Makes again on `host`, before a submission's lists run, the slots that
-/// waited for textures copied since and those showing stand-ins whose
-/// copies are filled now.
+/// waited for textures copied since, those showing stand-ins whose copies
+/// are filled now and those made on the copies of buffer objects that left
+/// their class.
 pub(super) fn remake_slots(host: &Host) {
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
+    let left = crate::memory::uploaded::take_left();
+    if !left.is_empty() {
+        crate::descriptor::pc::remake_holding_memory(host, |copy| {
+            left.iter().any(|gone| Arc::ptr_eq(gone, copy))
+        });
+    }
 }
 
 /// A submission's lead-ins and lists as [`Run::lead_ins`] makes them.

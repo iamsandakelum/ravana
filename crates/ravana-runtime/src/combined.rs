@@ -1,15 +1,24 @@
 //! The game's writes into its write-combined heap, heard for final ranges
-//! of title memory, `ravana_graphics::memory::finals`: code put in the place
-//! of the buffer lock, its unlock, a buffer's creation, the release of a
-//! buffer's memory and a buffer's release reads the game's lock and buffer
-//! and tells each module that follows them, in a fixed order, then runs the
-//! function as it was. Streamed buffers' pieces would come first in that
-//! order, then final ranges. Every read goes through the guarded copy.
+//! of title memory, `ravana_graphics::memory::finals`, and for the buffer
+//! objects its processor writes and the card reads,
+//! `ravana_graphics::memory::uploaded`: code put in the place of the buffer
+//! lock, its unlock, a buffer's creation, the release of a buffer's memory
+//! and a buffer's release reads the game's lock and buffer and tells each
+//! module that follows them, in a fixed order, then runs the function as
+//! it was; with buffer objects on, the ring fill and the making of the ring
+//! of buffer objects are taken over too, to tell which buffers are ring
+//! members, and a creation tells what it is asked before it runs, so the
+//! device's resource made inside it finds the object already. Streamed
+//! buffers' pieces would come first in that order, then buffer objects,
+//! which take a lock or an unlock on one of theirs for themselves, then
+//! final ranges. Every read goes through the guarded copy.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ravana_graphics::memory::finals::{self, Buffer, Lock};
+use ravana_graphics::memory::uploaded::{self, Creating};
 use ravana_title::hooks::{BufferLayout, WriteCombinedWrites};
 
 /// The build's table and the image's base, set before any function is
@@ -17,8 +26,9 @@ use ravana_title::hooks::{BufferLayout, WriteCombinedWrites};
 static TABLE: OnceLock<(WriteCombinedWrites, usize)> = OnceLock::new();
 
 /// The functions as they were: the lock, the creation, the unlock, the
-/// release of a buffer's memory and a buffer's release.
-static ORIGINALS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+/// release of a buffer's memory, a buffer's release, the ring fill and the
+/// making of the ring of buffer objects.
+static ORIGINALS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 /// Where [`ORIGINALS`] keeps the lock.
 const LOCK: usize = 0;
@@ -34,6 +44,21 @@ const RELEASE: usize = 3;
 
 /// Where it keeps a buffer's release.
 const BUFFER_RELEASE: usize = 4;
+
+/// Where it keeps the ring fill.
+const RING_FILL: usize = 5;
+
+/// Where it keeps the making of the ring of buffer objects.
+const OBJECT_RING: usize = 6;
+
+thread_local! {
+    /// The ring fills open on this thread: the buffers made meanwhile are
+    /// ring members.
+    static RING_DEPTH: Cell<u32> = const { Cell::new(0) };
+
+    /// The makings of the ring of buffer objects open on this thread.
+    static OBJECT_RING_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
 
 /// The `N` bytes at `address`, read through the guarded copy; zeros where
 /// they cannot be read.
@@ -91,37 +116,123 @@ fn call1(place: usize, first: usize) -> u64 {
 }
 
 /// In place of the lock: the function, then, when it pointed the lock at
-/// memory, the lock as it stands told to final ranges.
+/// memory, the lock as it stands told to buffer objects, and to final
+/// ranges when it is on none of theirs.
 extern "system" fn locking(lock: usize) -> u64 {
     let result = call1(LOCK, lock);
     if result & 0xFF != 0
         && let Some((table, _)) = TABLE.get()
     {
-        finals::locked(lock_at(&table.layout, lock));
+        let held = lock_at(&table.layout, lock);
+        if !uploaded::locked(&held) && finals::wanted() {
+            finals::locked(held);
+        }
     }
     result
 }
 
-/// In place of a buffer's creation: the function, then, when it gave the
-/// buffer its memory, the buffer told to final ranges.
+/// What a creation of the buffer at `buffer` given `initial` is asked, as
+/// `layout` places it, on a thread `ring` fills a ring on, `object_ring` of
+/// buffer objects: its bind and memory flags as they stand, whether it
+/// allocates its memory (given nothing, or no memory to use) and whether
+/// it is given initial data.
+fn asked_of(
+    layout: &BufferLayout,
+    (buffer, initial): (usize, usize),
+    (ring, object_ring): (bool, bool),
+) -> Creating {
+    Creating {
+        bind: word(buffer + layout.bind_at),
+        flags: word(buffer + layout.flags_at),
+        allocates: initial == 0 || pointer(initial + layout.initial_memory_at) == 0,
+        initial_data: initial != 0 && pointer(initial + layout.init_source_at) != 0,
+        ring,
+        object_ring: ring && object_ring,
+    }
+}
+
+/// In place of a buffer's creation: what it is asked told to buffer
+/// objects first, as the device's resource made inside it decides it; then
+/// the function, and, when it made the buffer, the buffer told to buffer
+/// objects and then to final ranges, which make no final range of an
+/// object's; the creation's end told whatever it came to.
 extern "system" fn creating(buffer: usize, initial: usize) -> u64 {
     let at = ORIGINALS[CREATE].load(Ordering::Acquire);
     let function =
         unsafe { std::mem::transmute::<usize, extern "system" fn(usize, usize) -> u64>(at) };
+    let asked = TABLE.get().map(|(table, _)| {
+        asked_of(
+            &table.layout,
+            (buffer, initial),
+            (RING_DEPTH.get() > 0, OBJECT_RING_DEPTH.get() > 0),
+        )
+    });
+    if let Some(asked) = asked {
+        uploaded::creating(asked);
+    }
     let result = function(buffer, initial);
     if result & 0xFF != 0
-        && let Some((table, _)) = TABLE.get()
+        && let (Some((table, _)), Some(asked)) = (TABLE.get(), asked)
     {
-        finals::created(buffer_at(&table.layout, buffer));
+        let made = buffer_at(&table.layout, buffer);
+        let object = uploaded::created(made);
+        if finals::wanted() {
+            finals::created(made, asked.initial_data && !object);
+        }
     }
+    uploaded::create_ended();
     result
 }
 
-/// In place of the unlock: the end of the write window told to final
-/// ranges with the lock as it stands, then the function.
+/// Calls the function kept at `place` of [`ORIGINALS`] with the four
+/// argument registers as they came, for a function of three arguments or
+/// fewer, `depth` counting it open on this thread meanwhile.
+fn call_counted(
+    place: usize,
+    depth: &'static std::thread::LocalKey<Cell<u32>>,
+    arguments: (usize, usize, usize, usize),
+) -> u64 {
+    let at = ORIGINALS[place].load(Ordering::Acquire);
+    let function = unsafe {
+        std::mem::transmute::<usize, extern "system" fn(usize, usize, usize, usize) -> u64>(at)
+    };
+    depth.set(depth.get() + 1);
+    let result = function(arguments.0, arguments.1, arguments.2, arguments.3);
+    depth.set(depth.get().saturating_sub(1));
+    result
+}
+
+/// In place of the ring fill: the buffers made while it runs on this
+/// thread are ring members.
+extern "system" fn ring_filling(first: usize, second: usize, third: usize, fourth: usize) -> u64 {
+    call_counted(RING_FILL, &RING_DEPTH, (first, second, third, fourth))
+}
+
+/// In place of the making of the ring of buffer objects: the ring members
+/// made while it runs on this thread are judged without their
+/// copy-destination bit.
+extern "system" fn object_ring_making(
+    first: usize,
+    second: usize,
+    third: usize,
+    fourth: usize,
+) -> u64 {
+    call_counted(
+        OBJECT_RING,
+        &OBJECT_RING_DEPTH,
+        (first, second, third, fourth),
+    )
+}
+
+/// In place of the unlock: the end of the write window told to buffer
+/// objects with the lock as it stands, and to final ranges when it is on
+/// none of theirs, then the function.
 extern "system" fn unlocking(lock: usize) -> u64 {
     if let Some((table, _)) = TABLE.get() {
-        finals::unlocking(lock_at(&table.layout, lock));
+        let held = lock_at(&table.layout, lock);
+        if !uploaded::unlocking(&held) && finals::wanted() {
+            finals::unlocking(held);
+        }
     }
     call1(UNLOCK, lock)
 }
@@ -131,33 +242,68 @@ extern "system" fn unlocking(lock: usize) -> u64 {
 extern "system" fn releasing(parts: usize) -> u64 {
     if let Some((table, _)) = TABLE.get() {
         let layout = &table.layout;
-        finals::released(
-            pointer(parts + layout.parts_memory_at),
-            bytes::<1>(parts + layout.parts_kind_at)[0],
-        );
+        let memory = pointer(parts + layout.parts_memory_at);
+        uploaded::released(memory);
+        if finals::wanted() {
+            finals::released(memory, bytes::<1>(parts + layout.parts_kind_at)[0]);
+        }
     }
     call1(RELEASE, parts)
 }
 
-/// In place of a buffer's release: the buffer told to final ranges, as its
-/// memory may be borrowed and never given back, then the function.
+/// In place of a buffer's release: the buffer told to buffer objects and
+/// to final ranges, as its memory may be borrowed and never given back,
+/// then the function.
 extern "system" fn buffer_releasing(buffer: usize) -> u64 {
     if let Some((table, _)) = TABLE.get() {
-        finals::buffer_released(buffer_at(&table.layout, buffer));
+        let released = buffer_at(&table.layout, buffer);
+        uploaded::buffer_released(released);
+        if finals::wanted() {
+            finals::buffer_released(released);
+        }
     }
     call1(BUFFER_RELEASE, buffer)
 }
 
+/// Takes over `function` of the image at `base` for `hook`, the function
+/// as it was kept at `place` of [`ORIGINALS`]: whether it was placed, a
+/// refusal said with `name`.
+fn place(
+    base: usize,
+    (name, function): (&str, ravana_title::hooks::Function),
+    hook: usize,
+    place: usize,
+) -> bool {
+    let placed = unsafe {
+        ravana_sys::patch::detour::detour(
+            base + function.offset,
+            function.start,
+            function.moved,
+            hook,
+            &ORIGINALS[place],
+        )
+    };
+    if let Err(error) = &placed {
+        tracing::warn!(target: "d3d12", name, offset = format_args!("{:#x}", function.offset), %error, "a function of the write-combined heap's writes could not be taken over");
+    }
+    placed.is_ok()
+}
+
 /// Puts code in the place of the write-combined heap's lock, unlock,
 /// creation and releases, in the image at `base` whose executable hashes to
-/// `build`, when Ravana knows the build and `RAVANA_FINALS` is not 0. Every
-/// function's start is checked first, and none is taken over when one
-/// differs; one that still cannot be placed leaves the rest out, said,
-/// those placed before it only telling what final ranges would follow.
-/// Called before the game runs.
+/// `build`, when Ravana knows the build and final ranges or buffer objects
+/// are on. Every function's start is checked first, and none is taken over
+/// when one differs. The ends go in first, the release of a buffer's
+/// memory and the unlock, then, with buffer objects, the ring fill and the
+/// making of the ring of buffer objects, whose refusal only leaves ring
+/// members judged as any buffer, then the lock and the creation; one of
+/// those that cannot be placed leaves the rest out, said. A buffer's
+/// release goes in last whatever came before it, and only once it is in
+/// are objects made on memory handed to their making. Called before the
+/// game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !finals::wanted() {
-        tracing::info!(target: "d3d12", "the write-combined heap has no final ranges (RAVANA_FINALS=0)");
+    if !finals::wanted() && !uploaded::wanted() {
+        tracing::info!(target: "d3d12", "the write-combined heap has no final ranges and no buffer objects (RAVANA_FINALS=0, RAVANA_BUFFER_OBJECTS not 1)");
         return;
     }
     let Some(table) = build
@@ -175,54 +321,70 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         tracing::warn!(target: "d3d12", offset = format_args!("{offset:#x}"), "a function of the write-combined heap's writes is not as this build has it; it has no final ranges");
         return;
     }
-    let hooks: [(&str, ravana_title::hooks::Function, usize, usize); 5] = [
-        ("lock", table.lock, locking as *const () as usize, LOCK),
+    let objects = uploaded::wanted();
+    let required = [
         (
-            "creation of a buffer",
-            table.create,
-            creating as *const () as usize,
-            CREATE,
-        ),
-        (
-            "unlock",
-            table.unlock,
-            unlocking as *const () as usize,
-            UNLOCK,
-        ),
-        (
-            "release of a buffer's memory",
-            table.release,
+            ("release of a buffer's memory", table.release),
             releasing as *const () as usize,
             RELEASE,
         ),
         (
-            "buffer release",
-            table.buffer_release,
-            buffer_releasing as *const () as usize,
-            BUFFER_RELEASE,
+            ("unlock", table.unlock),
+            unlocking as *const () as usize,
+            UNLOCK,
         ),
     ];
-    for (name, function, hook, place) in hooks {
-        let placed = unsafe {
-            ravana_sys::patch::detour::detour(
-                base + function.offset,
-                function.start,
-                function.moved,
-                hook,
-                &ORIGINALS[place],
-            )
-        };
-        if let Err(error) = placed {
-            tracing::warn!(target: "d3d12", name, offset = format_args!("{:#x}", function.offset), %error, "a function of the write-combined heap's writes could not be taken over; the rest are left as they are");
-            return;
+    let rings = [
+        (
+            ("ring fill", table.ring_fill),
+            ring_filling as *const () as usize,
+            RING_FILL,
+        ),
+        (
+            ("ring of buffer objects", table.object_rings[0]),
+            object_ring_making as *const () as usize,
+            OBJECT_RING,
+        ),
+    ];
+    let then = [
+        (("lock", table.lock), locking as *const () as usize, LOCK),
+        (
+            ("creation of a buffer", table.create),
+            creating as *const () as usize,
+            CREATE,
+        ),
+    ];
+    let mut whole = true;
+    for (named, hook, at) in required {
+        whole = whole && place(base, named, hook, at);
+    }
+    if whole && objects {
+        for (named, hook, at) in rings {
+            let _ = place(base, named, hook, at);
         }
     }
-    tracing::info!(target: "d3d12", "the write-combined heap's locks, unlocks, creations and releases are heard: its buffers are final from the end of a write to the next");
+    for (named, hook, at) in then {
+        whole = whole && place(base, named, hook, at);
+    }
+    if place(
+        base,
+        ("buffer release", table.buffer_release),
+        buffer_releasing as *const () as usize,
+        BUFFER_RELEASE,
+    ) && objects
+    {
+        uploaded::hear_borrowed_releases();
+    }
+    if !whole {
+        tracing::warn!(target: "d3d12", "the write-combined heap's writes are heard only in part; the functions after the one refused are left as they are");
+        return;
+    }
+    tracing::info!(target: "d3d12", objects, "the write-combined heap's locks, unlocks, creations and releases are heard: its buffers are final from the end of a write to the next, and its buffer objects go up whole at their events (RAVANA_BUFFER_OBJECTS)");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{buffer_at, lock_at};
+    use super::{asked_of, buffer_at, lock_at};
 
     /// A lock and its buffer are read where the build's layout places what
     /// they hold, the stride's low 12 bits alone.
@@ -247,5 +409,35 @@ mod tests {
         let held = lock_at(&layout, lock.as_ptr().expose_provenance());
         assert_eq!((held.pointer, held.size, held.mode), (0x7_0100, 0x200, 2));
         assert_eq!(held.buffer, Some(read));
+    }
+
+    /// What a creation is asked is read where the build's layout places it:
+    /// its bind and memory flags, whether it allocates (given nothing, or
+    /// no memory to use) and whether it has initial data, its ring
+    /// membership as the thread's depths say.
+    #[test]
+    fn a_creation_is_read_by_the_layout() {
+        let layout = ravana_title::hooks::hooks(ravana_title::identity::KNOWN_BUILDS[0].blake3)
+            .map(|hooks| hooks.write_combined.layout)
+            .unwrap();
+        let mut buffer = [0_u8; 0x20];
+        buffer[0xE..0x10].copy_from_slice(&0x108_u16.to_le_bytes());
+        buffer[0x10..0x12].copy_from_slice(&0x11_u16.to_le_bytes());
+        let at = buffer.as_ptr().expose_provenance();
+        let alone = asked_of(&layout, (at, 0), (false, true));
+        assert_eq!((alone.bind, alone.flags), (0x108, 0x11));
+        assert!(alone.allocates && !alone.initial_data && !alone.ring && !alone.object_ring);
+        let mut init = [0_u8; 0x18];
+        let given = init.as_ptr().expose_provenance();
+        assert!(asked_of(&layout, (at, given), (true, false)).allocates);
+        init[..8].copy_from_slice(&0x5_0000_u64.to_le_bytes());
+        init[0x10..0x18].copy_from_slice(&0x6_0000_u64.to_le_bytes());
+        let borrowed = asked_of(
+            &layout,
+            (at, init.as_ptr().expose_provenance()),
+            (true, true),
+        );
+        assert!(!borrowed.allocates && borrowed.initial_data);
+        assert!(borrowed.ring && borrowed.object_ring);
     }
 }

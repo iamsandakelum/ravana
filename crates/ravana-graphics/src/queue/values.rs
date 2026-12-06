@@ -97,7 +97,7 @@ pub fn value_now(written: Written, address: usize) -> u64 {
 
 /// Stores `written` at `address`, its low four bytes when `bytes` is 4,
 /// else all eight, and wakes everyone waiting on the address; a write to
-/// address 0 is left out.
+/// address 0 is left out. A buffer object it lands in leaves its class.
 ///
 /// # Safety
 ///
@@ -106,6 +106,7 @@ pub unsafe fn write(address: usize, bytes: usize, written: Written) {
     if address == 0 {
         return;
     }
+    crate::memory::uploaded::our_write(address, bytes);
     let value = value_now(written, address);
     if bytes == 4 {
         let low = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(0);
