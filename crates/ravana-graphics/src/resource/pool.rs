@@ -423,7 +423,7 @@ impl Pool {
 static CARD: Mutex<Pool> = Mutex::new(Pool::new(0));
 
 /// The card's pool of textures placed on 4 KiB, apart from the others.
-static SMALL: Mutex<Pool> = Mutex::new(Pool::new(0));
+static SMALL_POOL: Mutex<Pool> = Mutex::new(Pool::new(0));
 
 /// The bytes of the small pool's blocks no texture holds, lying free or
 /// resting, at the last sweep that held the pool.
@@ -585,7 +585,7 @@ pub fn card_figures() -> (usize, u64, u64, u64) {
 
 /// The same of the blocks of textures placed on 4 KiB alone.
 pub fn small_figures() -> (usize, u64, u64, u64) {
-    lock(&SMALL).figures()
+    lock(&SMALL_POOL).figures()
 }
 
 /// The bytes of the card's blocks, those of textures placed on 4 KiB with
@@ -593,7 +593,7 @@ pub fn small_figures() -> (usize, u64, u64, u64) {
 /// that new copies take first, as the reference counts it. Resting pieces
 /// are not counted, as they are free only once each has rested.
 pub fn card_room() -> u64 {
-    [&CARD, &SMALL]
+    [&CARD, &SMALL_POOL]
         .into_iter()
         .map(|pool| {
             let pool = lock(pool);
@@ -730,7 +730,7 @@ fn texture_in(
         return None;
     }
     let (shape, info, small) = small_placement(device, shape, info);
-    let pool = if small && !in_pc { &SMALL } else { pool };
+    let pool = if small && !in_pc { &SMALL_POOL } else { pool };
     let now = now_ms();
     let kept = if in_pc { &PC_SPARES } else { &SPARES }.load(Ordering::Relaxed);
     let (size, blocks) = {
@@ -810,7 +810,7 @@ pub fn sweep(card: Option<(u64, u64)>, short: bool) {
     SPARES.store(kept, Ordering::Relaxed);
     PC_SPARES.store(pc_kept, Ordering::Relaxed);
     let now = now_ms();
-    for (pool, free) in [(&CARD, &CARD_FREE), (&SMALL, &SMALL_FREE)] {
+    for (pool, free) in [(&CARD, &CARD_FREE), (&SMALL_POOL, &SMALL_FREE)] {
         if let Ok(mut pool) = pool.try_lock() {
             pool.reclaim(now, kept, true);
             let (_, lying, _, resting) = pool.figures();
