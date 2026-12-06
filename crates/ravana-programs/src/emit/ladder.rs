@@ -18,13 +18,16 @@
 //! program ruled to run two console lanes a host thread does so before any
 //! other form of a climb.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use super::console_signature::ConsoleSignatures;
 use super::switches::{LoopsWave, WaveLocal, WaveWide};
 use super::translate::{HostProgram, NO_WAVE32, Options, emit};
 use crate::front::FrontError;
-use crate::front::forms::{threaded, without_early_outs, without_skips};
+use crate::front::forms::{
+    threaded, without_early_outs, without_early_outs_marked, without_skips, without_skips_marked,
+};
 use crate::front::ir::{Exit, Program};
 use crate::lanes::regions::{Regions, Variant, lane_branches, loop_branches};
 use crate::lanes::threading::constant_edges;
@@ -33,7 +36,7 @@ use crate::lower::local::{Rules, check_local_idiom};
 use crate::lower::options::{HostFacts, LowerModes};
 use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
-use ruled::{Ruled, lane_paired, lds_counter, ruled};
+use ruled::{Ruled, lane_paired, lds_counter, marked, ruled};
 
 mod ruled;
 
@@ -332,6 +335,54 @@ impl Ladder<'_> {
         check_local_idiom(&prepared.program, &prepared.lanes, rules).is_ok()
     }
 
+    /// Whether the program's stripped forms keep the branches they leave
+    /// out as marks: with the switch's marks, for the programs ruled so.
+    fn marked(&self) -> bool {
+        self.options.ladder.forms.marks && marked(self.key)
+    }
+
+    /// `program` without its early-outs, marked where the program's
+    /// stripped forms are.
+    fn stripped_early_outs(&self, program: &Program) -> Option<Program> {
+        if self.marked() {
+            without_early_outs_marked(program)
+        } else {
+            without_early_outs(program)
+        }
+    }
+
+    /// `program` without its skips, scalars followed where `deep`, marked
+    /// where the program's stripped forms are.
+    fn stripped_skips(&self, program: &Program, deep: bool) -> Option<Program> {
+        if self.marked() {
+            without_skips_marked(program, deep)
+        } else {
+            without_skips(program, deep).0
+        }
+    }
+
+    /// The program widening starts from: the deepest stripped form `forms`
+    /// holds, else `prepared`'s program; for a program whose stripped forms
+    /// keep marks, the deepest stripped form without them, as their answers
+    /// could not be given where a widened group's console waves meet each
+    /// on its own.
+    fn widening_base<'p>(&self, prepared: &'p Prepared, forms: &'p Forms) -> Cow<'p, Program> {
+        if self.marked() {
+            let program = &prepared.program;
+            let deep = self
+                .options
+                .ladder
+                .deep_skips
+                .then(|| without_skips(program, true).0)
+                .flatten();
+            let form = deep
+                .or_else(|| without_skips(program, false).0)
+                .or_else(|| without_early_outs(program));
+            return form.map_or(Cow::Borrowed(program), Cow::Owned);
+        }
+        Cow::Borrowed(forms.base().map_or(&prepared.program, |base| &base.program))
+    }
+
     /// The threads of the program's group.
     fn group(&self) -> u32 {
         match &self.native.io {
@@ -537,8 +588,8 @@ impl Ladder<'_> {
         let exact = |emitted: Emitted, rung: Rung| {
             (emitted.usable(widest) && emitted.exact()).then_some((emitted, rung))
         };
-        let early = self.readied(without_early_outs(&prepared.program));
-        let skips = self.readied(without_skips(&prepared.program, false).0);
+        let early = self.readied(self.stripped_early_outs(&prepared.program));
+        let skips = self.readied(self.stripped_skips(&prepared.program, false));
         for (form, rung) in [(&early, Rung::EarlyOuts), (&skips, Rung::Skips)] {
             if let Some(form) = form
                 && let Some(found) = exact(self.emit(form, self.modes), rung)
@@ -676,8 +727,8 @@ impl Ladder<'_> {
                 .outcome
                 .as_ref()
                 .is_err_and(Refusal::divergent_exchange);
-        let base = forms.base().unwrap_or(prepared);
-        usable(self.widen(&base.program, driver_loop, true), Rung::Widened)
+        let base = self.widening_base(prepared, &forms);
+        usable(self.widen(&base, driver_loop, true), Rung::Widened)
     }
 
     /// The earlier order, `RAVANA_WAVE_WIDE` other than unset or `ruled`: a
@@ -714,9 +765,8 @@ impl Ladder<'_> {
                 .as_ref()
                 .is_err_and(Refusal::divergent_exchange);
         if (wide_on || driver_loop)
-            && let Some(base) = forms.base().or(Some(prepared))
             && let Some(found) = usable(
-                self.widen(&base.program, driver_loop, wide_on),
+                self.widen(&self.widening_base(prepared, &forms), driver_loop, wide_on),
                 Rung::Widened,
             )
         {
@@ -756,8 +806,8 @@ impl Ladder<'_> {
         let ladder = self.options.ladder;
         let exact_only = first.outcome.as_ref().is_err_and(Refusal::exact_only);
         let mut forms = Forms {
-            early: self.readied(without_early_outs(&prepared.program)),
-            skips: self.readied(without_skips(&prepared.program, false).0),
+            early: self.readied(self.stripped_early_outs(&prepared.program)),
+            skips: self.readied(self.stripped_skips(&prepared.program, false)),
             deep: None,
             local: ladder.local != WaveLocal::Off && !exact_only,
         };
@@ -787,7 +837,7 @@ impl Ladder<'_> {
         }
         forms.deep = ladder
             .deep_skips
-            .then(|| self.readied(without_skips(&prepared.program, true).0))
+            .then(|| self.readied(self.stripped_skips(&prepared.program, true)))
             .flatten();
         if let Some(deep) = &forms.deep
             && let Some(found) = usable(self.emit(deep, self.modes), Rung::DeepSkips)

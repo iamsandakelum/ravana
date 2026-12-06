@@ -126,7 +126,8 @@ impl Attempt<'_> {
 
     /// Branches from `from` per lane on `when` to `taken` or `not_taken`,
     /// or as the whole console wave, or each host wave, takes a branch the
-    /// driver asked to be taken so. A condition that is the negation of one
+    /// driver asked to be taken so; a wave with no lane left at a mark
+    /// around the branch's loop by the loop's way out. A condition that is the negation of one
     /// fact branches on the fact the other way. A loop's closing edge holds
     /// only below the limit when taken, and always at the limit when not
     /// taken, so that a lane at the limit leaves by the other edge. A
@@ -156,6 +157,9 @@ impl Attempt<'_> {
                 }
             };
         let mut condition = condition.map_err(|reason| refused(offset, reason))?;
+        condition = self
+            .way_out(from, condition, taken)
+            .map_err(|reason| refused(offset, reason))?;
         let block = self.current;
         let taken_closes = self.closes(from, taken);
         let not_taken_closes = self.closes(from, not_taken);
