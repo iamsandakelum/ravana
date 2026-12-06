@@ -4,9 +4,11 @@
 //! the block before the game copies and applies it, so whatever reads a
 //! setting reads Ravana's. Two writers share the place, in this order: the
 //! game's own settings `RAVANA_GAME_SETTINGS` names, as `key=value` pairs
-//! apart by commas, each value one of the setting's choices, and ray
-//! tracing off (`crate::rays`). Unset, no setting is written. The values put
-//! in and the game's own are logged at the first apply.
+//! apart by commas, each value one of the setting's choices, which the
+//! launcher gives from `ravana.toml`'s `[game]` unless the variable is set,
+//! and ray tracing off (`crate::rays`). Unset, no setting is written. At the
+//! first apply every setting Ravana offers is logged as the game holds it,
+//! then the values put in beside the game's own.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -25,9 +27,12 @@ pub(crate) type Writer = fn(&mut [u8]);
 /// The writers after the game's settings, in the order they asked.
 static WRITERS: Mutex<Vec<Writer>> = Mutex::new(Vec::new());
 
-/// The game's settings to write and their choices, set before the apply is
-/// taken over.
-static CHOSEN: OnceLock<Vec<(GameSetting, Choice)>> = OnceLock::new();
+/// Settings to write, each with its choice.
+pub(crate) type Picked = Vec<(GameSetting, Choice)>;
+
+/// The settings the build offers, and those of them to write, set before
+/// the apply is taken over.
+static CHOSEN: OnceLock<(&'static [GameSetting], Picked)> = OnceLock::new();
 
 /// The settings manager's apply as it was.
 static APPLY: AtomicUsize = AtomicUsize::new(0);
@@ -46,11 +51,8 @@ pub(crate) fn write_also(writer: Writer) {
 
 /// The settings of `offered` that `text` names with their choices, a key
 /// named twice taking its last value, and each pair refused, with why.
-pub(crate) fn chosen(
-    text: &str,
-    offered: &[GameSetting],
-) -> (Vec<(GameSetting, Choice)>, Vec<String>) {
-    let mut chosen: Vec<(GameSetting, Choice)> = Vec::new();
+pub(crate) fn chosen(text: &str, offered: &[GameSetting]) -> (Picked, Vec<String>) {
+    let mut chosen: Picked = Vec::new();
     let mut refused = Vec::new();
     for pair in text
         .split(',')
@@ -113,15 +115,38 @@ pub(crate) fn put(block: &mut [u8], chosen: &[(GameSetting, Choice)]) -> Vec<Str
         .collect()
 }
 
+/// Every one of `offered` as `block` holds it, `key=text`, with the value
+/// the game gives it on its own as a Series X beside where that is known
+/// and differs.
+pub(crate) fn held(block: &[u8], offered: &[GameSetting]) -> Vec<String> {
+    offered
+        .iter()
+        .map(|setting| {
+            let text = setting.text(bits(block, setting));
+            match setting.default_choice() {
+                Some(series_x) if series_x.text != text => {
+                    format!("{}={text} (Series X {})", setting.key, series_x.text)
+                }
+                _ => format!("{}={text}", setting.key),
+            }
+        })
+        .collect()
+}
+
 /// Writes into `block` the game's settings chosen, then every other
-/// writer's, the first time logging what went in.
+/// writer's; the first time, every offered setting as the game holds it is
+/// logged first, then what went in.
 fn write(block: &mut [u8]) {
-    if let Some(chosen) = CHOSEN.get()
-        && !chosen.is_empty()
-    {
-        let put = put(block, chosen);
-        if !TOLD.swap(true, Ordering::Relaxed) {
-            tracing::info!(target: "d3d12", settings = %put.join(", "), "the game's first settings block carries Ravana's settings (RAVANA_GAME_SETTINGS)");
+    if let Some((offered, chosen)) = CHOSEN.get() {
+        let first = !TOLD.swap(true, Ordering::Relaxed);
+        if first {
+            tracing::info!(target: "d3d12", settings = %held(block, offered).join(", "), "the game's own settings in its first block, before any of Ravana's");
+        }
+        if !chosen.is_empty() {
+            let put = put(block, chosen);
+            if first {
+                tracing::info!(target: "d3d12", settings = %put.join(", "), "the game's first settings block carries Ravana's settings (RAVANA_GAME_SETTINGS)");
+            }
         }
     }
     let writers = WRITERS
@@ -185,7 +210,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         return;
     }
     let count = picked.len();
-    let _ = CHOSEN.set(picked);
+    let _ = CHOSEN.set((settings.offered, picked));
     let site = settings.apply;
     let hook = apply as *const () as usize;
     match unsafe { detour::detour(base + site.offset, site.start, site.moved, hook, &APPLY) } {

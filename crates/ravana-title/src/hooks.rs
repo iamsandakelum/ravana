@@ -13,7 +13,7 @@ mod settings;
 mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
-pub use game_settings::{Choice, GameSetting, Storage, Takes};
+pub use game_settings::{Choice, GameSetting, Group, Storage, Takes, offered};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};

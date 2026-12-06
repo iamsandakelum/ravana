@@ -1,8 +1,14 @@
 //! The game's own settings Ravana can set: where each lies in the settings
 //! block the settings manager applies, how the block stores it, the values
-//! offered and when a change the game is handed while it runs reaches the
-//! picture. The ray tracing fields, the output size and the frame rate are
-//! left out: Ravana sets those its own ways.
+//! offered, what it changes on screen, the group it is shown in, the value
+//! the game gives it on its own as a Series X, and when a change the game is
+//! handed while it runs reaches the picture. The ray tracing fields, the
+//! output size and the frame rate are left out: Ravana sets those its own
+//! ways.
+//!
+//! The Series X values are those the game wrote into its own settings file
+//! on a run as a Series X with nothing of Ravana's in its settings; where
+//! that file names no value, the setting says it is not known yet.
 
 /// How a block stores a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +54,68 @@ pub enum Takes {
     Reset,
 }
 
+/// The group a setting is shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// Shadows of every kind.
+    Shadows,
+    /// The world's light, fog and the picture's brightness.
+    Lighting,
+    /// Mirrors and reflections drawn from the picture.
+    Reflections,
+    /// The water and what it reflects.
+    Water,
+    /// Texture quality and loading.
+    Textures,
+    /// How far detail reaches.
+    DetailDistances,
+    /// Particles, blur, flares and surface effects.
+    Effects,
+    /// Hair and fur.
+    HairAndFur,
+    /// People's skin and textures.
+    People,
+    /// What fits no other group.
+    Other,
+}
+
+impl Group {
+    /// Every group, in the order they are shown.
+    pub const ALL: [Self; 10] = [
+        Self::Shadows,
+        Self::Lighting,
+        Self::Reflections,
+        Self::Water,
+        Self::Textures,
+        Self::DetailDistances,
+        Self::Effects,
+        Self::HairAndFur,
+        Self::People,
+        Self::Other,
+    ];
+
+    /// Its name as shown.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shadows => "Shadows",
+            Self::Lighting => "Lighting",
+            Self::Reflections => "Reflections",
+            Self::Water => "Water",
+            Self::Textures => "Textures",
+            Self::DetailDistances => "Detail distances",
+            Self::Effects => "Effects",
+            Self::HairAndFur => "Hair and fur",
+            Self::People => "People",
+            Self::Other => "Other",
+        }
+    }
+}
+
 /// A value offered for a setting: its text, and the bits the block holds
 /// for it, the low byte alone for a switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Choice {
-    /// Its text, as `RAVANA_GAME_SETTINGS` takes it.
+    /// Its text, as `RAVANA_GAME_SETTINGS` and `ravana.toml` take it.
     pub text: &'static str,
     /// The bits written.
     pub bits: u32,
@@ -76,10 +139,14 @@ impl Choice {
 /// One of the game's own settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GameSetting {
-    /// Ravana's name for it.
+    /// Ravana's name for it, its key in `ravana.toml`'s `[game]`.
     pub key: &'static str,
-    /// What it sets, in a few words.
+    /// Its name, in a few words.
     pub label: &'static str,
+    /// What it changes on screen, in one line.
+    pub about: &'static str,
+    /// The group it is shown in.
+    pub group: Group,
     /// Its offset in the block.
     pub at: usize,
     /// How the block stores it.
@@ -88,6 +155,9 @@ pub struct GameSetting {
     pub takes: Takes,
     /// The values offered.
     pub choices: &'static [Choice],
+    /// The text of the choice the game gives it on its own as a Series X;
+    /// `None` while that is not known.
+    pub series_x: Option<&'static str>,
 }
 
 impl GameSetting {
@@ -106,6 +176,11 @@ impl GameSetting {
             .iter()
             .find(|choice| (self.storage.value(choice.bits) - number).abs() < 1e-4)
             .copied()
+    }
+
+    /// The choice the game gives it on its own as a Series X, when known.
+    pub fn default_choice(&self) -> Option<Choice> {
+        self.series_x.and_then(|text| self.choice(text))
     }
 
     /// The text of the stored `bits`: the choice's whose they are, else the
@@ -156,158 +231,403 @@ const SCALES: &[Choice] = &[
     Choice::float("4", 4.0),
 ];
 
-/// A setting `key` with `label`, at `at`, stored as `storage`, taking
-/// effect as `takes`, offering `choices`.
-const fn setting(
-    (key, label): (&'static str, &'static str),
-    at: usize,
-    storage: Storage,
-    takes: Takes,
-    choices: &'static [Choice],
-) -> GameSetting {
-    GameSetting {
+/// Gamma's steps, 0 to 30.
+const GAMMA: &[Choice] = &[
+    Choice::whole("0", 0),
+    Choice::whole("1", 1),
+    Choice::whole("2", 2),
+    Choice::whole("3", 3),
+    Choice::whole("4", 4),
+    Choice::whole("5", 5),
+    Choice::whole("6", 6),
+    Choice::whole("7", 7),
+    Choice::whole("8", 8),
+    Choice::whole("9", 9),
+    Choice::whole("10", 10),
+    Choice::whole("11", 11),
+    Choice::whole("12", 12),
+    Choice::whole("13", 13),
+    Choice::whole("14", 14),
+    Choice::whole("15", 15),
+    Choice::whole("16", 16),
+    Choice::whole("17", 17),
+    Choice::whole("18", 18),
+    Choice::whole("19", 19),
+    Choice::whole("20", 20),
+    Choice::whole("21", 21),
+    Choice::whole("22", 22),
+    Choice::whole("23", 23),
+    Choice::whole("24", 24),
+    Choice::whole("25", 25),
+    Choice::whole("26", 26),
+    Choice::whole("27", 27),
+    Choice::whole("28", 28),
+    Choice::whole("29", 29),
+    Choice::whole("30", 30),
+];
+
+/// Who a setting is: its key, label, what it changes and its group.
+#[derive(Debug, Clone, Copy)]
+struct Named {
+    /// See [`GameSetting::key`].
+    key: &'static str,
+    /// See [`GameSetting::label`].
+    label: &'static str,
+    /// See [`GameSetting::about`].
+    about: &'static str,
+    /// See [`GameSetting::group`].
+    group: Group,
+}
+
+/// The setting `key`, with `label` and `about`, in `group`.
+const fn named(key: &'static str, label: &'static str, about: &'static str, group: Group) -> Named {
+    Named {
         key,
         label,
+        about,
+        group,
+    }
+}
+
+/// The setting `named` at `at`, stored as `storage`, taking effect as
+/// `takes`, offering `choices`, given `series_x` by the game as a Series X.
+const fn setting(
+    named: Named,
+    (at, storage, takes): (usize, Storage, Takes),
+    choices: &'static [Choice],
+    series_x: Option<&'static str>,
+) -> GameSetting {
+    GameSetting {
+        key: named.key,
+        label: named.label,
+        about: named.about,
+        group: named.group,
         at,
         storage,
         takes,
         choices,
+        series_x,
     }
 }
 
-/// A quality setting `key` with `label` at `at`, taking effect as `takes`.
-const fn quality(key: &'static str, label: &'static str, at: usize, takes: Takes) -> GameSetting {
-    setting((key, label), at, Storage::Signed, takes, QUALITY)
+/// A quality level `named` at `at`, taking effect as `takes`.
+const fn quality(
+    named: Named,
+    at: usize,
+    takes: Takes,
+    series_x: Option<&'static str>,
+) -> GameSetting {
+    setting(named, (at, Storage::Signed, takes), QUALITY, series_x)
 }
 
-/// A switch `key` with `label` at `at`, taking effect as `takes`.
-const fn switch(key: &'static str, label: &'static str, at: usize, takes: Takes) -> GameSetting {
-    setting((key, label), at, Storage::Switch, takes, SWITCH)
+/// A switch `named` at `at`, taking effect as `takes`.
+const fn switch(
+    named: Named,
+    at: usize,
+    takes: Takes,
+    series_x: Option<&'static str>,
+) -> GameSetting {
+    setting(named, (at, Storage::Switch, takes), SWITCH, series_x)
 }
 
-/// A float `key` with `label` at `at` offering `choices`, at once.
+/// A float `named` at `at` offering `choices`, taking effect at once.
 const fn float(
-    key: &'static str,
-    label: &'static str,
+    named: Named,
     at: usize,
     choices: &'static [Choice],
+    series_x: Option<&'static str>,
 ) -> GameSetting {
-    setting((key, label), at, Storage::Float, Takes::Now, choices)
+    setting(named, (at, Storage::Float, Takes::Now), choices, series_x)
+}
+
+/// A signed whole number `named` at `at` offering `choices`, taking effect
+/// as `takes`.
+const fn whole(
+    named: Named,
+    (at, takes): (usize, Takes),
+    choices: &'static [Choice],
+    series_x: Option<&'static str>,
+) -> GameSetting {
+    setting(named, (at, Storage::Signed, takes), choices, series_x)
 }
 
 /// Build 1.0.2.1's, in the block's order.
 pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
     setting(
-        ("gamma", "Gamma, 15 is 2.4"),
-        0x490,
-        Storage::Unsigned,
-        Takes::Now,
-        &[
-            Choice::whole("0", 0),
-            Choice::whole("1", 1),
-            Choice::whole("2", 2),
-            Choice::whole("3", 3),
-            Choice::whole("4", 4),
-            Choice::whole("5", 5),
-            Choice::whole("6", 6),
-            Choice::whole("7", 7),
-            Choice::whole("8", 8),
-            Choice::whole("9", 9),
-            Choice::whole("10", 10),
-            Choice::whole("11", 11),
-            Choice::whole("12", 12),
-            Choice::whole("13", 13),
-            Choice::whole("14", 14),
-            Choice::whole("15", 15),
-            Choice::whole("16", 16),
-            Choice::whole("17", 17),
-            Choice::whole("18", 18),
-            Choice::whole("19", 19),
-            Choice::whole("20", 20),
-            Choice::whole("21", 21),
-            Choice::whole("22", 22),
-            Choice::whole("23", 23),
-            Choice::whole("24", 24),
-            Choice::whole("25", 25),
-            Choice::whole("26", 26),
-            Choice::whole("27", 27),
-            Choice::whole("28", 28),
-            Choice::whole("29", 29),
-            Choice::whole("30", 30),
-        ],
+        named(
+            "gamma",
+            "Gamma",
+            "Brightness of the picture's middle tones; 15 is the game's own 2.4.",
+            Group::Lighting,
+        ),
+        (0x490, Storage::Unsigned, Takes::Now),
+        GAMMA,
+        Some("15"),
     ),
-    quality("sun_shadows", "Sun shadows", 0x4A0, Takes::Reset),
-    quality("lighting", "Lighting", 0x4B4, Takes::Now),
     quality(
-        "local_shadows",
-        "Shadows of local lights",
+        named(
+            "sun_shadows",
+            "Sun shadows",
+            "Detail and reach of the shadows the sun casts.",
+            Group::Shadows,
+        ),
+        0x4A0,
+        Takes::Reset,
+        None,
+    ),
+    quality(
+        named(
+            "lighting",
+            "Lighting",
+            "Quality of the world's lighting.",
+            Group::Lighting,
+        ),
+        0x4B4,
+        Takes::Now,
+        None,
+    ),
+    quality(
+        named(
+            "local_shadows",
+            "Shadows of local lights",
+            "Detail of the shadows lamps, headlights and other near lights cast.",
+            Group::Shadows,
+        ),
         0x4B8,
         Takes::Reset,
+        None,
     ),
-    quality("mirrors", "Mirror reflections", 0x4BC, Takes::Reset),
-    quality("particles", "Particles", 0x4C0, Takes::Now),
-    quality("subsurface", "Light under skin", 0x4C8, Takes::Reset),
-    setting(
-        ("temporal_aa", "Temporal anti-aliasing, 0 off"),
-        0x4CC,
-        Storage::Signed,
+    quality(
+        named(
+            "mirrors",
+            "Mirrors",
+            "Detail of what mirrors show.",
+            Group::Reflections,
+        ),
+        0x4BC,
         Takes::Reset,
+        None,
+    ),
+    quality(
+        named(
+            "particles",
+            "Particles",
+            "Quality of smoke, sparks, dust and other particles.",
+            Group::Effects,
+        ),
+        0x4C0,
+        Takes::Now,
+        None,
+    ),
+    quality(
+        named(
+            "subsurface",
+            "Light under skin",
+            "How light spreads under skin and other soft surfaces.",
+            Group::People,
+        ),
+        0x4C8,
+        Takes::Reset,
+        None,
+    ),
+    whole(
+        named(
+            "temporal_aa",
+            "Temporal anti-aliasing",
+            "Smoothing of edges over frames; 0 turns it off.",
+            Group::Other,
+        ),
+        (0x4CC, Takes::Reset),
         &[
             Choice::whole("0", 0),
             Choice::whole("1", 1),
             Choice::whole("2", 2),
         ],
-    ),
-    quality("tessellation", "Tessellation", 0x4D0, Takes::Now),
-    quality("volumetrics", "Fog and light shafts", 0x4D8, Takes::Now),
-    quality("water", "Water", 0x4DC, Takes::Now),
-    switch(
-        "async_compute",
-        "Work on the async compute queue",
-        0x4F0,
-        Takes::Now,
+        None,
     ),
     quality(
-        "thin_surfaces",
-        "Light through leaves and cloth",
+        named(
+            "tessellation",
+            "Tessellation",
+            "How finely surfaces near the camera are shaped.",
+            Group::Effects,
+        ),
+        0x4D0,
+        Takes::Now,
+        None,
+    ),
+    quality(
+        named(
+            "volumetrics",
+            "Fog and light shafts",
+            "Quality of fog, haze and the shafts of light through them.",
+            Group::Lighting,
+        ),
+        0x4D8,
+        Takes::Now,
+        None,
+    ),
+    quality(
+        named(
+            "water",
+            "Water",
+            "Quality of the water's surface.",
+            Group::Water,
+        ),
+        0x4DC,
+        Takes::Now,
+        None,
+    ),
+    switch(
+        named(
+            "async_compute",
+            "Async compute",
+            "Lets the game run work on the card's second queue beside its drawing.",
+            Group::Other,
+        ),
+        0x4F0,
+        Takes::Now,
+        Some("on"),
+    ),
+    quality(
+        named(
+            "thin_surfaces",
+            "Light through thin surfaces",
+            "Light that shines through leaves, cloth and other thin surfaces.",
+            Group::Lighting,
+        ),
         0x4F4,
         Takes::Now,
+        None,
     ),
-    switch("damage_models", "Damage models", 0x4FC, Takes::Now),
-    quality("decals", "Decals", 0x500, Takes::Now),
-    setting(
-        ("decoration_shift", "Decoration textures, halvings"),
-        0x504,
-        Storage::Signed,
-        Takes::Reset,
+    switch(
+        named(
+            "damage_models",
+            "Damage",
+            "Dents and breakage on vehicles and objects.",
+            Group::Effects,
+        ),
+        0x4FC,
+        Takes::Now,
+        Some("on"),
+    ),
+    quality(
+        named(
+            "decals",
+            "Decals",
+            "Quality of marks, dirt and damage drawn onto surfaces.",
+            Group::Effects,
+        ),
+        0x500,
+        Takes::Now,
+        None,
+    ),
+    whole(
+        named(
+            "decoration_shift",
+            "Decoration textures",
+            "Halvings of the size of decoration textures; 0 is full size.",
+            Group::Textures,
+        ),
+        (0x504, Takes::Reset),
         &[
             Choice::whole("0", 0),
             Choice::whole("1", 1),
             Choice::whole("2", 2),
             Choice::whole("3", 3),
         ],
+        Some("0"),
     ),
     quality(
-        "deep_surfaces",
-        "Snow, mud and sand that deform",
+        named(
+            "deep_surfaces",
+            "Deforming ground",
+            "Detail of snow, mud and sand that wheels and feet press into.",
+            Group::Effects,
+        ),
         0x508,
         Takes::Reset,
+        None,
     ),
     float(
-        "screen_sun_shadows",
-        "Screen-space sun shadows",
+        named(
+            "screen_sun_shadows",
+            "Screen-space sun shadows",
+            "Fine contact shadows of the sun, worked out from the picture itself.",
+            Group::Shadows,
+        ),
         0x50C,
         LEVELS,
+        Some("0"),
     ),
-    quality("fur", "Fur", 0x514, Takes::Now),
-    float("grass_distance", "Grass detail distance", 0x518, SCALES),
-    quality("hair_memory", "Hair memory on the card", 0x51C, Takes::Now),
-    quality("hair_simulation", "Hair simulation", 0x520, Takes::Now),
-    float("object_distance", "Object detail distance", 0x524, SCALES),
-    float("texture_distance", "Texture distance, all", 0x528, SCALES),
+    quality(
+        named("fur", "Fur", "Quality of animals' fur.", Group::HairAndFur),
+        0x514,
+        Takes::Now,
+        None,
+    ),
     float(
-        "texture_distance_fine",
-        "Texture distance, fine materials",
+        named(
+            "grass_distance",
+            "Grass distance",
+            "How far away grass is still drawn in detail.",
+            Group::DetailDistances,
+        ),
+        0x518,
+        SCALES,
+        Some("1"),
+    ),
+    quality(
+        named(
+            "hair_memory",
+            "Hair memory",
+            "Card memory hair may take; more keeps more hair in full detail.",
+            Group::HairAndFur,
+        ),
+        0x51C,
+        Takes::Now,
+        None,
+    ),
+    quality(
+        named(
+            "hair_simulation",
+            "Hair simulation",
+            "How finely hair moves and settles.",
+            Group::HairAndFur,
+        ),
+        0x520,
+        Takes::Now,
+        None,
+    ),
+    float(
+        named(
+            "object_distance",
+            "Object distance",
+            "How far away objects keep their detailed models.",
+            Group::DetailDistances,
+        ),
+        0x524,
+        SCALES,
+        Some("1"),
+    ),
+    float(
+        named(
+            "texture_distance",
+            "Texture distance",
+            "How far away every texture keeps its detail.",
+            Group::DetailDistances,
+        ),
+        0x528,
+        SCALES,
+        Some("1"),
+    ),
+    float(
+        named(
+            "texture_distance_fine",
+            "Texture distance, fine materials",
+            "How far away the finest materials keep their texture detail.",
+            Group::DetailDistances,
+        ),
         0x52C,
         &[
             Choice::float("0.0625", 0.0625),
@@ -318,10 +638,15 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("0.5", 0.5),
             Choice::float("1", 1.0),
         ],
+        Some("0.25"),
     ),
     float(
-        "texture_distance_middle",
-        "Texture distance, middle materials",
+        named(
+            "texture_distance_middle",
+            "Texture distance, middle materials",
+            "How far away middle materials keep their texture detail.",
+            Group::DetailDistances,
+        ),
         0x530,
         &[
             Choice::float("0.125", 0.125),
@@ -332,40 +657,70 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("1", 1.0),
             Choice::float("2", 2.0),
         ],
+        Some("0.5"),
     ),
     float(
-        "texture_distance_coarse",
-        "Texture distance, coarse materials",
+        named(
+            "texture_distance_coarse",
+            "Texture distance, coarse materials",
+            "How far away coarse materials keep their texture detail.",
+            Group::DetailDistances,
+        ),
         0x534,
         SCALES,
+        Some("1"),
     ),
     float(
-        "texture_distance_buildings",
-        "Texture distance, buildings",
+        named(
+            "texture_distance_buildings",
+            "Texture distance, buildings",
+            "How far away buildings keep their texture detail.",
+            Group::DetailDistances,
+        ),
         0x538,
         SCALES,
+        Some("1"),
     ),
     float(
-        "texture_distance_objects",
-        "Texture distance, objects",
+        named(
+            "texture_distance_objects",
+            "Texture distance, objects",
+            "How far away objects keep their texture detail.",
+            Group::DetailDistances,
+        ),
         0x53C,
         SCALES,
+        Some("1"),
     ),
     float(
-        "texture_distance_detailed",
-        "Texture distance, detailed models",
+        named(
+            "texture_distance_detailed",
+            "Texture distance, detailed models",
+            "How far away detailed models keep their texture detail.",
+            Group::DetailDistances,
+        ),
         0x540,
         SCALES,
+        Some("1"),
     ),
     float(
-        "texture_distance_lone",
-        "Texture distance, detailed models alone",
+        named(
+            "texture_distance_lone",
+            "Texture distance, lone detailed models",
+            "How far away detailed models with no coarser model keep their texture detail.",
+            Group::DetailDistances,
+        ),
         0x544,
         SCALES,
+        Some("1"),
     ),
     float(
-        "texture_distance_distant",
-        "Texture distance, distant models",
+        named(
+            "texture_distance_distant",
+            "Texture distance, distant models",
+            "How far away the coarser models of distant scenery keep their texture detail.",
+            Group::DetailDistances,
+        ),
         0x548,
         &[
             Choice::float("0.5", 0.5),
@@ -376,10 +731,15 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("4", 4.0),
             Choice::float("8", 8.0),
         ],
+        Some("2"),
     ),
     float(
-        "texture_distance_far1",
-        "Texture distance, far models 1",
+        named(
+            "texture_distance_far1",
+            "Texture distance, far scenery 1",
+            "How far away the nearest far scenery keeps its texture detail.",
+            Group::DetailDistances,
+        ),
         0x54C,
         &[
             Choice::float("1", 1.0),
@@ -390,10 +750,15 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("8", 8.0),
             Choice::float("16", 16.0),
         ],
+        Some("4"),
     ),
     float(
-        "texture_distance_far2",
-        "Texture distance, far models 2",
+        named(
+            "texture_distance_far2",
+            "Texture distance, far scenery 2",
+            "How far away the second level of far scenery keeps its texture detail.",
+            Group::DetailDistances,
+        ),
         0x550,
         &[
             Choice::float("2", 2.0),
@@ -404,10 +769,15 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("16", 16.0),
             Choice::float("32", 32.0),
         ],
+        Some("8"),
     ),
     float(
-        "texture_distance_far3",
-        "Texture distance, far models 3",
+        named(
+            "texture_distance_far3",
+            "Texture distance, far scenery 3",
+            "How far away the third level of far scenery keeps its texture detail.",
+            Group::DetailDistances,
+        ),
         0x554,
         &[
             Choice::float("4", 4.0),
@@ -418,10 +788,15 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("32", 32.0),
             Choice::float("64", 64.0),
         ],
+        Some("16"),
     ),
     float(
-        "texture_distance_far4",
-        "Texture distance, far models 4",
+        named(
+            "texture_distance_far4",
+            "Texture distance, far scenery 4",
+            "How far away the farthest scenery keeps its texture detail.",
+            Group::DetailDistances,
+        ),
         0x558,
         &[
             Choice::float("8", 8.0),
@@ -432,10 +807,15 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("64", 64.0),
             Choice::float("128", 128.0),
         ],
+        Some("32"),
     ),
     float(
-        "small_cull",
-        "Size under which small objects are not drawn",
+        named(
+            "small_cull",
+            "Small object cut-off",
+            "Size below which small distant objects are not drawn.",
+            Group::DetailDistances,
+        ),
         0x55C,
         &[
             Choice::float("0", 0.0),
@@ -444,12 +824,16 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("2", 2.0),
             Choice::float("4", 4.0),
         ],
+        Some("1"),
     ),
-    setting(
-        ("texture_upgrades", "Texture detail upgrades a frame"),
-        0x560,
-        Storage::Signed,
-        Takes::Now,
+    whole(
+        named(
+            "texture_upgrades",
+            "Texture upgrades a frame",
+            "Textures that may sharpen in one frame; more brings detail in sooner.",
+            Group::Textures,
+        ),
+        (0x560, Takes::Now),
         &[
             Choice::whole("1", 1),
             Choice::whole("2", 2),
@@ -458,13 +842,27 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::whole("20", 20),
             Choice::whole("40", 40),
         ],
+        Some("5"),
     ),
-    quality("texture_streaming", "Texture streaming", 0x564, Takes::Now),
-    setting(
-        ("lens_flare_shift", "Lens flares, halvings of the screen"),
-        0x568,
-        Storage::Signed,
+    quality(
+        named(
+            "texture_streaming",
+            "Texture streaming",
+            "How eagerly detailed textures are loaded as the camera moves.",
+            Group::Textures,
+        ),
+        0x564,
         Takes::Now,
+        None,
+    ),
+    whole(
+        named(
+            "lens_flare_shift",
+            "Lens flare resolution",
+            "Halvings of the screen lens flares are drawn at; more is softer.",
+            Group::Effects,
+        ),
+        (0x568, Takes::Now),
         &[
             Choice::whole("0", 0),
             Choice::whole("1", 1),
@@ -472,11 +870,26 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::whole("3", 3),
             Choice::whole("4", 4),
         ],
+        Some("2"),
     ),
-    switch("motion_blur", "Motion blur", 0x56C, Takes::Reset),
+    switch(
+        named(
+            "motion_blur",
+            "Motion blur",
+            "Blur of what moves fast across the picture.",
+            Group::Effects,
+        ),
+        0x56C,
+        Takes::Reset,
+        Some("on"),
+    ),
     float(
-        "motion_blur_limit",
-        "Longest motion blur",
+        named(
+            "motion_blur_limit",
+            "Motion blur limit",
+            "Longest streak motion blur draws.",
+            Group::Effects,
+        ),
         0x570,
         &[
             Choice::float("4", 4.0),
@@ -486,10 +899,15 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("24", 24.0),
             Choice::float("32", 32.0),
         ],
+        Some("16"),
     ),
     float(
-        "motion_blur_scale",
-        "Motion blur strength",
+        named(
+            "motion_blur_scale",
+            "Motion blur strength",
+            "Strength of motion blur; 1 is the game's own.",
+            Group::Effects,
+        ),
         0x574,
         &[
             Choice::float("0.25", 0.25),
@@ -499,20 +917,49 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("1.5", 1.5),
             Choice::float("2", 2.0),
         ],
+        Some("1"),
     ),
-    quality("people_textures", "Textures of people", 0x57C, Takes::Now),
     quality(
-        "prop_textures",
-        "Textures of people's props",
+        named(
+            "people_textures",
+            "People's textures",
+            "Highest texture quality of people.",
+            Group::People,
+        ),
+        0x57C,
+        Takes::Now,
+        None,
+    ),
+    quality(
+        named(
+            "prop_textures",
+            "Props' textures",
+            "Highest texture quality of the hats, glasses and other props people wear.",
+            Group::People,
+        ),
         0x580,
         Takes::Now,
+        None,
     ),
-    quality("parallax", "Parallax occlusion", 0x584, Takes::Now),
-    setting(
-        ("render_scale", "The game's render scale of the output"),
-        0x594,
-        Storage::Signed,
-        Takes::Reset,
+    quality(
+        named(
+            "parallax",
+            "Surface depth",
+            "Depth of bumpy surfaces such as brick and cobbles.",
+            Group::Effects,
+        ),
+        0x584,
+        Takes::Now,
+        None,
+    ),
+    whole(
+        named(
+            "render_scale",
+            "Render scale",
+            "Part of the output size the game draws its scene at before scaling it up.",
+            Group::Other,
+        ),
+        (0x594, Takes::Reset),
         &[
             Choice::whole("1/1", 0),
             Choice::whole("1/2", 1),
@@ -526,60 +973,141 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::whole("14/15", 9),
             Choice::whole("29/30", 10),
         ],
+        None,
     ),
     quality(
-        "see_through_shadows",
-        "Shadows of see-through surfaces",
+        named(
+            "see_through_shadows",
+            "Shadows of see-through surfaces",
+            "Shadows cast through glass, fences, leaves and other surfaces with gaps.",
+            Group::Shadows,
+        ),
         0x59C,
         Takes::Now,
+        None,
     ),
     switch(
-        "tinted_shadows",
-        "Tinted shadows of see-through surfaces",
+        named(
+            "tinted_shadows",
+            "Tinted shadows",
+            "Coloured shadows behind tinted glass and other see-through surfaces.",
+            Group::Shadows,
+        ),
         0x5A0,
         Takes::Now,
+        Some("on"),
     ),
-    quality("grass_shadows", "Grass shadows", 0x5A4, Takes::Now),
-    switch("long_shadows", "Long shadows", 0x5A8, Takes::Now),
-    switch("particle_shadows", "Particle shadows", 0x5A9, Takes::Now),
-    quality("soft_shadows", "Soft shadows", 0x5AC, Takes::Reset),
-    setting(
-        (
-            "screen_samples",
-            "Screen-space reflection and occlusion samples",
+    quality(
+        named(
+            "grass_shadows",
+            "Grass shadows",
+            "Shadows grass casts on the ground and on itself.",
+            Group::Shadows,
         ),
-        0x5B8,
-        Storage::Signed,
+        0x5A4,
         Takes::Now,
+        None,
+    ),
+    switch(
+        named(
+            "long_shadows",
+            "Long shadows",
+            "Shadows that stretch further when the sun is low.",
+            Group::Shadows,
+        ),
+        0x5A8,
+        Takes::Now,
+        Some("off"),
+    ),
+    switch(
+        named(
+            "particle_shadows",
+            "Particle shadows",
+            "Shadows of smoke, dust and other particles.",
+            Group::Shadows,
+        ),
+        0x5A9,
+        Takes::Now,
+        Some("on"),
+    ),
+    quality(
+        named(
+            "soft_shadows",
+            "Soft shadows",
+            "How softly shadow edges fade away from what casts them.",
+            Group::Shadows,
+        ),
+        0x5AC,
+        Takes::Reset,
+        None,
+    ),
+    whole(
+        named(
+            "screen_samples",
+            "Screen-space samples",
+            "Rays a pixel for the reflections and shading worked out from the picture.",
+            Group::Reflections,
+        ),
+        (0x5B8, Takes::Now),
         &[
             Choice::whole("1", 1),
             Choice::whole("2", 2),
             Choice::whole("4", 4),
             Choice::whole("8", 8),
         ],
+        Some("2"),
     ),
     switch(
-        "transfer_queues",
-        "Work on the transfer queues",
+        named(
+            "transfer_queues",
+            "Transfer queues",
+            "Lets the game move data on the card's copy queues.",
+            Group::Other,
+        ),
         0x5C4,
         Takes::Now,
-    ),
-    quality("trees", "Trees", 0x5C8, Takes::Now),
-    switch(
-        "tree_tessellation",
-        "Tessellation of trees",
-        0x5CC,
-        Takes::Now,
+        Some("on"),
     ),
     quality(
-        "stand_ins",
-        "Flat stand-ins of distant objects",
+        named(
+            "trees",
+            "Trees",
+            "Quality of trees and bushes.",
+            Group::DetailDistances,
+        ),
+        0x5C8,
+        Takes::Now,
+        None,
+    ),
+    switch(
+        named(
+            "tree_tessellation",
+            "Tree tessellation",
+            "Finer shapes of trees near the camera.",
+            Group::DetailDistances,
+        ),
+        0x5CC,
+        Takes::Now,
+        Some("off"),
+    ),
+    quality(
+        named(
+            "stand_ins",
+            "Distant stand-ins",
+            "Quality of the flat stand-ins drawn for far objects.",
+            Group::DetailDistances,
+        ),
         0x5D0,
         Takes::Now,
+        None,
     ),
     float(
-        "vehicle_bias",
-        "Vehicle detail bias",
+        named(
+            "vehicle_bias",
+            "Vehicle detail bias",
+            "Below 0 vehicles keep detailed models further away, above 0 they lose them sooner.",
+            Group::DetailDistances,
+        ),
         0x5D4,
         &[
             Choice::float("-1", -1.0),
@@ -588,18 +1116,27 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("0.5", 0.5),
             Choice::float("1", 1.0),
         ],
+        Some("0"),
     ),
     quality(
-        "vehicle_textures",
-        "Textures of vehicles",
+        named(
+            "vehicle_textures",
+            "Vehicle textures",
+            "Highest texture quality of vehicles.",
+            Group::Textures,
+        ),
         0x5D8,
         Takes::Now,
+        None,
     ),
-    setting(
-        ("detailed_vehicles", "Vehicles in full detail at once"),
-        0x5DC,
-        Storage::Signed,
-        Takes::Now,
+    whole(
+        named(
+            "detailed_vehicles",
+            "Detailed vehicles",
+            "Vehicles shown in full detail at once.",
+            Group::DetailDistances,
+        ),
+        (0x5DC, Takes::Now),
         &[
             Choice::whole("0", 0),
             Choice::whole("1", 1),
@@ -609,79 +1146,179 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::whole("6", 6),
             Choice::whole("8", 8),
         ],
+        Some("2"),
     ),
     quality(
-        "volumetric_lighting",
-        "Lighting of fog and light shafts",
+        named(
+            "volumetric_lighting",
+            "Lighting of fog",
+            "How finely lights colour fog and haze.",
+            Group::Lighting,
+        ),
         0x5E0,
         Takes::Reset,
+        None,
     ),
     switch(
-        "volumetric_full",
-        "Fog marched at full resolution",
+        named(
+            "volumetric_full",
+            "Fog at full resolution",
+            "Fog and light shafts worked out at full resolution instead of a capped one.",
+            Group::Lighting,
+        ),
         0x5E8,
         Takes::Reset,
+        Some("off"),
     ),
-    quality("water_lighting", "Lighting of water", 0x5EC, Takes::Reset),
-    setting(
-        ("water_reflection_width", "Width of the water's reflection"),
-        0x5F0,
-        Storage::Signed,
-        Takes::Now,
+    quality(
+        named(
+            "water_lighting",
+            "Lighting of water",
+            "How finely light falls on and under water.",
+            Group::Water,
+        ),
+        0x5EC,
+        Takes::Reset,
+        None,
+    ),
+    whole(
+        named(
+            "water_reflection_width",
+            "Water reflection width",
+            "Width of the picture water reflects.",
+            Group::Water,
+        ),
+        (0x5F0, Takes::Now),
         &[
             Choice::whole("256", 256),
             Choice::whole("512", 512),
             Choice::whole("1024", 1024),
             Choice::whole("2048", 2048),
         ],
+        Some("512"),
     ),
-    setting(
-        (
+    whole(
+        named(
             "water_reflection_height",
-            "Height of the water's reflection",
+            "Water reflection height",
+            "Height of the picture water reflects.",
+            Group::Water,
         ),
-        0x5F4,
-        Storage::Signed,
-        Takes::Now,
+        (0x5F4, Takes::Now),
         &[
             Choice::whole("128", 128),
             Choice::whole("256", 256),
             Choice::whole("512", 512),
             Choice::whole("1024", 1024),
         ],
+        Some("256"),
     ),
     switch(
-        "water_screen_reflection",
-        "Screen-space reflections on water",
+        named(
+            "water_screen_reflection",
+            "Screen-space water reflections",
+            "Sharper reflections in water of what the picture shows.",
+            Group::Water,
+        ),
         0x5F8,
         Takes::Now,
+        Some("on"),
     ),
-    quality("water_simulation", "Water simulation", 0x604, Takes::Reset),
-    quality("water_waves", "Water surface waves", 0x608, Takes::Now),
     quality(
-        "water_tessellation",
-        "Tessellation of water",
+        named(
+            "water_simulation",
+            "Water simulation",
+            "Detail of the waves and wakes the water works out.",
+            Group::Water,
+        ),
+        0x604,
+        Takes::Reset,
+        None,
+    ),
+    quality(
+        named(
+            "water_waves",
+            "Surface waves",
+            "Detail of the small waves on the water's surface.",
+            Group::Water,
+        ),
+        0x608,
+        Takes::Now,
+        None,
+    ),
+    quality(
+        named(
+            "water_tessellation",
+            "Water tessellation",
+            "How finely the water's surface near the camera is shaped.",
+            Group::Water,
+        ),
         0x60C,
         Takes::Now,
+        None,
     ),
-    quality("weapon_textures", "Textures of weapons", 0x610, Takes::Now),
+    quality(
+        named(
+            "weapon_textures",
+            "Weapon textures",
+            "Highest texture quality of weapons.",
+            Group::Textures,
+        ),
+        0x610,
+        Takes::Now,
+        None,
+    ),
     float(
-        "height_shadows",
-        "Shadows from the world's height map",
+        named(
+            "height_shadows",
+            "Height-map shadows",
+            "Shadows hills and buildings cast far away, from the world's height map.",
+            Group::Shadows,
+        ),
         0x614,
         LEVELS,
+        Some("0"),
     ),
     switch(
-        "map_multisampling",
-        "Multisampling of the map",
+        named(
+            "map_multisampling",
+            "Map smoothing",
+            "Smoothed edges on the map.",
+            Group::Other,
+        ),
         0x618,
         Takes::Now,
+        Some("off"),
     ),
-    switch("variable_rate", "Variable-rate shading", 0x619, Takes::Now),
-    quality("time_of_day", "Time-of-day effects", 0x61C, Takes::Now),
+    switch(
+        named(
+            "variable_rate",
+            "Variable-rate shading",
+            "Shades parts of the picture at lower rates where detail goes unseen.",
+            Group::Effects,
+        ),
+        0x619,
+        Takes::Now,
+        Some("off"),
+    ),
+    quality(
+        named(
+            "time_of_day",
+            "Time of day",
+            "Quality of the sky, the sun and the light that changes through the day.",
+            Group::Lighting,
+        ),
+        0x61C,
+        Takes::Now,
+        None,
+    ),
     float(
-        "level_bias",
-        "Texture level bias, below 0 sharper",
+        named(
+            "level_bias",
+            "Texture level bias",
+            "Below 0 textures look sharper, above 0 softer.",
+            Group::Textures,
+        ),
         0x620,
         &[
             Choice::float("-2", -2.0),
@@ -691,17 +1328,90 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::float("0.5", 0.5),
             Choice::float("1", 1.0),
         ],
+        Some("0"),
     ),
 ];
 
+/// The settings Ravana offers: the known build's, whose keys, choices and
+/// Series X values every build Ravana knows shares.
+pub fn offered() -> &'static [GameSetting] {
+    GAME_SETTINGS_1_0_2_1
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{GAME_SETTINGS_1_0_2_1, Storage};
+    use super::{GAME_SETTINGS_1_0_2_1, GameSetting, Group, Storage};
     use crate::hooks::BLOCK_SIZE;
 
+    /// The values of `setting` as the README lists them: a run of five or
+    /// more whole numbers one apart as its ends, else each.
+    fn values(setting: &GameSetting) -> String {
+        let numbers: Option<Vec<i64>> = setting
+            .choices
+            .iter()
+            .map(|choice| choice.text.parse().ok())
+            .collect();
+        if let Some(numbers) = numbers
+            && numbers.len() >= 5
+            && numbers.windows(2).all(|pair| pair[1] == pair[0] + 1)
+            && let (Some(first), Some(last)) = (setting.choices.first(), setting.choices.last())
+        {
+            return format!("`{}` to `{}`", first.text, last.text);
+        }
+        let each: Vec<String> = setting
+            .choices
+            .iter()
+            .map(|choice| format!("`{}`", choice.text))
+            .collect();
+        each.join(", ")
+    }
+
+    /// The README's tables of the game's settings, one a group in the
+    /// order of the groups, each setting in the block's order.
+    fn readme_tables() -> String {
+        use std::fmt::Write as _;
+        let tables: Vec<String> = Group::ALL
+            .iter()
+            .map(|&group| {
+                let mut table = format!(
+                    "**{}**\n\n| Key | What it changes on screen | Values | Series X |\n|---|---|---|---|\n",
+                    group.name()
+                );
+                for setting in GAME_SETTINGS_1_0_2_1.iter().filter(|s| s.group == group) {
+                    let series_x = setting
+                        .series_x
+                        .map_or_else(|| String::from("not known yet"), |text| format!("`{text}`"));
+                    let _ = writeln!(
+                        table,
+                        "| `{}` | {} | {} | {series_x} |",
+                        setting.key,
+                        setting.about.trim_end_matches('.'),
+                        values(setting)
+                    );
+                }
+                table
+            })
+            .collect();
+        tables.join("\n")
+    }
+
+    /// The README lists every one of the game's settings exactly as the
+    /// table here has them: key, what it changes, values and the Series X
+    /// value, grouped.
+    #[test]
+    fn readme_lists_every_game_setting() {
+        let block = readme_tables();
+        let readme = include_str!("../../../../README.md").replace("\r\n", "\n");
+        assert!(
+            readme.contains(&block),
+            "README.md should list the game's settings as the table has them:\n{block}"
+        );
+    }
+
     /// Every setting lies inside the block, apart from every other, with a
-    /// key of its own in lower case, at least two choices of its own
-    /// texts, and a switch's choices 0 and 1.
+    /// key of its own in lower case, a label and a line on what it changes,
+    /// at least two choices of its own texts, a switch's choices 0 and 1,
+    /// and a Series X value among its choices where that is known.
     #[test]
     fn every_setting_is_well_formed() {
         let table = GAME_SETTINGS_1_0_2_1;
@@ -713,7 +1423,12 @@ mod tests {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             );
+            assert!(!setting.label.is_empty() && setting.about.ends_with('.'));
             assert!(setting.choices.len() >= 2, "{}", setting.key);
+            if let Some(text) = setting.series_x {
+                let choice = setting.default_choice();
+                assert_eq!(choice.map(|c| c.text), Some(text), "{}", setting.key);
+            }
             for later in &table[index + 1..] {
                 assert_ne!(setting.key, later.key);
                 let apart = setting.at + setting.storage.width() <= later.at
@@ -734,6 +1449,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every group holds a setting, and the Series X values the game's own
+    /// settings file gives are the 42 known.
+    #[test]
+    fn groups_and_series_x_values_are_filled() {
+        for group in Group::ALL {
+            assert!(
+                GAME_SETTINGS_1_0_2_1.iter().any(|s| s.group == group),
+                "{}",
+                group.name()
+            );
+        }
+        let known = GAME_SETTINGS_1_0_2_1
+            .iter()
+            .filter(|s| s.series_x.is_some())
+            .count();
+        assert_eq!((GAME_SETTINGS_1_0_2_1.len(), known), (76, 42));
     }
 
     /// A choice is found by its text in any case or by its number, and
@@ -761,5 +1494,6 @@ mod tests {
         let blur = find("motion_blur");
         assert_eq!(blur.text(0x0101), "on");
         assert_eq!(distance.text(3.0_f32.to_bits()), "3");
+        assert_eq!(find("gamma").default_choice().map(|c| c.bits), Some(15));
     }
 }

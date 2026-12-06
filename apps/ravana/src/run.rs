@@ -196,11 +196,24 @@ const FILL_LIGHT: [(&str, &str); 2] = [
     ("RAVANA_AMBIENT_SPECULAR", "1"),
 ];
 
+/// `RAVANA_GAME_SETTINGS` for the game's own settings the `[game]` table
+/// of the file `config` was read from holds, `key=value` pairs apart by
+/// commas in the order of their keys; none when it holds none or there is
+/// no file.
+pub(crate) fn game_settings(config: &Config) -> Option<String> {
+    let settings = ravana_core::config::game_settings(config.source.as_deref()?).ok()?;
+    let pairs: Vec<String> = settings
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    (!pairs.is_empty()).then(|| pairs.join(","))
+}
+
 /// The variables the game's process takes for `config`'s settings: the
 /// `[graphics]` settings, variable refresh, a window when one is asked for,
-/// the frame rate when it is not the game's own, the book of created
-/// pipelines the runtime keeps for `ravana warm`, and the fill light's
-/// haze and reflections.
+/// the frame rate when it is not the game's own, the game's own settings
+/// `[game]` holds, the book of created pipelines the runtime keeps for
+/// `ravana warm`, and the fill light's haze and reflections.
 pub(crate) fn settings_environment(config: &Config) -> Vec<(&'static str, String)> {
     let window = (config.display == DisplayMode::Windowed).then(|| String::from("1"));
     let rate = config.frame_rate.interval_ms().map(str::to_owned);
@@ -211,6 +224,7 @@ pub(crate) fn settings_environment(config: &Config) -> Vec<(&'static str, String
         .chain([("RAVANA_VRR", config.vrr.key().to_owned())])
         .chain(window.map(|value| ("RAVANA_WINDOWED", value)))
         .chain(rate.map(|value| ("RAVANA_FRAME_INTERVAL_MS", value)))
+        .chain(game_settings(config).map(|value| ("RAVANA_GAME_SETTINGS", value)))
         .chain([("RAVANA_PIPELINE_BOOK", String::from("1"))])
         .chain(
             FILL_LIGHT
@@ -535,7 +549,9 @@ pub(crate) mod tests {
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Tone, bottom, visible_width};
     use ravana_core::sheet::Sheet;
 
-    use super::{IMAGE_FORMAT, Start, image_folder, settings_environment, sound, unset};
+    use super::{
+        IMAGE_FORMAT, Start, game_settings, image_folder, settings_environment, sound, unset,
+    };
     use crate::guard::WIDEST;
 
     /// The sheet `ravana run --plain` prints before the game's lines on the
@@ -566,6 +582,63 @@ pub(crate) mod tests {
             controls: String::from("defaults"),
             game: String::from(r"D:\Games\MyDump · the folder ravana.exe is in"),
             log: String::from(r"%LOCALAPPDATA%\Ravana\logs\game-1796057086.log"),
+        }
+    }
+
+    /// Every one of the game's own settings Ravana offers has a group, a
+    /// line on what it changes and, where its Series X value is known, that
+    /// value among its choices; every choice of every setting written into
+    /// `[game]` by the settings writer reads back as the same choice and
+    /// reaches the game in `RAVANA_GAME_SETTINGS`, which a variable already
+    /// set in Ravana's own environment wins over; a file without them gives
+    /// none.
+    #[test]
+    fn game_settings_round_trip_through_the_file() {
+        use ravana_core::settings::{Change, quoted, save};
+        use ravana_title::hooks::{Group, offered};
+        let offered = offered();
+        for setting in offered {
+            assert!(Group::ALL.contains(&setting.group));
+            assert!(!setting.about.is_empty(), "{}", setting.key);
+            if let Some(text) = setting.series_x {
+                assert!(setting.choice(text).is_some(), "{}", setting.key);
+            }
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ravana.toml");
+        let load = || {
+            ravana_core::Config::load(&ravana_core::ConfigOverrides {
+                config_file: Some(file.clone()),
+                home: Some(folder.path().to_path_buf()),
+                ..ravana_core::ConfigOverrides::default()
+            })
+            .unwrap()
+        };
+        std::fs::write(&file, "[game]\nconsole = \"series-x\"\n").unwrap();
+        assert_eq!(game_settings(&load()), None);
+        let most = offered.iter().map(|s| s.choices.len()).max().unwrap();
+        for round in 0..most {
+            let pick = |setting: &ravana_title::hooks::GameSetting| {
+                setting.choices[round % setting.choices.len()]
+            };
+            let changes: Vec<Change> = offered
+                .iter()
+                .map(|setting| Change::set("game", setting.key, quoted(pick(setting).text)))
+                .collect();
+            save(&file, &changes, None).unwrap();
+            let read = ravana_core::config::game_settings(&file).unwrap();
+            for setting in offered {
+                let back = read.get(setting.key).and_then(|text| setting.choice(text));
+                assert_eq!(back, Some(pick(setting)), "{}", setting.key);
+            }
+            let given = settings_environment(&load());
+            let (_, pairs) = given
+                .iter()
+                .find(|(variable, _)| *variable == "RAVANA_GAME_SETTINGS")
+                .unwrap();
+            assert_eq!(pairs.split(',').count(), offered.len());
+            let kept = unset(given.clone(), |variable| variable == "RAVANA_GAME_SETTINGS");
+            assert_eq!(kept.len(), given.len() - 1);
         }
     }
 

@@ -5,7 +5,7 @@
 use ravana_title::hooks::{BLOCK_SIZE, GameSetting};
 use ravana_title::identity::KNOWN_BUILDS;
 
-use super::{chosen, put};
+use super::{chosen, held, put};
 
 /// The settings the known build offers.
 fn offered() -> &'static [GameSetting] {
@@ -77,5 +77,26 @@ fn chosen_settings_are_written_in_their_width() {
         {
             assert_eq!(now, was, "byte {index:#x}");
         }
+    }
+}
+
+/// Every offered setting is told as the block holds it, by its choice's
+/// text, so the first block's line gives the game's own value of each, the
+/// Series X value beside it where that is known and differs.
+#[test]
+fn the_game_own_settings_are_told_as_held() {
+    let offered = offered();
+    let mut block = vec![0_u8; BLOCK_SIZE];
+    let water = offered.iter().find(|s| s.key == "water").unwrap();
+    block[water.at..water.at + 4].copy_from_slice(&2_i32.to_le_bytes());
+    let told = held(&block, offered);
+    assert_eq!(told.len(), offered.len());
+    for pair in [
+        "water=high",
+        "gamma=0 (Series X 15)",
+        "motion_blur=off (Series X on)",
+        "level_bias=0",
+    ] {
+        assert!(told.iter().any(|told| told == pair), "{pair}");
     }
 }
