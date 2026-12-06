@@ -6,6 +6,7 @@
 use crate::identity;
 
 mod combined;
+mod constants;
 mod game_settings;
 mod heap;
 mod levels;
@@ -15,6 +16,7 @@ mod settings;
 mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
+pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
 pub use game_settings::{
     Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
 };
@@ -164,6 +166,8 @@ pub struct Hooks {
     pub render_phases: RenderPhases,
     /// The streaming pager's statements that memory is given back.
     pub pager_releases: PagerReleases,
+    /// Where the uploads of constant buffers pass their alignment.
+    pub constant_uploads: ConstantUploads,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -262,6 +266,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     mip_levels: levels::MIP_LEVELS_1_0_2_1,
     render_phases: phases::RENDER_PHASES_1_0_2_1,
     pager_releases: releases::PAGER_RELEASES_1_0_2_1,
+    constant_uploads: constants::CONSTANT_UPLOADS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -476,6 +481,29 @@ mod tests {
         assert_eq!(
             live.verify(base, |address, _| address != base + last),
             Some(last)
+        );
+    }
+
+    /// The constant uploads' alignments lie in the code, one apart from
+    /// another by more than an instruction, the patched instruction as long
+    /// as the old, and the check names the first that differs.
+    #[test]
+    fn the_constant_uploads_lie_in_the_code() {
+        let uploads = HOOKS_1_0_2_1.constant_uploads;
+        assert_eq!(uploads.sites.len(), 6);
+        for (index, &site) in uploads.sites.iter().enumerate() {
+            assert!(site < CODE_END);
+            for &other in &uploads.sites[index + 1..] {
+                assert!(site.abs_diff(other) >= super::ALIGN_16.len());
+            }
+        }
+        assert_eq!(super::ALIGN_16.len(), super::ALIGN_256.len());
+        let base = 0x1_4000_0000;
+        assert_eq!(uploads.verify(base, &super::ALIGN_16, |_, _| true), None);
+        let third = uploads.sites[2];
+        assert_eq!(
+            uploads.verify(base, &super::ALIGN_16, |address, _| address != base + third),
+            Some(third)
         );
     }
 
