@@ -17,18 +17,23 @@ game's own code on your PC.
 <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-A42E2B?style=flat-square">
 
 <sub><b>WORKS TODAY</b></sub><br>
+<img alt="The story loads and plays" src="https://img.shields.io/badge/the%20story-loads%20and%20plays-2EA043?style=flat-square">
+<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
 <img alt="Keyboard and mouse in menus" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus-2EA043?style=flat-square">
+<img alt="In-game counter and panels on F1, F2 and F3" src="https://img.shields.io/badge/in--game%20panels-F1%20%C2%B7%20F2%20%C2%B7%20F3-2EA043?style=flat-square">
+<img alt="A launch screen with Ravana's settings and the game's own" src="https://img.shields.io/badge/launch%20screen-Ravana%27s%20%2B%20the%20game%27s%20settings-2EA043?style=flat-square">
 <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-2EA043?style=flat-square">
 <img alt="G-SYNC, FreeSync and VRR" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
 <img alt="Hybrid processors, performance and efficiency cores" src="https://img.shields.io/badge/hybrid%20CPUs-P%20%2B%20E%20cores-2EA043?style=flat-square">
 
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
+<img alt="Hardware ray tracing, in progress" src="https://img.shields.io/badge/hardware%20ray%20tracing-in%20progress-D29922?style=flat-square">
+<img alt="The in-game menu on F4, in progress" src="https://img.shields.io/badge/in--game%20menu%20%28F4%29-in%20progress-D29922?style=flat-square">
 <img alt="Key prompts that show your keys, in progress" src="https://img.shields.io/badge/key%20prompts-in%20progress-D29922?style=flat-square">
-<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA, in progress" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-D29922?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="DLSS Frame Generation 2x to 6x or dynamic, 3x and up on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97%20%C2%B7%20dynamic-6E7681?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="DLSS Frame Generation 2x to 6x, 3x and up on RTX 50, being checked in play" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-D29922?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="AMD FSR upscaling and frame generation, planned" src="https://img.shields.io/badge/AMD%20FSR-planned-6E7681?style=flat-square&logo=amd&logoColor=white">
 
@@ -1577,7 +1582,8 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Controllers, and the keyboard and mouse in menus and the first screens, every key changeable in `ravana.toml`
 - [x] Full screen on the NVIDIA card at the display's own resolution, with frames straight to the display
 - [x] Saves, kept safe in Ravana's data folder
-- [ ] **The story** ← loading into it is what is being fixed now
+- [x] The story, loaded and drawn on the graphics card, upscaled by DLSS
+- [ ] **The story's picture and speed** ← faces, dark interiors, the last flickering blocks and the frame rate are what is being fixed now
 
 <details>
 <summary><b>In detail</b></summary>
@@ -1599,7 +1605,7 @@ the extra lines go to the log file and the panel stays as it is.
   - [x] Every translated program passes Microsoft's validator, except 71 mesh programs whose output is larger than the validator's 32 KiB limit for mesh programs
   - [ ] The last 12 programs (in progress)
 
-**Graphics** ← it draws the game's menus and the intro video, and the story's load is next
+**Graphics** ← it draws the story; its picture and frame rate are being fixed
 - [x] Device, queues, fences and command lists
 - [x] The game's memory copied for the card, refreshed with only what the game wrote since
 - [x] Descriptor heaps on the card, with render-target, depth and buffer views
@@ -1607,7 +1613,9 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Pipelines built by background workers, and ahead of play by `ravana warm` from the book of those the game made
 - [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
 - [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
-- [ ] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline: built, checked on the card, not yet seen in play
+- [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline
+- [ ] DLSS Frame Generation, two to six frames shown for each drawn: built, being checked in play
+- [ ] Hardware ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card and its traced light run as ray queries (in progress)
 - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
 
 </details>
@@ -1624,16 +1632,15 @@ the extra lines go to the log file and the panel stays as it is.
   - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get`, `ravana census`, `ravana shaders` and the error screens
   - [x] The warm-up panel, and the run's log view: nothing above the panel, <kbd>L</kbd> switches to every line above a compact panel and back, and a line that repeats shows once with its count
   - [ ] The help (in progress)
-- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the optional downloads, your saves and your logs
+- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the game's own with the console's values, the optional downloads, your saves and your logs
+- [x] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>)
 
 **What comes after**
 - [ ] The start screen in full
-- [ ] The story loaded and drawn
 - [ ] The story at a steady 30 fps on the reference laptop
 - [ ] One-to-one mouse aim, and every key and prompt checked in play
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
-- [ ] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>): built, being checked in play
 - [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, the game's own (taking hold while you play with `RAVANA_LIVE_SETTINGS=1`), Stats and About; checking in play next
 
 ## Measured on the reference laptop
