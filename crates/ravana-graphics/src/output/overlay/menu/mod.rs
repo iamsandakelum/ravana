@@ -81,6 +81,9 @@ pub enum Applies {
     NotYet,
     /// A fact to read, not a setting.
     Fact,
+    /// The title of the rows under it, as a group's in a long page: never
+    /// chosen, the arrows passing over it.
+    Heading,
 }
 
 impl Applies {
@@ -88,6 +91,12 @@ impl Applies {
     #[must_use]
     pub const fn steps(&self) -> bool {
         matches!(self, Self::Now | Self::Reset | Self::NextStart)
+    }
+
+    /// Whether a row of it is a heading.
+    #[must_use]
+    pub const fn heading(&self) -> bool {
+        matches!(self, Self::Heading)
     }
 }
 

@@ -2,7 +2,8 @@
 //! the launch screen offers them, on pages of the display, the graphics,
 //! the light and performance, and on a page of their own the game's own
 //! settings from hooks' table, handed to the launcher's model as rows,
-//! grouped as the table groups them, the console's value marked. Each is
+//! under a heading for each of the table's groups in its order, the
+//! console's value marked. Each is
 //! read from the settings file the game was started with and each change
 //! written back to it at once, taking hold at the next start; a setting
 //! this build cannot honour yet shows as the file holds it and does not
@@ -29,6 +30,9 @@ const GAME_KEY: &str = "game.";
 
 /// The quiet word before a value that is the console's.
 const CONSOLE_MARK: &str = "console";
+
+/// What a heading of the game's own settings' names starts with.
+const GROUP_KEY: &str = "group.";
 
 /// The pages Ravana's own settings are listed on, each with its settings in
 /// order.
@@ -196,8 +200,9 @@ impl Read {
         }
     }
 
-    /// The row of the game's own setting `handed`: its group at the foot,
-    /// the console's value marked, taking hold at the next start.
+    /// The row of the game's own setting `handed`: what its value comes
+    /// to at the foot, the console's value marked, taking hold at the next
+    /// start.
     fn game_row(&self, handed: &Handed) -> Row {
         let set = self.game_values.get(handed.key).map(String::as_str);
         let shown = handed.shown(set);
@@ -206,11 +211,7 @@ impl Read {
             key: format!("{GAME_KEY}{}", handed.key),
             label: titled(handed.label),
             value: titled(&shown.value),
-            note: [handed.group.to_owned(), shown.note_text()]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · "),
+            note: shown.note_text(),
             mark: if console {
                 CONSOLE_MARK.to_owned()
             } else {
@@ -219,6 +220,28 @@ impl Read {
             about: handed.about.to_owned(),
             applies: Applies::NextStart,
         }
+    }
+
+    /// The game's own settings' rows, each group's under its heading.
+    fn game_rows(&self) -> Vec<Row> {
+        let mut rows = Vec::with_capacity(self.game.len() + Group::ALL.len());
+        let mut group = "";
+        for handed in &self.game {
+            if handed.group != group {
+                group = handed.group;
+                rows.push(Row {
+                    key: format!("{GROUP_KEY}{group}"),
+                    label: group.to_owned(),
+                    value: String::new(),
+                    note: String::new(),
+                    mark: String::new(),
+                    about: String::new(),
+                    applies: Applies::Heading,
+                });
+            }
+            rows.push(self.game_row(handed));
+        }
+        rows
     }
 
     /// Writes `changes` to the file read, `label` now reading `value`.
@@ -279,11 +302,7 @@ impl Book for Settings {
         if !read.game.is_empty() {
             pages.push(Page {
                 title: GAME_PAGE.to_owned(),
-                rows: read
-                    .game
-                    .iter()
-                    .map(|handed| read.game_row(handed))
-                    .collect(),
+                rows: read.game_rows(),
             });
         }
         pages
@@ -361,6 +380,74 @@ mod tests {
             assert!(!handed.values.is_empty(), "{}", handed.key);
             if let Some(console) = handed.console {
                 assert!(handed.values.contains(&console), "{}", handed.key);
+            }
+        }
+    }
+
+    /// Settings read with nothing chosen, against a PC nobody looked at.
+    fn read() -> super::Read {
+        use ravana_core::choices::Context;
+        use ravana_core::display::{DisplayMode, FrameRate, Vrr};
+        use ravana_core::graphics::Graphics;
+        use ravana_core::{Config, Console, Output};
+        super::Read {
+            config: Config {
+                game_dir: None,
+                game_from: None,
+                home: std::path::PathBuf::from("home"),
+                source: None,
+                console: Console::SeriesX,
+                output: Output::Auto,
+                graphics: Graphics::default(),
+                display: DisplayMode::Fullscreen,
+                frame_rate: FrameRate::Thirty,
+                vrr: Vrr::Auto,
+                warm: true,
+            },
+            context: Context {
+                display: None,
+                refresh: None,
+                card_memory: 0,
+                known: true,
+                structures: false,
+                dlss: false,
+            },
+            file: None,
+            game: game_settings(),
+            game_values: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The Game page lists each of the table's groups under a heading of
+    /// its name, in the table's order, every setting after its group's
+    /// heading; a value that is the console's is marked so.
+    #[test]
+    fn heads_each_group() {
+        use ravana_graphics::output::overlay::menu::Applies;
+        let read = read();
+        let rows = read.game_rows();
+        let headings: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.applies == Applies::Heading)
+            .map(|row| row.label.as_str())
+            .collect();
+        let groups: Vec<&str> = read.game.iter().map(|handed| handed.group).collect();
+        let mut order = groups.clone();
+        order.dedup();
+        assert_eq!(headings, order);
+        assert_eq!(rows.len(), read.game.len() + headings.len());
+        assert_eq!(rows[0].applies, Applies::Heading);
+        let mut under = "";
+        let mut handed = read.game.iter();
+        for row in &rows {
+            if row.applies == Applies::Heading {
+                under = row.label.as_str();
+            } else {
+                let setting = handed.next().unwrap();
+                assert_eq!(setting.group, under, "{}", setting.key);
+                assert_eq!(row.key, format!("game.{}", setting.key));
+                let console = setting.console.is_some();
+                assert_eq!(row.mark == "console", console, "{}", setting.key);
             }
         }
     }

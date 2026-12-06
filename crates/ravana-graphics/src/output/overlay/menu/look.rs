@@ -4,7 +4,8 @@
 //! ember and maroon, the search at the right; the pages down the left, the
 //! chosen one lit with a gold mark; the rows beside them, each a name, a
 //! value and a badge saying when a change takes hold, the chosen row lit,
-//! arrows round its value; and at the foot what the chosen row does, its
+//! arrows round its value, a long page's groups under gold headings with a
+//! rule running on from them; and at the foot what the chosen row does, its
 //! note or the line the last change left, and the keys, a pad's while a
 //! pad is in use. Its measures are given for a display at 125 per cent and
 //! follow the display's scale and the panels' size, as text there does,
@@ -492,6 +493,27 @@ impl Look {
         );
     }
 
+    /// A group's `title` in gold at the rows' size over `rect`, a thin rule
+    /// running on from it to the right, level with its capitals' middle.
+    fn heading(&self, picture: &mut Picture, title: &str, rect: Rect) {
+        let face = &self.letters.text;
+        let x = rect[0] + self.px(22);
+        let y = face.set_in(rect[1], rect[3] - rect[1]);
+        let end = brush::text(picture, &face.glyphs, title, (x, y), GOLD, rect[2]);
+        let level = y + u32::midpoint(face.caps.0, face.caps.1);
+        let from = end + self.px(16);
+        let to = rect[2].saturating_sub(self.px(14));
+        if from < to {
+            brush::fill(
+                picture,
+                [from, level, to, level + self.px(1).max(1)],
+                0.0,
+                EDGE,
+                1.0,
+            );
+        }
+    }
+
     /// The gold mark at the left of a lit `rect`.
     fn mark(&self, picture: &mut Picture, rect: Rect) {
         let inset = self.px(10);
@@ -547,6 +569,10 @@ impl Look {
         {
             let at = top + u32::try_from(shown).unwrap_or(0) * tall;
             let rect = [left, at, rows_right, at + tall - gap];
+            if let Some(row) = menu.row(*place).filter(|row| row.applies.heading()) {
+                self.heading(picture, &row.label, rect);
+                continue;
+            }
             self.row(menu, picture, layout, (index, *place), rect);
             layout.rows.push((index, rect));
         }
@@ -614,10 +640,11 @@ impl Look {
         {
             let small = &letters.small;
             let at = small.set_in(rect[1], height);
+            let under = menu.heading_of(place).unwrap_or(&page.title);
             label_end = brush::text(
                 picture,
                 &small.glyphs,
-                &page.title,
+                under,
                 (label_end + self.px(14), at),
                 DIM,
                 rect[2],
@@ -743,7 +770,7 @@ impl Look {
             Applies::NextStart => ("NEXT START", DIM, false),
             Applies::Fixed(_) => ("FIXED", EMBER, true),
             Applies::NotYet => ("NOT YET", DIM, false),
-            Applies::Fact => return None,
+            Applies::Fact | Applies::Heading => return None,
         };
         let (wide, high) = (self.px(BADGE.0), self.px(BADGE.1));
         let top = rect[1] + (rect[3] - rect[1]).saturating_sub(high) / 2;
@@ -990,5 +1017,50 @@ mod tests {
                 .all(|&(x, y)| x > left && x < right && y >= top && y < bottom),
             "only inside the row, after its name"
         );
+    }
+
+    /// A heading is drawn in gold across its row's band and is no row the
+    /// pointer can land on; the rows under it are.
+    #[test]
+    fn draws_headings() {
+        let laptop = output(2_560, 1_600);
+        let look = Look::new(laptop, 120, PanelSize::Medium).unwrap();
+        let row = |key: &str, applies: Applies| Row {
+            key: key.to_owned(),
+            label: key.to_owned(),
+            value: String::from("High"),
+            note: String::new(),
+            mark: String::new(),
+            about: String::new(),
+            applies,
+        };
+        let mut menu = Menu::default();
+        menu.set_pages(vec![(
+            Page {
+                title: String::from("Game"),
+                rows: vec![
+                    row("Shadows", Applies::Heading),
+                    row("Sun shadows", Applies::NextStart),
+                    row("Water", Applies::Heading),
+                    row("Waves", Applies::NextStart),
+                ],
+            },
+            0,
+        )]);
+        menu.fit(look.rows_fit());
+        let mut picture = Picture::default();
+        let layout = look.paint(&menu, &mut picture);
+        let places: Vec<usize> = layout.rows.iter().map(|(place, _)| *place).collect();
+        assert_eq!(places, [1, 3], "the headings are no rows");
+        let first = layout.rows[0].1;
+        let heading_band = (first[1] - (first[3] - first[1]) - 6, first[1]);
+        let width = picture.width;
+        let gold = (heading_band.0..heading_band.1).any(|y| {
+            (first[0]..first[0] + 200).any(|x| {
+                let [red, green, blue] = picture.pixels[usize::try_from(y * width + x).unwrap()];
+                red > 200 && green > 140 && blue < 120
+            })
+        });
+        assert!(gold, "the heading's gold title");
     }
 }

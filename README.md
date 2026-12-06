@@ -1411,10 +1411,11 @@ foot what the chosen row does. **Display**, **Graphics**, **Lighting** and
 **Performance** hold the settings the launch screen offers, read the same way
 for your PC; a change is saved to `ravana.toml` at once and takes hold at the
 next start; the dark areas' light says when it takes hold only with ray tracing
-off. **Game** holds the game's own settings, grouped as the launch screen's
-game settings page groups them, the console's value marked; a change is saved
-to `[game]` at once and takes hold at the next start, and those the game takes
-at once or at its next picture reset will soon take hold while you play.
+off. **Game** holds the game's own settings under a gold heading for each
+group, as the launch screen's game settings page groups them, the console's
+value marked; a change is saved to `[game]` at once and takes hold at the next
+start, and those the game takes at once or at its next picture reset will soon
+take hold while you play.
 **Stats** shows or hides the three panels and sets their size, at once and
 saved too; **About** tells Ravana's version, the console, the game's build, the
 card, the processor and the memory. The menu is sized from the display's scale,

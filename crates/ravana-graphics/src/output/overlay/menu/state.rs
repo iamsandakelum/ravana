@@ -6,7 +6,9 @@
 //! can do: change a row through its book, or close the menu. With a search
 //! typed the list holds the rows of every page whose name, page or words
 //! hold it, whatever the case: those named so first, then those of a page
-//! named so, then those whose words hold it.
+//! named so, then those whose words hold it. A heading is never chosen:
+//! the arrows, the wheel and the pages pass over it, and a search leaves
+//! headings out.
 
 use std::time::{Duration, Instant};
 
@@ -86,9 +88,45 @@ impl Menu {
     pub(in super::super) fn set_pages(&mut self, pages: Vec<(Page, usize)>) {
         self.pages = pages;
         self.page = self.page.min(self.pages.len().saturating_sub(1));
-        self.cursor = self.cursor.min(self.list().len().saturating_sub(1));
+        let last = self.list().len().saturating_sub(1);
+        self.cursor = self
+            .nearest(self.cursor.min(last), true)
+            .or_else(|| self.nearest(self.cursor.min(last), false))
+            .unwrap_or(0);
         self.keep_in_view();
         self.dirty = true;
+    }
+
+    /// Whether the row at `at` in the list can be chosen: any but a
+    /// heading.
+    fn choosable(&self, list: &[Place], at: usize) -> bool {
+        list.get(at)
+            .and_then(|&place| self.row(place))
+            .is_some_and(|row| !row.applies.heading())
+    }
+
+    /// The nearest row of the list that can be chosen from `from` on, or
+    /// back from it when not `forward`, `from` included.
+    fn nearest(&self, from: usize, forward: bool) -> Option<usize> {
+        let list = self.list();
+        if forward {
+            (from..list.len()).find(|&at| self.choosable(&list, at))
+        } else {
+            (0..=from.min(list.len().checked_sub(1)?))
+                .rev()
+                .find(|&at| self.choosable(&list, at))
+        }
+    }
+
+    /// The heading a row of a page at `place` falls under: the nearest
+    /// heading above it on its page.
+    pub(in super::super) fn heading_of(&self, (page, index): Place) -> Option<&str> {
+        let rows = &self.pages.get(page)?.0.rows;
+        rows.get(..index)?
+            .iter()
+            .rev()
+            .find(|row| row.applies.heading())
+            .map(|row| row.label.as_str())
     }
 
     /// The menu opened again: the search and the pointer forgotten.
@@ -177,6 +215,9 @@ impl Menu {
                     .iter()
                     .enumerate()
                     .filter_map(move |(index, row)| {
+                        if row.applies.heading() {
+                            return None;
+                        }
                         let rank = if holds(&row.label) {
                             0
                         } else if titled {
@@ -206,33 +247,59 @@ impl Menu {
         self.keep_in_view();
     }
 
-    /// Moves the list so the chosen row shows.
+    /// Moves the list so the chosen row shows, and the heading just above
+    /// it when it is the first row shown.
     fn keep_in_view(&mut self) {
         let fits = self.fits.max(1);
-        if self.cursor < self.top {
-            self.top = self.cursor;
+        let list = self.list();
+        let above = self.cursor.checked_sub(1).filter(|&at| {
+            list.get(at)
+                .and_then(|&place| self.row(place))
+                .is_some_and(|row| row.applies.heading())
+        });
+        let first = above.unwrap_or(self.cursor);
+        if first < self.top {
+            self.top = first;
         } else if self.cursor >= self.top + fits {
             self.top = self.cursor + 1 - fits;
         }
-        let count = self.list().len();
-        self.top = self.top.min(count.saturating_sub(fits));
+        self.top = self.top.min(list.len().saturating_sub(fits));
     }
 
-    /// Chooses the row `steps` from the chosen one, going round from one
-    /// end to the other when `round`, else stopping at the ends.
+    /// Chooses the row `steps` from the chosen one, passing over headings,
+    /// going round from one end to the other when `round`, else stopping
+    /// at the ends.
     fn move_by(&mut self, steps: isize, round: bool) {
         let count = self.list().len();
-        if count == 0 {
+        if count == 0 || steps == 0 {
             return;
         }
-        let count = isize::try_from(count).unwrap_or(isize::MAX);
-        let at = isize::try_from(self.cursor).unwrap_or(0) + steps;
-        let to = if round {
-            at.rem_euclid(count)
+        let forward = steps > 0;
+        let target = if round && steps.unsigned_abs() == 1 {
+            if forward {
+                (self.cursor + 1 < count)
+                    .then(|| self.nearest(self.cursor + 1, true))
+                    .flatten()
+                    .or_else(|| self.nearest(0, true))
+            } else {
+                self.cursor
+                    .checked_sub(1)
+                    .and_then(|before| self.nearest(before, false))
+                    .or_else(|| self.nearest(count - 1, false))
+            }
         } else {
-            at.clamp(0, count - 1)
+            let wide = isize::try_from(count).unwrap_or(isize::MAX);
+            let at = (isize::try_from(self.cursor)
+                .unwrap_or(0)
+                .saturating_add(steps))
+            .clamp(0, wide - 1);
+            let at = usize::try_from(at).unwrap_or(0);
+            self.nearest(at, forward)
+                .or_else(|| self.nearest(at, !forward))
         };
-        self.choose(usize::try_from(to).unwrap_or(0));
+        if let Some(to) = target {
+            self.choose(to);
+        }
     }
 
     /// Chooses the row at `place` in the list.
@@ -255,12 +322,14 @@ impl Menu {
         self.open_page(usize::try_from(at.rem_euclid(count)).unwrap_or(0));
     }
 
-    /// Opens the page at `page`, its first row chosen, the search left.
+    /// Opens the page at `page`, its first row that can be chosen chosen,
+    /// the search left.
     fn open_page(&mut self, page: usize) {
         self.search.clear();
         self.page = page;
-        self.cursor = 0;
         self.top = 0;
+        self.cursor = self.nearest(0, true).unwrap_or(0);
+        self.keep_in_view();
         self.dirty = true;
     }
 
@@ -351,6 +420,10 @@ impl Menu {
                 }
             }
             Press::Point(..) => {
+                let spot = spot.filter(|spot| match spot {
+                    Spot::Row(at) | Spot::Arrow(at, _) => self.choosable(&self.list(), *at),
+                    _ => true,
+                });
                 if spot != self.hover {
                     self.hover = spot;
                     self.dirty = true;
@@ -363,11 +436,12 @@ impl Menu {
     }
 
     /// Sets the search to `search`, none clearing it, the list's first row
-    /// chosen.
+    /// that can be chosen chosen.
     fn type_into(&mut self, search: Option<String>) {
         self.search = search.unwrap_or_default();
-        self.cursor = 0;
         self.top = 0;
+        self.cursor = self.nearest(0, true).unwrap_or(0);
+        self.keep_in_view();
         self.dirty = true;
     }
 
@@ -376,8 +450,8 @@ impl Menu {
     fn click(&mut self, spot: Option<Spot>, now: Instant) -> Ask {
         match spot {
             Some(Spot::Tab(page)) if page < self.pages.len() => self.open_page(page),
-            Some(Spot::Row(place)) => self.choose(place),
-            Some(Spot::Arrow(place, back)) => {
+            Some(Spot::Row(place)) if self.choosable(&self.list(), place) => self.choose(place),
+            Some(Spot::Arrow(place, back)) if self.choosable(&self.list(), place) => {
                 self.choose(place);
                 return self.step(back, now);
             }
@@ -584,6 +658,60 @@ mod tests {
         assert_eq!(menu.page(), 1);
         menu.press(Press::Click(1, 1), false, Some(Spot::Tab(7)), now);
         assert_eq!(menu.page(), 1);
+    }
+
+    /// A page with headings: the arrows, Home, End and the pages pass over
+    /// them, the list showing a heading above its first row; a click on
+    /// one chooses nothing; a search leaves them out and tells a row's
+    /// heading.
+    #[test]
+    fn passes_over_headings() {
+        let heading = |label: &str| Row {
+            applies: Applies::Heading,
+            ..row(label, label, Applies::Fact)
+        };
+        let game = Page {
+            title: String::from("Game"),
+            rows: vec![
+                heading("Shadows"),
+                row("sun", "Sun shadows", Applies::NextStart),
+                row("local", "Local shadows", Applies::NextStart),
+                heading("Water"),
+                row("water", "Water", Applies::NextStart),
+            ],
+        };
+        let mut menu = Menu::default();
+        menu.set_pages(vec![(game, 0)]);
+        menu.fit(3);
+        let now = Instant::now();
+        assert_eq!(menu.cursor(), 1, "the first row that can be chosen");
+        menu.press(Press::Down, false, None, now);
+        menu.press(Press::Down, false, None, now);
+        assert_eq!(menu.cursor(), 4, "over the heading");
+        menu.press(Press::Down, false, None, now);
+        assert_eq!(menu.cursor(), 1, "round, over the first heading");
+        menu.press(Press::Up, false, None, now);
+        assert_eq!(menu.cursor(), 4);
+        menu.press(Press::Up, false, None, now);
+        assert_eq!(menu.cursor(), 2);
+        menu.press(Press::Home, false, None, now);
+        assert_eq!(
+            (menu.cursor(), menu.top()),
+            (1, 0),
+            "its heading shows above it"
+        );
+        menu.press(Press::End, false, None, now);
+        assert_eq!(menu.cursor(), 4);
+        menu.press(Press::Click(1, 1), false, Some(Spot::Row(3)), now);
+        assert_eq!(menu.cursor(), 4, "a heading is never chosen");
+        menu.press(Press::Point(1, 1), false, Some(Spot::Row(0)), now);
+        assert_eq!(menu.hover(), None);
+        assert_eq!(menu.heading_of((0, 4)), Some("Water"));
+        assert_eq!(menu.heading_of((0, 1)), Some("Shadows"));
+        for letter in "shadows".chars() {
+            menu.press(Press::Letter(letter), false, None, now);
+        }
+        assert_eq!(menu.list(), [(0, 1), (0, 2)], "no heading among the found");
     }
 
     /// New pages keep the page and row chosen where they still are.
