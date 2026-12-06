@@ -1,10 +1,12 @@
 //! Which picture each prompt shows. While the keyboard and mouse are in
 //! use and the game holds the icon movie with keys added, an icon number
-//! the game draws is swapped for the number of the picture of the keys
-//! bound to it in the situation in effect; otherwise it is kept, and the
-//! game draws its own. Reading is lock-free and allocates nothing; a new
-//! binding table is answered with a new remap, built once by whichever
-//! game thread first sees it.
+//! the game draws is swapped for the number of a picture of keys: when the
+//! game says which of its inputs the prompt is for and prompts know it,
+//! the key of that input's action, in the action's own situation; else the
+//! key bound to the icon's button in the situation in effect. Otherwise the
+//! number is kept, and the game draws its own. Reading is lock-free and
+//! allocates nothing; a new binding table is answered with a new remap,
+//! built once by whichever game thread first sees it.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -12,8 +14,11 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use ravana_input::bindings;
 use ravana_input::context;
 use ravana_input::device::{self, Device};
+use ravana_input::hint;
+use ravana_input::icon;
+use ravana_input::layer::Layer;
 
-use crate::catalogue::{Catalogue, NUMBERS, Row};
+use crate::catalogue::{Catalogue, Hints, NUMBERS, Row};
 
 /// A remap built from one binding table.
 struct Remap {
@@ -21,6 +26,29 @@ struct Remap {
     generation: u64,
     /// One row for each situation.
     rows: Vec<Row>,
+    /// The pictures of the game inputs' actions, for each situation.
+    hints: Vec<Hints>,
+}
+
+/// Where a picture shown came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// The game's own picture is kept.
+    Game,
+    /// The key of the game input's action in the situation given.
+    Input(Layer),
+    /// The key bound to the icon's button in the situation in effect.
+    Button,
+}
+
+/// The picture a prompt's icon shows, and where it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    /// The number of the picture drawn: the game's own icon number when
+    /// it is kept.
+    pub number: i32,
+    /// Where it came from.
+    pub how: How,
 }
 
 /// The pictures the movie the game holds was spliced with.
@@ -58,36 +86,180 @@ fn rebuild(generation: u64) {
     if BUILDING.swap(true, Ordering::AcqRel) {
         return;
     }
+    let table = bindings::current();
     let remap = Remap {
         generation,
-        rows: catalogue.remap(bindings::current()),
+        rows: catalogue.remap(table),
+        hints: catalogue.hints(table),
     };
     ACTIVE.store(Box::into_raw(Box::new(remap)), Ordering::Release);
     BUILDING.store(false, Ordering::Release);
 }
 
-/// The icon number to draw for the game's icon `number`.
-#[must_use]
-pub(crate) fn remap(number: i32) -> i32 {
-    if !SERVED.load(Ordering::Acquire) || device::current() != Device::Keyboard {
-        return number;
-    }
-    let Some(slot) = usize::try_from(number).ok().filter(|&at| at < NUMBERS) else {
-        return number;
-    };
+/// The remap for the binding table in effect, built first when there is
+/// none yet; `None` while it cannot be had.
+fn active() -> Option<&'static Remap> {
     let generation = bindings::current().generation();
     let mut active = ACTIVE.load(Ordering::Acquire);
     if active.is_null() || unsafe { (*active).generation } != generation {
         rebuild(generation);
         active = ACTIVE.load(Ordering::Acquire);
         if active.is_null() || unsafe { (*active).generation } != generation {
-            return number;
+            return None;
         }
     }
-    let rows = unsafe { &(*active).rows };
-    rows.get(context::stack_index())
+    Some(unsafe { &*active })
+}
+
+/// The keys the picture of `number` shows, in words, for the log; `None`
+/// for a number the pictures do not hold.
+#[must_use]
+pub(crate) fn keys_of(number: i32) -> Option<String> {
+    let picture = CATALOGUE.get()?.picture(number)?;
+    let names: Vec<&str> = picture.keys.iter().map(|key| key.name()).collect();
+    Some(names.join("+"))
+}
+
+/// The picture to draw for the game's icon `number` of a prompt for the
+/// game's input named by the hash `input`, when the game says: its
+/// action's key when the action presses the icon's one button, else the
+/// key bound to the button in the situation in effect, else the game's
+/// own.
+#[must_use]
+pub(crate) fn shown(number: i32, input: Option<u32>) -> Shown {
+    let kept = Shown {
+        number,
+        how: How::Game,
+    };
+    if !SERVED.load(Ordering::Acquire) || device::current() != Device::Keyboard {
+        return kept;
+    }
+    let Some(slot) = usize::try_from(number).ok().filter(|&at| at < NUMBERS) else {
+        return kept;
+    };
+    let Some(remap) = active() else {
+        return kept;
+    };
+    let stack = context::stack_index();
+    if let Some(found) = input.and_then(hint::position)
+        && let Some(&[control]) = icon::controls(number)
+        && let Some(choice) = remap
+            .hints
+            .get(stack)
+            .and_then(|hints| hints.get(found))
+            .and_then(|choices| {
+                choices
+                    .iter()
+                    .flatten()
+                    .find(|choice| choice.control == control)
+            })
+    {
+        return Shown {
+            number: choice.picture,
+            how: How::Input(choice.layer),
+        };
+    }
+    remap
+        .rows
+        .get(stack)
         .and_then(|row| row.get(slot))
         .copied()
         .filter(|&picture| picture != 0)
-        .unwrap_or(number)
+        .map_or(kept, |picture| Shown {
+            number: picture,
+            how: How::Button,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{How, Shown, keep, keys_of, served, shown};
+    use crate::art::{self, Picture};
+    use crate::catalogue::Catalogue;
+    use crate::layout::tests::Squares;
+    use ravana_input::bindings;
+    use ravana_input::context::{self, Context};
+    use ravana_input::device::{self, Device};
+    use ravana_input::key::Key;
+    use ravana_input::layer::{Layer, Stack};
+    use ravana_title::sites::name_hash;
+
+    /// While the keyboard and mouse are in use a prompt of a game input
+    /// prompts know shows its action's key in the action's own situation,
+    /// wherever the keys are; one of no input, or one the game draws on
+    /// another button, shows the key of its button where the keys are; a
+    /// number not a pad icon, and every prompt while a controller is in
+    /// use, keep the game's own picture.
+    #[test]
+    fn shows_by_input_then_by_button() {
+        let catalogue =
+            Catalogue::new(bindings::current(), &|picture| art::draw(&Squares, picture));
+        let number = |name: &str| {
+            let picture = Picture::of(30, &[Key::named(name).unwrap()]).unwrap();
+            catalogue.number(&picture).unwrap()
+        };
+        let (f, tab, space, enter) = (number("F"), number("Tab"), number("Space"), number("Enter"));
+        keep(catalogue);
+        served(true);
+        device::publish(Device::Keyboard, 1);
+        let at = |stack| {
+            context::publish(
+                Context {
+                    stack,
+                    soft_menu: false,
+                },
+                1,
+            );
+        };
+        let entering = Some(name_hash("INPUT_ENTER"));
+        let handbrake = Some(name_hash("INPUT_VEH_HANDBRAKE"));
+        at(Stack::Base(Layer::OnFoot, None));
+        assert_eq!(
+            shown(33, None),
+            Shown {
+                number: f,
+                how: How::Button
+            }
+        );
+        assert_eq!(
+            shown(33, entering),
+            Shown {
+                number: f,
+                how: How::Input(Layer::OnFoot)
+            }
+        );
+        at(Stack::Exclusive(Layer::Menu));
+        assert_eq!(shown(33, None).number, tab);
+        assert_eq!(
+            shown(33, entering),
+            Shown {
+                number: f,
+                how: How::Input(Layer::OnFoot)
+            }
+        );
+        assert_eq!(
+            shown(30, handbrake),
+            Shown {
+                number: space,
+                how: How::Input(Layer::Driving)
+            }
+        );
+        assert_eq!(
+            shown(30, Some(name_hash("INPUT_JUMP"))),
+            Shown {
+                number: enter,
+                how: How::Button
+            }
+        );
+        assert_eq!(shown(5_000, entering).how, How::Game);
+        assert_eq!(keys_of(f).as_deref(), Some("F"));
+        device::publish(Device::Controller, 2);
+        assert_eq!(
+            shown(33, entering),
+            Shown {
+                number: 33,
+                how: How::Game
+            }
+        );
+    }
 }

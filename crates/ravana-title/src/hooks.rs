@@ -813,6 +813,25 @@ mod tests {
         );
     }
 
+    /// The band choice of streamed textures lies in the code apart from the
+    /// mip streaming's other functions, with a start a jump fits in and
+    /// nothing in it moved, as it is replaced whole.
+    #[test]
+    fn the_band_choice_lies_in_the_code() {
+        let levels = &HOOKS_1_0_2_1.mip_levels;
+        let band = levels.band;
+        assert!(band.offset < CODE_END);
+        assert!((5..=19).contains(&band.start.len()));
+        assert_eq!(band.moved, &[] as &[usize]);
+        assert!(
+            levels
+                .functions()
+                .iter()
+                .all(|(_, function)| function.offset != band.offset)
+        );
+        assert_ne!(levels.address.offset, band.offset);
+    }
+
     /// The check names the first function whose start differs, and none
     /// when all hold.
     #[test]

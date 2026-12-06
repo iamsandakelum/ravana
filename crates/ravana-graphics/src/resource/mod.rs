@@ -11,6 +11,7 @@ use std::ffi::c_void;
 pub mod ahead;
 pub mod alias;
 pub mod copies;
+pub mod detail;
 pub mod events;
 pub mod formats;
 pub mod levels;

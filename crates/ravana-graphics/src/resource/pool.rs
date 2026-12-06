@@ -8,22 +8,26 @@
 //! 16 MiB in the PC's; a copy of more than half a block keeps an
 //! allocation of its own, as does one the card renders, holds depth in or
 //! writes, one of many samples or with a clear value, and one laid out in
-//! a pipe or bank mode. A piece is the tightest free range of the first
-//! block with one for it at its alignment; it comes back when the last
-//! reference to its texture goes, an object the texture holds telling so,
-//! and is used again 2.5 seconds later, when nothing the card was told
-//! before is still running. Each sweep lets go of the empty blocks past
-//! those kept: 64 while the card uses under 85 % of its budget, else 2,
-//! and in the PC's memory at most 8, 1 while the PC is short and none
-//! while its commit is critical; the PC's pool makes 64 blocks at most, a
-//! GiB, and none while the PC is short or upload buffers are refused. A
-//! copy the card has no room for takes free
-//! space in the card's blocks before the PC's memory. `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of
-//! its own again. Textures placed on 4 KiB are cut from blocks of their
-//! own in the card's memory, as tens of thousands of pieces of a few KiB
-//! taken and given back among pieces of megabytes leave free space in
-//! which no larger texture fits. The meter's longer line tells the blocks
-//! and what lies in them.
+//! a pipe or bank mode. A piece is the tightest free range of the
+//! fullest block with one for it at its alignment, so the emptier blocks
+//! drain as textures go; it comes back when the last reference to its
+//! texture goes, an object the texture holds telling so, and is used
+//! again 2.5 seconds later, when nothing the card was told before is
+//! still running. Each sweep lets go of the empty blocks past those kept:
+//! one, none while the card uses its budget, and in the PC's memory at
+//! most 8, 1 while the PC is short and none while its commit is critical;
+//! the PC's pool makes 64 blocks at most, a GiB, and none while the PC is
+//! short or upload buffers are refused. `RAVANA_TEXTURE_PACK=0` takes the
+//! first block with a place instead and keeps 64 empty blocks while the
+//! card uses under 85 % of its budget, else 2. A copy the card has no
+//! room for takes free space in the card's blocks before the PC's memory.
+//! `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of its own
+//! again. Textures placed on 4 KiB, those of 128 KiB or less unless
+//! `RAVANA_SMALL_TEXTURES=0`, are cut from blocks of their own in the
+//! card's memory, as tens of thousands of pieces of a few KiB taken and
+//! given back among pieces of megabytes leave free space in which no
+//! larger texture fits. The meter's longer line tells the blocks and what
+//! lies in them.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -50,17 +54,26 @@ use crate::residency;
 /// Whether copies are cut from blocks: `RAVANA_TEXTURE_POOL`, on unless 0.
 static POOL: Flag = Flag::new("RAVANA_TEXTURE_POOL", Rule::OnUnlessZero);
 
+/// Whether a piece comes from the fullest block with a place for it and
+/// the card keeps one empty block, none while it uses its budget:
+/// `RAVANA_TEXTURE_PACK`, on unless 0.
+static PACK: Flag = Flag::new("RAVANA_TEXTURE_PACK", Rule::OnUnlessZero);
+
+/// The empty blocks the card keeps, its blocks packed, while it uses less
+/// than its budget.
+const PACKED_KEPT: usize = 1;
+
 /// Whether a texture of 128 KiB or less at the default 64 KiB placement is
 /// placed on 4 KiB where the host allows it and it then takes less, as the
 /// title streams tens of thousands of textures smaller than 64 KiB, each
 /// taking that at the default, cut in the card's memory from blocks of
-/// such textures alone: `RAVANA_SMALL_TEXTURES`, only when set to 1.
-static SMALL_TEXTURES: Flag = Flag::new("RAVANA_SMALL_TEXTURES", Rule::OnlyIfOne);
+/// such textures alone: `RAVANA_SMALL_TEXTURES`, on unless 0.
+static SMALL_TEXTURES: Flag = Flag::new("RAVANA_SMALL_TEXTURES", Rule::OnUnlessZero);
 
-/// Whether the tests place small textures on 4 KiB whatever the switch
-/// says.
+/// Whether the tests place small textures on the default placement
+/// whatever the switch says.
 #[cfg(test)]
-pub(crate) static SMALL_TESTED: AtomicBool = AtomicBool::new(false);
+pub(crate) static SMALL_OFF_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// The bytes, at the default placement, up to which a texture is placed on
 /// 4 KiB where the host allows it.
@@ -78,11 +91,11 @@ pub fn small_placed() -> u64 {
 }
 
 /// Whether small textures are placed on 4 KiB, as `RAVANA_SMALL_TEXTURES`
-/// says or a test has it.
+/// says, unless a test has them on the default placement.
 fn small_textures() -> bool {
     #[cfg(test)]
-    if SMALL_TESTED.load(Ordering::Relaxed) {
-        return true;
+    if SMALL_OFF_TESTED.load(Ordering::Relaxed) {
+        return false;
     }
     SMALL_TEXTURES.on()
 }
@@ -319,10 +332,22 @@ impl Pool {
             return None;
         }
         self.reclaim(now, kept, false);
-        let found = self.blocks.iter_mut().enumerate().find_map(|(at, block)| {
-            let block = block.as_mut()?;
-            Some((at, block.free.take(len, align)?))
-        });
+        let found = if PACK.on() {
+            let free: Vec<Option<u64>> = self
+                .blocks
+                .iter()
+                .map(|block| block.as_ref().map(|block| block.free.bytes()))
+                .collect();
+            order(&free, len, true).into_iter().find_map(|at| {
+                let block = self.blocks.get_mut(at)?.as_mut()?;
+                Some((at, block.free.take(len, align)?))
+            })
+        } else {
+            self.blocks.iter_mut().enumerate().find_map(|(at, block)| {
+                let block = block.as_mut()?;
+                Some((at, block.free.take(len, align)?))
+            })
+        };
         let (at, start) = if let Some(found) = found {
             found
         } else {
@@ -417,6 +442,23 @@ impl Pool {
         let free = live.map(|block| block.free.bytes).sum();
         (blocks, free, self.held, self.resting_bytes)
     }
+}
+
+/// The order the blocks with `free` bytes lying free, none where a block
+/// was let go, are tried in for a piece of `len` bytes: by their place;
+/// with `pack`, the fullest first, those with fewer free bytes than the
+/// piece passed over, a tie by place.
+fn order(free: &[Option<u64>], len: u64, pack: bool) -> Vec<usize> {
+    let mut order: Vec<(u64, usize)> = free
+        .iter()
+        .enumerate()
+        .filter_map(|(at, bytes)| Some(((*bytes)?, at)))
+        .filter(|&(bytes, _)| !pack || bytes >= len)
+        .collect();
+    if pack {
+        order.sort_unstable();
+    }
+    order.into_iter().map(|(_, at)| at).collect()
 }
 
 /// The card's pool.
@@ -806,7 +848,7 @@ pub fn texture_pc(
 /// sweep does once a second, noting what lies free in the card's blocks; a
 /// pool another thread holds is left for the next.
 pub fn sweep(card: Option<(u64, u64)>, short: bool) {
-    let (kept, pc_kept) = kept_for(card, short, super::room::critical());
+    let (kept, pc_kept) = kept_for(card, short, super::room::critical(), PACK.on());
     SPARES.store(kept, Ordering::Relaxed);
     PC_SPARES.store(pc_kept, Ordering::Relaxed);
     let now = now_ms();
@@ -823,21 +865,27 @@ pub fn sweep(card: Option<(u64, u64)>, short: bool) {
 }
 
 /// The empty blocks the card's pool and the PC's keep, by the card's use
-/// and budget when read, whether the PC is `short` of memory and whether
-/// its commit is `critical`: the card 64 while it uses under 85 % of its
-/// budget, else 2; the PC as many up to 8, 1 while short and none while
-/// critical.
-fn kept_for(card: Option<(u64, u64)>, short: bool, critical: bool) -> (usize, usize) {
-    let kept = match card {
+/// and budget when read, whether the PC is `short` of memory, whether its
+/// commit is `critical` and whether the card's blocks are packed: the
+/// card 64 while it uses under 85 % of its budget, else 2, or packed one,
+/// none while it uses its budget; the PC as many as the card's unpacked
+/// up to 8, 1 while short and none while critical.
+fn kept_for(card: Option<(u64, u64)>, short: bool, critical: bool, pack: bool) -> (usize, usize) {
+    let spare = match card {
         Some((used, budget)) if u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
+    };
+    let kept = match card {
+        Some((used, budget)) if pack && used >= budget => 0,
+        _ if pack => PACKED_KEPT,
+        _ => spare,
     };
     let pc_kept = if critical {
         0
     } else if short {
         1
     } else {
-        PC_KEPT.min(kept)
+        PC_KEPT.min(spare)
     };
     (kept, pc_kept)
 }

@@ -157,15 +157,17 @@ impl Setting {
     }
 
     /// Whether a start honours the setting: the runtime takes DLSS
-    /// upscaling and DLSS's frame generation with it, and ray tracing off or
-    /// on the shader cores, but neither the presets nor the textures'
-    /// setting count yet; dark areas get the share of the light estimate
+    /// upscaling and DLSS's frame generation with it, ray tracing off or on
+    /// the shader cores, the textures' setting through the game's band
+    /// choice of streamed textures, and the presets through the three
+    /// settings each sets; dark areas get the share of the light estimate
     /// asked for, and pipelines are built before play from the book of
     /// those the game made.
     pub const fn honoured(self) -> bool {
         match self {
-            Self::Preset | Self::Textures => false,
-            Self::FrameGeneration
+            Self::Preset
+            | Self::Textures
+            | Self::FrameGeneration
             | Self::RayTracing
             | Self::Upscaling
             | Self::FrameRate
@@ -515,7 +517,9 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
                 Choice {
                     shown: value(list.setting, &copy, list.context),
                     current: Preset::of(config) == Some(preset),
-                    honoured: false,
+                    honoured: PRESET_PARTS
+                        .into_iter()
+                        .all(|part| honoured(part, &copy, list.context)),
                 }
             })
             .collect(),
@@ -731,12 +735,16 @@ pub fn value(setting: Setting, config: &Config, context: Context) -> Shown {
         Setting::Textures => {
             let on_demand = context.textures_on_demand(graphics.texture_detail);
             match (graphics.texture_detail, context.card_gigabytes()) {
-                (TextureDetail::Auto, Some(gigabytes)) if on_demand => {
-                    Shown::new("auto", format!("on demand on this {gigabytes} GB card"))
-                }
-                (TextureDetail::Auto, Some(gigabytes)) => {
-                    Shown::new("auto", format!("all detail on this {gigabytes} GB card"))
-                }
+                (TextureDetail::Auto, Some(gigabytes)) if on_demand => Shown::parts(
+                    "auto",
+                    &[&format!("on demand on this {gigabytes} GB card")],
+                    "on demand",
+                ),
+                (TextureDetail::Auto, Some(gigabytes)) => Shown::parts(
+                    "auto",
+                    &[&format!("all detail on this {gigabytes} GB card")],
+                    "all detail",
+                ),
                 (TextureDetail::Auto, None) => Shown::new("auto", ""),
                 (TextureDetail::All, _) => Shown::new("all detail", ""),
                 (TextureDetail::OnDemand, _) => Shown::new("on demand", "less card memory"),
@@ -895,6 +903,9 @@ pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool)
     if !honoured(setting, config, context) {
         return Vec::new();
     }
+    if setting == Setting::Preset {
+        return step_preset(config, back);
+    }
     let graphics = &mut config.graphics;
     let moved = match setting {
         Setting::Preset => false,
@@ -953,6 +964,33 @@ pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool)
     } else {
         Vec::new()
     }
+}
+
+/// The settings a preset sets.
+const PRESET_PARTS: [Setting; 3] = [
+    Setting::Upscaling,
+    Setting::FrameGeneration,
+    Setting::Textures,
+];
+
+/// Moves `config` to the preset after the one it is set to, or before it
+/// when `back`, from a mix of no preset to the first, or the last going
+/// back: the changes the three settings it sets write, none past either
+/// end.
+fn step_preset(config: &mut Config, back: bool) -> Vec<Change> {
+    let next = match Preset::of(config) {
+        Some(now) => stepped(&Preset::ALL, now, back),
+        None if back => Preset::ALL.last().copied(),
+        None => Preset::ALL.first().copied(),
+    };
+    let Some(preset) = next else {
+        return Vec::new();
+    };
+    preset.set(config);
+    PRESET_PARTS
+        .into_iter()
+        .flat_map(|part| writes(part, config))
+        .collect()
 }
 
 /// Every setting of `config` a start honours put back to its default, the
@@ -1271,8 +1309,8 @@ mod tests {
 
     /// The two-choice settings say briefly what each choice means; card
     /// memory offers auto and the card's sizes; the dark areas' share
-    /// lists six values around the one set; the presets and textures,
-    /// which a start cannot honour, list theirs unhonoured; and each
+    /// lists six values around the one set; the presets, each with the
+    /// settings it sets, and the textures list theirs honoured; and each
     /// setting names its default.
     #[test]
     fn every_setting_lists_its_choices() {
@@ -1330,11 +1368,11 @@ mod tests {
                 "performance | DLSS Performance · textures on demand"
             ]
         );
-        assert!(presets.iter().all(|choice| !choice.honoured));
+        assert!(presets.iter().all(|choice| choice.honoured));
         assert!(
             choices(Setting::Textures, &config, at)
                 .iter()
-                .all(|choice| !choice.honoured)
+                .all(|choice| choice.honoured)
         );
         assert_eq!(read(Setting::FrameRate).len(), 6);
         assert_eq!(read(Setting::FrameGeneration).len(), 6);
@@ -1350,7 +1388,9 @@ mod tests {
     }
 
     /// The presets read back from the three settings they set; any other
-    /// mix reads custom, and the row says it is not in this build yet.
+    /// mix reads custom; a step from custom takes the first preset, writing
+    /// its three settings, the next steps the following ones, and no step
+    /// goes past either end.
     #[test]
     fn presets_read_back() {
         let mut config = config(PathBuf::from("home"));
@@ -1367,9 +1407,34 @@ mod tests {
         let read = shown(Setting::Preset, &config, laptop());
         assert_eq!(
             (read.value.as_str(), read.note_text().as_str()),
-            ("custom", NOT_YET_BRIEF)
+            ("custom", "the settings below")
         );
+        let written = |changes: Vec<Change>| -> Vec<(&str, Option<String>)> {
+            changes
+                .into_iter()
+                .map(|change| (change.key, change.value))
+                .collect()
+        };
+        let first = step(Setting::Preset, &mut config, laptop(), false);
+        assert_eq!(Preset::of(&config), Some(Preset::Console));
+        assert_eq!(
+            written(first),
+            [
+                ("upscaling", None),
+                ("frame_generation", None),
+                ("texture_detail", None)
+            ]
+        );
+        assert_eq!(step(Setting::Preset, &mut config, laptop(), true), NONE);
+        for preset in &Preset::ALL[1..] {
+            assert_eq!(step(Setting::Preset, &mut config, laptop(), false).len(), 3);
+            assert_eq!(Preset::of(&config), Some(*preset));
+        }
+        assert_eq!(config.graphics.texture_detail, TextureDetail::OnDemand);
         assert_eq!(step(Setting::Preset, &mut config, laptop(), false), NONE);
+        let back = step(Setting::Preset, &mut config, laptop(), true);
+        assert_eq!(Preset::of(&config), Some(Preset::Balanced));
+        assert_eq!(written(back)[2], ("texture_detail", None));
     }
 
     /// Settings at auto read as what they come to on this PC: the output
@@ -1456,7 +1521,7 @@ mod tests {
         );
         assert_eq!(
             shown(Setting::Textures, &config, at).note_text(),
-            NOT_YET_BRIEF
+            "on demand on this 8 GB card"
         );
         assert_eq!(
             shown(Setting::DarkAreas, &config, at).note_text(),
@@ -1473,7 +1538,15 @@ mod tests {
             ("built before play", "play does not stall")
         );
         let before = config.clone();
-        assert_eq!(step(Setting::Textures, &mut config, at, false), NONE);
+        let textures = step(Setting::Textures, &mut config, at, false);
+        assert_eq!(
+            (textures[0].key, textures[0].value.as_deref()),
+            ("texture_detail", Some("\"all\""))
+        );
+        assert_eq!(
+            step(Setting::Textures, &mut config, at, true)[0].value,
+            None
+        );
         assert_eq!(config, before);
         let changes = step(Setting::DarkAreas, &mut config, at, true);
         assert_eq!(changes[0].value.as_deref(), Some("0.7"));
@@ -1611,11 +1684,11 @@ mod tests {
         );
     }
 
-    /// Reset puts back what a start honours, the dark areas' light, frame
-    /// generation, ray tracing and pipelines built before play among them,
-    /// and keeps the rest as the file holds it.
+    /// Reset puts back every setting a start honours, the dark areas'
+    /// light, frame generation, ray tracing, the textures and pipelines
+    /// built before play among them, each key taken out of the file.
     #[test]
-    fn reset_keeps_what_this_build_lacks() {
+    fn reset_puts_back_what_a_start_honours() {
         let mut config = config(PathBuf::from("home"));
         config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
         config.graphics.frame_generation = FrameGeneration::Dlss4x;
@@ -1627,13 +1700,13 @@ mod tests {
         config.warm = false;
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 10);
+        assert_eq!(cleared.len(), 11);
         assert_eq!(config.graphics.dark_areas, None);
         assert_eq!(config.graphics.upscaling, Upscaling::Game);
         assert_eq!(config.graphics.frame_generation, FrameGeneration::Off);
         assert_eq!(config.graphics.ray_tracing, RayTracing::Off);
         assert_eq!(config.frame_rate, FrameRate::Thirty);
-        assert_eq!(config.graphics.texture_detail, TextureDetail::All);
+        assert_eq!(config.graphics.texture_detail, TextureDetail::Auto);
         assert_eq!(config.console, Console::SeriesX);
         assert!(config.warm);
         assert!(cleared.iter().any(|change| change.key == "warm"));
@@ -1758,7 +1831,7 @@ mod tests {
             assert_eq!(step(Setting::DarkAreas, &mut config, context, false), NONE);
             assert_eq!(config, before);
         }
-        assert_eq!(why_not(Setting::Textures, &config, at), Some(NOT_YET));
+        assert_eq!(why_not(Setting::Textures, &config, at), None);
         assert!(
             Setting::ALL
                 .into_iter()

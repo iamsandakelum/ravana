@@ -35,7 +35,7 @@ use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
 use crate::mapper::{Event, Mapper};
 use crate::menu::{self, Feed};
-use crate::motion::{Pointer, Speed, Wheel};
+use crate::motion::{self, Look, Pointer, Speed, Wheel};
 use crate::pad::{self, Pad};
 use crate::panels;
 use crate::press::Schedule;
@@ -249,7 +249,8 @@ impl Input {
         let felt = if focused { reports.motion } else { (0, 0) };
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
-        self.move_sticks(&mut keys, motion, context, now, table);
+        let aiming = motion::aims(keys.left_trigger.max(controllers.left_trigger));
+        self.move_sticks(&mut keys, motion, (context, aiming), now, table);
         let merged = if open {
             Pad::default()
         } else {
@@ -448,13 +449,14 @@ impl Input {
     }
 
     /// Adds the mouse's `motion` to the right stick where the situation
-    /// gives it one: on the wheels the pointer, in play the mouse's speed,
-    /// in menus and soft menus nothing.
+    /// gives it one, the situation being `context` and whether the player
+    /// aims: on the wheels the pointer, in play the mouse's speed over the
+    /// frame the game is in, in menus and soft menus nothing.
     fn move_sticks(
         &mut self,
         keys: &mut Pad,
         motion: (i32, i32),
-        context: Context,
+        (context, aiming): (Context, bool),
         now: Micros,
         table: &bindings::Table,
     ) {
@@ -466,8 +468,10 @@ impl Input {
         }
         let (x, y) = match context.stack {
             Stack::Base(_, Some(Layer::Wheel)) => self.pointer.step(motion, mouse.wheel_cursor),
-            Stack::Base(..) if !context.soft_menu => {
-                self.speed.step(motion, now, mouse.sensitivity)
+            Stack::Base(base, _) if !context.soft_menu => {
+                let look = Look::new(&mouse, base, aiming);
+                let read = crate::gameinput::delivery().at;
+                self.speed.step(motion, now, read, look)
             }
             _ => {
                 self.speed.reset();

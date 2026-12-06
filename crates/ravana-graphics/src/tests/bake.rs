@@ -519,6 +519,92 @@ fn bake_bases_read_neutral_when_missing() {
     assert!(shown[1].iter().all(|&byte| byte == 0));
 }
 
+/// On the card, with `RAVANA_BAKE_SOURCES_ONLY` on: a texture the passes
+/// before a bake ask to go at once, whose memory is not there, takes the
+/// neutral blank with no wait, though a wait of 30 seconds is allowed,
+/// and a bake's own source in such memory waits, and once its time runs
+/// out takes the blank its material's word chooses; with it off, as
+/// before, the pass's texture waits and takes that blank too.
+#[test]
+fn bake_sources_only_holds_the_bakes_own() {
+    use crate::resource::copies::{SOURCES_ONLY_TESTED, ask_bake_source, ask_upload_now};
+    use crate::resource::sources::{STARTED_WAITING, TEST_WAIT_MS, blank_for, forget_waits};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    forget_waits();
+    let (description, image) = title_image(&pattern(87));
+    let reserved = [0, 1, 2].map(|_| {
+        let memory = unsafe { VirtualAlloc(None, image.len(), MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!memory.is_null());
+        memory.expose_provenance()
+    });
+    let run = |ask: unsafe fn(&mut HostList, usize) -> bool, address: usize| {
+        let texture = title_texture_at(address, &description);
+        let mut list = HostList::fresh(host).unwrap();
+        assert!(unsafe { ask(&mut list, texture.expose_provenance()) });
+        assert!(list.close().is_ok());
+        let since = Instant::now();
+        Run {
+            sides: vec![Side {
+                host: list,
+                uploads: Vec::new(),
+            }],
+            order: vec![0],
+        }
+        .run(host);
+        let took = since.elapsed();
+        let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
+        assert!(!copy.filled());
+        let shown = read_back(host, &copy);
+        drop(copy);
+        assert_eq!(release(texture), 0);
+        (took, shown)
+    };
+    let chosen = |address: usize, shown: &[u8]| {
+        let blank = blank_for(address as u64, description.format);
+        shown
+            .chunks(blank.len())
+            .all(|piece| piece == &blank[..piece.len()])
+    };
+    SOURCES_ONLY_TESTED.store(true, Ordering::Relaxed);
+    TEST_WAIT_MS.store(30_000, Ordering::Relaxed);
+    let started = STARTED_WAITING.load(Ordering::Relaxed);
+    let (took, passed) = run(ask_upload_now, reserved[0]);
+    assert_eq!(STARTED_WAITING.load(Ordering::Relaxed), started);
+    assert!(took < Duration::from_secs(10));
+    assert!(
+        passed
+            .chunks(4)
+            .all(|texel| texel == [0x80, 0x80, 0x80, 0x7F])
+    );
+    TEST_WAIT_MS.store(1, Ordering::Relaxed);
+    let (_, source) = run(ask_bake_source, reserved[1]);
+    assert!(STARTED_WAITING.load(Ordering::Relaxed) > started);
+    assert!(chosen(reserved[1], &source));
+    SOURCES_ONLY_TESTED.store(false, Ordering::Relaxed);
+    forget_waits();
+    let waited = STARTED_WAITING.load(Ordering::Relaxed);
+    let (_, before) = run(ask_upload_now, reserved[2]);
+    TEST_WAIT_MS.store(0, Ordering::Relaxed);
+    assert!(STARTED_WAITING.load(Ordering::Relaxed) > waited);
+    assert!(chosen(reserved[2], &before));
+    for address in reserved {
+        let memory = std::ptr::with_exposed_provenance_mut::<c_void>(address);
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
+    }
+}
+
 /// A bake's source that reads as nothing takes the neutral blank when it is
 /// a colour target's base, zeros in every format when it is the base of a
 /// material or specular target, even one also named as a colour base, and,
