@@ -278,3 +278,30 @@ fn token_slots_show_their_texture_once_sent() {
         unsafe { super::method(views, 0x10) };
     assert_eq!(unsafe { release(views) }, 0);
 }
+
+/// On the card: a loaded token's texture, detiled at its hand-out, is sent
+/// by the next drain; its level images then come back from the card, each
+/// the texels its level was tiled from, the reader waiting for them.
+#[test]
+fn loaded_level_images_come_back_from_the_card() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
+    let whole = image();
+    let token = tokens
+        .hand_out_loaded(&range(tokens::Kind::Loaded, 0), whole.as_ptr().addr())
+        .unwrap();
+    drain(tokens, host);
+    for level in [0, 2] {
+        let side = 64_usize >> level;
+        let image = tokens.level_image(token, level, 0).unwrap();
+        assert_eq!(&*image.bytes, &texels(level, side * side * 4)[..]);
+    }
+    assert_eq!(tokens.count(tokens::Count::ImagesRead), 2);
+    tokens.field_names(token, false);
+}

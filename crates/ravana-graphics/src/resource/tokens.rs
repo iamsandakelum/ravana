@@ -30,6 +30,7 @@ mod detile;
 mod drain;
 mod kept;
 mod line;
+mod loaded;
 mod ops;
 mod record;
 mod views;
@@ -45,6 +46,7 @@ pub use detile::{Image, Levels, Shape, Staging, shape, shifted};
 pub use drain::{Drained, RESTING, send, send_from, settle};
 pub use kept::Figures;
 pub use line::speak;
+pub use loaded::take_placed;
 pub use ops::{Op, Showing, ahead_of_readers};
 pub use record::{Content, Kind, Range};
 pub use views::moved_view;
@@ -202,10 +204,36 @@ pub enum Count {
     KeptSame,
     /// Pieces read again for a texture the store answered that did not.
     KeptDifferent,
+    /// Loaded tokens handed out.
+    HandedLoaded,
+    /// Loaded textures left on title memory: no shape, a host texture
+    /// starting past level 0, or no upload memory.
+    LoadedRefused,
+    /// Bytes detiled at loaded textures' placements.
+    LoadedBytes,
+    /// Resource objects made at loaded tokens.
+    LoadedObjects,
+    /// Loaded tokens gone, named by neither field nor object.
+    LoadedReleased,
+    /// Level images taken from upload memory.
+    ImagesStaged,
+    /// Level images read back from the card.
+    ImagesRead,
+    /// Milliseconds readers waited for the card's.
+    ImagesWaitedMs,
+    /// Loaded tokens their memory field did not name when made, and no
+    /// object either.
+    NamedByNothing,
+    /// Bytes of title pages given up whose contents the system may drop.
+    PagesDiscarded,
+    /// Bytes of title pages given up by being reset.
+    PagesReset,
+    /// Bytes of loaded textures' memory outside the arena, kept.
+    PagesOutside,
 }
 
 /// How many counts there are.
-const COUNTS: usize = Count::KeptDifferent as usize + 1;
+const COUNTS: usize = Count::PagesOutside as usize + 1;
 
 /// What the design takes from the title and could be wrong, counted and
 /// said once each.
@@ -239,10 +267,14 @@ pub enum Premise {
     ProcessorRead,
     /// Pieces read again for a texture the store answered differ from it.
     KeptDiffers,
+    /// A loaded token used as a streamed one, or the other way.
+    KindsMixed,
+    /// A level of a loaded token the card did not give back.
+    NotReadBack,
 }
 
 /// How many premises there are.
-const PREMISES: usize = Premise::KeptDiffers as usize + 1;
+const PREMISES: usize = Premise::NotReadBack as usize + 1;
 
 /// Whether each premise was said.
 static SAID: [AtomicBool; PREMISES] = [const { AtomicBool::new(false) }; PREMISES];
@@ -441,6 +473,13 @@ impl Layer {
         let handed = match range.kind {
             Kind::Whole => Count::HandedWhole,
             Kind::InPlace => Count::HandedInPlace,
+            Kind::Loaded => {
+                let texinfo = range.texinfo;
+                self.counts.premise(Premise::KindsMixed, || {
+                    format!("texinfo {texinfo:#x} was handed out streamed with the loaded kind")
+                });
+                Count::HandedLoaded
+            }
         };
         self.counts.add(handed, 1);
         let key = key_of(&range.description);
@@ -504,6 +543,12 @@ impl Layer {
         let mut state = self.state();
         let State { slots, store, .. } = &mut *state;
         let record = match record_in(slots, token) {
+            Ok(record) if record.loaded.is_some() => {
+                self.counts.premise(Premise::KindsMixed, || {
+                    format!("levels from {first} set on the loaded token {token:#x}")
+                });
+                return;
+            }
             Ok(record) => record,
             Err(premise) => {
                 self.counts
@@ -915,7 +960,7 @@ impl Layer {
         if !found && let Some((staging, copies)) = detiled.upload {
             self.queue().push(Op::Upload {
                 into: Arc::clone(&levels),
-                staging,
+                staging: Arc::new(staging),
                 copies,
             });
         }
@@ -1037,6 +1082,14 @@ impl Layer {
     /// entry it is the entry from now on. Whether the entry changed.
     pub fn sent(&self, token: u64, levels: &Arc<Levels>, number: u64) -> bool {
         levels.note_sent(number);
+        {
+            let mut state = self.state();
+            if let Ok(record) = record_in(&mut state.slots, token)
+                && let Some(loaded) = record.loaded.as_mut()
+            {
+                loaded.staging = None;
+            }
+        }
         self.queue().sent(token, levels)
     }
 

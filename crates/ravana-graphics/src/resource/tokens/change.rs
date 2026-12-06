@@ -88,6 +88,32 @@ pub(super) fn open(record: &mut Record, reach: &mut Reach<'_>, first: u32, new: 
     });
 }
 
+/// Opens the one change of a loaded token's `record`, complete but for its
+/// turn: its texture `levels` holding every level from the first, the
+/// levels `new` it brings, and the pieces `done` detiled at the placement.
+pub(super) fn open_loaded(
+    record: &mut Record,
+    levels: Arc<Levels>,
+    new: (u32, u32),
+    done: Vec<(u32, u32)>,
+) {
+    let id = record.next_change;
+    record.next_change += 1;
+    record.target = 0;
+    record.changes.push_back(Change {
+        id,
+        first: 0,
+        new,
+        levels: Some(levels),
+        open: 0,
+        issued: true,
+        done: done.into_iter().collect(),
+        name: None,
+        found: false,
+        hashes: BTreeMap::new(),
+    });
+}
+
 /// Completes `token`'s changes that are complete, oldest first, each only
 /// once the one before it is.
 pub(super) fn advance(token: u64, record: &mut Record, reach: &mut Reach<'_>) {
