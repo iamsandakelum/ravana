@@ -536,6 +536,65 @@ fn tell_missing_views(heap: &DescriptorHeap, slots: &[u32]) {
     }
 }
 
+/// The words at 0x20 and 0x40 of each constant buffer of the bake draw
+/// `ahead`'s last stage that names decoration records: the slots of the
+/// base textures it starts its targets from.
+fn base_words(ahead: &Ahead<'_>) -> Vec<u32> {
+    let roots = &ahead.state.graphics;
+    let Some(stage) = ahead.pipeline.stages.last() else {
+        return Vec::new();
+    };
+    let mut bases = Vec::new();
+    for binding in stage
+        .translation
+        .resources
+        .iter()
+        .filter(|binding| binding.root == RootKind::Table && binding.kind == ResourceKind::Cbv)
+    {
+        let Some(Root::Table(table)) = roots.get(usize::from(binding.slot)) else {
+            continue;
+        };
+        let Some(handle) = table
+            .checked_add(u64::from(binding.table_offset) * 4)
+            .and_then(|at| usize::try_from(at).ok())
+        else {
+            continue;
+        };
+        if let Some(TitleView::Constant { address, size }) = unsafe { view_at(handle) } {
+            let read = words_at(address, u64::from(size));
+            if record_range(&read).is_some() {
+                bases.extend([0x20, 0x40].iter().filter_map(|&at| read.get(at).copied()));
+            }
+        }
+    }
+    bases
+}
+
+/// Notes the textures of the bake draw `ahead`'s `sources` that are its base
+/// textures, as [`base_words`] names them, so one that reads as nothing
+/// takes the neutral blank rather than black.
+fn note_bases(ahead: &Ahead<'_>, sources: &[u32]) {
+    if ahead.view_heap == 0 {
+        return;
+    }
+    let heap = unsafe {
+        Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance::<c_void>(
+            ahead.view_heap,
+        ))
+    };
+    for slot in base_words(ahead)
+        .into_iter()
+        .filter(|slot| sources.contains(slot))
+    {
+        let Some(texture) = texture_in(heap, slot) else {
+            continue;
+        };
+        if let Some((address, _)) = unsafe { copies::held_span(texture) } {
+            crate::resource::sources::note_base(address as u64);
+        }
+    }
+}
+
 /// The sources of the bake draw `ahead` drawing into the texture objects
 /// `targets`: the slots of its view heap whose numbers are among its
 /// candidate words and that show a texture it may read, a token's texture
@@ -704,9 +763,18 @@ pub unsafe fn bake_pass(
     let bakes = BAKES.fetch_add(1, Ordering::Relaxed) + 1;
     let total = SOURCES.fetch_add(brought, Ordering::Relaxed) + brought;
     if bakes.is_power_of_two() {
-        let [there, waited, missing, kept, partly, waited_ms, came, never] =
-            crate::resource::sources::counts();
-        tracing::info!(target: "d3d12", bakes, sources = total, all_there = there, waited, ran_missing = missing, kept_filled = kept, partly_read = partly, waited_ms, came_later = came, never_came = never, "a bake draw's sources are brought up from title memory");
+        let [
+            there,
+            waited,
+            missing,
+            kept,
+            partly,
+            waited_ms,
+            came,
+            never,
+            mapping,
+        ] = crate::resource::sources::counts();
+        tracing::info!(target: "d3d12", bakes, sources = total, all_there = there, waited, ran_missing = missing, kept_filled = kept, partly_read = partly, waited_ms, came_later = came, never_came = never, mapping_pending = mapping, "a bake draw's sources are brought up from title memory");
     }
     served
 }
@@ -752,6 +820,7 @@ pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
     }
     if view_heap != 0 {
         let sources = bake_sources(ahead, &targets);
+        note_bases(ahead, &sources);
         unsafe { bake_pass(host, ahead.list, view_heap, (bake, first), &sources) };
     }
     true

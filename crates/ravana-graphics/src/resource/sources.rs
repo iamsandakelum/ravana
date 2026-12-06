@@ -110,9 +110,41 @@ const CAME: usize = 6;
 /// is counted.
 const NEVER: usize = 7;
 
+/// Where a source not waited for, a page mapping not made yet covering
+/// its memory, is counted.
+const MAPPING: usize = 8;
+
 /// Bake sources by what came of their memory, and the milliseconds they
 /// waited, since the start.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// The title addresses of the textures bakes start their targets from, the
+/// slots at words 0x20 and 0x40 of their material constants.
+static BASES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The most bases remembered, the set emptied when it would grow past
+/// them.
+const MOST_BASES: usize = 4_096;
+
+/// Notes the texture whose memory starts at `address` as one a bake starts
+/// its targets from.
+pub fn note_base(address: u64) {
+    let mut bases = BASES.lock().unwrap_or_else(PoisonError::into_inner);
+    if bases.len() >= MOST_BASES {
+        bases.clear();
+    }
+    bases.insert(address);
+}
+
+/// Whether the texture whose memory starts at `address` is one a bake
+/// starts its targets from: one that reads as nothing takes the neutral
+/// blank, not black, so a skin baked over it is grey until it is right.
+pub fn is_base(address: u64) -> bool {
+    BASES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&address)
+}
 
 /// The sources staged with their memory missing, watched until it comes:
 /// address, bytes and when they were staged.
@@ -131,9 +163,10 @@ const WATCH_FOR: Duration = Duration::from_secs(30);
 /// that waited for it and got it, those staged with it still missing,
 /// those filled and kept as they were while it was partly gone, those
 /// whose read found it there only in part, the milliseconds they all
-/// waited, and of those staged missing, those whose memory came later and
-/// those whose memory had not come 30 seconds on.
-pub fn counts() -> [u64; 8] {
+/// waited, of those staged missing, those whose memory came later and
+/// those whose memory had not come 30 seconds on, and those not waited for
+/// as a page mapping not made yet covered them.
+pub fn counts() -> [u64; 9] {
     COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
 }
 
@@ -162,11 +195,17 @@ pub fn ready(upload: &Upload, (from, size): (usize, usize), frame: Option<u64>) 
 /// Waits for title memory `(from, size)` to be all there, looking every
 /// two milliseconds, for the source's time or what is left of frame
 /// `frame`'s, whichever is less; memory that waited out its time once is
-/// not waited for again. Whether it came.
+/// not waited for again, nor memory a page mapping not made yet covers, as
+/// the thread that would make it is the one staging this upload. Whether
+/// it came.
 fn wait((from, size): (usize, usize), frame: Option<u64>) -> bool {
     let each = source_wait_ms();
     let waited_out = || WAITED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
     if each == 0 || waited_out().contains(&from) {
+        return false;
+    }
+    if crate::queue::pages::pending_over(from as u64, size as u64).is_some() {
+        COUNTS[MAPPING].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let most = Duration::from_millis(each.min(room(frame.unwrap_or(0), each)));

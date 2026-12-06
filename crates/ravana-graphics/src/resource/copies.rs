@@ -2803,7 +2803,9 @@ pub fn staged_pattern(host: &Host, upload: &Upload, blank: &[u8]) -> Option<Stag
 /// yet: the list then reads a neutral surface in place of black or another
 /// texture's bytes until the copy is filled. A bake's, asked to go now,
 /// reads what [`bake_blank_of`] gives instead, zeros but for a flat normal,
-/// since a bake keeps what it makes for the run. None otherwise, or with
+/// since a bake keeps what it makes for the run, but for the texture a bake
+/// starts its targets from, which reads the neutral surface, as
+/// [`super::sources::is_base`] says. None otherwise, or with
 /// `RAVANA_PARTIAL_UPLOADS` set.
 pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
@@ -2815,7 +2817,12 @@ pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
     }
     BLANKED.fetch_add(1, Ordering::Relaxed);
     if upload.now {
-        staged_pattern(host, upload, bake_blank_of(copy.format))
+        let blank = if super::sources::is_base(upload.address) {
+            blank_of(copy.format)
+        } else {
+            bake_blank_of(copy.format)
+        };
+        staged_pattern(host, upload, blank)
     } else {
         staged_blank(host, upload, true)
     }

@@ -460,3 +460,56 @@ fn bake_targets_on_the_card() {
     );
     assert_eq!([targets, drawn, refused].map(release), [0; 3]);
 }
+
+/// On the card, as a skin baked over a base that reads as nothing is grey
+/// rather than black until it is right: a bake's base texture whose memory
+/// is not there takes the neutral blank, and another source takes the
+/// bake's blank, zeros.
+#[test]
+fn bake_bases_read_neutral_when_missing() {
+    use crate::resource::sources::{TEST_WAIT_MS, forget_waits, note_base};
+    use std::sync::atomic::Ordering;
+    use windows::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    forget_waits();
+    TEST_WAIT_MS.store(1, Ordering::Relaxed);
+    let (description, image) = title_image(&pattern(81));
+    let size = image.len();
+    let mut shown = Vec::new();
+    for base in [true, false] {
+        let memory = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!memory.is_null());
+        let address = memory.expose_provenance();
+        if base {
+            note_base(address as u64);
+        }
+        let texture = title_texture_at(address, &description);
+        let (made, views) = heap(0, 64, 1, (0, 0));
+        assert_eq!(made, S_OK);
+        let title = unsafe { Object::<DescriptorHeap>::state(views) };
+        let slot = title.handle(9).unwrap();
+        unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), slot) };
+        bake_from_slot(host, views, || ());
+        let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
+        shown.push(read_back(host, &copy));
+        drop(copy);
+        assert_eq!((release(views), release(texture)), (0, 0));
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
+    }
+    TEST_WAIT_MS.store(0, Ordering::Relaxed);
+    assert!(
+        shown[0]
+            .chunks(4)
+            .all(|texel| texel == [0x80, 0x80, 0x80, 0x7F])
+    );
+    assert!(shown[1].iter().all(|&byte| byte == 0));
+}
