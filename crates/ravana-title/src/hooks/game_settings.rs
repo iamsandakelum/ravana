@@ -7,8 +7,9 @@
 //! ways.
 //!
 //! The Series X values are those the game wrote into its own settings file
-//! on a run as a Series X with nothing of Ravana's in its settings; where
-//! that file names no value, the setting says it is not known yet.
+//! on a run as a Series X with nothing of Ravana's in its settings, and,
+//! where that file names no value, the value the game's own preset put in
+//! its first settings block on a run with none of Ravana's.
 
 /// How a block stores a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +213,16 @@ const QUALITY: &[Choice] = &[
     Choice::whole("ultra", 3),
 ];
 
+/// The quality levels with the level past ultra the game's own preset
+/// gives some settings.
+const QUALITY_PAST_ULTRA: &[Choice] = &[
+    Choice::whole("low", 0),
+    Choice::whole("medium", 1),
+    Choice::whole("high", 2),
+    Choice::whole("ultra", 3),
+    Choice::whole("4", 4),
+];
+
 /// Levels 0 to 3 kept as floats.
 const LEVELS: &[Choice] = &[
     Choice::float("0", 0.0),
@@ -373,7 +384,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x4A0,
         Takes::Reset,
-        None,
+        Some("high"),
     ),
     quality(
         named(
@@ -384,7 +395,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x4B4,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     quality(
         named(
@@ -395,7 +406,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x4B8,
         Takes::Reset,
-        None,
+        Some("high"),
     ),
     quality(
         named(
@@ -406,7 +417,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x4BC,
         Takes::Reset,
-        None,
+        Some("high"),
     ),
     quality(
         named(
@@ -417,7 +428,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x4C0,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     quality(
         named(
@@ -428,7 +439,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x4C8,
         Takes::Reset,
-        None,
+        Some("medium"),
     ),
     whole(
         named(
@@ -443,7 +454,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::whole("1", 1),
             Choice::whole("2", 2),
         ],
-        None,
+        Some("2"),
     ),
     quality(
         named(
@@ -454,29 +465,29 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x4D0,
         Takes::Now,
-        None,
+        Some("high"),
     ),
-    quality(
+    setting(
         named(
             "volumetrics",
             "Fog and light shafts",
-            "Quality of fog, haze and the shafts of light through them.",
+            "Quality of fog, haze and the shafts of light through them; the game's own preset gives them level 4, one past ultra.",
             Group::Lighting,
         ),
-        0x4D8,
-        Takes::Now,
-        None,
+        (0x4D8, Storage::Signed, Takes::Now),
+        QUALITY_PAST_ULTRA,
+        Some("4"),
     ),
-    quality(
+    setting(
         named(
             "water",
             "Water",
-            "Quality of the water's surface.",
+            "Quality of the water's surface; the game's own preset gives it level 4, one past ultra.",
             Group::Water,
         ),
-        0x4DC,
-        Takes::Now,
-        None,
+        (0x4DC, Storage::Signed, Takes::Now),
+        QUALITY_PAST_ULTRA,
+        Some("4"),
     ),
     switch(
         named(
@@ -498,7 +509,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x4F4,
         Takes::Now,
-        None,
+        Some("high"),
     ),
     switch(
         named(
@@ -520,7 +531,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x500,
         Takes::Now,
-        None,
+        Some("high"),
     ),
     whole(
         named(
@@ -547,7 +558,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x508,
         Takes::Reset,
-        None,
+        Some("high"),
     ),
     float(
         named(
@@ -564,7 +575,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         named("fur", "Fur", "Quality of animals' fur.", Group::HairAndFur),
         0x514,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     float(
         named(
@@ -586,7 +597,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x51C,
         Takes::Now,
-        None,
+        Some("high"),
     ),
     quality(
         named(
@@ -597,7 +608,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x520,
         Takes::Now,
-        None,
+        Some("high"),
     ),
     float(
         named(
@@ -853,7 +864,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x564,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     whole(
         named(
@@ -928,7 +939,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x57C,
         Takes::Now,
-        None,
+        Some("ultra"),
     ),
     quality(
         named(
@@ -939,7 +950,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x580,
         Takes::Now,
-        None,
+        Some("ultra"),
     ),
     quality(
         named(
@@ -950,7 +961,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x584,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     whole(
         named(
@@ -973,7 +984,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
             Choice::whole("14/15", 9),
             Choice::whole("29/30", 10),
         ],
-        None,
+        Some("1/1"),
     ),
     quality(
         named(
@@ -984,7 +995,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x59C,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     switch(
         named(
@@ -1006,7 +1017,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x5A4,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     switch(
         named(
@@ -1039,7 +1050,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x5AC,
         Takes::Reset,
-        None,
+        Some("high"),
     ),
     whole(
         named(
@@ -1077,7 +1088,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x5C8,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     switch(
         named(
@@ -1099,7 +1110,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x5D0,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     float(
         named(
@@ -1127,7 +1138,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x5D8,
         Takes::Now,
-        None,
+        Some("ultra"),
     ),
     whole(
         named(
@@ -1157,7 +1168,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x5E0,
         Takes::Reset,
-        None,
+        Some("medium"),
     ),
     switch(
         named(
@@ -1179,7 +1190,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x5EC,
         Takes::Reset,
-        None,
+        Some("high"),
     ),
     whole(
         named(
@@ -1233,7 +1244,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x604,
         Takes::Reset,
-        None,
+        Some("high"),
     ),
     quality(
         named(
@@ -1244,7 +1255,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x608,
         Takes::Now,
-        None,
+        Some("high"),
     ),
     quality(
         named(
@@ -1255,7 +1266,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x60C,
         Takes::Now,
-        None,
+        Some("low"),
     ),
     quality(
         named(
@@ -1266,7 +1277,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x610,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     float(
         named(
@@ -1310,7 +1321,7 @@ pub(crate) const GAME_SETTINGS_1_0_2_1: &[GameSetting] = &[
         ),
         0x61C,
         Takes::Now,
-        None,
+        Some("medium"),
     ),
     float(
         named(
@@ -1525,8 +1536,8 @@ mod tests {
         }
     }
 
-    /// Every group holds a setting, and the Series X values the game's own
-    /// settings file gives are the 42 known.
+    /// Every group holds a setting, and every setting has its Series X
+    /// value, the one the game's own first block holds.
     #[test]
     fn groups_and_series_x_values_are_filled() {
         for group in Group::ALL {
@@ -1540,7 +1551,7 @@ mod tests {
             .iter()
             .filter(|s| s.series_x.is_some())
             .count();
-        assert_eq!((GAME_SETTINGS_1_0_2_1.len(), known), (76, 42));
+        assert_eq!((GAME_SETTINGS_1_0_2_1.len(), known), (76, 76));
     }
 
     /// A choice is found by its text in any case or by its number, and
@@ -1551,6 +1562,7 @@ mod tests {
         let water = find("water");
         assert_eq!(water.choice("HIGH").map(|c| c.bits), Some(2));
         assert_eq!(water.choice("3").map(|c| c.bits), Some(3));
+        assert_eq!(water.choice("4").map(|c| c.bits), Some(4));
         assert_eq!(water.choice("extreme"), None);
         let distance = find("object_distance");
         assert_eq!(
