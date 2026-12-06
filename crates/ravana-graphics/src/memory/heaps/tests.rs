@@ -1,0 +1,204 @@
+//! Buffers cut from kept heaps: a table's pieces split, rest and join, the
+//! fullest heap first, one empty heap kept, a refused memory staying
+//! refused; and on the card, placed buffers that carry bytes, share a heap
+//! across submissions, come back once destroyed, and heaps made resident
+//! once for many buffers.
+
+use std::sync::PoisonError;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
+};
+use windows::core::Interface;
+
+use super::{Cut, HEAP, MOST, Place, STEP, Table, piece_len};
+use crate::host::Host;
+use crate::memory::factory::{self, Buffer, Kind};
+use crate::residency::{self, Maker};
+
+/// A table of stand-in heaps numbered from 1.
+fn table(heaps: u32) -> Table<u32> {
+    let mut table = Table::new();
+    for heap in 1..=heaps {
+        table.add(heap);
+    }
+    table
+}
+
+/// A buffer's bytes take whole 64 KiB in a heap, one step at least, and a
+/// buffer past 32 MiB takes none, being committed.
+#[test]
+fn pieces_are_whole_steps() {
+    assert_eq!(piece_len(0), Some(STEP));
+    assert_eq!(piece_len(1), Some(STEP));
+    assert_eq!(piece_len(STEP), Some(STEP));
+    assert_eq!(piece_len(STEP + 1), Some(2 * STEP));
+    assert_eq!(piece_len(MOST), Some(MOST));
+    assert_eq!(piece_len(MOST + 1), None);
+}
+
+/// Pieces split a heap from its start, one after the other, and the heap's
+/// free bytes and the bytes held follow.
+#[test]
+fn pieces_split_a_heap() {
+    let mut table = table(1);
+    let (first, heap) = table.cut(Place::Upload, STEP).unwrap();
+    let (second, _) = table.cut(Place::Upload, 2 * STEP).unwrap();
+    assert_eq!((heap, first.start(), second.start()), (1, 0, STEP));
+    let figures = table.figures();
+    assert_eq!((figures.held, figures.free), (3 * STEP, HEAP - 3 * STEP));
+}
+
+/// A piece given back rests until the card has finished the submission
+/// signalled when it came back, and only then is cut again; one put back
+/// unused is free at once.
+#[test]
+fn pieces_rest_until_the_card_is_done() {
+    let mut table = table(1);
+    let (first, _) = table.cut(Place::Upload, HEAP).unwrap();
+    table.give(first, 7);
+    assert_eq!(table.rest(6), Vec::<u32>::new());
+    assert_eq!(table.cut(Place::Upload, STEP), None);
+    assert_eq!(table.figures().resting, HEAP);
+    assert_eq!(table.rest(7), Vec::<u32>::new());
+    let (again, _) = table.cut(Place::Upload, STEP).unwrap();
+    assert_eq!(again.start(), 0);
+    table.put_back(again);
+    assert_eq!(table.figures().free, HEAP);
+}
+
+/// Pieces given back join both their neighbours: two holes a step apart
+/// take no piece of two steps until the piece between comes back, and then
+/// one of three steps lies at the heap's start.
+#[test]
+fn pieces_join_both_neighbours() {
+    let mut table = table(1);
+    let cuts: Vec<Cut> = (0..3)
+        .map(|_| table.cut(Place::Card, STEP).unwrap().0)
+        .collect();
+    let (rest, _) = table.cut(Place::Card, HEAP - 3 * STEP).unwrap();
+    assert_eq!(table.cut(Place::Card, STEP), None);
+    table.give(cuts[0], 1);
+    table.give(cuts[2], 1);
+    table.rest(1);
+    assert_eq!(table.cut(Place::Card, 2 * STEP), None);
+    table.give(cuts[1], 1);
+    table.rest(1);
+    let (whole, _) = table.cut(Place::Card, 3 * STEP).unwrap();
+    assert_eq!(whole.start(), 0);
+    table.put_back(whole);
+    table.put_back(rest);
+    assert_eq!(table.figures().free, HEAP);
+}
+
+/// A piece goes to the fullest heap with room for it, not the first: with
+/// half of the first heap free and a quarter of the second, a step goes to
+/// the second, and a piece only the first has room for to the first.
+#[test]
+fn pieces_go_to_the_fullest_heap() {
+    let mut table = table(2);
+    let (_, first) = table.cut(Place::WriteBack, HEAP / 2).unwrap();
+    let (_, second) = table.cut(Place::WriteBack, 3 * HEAP / 4).unwrap();
+    assert_eq!((first, second), (1, 2));
+    let (step, heap) = table.cut(Place::WriteBack, STEP).unwrap();
+    assert_eq!((heap, step.start()), (2, 3 * HEAP / 4));
+    let (larger, heap) = table.cut(Place::WriteBack, HEAP / 4 + STEP).unwrap();
+    assert_eq!((heap, larger.start()), (1, HEAP / 2));
+}
+
+/// Of the heaps left empty, one is kept and the rest are taken out of the
+/// table, their places used again by the next heap added.
+#[test]
+fn one_empty_heap_is_kept() {
+    let mut table = table(3);
+    let (cut, _) = table.cut(Place::ReadBack, STEP).unwrap();
+    assert_eq!(table.rest(0), vec![3]);
+    assert_eq!(table.figures().heaps, 2);
+    table.give(cut, 0);
+    assert_eq!(table.rest(0), vec![2]);
+    assert_eq!(table.add(4), 1);
+    assert_eq!(table.figures().heaps, 2);
+}
+
+/// A memory whose placed buffer the device refused stays refused, its
+/// piece free again.
+#[test]
+fn a_refused_memory_stays_refused() {
+    let mut table = table(1);
+    let (cut, _) = table.cut(Place::Upload, STEP).unwrap();
+    table.refuse(cut);
+    assert!(table.refused);
+    assert_eq!(table.figures().free, HEAP);
+    assert_eq!(table.rest(0), Vec::<u32>::new());
+    assert!(table.refused);
+}
+
+/// The first `len` bytes of `buffer`, mapped, read.
+fn read(buffer: &Buffer, len: usize) -> Vec<u8> {
+    let at = std::ptr::with_exposed_provenance::<u8>(buffer.cpu);
+    unsafe { std::slice::from_raw_parts(at, len) }.to_vec()
+}
+
+/// Writes `bytes` at the start of `buffer`, mapped.
+fn write(buffer: &Buffer, bytes: &[u8]) {
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu);
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len()) };
+}
+
+/// Runs a list on `host`'s queue that copies `len` bytes from `from` to
+/// `to`, and waits for it.
+fn copy_now(host: &Host, from: &Buffer, to: &Buffer, len: u64) {
+    let device = host.device();
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+            .unwrap();
+    unsafe { list.CopyBufferRegion(&to.resource, 0, &from.resource, 0, len) };
+    unsafe { list.Close() }.unwrap();
+    host.run_now(&[Some(list.cast().unwrap())]).unwrap();
+}
+
+/// On the card: two upload buffers cut from a kept heap carry their bytes
+/// in two submissions through a card buffer cut from another into a
+/// read-back buffer; heaps were made resident once each, however many
+/// buffers they hold; and the upload buffers' pieces rest once destroyed
+/// and come back once the card is done.
+#[test]
+fn placed_buffers_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let len: u64 = 3 * STEP + 100;
+    let size = usize::try_from(len).unwrap();
+    let heaps_before = residency::made_by(Maker::Heap);
+    let uploads: Vec<Buffer> = (0..2)
+        .map(|_| factory::cut(host, Kind::Upload, len).unwrap())
+        .collect();
+    let card = factory::cut(host, Kind::Unordered, len).unwrap();
+    let back = factory::make(host, Kind::ReadBack, len).unwrap();
+    let made = residency::made_by(Maker::Heap) - heaps_before;
+    assert!(made <= 2, "{made} heaps made resident for three buffers");
+    for (round, upload) in uploads.iter().enumerate() {
+        let seed = u8::try_from(round * 37 + 11).unwrap();
+        let sent: Vec<u8> = (0..size)
+            .map(|at| u8::try_from(at % 251).unwrap() ^ seed)
+            .collect();
+        write(upload, &sent);
+        copy_now(host, upload, &card, len);
+        copy_now(host, &card, &back, len);
+        assert_eq!(read(&back, size), sent, "round {round}");
+    }
+    let resting = super::figures(Place::Upload).resting;
+    drop(uploads);
+    let rested = super::figures(Place::Upload).resting;
+    assert!(rested >= resting + 2 * piece_len(len).unwrap(), "{rested}");
+    super::sweep(host);
+    let figures = super::figures(Place::Upload);
+    assert!(figures.resting < rested, "{figures:?}");
+    assert!(factory::cut(host, Kind::Upload, len).is_some());
+    drop((card, back));
+}
