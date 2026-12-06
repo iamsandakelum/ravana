@@ -802,6 +802,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_NO_CAPTURE` | `1` | off | Never keeps the pointer in the game's window |
 | `RAVANA_KEEP_ACCESSIBILITY` | `1` | off | Leaves the Sticky Keys shortcut on while the game runs |
 | `RAVANA_INPUT_TRACE` | `1`, `2` | off | `1` logs each change of situation with the signals behind it, each pad the keys make and how long the game took to read it, changes of device and the screens shown; `2` also the game's own input values for menus and the pointer. Keys are never logged by name |
+| `RAVANA_PROMPT_TRACE` | `1` | off | Logs each hint the game draws while the keyboard and mouse are in use, once for each hint, button, situation and key: the game's own input the hint names when it names one, the button the game drew, the situation the keys follow, the key shown, and whether that key is the input's action's or the button's |
 | `RAVANA_PRESS` | presses such as `A@12,key:Enter@46,mouse:Left@52+0.5` | none | Presses at set seconds after the game opens its input, for runs nobody sits at: pad buttons, sticks (`LS-Up`, `RS-Down`) and triggers (`LT`, `RT`), keys (`key:`), mouse buttons (`mouse:`), the wheel (`wheel:Down*3`) and motion (`move:+300,0`). After `+` comes a hold in seconds |
 
 **Logs**
@@ -1247,7 +1248,11 @@ natural thing there: <kbd>W</kbd> walks on foot and accelerates in a car,
 <kbd>Enter</kbd> and a left click accept in menus. Every key is placed on the
 game's own actions, from the game's own pad layout, so a key always does
 exactly what the game's button for that action does, short and long presses
-included.
+included. Hints follow the same actions: each names the key the tables
+below give the game's own action it is for (getting into a car shows
+<kbd>F</kbd>, the handbrake <kbd>Space</kbd>), and a hint the game gives no
+action for, or one of an action of another situation than yours, names the
+key of its button where you are.
 
 | | Works today | Still to come |
 |---|---|---|
