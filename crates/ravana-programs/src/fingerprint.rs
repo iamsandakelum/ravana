@@ -7,6 +7,9 @@
 
 use crate::emit::translate::Options;
 
+#[cfg(test)]
+mod source;
+
 /// The hash of the translator's sources, as hex.
 pub const SOURCE: &str = env!("RAVANA_PROGRAMS_SOURCE");
 
@@ -95,6 +98,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::Path;
 
+    use super::source::outside_tests;
     use super::{Hash128, fingerprint_with, switch_names};
     use crate::emit::translate::Options;
 
@@ -104,29 +108,9 @@ mod tests {
     /// The prefix of the build's own values.
     const BUILT: &str = "RAVANA_PROGRAMS_";
 
-    /// The part of `text` before a test module it ends with, as the build
-    /// reads it.
-    fn outside_tests(text: &str) -> &str {
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let mut offset = 0;
-        for (at, line) in lines.iter().enumerate() {
-            let opens = lines.get(at + 1).is_some_and(|next| {
-                let item = next.trim();
-                item.ends_with('{')
-                    && (item.starts_with("mod ")
-                        || item.starts_with("pub mod ")
-                        || item.starts_with("pub(crate) mod "))
-            });
-            if line.trim() == "#[cfg(test)]" && opens {
-                return &text[..offset];
-            }
-            offset += line.len();
-        }
-        text
-    }
-
     /// Every switch name the translator's own code quotes in the files under
-    /// `folder`: tests files and the test modules files end with left out.
+    /// `folder`: files of tests, `tests.rs` and `*_tests.rs` and those in
+    /// `tests` folders, and the test modules files end with left out.
     fn quoted(folder: &Path, found: &mut BTreeSet<String>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -137,7 +121,11 @@ mod tests {
                 }
                 continue;
             }
-            if path.file_name().is_some_and(|name| name == "tests.rs") {
+            let file = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if file == "tests.rs" || file.ends_with("_tests.rs") {
                 continue;
             }
             let whole = std::fs::read_to_string(&path).unwrap();
