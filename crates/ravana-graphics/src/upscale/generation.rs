@@ -342,8 +342,9 @@ fn tag(
     let (jitter_by, motion_by) = super::record::multipliers();
     let constants = view.constants(jitter_by, motion_by);
     let set = unsafe { (library.set_constants)(&raw const constants, token, viewport) };
-    let mut depth = abi::Resource::texture(noted.depth.texture().as_raw(), noted.depth.state());
-    let mut motion = abi::Resource::texture(noted.motion.texture().as_raw(), noted.motion.state());
+    let mut depth = abi::Resource::texture(noted.depth.texture().as_raw(), noted.depth.state_now());
+    let mut motion =
+        abi::Resource::texture(noted.motion.texture().as_raw(), noted.motion.state_now());
     let mut layer = interface
         .filter(|_| !INTERFACE_REFUSED.load(Ordering::Relaxed))
         .map(|(texture, state)| abi::Resource::texture(texture.as_raw(), state));

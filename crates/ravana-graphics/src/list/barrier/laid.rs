@@ -57,8 +57,10 @@ pub const fn twin_crossing(from: u32, to: u32) -> Option<bool> {
 }
 
 /// The texture barrier the title's entry `entry` comes to on the laid copy
-/// `copy`, each side as the PC takes it on the copy's flags.
+/// `copy`, each side as the PC takes it on the copy's flags, its stages and
+/// accesses as [`known_or_any`] has them.
 pub fn on_copy(entry: &TitleTexture, copy: &PcTexture) -> TitleTexture {
+    let entry = &known_or_any(entry);
     let flags = copy.flags();
     let [before, after] =
         [0, 1].map(|at| layouts::side(entry.layout[at], entry.access[at], entry.sync[at], flags));
@@ -70,6 +72,33 @@ pub fn on_copy(entry: &TitleTexture, copy: &PcTexture) -> TitleTexture {
         range: entry.range,
         flags: entry.flags,
         pad: 0,
+    }
+}
+
+/// `entry` with stages and accesses the PC takes: the title's where its
+/// mappings give them all, else every stage and any access on both sides,
+/// counted, no stage and no access on a side of no layout.
+pub fn known_or_any(entry: &TitleTexture) -> TitleTexture {
+    let scope = Scope {
+        sync: entry.sync,
+        access: entry.access,
+    };
+    if scope.known() {
+        return *entry;
+    }
+    tally(Counted::Unknown, 1);
+    let side = |layout: u32| {
+        if layout == UNDEFINED {
+            (SYNC_NONE, ACCESS_NO_ACCESS)
+        } else {
+            (scopes::SYNC_ALL, scopes::ACCESS_COMMON)
+        }
+    };
+    let [before, after] = entry.layout.map(side);
+    TitleTexture {
+        sync: [before.0, after.0],
+        access: [before.1, after.1],
+        ..*entry
     }
 }
 
@@ -415,10 +444,13 @@ pub enum Counted {
     Disagreed = 6,
     /// Layout changes Ravana recorded around its own work on laid copies.
     Brackets = 7,
+    /// Texture entries with stages or accesses outside the title's
+    /// mappings, given every stage and any access.
+    Unknown = 8,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 8;
+const COUNTED: usize = 9;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -460,6 +492,7 @@ fn speak(frames: u64, _long: bool) {
         full_transitions = %per(Counted::FullTransitions),
         disagreed = counts[Counted::Disagreed as usize],
         brackets = %per(Counted::Brackets),
+        unknown = counts[Counted::Unknown as usize],
         "the title's texture barriers per frame on the layouts it states (RAVANA_TITLE_BARRIERS=2)"
     );
 }

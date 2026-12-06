@@ -54,6 +54,25 @@ fn entries_cross_into_and_out_of_unordered_access() {
     assert_eq!(twin_crossing(COMMON, DEPTH_STENCIL_WRITE), None);
 }
 
+/// An entry with a stage or access outside the title's mappings takes
+/// every stage and any access, no stage and no access on a side of no
+/// layout; one within them stands as it is.
+#[test]
+fn unknown_scopes_take_every_stage() {
+    let known = entry(
+        0,
+        [0x40, 0x10],
+        [0x8, 0x80],
+        [RENDER_TARGET, SHADER_RESOURCE],
+    );
+    let kept = super::known_or_any(&known);
+    assert_eq!((kept.sync, kept.access), (known.sync, known.access));
+    let odd = entry(0, [0x40, 0x4000], [0x8, 0x80], [UNDEFINED, SHADER_RESOURCE]);
+    let taken = super::known_or_any(&odd);
+    assert_eq!((taken.sync, taken.access), ([0, 0x1], [0x8000_0000, 0]));
+    assert_eq!(taken.layout, odd.layout);
+}
+
 /// Unordered writes of Ravana's own are held in the unordered layouts and
 /// the direct queue's common one; its other uses as the layouts say.
 #[test]

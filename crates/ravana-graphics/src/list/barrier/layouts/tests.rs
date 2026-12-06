@@ -128,6 +128,20 @@ fn states_stand_for_layouts() {
     assert_eq!(of_state(0x80 | 0x800), GENERIC_READ);
 }
 
+/// Each layout stands for the legacy state that allows what it does, a
+/// compute queue's as the general one's, the common state for the rest.
+#[test]
+fn layouts_stand_for_states() {
+    assert_eq!(super::state_of(COMMON), 0);
+    assert_eq!(super::state_of(RENDER_TARGET), 0x4);
+    assert_eq!(super::state_of(26), 0x8);
+    assert_eq!(super::state_of(DEPTH_STENCIL_READ), 0x20);
+    assert_eq!(super::state_of(GENERIC_READ), 0xC0 | 0x800);
+    assert_eq!(super::state_of(DIRECT_GENERIC_READ), 0x20 | 0xC0 | 0x800);
+    assert_eq!(super::state_of(DISPLAYED), 0);
+    assert_eq!(super::state_of(UNDEFINED), 0);
+}
+
 /// Shaders' reads, copies' reads and copies' writes are held in the
 /// layouts that allow them and in no other; the title writes in targets,
 /// unordered access, depth writes and copy and resolve destinations, a

@@ -170,6 +170,28 @@ pub const fn of_state(state: u32) -> u32 {
     }
 }
 
+/// The legacy state that stands for `layout`, for what knows a copy by
+/// legacy states alone: the reads a read layout allows, the depth read with
+/// them in the direct queue's generic read, the common state for a layout
+/// no state stands for.
+pub const fn state_of(layout: u32) -> u32 {
+    match general(layout) {
+        GENERIC_READ => 0xC0 | 0x800,
+        RENDER_TARGET => 0x4,
+        UNORDERED_ACCESS | DIRECT_UNORDERED_ACCESS => 0x8,
+        DEPTH_STENCIL_WRITE => 0x10,
+        DEPTH_STENCIL_READ => 0x20,
+        SHADER_RESOURCE | DIRECT_SHADER_RESOURCE => 0xC0,
+        COPY_SOURCE | 22 => 0x800,
+        COPY_DEST | 23 => 0x400,
+        RESOLVE_SOURCE => 0x2000,
+        RESOLVE_DEST => 0x1000,
+        SHADING_RATE_SOURCE => 0x100_0000,
+        DIRECT_GENERIC_READ => 0x20 | 0xC0 | 0x800,
+        _ => 0,
+    }
+}
+
 /// Whether a copy in `layout` takes `access` of Ravana's own, shaders'
 /// reads, copies' reads or writes, without a change of layout.
 pub const fn holds(layout: u32, access: u32) -> bool {

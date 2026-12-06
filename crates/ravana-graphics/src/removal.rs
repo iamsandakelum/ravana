@@ -16,16 +16,18 @@
 //! turns the debug layer on too, which checks every call at a great cost
 //! of speed: what it refuses goes into the log after each submission, and
 //! the first error into the report, so a device the runtime removed over
-//! a call it refused, which the records cannot tell, names the call.
+//! a call it refused, which the records cannot tell, names the call. With
+//! `2` the layer checks the card's work as it runs too, its GPU-based
+//! validation, at a far greater cost.
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_AUTO_BREADCRUMB_NODE1, D3D12_DRED_ALLOCATION_NODE1, D3D12_DRED_DEVICE_STATE,
     D3D12_DRED_DEVICE_STATE_FAULT, D3D12_DRED_DEVICE_STATE_HUNG, D3D12_DRED_DEVICE_STATE_PAGEFAULT,
     D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12_DRED_PAGE_FAULT_OUTPUT1, D3D12_MESSAGE,
     D3D12_MESSAGE_SEVERITY_ERROR, D3D12GetDebugInterface, ID3D12CommandList, ID3D12Debug,
-    ID3D12Device, ID3D12DeviceRemovedExtendedData1, ID3D12DeviceRemovedExtendedData2,
+    ID3D12Debug1, ID3D12Device, ID3D12DeviceRemovedExtendedData1, ID3D12DeviceRemovedExtendedData2,
     ID3D12DeviceRemovedExtendedDataSettings, ID3D12DeviceRemovedExtendedDataSettings1,
     ID3D12InfoQueue, ID3D12Object,
 };
@@ -34,8 +36,17 @@ use windows::core::{Interface, PCWSTR};
 /// Whether the records are kept: `RAVANA_DRED`, on unless 0.
 static KEPT: Flag = Flag::new("RAVANA_DRED", Rule::OnUnlessZero);
 
-/// Whether the debug layer checks every call: `RAVANA_D3D12_DEBUG=1`.
-static DEBUG_LAYER: Flag = Flag::new("RAVANA_D3D12_DEBUG", Rule::OnlyIfOne);
+/// How far the debug layer checks: `RAVANA_D3D12_DEBUG`, 1 for every
+/// call, 2 for the card's work as it runs too; off otherwise.
+static DEBUG_LAYER: Number = Number::new("RAVANA_D3D12_DEBUG");
+
+/// How far the debug layer checks, as `RAVANA_D3D12_DEBUG` asks: 0, 1 or 2.
+fn layer_level() -> i64 {
+    DEBUG_LAYER
+        .get()
+        .filter(|level| (1..=2).contains(level))
+        .unwrap_or(0)
+}
 
 /// Operations shown on each side of the one a list stopped at.
 const AROUND: usize = 4;
@@ -164,10 +175,11 @@ pub fn turn_on() -> bool {
 }
 
 /// Turns the debug layer on for the devices made after, when
-/// `RAVANA_D3D12_DEBUG=1` asks for it: whether it is on, warned of when
-/// the system has no layer.
+/// `RAVANA_D3D12_DEBUG=1` asks for it, checking the card's work as it runs
+/// too with 2: whether it is on, warned of when the system has no layer.
 pub fn turn_on_layer() -> bool {
-    if !DEBUG_LAYER.on() {
+    let level = layer_level();
+    if level == 0 {
         return false;
     }
     let mut debug: Option<ID3D12Debug> = None;
@@ -177,6 +189,11 @@ pub fn turn_on_layer() -> bool {
         return false;
     };
     unsafe { debug.EnableDebugLayer() };
+    if level == 2
+        && let Ok(checks) = debug.cast::<ID3D12Debug1>()
+    {
+        unsafe { checks.SetEnableGPUBasedValidation(true) };
+    }
     true
 }
 
@@ -184,7 +201,7 @@ pub fn turn_on_layer() -> bool {
 /// each, and gives the first error or corruption among it; none without
 /// the layer.
 pub fn layer_messages(device: &ID3D12Device) -> Option<String> {
-    if !DEBUG_LAYER.on() {
+    if layer_level() == 0 {
         return None;
     }
     let queue = device.cast::<ID3D12InfoQueue>().ok()?;

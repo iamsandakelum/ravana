@@ -242,6 +242,21 @@ impl PcTexture {
         !matches!(self.moves, Moves::ByUses)
     }
 
+    /// Its state after the lists submitted so far as legacy barriers know
+    /// it: a laid copy's whole layout as the state that stands for it, the
+    /// common state where its subresources differ.
+    pub fn state_now(&self) -> u32 {
+        self.laid().map_or_else(
+            || self.state(),
+            |kept| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .layout_of(layouts::WHOLE)
+                    .map_or(COMMON, layouts::state_of)
+            },
+        )
+    }
+
     /// The title level that is the copy's level 0.
     pub fn base(&self) -> u32 {
         self.base
