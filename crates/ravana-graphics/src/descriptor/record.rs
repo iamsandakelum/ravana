@@ -3,7 +3,9 @@
 //! keeps what was there. The two bits at the top of `g` say what the 62
 //! bits below hold: an entry of the view table at a generation, a whole
 //! constant view by address and size code, a view of placed memory by
-//! address and pattern number, or nothing.
+//! address and pattern number, or under the last kind a view of a token's
+//! texture by the token's 40 bits a record carries and pattern number, a
+//! payload of 0 there being nothing.
 
 /// The tag of a view or sampler record.
 pub const VIEW_TAG: u32 = u32::from_le_bytes(*b"Rv:v");
@@ -56,6 +58,13 @@ pub enum Named {
     Placed {
         /// Its address.
         address: u64,
+        /// Its pattern's number.
+        pattern: u32,
+    },
+    /// A view of a token's texture.
+    Token {
+        /// The token's bits a record carries, never 0.
+        bits: u64,
         /// Its pattern's number.
         pattern: u32,
     },
@@ -119,6 +128,13 @@ pub fn words(named: Named) -> Option<(u32, u32)> {
                 ))
             }
         }
+        Named::Token { bits, pattern } => {
+            if bits == 0 || bits >> PLACED_ADDRESS_BITS != 0 || pattern >= MOST_PATTERNS {
+                None
+            } else {
+                Some(split(3, bits | u64::from(pattern) << PLACED_ADDRESS_BITS))
+            }
+        }
         Named::Nothing => Some(split(3, 0)),
     }
 }
@@ -139,7 +155,11 @@ pub fn named(i: u32, g: u32) -> Named {
             address: payload & ((1 << PLACED_ADDRESS_BITS) - 1),
             pattern: u32::try_from(payload >> PLACED_ADDRESS_BITS).unwrap_or(u32::MAX),
         },
-        _ => Named::Nothing,
+        _ if payload == 0 => Named::Nothing,
+        _ => Named::Token {
+            bits: payload & ((1 << PLACED_ADDRESS_BITS) - 1),
+            pattern: u32::try_from(payload >> PLACED_ADDRESS_BITS).unwrap_or(u32::MAX),
+        },
     }
 }
 
