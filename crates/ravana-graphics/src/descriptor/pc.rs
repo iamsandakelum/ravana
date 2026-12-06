@@ -5,14 +5,18 @@
 //! the title writes is made from its record, built in this thread's
 //! staging slot and copied in; scratch slots are taken in runs by the
 //! lists that bind views of their own and given back once those lists
-//! have run.
+//! have run. With `RAVANA_BUFFER_VIEWS_FOR_DRAWS=1` a view of buffer
+//! memory made not for a draw, as the title writes it or a round follows
+//! it, looks nothing up: no copy of title memory is found or made, nor its
+//! window on the card, and the slot shows the null of its kind until a
+//! draw that reads it makes it, as spec 05 3.12 leaves such views.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW,
     D3D12_COMPARISON_FUNC_NEVER, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -76,6 +80,17 @@ const MOST_CONSTANT: u32 = 65_536;
 
 /// Scratch slots `RAVANA_DYNAMIC_SLOTS` asks for.
 static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
+
+/// Whether views of buffer memory are made only for the draws and passes
+/// that read them: `RAVANA_BUFFER_VIEWS_FOR_DRAWS`, only with 1.
+static BUFFER_VIEWS_FOR_DRAWS: Flag = Flag::new("RAVANA_BUFFER_VIEWS_FOR_DRAWS", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread leaves views of buffer memory to the
+    /// draws whatever the switch says.
+    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 thread_local! {
     /// This thread's staging slots: a processor-only heap of one view
@@ -1544,14 +1559,50 @@ fn unfit(copy: u32, asked: u32, unordered: bool) -> Option<Shows> {
     None
 }
 
+/// Whether views of buffer memory are made only for the draws and passes
+/// that read them: `RAVANA_BUFFER_VIEWS_FOR_DRAWS`, or a test on this thread
+/// that turned it on.
+pub fn buffer_views_for_draws() -> bool {
+    #[cfg(test)]
+    if TESTED.get() {
+        return true;
+    }
+    BUFFER_VIEWS_FOR_DRAWS.on()
+}
+
+/// Whether `view` reads buffer memory through a copy of title memory, spec
+/// 05 3.12 step 7.3: a constant view, a shader or unordered view of a
+/// buffer object or with a buffer's description, and a placed buffer view;
+/// making one finds or makes the copy, and its window on the card.
+fn reads_buffer_memory(view: &TitleView) -> bool {
+    match view {
+        TitleView::Constant { .. } => true,
+        &TitleView::Resource {
+            resource,
+            description,
+        }
+        | &TitleView::Unordered {
+            resource,
+            description,
+            ..
+        } => is_buffer(resource, description),
+        TitleView::Placed { resource, .. } => resource[0] == 1,
+        TitleView::PcSampler(_) | TitleView::ConsoleSampler(_) => false,
+    }
+}
+
 /// Makes the PC descriptor of `view` at `at`: what it shows when it was
-/// made.
+/// made; none, nothing looked up, for a view of buffer memory not for a
+/// draw while such views are left to the draws ([`buffer_views_for_draws`]).
 fn make_view(
     host: &Host,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     view: &TitleView,
     for_draw: bool,
 ) -> Option<Shows> {
+    if !for_draw && buffer_views_for_draws() && reads_buffer_memory(view) {
+        return None;
+    }
     let device = host.device();
     match *view {
         TitleView::Constant { address, size } => make_constant_view(host, at, address, size),
