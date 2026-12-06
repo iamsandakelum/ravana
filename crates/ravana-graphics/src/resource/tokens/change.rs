@@ -1,0 +1,291 @@
+//! A change of a token's level set: the hand-out's, of the levels from its
+//! first on, or one a new first level opens. Each has a texture of its own
+//! holding its levels from its first, every slice, and brings the levels
+//! the token did not hold before it. It is complete once issued with every
+//! buffer read for it landed and detiled, and a token's changes complete in
+//! the order they were opened: at completion the levels it keeps are copied
+//! on the card from the texture the token shows, its texture becomes the
+//! token's, and it enters the store when it holds every piece of its
+//! levels. A change the store answered reads nothing and shows the store's
+//! texture in its turn.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use super::detile::{self, Levels, Shape};
+use super::ops::{Op, Showing};
+use super::record::{Name, Record};
+use super::{Count, Premise, Reach};
+
+/// A change of a token's level set.
+#[derive(Debug)]
+pub(super) struct Change {
+    /// Its number among the token's changes.
+    pub(super) id: u64,
+    /// The first title level the token holds once it is complete.
+    pub(super) first: u32,
+    /// The title levels it brings, `[from, to)`: those the token did not
+    /// hold before it, none for a drop.
+    pub(super) new: (u32, u32),
+    /// Its texture; none where no shape takes the description.
+    pub(super) levels: Option<Arc<Levels>>,
+    /// Its buffers not yet landed and detiled.
+    pub(super) open: u32,
+    /// Whether every read of it was asked for.
+    pub(super) issued: bool,
+    /// The pieces its buffers brought, by title level and slice.
+    pub(super) done: BTreeSet<(u32, u32)>,
+    /// The name of its texture, when the token's content has one.
+    pub(super) name: Option<Name>,
+    /// Whether the store answered it: it is one of its texture's users and
+    /// reads nothing.
+    pub(super) found: bool,
+}
+
+/// Opens a change of `record` to the levels from `first` on, bringing the
+/// levels `new`: with the store's texture of its name when keeping and the
+/// store has it, else a texture of its own.
+pub(super) fn open(record: &mut Record, reach: &mut Reach<'_>, first: u32, new: (u32, u32)) {
+    let shape = detile::shape(&record.key, first);
+    let name = record
+        .range
+        .content
+        .filter(|_| !record.range.cpu_read)
+        .map(|content| Name {
+            path: content.path,
+            index: content.index,
+            first,
+        });
+    let found = match (&shape, name) {
+        (Some(_), Some(name)) if reach.keep => reach.store.find(name, &record.key, reach.counts),
+        _ => None,
+    };
+    if shape.is_none() {
+        let (texinfo, class) = (record.range.texinfo, record.range.class);
+        reach.counts.premise(Premise::Misplaced, || {
+            format!("no console layout takes texinfo {texinfo:#x}'s description (class {class:#x}): its levels are not uploaded")
+        });
+    }
+    let answered = found.is_some();
+    let levels = found.or_else(|| shape.map(Levels::new));
+    let id = record.next_change;
+    record.next_change += 1;
+    record.target = first;
+    record.changes.push_back(Change {
+        id,
+        first,
+        new,
+        levels,
+        open: 0,
+        issued: false,
+        done: BTreeSet::new(),
+        name,
+        found: answered,
+    });
+}
+
+/// Completes `token`'s changes that are complete, oldest first, each only
+/// once the one before it is.
+pub(super) fn advance(token: u64, record: &mut Record, reach: &mut Reach<'_>) {
+    while record
+        .changes
+        .front()
+        .is_some_and(|change| change.issued && change.open == 0)
+    {
+        let Some(change) = record.changes.pop_front() else {
+            break;
+        };
+        complete(token, record, reach, &change);
+    }
+}
+
+/// `change` of `token` is complete: the levels it keeps are copied on the
+/// card from the texture the token shows into its own, which the token
+/// shows from now on; its texture enters the store when it holds every
+/// piece of its levels, and the texture shown before is let go. A change
+/// that brings nothing and keeps the first level shown changes nothing.
+fn complete(token: u64, record: &mut Record, reach: &mut Reach<'_>, change: &Change) {
+    let Some(levels) = change.levels.clone() else {
+        return;
+    };
+    if change.found {
+        show_found(token, record, reach, change, levels);
+        return;
+    }
+    let shape = Arc::clone(levels.shape());
+    let missing = missing_pieces(&shape, change);
+    if missing > 0 {
+        let new = change.new;
+        reach.counts.premise(Premise::Misplaced, || {
+            format!("token {token:#x}: {missing} pieces of levels {}..{} it brings were whole in no read: not uploaded", new.0, new.1)
+        });
+    }
+    let nothing_new = change.new.0 == change.new.1;
+    if nothing_new
+        && record
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.first == change.first)
+    {
+        return;
+    }
+    let (ops, kept_whole) = kept_copies(token, record, reach, change, &levels);
+    let whole = missing == 0 && kept_whole;
+    exchange(token, reach, change.first, &levels, ops);
+    let indexed = match change.name {
+        Some(name) if whole && reach.keep => reach
+            .store
+            .enter(name, record.key, &levels, reach.counts)
+            .then_some(name),
+        _ => None,
+    };
+    release_shown(record, reach);
+    record.shown = Some(Showing {
+        first: change.first,
+        levels,
+    });
+    record.shown_name = indexed;
+    record.shown_whole = whole;
+}
+
+/// `change`, answered by the store with `levels`, is complete: shown with
+/// no copy, unless the token shows it already, when the change's hold on
+/// it goes.
+fn show_found(
+    token: u64,
+    record: &mut Record,
+    reach: &mut Reach<'_>,
+    change: &Change,
+    levels: Arc<Levels>,
+) {
+    let Some(name) = change.name else {
+        return;
+    };
+    let same = record
+        .shown
+        .as_ref()
+        .is_some_and(|shown| Arc::ptr_eq(&shown.levels, &levels));
+    if same {
+        reach.store.release(name, &levels, reach.counts);
+        return;
+    }
+    exchange(token, reach, change.first, &levels, Vec::new());
+    release_shown(record, reach);
+    record.shown = Some(Showing {
+        first: change.first,
+        levels,
+    });
+    record.shown_name = Some(name);
+    record.shown_whole = true;
+}
+
+/// The pieces of the levels `change` brings that none of its buffers
+/// brought.
+fn missing_pieces(shape: &Shape, change: &Change) -> usize {
+    let layout = shape.layout();
+    let slices = shape.slices();
+    (change.new.0..change.new.1.min(layout.desc.mips))
+        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+        .filter(|piece| !change.done.contains(piece))
+        .count()
+}
+
+/// The card copies of the levels `change` keeps, from the texture `token`
+/// shows into `levels`, as one [`Op::Copy`], and whether its texture holds
+/// every piece of them from a texture that held every piece of its own:
+/// a kept piece that either texture lacks, or no texture shown at all,
+/// stays zero (said).
+fn kept_copies(
+    token: u64,
+    record: &Record,
+    reach: &Reach<'_>,
+    change: &Change,
+    levels: &Arc<Levels>,
+) -> (Vec<Op>, bool) {
+    let shape = levels.shape();
+    let kept: Vec<u32> = (change.first..shape.layout().desc.mips)
+        .filter(|level| !(change.new.0..change.new.1).contains(level))
+        .collect();
+    if kept.is_empty() {
+        return (Vec::new(), true);
+    }
+    let Some(shown) = record.shown.as_ref() else {
+        reach.counts.premise(Premise::Misplaced, || {
+            format!("token {token:#x} keeps levels {kept:?} it never held: not uploaded")
+        });
+        return (Vec::new(), false);
+    };
+    let old = shown.levels.shape();
+    let mut pairs = Vec::new();
+    let mut lacking = 0_u64;
+    let mut bytes = 0_u64;
+    for level in kept {
+        for slice in 0..shape.slices() {
+            match (
+                old.subresource(level, slice),
+                shape.subresource(level, slice),
+            ) {
+                (Some(from), Some(to)) => {
+                    pairs.push((from, to));
+                    bytes += shape.footprint(to).map_or(0, |footprint| {
+                        u64::from(footprint.placed.pitch)
+                            * u64::from(footprint.rows)
+                            * u64::from(footprint.placed.depth.max(1))
+                    });
+                }
+                _ => lacking += 1,
+            }
+        }
+    }
+    if lacking > 0 {
+        reach.counts.premise(Premise::Misplaced, || {
+            format!(
+                "token {token:#x}: {lacking} pieces of the levels it keeps are not in its texture"
+            )
+        });
+    }
+    reach.counts.add(
+        Count::CardCopies,
+        u64::try_from(pairs.len()).unwrap_or(u64::MAX),
+    );
+    reach.counts.add(Count::CardBytes, bytes);
+    let ops = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        vec![Op::Copy {
+            from: Arc::clone(&shown.levels),
+            into: Arc::clone(levels),
+            pairs,
+        }]
+    };
+    (ops, record.shown_whole && lacking == 0)
+}
+
+/// `levels`, from title level `first`, is `token`'s texture from now on,
+/// after `ops`: the entry and the ops together under the queue's lock.
+fn exchange(token: u64, reach: &Reach<'_>, first: u32, levels: &Arc<Levels>, ops: Vec<Op>) {
+    reach.counts.add(Count::Exchanged, 1);
+    let showing = Showing {
+        first,
+        levels: Arc::clone(levels),
+    };
+    reach.queue().exchange(token, showing, ops);
+}
+
+/// The store's texture `record` shows is let go by it.
+fn release_shown(record: &Record, reach: &mut Reach<'_>) {
+    if let (Some(name), Some(shown)) = (record.shown_name, record.shown.as_ref()) {
+        reach.store.release(name, &shown.levels, reach.counts);
+    }
+}
+
+/// Every texture of the store `record` uses, its answered changes' and the
+/// one it shows, is let go by it.
+pub(super) fn let_go(record: &Record, reach: &mut Reach<'_>) {
+    for change in record.changes.iter().filter(|change| change.found) {
+        if let (Some(name), Some(levels)) = (change.name, change.levels.as_ref()) {
+            reach.store.release(name, levels, reach.counts);
+        }
+    }
+    release_shown(record, reach);
+}
