@@ -10,9 +10,14 @@
 //! value of the wave other than so. A whole-wave section's values take
 //! what the console's lanes make of them: a reduction of a plain value is
 //! a total, a prefix sum of one a place, and so is either of a total under
-//! a mask of the first lane.
+//! a mask of the first lane. With the further rules, a lane's number made
+//! by counting the lanes below it in a constant mask is plain, a 24-bit
+//! multiply-add of a place by a plain size keeps the place or the base, a
+//! guarded write of a plain value over a value of the wave stays plain to
+//! what reads it under the same guard in the same block, and a program
+//! whose group shares a counter in LDS may reserve on it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::attempt::has_effect;
 use super::section::{Reduction, Simulated, section_end_in, simulated};
@@ -20,7 +25,7 @@ use crate::front::graph::reverse_postorder;
 use crate::front::ir::{Op, Program, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::{EXEC, Field};
-use crate::lanes::bdd::Atom;
+use crate::lanes::bdd::{Atom, Node};
 use crate::lanes::form::{LaneExit, LaneForm};
 
 /// The rounds the classes may take to settle.
@@ -43,6 +48,21 @@ const PREFIX_AS_DATA: &str = "a lane's place in the wave used without a reserved
 /// Why a program whose first lane writes other than its reservation is
 /// refused.
 const FIRST_WRITES: &str = "a write by the wave's first lane other than its reservation";
+
+/// The rules the check takes beyond its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Rules {
+    /// A lane's number `v_mbcnt` makes of a constant mask is plain, as
+    /// local waves give each lane the console's; a place times a plain size
+    /// by `v_mad_u32_u24`, onto the base or not, is the base or a place;
+    /// and a guarded write of a plain value over a value of the wave,
+    /// mixed, is plain to what reads it under the same guard in the same
+    /// block, as is a write over such a value.
+    pub(crate) further: bool,
+    /// The first lane may reserve with `ds_add_rtn_u32` on a counter in
+    /// the group's LDS, as it does with an atomic of the buffer.
+    pub(crate) lds_counter: bool,
+}
 
 /// What a value holds of the wave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,10 +155,11 @@ impl Class {
     }
 }
 
-/// Checks the allocation idiom over `program`, whose lane form is `lanes`:
-/// every value classed, the classes taken over the program in reverse
-/// postorder until they and the masks of the wave's first lane settle, at
-/// most 16 rounds, then the program checked once more.
+/// Checks the allocation idiom over `program`, whose lane form is `lanes`,
+/// with `rules` besides the check's own: every value classed, the classes
+/// taken over the program in reverse postorder until they and the masks of
+/// the wave's first lane settle, at most 16 rounds, then the program
+/// checked once more.
 ///
 /// # Errors
 ///
@@ -148,20 +169,24 @@ impl Class {
 pub(crate) fn check_local_idiom(
     program: &Program,
     lanes: &LaneForm,
+    rules: Rules,
 ) -> Result<(), (u32, &'static str)> {
     let (order, place) = reverse_postorder(program);
     let mut check = Check {
         program,
         lanes,
+        rules,
         place,
         classes: vec![Class::Plain; program.values as usize + 1],
         firsts: BTreeSet::new(),
+        held: BTreeMap::new(),
         changed: false,
         strict: false,
     };
     let mut settled = false;
     for _ in 0..ROUNDS {
         check.changed = false;
+        check.held.clear();
         for &block in &order {
             check.block(block)?;
         }
@@ -174,6 +199,7 @@ pub(crate) fn check_local_idiom(
         return Err((0, MIXED));
     }
     check.strict = true;
+    check.held.clear();
     for &block in &order {
         check.block(block)?;
     }
@@ -186,6 +212,8 @@ struct Check<'a> {
     program: &'a Program,
     /// Its lane form.
     lanes: &'a LaneForm,
+    /// The rules taken beyond the check's own.
+    rules: Rules,
     /// Each block's place in reverse postorder; `usize::MAX` for one not
     /// reached.
     place: Vec<usize>,
@@ -193,6 +221,10 @@ struct Check<'a> {
     classes: Vec<Class>,
     /// The low dwords of the masks of the wave's first lane.
     firsts: BTreeSet<Value>,
+    /// The values a guarded write made plain in its own lanes alone, mixed
+    /// where lanes outside the guard keep a value of the wave, by the
+    /// block and guard of the write, gathered anew each pass.
+    held: BTreeMap<Value, (usize, Node)>,
     /// Whether a class or mask changed in this round.
     changed: bool,
     /// Whether an instruction that does not keep the idiom refuses the
@@ -345,6 +377,14 @@ impl Check<'_> {
         )
     }
 
+    /// Whether source `index` of `op` is an SGPR.
+    fn scalar_source(op: &Op, index: usize) -> bool {
+        matches!(
+            op.fields.sources.get(index).copied().flatten(),
+            Some(Field::Scalar { .. })
+        )
+    }
+
     /// Whether source `index` of `op` is the constant 0.
     fn zero_source(op: &Op, index: usize) -> bool {
         matches!(
@@ -371,38 +411,31 @@ impl Check<'_> {
     }
 
     /// Takes `op` of `block`: classes what it writes, or refuses where it
-    /// does not keep the idiom and the pass is strict.
+    /// does not keep the idiom and the pass is strict. A guarded write of a
+    /// plain value over a value of the wave leaves that value in the lanes
+    /// outside the guard, so it is mixed; with the further rules it is held
+    /// plain to what reads it under the same guard in the same block, as a
+    /// guard follows registers one run of a block does not change, and so
+    /// is a guarded write over a value so held.
     fn op(&mut self, block: usize, op: &Op) -> Result<(), (u32, &'static str)> {
         let offset = op.machine.offset;
-        let wild = op
-            .reads
-            .iter()
-            .filter(|&&(register, _)| !Self::implicit(op, register))
-            .map(|&(_, value)| self.class(value))
-            .find(|class| class.wild());
-        if let Some(&(_, value)) = op
-            .reads
-            .iter()
-            .find(|&&(register, value)| Self::implicit(op, register) && self.class(value).wild())
-        {
-            return self.refuse(op, offset, self.class(value).refusal());
-        }
-        if has_effect(op) && self.under_first(op) && !self.reservation(op) {
-            return self.refuse(op, offset, FIRST_WRITES);
-        }
-        let class = match self.rule(op, wild) {
-            Ok(class) => class,
-            Err(reason) => return self.refuse(op, offset, reason),
-        };
-        let guarded = self
+        let guard = self
             .lanes
             .guards
             .get(block)
             .and_then(|guards| guards.get(self.index_of(block, op)))
             .copied()
-            .flatten()
-            .is_some();
-        self.mark_firsts(op);
+            .flatten();
+        let held = self.hold(block, guard, op);
+        let classed = self.classed(op);
+        if classed.is_ok() {
+            self.mark_firsts(op);
+        }
+        self.release(&held);
+        let class = match classed {
+            Ok(class) => class,
+            Err(reason) => return self.refuse(op, offset, reason),
+        };
         for &(register, value) in &op.writes {
             if register == Register::SCC {
                 let scc = if op.machine.name().starts_with("s_bcnt1_i32") || !class.wild() {
@@ -416,16 +449,88 @@ impl Check<'_> {
             if self.mask(value) {
                 continue;
             }
-            let over = op.read(register).map(|old| self.class(old));
-            let mixed = guarded
-                && register.is_vector()
+            let old = op.read(register);
+            let over = old.map(|old| self.class(old));
+            let chained = self.rules.further
+                && over == Some(Class::Mixed)
+                && old.is_some_and(|old| self.held.contains_key(&old));
+            let mixed = register.is_vector()
                 && class == Class::Plain
-                && over.is_some_and(|old| {
-                    matches!(old, Class::First | Class::Total(_) | Class::Prefix)
-                });
+                && (chained
+                    || over.is_some_and(|old| {
+                        matches!(old, Class::First | Class::Total(_) | Class::Prefix)
+                    }));
+            let mixed = match guard {
+                Some(guard) if mixed => {
+                    if self.rules.further {
+                        self.held.insert(value, (block, guard));
+                    }
+                    true
+                }
+                _ => false,
+            };
             self.set(value, if mixed { Class::Mixed } else { class });
         }
         Ok(())
+    }
+
+    /// The class `op` gives what it writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns why `op` does not keep the idiom: it reads a value of the
+    /// wave other than through a named operand, its first lane writes other
+    /// than its reservation, or its rule refuses it.
+    fn classed(&self, op: &Op) -> Result<Class, &'static str> {
+        let wild = op
+            .reads
+            .iter()
+            .filter(|&&(register, _)| !Self::implicit(op, register))
+            .map(|&(_, value)| self.class(value))
+            .find(|class| class.wild());
+        if let Some(&(_, value)) = op
+            .reads
+            .iter()
+            .find(|&&(register, value)| Self::implicit(op, register) && self.class(value).wild())
+        {
+            return Err(self.class(value).refusal());
+        }
+        if has_effect(op) && self.under_first(op) && !self.reservation(op) {
+            return Err(FIRST_WRITES);
+        }
+        self.rule(op, wild)
+    }
+
+    /// With the further rules, the values `op`, under `guard` in `block`,
+    /// reads that a guarded write under the same guard in the same block
+    /// held: classed plain until [`Self::release`], uncounted as changes.
+    fn hold(&mut self, block: usize, guard: Option<Node>, op: &Op) -> Vec<Value> {
+        let Some(guard) = guard.filter(|_| self.rules.further) else {
+            return Vec::new();
+        };
+        let held: Vec<Value> = op
+            .reads
+            .iter()
+            .map(|&(_, value)| value)
+            .filter(|value| {
+                self.held.get(value) == Some(&(block, guard)) && self.class(*value) == Class::Mixed
+            })
+            .collect();
+        for value in &held {
+            if let Some(slot) = self.classes.get_mut(value.0 as usize) {
+                *slot = Class::Plain;
+            }
+        }
+        held
+    }
+
+    /// Classes the values [`Self::hold`] gave back as mixed again.
+    fn release(&mut self, held: &[Value]) {
+        for value in held {
+            if let Some(slot) = self.classes.get_mut(value.0 as usize) {
+                *slot = Class::Mixed;
+            }
+        }
     }
 
     /// The place of `op` among `block`'s instructions.
@@ -484,10 +589,11 @@ impl Check<'_> {
     }
 
     /// Whether `op` is the first lane's reservation: an atomic of the
-    /// buffer that combines one total by its own operation.
+    /// buffer, or with a counter in LDS an add with return there, that
+    /// combines one total by its own operation.
     fn reservation(&self, op: &Op) -> bool {
         let name = op.machine.name();
-        let Some(combine) = reserving(name) else {
+        let Some(combine) = reserving(name, self.rules.lds_counter) else {
             return false;
         };
         let totals: Vec<Class> = op
@@ -515,8 +621,10 @@ impl Check<'_> {
         }
         if matches!(name, "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32") {
             let added = self.source(op, 1);
+            let lane =
+                Self::vector_source(op, 0) || (self.rules.further && !Self::scalar_source(op, 0));
             return match added {
-                Class::Plain | Class::Base if Self::vector_source(op, 0) => Ok(Class::Plain),
+                Class::Plain | Class::Base if lane => Ok(Class::Plain),
                 Class::Prefix | Class::Plain | Class::Base => Ok(Class::Prefix),
                 other => Err(other.refusal()),
             };
@@ -578,7 +686,20 @@ impl Check<'_> {
                 (Class::Prefix, Class::Plain, extra) if !extra.wild() => Some(Class::Prefix),
                 _ => None,
             },
-            _ if reserving(name).is_some() && self.reservation(op) && self.under_first(op) => {
+            "v_mad_u32_u24" if self.rules.further => match (a, b, c) {
+                (Class::Prefix, Class::Plain, Class::Base)
+                | (Class::Plain, Class::Prefix, Class::Base) => Some(Class::Base),
+                (Class::Prefix, Class::Plain, extra) | (Class::Plain, Class::Prefix, extra)
+                    if !extra.wild() =>
+                {
+                    Some(Class::Prefix)
+                }
+                _ => None,
+            },
+            _ if reserving(name, self.rules.lds_counter).is_some()
+                && self.reservation(op)
+                && self.under_first(op) =>
+            {
                 Some(Class::Base)
             }
             _ => None,
@@ -638,8 +759,12 @@ impl Check<'_> {
 }
 
 /// The operation an atomic of the buffer, `name`, combines a reservation
-/// by; none for another instruction.
-fn reserving(name: &str) -> Option<Combine> {
+/// by, and with `lds_counter` an add with return in LDS; none for another
+/// instruction.
+fn reserving(name: &str, lds_counter: bool) -> Option<Combine> {
+    if lds_counter && name == "ds_add_rtn_u32" {
+        return Some(Combine::Add);
+    }
     let body = name.strip_prefix("buffer_atomic_")?;
     Some(match body {
         "add" => Combine::Add,
