@@ -6,14 +6,20 @@
 //! that every list reads is so brought up once a submission where it was
 //! brought up once a list. Brought up together, spec 01 3.9's flush, the
 //! spans whose copies know nothing is new are dropped under one hold of
-//! the write log, and the rest spread over the helper threads.
+//! the write log, and the rest spread over the helper threads. With
+//! `RAVANA_READ_SPANS=1` a span also keeps the ranges its lists read, and
+//! where final ranges meet it, as placed streamed chunks meet a window, the
+//! parts outside them are asked about and taken only where a list reads
+//! them.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 
 use super::host::{HostList, Step};
 use crate::memory;
@@ -193,6 +199,41 @@ fn tell_questions(frames: u64) {
     );
 }
 
+/// Whether a copy's pending span keeps the ranges its lists read, so that
+/// where final ranges meet it the parts outside them are asked about and
+/// taken only where a list reads them: `RAVANA_READ_SPANS`, only with 1,
+/// until a run has shown it.
+static READ_SPANS: Flag = Flag::new("RAVANA_READ_SPANS", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, on keeping the ranges
+    /// pending spans read: none as `RAVANA_READ_SPANS` says.
+    static READ_SPANS_FORCED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether pending spans keep the ranges their lists read,
+/// `RAVANA_READ_SPANS=1`.
+fn read_spans() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = READ_SPANS_FORCED.get() {
+        return forced;
+    }
+    READ_SPANS.on()
+}
+
+/// Has the calling test's pending spans keep the ranges their lists read
+/// or not, whatever `RAVANA_READ_SPANS` says; none goes back to it.
+#[cfg(test)]
+pub(crate) fn force_read_spans(forced: Option<bool>) {
+    READ_SPANS_FORCED.set(forced);
+}
+
+/// A pending span as a flush brings it up: the copy, the title addresses,
+/// and the ranges its lists read, sorted and apart, where final ranges may
+/// meet it and they are kept; none otherwise.
+type Flushed = (Arc<Copy>, u64, u64, Vec<(u64, u64)>);
+
 /// A submission's refreshes not done yet: one span per copy.
 #[derive(Debug, Default)]
 pub struct Pending {
@@ -201,24 +242,53 @@ pub struct Pending {
     spans: Vec<Span>,
     /// Where each copy, by serial, stands in `spans`.
     places: HashMap<u64, usize>,
+    /// By the place of its span, the ranges its lists read, as they came,
+    /// with `RAVANA_READ_SPANS=1`; none without.
+    reads: Vec<Vec<(u64, u64)>>,
 }
 
 impl Pending {
-    /// Joins `[from, to)` of `copy` into its pending span; nothing for an
-    /// empty range.
+    /// Joins `[from, to)` of `copy` into its pending span, the range kept
+    /// among those its lists read with `RAVANA_READ_SPANS=1`; nothing for
+    /// an empty range.
     pub fn join(&mut self, copy: &Arc<Copy>, from: u64, to: u64) {
         if from >= to {
             return;
         }
-        if let Some(&place) = self.places.get(&copy.serial())
+        let known = self.places.get(&copy.serial()).copied();
+        let place = if let Some(place) = known
             && let Some(span) = self.spans.get_mut(place)
         {
             span.1 = span.1.min(from);
             span.2 = span.2.max(to);
-            return;
+            place
+        } else {
+            self.places.insert(copy.serial(), self.spans.len());
+            self.spans.push((Arc::clone(copy), from, to));
+            self.reads.push(Vec::new());
+            self.spans.len() - 1
+        };
+        if read_spans()
+            && let Some(read) = self.reads.get_mut(place)
+        {
+            read.push((from, to));
         }
-        self.places.insert(copy.serial(), self.spans.len());
-        self.spans.push((Arc::clone(copy), from, to));
+    }
+
+    /// The pending spans with the ranges their lists read, sorted and
+    /// apart where final ranges may meet them, taken out in the order
+    /// their copies first came; the places forgotten.
+    fn take_flushed(&mut self) -> Vec<Flushed> {
+        self.places.clear();
+        let reads = std::mem::take(&mut self.reads);
+        std::mem::take(&mut self.spans)
+            .into_iter()
+            .zip(reads.into_iter().chain(std::iter::repeat_with(Vec::new)))
+            .map(|((copy, from, to), read)| {
+                let read = merged_reads(from, to, read);
+                (copy, from, to, read)
+            })
+            .collect()
     }
 
     /// The pending spans, in the order their copies first came.
@@ -231,45 +301,42 @@ impl Pending {
     /// pending, the spans whose copies know nothing is new are dropped
     /// under one shared hold of the write log; with no submission query
     /// standing, the rest of watched memory outside final ranges is asked
-    /// of the log in one batch; four or
-    /// more go over the helpers when flushes spread, one after another
-    /// otherwise. The bytes taken.
+    /// of the log in one batch, where final ranges meet a span only what
+    /// its lists read when they are kept; four or more go over the helpers
+    /// when flushes spread, one after another otherwise. The bytes taken.
     pub fn bring_up(&mut self) -> u64 {
-        self.places.clear();
-        if self.spans.is_empty() {
+        let mut spans = self.take_flushed();
+        if spans.is_empty() {
             return 0;
         }
         COUNTS[0].fetch_add(1, Ordering::Relaxed);
-        COUNTS[1].fetch_add(self.spans.len() as u64, Ordering::Relaxed);
+        COUNTS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let light = memory::copy::light();
-        let checked = light && self.spans.len() <= ONE_HOLD;
+        let checked = light && spans.len() <= ONE_HOLD;
         if checked {
-            let before = self.spans.len();
+            let before = spans.len();
             timed(Phase::Filter, || {
                 let reading = ravana_watch::reading();
-                self.spans
-                    .retain(|(copy, from, to)| !copy.knows_nothing_new(&reading, *from, *to));
+                spans.retain(|(copy, from, to, _)| !copy.knows_nothing_new(&reading, *from, *to));
             });
-            COUNTS[2].fetch_add((before - self.spans.len()) as u64, Ordering::Relaxed);
+            COUNTS[2].fetch_add((before - spans.len()) as u64, Ordering::Relaxed);
         }
-        let batch = self.spans.len() > 1 && !ravana_watch::standing();
+        let batch = spans.len() > 1 && !ravana_watch::standing();
         if batch {
-            let ranges: Vec<(usize, usize)> = self
-                .spans
+            let ranges: Vec<(usize, usize)> = spans
                 .iter()
                 .filter(|(copy, ..)| copy.watched())
-                .flat_map(|(_, from, to)| not_final(*from, *to))
+                .flat_map(|(_, from, to, read)| asked_parts(*from, *to, read))
                 .collect();
             ravana_watch::ask::batch(&ranges);
         }
-        let spans = std::mem::take(&mut self.spans);
         let taken = if spreads() && spans.len() >= FEWEST_SPREAD {
             COUNTS[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
             spread(spans, light, checked)
         } else {
             spans
                 .iter()
-                .map(|(copy, from, to)| refresh(copy, *from, *to, checked))
+                .map(|(copy, from, to, read)| refresh(copy, (*from, *to), checked, read))
                 .sum()
         };
         if batch {
@@ -302,9 +369,9 @@ fn spreading(text: Option<&str>, processors: Option<usize>) -> bool {
 /// the spans whose copies know nothing is new; without, a job each. A span
 /// already found not known, `checked`, or so found by its chunk, is not
 /// looked at again. The bytes taken.
-fn spread(spans: Vec<Span>, light: bool, checked: bool) -> u64 {
+fn spread(spans: Vec<Flushed>, light: bool, checked: bool) -> u64 {
     let taken = Arc::new(AtomicU64::new(0));
-    let spans: Arc<[Span]> = spans.into();
+    let spans: Arc<[Flushed]> = spans.into();
     if light {
         let filtered = spans.len() > ONE_HOLD;
         let (all, sum) = (Arc::clone(&spans), Arc::clone(&taken));
@@ -315,7 +382,7 @@ fn spread(spans: Vec<Span>, light: bool, checked: bool) -> u64 {
             let mut known = [false; CHUNK];
             if filtered {
                 let reading = ravana_watch::reading();
-                for (quiet, (copy, from, to)) in known.iter_mut().zip(chunk) {
+                for (quiet, (copy, from, to, _)) in known.iter_mut().zip(chunk) {
                     *quiet = copy.knows_nothing_new(&reading, *from, *to);
                 }
                 let dropped = known.iter().filter(|&&quiet| quiet).count();
@@ -324,11 +391,11 @@ fn spread(spans: Vec<Span>, light: bool, checked: bool) -> u64 {
             let bytes: u64 = chunk
                 .iter()
                 .zip(known)
-                .map(|((copy, from, to), quiet)| {
+                .map(|((copy, from, to, read), quiet)| {
                     if quiet {
                         0
                     } else {
-                        refresh(copy, *from, *to, checked || filtered)
+                        refresh(copy, (*from, *to), checked || filtered, read)
                     }
                 })
                 .sum();
@@ -339,8 +406,8 @@ fn spread(spans: Vec<Span>, light: bool, checked: bool) -> u64 {
             .map(|index| {
                 let (all, sum) = (Arc::clone(&spans), Arc::clone(&taken));
                 Box::new(move || {
-                    if let Some((copy, from, to)) = all.get(index) {
-                        sum.fetch_add(refresh(copy, *from, *to, false), Ordering::Relaxed);
+                    if let Some((copy, from, to, read)) = all.get(index) {
+                        sum.fetch_add(refresh(copy, (*from, *to), false, read), Ordering::Relaxed);
                     }
                 }) as wide::Job
             })
@@ -350,23 +417,49 @@ fn spread(spans: Vec<Span>, light: bool, checked: bool) -> u64 {
     taken.load(Ordering::Relaxed)
 }
 
-/// Brings `[from, to)` of `copy` up to date: the bytes taken.
-fn refresh(copy: &Copy, from: u64, to: u64, checked: bool) -> u64 {
-    if checked {
+/// Brings `[from, to)` of `copy` up to date, the parts outside final
+/// ranges only where `read`, sorted and apart, holds them when it holds
+/// any: the bytes taken.
+fn refresh(copy: &Copy, (from, to): (u64, u64), checked: bool, read: &[(u64, u64)]) -> u64 {
+    if !read.is_empty() {
+        copy.refresh_reading(from, to - from, checked, read)
+    } else if checked {
         copy.refresh_checked(from, to - from)
     } else {
         copy.refresh(from, to - from)
     }
 }
 
+/// `read`, the ranges the lists read of the span `[from, to)`, sorted and
+/// joined where they meet or touch, kept only where a final range may meet
+/// the span; none otherwise, so the span is brought up whole.
+fn merged_reads(from: u64, to: u64, mut read: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let (Ok(low), Ok(high)) = (usize::try_from(from), usize::try_from(to)) else {
+        return Vec::new();
+    };
+    if read.is_empty() || !memory::finals::touches(low, high) {
+        return Vec::new();
+    }
+    read.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::with_capacity(read.len());
+    for (start, end) in read {
+        match joined.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
+}
+
 /// What a submission of `lists` asks the write log about, spec 01 3.8
 /// step 6.1 and 3.10: for each copy its refresh steps bring up that takes
 /// part in batch questions, one span from the lowest address asked to the
 /// highest end across the lists, in the order the copies first come, less
-/// the parts final ranges hold, which copies take without asking. Memory
-/// the log cannot answer for is left out, and with light refresh memory
-/// views show, as the kernel only refuses them, and the groups holding
-/// them with them; the guard batch takes those.
+/// the parts final ranges hold, which copies take without asking, and with
+/// `RAVANA_READ_SPANS=1`, where final ranges meet the span, less the parts
+/// no list reads. Memory the log cannot answer for is left out, and with
+/// light refresh memory views show, as the kernel only refuses them, and
+/// the groups holding them with them; the guard batch takes those.
 pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
     let light = memory::copy::light();
     let mut pending = Pending::default();
@@ -379,10 +472,10 @@ pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
         }
     }
     pending
-        .spans
-        .iter()
-        .flat_map(|(copy, from, to)| {
-            let parts = not_final(*from, *to);
+        .take_flushed()
+        .into_iter()
+        .flat_map(|(copy, from, to, read)| {
+            let parts = asked_parts(from, to, &read);
             if !parts.is_empty() {
                 memory::census::count(copy.class(), memory::census::Work::Asked, 1);
             }
@@ -396,12 +489,18 @@ pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
 /// generation and asks nothing about them (`memory::finals`). With Ravana's
 /// arena in the streaming pager's place, streamed memory is plain memory
 /// the kernel's write watch answers for, page by page, so its placed chunks
-/// are left out here.
-fn not_final(from: u64, to: u64) -> Vec<(usize, usize)> {
+/// are left out here. Where final ranges meet the span and `read`, the
+/// ranges its lists read sorted and apart, holds any, only the parts it
+/// holds: the gaps between placed chunks no list reads are not asked.
+fn asked_parts(from: u64, to: u64, read: &[(u64, u64)]) -> Vec<(usize, usize)> {
     let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
         return Vec::new();
     };
-    memory::finals::outside(from, to).unwrap_or_else(|| vec![(from, to)])
+    match memory::finals::outside(from, to) {
+        None => vec![(from, to)],
+        Some(parts) if read.is_empty() => parts,
+        Some(parts) => memory::finals::read_parts(&parts, read),
+    }
 }
 
 /// The ranges of memory views show that the refresh steps of `lists`
@@ -738,13 +837,17 @@ fn speak_guards(frames: u64, _long: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{not_final, per_frame, read_on_processor, spreading, writes_earlier_read};
+    use super::{
+        asked_parts, merged_reads, per_frame, read_on_processor, spreading, writes_earlier_read,
+    };
     use crate::memory::finals::{self, Class, Ended};
 
     /// A submission asks the write log only about the parts of a span no
     /// final range holds, at addresses of our own: around two final chunks
     /// three parts, inside one nothing, and the whole span again once the
-    /// chunks go.
+    /// chunks go; with the ranges its lists read, only the parts of those
+    /// they hold, and the reads kept only where a final range may meet the
+    /// span, sorted and joined where they meet or touch.
     #[test]
     fn spans_asked_leave_final_ranges_out() {
         let base = 0xD9_0000_0000_usize;
@@ -760,20 +863,46 @@ mod tests {
             base + 0x3000,
         );
         assert_eq!(
-            not_final(at(0), at(0x5000)),
+            asked_parts(at(0), at(0x5000), &[]),
             [
                 (base, base + 0x1000),
                 (base + 0x2000, base + 0x3000),
                 (base + 0x4000, base + 0x5000)
             ]
         );
-        assert_eq!(not_final(at(0x1100), at(0x1F00)), [] as [(usize, usize); 0]);
         assert_eq!(
-            not_final(at(0x1800), at(0x3800)),
+            asked_parts(at(0x1100), at(0x1F00), &[]),
+            [] as [(usize, usize); 0]
+        );
+        assert_eq!(
+            asked_parts(at(0x1800), at(0x3800), &[]),
             [(base + 0x2000, base + 0x3000)]
         );
+        let reads = merged_reads(
+            at(0),
+            at(0x5000),
+            vec![
+                (at(0x2800), at(0x2900)),
+                (at(0x1000), at(0x1800)),
+                (at(0x800), at(0x1200)),
+                (at(0x1800), at(0x1900)),
+            ],
+        );
+        assert_eq!(reads, [(at(0x800), at(0x1900)), (at(0x2800), at(0x2900))]);
+        assert_eq!(
+            asked_parts(at(0), at(0x5000), &reads),
+            [
+                (base + 0x800, base + 0x1000),
+                (base + 0x2800, base + 0x2900)
+            ]
+        );
+        let far = 0x7F00_0000_0000_u64;
+        assert_eq!(
+            merged_reads(far, far + 0x1000, vec![(far, far + 0x10)]),
+            [] as [(u64, u64); 0]
+        );
         finals::end(base, base + 0x5000, Ended::Released);
-        assert_eq!(not_final(at(0), at(0x5000)), [(base, base + 0x5000)]);
+        assert_eq!(asked_parts(at(0), at(0x5000), &[]), [(base, base + 0x5000)]);
     }
 
     /// On the card: what a list's steps read or write on the processor at

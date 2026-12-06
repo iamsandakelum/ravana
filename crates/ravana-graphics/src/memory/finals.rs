@@ -85,14 +85,19 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Since the meter last spoke: ranges made and their bytes, bytes copies
 /// took of final ranges and bytes they left alone, then ranges ended by
-/// why, then, with the check, ranges checked and those found changed.
-static COUNTS: [AtomicU64; 6 + ENDS] = [const { AtomicU64::new(0) }; 6 + ENDS];
+/// why, then, with the check, ranges checked and those found changed, and
+/// last the bytes between final ranges that refreshes left as no list read
+/// them.
+static COUNTS: [AtomicU64; 7 + ENDS] = [const { AtomicU64::new(0) }; 7 + ENDS];
 
 /// Where [`COUNTS`] counts ranges checked.
 const CHECKED: usize = 4 + ENDS;
 
 /// Where [`COUNTS`] counts ranges found changed while final.
 const CHANGED: usize = 5 + ENDS;
+
+/// Where [`COUNTS`] counts bytes outside final ranges no list read.
+const UNREAD: usize = 6 + ENDS;
 
 /// Whether final ranges are checked: `RAVANA_FINALS_CHECK`, only with 1.
 static CHECK: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
@@ -388,6 +393,47 @@ fn missing(parts: &[(usize, usize)], from: usize, to: usize) -> Vec<(usize, usiz
     out
 }
 
+/// The parts of `parts`, title addresses in order and apart, that `reads`,
+/// in order and apart, hold: their meetings, in order and apart.
+pub fn read_parts(parts: &[(usize, usize)], reads: &[(u64, u64)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut next = 0;
+    for &(start, end) in parts {
+        let (low, high) = (start as u64, end as u64);
+        while reads
+            .get(next)
+            .is_some_and(|&(_, read_end)| read_end <= low)
+        {
+            next += 1;
+        }
+        for &(read_start, read_end) in reads.iter().skip(next) {
+            if read_start >= high {
+                break;
+            }
+            let (from, to) = (read_start.max(low), read_end.min(high));
+            if let (true, Ok(from), Ok(to)) =
+                (from < to, usize::try_from(from), usize::try_from(to))
+            {
+                out.push((from, to));
+            }
+        }
+    }
+    out
+}
+
+/// [`read_parts`], the bytes of `parts` that `reads` leaves out counted as
+/// left unread for the meter's line.
+pub fn read_parts_counted(parts: &[(usize, usize)], reads: &[(u64, u64)]) -> Vec<(usize, usize)> {
+    let read = read_parts(parts, reads);
+    let bytes =
+        |found: &[(usize, usize)]| -> usize { found.iter().map(|&(low, high)| high - low).sum() };
+    let unread = bytes(parts).saturating_sub(bytes(&read));
+    if unread > 0 {
+        COUNTS[UNREAD].fetch_add(u64::try_from(unread).unwrap_or(0), Ordering::Relaxed);
+    }
+    read
+}
+
 /// Brings `[from, to)` of a copy up to date as far as final ranges go: the
 /// parts of final ranges the copy does not hold at their generation are
 /// taken with `take`, from title memory into the copy, which gives the
@@ -458,9 +504,10 @@ pub fn refresh(
 
 /// Tells the final ranges of the last second, when there were any: ranges
 /// made and their kibibytes, the kibibytes copies took of final ranges and
-/// left alone, and ranges ended by why.
+/// left alone, ranges ended by why, and the kibibytes between final ranges
+/// that refreshes left as no list read them.
 fn speak(_frames: u64, _long: bool) {
-    let counts: [u64; 6 + ENDS] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 7 + ENDS] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     if counts.iter().all(|&amount| amount == 0) {
         return;
     }
@@ -479,6 +526,7 @@ fn speak(_frames: u64, _long: bool) {
         changed = counts[4 + Ended::Changed as usize],
         checked = counts[CHECKED],
         changed_while_final = counts[CHANGED],
+        unread_kib = counts[UNREAD] >> 10,
         "final ranges of title memory in the last second"
     );
 }
