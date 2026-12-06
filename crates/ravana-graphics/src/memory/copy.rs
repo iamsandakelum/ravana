@@ -1872,41 +1872,19 @@ impl Copy {
     /// in from the take's copy. Nothing for the fed heap, which the title's
     /// statements feed.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
-        self.refresh_with(address, length, false, None)
+        self.refresh_with(address, length, false)
     }
 
     /// [`Copy::refresh`] for a span whose flush has just looked whether the
     /// write log knows nothing new there and found it does not, so the look
     /// is not made again.
     pub fn refresh_checked(&self, address: u64, length: u64) -> u64 {
-        self.refresh_with(address, length, true, None)
-    }
-
-    /// [`Copy::refresh`] of a pending span whose lists read only `reads`,
-    /// sorted and apart, the look whether the log knows nothing new left
-    /// out when `checked`: where final ranges meet the span, the parts
-    /// outside them are asked about and taken only where `reads` holds
-    /// them, the rest left as it is, as no list reads it.
-    pub fn refresh_reading(
-        &self,
-        address: u64,
-        length: u64,
-        checked: bool,
-        reads: &[(u64, u64)],
-    ) -> u64 {
-        self.refresh_with(address, length, checked, Some(reads))
+        self.refresh_with(address, length, true)
     }
 
     /// [`Copy::refresh`], the look whether the log knows nothing new left
-    /// out when `checked`, the parts outside final ranges taken only where
-    /// `reads` holds them when given.
-    fn refresh_with(
-        &self,
-        address: u64,
-        length: u64,
-        checked: bool,
-        reads: Option<&[(u64, u64)]>,
-    ) -> u64 {
+    /// out when `checked`.
+    fn refresh_with(&self, address: u64, length: u64, checked: bool) -> u64 {
         if self.fed {
             return 0;
         }
@@ -1915,7 +1893,7 @@ impl Copy {
         if from >= to {
             return 0;
         }
-        let taken = self.refresh_between(from, to, checked, reads);
+        let taken = self.refresh_between(from, to, checked);
         super::census::count(self.class, super::census::Work::Refreshes, 1);
         super::census::count(self.class, super::census::Work::RefreshBytes, taken);
         taken
@@ -1923,14 +1901,8 @@ impl Copy {
 
     /// [`Copy::refresh_with`] over `[from, to)`, a range of the copy: the
     /// gaps between the ranges flights may be writing and those takes
-    /// hold brought up, with `reads` when given.
-    fn refresh_between(
-        &self,
-        from: u64,
-        to: u64,
-        checked: bool,
-        reads: Option<&[(u64, u64)]>,
-    ) -> u64 {
+    /// hold brought up.
+    fn refresh_between(&self, from: u64, to: u64, checked: bool) -> u64 {
         let mut busy: Vec<(u64, u64)> = self
             .pending
             .lock()
@@ -1946,19 +1918,19 @@ impl Copy {
                 .filter(|&(low, high)| low < to && from < high),
         );
         if busy.is_empty() {
-            return self.refresh_free(from, to, checked, reads);
+            return self.refresh_free(from, to, checked);
         }
         busy.sort_unstable();
         let mut at = from;
         let mut taken = 0;
         for (low, high) in busy {
             if low > at {
-                taken += self.refresh_free(at, low, false, reads);
+                taken += self.refresh_free(at, low, false);
             }
             at = at.max(high);
         }
         if at < to {
-            taken += self.refresh_free(at, to, false, reads);
+            taken += self.refresh_free(at, to, false);
         }
         taken
     }
@@ -1971,9 +1943,7 @@ impl Copy {
     /// written there, looked at unless `checked`; otherwise the log is
     /// asked what was written and only stale runs are taken; memory it
     /// cannot answer for is marked not watched, for good, and taken whole.
-    /// Given `reads`, the parts outside the final ranges met are brought up
-    /// only where `reads` holds them, `super::finals::read_parts`.
-    fn refresh_free(&self, from: u64, to: u64, checked: bool, reads: Option<&[(u64, u64)]>) -> u64 {
+    fn refresh_free(&self, from: u64, to: u64, checked: bool) -> u64 {
         let (Ok(low), Ok(high)) = (usize::try_from(from), usize::try_from(to)) else {
             return self.refresh_plain(from, to, checked);
         };
@@ -1984,10 +1954,6 @@ impl Copy {
         });
         let Some((plain, taken)) = finals else {
             return self.refresh_plain(from, to, checked);
-        };
-        let plain = match reads {
-            Some(reads) => super::finals::read_parts_counted(&plain, reads),
-            None => plain,
         };
         taken
             + plain
