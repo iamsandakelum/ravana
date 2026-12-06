@@ -63,6 +63,31 @@ fn after_waiting(early: Option<Ticket>) -> Option<Ticket> {
     })
 }
 
+/// Whether a submission whose steps the card cannot take waits for the
+/// flights its processor steps reach list by list, just before each list's
+/// steps, and for those its uploads and snapshots reach just before its
+/// lead-ins, rather than for all of them before any step:
+/// `RAVANA_LATE_READ_WAIT`, only with 1 until runs show it right.
+static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_LATE_READ_WAIT",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether the tests leave read waits to the lists whatever the switch
+/// says.
+#[cfg(test)]
+pub(crate) static LATE_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether read waits are left to the lists: `RAVANA_LATE_READ_WAIT`, or
+/// a test that turned it on.
+fn late_read_wait() -> bool {
+    #[cfg(test)]
+    if LATE_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    LATE_READ_WAIT.on()
+}
+
 /// Whether a list named twice whose second naming was dropped was said.
 static DROPPED_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -229,12 +254,8 @@ impl Run {
         let apart = flying && super::send::begin(host);
         let begun = flying
             .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
-        let (drained, mut steps) = if flying {
-            self.clear_the_way(host)
-        } else {
-            (false, None)
-        };
-        let early = if drained { after_waiting(early) } else { early };
+        let (drained, mut steps, late) = self.clear_the_way(host, flying);
+        let mut early = if drained { after_waiting(early) } else { early };
         let lists = self.lists();
         let awake = crate::memory::wide::hot();
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
@@ -247,11 +268,19 @@ impl Run {
             });
         }
         let mut handed = Vec::new();
-        let (refreshed, copied) = super::pending::prepare_handing(&lists, &mut handed);
+        let ((refreshed, copied), late_waits) =
+            super::pending::prepare_waiting(&lists, &mut handed, late);
         let brought = refreshed + copied;
         costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
-        costs::add(Cost::Copies, refreshing.elapsed(), brought);
+        let copying = refreshing
+            .elapsed()
+            .saturating_sub(late_waits.unwrap_or_default());
+        costs::add(Cost::Copies, copying, brought);
         drop(calm);
+        let tail_waited = late && self.wait_for_uploads();
+        if late_waits.is_some() || tail_waited {
+            early = after_waiting(early);
+        }
         let round = self.round_for(host, early);
         let mut declared: Vec<crate::memory::back::Declared> = self
             .sides
@@ -385,9 +414,19 @@ impl Run {
     /// the air may write, what does so done on the card when all of it can
     /// be, spec 03's steps on the card, else the line waited for until the
     /// flights that may write it have landed, those after them left in the
-    /// air, spec 03 3.7 step 7. Whether it waited, as what landed meanwhile
-    /// is title memory written, and the steps done on the card.
-    fn clear_the_way(&mut self, host: &Host) -> (bool, Option<super::card_steps::Done>) {
+    /// air, spec 03 3.7 step 7, or, with `RAVANA_LATE_READ_WAIT`, nothing
+    /// waited for here, each list waiting for its own reach just before its
+    /// steps. Whether it waited, as what landed meanwhile is title memory
+    /// written, the steps done on the card, and whether the waits were left
+    /// to the lists; nothing when not `flying`.
+    fn clear_the_way(
+        &mut self,
+        host: &Host,
+        flying: bool,
+    ) -> (bool, Option<super::card_steps::Done>, bool) {
+        if !flying {
+            return (false, None, false);
+        }
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
@@ -400,14 +439,35 @@ impl Run {
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
         if !super::flights::touches(&ranges) {
-            return (crossed, None);
+            return (crossed, None, false);
         }
         if let Some(steps) = super::card_steps::take(host, &mut self.sides, &self.order, &reach) {
-            return (false, Some(steps));
+            return (false, Some(steps), false);
+        }
+        if late_read_wait() {
+            return (crossed, None, true);
         }
         super::flights::count_read_waits(&reach);
         let waited = wait_for_flights(Why::Read, || super::flights::touches(&ranges));
-        (waited || crossed, None)
+        (waited || crossed, None, false)
+    }
+
+    /// With its read waits left to its lists, `RAVANA_LATE_READ_WAIT`: the
+    /// flights in the air that may write what its lead-ins upload or its
+    /// snapshots take, waited for until none does, just before those, the
+    /// kinds counted; whether it waited.
+    fn wait_for_uploads(&self) -> bool {
+        let tail: Vec<(Reached, (u64, u64))> = self
+            .reach()
+            .into_iter()
+            .filter(|&(kind, _)| matches!(kind, Reached::Upload | Reached::Snapshot))
+            .collect();
+        let ranges: Vec<(u64, u64)> = tail.iter().map(|&(_, range)| range).collect();
+        if !super::flights::touches(&ranges) {
+            return false;
+        }
+        super::flights::count_read_waits(&tail);
+        wait_for_flights(Why::Read, || super::flights::touches(&ranges))
     }
 
     /// What its refresh steps bring up: each copy, by serial, with the

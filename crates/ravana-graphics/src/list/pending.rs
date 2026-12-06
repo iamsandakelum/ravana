@@ -422,9 +422,95 @@ pub fn prepare(lists: &[&HostList]) -> (u64, u64) {
 /// bytes. What each such part put into title memory joins `handed`, for
 /// what its copy is compared with after the lists.
 pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u64) {
+    prepare_lists(lists, handed, false).0
+}
+
+/// Does what [`prepare_handing`] does, for a submission whose read waits
+/// were left to its lists when `late`, `RAVANA_LATE_READ_WAIT`: before
+/// the first step of each list, the flights in the air that may write what
+/// that list's steps read or write on the processor are waited for until
+/// none writes it, the earlier lists' steps done meanwhile; refreshes
+/// pending across a wait take what the landings put there, as landings
+/// tell the standing question to the write log what they write. Also how
+/// long it waited, when it did, which the caller keeps out of the copies'
+/// time.
+pub fn prepare_waiting(
+    lists: &[&HostList],
+    handed: &mut Vec<Handed>,
+    late: bool,
+) -> ((u64, u64), Option<Duration>) {
+    prepare_lists(lists, handed, late)
+}
+
+/// What the processor reads or writes of title memory at submission for
+/// the steps of `list`, each with the kind of step that reaches it: its
+/// title copies not done on the card, the processor's part of those done
+/// at their place, its fills not done on the card and its expansions.
+fn read_on_processor(list: &HostList) -> Vec<(super::flights::Reached, (u64, u64))> {
+    use super::flights::Reached;
+    let mut out = Vec::new();
+    for (at, step) in list.steps().iter().enumerate() {
+        match step {
+            Step::Refresh { .. } => {}
+            Step::Copy { .. } if list.copied_on_card(at) => {}
+            Step::Copy { to, from, length } => {
+                out.push((Reached::Copy, (*to, to + length)));
+                out.push((Reached::Copy, (*from, from + length)));
+            }
+            Step::Placed(placed) => {
+                out.push((Reached::Placed, (placed.to, placed.to + placed.length)));
+                out.push((Reached::Placed, (placed.from, placed.from + placed.length)));
+            }
+            Step::Fill { into, .. } if list.filled_on_card(*into) => {}
+            Step::Fill { from, length, .. } => {
+                out.push((Reached::Fill, (*from, from + length)));
+            }
+            Step::Expand(expansion) => {
+                let bytes = expansion.rectangles * 3 * expansion.stride;
+                out.push((
+                    Reached::Expand,
+                    (expansion.from, expansion.from + bytes as u64),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Before the steps of `list` in a submission whose read waits were left
+/// to its lists: when the flights in the air may write what they read or
+/// write on the processor, the kinds counted and the flights waited for
+/// until none writes it, the time counted as preparing's flight waits. How
+/// long it waited, when it did.
+fn wait_for_list(list: &HostList) -> Option<Duration> {
+    let reach = read_on_processor(list);
+    let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
+    if ranges.is_empty() || !super::flights::touches(&ranges) {
+        return None;
+    }
+    super::flights::count_read_waits(&reach);
+    let began = Instant::now();
+    let waited = costs::timed(Part::FlightWaits, || {
+        super::flights::settle(super::flights::Why::Read, || {
+            super::flights::touches(&ranges)
+        })
+    });
+    waited.then(|| began.elapsed())
+}
+
+/// [`prepare_handing`], the flights each list's processor steps reach
+/// waited for before that list's steps when `late`: also how long it
+/// waited, when it did.
+fn prepare_lists(
+    lists: &[&HostList],
+    handed: &mut Vec<Handed>,
+    late: bool,
+) -> ((u64, u64), Option<Duration>) {
     let mut pending = Pending::default();
     let mut done = (0, 0);
     let mut spent = [Duration::ZERO; costs::PARTS];
+    let mut waited: Option<Duration> = None;
+    let mut looked: Option<usize> = None;
     let read = textures_read(lists);
     let steps = lists.iter().enumerate().flat_map(|(index, list)| {
         list.steps()
@@ -433,6 +519,12 @@ pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u
             .map(move |(at, step)| (index, at, step))
     });
     for (index, at, step) in steps {
+        if late && looked != Some(index) {
+            looked = Some(index);
+            if let Some(took) = lists.get(index).and_then(|list| wait_for_list(list)) {
+                waited = Some(waited.unwrap_or_default() + took);
+            }
+        }
         let started = Instant::now();
         let part = match step {
             Step::Refresh { copy, from, to } => {
@@ -491,7 +583,7 @@ pub fn prepare_handing(lists: &[&HostList], handed: &mut Vec<Handed>) -> (u64, u
     for part in [Part::Refresh, Part::TitleCopies, Part::Fills] {
         costs::add_part(part, spent[part as usize]);
     }
-    done
+    (done, waited)
 }
 
 /// The title memory each of `lists` reads textures from, by list: the span
@@ -544,7 +636,31 @@ fn speak_guards(frames: u64, _long: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{per_frame, spreading, writes_earlier_read};
+    use super::{per_frame, read_on_processor, spreading, writes_earlier_read};
+
+    /// On the card: what a list's steps read or write on the processor at
+    /// submission, which a late read wait waits for: both ends of a title
+    /// copy and the source of a fill.
+    #[test]
+    fn processor_steps_reach_their_memory() {
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let mut list = crate::list::host::HostList::fresh(host).unwrap();
+        list.defer_copy(0x10_0000, 0x50_0000, 16);
+        assert!(list.fill(host, 0x70_0000, 64).is_some());
+        let ranges: Vec<(u64, u64)> = read_on_processor(&list)
+            .into_iter()
+            .map(|(_, range)| range)
+            .collect();
+        assert!(ranges.contains(&(0x10_0000, 0x10_0010)));
+        assert!(ranges.contains(&(0x50_0000, 0x50_0010)));
+        assert!(ranges.iter().any(|&(from, _)| from == 0x70_0000));
+        assert!(list.close().is_ok());
+    }
 
     /// A copy writes a texture an earlier list reads only where its bytes
     /// meet that texture's and the list reading it comes first.
