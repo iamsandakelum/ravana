@@ -127,7 +127,7 @@ impl fmt::Display for VramLimit {
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
 #[serde(try_from = "SharpeningText")]
 pub enum Sharpening {
-    /// Ravana's choice: [`SHARPENING_AUTO`] while the upscaling that runs
+    /// Ravana's choice: 0.5, `SHARPENING_AUTO`, while the upscaling that runs
     /// is DLSS, in any mode, and none with any other.
     #[default]
     Auto,
@@ -765,7 +765,7 @@ impl Graphics {
 
     /// The strength NVIDIA's NIS sharpens DLSS's picture at with these
     /// settings: the strength set, 0 when off; else Ravana's choice,
-    /// [`SHARPENING_AUTO`] while the upscaling a start runs, as
+    /// 0.5, `SHARPENING_AUTO`, while the upscaling a start runs, as
     /// [`Graphics::upscaling_runs`] gives it for `rtx` and `dlss`, is DLSS
     /// in any mode, and none with the game's own or FSR.
     pub const fn sharpening_runs(&self, rtx: bool, dlss: bool) -> f32 {
