@@ -300,6 +300,8 @@ pub enum Held {
     Texture(Arc<copies::PcTexture>),
     /// A copy of title memory.
     Memory(Arc<crate::memory::copy::Copy>),
+    /// A host texture of the registry of placed textures.
+    Registry(Arc<crate::resource::events::hosted::Hosted>),
 }
 
 impl PcHeap {
@@ -433,7 +435,7 @@ impl PcHeap {
         let map = map.lock().unwrap_or_else(PoisonError::into_inner);
         match map.get(&slot)? {
             Held::Texture(copy) => Some(Arc::clone(copy)),
-            Held::Memory(_) => None,
+            Held::Memory(_) | Held::Registry(_) => None,
         }
     }
 
@@ -462,6 +464,23 @@ impl PcHeap {
             let map = map.lock().unwrap_or_else(PoisonError::into_inner);
             slots.extend(map.iter().filter_map(|(&slot, held)| match held {
                 Held::Texture(copy) if picked(copy) => Some(slot),
+                _ => None,
+            }));
+        }
+        slots
+    }
+
+    /// The slots whose views show a host texture of the registry `picked`
+    /// picks.
+    pub fn holding_registry(
+        &self,
+        picked: impl Fn(&Arc<crate::resource::events::hosted::Hosted>) -> bool,
+    ) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for map in &self.held {
+            let map = map.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.extend(map.iter().filter_map(|(&slot, held)| match held {
+                Held::Registry(hosted) if picked(hosted) => Some(slot),
                 _ => None,
             }));
         }
@@ -1252,8 +1271,9 @@ fn read_token(list: &mut HostList, heap: &DescriptorHeap, slot: u32) {
 /// Makes the placed view of `resource` words over `view` readable by the
 /// commands of `list`, as [`readable`] says: placed buffer memory asked
 /// of its copy over the width its resource words give, the view's first
-/// ten words saying which copy an unordered one writes, and a texture
-/// through the resource object standing for it.
+/// ten words saying which copy an unordered one writes, a texture the
+/// registry serves held for the list with no upload asked, and any other
+/// texture through the resource object standing for it.
 fn read_placed(
     host: &Host,
     list: &mut HostList,
@@ -1267,6 +1287,12 @@ fn read_placed(
         let mut words = [0_u32; 10];
         words.copy_from_slice(&view[..10]);
         read_buffer(host, list, (address, width), Some(words), unordered);
+        return;
+    }
+    if unordered.is_none()
+        && let Some((hosted, _)) = crate::resource::events::placing::lookup(resource, view)
+    {
+        crate::resource::events::placing::hold_for(list, hosted);
         return;
     }
     let Some(object) = placed_texture(address, resource) else {
@@ -1608,9 +1634,11 @@ fn placed_address(view: &[u32; 16]) -> u64 {
     u64::from(view[11]) << 32 | u64::from(view[10])
 }
 
-/// A view of a placed texture, spec 07 3.7: the view's first ten words
-/// over the resource object standing for the texture at its address, made
-/// as [`texture_view`] makes a view of a texture object.
+/// A view of a placed texture, spec 07 3.7: of the registry's host texture
+/// for it where the registry serves the view, as [`registry_view`] makes
+/// it; else the view's first ten words over the resource object standing
+/// for the texture at its address, made as [`texture_view`] makes a view
+/// of a texture object.
 fn placed_texture_view(
     device: &ID3D12Device,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -1619,10 +1647,42 @@ fn placed_texture_view(
     view: &[u32; 16],
     for_draw: bool,
 ) -> Option<Shows> {
+    if !unordered && let Some(shows) = registry_view(device, at, resource, view) {
+        return Some(shows);
+    }
     let object = placed_texture(placed_address(view), resource)?;
     let mut words = [0_u32; 10];
     words.copy_from_slice(&view[..10]);
     texture_view(device, at, object, Some(words), for_draw, unordered)
+}
+
+/// A shader view at `at` on `device` of the registry's host texture for the
+/// placed view of `resource` over `view`, when the registry serves it: its
+/// texture filled by a drain, the view's levels moved to the texture's, in
+/// the format the view asks of the texture's family, fitted to the
+/// texture's shape; none where the registry does not serve it or the view
+/// does not fit, when the view is made as before.
+fn registry_view(
+    device: &ID3D12Device,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: &[u32; 14],
+    view: &[u32; 16],
+) -> Option<Shows> {
+    let (hosted, mut words) = crate::resource::events::placing::lookup(resource, view)?;
+    let texture = hosted.made()?.clone();
+    let held = u32::try_from(hosted.desc().Format.0).unwrap_or(0);
+    let asked = if words[0] == 0 { resource[8] } else { words[0] };
+    let format = view_format(held, asked).map(read_format)?;
+    if unreadable(format) {
+        return None;
+    }
+    words[0] = format;
+    let words = super::fit::fit(words, Shape::of(&texture), false)?;
+    let described: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(words) };
+    unsafe { device.CreateShaderResourceView(&texture, Some(&raw const described), at) };
+    Some(Shows {
+        held: Some(Held::Registry(hosted)),
+    })
 }
 
 /// A buffer view's fields as the PC's description holds them.

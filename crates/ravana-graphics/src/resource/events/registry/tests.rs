@@ -25,6 +25,7 @@ fn entry(key: [u32; 14], first: u32) -> Entry {
         kind: Kind::New,
         hosted: Arc::new(Hosted::describe(&shape)),
         shape,
+        used: 0,
     }
 }
 

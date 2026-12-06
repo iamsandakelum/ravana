@@ -1262,7 +1262,7 @@ pub unsafe fn texture_pass(
             .and_then(|handle| unsafe { view_at(handle) });
         let Some(resource) = view
             .as_ref()
-            .filter(|view| shows_texture(Some(*view)) && !crate::resource::events::takes(view))
+            .filter(|view| shows_texture(Some(*view)) && !registry_takes(view))
             .and_then(texture_object)
         else {
             told.push((slot.slot, slot.write, Verdict::Finished));
@@ -1311,3 +1311,18 @@ pub unsafe fn texture_pass(
 
 #[cfg(test)]
 mod tests;
+
+/// Whether texture events or the registry serve `view`, a placed view of a
+/// texture, so the texture pass takes its slot as done: the events' slices
+/// take every such view while on; the registry those with an entry, made
+/// again after the drain that copies their texture.
+fn registry_takes(view: &TitleView) -> bool {
+    match view {
+        TitleView::Placed {
+            unordered: false,
+            resource,
+            view,
+        } if crate::resource::events::placing::takes(resource, view) => true,
+        _ => crate::resource::events::takes(view),
+    }
+}
