@@ -37,7 +37,9 @@ pub use streamed::VertexCopyFills;
 pub use structures::StructureMemory;
 pub use tables::{TableFills, TableLayout};
 pub use unbuilt::UnbuiltWork;
-pub use waits::{RING_ONE_FREE, Waits};
+pub use waits::{
+    DEVICE_LOST, FENCE_VALUE_METHOD, ID_VALUE_MASK, REACHED_BIT, RING_ONE_FREE, Waits,
+};
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
