@@ -189,11 +189,14 @@ pub enum Why {
     Mapping,
     /// The sweep's turn at stage 3, as it may let go of what flights use.
     Sweep,
+    /// The texture uploads lead-ins staged and hold on the card pass their
+    /// cap, `RAVANA_STAGING_CAP_MB`.
+    Staging,
 }
 
 impl Why {
     /// Every reason, in the order the counts line says them.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Synchronous,
         Self::Read,
         Self::Stale,
@@ -201,6 +204,7 @@ impl Why {
         Self::Most,
         Self::Mapping,
         Self::Sweep,
+        Self::Staging,
     ];
 
     /// The reason's place among the counts.
@@ -213,6 +217,7 @@ impl Why {
             Self::Most => 4,
             Self::Mapping => 5,
             Self::Sweep => 6,
+            Self::Staging => 7,
         }
     }
 
@@ -226,6 +231,7 @@ impl Why {
             Self::Most => "most",
             Self::Mapping => "mapping",
             Self::Sweep => "sweep",
+            Self::Staging => "staging",
         }
     }
 }
@@ -309,7 +315,7 @@ static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Since the last counts line, by reason: waits for the line and their
 /// microseconds.
-static WAITS: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::new(0) }; 2] }; 7];
+static WAITS: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
 
 /// The line, locked.
 fn line() -> MutexGuard<'static, Line> {
