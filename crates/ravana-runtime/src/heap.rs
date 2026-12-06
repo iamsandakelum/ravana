@@ -1183,7 +1183,7 @@ fn hooks_of(table: &HeapEvents) -> [(&'static str, Function, usize, Hook); 17] {
 
 /// Puts code in the place of the game's statements that a range of its
 /// graphics heap is written, in the image at `base` whose executable hashes
-/// to `build`, when Ravana knows the build and `RAVANA_HEAP_FEED` is 1,
+/// to `build`, when Ravana knows the build and `RAVANA_HEAP_FEED` is not 0,
 /// and tells the feed when all are in. Every function's start is checked
 /// first, and none is taken over when one differs; one that still cannot
 /// be placed leaves the rest out and the heap unfed, said, those placed
@@ -1191,7 +1191,7 @@ fn hooks_of(table: &HeapEvents) -> [(&'static str, Function, usize, Hook); 17] {
 /// Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     if !feed::wanted() {
-        tracing::info!(target: "d3d12", "the graphics heap is copied as the rest of the game's memory (RAVANA_HEAP_FEED=1 feeds it)");
+        tracing::info!(target: "d3d12", "the graphics heap is copied as the rest of the game's memory (RAVANA_HEAP_FEED=0)");
         return;
     }
     let Some(table) = build

@@ -105,6 +105,10 @@ pub(crate) struct FileConfig {
     /// file; accepted here and left to it.
     #[serde(default, rename = "controls")]
     _controls: Option<toml::Table>,
+    /// The `[overlay]` table, which the game's process reads for its
+    /// panels.
+    #[serde(default)]
+    pub(crate) overlay: crate::overlay::FileOverlay,
 }
 
 /// The `[game]` table of `ravana.toml`.
@@ -416,7 +420,7 @@ mod tests {
 
     /// An environment with only `LOCALAPPDATA` set.
     fn local_app_data(key: &str) -> Option<OsString> {
-        (key == "LOCALAPPDATA").then(|| OsString::from("C:\\Users\\u\\AppData\\Local"))
+        (key == "LOCALAPPDATA").then(|| OsString::from("C:\\Users\\you\\AppData\\Local"))
     }
 
     /// With nothing configured, the home is `%LOCALAPPDATA%\Ravana`.
@@ -425,7 +429,7 @@ mod tests {
         let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
         assert_eq!(
             config.home,
-            PathBuf::from("C:\\Users\\u\\AppData\\Local").join("Ravana")
+            PathBuf::from("C:\\Users\\you\\AppData\\Local").join("Ravana")
         );
         assert_eq!(config.game_dir, None);
     }
@@ -481,6 +485,7 @@ mod tests {
             graphics: Graphics::default(),
             play: FilePlay { warm: Some(false) },
             _controls: None,
+            overlay: crate::overlay::FileOverlay::default(),
         };
         let environment = |key: &str| match key {
             "RAVANA_GAME_DIR" => Some(OsString::from("env-game")),
@@ -663,7 +668,7 @@ mod tests {
         assert_eq!(found[0], PathBuf::from("ravana.toml"));
         assert_eq!(
             found[2],
-            PathBuf::from("C:\\Users\\u\\AppData\\Local")
+            PathBuf::from("C:\\Users\\you\\AppData\\Local")
                 .join("Ravana")
                 .join("ravana.toml")
         );

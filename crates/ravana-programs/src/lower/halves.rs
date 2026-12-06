@@ -73,7 +73,7 @@ pub(super) const LOCAL_WRITE: &str = "a lane write in a half-wave";
 /// What a compute program's first-lane read in a console wave of 64 takes
 /// where its halves do not exchange: the host wave's own first lane, the
 /// console wave's only where both halves hold the same value.
-pub(super) const HALF_FIRST_LANE: &str =
+pub(crate) const HALF_FIRST_LANE: &str =
     "a first-lane read of a value that may differ between the halves of a console wave";
 
 /// How a console wave of 64 lanes runs as two host waves of 32.

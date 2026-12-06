@@ -8,21 +8,27 @@
 //! beside it, into the handoff's place once the card is past it, and once
 //! a second tells what the panels cost the presenter. The
 //! counter is a pill drawn again only when its text changes, laid over the
-//! picture with a program made here once for the output's format.
+//! picture with a program made here once for the output's format. The
+//! letters' size follows the display's scale, as text there does: thirteen
+//! points at the medium size, smaller or larger as the settings file says,
+//! and the panels shrink together to fit the output, never below ten
+//! points; on an output too small even then, what does not fit is cut off
+//! at the bottom and the right.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
-use ravana_sys::font::Weight;
+use ravana_core::overlay::PanelSize;
+use ravana_sys::font::{Letters, Weight};
 
 use super::blend::Blender;
 use super::extended;
 use super::figures::{self, Card, Figures};
 use super::frames::Frames;
 use super::handoff::{Writer, handoff};
-use super::paint::{Look, Picture, Type, paint};
+use super::paint::{Look, Picture, paint};
 use super::panel::Panel;
 use super::pill;
 use super::ring::Reading;
@@ -46,16 +52,17 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// How often the panels' cost to the presenter is told.
 const TELL_EVERY: Duration = Duration::from_secs(1);
 
-/// The rows' letters' cell height on an output this many rows high, in
-/// pixels: the first on the second.
-const LETTER_HEIGHT: (u32, u32) = (20, 1_600);
+/// The rows' letters' cell height at the medium size, in points at the
+/// display's scale: thirteen, text of about eleven points, some 30 pixels
+/// on a display at 175 per cent.
+const ROW_POINTS: u32 = 13;
 
-/// The panels' distance from the output's corner on such an output.
-const INSET: u32 = 16;
+/// The least the rows' letters are made when the panels shrink to fit, in
+/// points at the display's scale.
+const LEAST_POINTS: u32 = 10;
 
-/// The least letters' cell height a panel is made smaller to, to fit a
-/// small output.
-const LEAST_HEIGHT: u32 = 8;
+/// The fewest pixels the letters are ever drawn at.
+const LEAST_HEIGHT: u32 = 12;
 
 /// The thread, once started; none when it could not be.
 static THREAD: OnceLock<Option<Thread>> = OnceLock::new();
@@ -113,17 +120,23 @@ fn run(writer: Writer<Slot>) {
     }
 }
 
-/// The rows' letters' cell height for an output `rows` high, at least
-/// [`LEAST_HEIGHT`].
-fn letter_height(rows: u32) -> u32 {
-    let (height, of) = LETTER_HEIGHT;
-    ((height * rows + of / 2) / of).max(LEAST_HEIGHT)
+/// The rows' letters' cell height on a display drawn at `dpi` dots per
+/// inch for panels of `size`, at least [`LEAST_HEIGHT`].
+fn letter_height(dpi: u32, size: PanelSize) -> u32 {
+    let points = ROW_POINTS * dpi * size.twentieths();
+    ((points + 720) / 1_440).max(LEAST_HEIGHT)
 }
 
-/// The panels' inset for an output `rows` high.
-fn inset(rows: u32) -> u32 {
-    let (_, of) = LETTER_HEIGHT;
-    ((INSET * rows + of / 2) / of).max(2)
+/// The least the rows' letters are made on a display drawn at `dpi` dots
+/// per inch, at least [`LEAST_HEIGHT`].
+fn least_height(dpi: u32) -> u32 {
+    ((LEAST_POINTS * dpi + 36) / 72).max(LEAST_HEIGHT)
+}
+
+/// The panels' distance from the output's corner and from each other for
+/// letters a cell `height` pixels high.
+fn inset(height: u32) -> u32 {
+    (height * 4 / 5).max(2)
 }
 
 /// What the thread keeps between wakes.
@@ -149,8 +162,8 @@ struct Worker {
     disk: Option<(Instant, u64)>,
     /// When the panels were last drawn, what showed then and the output.
     drawn: Option<(Instant, u32, Output)>,
-    /// The letters drawn, with their plain cell height.
-    letters: Option<(u32, Type)>,
+    /// The letters drawn, with their cell height.
+    letters: Option<(u32, Letters)>,
     /// The pictures drawn into: the counter's, the full panel's and the
     /// extended figures'.
     pictures: [Picture; 3],
@@ -352,13 +365,15 @@ impl Worker {
         let (counter, panels) = self.panels(host, showing, output);
         let blender = counter.as_ref().and_then(|_| self.blender(host, output));
         let counter = counter.filter(|_| blender.is_some());
-        let at = inset(output.height);
-        let room = (
-            output.width.saturating_sub(2 * at),
-            output.height.saturating_sub(2 * at),
-        );
-        let mut height = letter_height(output.height);
+        let dpi = super::dpi();
+        let mut height = letter_height(dpi, super::panel_size());
+        let least = least_height(dpi).min(height);
         let sizes = loop {
+            let at = inset(height);
+            let room = (
+                output.width.saturating_sub(2 * at),
+                output.height.saturating_sub(2 * at),
+            );
             let Some(letters) = letters_for(&mut self.letters, height) else {
                 return;
             };
@@ -377,10 +392,10 @@ impl Worker {
             };
             let sizes = [counter_size, full_size, more_size];
             let (_, (width, tall)) = arrange(sizes, at);
-            if (width <= room.0 && tall <= room.1) || height <= LEAST_HEIGHT {
+            if (width <= room.0 && tall <= room.1) || height <= least {
                 break sizes;
             }
-            height = fitted(height, (width, tall), room);
+            height = fitted(height, (width, tall), room, least);
         };
         let Some(letters) = letters_for(&mut self.letters, height) else {
             return;
@@ -391,9 +406,19 @@ impl Worker {
                 paint(panel, letters, &look, picture);
             }
         }
-        let (corners, (width, tall)) = arrange(sizes, at);
-        if width + 2 * at > output.width || tall + 2 * at > output.height {
-            return;
+        let at = inset(height);
+        let (mut corners, _) = arrange(sizes, at);
+        for (corner, picture) in corners.iter_mut().zip(&mut self.pictures) {
+            if let Some((left, top)) = *corner {
+                let room = (
+                    output.width.saturating_sub(at + left),
+                    output.height.saturating_sub(at + top),
+                );
+                picture.crop(room.0, room.1);
+                if picture.width == 0 || picture.height == 0 {
+                    *corner = None;
+                }
+            }
         }
         let slot = self.writer.place();
         if slot.read_until > host.finished() {
@@ -474,28 +499,25 @@ fn arrange(sizes: [Option<Pair>; 3], at: u32) -> ([Option<Pair>; 3], Pair) {
 }
 
 /// The letters' cell height that makes a panel of `size` drawn at
-/// `height` fit `room`, below `height` and at least [`LEAST_HEIGHT`].
-fn fitted(height: u32, size: (u32, u32), room: (u32, u32)) -> u32 {
+/// `height` fit `room`, below `height` and at least `least`.
+fn fitted(height: u32, size: (u32, u32), room: (u32, u32), least: u32) -> u32 {
     let scaled =
         |have: u32, fits: u32| u64::from(height) * u64::from(fits) / u64::from(have.max(1));
     let smaller = scaled(size.0, room.0).min(scaled(size.1, room.1));
     u32::try_from(smaller)
         .unwrap_or(height)
         .min(height - 1)
-        .max(LEAST_HEIGHT)
+        .max(least)
 }
 
-/// The letters kept in `kept` for rows' letters a cell `height` pixels
-/// high, in the heavier cut: the rows' and the small lines' a fifth
-/// smaller, drawn the first time and again when the height changes; none
-/// when Windows draws none.
-fn letters_for(kept: &mut Option<(u32, Type)>, height: u32) -> Option<&Type> {
+/// The letters kept in `kept` for letters a cell `height` pixels high, in
+/// the heavier cut, drawn the first time and again when the height
+/// changes; none when Windows draws none.
+fn letters_for(kept: &mut Option<(u32, Letters)>, height: u32) -> Option<&Letters> {
     if kept.as_ref().is_none_or(|(drawn, _)| *drawn != height) {
-        let draw = |height: u32| ravana_sys::font::monospace(height, Weight::Heavy);
-        let plain = draw(height)?;
-        let small = draw((height * 4 / 5).max(LEAST_HEIGHT))?;
-        tracing::info!(target: "host", face = %plain.face, height, "the panels' letters are drawn");
-        *kept = Some((height, Type { plain, small }));
+        let letters = ravana_sys::font::monospace(height, Weight::Heavy)?;
+        tracing::info!(target: "host", face = %letters.face, height, "the panels' letters are drawn");
+        *kept = Some((height, letters));
     }
     kept.as_ref().map(|(_, letters)| letters)
 }
@@ -535,7 +557,9 @@ fn tell() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LEAST_HEIGHT, arrange, fitted, inset, letter_height};
+    use ravana_core::overlay::PanelSize;
+
+    use super::{LEAST_HEIGHT, arrange, fitted, inset, least_height, letter_height};
 
     /// The counter stands in the corner, the full panel under it and the
     /// extended figures beside the full panel, or under the counter
@@ -570,19 +594,24 @@ mod tests {
         assert_eq!(arrange([None; 3], 12), ([None; 3], (0, 0)));
     }
 
-    /// Letters and the inset grow with the output's height, 20 and 16
-    /// pixels on 1,600 rows; a panel too large for its room is drawn
+    /// The rows' letters follow the display's scale: thirteen points at
+    /// the medium size, 30 pixels at 175 per cent, 26 at 150 and 17 at
+    /// 100, smaller for the small size and larger for the large; the inset
+    /// follows the letters; a panel too large for its room is drawn
     /// smaller in proportion, always smaller than before and never below
-    /// the least height.
+    /// the least for the scale, ten points.
     #[test]
     fn sizes_letters_to_fit() {
-        assert_eq!((letter_height(1_600), inset(1_600)), (20, 16));
-        assert_eq!((letter_height(1_080), inset(1_080)), (14, 11));
-        assert_eq!((letter_height(2_160), inset(2_160)), (27, 22));
-        assert_eq!(letter_height(300), LEAST_HEIGHT);
-        assert_eq!(fitted(13, (400, 800), (1_000, 600)), 9);
-        assert_eq!(fitted(13, (400, 800), (1_000, 790)), 12);
-        assert_eq!(fitted(13, (900, 300), (600, 1_000)), 8);
-        assert_eq!(fitted(9, (400, 2_000), (1_000, 100)), LEAST_HEIGHT);
+        assert_eq!(letter_height(168, PanelSize::Medium), 30);
+        assert_eq!(letter_height(144, PanelSize::Medium), 26);
+        assert_eq!(letter_height(96, PanelSize::Medium), 17);
+        assert_eq!(letter_height(168, PanelSize::Small), 26);
+        assert_eq!(letter_height(168, PanelSize::Large), 36);
+        assert_eq!(letter_height(24, PanelSize::Small), LEAST_HEIGHT);
+        assert_eq!((least_height(168), least_height(72)), (23, LEAST_HEIGHT));
+        assert_eq!((inset(20), inset(30)), (16, 24));
+        assert_eq!(fitted(30, (800, 1_700), (2_000, 1_500), 23), 26);
+        assert_eq!(fitted(30, (800, 1_510), (2_000, 1_500), 23), 29);
+        assert_eq!(fitted(30, (800, 3_000), (2_000, 1_000), 23), 23);
     }
 }
