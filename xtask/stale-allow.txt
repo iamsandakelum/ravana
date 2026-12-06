@@ -38,7 +38,6 @@ dead crates/ravana-input CONTROLS
 dead crates/ravana-input ESC
 dead crates/ravana-input F4
 dead crates/ravana-input F9
-dead crates/ravana-input HOLD
 dead crates/ravana-input KEYS_PER_ACTION
 dead crates/ravana-input LALT
 dead crates/ravana-input LCTRL
