@@ -137,6 +137,7 @@ mod smem_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
+mod steps;
 #[cfg(test)]
 mod tests;
 mod vector;
