@@ -1161,7 +1161,8 @@ The tools that check the programs Ravana writes:
 | `RAVANA_DXIL` | the path of a `dxil.dll` | the newest Windows SDK's, then the one Windows finds | The DXIL validator that checks and signs the programs Ravana writes, for `ravana shaders --check`, tests and tools |
 | `RAVANA_PC_DXC` | the path of a `dxc.exe` | the newest Windows SDK's | The PC shader compiler that tests and `ravana-bench` compile HLSL with, and the build compiles Ravana's replacement programs with |
 | `RAVANA_BENCH_LIST` | a folder | none | `ravana-bench lift` writes there the console listing of each program it translates, and of each `RAVANA_BENCH_KEYS` names, as `<key>.txt` |
-| `RAVANA_BENCH_KEYS` | program keys, 16 hex digits each, comma-separated | none | Programs whose console listings `ravana-bench lift` writes as well, untranslated, to the folder `RAVANA_BENCH_LIST` names |
+| `RAVANA_BENCH_KEYS` | program keys, 16 hex digits each, comma-separated | none | Programs whose console listings `ravana-bench lift` writes as well, untranslated, to the folder `RAVANA_BENCH_LIST` names, and whose containers, translations and interfaces `ravana-bench corpus --exact` writes to the folder `RAVANA_BENCH_SAVE` names |
+| `RAVANA_BENCH_SAVE` | a folder | none | `ravana-bench corpus --exact` writes there each program `RAVANA_BENCH_KEYS` names as `RAVANA_SHADER_SAVE` does in a run, `<key>.<stage>.cdxil`, `.dxil` and `.txt`, for writing a replacement without running the game |
 
 </details>
 

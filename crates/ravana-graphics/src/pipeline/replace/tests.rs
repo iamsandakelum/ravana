@@ -14,13 +14,13 @@ use ravana_programs::emit::binding::{OrderedTable, UserWord, WordKind};
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::translate::HostProgram;
 
-use super::{Bound, declared, interface, key, read, swapped, undeclared};
+use super::{Bound, declared, key, read, swapped, undeclared};
 
 /// Bitcode the checks never read.
 const BITCODE: [u8; 8] = *b"BC\xC0\xDE\0\0\0\0";
 
 /// A translation declaring user data, root views, a structure, two
-/// samplers and an ordered table in space 2.
+/// samplers, the second comparing, and an ordered table in space 2.
 fn translation() -> HostProgram {
     HostProgram {
         kind: Kind::Compute,
@@ -28,7 +28,7 @@ fn translation() -> HostProgram {
             container: vec![1, 2, 3],
             user_dwords: 8,
             samplers: 2,
-            comparisons: 0,
+            comparisons: 2,
             root_cbvs: vec![2],
             root_srvs: vec![3, 255],
             root_uavs: vec![5, 253],
@@ -47,7 +47,10 @@ fn translation() -> HostProgram {
             kind: WordKind::Table,
             dword: 0,
         }],
-        sampler_words: Vec::new(),
+        sampler_words: vec![
+            [0x92, 0x00C0_0000, 0x1450_0000, 0],
+            [0x3092, 0x00C0_0000, 0x1850_0000, 0],
+        ],
         static_samplers: Vec::new(),
         views: Vec::new(),
         structures: Vec::new(),
@@ -195,8 +198,8 @@ fn replacements_bind_only_what_translations_declare() {
     silent.finished.user_dwords = 0;
     assert!(!declared(&silent, &bound(resource(2, 0, (0, 0), 13))));
     assert_eq!(
-        interface(&program),
-        "user data b0 space0 8 dwords [0:table/1/0]; constant buffers b space1 [2]; raw views t space1 [3,255]; raw views u space1 [5,253]; structures t space1 [248]; ordered views from u0 of spaces [2]; samplers s0 to s1 space0"
+        program.interface(),
+        "user data b0 space0 8 dwords [0:table/1/0]; constant buffers b space1 [2]; raw views t space1 [3,255]; raw views u space1 [5,253]; structures t space1 [248]; ordered views from u0 of spaces [2]; samplers s0 to s1 space0 [0:00000092/00c00000/14500000/00000000 1:00003092/00c00000/18500000/00000000/compare]"
     );
 }
 
