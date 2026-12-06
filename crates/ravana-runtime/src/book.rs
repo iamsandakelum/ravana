@@ -56,7 +56,7 @@ const PAGES: [(&str, &[Setting]); 4] = [
             Setting::Console,
         ],
     ),
-    ("Lighting", &[Setting::DarkAreas]),
+    ("Lighting", &[Setting::RayTracing, Setting::DarkAreas]),
     ("Performance", &[Setting::Warm]),
 ];
 

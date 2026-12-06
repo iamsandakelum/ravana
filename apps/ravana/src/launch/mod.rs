@@ -1282,7 +1282,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&game).unwrap();
         screen.config.game_dir = Some(game.clone());
         screen.file = Some(game.join("ravana.toml"));
-        screen.row = 4;
+        screen.row = Row::ALL
+            .iter()
+            .position(|row| *row == Row::Setting(Setting::Display))
+            .unwrap();
         let before = screen.config.clone();
         answer(&mut screen, Key::Right);
         assert_eq!(screen.config, before);
