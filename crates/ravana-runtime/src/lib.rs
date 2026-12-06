@@ -324,6 +324,7 @@ fn menu_press(press: ravana_input::menu::Press, by_pad: bool) {
         Input::NextPage => Menu::NextPage,
         Input::PreviousPage => Menu::PreviousPage,
         Input::Erase => Menu::Erase,
+        Input::Search => Menu::Search,
         Input::Letter(letter) => Menu::Letter(letter),
         Input::Point(x, y) => Menu::Point(x, y),
         Input::Click(x, y) => Menu::Click(x, y),

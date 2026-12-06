@@ -2,12 +2,13 @@
 //! keys, the mouse and the pads go to it and the game gets none of them:
 //! the arrows, Page Up and Down, Home and End, Enter, Esc, Tab and
 //! Backspace move through it, a held key repeating as Windows repeats it;
-//! letters and figures, read through the keyboard layout of the game's
-//! window, search it; the pointer, the primary button and the wheel point,
-//! click and scroll. On a pad the D-pad and the left stick move, repeating
-//! while held, A takes a row, B and Menu go back and the shoulders turn
-//! the pages. The left and right sticks pressed together open and close
-//! it, as F4 does. Buttons and triggers held as it closes stay from the
+//! the slash opens its search, read through the keyboard layout of the
+//! game's window as letters and figures are, and the numpad's divide too;
+//! the pointer, the primary button and the wheel point, click and scroll.
+//! On a pad the D-pad and the left stick move, repeating while held, A
+//! takes a row, B and Menu go back, Y opens the search and the shoulders
+//! turn the pages. The left and right sticks pressed together open and
+//! close it, as F4 does. Buttons and triggers held as it closes stay from the
 //! game until let go. What the menu is told goes to the listener the
 //! runtime sets; with none the menu is never open. All of it runs on the
 //! input's own thread.
@@ -17,7 +18,7 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, HKL, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
+    GetKeyboardLayout, HKL, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetWindowThreadProcessId,
@@ -69,7 +70,9 @@ pub enum Press {
     PreviousPage,
     /// The search's last letter taken off.
     Erase,
-    /// A letter, figure or space typed into the search.
+    /// The search opened for letters to type into.
+    Search,
+    /// A letter, figure or space typed.
     Letter(char),
     /// The pointer moved to a place in the window: its left and top in
     /// 65,536ths of the window's width and height.
@@ -100,11 +103,15 @@ const MOVES: [(Key, Press); 12] = [
 /// The keys held while a letter is not typed: Ctrl and Alt.
 const NOT_TYPING: [Key; 4] = [key::LCTRL, Key::scan(0x1D, true), key::LALT, key::RALT];
 
+/// The numpad's divide, which types a slash whatever the layout.
+const DIVIDE: Key = Key::scan(0x35, true);
+
 /// The pad's buttons that tell the menu something, and what.
-const BUTTONS: [(u32, Press); 5] = [
+const BUTTONS: [(u32, Press); 6] = [
     (pad::A, Press::Accept),
     (pad::B, Press::Back),
     (pad::MENU, Press::Back),
+    (pad::Y, Press::Search),
     (pad::LEFT_SHOULDER, Press::PreviousPage),
     (pad::RIGHT_SHOULDER, Press::NextPage),
 ];
@@ -170,6 +177,20 @@ pub(crate) fn key_press(key: Key, shifted: bool, letter: Option<char>) -> Option
         .or_else(|| letter.map(Press::Letter))
 }
 
+/// Whether the key of virtual key `code`, Shift as `shifted`, types the
+/// slash, `slash` the virtual key and Shift that do in the layout.
+fn types_slash(code: u32, shifted: bool, slash: Option<(u32, bool)>) -> bool {
+    slash.is_some_and(|(wanted, shift)| wanted == code && shift == shifted)
+}
+
+/// The virtual key and Shift that type the slash in `layout`; none where
+/// no key does, or one does only with Ctrl or Alt too.
+fn slash_in(layout: HKL) -> Option<(u32, bool)> {
+    let scanned = unsafe { VkKeyScanExW(u16::from(b'/'), layout) };
+    let [code, state] = scanned.to_le_bytes();
+    (scanned != -1 && state & !1 == 0).then_some((u32::from(code), state & 1 != 0))
+}
+
 /// The letter or figure virtual key `code` stands for, small; none for
 /// another.
 fn letter_of(code: u32) -> Option<char> {
@@ -228,6 +249,15 @@ fn layout_of(window: usize) -> HKL {
     unsafe { GetKeyboardLayout(thread) }
 }
 
+/// A keyboard layout as the menu reads it.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    /// The layout.
+    handle: HKL,
+    /// The virtual key and Shift that type the slash in it.
+    slash: Option<(u32, bool)>,
+}
+
 /// What the input's thread keeps for the menu from one read to the next.
 #[derive(Debug, Default)]
 pub(crate) struct Feed {
@@ -242,9 +272,9 @@ pub(crate) struct Feed {
     /// The buttons held as the menu closed, kept from the game until let
     /// go, and whether each trigger was.
     kept: (u32, bool, bool),
-    /// The keyboard layout letters are read through, read as the menu
-    /// opens.
-    layout: Option<HKL>,
+    /// The keyboard layout letters and the slash are read through, read
+    /// as the menu opens.
+    layout: Option<Layout>,
 }
 
 impl Feed {
@@ -323,15 +353,46 @@ impl Feed {
             let Stroke::Down(key) = *stroke else {
                 continue;
             };
-            let letter = if typing {
-                self.letter(key, window)
+            let press = if typing && self.slash(key, shifted, window) {
+                Some(Press::Search)
             } else {
-                None
+                let letter = if typing {
+                    self.letter(key, window)
+                } else {
+                    None
+                };
+                key_press(key, shifted, letter)
             };
-            if let Some(press) = key_press(key, shifted, letter) {
+            if let Some(press) = press {
                 send(press, false);
             }
         }
+    }
+
+    /// Whether `key` going down, Shift as `shifted`, types the slash in the
+    /// keyboard layout of `window`, an address, or is the numpad's divide.
+    fn slash(&mut self, key: Key, shifted: bool, window: usize) -> bool {
+        if key == DIVIDE {
+            return true;
+        }
+        let Some((code, false)) = key.scan_code() else {
+            return false;
+        };
+        let layout = self.layout(window);
+        let typed =
+            unsafe { MapVirtualKeyExW(u32::from(code), MAPVK_VSC_TO_VK_EX, Some(layout.handle)) };
+        types_slash(typed, shifted, layout.slash)
+    }
+
+    /// The keyboard layout of `window`, an address, read the first time.
+    fn layout(&mut self, window: usize) -> Layout {
+        *self.layout.get_or_insert_with(|| {
+            let handle = layout_of(window);
+            Layout {
+                handle,
+                slash: slash_in(handle),
+            }
+        })
     }
 
     /// The letter or figure the keyboard layout of `window`, an address,
@@ -345,7 +406,7 @@ impl Feed {
         if extended {
             return None;
         }
-        let layout = *self.layout.get_or_insert_with(|| layout_of(window));
+        let layout = self.layout(window).handle;
         letter_of(unsafe { MapVirtualKeyExW(u32::from(code), MAPVK_VSC_TO_VK_EX, Some(layout)) })
     }
 
@@ -385,7 +446,10 @@ impl Feed {
 mod tests {
     use std::sync::Mutex;
 
-    use super::{Feed, Listener, Press, direction, fraction, key_press, letter_of, on_menu, open};
+    use super::{
+        DIVIDE, Feed, Listener, Press, direction, fraction, key_press, letter_of, on_menu, open,
+        types_slash,
+    };
     use crate::key::{self, Key, Stroke};
     use crate::pad::{self, Pad};
 
@@ -409,8 +473,9 @@ mod tests {
 
     /// An open menu is told of keys going down and their repeats, Tab
     /// with Shift held as the page before, a letter typed unless Ctrl is
-    /// held, the wheel's notches, a pad's new buttons, and a pad's
-    /// direction at once, again after a while held and then more often.
+    /// held, the numpad's divide as the search opened, the wheel's notches,
+    /// a pad's new buttons, Y opening the search, and a pad's direction at
+    /// once, again after a while held and then more often.
     #[test]
     fn tells_the_menu() {
         on_menu(Listener {
@@ -448,6 +513,8 @@ mod tests {
             matches!(typed.as_slice(), [(Press::Letter(c), false)] if c.is_ascii_lowercase()),
             "{typed:?}"
         );
+        feed.keys(&[Stroke::Down(DIVIDE)], &held, 0);
+        assert_eq!(told(), [(Press::Search, false)]);
         held[key::LCTRL.index()] = true;
         feed.keys(&[Stroke::Down(Key::scan(0x1E, false))], &held, 0);
         assert_eq!(told(), Vec::<(Press, bool)>::new());
@@ -464,6 +531,12 @@ mod tests {
         feed.pad(&a, true, 0);
         feed.pad(&a, true, 10_000);
         assert_eq!(told(), [(Press::Accept, true)]);
+        let y = Pad {
+            buttons: pad::Y,
+            ..Pad::default()
+        };
+        feed.pad(&y, true, 15_000);
+        assert_eq!(told(), [(Press::Search, true)]);
         let down = Pad {
             buttons: pad::DOWN,
             ..Pad::default()
@@ -507,6 +580,19 @@ mod tests {
         );
         assert_eq!(key_press(Key::scan(0x48, false), false, None), None);
         assert_eq!(key_press(key::F9, false, None), None);
+    }
+
+    /// The key the layout types the slash with opens the search, with
+    /// Shift where the layout wants it and without where it does not;
+    /// another key, or none in the layout, does not.
+    #[test]
+    fn the_slash_opens_the_search() {
+        assert!(types_slash(0xBF, false, Some((0xBF, false))));
+        assert!(!types_slash(0xBF, true, Some((0xBF, false))));
+        assert!(types_slash(0x37, true, Some((0x37, true))));
+        assert!(!types_slash(0x37, false, Some((0x37, true))));
+        assert!(!types_slash(0x41, false, Some((0xBF, false))));
+        assert!(!types_slash(0xBF, false, None));
     }
 
     /// Letters and figures type small; other keys type nothing.
