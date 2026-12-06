@@ -35,8 +35,8 @@ impl Type {
     }
 }
 
-/// The pixels a history strip gives each value.
-const SLOT: u32 = 2;
+/// The fewest pixels a history strip gives each value.
+const SLOT_LEAST: u32 = 1;
 
 /// How strongly a strip's area is filled, of 255.
 const AREA: u8 = 92;
@@ -71,9 +71,9 @@ impl Look {
             cells: [letters.large.cell, letters.plain.cell, letters.small.cell],
             margin: (height * 9 / 10).max(3),
             slim: (letters.large.cell.1 / 4).max(2),
-            gap: (height / 5).max(1),
+            gap: (height / 6).max(1),
             edge: (height / 6).max(2),
-            strip: (height * 6 / 5).max(4),
+            strip: height.max(4),
             pad: (letters.small.cell.1 / 6).max(1),
         }
     }
@@ -374,7 +374,8 @@ fn text(
 
 /// Draws a history strip across `sides` from `top` to `bottom`: its values
 /// as an area filled in its colour over the track, the newest against the
-/// right, [`SLOT`] pixels each, as many as fit, the area's top a line of
+/// right, each as wide as a strip of a full history's values across the
+/// panel gives it, at least [`SLOT_LEAST`], the area's top a line of
 /// the colour itself, joined from one value to the next; then its label
 /// with `letters` over the area's left end, on a patch of the ground and
 /// underlined in the colour.
@@ -387,20 +388,24 @@ fn strip(
 ) {
     picture.fill((left, top), (right, bottom), TRACK);
     let room = bottom - top;
-    let fit = index((right - left) / SLOT);
+    let held = u32::try_from(super::status::HISTORY)
+        .unwrap_or(u32::MAX)
+        .max(1);
+    let slot = ((right - left) / held).max(SLOT_LEAST);
+    let fit = index((right - left) / slot);
     let shown = &values[values.len().saturating_sub(fit)..];
     let filled = blend(TRACK, colour, AREA);
-    let mut x = right - u32::try_from(shown.len()).unwrap_or(0) * SLOT;
+    let mut x = right - u32::try_from(shown.len()).unwrap_or(0) * slot;
     let mut before: Option<u32> = None;
     for &value in shown {
         let reach = (u32::from(value) * room / 255).max(1);
         let peak = bottom - reach;
-        picture.fill((x, peak), (x + SLOT, bottom), filled);
-        picture.fill((x, peak), (x + SLOT, peak + 1), colour);
+        picture.fill((x, peak), (x + slot, bottom), filled);
+        picture.fill((x, peak), (x + slot, peak + 1), colour);
         let (high, low) = before.map_or((peak, peak), |last| (last.min(peak), last.max(peak)));
         picture.fill((x, high), (x + 1, low + 1), colour);
         before = Some(peak);
-        x += SLOT;
+        x += slot;
     }
     let (cell_width, cell_height) = letters.cell;
     let thick = (cell_height / 12).max(1);
@@ -535,7 +540,7 @@ mod tests {
     fn lays_out_rows_titles_and_the_frame() {
         let type_ = letters();
         let look = Look::of(&type_);
-        let (margin, gap, edge) = (18, 4, 3);
+        let (margin, gap, edge) = (18, 3, 3);
         assert_eq!((look.margin, look.gap, look.edge), (margin, gap, edge));
         let mut panel = Panel::new(10, Size::Plain);
         panel.row("ab", value("12", CRIMSON, "%"));
@@ -596,7 +601,7 @@ mod tests {
     fn draws_strips_and_bars() {
         let type_ = letters();
         let look = Look::of(&type_);
-        let mut panel = Panel::new(20, Size::Plain);
+        let mut panel = Panel::new(24, Size::Plain);
         panel.strip("FPS", vec![0, 255], GOLD);
         let half = u16::MAX / 2;
         panel.bar(vec![
@@ -613,7 +618,7 @@ mod tests {
         ]);
         let mut picture = Picture::default();
         paint(&panel, &type_, &look, &mut picture);
-        let (margin, gap, tall) = (18, 4, 24);
+        let (margin, gap, tall) = (18, 3, 20);
         let top = 3 + margin;
         let right = picture.width - margin;
         let (indent, label_top) = (margin + 4, top + 1);

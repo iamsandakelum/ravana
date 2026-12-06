@@ -28,7 +28,7 @@ pub(super) const COUNTER: u16 = 7;
 
 /// The full panel's least width, in the rows' letters: about half as wide
 /// as it is tall.
-pub(super) const FULL: u16 = 44;
+pub(super) const FULL: u16 = 48;
 
 /// The values a history strip keeps.
 pub(super) const HISTORY: usize = 120;

@@ -1,6 +1,6 @@
 //! Ravana's panels over the game's picture, each shown and hidden with a
-//! key of Ravana's own: F1 the small counter of the frame rate the game
-//! draws, with the rate frame generation shows under it only while it
+//! key of Ravana's own: F1 the one-line counter of the frame rate the game
+//! draws, with the rate frame generation shows after it only while it
 //! makes frames; F2 the full panel of the frames, the card's work and
 //! memory, the PC and their history. Both may show at once, the counter in
 //! the corner and the panel under it. `RAVANA_OVERLAY=0` turns the panels
