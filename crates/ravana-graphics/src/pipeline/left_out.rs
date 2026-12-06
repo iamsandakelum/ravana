@@ -151,5 +151,13 @@ pub fn reason(stages: &[Arc<Shader>]) -> Option<&'static str> {
     Rules::chosen().reason(stages)
 }
 
+/// Whether traced hits can be resolved against structures on this card:
+/// the game's builder runs, host structures are built, or
+/// `RAVANA_RT_RESOLVE` keeps the resolves. It asks the card, so only once
+/// the host's device is made.
+pub fn hits_resolvable() -> bool {
+    super::builder::on() || crate::structures::on() || RT_RESOLVE.on()
+}
+
 #[cfg(test)]
 mod tests;

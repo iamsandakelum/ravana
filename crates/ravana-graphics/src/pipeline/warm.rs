@@ -13,15 +13,18 @@
 //! `shipped:` or `pack:`, it is of that book instead, in its folder under
 //! the book's own. `ship` writes the book of the compute pipelines the game
 //! ships, [`super::shipped`], of the archive in `RAVANA_GAME_DIR` and of
-//! this process's image and the game's libraries beside it. `library`
-//! makes, on every core and through the
-//! pipeline library, every pipeline the list [`KEEP_LIST`] in the
-//! pipelines folder names, so the library keeps each, and saves it once
-//! at the end: the warm's builds before it leave each in the driver's own
-//! cache, so making it again takes little.
+//! this process's image and the game's libraries beside it; `pack` the
+//! book of the graphics pipelines of its pipeline pack, [`super::pack`].
+//! `library` makes, on every core and through the pipeline library, every
+//! pipeline the list [`KEEP_LIST`] in the pipelines folder names, so the
+//! library keeps each, and saves it once at the end: the warm's builds
+//! before it leave each in the driver's own cache, so making it again
+//! takes little.
 //!
 //! ```text
 //! shipped <pipelines>                that book written, when asked to ship
+//! pack <pipelines>                   that book written, when asked to pack
+//! pack refused <why>                 that book not written, and why
 //! keep <pipelines>                   the list read, when asked to keep
 //! kept <book> <n> built|refused      one of the list made through the library
 //! library <added> <mib>              the library saved, with what it gained
@@ -40,7 +43,7 @@
 //! process ends with 0 once every pipeline asked for was tried, 1 when
 //! whoever asked stops listening, 2 when the request does not read, 3
 //! when the book does not, and 4 when the game's files do not read or the
-//! book of its compute pipelines cannot be written.
+//! book of its compute or pack pipelines cannot be written.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -82,7 +85,7 @@ const UNREAD_REQUEST: u32 = 2;
 const UNREAD_BOOK: u32 = 3;
 
 /// The exit code of game files that do not read, or a book of its compute
-/// pipelines that cannot be written.
+/// or pack pipelines that cannot be written.
 const UNREAD_FILES: u32 = 4;
 
 /// The list in the pipelines folder of the pipelines a process asked
@@ -105,6 +108,9 @@ enum Request {
     Build(Vec<usize>),
     /// Write the book of the compute pipelines the game ships.
     Ship,
+    /// Write the book of the graphics pipelines of the game's pipeline
+    /// pack.
+    Pack,
     /// Keep the pipelines of the keep list in the pipeline library.
     Keep,
 }
@@ -112,11 +118,14 @@ enum Request {
 /// The book `spec` asks of, by its folder under the book's own, none for
 /// the book of created pipelines, and what it asks: `keys`, `hosts:` and
 /// the numbers, or the numbers to build, after a book's name and a colon
-/// or not; or `ship`, alone.
+/// or not; or `ship`, `pack` or `library`, alone.
 fn parse(spec: &str) -> Option<(Option<&'static str>, Request)> {
     let spec = spec.trim();
     if spec == "ship" {
         return Some((None, Request::Ship));
+    }
+    if spec == "pack" {
+        return Some((None, Request::Pack));
     }
     if spec == "library" {
         return Some((None, Request::Keep));
@@ -303,6 +312,26 @@ fn ship() -> u32 {
     }
 }
 
+/// Writes the book of the graphics pipelines of the pipeline pack of the
+/// game in `RAVANA_GAME_DIR` and tells how many it holds, or why it was
+/// not written; the process's exit code.
+fn pack() -> u32 {
+    let written = std::env::var_os("RAVANA_GAME_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| String::from("RAVANA_GAME_DIR names no game folder"))
+        .and_then(|game| super::pack::write(&game));
+    let mut out = std::io::stdout().lock();
+    let told = match &written {
+        Ok(count) => say(&mut out, format_args!("pack {count}")),
+        Err(why) => say(&mut out, format_args!("pack refused {why}")),
+    };
+    match (told, written) {
+        (false, _) => UNHEARD,
+        (true, Ok(_)) => 0,
+        (true, Err(_)) => UNREAD_FILES,
+    }
+}
+
 /// The pipelines the keep list's `text` names, in its order: each one's
 /// book, by its folder's name under the book's own, none for the book of
 /// created pipelines, and its number; lines that do not read are passed
@@ -403,7 +432,8 @@ fn keep() -> u32 {
 
 /// Builds the pipelines of the book `spec` names, telling standard output
 /// of each, or tells their keys, or writes the book of the game's compute
-/// pipelines; the process's exit code.
+/// pipelines or of its pipeline pack's graphics pipelines; the process's
+/// exit code.
 pub fn run(spec: &str) -> u32 {
     if WARM_QUIET.on() {
         let _ = ravana_sys::process::run_quietly();
@@ -416,6 +446,9 @@ pub fn run(spec: &str) -> u32 {
     }
     if request == Request::Keep {
         return keep();
+    }
+    if request == Request::Pack {
+        return pack();
     }
     let Some((folder, (entries, shaders))) = book::folder()
         .map(|folder| named.map_or_else(|| folder.clone(), |name| folder.join(name)))
@@ -434,7 +467,7 @@ pub fn run(spec: &str) -> u32 {
             return u32::from(!tell_hosts(book, &numbers, &mut stdout.lock()));
         }
         Request::Build(numbers) => numbers,
-        Request::Ship | Request::Keep => return UNREAD_REQUEST,
+        Request::Ship | Request::Keep | Request::Pack => return UNREAD_REQUEST,
     };
     let into_library = WARM_LIBRARY.on();
     if !into_library {

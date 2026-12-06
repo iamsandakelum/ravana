@@ -31,7 +31,7 @@ pub const FOLDER: &str = "shipped";
 
 /// The folders under the book's own of the books the game's files give:
 /// its compute pipelines, and the graphics pipelines of its pipeline pack.
-pub const BOOKS: [&str; 2] = [FOLDER, "pack"];
+pub const BOOKS: [&str; 2] = [FOLDER, super::pack::FOLDER];
 
 /// The game's shader archive, in its folder.
 pub const ARCHIVE: &str = "shaders.rpf";

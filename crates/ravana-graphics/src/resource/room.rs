@@ -665,6 +665,12 @@ pub fn sweep_due() -> bool {
     now_ms() >= LAST.load(Ordering::Relaxed).saturating_add(EVERY_MS)
 }
 
+/// The line copies are kept under on the card for its `budget` bytes, as
+/// the sweep reads it: [`line`] with `RAVANA_TEXTURE_ROOM_PERCENT`.
+pub fn card_line(budget: u64) -> u64 {
+    line(budget, ROOM_PERCENT.get())
+}
+
 /// The line copies are kept under for `budget` bytes: with
 /// `RAVANA_TEXTURE_ROOM_PERCENT` that share of it, 50 to 97; otherwise the
 /// budget less the larger of 768 MiB and a twentieth, never under nine
@@ -725,7 +731,7 @@ fn read_figures(
         let line = if memory.budget == 0 {
             0
         } else {
-            line(memory.budget, ROOM_PERCENT.get())
+            card_line(memory.budget)
         };
         (
             (memory.used, line),

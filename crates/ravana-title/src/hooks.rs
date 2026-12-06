@@ -15,9 +15,13 @@ mod loaded;
 mod phases;
 mod releases;
 mod settings;
+mod slots;
 mod streamed;
 mod structures;
 mod tables;
+mod unbuilt;
+mod video;
+mod waits;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
@@ -33,9 +37,18 @@ pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
     BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
 };
+pub use slots::SlotFree;
 pub use streamed::VertexCopyFills;
 pub use structures::StructureMemory;
 pub use tables::{TableFills, TableLayout};
+pub use unbuilt::UnbuiltWork;
+pub use video::{
+    PLANE_BYTES, PLANES, PLAYER_OWN_TEXTURES, PLAYER_PLANES, PLAYER_SET, PLAYER_STATE, PLAYING,
+    SET_BYTES, SETS, VideoPlanes,
+};
+pub use waits::{
+    DEVICE_LOST, FENCE_VALUE_METHOD, ID_VALUE_MASK, REACHED_BIT, RING_ONE_FREE, Waits,
+};
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +195,14 @@ pub struct Hooks {
     pub constant_uploads: ConstantUploads,
     /// The fills of descriptor tables.
     pub table_fills: TableFills,
+    /// The functions the game waits in or hands its work over through.
+    pub waits: Waits,
+    /// The ray-tracing work only the game's structures need.
+    pub unbuilt_work: UnbuiltWork,
+    /// The view heap's pool of single views giving a slot back.
+    pub slot_free: SlotFree,
+    /// The video player's write-back of a decoded set of planes.
+    pub video_planes: VideoPlanes,
     /// The processor's views of textures the card writes.
     pub copy_back: CopyBack,
 }
@@ -286,6 +307,10 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     vertex_copy_fills: streamed::VERTEX_COPY_FILLS_1_0_2_1,
     constant_uploads: constants::CONSTANT_UPLOADS_1_0_2_1,
     table_fills: tables::TABLE_FILLS_1_0_2_1,
+    waits: waits::WAITS_1_0_2_1,
+    unbuilt_work: unbuilt::UNBUILT_WORK_1_0_2_1,
+    slot_free: slots::SLOT_FREE_1_0_2_1,
+    video_planes: video::VIDEO_PLANES_1_0_2_1,
     copy_back: copy_back::COPY_BACK_1_0_2_1,
 };
 
@@ -357,6 +382,8 @@ mod tests {
             .into_iter()
             .chain([("write-back", pager.write_back)])
             .chain(HOOKS_1_0_2_1.pager_releases.functions())
+            .chain(HOOKS_1_0_2_1.slot_free.functions())
+            .chain(HOOKS_1_0_2_1.video_planes.functions())
         {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));
@@ -783,5 +810,30 @@ mod tests {
         let unmap = base + pager.unmap.offset;
         let found = pager.verify(base, |address, _| address != unmap);
         assert_eq!(found, Some(pager.unmap.offset));
+    }
+
+    /// The functions the game waits in lie in the code, each its own, with
+    /// starts a jump fits in and nothing in them moved; the check names
+    /// the first whose start differs.
+    #[test]
+    fn the_waits_lie_in_the_code() {
+        let waits = &HOOKS_1_0_2_1.waits;
+        let functions = waits.functions();
+        for (_, function) in functions {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let mut offsets: Vec<usize> = functions.iter().map(|(_, f)| f.offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        assert_eq!(offsets.len(), functions.len());
+        let base = 0x1_4000_0000;
+        assert_eq!(waits.verify(base, |_, _| true), None);
+        let card = base + waits.card_wait.offset;
+        assert_eq!(
+            waits.verify(base, |address, _| address != card),
+            Some(waits.card_wait.offset)
+        );
     }
 }

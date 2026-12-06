@@ -6,10 +6,16 @@
 //! it, slots written before then waiting for it in the heap's pending
 //! list and slots written after made on the card at once. What the title
 //! writes into a placed one as bytes, with no call, rounds follow at each
-//! submission (`round`).
+//! submission (`round`), as they follow its descriptor copies when copies
+//! are left to them (`copy`): a copy into a placed heap is then the
+//! round's from the write log, and one into a heap in Ravana's own memory
+//! is marked for the round in a bit of its slot, with no lock. A view heap
+//! carries what the heap passes keep of it, made once, so a slot made or a
+//! table read reaches its heap's state with no lock of every heap's.
 
 use std::alloc::Layout;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -20,6 +26,8 @@ use windows::core::{GUID, Interface};
 use super::pc::{self, PcHeap};
 use super::round::Seen;
 use super::{SAMPLERS, VIEWS, increment};
+use crate::draw::heap_pass::HeapState;
+use crate::host::Host;
 use crate::object::{
     self, Answers, E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, Table, unwritten_slots,
 };
@@ -60,6 +68,127 @@ impl Pending {
     }
 }
 
+/// Slots of a heap, a bit each, marked, unmarked, looked at and taken
+/// with no lock: the slots copied into a heap in Ravana's own memory while
+/// copies are left to the rounds, which take them, and a view heap's slots
+/// showing buffer views, with those made since the buffer pass looked.
+#[derive(Debug, Default)]
+pub struct Marked {
+    /// A bit per slot.
+    bits: Box<[AtomicU64]>,
+    /// Whether a bit may be set: set after a mark sets one, cleared before
+    /// the bits are taken, so a mark the taking misses leaves it set.
+    any: AtomicBool,
+}
+
+impl Marked {
+    /// Room for `count` slots rounded up to a whole 64, none in.
+    pub fn new(count: u32) -> Self {
+        Self {
+            bits: (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            any: AtomicBool::new(false),
+        }
+    }
+
+    /// The word holding slot `slot`'s bit, and the bit; none past the
+    /// room.
+    fn bit(&self, slot: u32) -> Option<(&AtomicU64, u64)> {
+        let word = self.bits.get(usize::try_from(slot / 64).ok()?)?;
+        Some((word, 1 << (slot % 64)))
+    }
+
+    /// Marks slot `slot`, nothing past the room.
+    pub fn mark_one(&self, slot: u32) {
+        self.mark(slot, slot.saturating_add(1));
+    }
+
+    /// Unmarks slot `slot`: whether it was marked. A slot not marked costs
+    /// one load; whoever marks and unmarks one slot does it under that
+    /// slot's own gate, so the load sees the last.
+    pub fn unmark(&self, slot: u32) -> bool {
+        let Some((word, bit)) = self.bit(slot) else {
+            return false;
+        };
+        word.load(Ordering::Acquire) & bit != 0 && word.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+    }
+
+    /// Whether slot `slot` is marked.
+    pub fn is_marked(&self, slot: u32) -> bool {
+        self.bit(slot)
+            .is_some_and(|(word, bit)| word.load(Ordering::Acquire) & bit != 0)
+    }
+
+    /// The marked slots `which` keeps, in order, all left marked.
+    pub fn marked(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for (word, bits) in (0_u32..).zip(self.bits.iter()) {
+            let mut left = bits.load(Ordering::Acquire);
+            while left != 0 {
+                let slot = word * 64 + left.trailing_zeros();
+                left &= left - 1;
+                if which(slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+        slots
+    }
+
+    /// Marks slots `[first, end)`, a word of them at a time, those past
+    /// its room left out; each word is set by one atomic step after the
+    /// copy's bytes, so a round that takes the slot reads them.
+    pub fn mark(&self, first: u32, end: u32) {
+        let mut slot = u64::from(first);
+        let end = u64::from(end);
+        let mut new = false;
+        while slot < end {
+            let word = slot / 64;
+            let Some(bits) = self.bits.get(usize::try_from(word).unwrap_or(usize::MAX)) else {
+                break;
+            };
+            let to = end.min((word + 1) * 64);
+            let width = to - slot;
+            let mask = if width >= 64 {
+                u64::MAX
+            } else {
+                ((1_u64 << width) - 1) << (slot % 64)
+            };
+            new |= bits.fetch_or(mask, Ordering::AcqRel) & mask != mask;
+            slot = to;
+        }
+        if new {
+            self.any.store(true, Ordering::Release);
+        }
+    }
+
+    /// Takes every marked slot, in order, leaving none marked; nothing to
+    /// look at when no mark set a bit since the last taking.
+    pub fn take_marked(&self) -> Vec<u32> {
+        let mut slots = Vec::new();
+        if !self.any.swap(false, Ordering::AcqRel) {
+            return slots;
+        }
+        for (word, bits) in (0_u32..).zip(self.bits.iter()) {
+            if bits.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let mut taken = bits.swap(0, Ordering::AcqRel);
+            while taken != 0 {
+                slots.push(word * 64 + taken.trailing_zeros());
+                taken &= taken - 1;
+            }
+        }
+        slots
+    }
+}
+
+/// Slots the rounds made from copies into heaps in Ravana's own memory,
+/// since [`take_copied_made`] last took them.
+static COPIED_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The slots in each batch the rounds make copies' slots in.
+const COPIED_BATCH: usize = 64;
+
 /// A title descriptor heap.
 #[repr(C)]
 #[derive(Debug)]
@@ -79,6 +208,12 @@ pub struct DescriptorHeap {
     card: OnceLock<Option<Arc<PcHeap>>>,
     /// What rounds keep of it.
     seen: Mutex<Seen>,
+    /// The slots copied into it for the rounds to make, when it is a
+    /// shader-visible heap in Ravana's own memory; room for none otherwise.
+    copied: Marked,
+    /// What the heap passes keep of it, a view heap's, made at the first
+    /// asking and reached with no lock after.
+    passes: OnceLock<Arc<HeapState>>,
 }
 
 impl Answers for DescriptorHeap {
@@ -145,6 +280,17 @@ impl DescriptorHeap {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What the heap passes keep of it, made by `make` at the first asking,
+    /// once, whichever threads ask together; one atomic load after.
+    pub fn passes(&self, make: impl FnOnce() -> Arc<HeapState>) -> &HeapState {
+        self.passes.get_or_init(make)
+    }
+
+    /// What the heap passes keep of it, when made.
+    pub fn passes_made(&self) -> Option<&Arc<HeapState>> {
+        self.passes.get()
+    }
+
     /// The slots written before its card side exists, in order.
     pub fn pending(&self) -> Vec<u32> {
         self.pending
@@ -180,6 +326,31 @@ impl DescriptorHeap {
         }
         for slot in first..end {
             pending.note(slot);
+        }
+    }
+
+    /// Leaves slots `first` on, `count` of them at most to the heap's end,
+    /// which a descriptor copy wrote, to the round before the next
+    /// submission and the draws that read them, as copies left to the
+    /// rounds are (`super::copy`): noted as waiting for the card side while
+    /// it is not made, under the lock its making drains them under; nothing
+    /// more for a placed heap, whose written pages the write log shows the
+    /// round; marked for the round in a heap in Ravana's own memory, which
+    /// the write log does not watch; nothing for a heap whose card side was
+    /// refused.
+    fn copied(&self, first: u32, count: u32) {
+        let end = first.saturating_add(count).min(self.count());
+        if self.card.get().is_none() {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.card.get().is_none() {
+                for slot in first..end {
+                    pending.note(slot);
+                }
+                return;
+            }
+        }
+        if !self.placed() && matches!(self.card.get(), Some(Some(_))) {
+            self.copied.mark(first, end);
         }
     }
 
@@ -329,6 +500,11 @@ pub unsafe extern "system" fn create(
         (memory.expose_provenance(), Some(layout))
     };
     let visible = words[2] & SHADER_VISIBLE != 0 && matches!(words[0], VIEWS | SAMPLERS);
+    let copied = if visible && !placed {
+        Marked::new(words[1])
+    } else {
+        Marked::default()
+    };
     let heap = DescriptorHeap {
         description: words,
         start,
@@ -337,6 +513,8 @@ pub unsafe extern "system" fn create(
         pending: Mutex::new(Pending::default()),
         card: OnceLock::new(),
         seen: Mutex::new(Seen::default()),
+        copied,
+        passes: OnceLock::new(),
     };
     let made = Object::boxed(&TABLE, heap);
     if visible {
@@ -418,13 +596,18 @@ pub fn follow(handle: usize) {
     holding(handle, |heap, slot| heap.wait(slot, 1));
 }
 
-/// Makes the card side follow a write of `count` slots from `first`,
-/// `step` bytes apart: as one range when it lies inside one registered
-/// heap of that increment from a slot's start, else slot by slot.
-pub fn follow_range(first: usize, count: u32, step: u32) {
+/// Runs `visit` with the registered heaps a write of `count` slots from
+/// `first`, `step` bytes apart, lies in, each with its first slot there and
+/// the slots written: once, the registry held, when the write lies inside
+/// one registered heap of that increment from a slot's start; else slot by
+/// slot, each in the first registered heap holding it.
+fn each_written(first: usize, count: u32, step: u32, visit: impl Fn(&DescriptorHeap, u32, u32)) {
     match count {
         0 => return,
-        1 => return follow(first),
+        1 => {
+            holding(first, |heap, slot| visit(heap, slot, 1));
+            return;
+        }
         _ => {}
     }
     let bytes = usize::try_from(u64::from(count) * u64::from(step)).unwrap_or(usize::MAX);
@@ -443,13 +626,72 @@ pub fn follow_range(first: usize, count: u32, step: u32) {
             && let Some(slot) = heap.slot(first)
             && heap.handle(slot) == Some(first)
         {
-            heap.wait(slot, count);
+            visit(heap, slot, count);
             return;
         }
     }
     drop(registry);
     for index in 0..count {
         let offset = usize::try_from(u64::from(index) * u64::from(step)).unwrap_or(0);
-        follow(first.wrapping_add(offset));
+        holding(first.wrapping_add(offset), |heap, slot| {
+            visit(heap, slot, 1);
+        });
     }
+}
+
+/// Makes the card side follow a write of `count` slots from `first`,
+/// `step` bytes apart: as one range when it lies inside one registered
+/// heap of that increment from a slot's start, else slot by slot.
+pub fn follow_range(first: usize, count: u32, step: u32) {
+    each_written(first, count, step, |heap, slot, count| {
+        heap.wait(slot, count);
+    });
+}
+
+/// Leaves a descriptor copy of `count` slots from `first`, `step` bytes
+/// apart, to the rounds and the draws, as the heap's `copied` says,
+/// found as [`follow_range`] finds a write: the copying thread takes no
+/// lock of Ravana's but the registry's shared one, and the pending list's
+/// while a heap has no card side yet.
+pub fn copied_range(first: usize, count: u32, step: u32) {
+    each_written(first, count, step, |heap, slot, count| {
+        heap.copied(slot, count);
+    });
+}
+
+/// Makes on `host`'s card, not for a draw, the slots copies marked in each
+/// registered heap in Ravana's own memory since the last call, in batches
+/// of 64 over the threads kept for rounds and this one: the round's part
+/// for copies left to it into heaps the write log does not watch, called
+/// by every round. The marks of a heap whose card side was refused are let
+/// go.
+pub fn make_copied(host: &Host) {
+    each_visible(|heap| {
+        if heap.placed() {
+            return;
+        }
+        let slots = heap.copied.take_marked();
+        if slots.is_empty() {
+            return;
+        }
+        let Some(card) = heap.made_card_side() else {
+            return;
+        };
+        let batches: Vec<&[u32]> = slots.chunks(COPIED_BATCH).collect();
+        super::helpers::each(batches.len(), &|batch| {
+            for &slot in batches.get(batch).copied().unwrap_or_default() {
+                pc::rebuild_slot(host, &card, heap, slot, false);
+            }
+        });
+        COPIED_MADE.fetch_add(
+            u64::try_from(slots.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    });
+}
+
+/// The slots rounds made from copies into heaps in Ravana's own memory
+/// since the last call, for the copies' line.
+pub fn take_copied_made() -> u64 {
+    COPIED_MADE.swap(0, Ordering::Relaxed)
 }

@@ -299,6 +299,7 @@ impl Drop for Resource {
         if !self.is_buffer() {
             super::read_backs::forget(object);
             super::alias::forget_writer(object, self.address());
+            super::locks::forget_filled(object, self.address());
         }
         match self.backing {
             Backing::Committed {
@@ -488,6 +489,11 @@ unsafe fn make(resource: Resource, iid: *const GUID, out: *mut *mut c_void) -> i
         crate::memory::uploaded::registering(address, width);
     }
     super::alias::note_writer(
+        made.expose_provenance(),
+        state.address(),
+        state.description(),
+    );
+    super::locks::note_filled(
         made.expose_provenance(),
         state.address(),
         state.description(),
@@ -730,8 +736,9 @@ pub unsafe extern "system" fn create_at(
 }
 
 /// `Map(subresource, range, out)`: the memory is always mapped; its
-/// address is written to `out` when there is one. An object at a loaded
-/// token has no memory the processor may reach: refused, and said.
+/// address is written to `out` when there is one, and the Map noted for the
+/// title's lock events, as [`super::locks::mapped`] says. An object at a
+/// loaded token has no memory the processor may reach: refused, and said.
 ///
 /// # Safety
 ///
@@ -754,11 +761,18 @@ unsafe extern "system" fn map(
         let address = usize::try_from(resource.address()).unwrap_or(0);
         unsafe { out.write(std::ptr::with_exposed_provenance_mut(address)) };
     }
+    super::locks::mapped(this.expose_provenance());
     S_OK
 }
 
-/// `Unmap`: nothing.
-extern "system" fn unmap(_this: *mut c_void) {}
+/// `Unmap`: the title's lock events, as [`super::locks::unmapped`] says.
+///
+/// # Safety
+///
+/// `this` is a live resource.
+unsafe extern "system" fn unmap(this: *mut c_void) {
+    unsafe { super::locks::unmapped(this.expose_provenance()) };
+}
 
 /// A resource's `GetDesc`, which returns a structure: the room for it
 /// comes first and the resource second; written to `out`, and `out` given

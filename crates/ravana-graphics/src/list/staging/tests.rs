@@ -3,11 +3,11 @@
 
 use super::{bytes_of, passed};
 
-/// The cap is off unless the switch is a whole number above 0, and its
-/// MiB saturate rather than wrap.
+/// The cap is 256 MiB unless the switch sets another whole number, off
+/// at 0 or less, and its MiB saturate rather than wrap.
 #[test]
 fn the_cap_is_a_whole_number_of_mib_above_nothing() {
-    assert_eq!(bytes_of(None), None);
+    assert_eq!(bytes_of(None), Some(256 << 20));
     assert_eq!(bytes_of(Some(0)), None);
     assert_eq!(bytes_of(Some(-256)), None);
     assert_eq!(bytes_of(Some(1)), Some(1 << 20));

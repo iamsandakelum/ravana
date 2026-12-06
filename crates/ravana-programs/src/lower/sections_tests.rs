@@ -5,8 +5,10 @@
 //! other's; prefix sums of each lane's lanes up to it and below it, made
 //! with DPP row shifts, lane reads and `EXEC` narrowed to rows; a section
 //! the run does not follow, in a block every lane runs, lowered as it is;
+//! a section whose other values only joins nothing reads take, followed;
 //! and a reduction where not every lane runs refused with its block needed.
 
+use super::card::{gpus_of_wave, ran};
 use super::checks::{half_nearest, widened};
 use super::halves_tests::{
     EXEC_LOW, LANE, MINUS_ONE, RESULTS, THREADS, VALUE, WAVE, below_sixteen, first_of, host,
@@ -14,8 +16,11 @@ use super::halves_tests::{
 };
 use super::options::{LowerModes, LowerSwitches};
 use super::{LowerInput, lower};
+use crate::dxil::tests::signed;
 use crate::emit::console_signature::ConsoleSignatures;
-use crate::encode::{LITERAL, int, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vopc};
+use crate::encode::{
+    LITERAL, int, sop1, sopc, sopp, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vopc,
+};
 use crate::prepare::prepare;
 
 /// The SGPR pair a section saves `EXEC` in.
@@ -230,6 +235,57 @@ fn sections_the_run_does_not_follow_lower_as_they_are() {
         for (thread, got) in (0..THREADS).zip(found) {
             let or = values_of(thread).fold(0, |all, value| all | value);
             assert_eq!(got[0], 3 * or, "thread {thread}");
+        }
+    }
+}
+
+/// A reduction in a branch every lane takes alike, whose sums within rows
+/// and across them only joins nothing reads take after the branch, is
+/// followed: in the last resort the program lowers with nothing named
+/// inexact, validates, and every lane stores its console wave's or.
+#[test]
+fn joins_nothing_reads_take_nothing_out_of_a_section() {
+    let section = reduction("v_or_b32", VALUE, 0, 40);
+    let skip = i16::try_from(section.len()).unwrap();
+    let body = [
+        vec![
+            vop1("v_mov_b32", ACROSS, int(0)),
+            sopc("s_cmp_eq_u32", 0, 0),
+            sopp("s_cbranch_scc0", skip),
+        ],
+        section,
+        vec![
+            vop1("v_mov_b32", RESULTS, 40),
+            vop1("v_mov_b32", RESULTS + 1, int(0)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+    ]
+    .concat();
+    let native = program(&words(&body), THREADS, 0);
+    let prepared = prepare(&native).unwrap();
+    let lowered = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: LowerModes {
+            last_resort: true,
+            ..LowerModes::default()
+        },
+    });
+    let output = lowered.outcome.unwrap();
+    assert_eq!(output.finished.inexact, [] as [&str; 0]);
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+    for mut gpu in gpus_of_wave(32) {
+        let dwords = ran(&mut gpu, &output, &[0; 8], &vec![0; 4 * THREADS as usize]);
+        for (thread, got) in (0..THREADS).zip(dwords.chunks(4)) {
+            let or = values_of(thread).fold(0, |all, value| all | value);
+            assert_eq!(got, [or, 0, 0, 0], "thread {thread}");
         }
     }
 }

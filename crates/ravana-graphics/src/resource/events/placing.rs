@@ -89,7 +89,7 @@ static QUEUE: Mutex<Vec<Arc<Late>>> = Mutex::new(Vec::new());
 static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Where [`COUNTS`] counts views of address 0.
-const NO_MEMORY: usize = 4;
+const NO_ADDRESS: usize = 4;
 /// Where it counts descriptions with no shape.
 const NO_LAYOUT: usize = 5;
 /// Where it counts textures with no footprints.
@@ -166,7 +166,7 @@ pub fn event(view: &TitleView) -> bool {
     tell();
     let address = address_of(view);
     if address == 0 {
-        COUNTS[NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+        COUNTS[NO_ADDRESS].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let (_, key) = crate::resource::placed::key_of(address, resource);
@@ -431,11 +431,18 @@ pub fn lookup(resource: &[u32; 14], view: &[u32; 16]) -> Option<(Arc<Hosted>, [u
     }
     let address = address_of(view);
     let (_, key) = crate::resource::placed::key_of(address, resource);
+    let baking = crate::resource::copies::baking();
+    let waiting = if baking {
+        entry_hosted(address, &key).and_then(|hosted| copied_next(&hosted).then_some(hosted))
+    } else {
+        None
+    };
     let mut registry = registry();
     let entry = registry.get(address).filter(|entry| entry.key == key)?;
     let hosted = Arc::clone(&entry.hosted);
     let finished = crate::host::made().map_or(0, Host::finished);
-    if !hosted.ready() || hosted.made().is_none() || finished + 1 < hosted.sent() {
+    let ahead = waiting.is_some_and(|waiting| Arc::ptr_eq(&waiting, &hosted));
+    if !ahead && (!hosted.ready() || hosted.made().is_none() || finished + 1 < hosted.sent()) {
         return None;
     }
     let shape = Arc::clone(&entry.shape);
@@ -448,9 +455,43 @@ pub fn lookup(resource: &[u32; 14], view: &[u32; 16]) -> Option<(Arc<Hosted>, [u
     Some((hosted, words))
 }
 
+/// The host texture of the entry at `address` with the description key
+/// `key`; none where there is none.
+fn entry_hosted(address: u64, key: &[u32; 14]) -> Option<Arc<Hosted>> {
+    registry()
+        .get(address)
+        .filter(|entry| entry.key == *key)
+        .map(|entry| Arc::clone(&entry.hosted))
+}
+
+/// Whether the next drain copies into `hosted`, its texture made now: an
+/// upload of it waits with its bytes read, the read made now where the
+/// texture thread has not, as a bake's list runs after the drain of its
+/// own submission, the reference's order for a bake's sources; never for
+/// an upload whose read found its memory not all there, which takes zeros
+/// where pages are missing.
+fn copied_next(hosted: &Arc<Hosted>) -> bool {
+    let late = QUEUE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|late| Arc::ptr_eq(late.hosted(), hosted))
+        .cloned();
+    let Some(late) = late else {
+        return false;
+    };
+    reads::read(&late, true);
+    let filled = matches!(*late.state(), reads::Bytes::Read(Some(_))) && late.whole();
+    filled && crate::host::made().is_some_and(|host| hosted.texture(host).is_some())
+}
+
 /// Whether the registry serves the placed view of `resource` over `view`
 /// or will once its upload is drained: an entry at the view's address with
-/// its description key, when it serves slots.
+/// its description key whose host texture the card did not refuse, when it
+/// serves slots; one the card had no room for is served from title memory
+/// as before, so a slot of it never shows nothing for want of the card's
+/// memory.
 pub fn takes(resource: &[u32; 14], view: &[u32; 16]) -> bool {
     if !serving() || resource[0] == BUFFER {
         return false;
@@ -459,7 +500,7 @@ pub fn takes(resource: &[u32; 14], view: &[u32; 16]) -> bool {
     let (_, key) = crate::resource::placed::key_of(address, resource);
     registry()
         .get(address)
-        .is_some_and(|entry| entry.key == key)
+        .is_some_and(|entry| entry.key == key && !entry.hosted.unmade())
 }
 
 /// Keeps `hosted` alive for `list`, which may read it, until the list has
@@ -522,7 +563,7 @@ fn speak(_frames: u64, _long: bool) {
         levels = events[Kind::Levels as usize],
         other = events[Kind::Other as usize],
         again = events[Kind::Again as usize],
-        no_memory = events[NO_MEMORY],
+        address_zero = events[NO_ADDRESS],
         no_layout = events[NO_LAYOUT],
         refused = events[REFUSED],
         thread_mb = read[0] >> 20,
