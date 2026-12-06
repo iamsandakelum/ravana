@@ -1,14 +1,17 @@
 //! Windows on title memory in the card's own memory, which the processor
 //! maps, behind `RAVANA_WINDOWS_MAPPED=1`. On a card with GPU upload heaps,
 //! while the card's account has room for copies and the windows there stay
-//! within `RAVANA_WINDOWS_MAPPED_MB` (1,024 unless set), a window is one
+//! within `RAVANA_WINDOWS_MAPPED_MB`, unless set a sixteenth of the card's
+//! budget and at most 1,024 MiB, a window is one
 //! buffer in a GPU upload heap with no card side: its refreshes write the
 //! title's bytes into the card's memory through the processor's
 //! write-combining, and shaders read them there rather than over the bus
 //! from the PC's memory, which the window no longer takes. Nothing on the
 //! processor reads it back: a window with no card side has nothing to send
 //! or compare, and windows are not declared written. Elsewhere a window is
-//! made as before.
+//! made as before. While the card is over its line the sweep gives idle
+//! windows there back, so the textures that need the card have it, and
+//! they are made again in the PC's memory at their next use.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,8 +31,12 @@ static ON: Flag = Flag::new("RAVANA_WINDOWS_MAPPED", Rule::OnlyIfOne);
 /// whole number: `RAVANA_WINDOWS_MAPPED_MB`.
 static CAP_MB: Number = Number::new("RAVANA_WINDOWS_MAPPED_MB");
 
-/// The most bytes of windows there unless set otherwise: 1 GiB.
+/// The most bytes of windows there unless set otherwise: 1 GiB at most.
 const CAP: u64 = 1 << 30;
+
+/// The share of the card's budget windows there take at most unless set
+/// otherwise: a sixteenth.
+const SHARE: u64 = 16;
 
 /// The bytes of the windows there now.
 static HELD: AtomicU64 = AtomicU64::new(0);
@@ -68,12 +75,33 @@ pub const fn goes(on: bool, there: bool, room: bool, (held, size, cap): (u64, u6
     on && there && room && held.saturating_add(size) <= cap
 }
 
-/// The most bytes of windows in the card's mapped memory.
-fn cap() -> u64 {
+/// The most bytes of windows in the card's mapped memory on a card of
+/// `budget` bytes: a sixteenth of it, at most 1 GiB, and 1 GiB when the
+/// budget is not known.
+pub const fn cap_for(budget: u64) -> u64 {
+    if budget == 0 || budget / SHARE > CAP {
+        CAP
+    } else {
+        budget / SHARE
+    }
+}
+
+/// The most bytes of windows in the card's mapped memory on `host`'s card:
+/// `RAVANA_WINDOWS_MAPPED_MB` when set, else as [`cap_for`] says.
+fn cap(host: &Host) -> u64 {
     CAP_MB
         .get()
         .and_then(|mb| u64::try_from(mb).ok())
-        .map_or(CAP, |mb| mb << 20)
+        .map_or_else(
+            || {
+                cap_for(
+                    host.adapter()
+                        .and_then(crate::video::video_memory)
+                        .map_or(0, |memory| memory.budget),
+                )
+            },
+            |mb| mb << 20,
+        )
 }
 
 /// The switch and the card's room for a window, a test's word first.
@@ -86,9 +114,8 @@ fn asked() -> (bool, bool) {
 }
 
 /// Takes `size` bytes for a window in the card's mapped memory when they
-/// fit under the cap: whether they did.
-fn reserve(size: u64) -> bool {
-    let cap = cap();
+/// fit under the cap `cap`: whether they did.
+fn reserve(size: u64, cap: u64) -> bool {
     HELD.try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
         goes(true, true, true, (held, size, cap)).then_some(held + size)
     })
@@ -109,7 +136,7 @@ pub fn window(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
         COUNTS[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if !reserve(key.1) {
+    if !reserve(key.1, cap(host)) {
         COUNTS[3].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -153,6 +180,14 @@ pub fn let_go(gone: &[Arc<Copy>]) {
     }
 }
 
+/// The windows in the card's mapped memory, by (start, length).
+pub fn keys() -> BTreeSet<(u64, u64)> {
+    WINDOWS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// Whether the window `key` names lies in the card's mapped memory.
 pub fn holds(key: (u64, u64)) -> bool {
     WINDOWS
@@ -176,7 +211,8 @@ fn speak(_frames: u64, long: bool) {
     let windows = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner).len();
     let [made, gone, no_room, capped] =
         COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed));
-    tracing::info!(target: "d3d12", windows, mib = held() >> 20, cap_mib = cap() >> 20, made, gone, no_room, capped, "windows in the card's mapped memory (RAVANA_WINDOWS_MAPPED)");
+    let cap_mib = crate::host::made().map_or(0, |host| cap(host) >> 20);
+    tracing::info!(target: "d3d12", windows, mib = held() >> 20, cap_mib, made, gone, no_room, capped, "windows in the card's mapped memory (RAVANA_WINDOWS_MAPPED)");
 }
 
 #[cfg(test)]

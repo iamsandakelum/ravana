@@ -795,7 +795,8 @@ fn tell(now: u64, short: bool) {
 /// the PC's free memory allows go, spec 01 3.18, and the exact copies'
 /// pool is trimmed, step 1, drained while the PC is short, and with
 /// `RAVANA_UPLOAD_TRIM=1` the pool of upload buffers trimmed to 16 MiB
-/// then; the kept heaps buffers are cut from take back the pieces the card
+/// then; while the card is over its line, windows in its mapped memory
+/// idle two seconds go back; the kept heaps buffers are cut from take back the pieces the card
 /// is done with and let go of empty heaps past one. A line told when any
 /// went, and where memory goes every five seconds.
 pub fn sweep(host: &Host) {
@@ -876,6 +877,7 @@ pub fn sweep(host: &Host) {
         ));
         tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
     }
+    give_back_mapped(now, frame);
     crate::memory::exact::trim(host, short);
     if short && crate::memory::factory::trims_when_short() {
         let floor = crate::memory::factory::POOL_SHORT;
@@ -894,6 +896,27 @@ pub fn sweep(host: &Host) {
 
 /// Windows on title memory let go so far.
 static WINDOWS_GONE: AtomicU64 = AtomicU64::new(0);
+
+/// How long a window in the card's mapped memory stands idle before the
+/// sweep gives it back while the card is over its line, in milliseconds.
+const MAPPED_IDLE_MS: u64 = 2_000;
+
+/// While the card is over its line, gives back the windows in its mapped
+/// memory idle two seconds and four frames at time `now` and frame
+/// `frame`, `memory::table::sweep_mapped`, told when any went.
+fn give_back_mapped(now: u64, frame: u64) {
+    if has_room() {
+        return;
+    }
+    let (count, bytes) = crate::memory::table::sweep_mapped(now, frame, MAPPED_IDLE_MS);
+    if count > 0 {
+        crate::failure::note(format!(
+            "the sweep gave back {count} idle windows in the card's mapped memory, {} MiB, the card over its line",
+            bytes >> 20
+        ));
+        tracing::info!(target: "d3d12", count, mib = bytes >> 20, "idle windows in the card's mapped memory given back, the card over its line");
+    }
+}
 
 /// Lets go of the copies of game-filled textures idle `idle` milliseconds
 /// and four frames at time `now` and frame `frame`, oldest first until
