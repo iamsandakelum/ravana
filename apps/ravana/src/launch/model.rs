@@ -27,10 +27,11 @@ pub(crate) enum Row {
 
 impl Row {
     /// Every row, top to bottom: the settings, then the downloads.
-    pub(crate) const ALL: [Self; 14] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
         Self::Setting(Setting::FrameGeneration),
+        Self::Setting(Setting::RayTracing),
         Self::Setting(Setting::FrameRate),
         Self::Setting(Setting::Display),
         Self::Setting(Setting::Output),
@@ -266,9 +267,9 @@ pub(crate) mod tests {
     #[test]
     fn lists_the_settings_then_the_downloads() {
         let settings: Vec<Row> = Setting::ALL.into_iter().map(Row::Setting).collect();
-        assert_eq!(Row::ALL[..11], settings[..]);
+        assert_eq!(Row::ALL[..Setting::ALL.len()], settings[..]);
         assert_eq!(
-            Row::ALL[11..],
+            Row::ALL[Setting::ALL.len()..],
             Extra::ALL.map(Row::Get),
             "the downloads come last"
         );
@@ -329,6 +330,6 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 9);
+        assert_eq!(reset(&mut config).len(), 10);
     }
 }

@@ -354,24 +354,24 @@ nothing was:
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · ready to play                                        1.0.2.1 · Xbox Series X │
-├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              balanced · not yet           │ upscaling    the game's own by default │
 │ » upscaling         < DLSS Balanced > · 1484x835   │ DLSS draws the scene smaller and       │
 │   frame generation    off                          │ NVIDIA's model rebuilds the detail at  │
-│   frame rate          30 a second · as the console │ the output's size; the game's own      │
-│   display             fullscreen                   │ upscaler is the one the console uses.  │
-│   output              auto · 2560x1440             │   the game's own                       │
-│   textures            auto · not yet               │   DLAA                    2560x1440    │
-│   card memory         auto · 8 GB on this card     │   DLSS Quality            1706x960     │
-│   dark areas          0.8 · Ravana's default       │ ● DLSS Balanced           1484x835     │
-│   console             Xbox Series X                │   DLSS Performance        1280x720     │
-│   pipelines           built before play            │   DLSS Ultra Performance  853x480      │
-├────────────────────────────────────────────────────┤ Enter starts the game                  │
-│   get DLSS            ready · Streamline v2.14.16  │ · the 4 saves are backed up first      │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
+│   ray tracing         off · no rays                │ the output's size; the game's own      │
+│   frame rate          30 a second · as the console │ upscaler is the one the console uses.  │
+│   display             fullscreen                   │   the game's own                       │
+│   output              auto · 2560x1440             │   DLAA                    2560x1440    │
+│   textures            auto · not yet               │   DLSS Quality            1706x960     │
+│   card memory         auto · 8 GB on this card     │ ● DLSS Balanced           1484x835     │
+│   dark areas          0.8 · Ravana's default       │   DLSS Performance        1280x720     │
+│   console             Xbox Series X                │   DLSS Ultra Performance  853x480      │
+│   pipelines           built before play            │ Enter starts the game                  │
+├────────────────────────────────────────────────────┤ · the 4 saves are backed up first      │
+│   get DLSS            ready · Streamline v2.14.16  │ · the pipelines are built before play  │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · DLSS rebuilds 1484x835 to 2560x1440  │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · fullscreen on the 2560x1600 display  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -539,6 +539,7 @@ water_reflection_width = "1024"   # is taken here, each with one of its values
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
+ray_tracing = "off"               # or "software": the game's rays, slow
 dark_areas = 0.8                  # light for places ray tracing would reach, 0 to 4
 
 [overlay]
@@ -681,6 +682,7 @@ the console's, given in the last column.
 | Graphics setting | What it does |
 |---|---|
 | `vram_limit` | How much of the card's memory Ravana plans for. `auto` takes what Windows reports for your card. Set it lower if other programs need the card too |
+| `ray_tracing` | How the game's traced light, reflections and shadows are made. `off`, the default, lights the world without rays and fills dark areas in (`dark_areas` below); `software` runs the game's own rays on the shader cores, the console's picture but slow; `hardware`, on the card's ray-tracing hardware, is not finished, and the launch screen and the in-game menu show it as not in this build yet. A change takes hold at the next start |
 | `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors. Not used with `ray_tracing = "hardware"`: Ravana builds the structures then, and the game's own traced light reaches those places |
 
 `texture_detail` is still read, so files that set it keep working, but this
@@ -753,7 +755,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_WINDOWED` | `1` | off: full screen | Starts the game in a window fitted to the screen at the game's shape; <kbd>Alt</kbd>+<kbd>Enter</kbd> still switches. The launcher sets it for `display = "windowed"` in `[game]` |
 | `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. With `frame_rate = "unlimited"` frames take the variable refresh where the display has one in use, and otherwise go out at once and tear, so nothing holds them to the refresh; `off` still waits for each refresh. The launcher sets it from the file |
 | `RAVANA_VRR_DRIVER` | `0` | on | `0` leaves the driver unasked whether variable refresh is on for a display, NVIDIA's through its driver interface, so that the measure of the display's refreshes alone judges it |
-| `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: `off` sets the game's own settings to leave its traced shadows off and its structures, global illumination and reflections at their lowest quality in every block it applies, its structures not built, while the fill light lights the rooms and reflections the game's traced passes then leave dark; `software` runs the game's own tracing wholly on the shader cores, node tests too; `hardware` builds the game's structures on the host with DXR 1.1 (as `RAVANA_HOST_STRUCTURES=1` does) and runs the walks of the listed trace programs as ray queries on the card's ray-tracing hardware against them, the fill light off, the programs that resolve traced hits kept; the game's own ray-tracing settings stay as it sets them, and a listed program whose walks fail a check keeps them, told in the log. With a known build, a line each second tells the game's probe lighting gate, its startup state and the structure builder's dispatches and drops in the second |
+| `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `off` | How the game's traced light, reflections and shadows are made: `off` sets the game's own settings to leave its traced shadows off and its structures, global illumination and reflections at their lowest quality in every block it applies, its structures not built, while the fill light lights the rooms and reflections the game's traced passes then leave dark; `software` runs the game's own tracing wholly on the shader cores, node tests too; `hardware` builds the game's structures on the host with DXR 1.1 (as `RAVANA_HOST_STRUCTURES=1` does) and runs the walks of the listed trace programs as ray queries on the card's ray-tracing hardware against them, the fill light off, the programs that resolve traced hits kept; the game's own ray-tracing settings stay as it sets them, and a listed program whose walks fail a check keeps them, told in the log. With a known build, a line each second tells the game's probe lighting gate, its startup state and the structure builder's dispatches and drops in the second |
 | `RAVANA_RAY_TRACING_OFF_DEEP` | `0` | on | With ray tracing off, the game's ray-tracing structures', global illumination's and reflections' quality go to its lowest level beside its traced shadows going off; `0` turns off the shadows alone, which leaves its global illumination and reflections on their traced paths, finding nothing |
 | `RAVANA_GAME_SETTINGS` | `key=value` pairs, apart by commas | the game's settings `[game]` holds, else none | Writes the game's own settings, by the keys and values of the tables under [Settings](#settings), into every block of settings it applies, before anything reads them; at the first block the log gives every setting as the game holds it, then each value put in beside the game's own. The launcher sets it from `[game]`. Ray tracing, the output size and the frame rate keep their own switches. A save of the game's settings made meanwhile may keep what was put in: name the game's own value to put it back |
 | `RAVANA_LIVE_SETTINGS` | `0` | on | The game's own settings change while it runs: a change made in the in-game menu is handed to the game's settings manager the way its own menu pages hand one over, on the game's own thread, as a copy of the settings in force with the change written in. A setting the game reads at once takes effect in the same frame; one it rebuilds its renderer for waits for the frame reset the game then asks for itself. The log says what was handed over and whether the game took it. With `0`, or a build whose settings code differs from the known one, changes wait for the next start |
@@ -1552,13 +1554,15 @@ by default.
 
 The game traces its bounced light, reflections and shadows itself: its own
 shader code walks the scene, and on the console the ray-tracing hardware tests
-each box and triangle. A `ray_tracing` setting in `[graphics]` will pick how
-Ravana runs it: `software`, the default, the game's own tracing with those
-tests worked out on the shader cores too, the console's picture but slow;
-`hardware`, the same rays through DirectX Raytracing 1.1 on the card's
-ray-tracing hardware, for cards with DXR 1.1, which every GeForce RTX card
-has; or `off`, the game told through its own settings to leave its traced
-shadows off, so it lights the world its other ways. Where Ravana builds no
+each box and triangle. The ray tracing row of the launch screen and of the
+in-game menu, `ray_tracing` in `[graphics]`, picks how Ravana runs it: `off`,
+the default, the game told through its own settings to leave its traced
+shadows off, so it lights the world its other ways; `software`, on the shader
+cores, the game's own tracing with those tests worked out there too, the
+console's picture but slow; or `hardware`, the same rays through DirectX
+Raytracing 1.1 on the card's ray-tracing hardware, for cards with DXR 1.1,
+which every GeForce RTX card has, not offered on those screens until it is
+finished. Where Ravana builds no
 structures for the game's rays to find, with `off` and with `software`
 today, Ravana's estimate of the light that reaches shaded places stands in
 for its traced light (`dark_areas` sets how much); with `hardware` the
@@ -1648,6 +1652,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Texture copies on the card, with the game's clears and barriers, kept within the card's and the PC's room
 - [x] Pipelines built by background workers, and ahead of play by `ravana warm` from the book of those the game made
 - [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
+- [x] Ray tracing off, the default, or the game's own rays on the shader cores, chosen on the launch screen and in the in-game menu (`[graphics] ray_tracing`)
 - [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
 - [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline
 - [ ] DLSS Frame Generation, two to six frames shown for each drawn: built, being checked in play
