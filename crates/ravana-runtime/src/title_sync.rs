@@ -27,7 +27,7 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 use ravana_sys::patch::{self, detour};
@@ -39,6 +39,13 @@ use ravana_title::hooks::{
 
 /// `RAVANA_TITLE_SYNC`, on unless 0: the clips' movies keep time.
 static TITLE_SYNC: Flag = Flag::new("RAVANA_TITLE_SYNC", Rule::OnUnlessZero);
+
+/// `RAVANA_TITLE_SYNC_TRACE`, only with 1: each card's passes of its first
+/// [`TRACE_MS`] and a line a second while it plays.
+static TITLE_SYNC_TRACE: Flag = Flag::new("RAVANA_TITLE_SYNC_TRACE", Rule::OnlyIfOne);
+
+/// How long into a card each of its passes is told while tracing.
+const TRACE_MS: u32 = 6_000;
 
 /// The clip update, the clip end and the movie create as they were.
 static ORIGINALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
@@ -93,6 +100,25 @@ struct Tracked {
     marks: Vec<(u32, u32)>,
     /// The movie as last seen.
     movie: Movie,
+    /// This second's passes.
+    second: Second,
+}
+
+/// A card's passes of the movie thread over a second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Second {
+    /// The passes.
+    passes: u32,
+    /// Their nanoseconds in all.
+    nanos: u64,
+    /// The longest's nanoseconds.
+    longest: u64,
+    /// The frames they moved the movie on, in all.
+    advanced: u32,
+    /// The most one moved it on.
+    most: u32,
+    /// The passes that moved it on by none while it played.
+    idle: u32,
 }
 
 /// The cards' movies the movie thread updates, by slot.
@@ -563,7 +589,7 @@ fn tell_made(hash: u32, kind: u16) {
 /// is followed from its first update, its states and a mark each second
 /// kept, and told ended once its slot takes another movie or its player
 /// leaves the states from asked for through playing.
-pub(crate) fn slot_seen(slot: usize) {
+pub(crate) fn slot_seen(slot: usize, took: Duration) {
     let Some(movie) = movie_of(slot) else {
         return;
     };
@@ -576,7 +602,7 @@ pub(crate) fn slot_seen(slot: usize) {
     let at = tracked.iter().position(|card| card.slot == slot);
     match at {
         Some(at) if tracked[at].movie.hash == movie.hash => {
-            follow_card(&mut tracked[at], movie, now);
+            follow_card(&mut tracked[at], movie, now, took);
             if !live {
                 let card = tracked.swap_remove(at);
                 drop(tracked);
@@ -586,18 +612,19 @@ pub(crate) fn slot_seen(slot: usize) {
         Some(at) => {
             let card = tracked.swap_remove(at);
             if live {
-                tracked.push(card_from(slot, movie, now));
+                tracked.push(card_from(slot, movie, now, took));
             }
             drop(tracked);
             tell_ended(&card, "its slot took another movie");
         }
-        None if live => tracked.push(card_from(slot, movie, now)),
+        None if live => tracked.push(card_from(slot, movie, now, took)),
         None => {}
     }
 }
 
-/// A card's movie `movie` first seen in the slot at `slot` `now`.
-fn card_from(slot: usize, movie: Movie, now: Instant) -> Tracked {
+/// A card's movie `movie` first seen in the slot at `slot` `now`, after a
+/// pass that took `took`.
+fn card_from(slot: usize, movie: Movie, now: Instant, took: Duration) -> Tracked {
     let mut card = Tracked {
         slot,
         first: now,
@@ -606,15 +633,31 @@ fn card_from(slot: usize, movie: Movie, now: Instant) -> Tracked {
         states: Vec::new(),
         marks: Vec::new(),
         movie,
+        second: Second::default(),
     };
-    follow_card(&mut card, movie, now);
+    follow_card(&mut card, movie, now, took);
     card
 }
 
-/// Notes `movie`, seen `now`, on `card`: a new state kept, its first play,
-/// and a mark each second.
-fn follow_card(card: &mut Tracked, movie: Movie, now: Instant) {
+/// Notes `movie`, seen `now` after a pass that took `took`, on `card`: a new
+/// state kept, its first play, a mark each second, and the pass counted in
+/// the second's figures, told while tracing within [`TRACE_MS`].
+fn follow_card(card: &mut Tracked, movie: Movie, now: Instant, took: Duration) {
     let ms = millis(card.first, now);
+    let advanced = movie.frame.saturating_sub(card.movie.frame);
+    let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    let second = &mut card.second;
+    second.passes = second.passes.saturating_add(1);
+    second.nanos = second.nanos.saturating_add(nanos);
+    second.longest = second.longest.max(nanos);
+    second.advanced = second.advanced.saturating_add(advanced);
+    second.most = second.most.max(advanced);
+    if advanced == 0 && movie.state == PLAYING {
+        second.idle = second.idle.saturating_add(1);
+    }
+    if TITLE_SYNC_TRACE.on() && ms <= TRACE_MS {
+        tracing::info!(target: "host", hash = format_args!("{:#010x}", movie.hash), at_ms = ms, state = movie.state, frame = movie.frame, advanced, took_ms = format_args!("{:.2}", took.as_secs_f64() * 1_000.0), sync = movie.sync, sourced = movie.sourced, flags = format_args!("{:#x}", movie.flags), users = movie.users, "a movie card's pass (RAVANA_TITLE_SYNC_TRACE)");
+    }
     if card
         .states
         .last()
@@ -645,12 +688,32 @@ fn tell_ended(card: &Tracked, why: &str) {
     tracing::info!(target: "host", hash = format_args!("{:#010x}", movie.hash), kind = movie.kind, frame = movie.frame, frames = movie.frames, rate = format_args!("{:.2}", movie.rate), reached, followed_ms = millis(card.first, card.last), played_at_ms = card.played.unwrap_or(u32::MAX), states = %states_text(&card.states), marks = %marks_text(&card.marks), sync = movie.sync, sourced = movie.sourced, why, "a movie card's movie ends (RAVANA_TITLE_SYNC)");
 }
 
-/// Each meter second: the cards' movies whose slots went unupdated for
-/// [`GONE_MS`] are told ended.
+/// Tells `second`, a second of `card`'s passes: the frame it stands at, the
+/// passes, their average and longest milliseconds, the frames they moved it
+/// on, the most in one pass, and the passes that moved it on by none.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's nanoseconds and passes are far below 2^52"
+)]
+fn tell_second(card: &Tracked, second: Second) {
+    let average = second.nanos as f64 / f64::from(second.passes.max(1)) / 1e6;
+    tracing::info!(target: "host", hash = format_args!("{:#010x}", card.movie.hash), frame = card.movie.frame, frames = card.movie.frames, state = card.movie.state, passes = second.passes, pass_ms = format_args!("{average:.2}"), longest_ms = format_args!("{:.2}", second.longest as f64 / 1e6), advanced = second.advanced, most = second.most, idle = second.idle, sync = card.movie.sync, "a movie card's second (RAVANA_TITLE_SYNC_TRACE)");
+}
+
+/// Each meter second: while tracing, each card's second of passes told;
+/// the cards' movies whose slots went unupdated for [`GONE_MS`] told ended.
 fn speak(_frames: u64, _long: bool) {
     let now = Instant::now();
     let gone: Vec<Tracked> = {
         let mut tracked = TRACKED.lock().unwrap_or_else(PoisonError::into_inner);
+        if TITLE_SYNC_TRACE.on() {
+            for card in tracked.iter_mut() {
+                let second = std::mem::take(&mut card.second);
+                if second.passes > 0 {
+                    tell_second(card, second);
+                }
+            }
+        }
         let (gone, kept): (Vec<Tracked>, Vec<Tracked>) = tracked
             .drain(..)
             .partition(|card| millis(card.last, now) >= GONE_MS);
