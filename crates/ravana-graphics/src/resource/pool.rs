@@ -29,7 +29,11 @@
 //! larger texture fits. With `RAVANA_POOL_BUDGET=1` a card block is made
 //! only while the card's use with it stays under its line: past it a copy
 //! takes the free space of the blocks there are, and one that finds none
-//! is made small, from the levels that fit 256 KiB, and apart. With
+//! is made small, from the levels that fit 256 KiB; a texture that
+//! still finds no free piece, a small copy or one with no smaller form as
+//! the card levels of streamed textures, has a block made for it all the
+//! same, counted, as a texture the title shows, never an allocation of
+//! its own, which takes 64 KiB however small the texture. With
 //! `RAVANA_POOL_GIVE_BACK=1`, while the card stands past its line, each
 //! sweep gives back the two emptiest card blocks whose pieces only idle
 //! copies hold, those copies let go as the idle sweep lets copies go, so
@@ -75,10 +79,7 @@ const PACKED_KEPT: usize = 1;
 /// under its line: `RAVANA_POOL_BUDGET`, on unless 0.
 #[cfg_attr(
     test,
-    expect(
-        dead_code,
-        reason = "tests budget the pool only where a test has it"
-    )
+    expect(dead_code, reason = "tests budget the pool only where a test has it")
 )]
 static POOL_BUDGET: Flag = Flag::new("RAVANA_POOL_BUDGET", Rule::OnUnlessZero);
 
@@ -132,10 +133,7 @@ pub fn note_made_small() {
 /// `RAVANA_POOL_GIVE_BACK`, on unless 0.
 #[cfg_attr(
     test,
-    expect(
-        dead_code,
-        reason = "tests give blocks back only where a test has it"
-    )
+    expect(dead_code, reason = "tests give blocks back only where a test has it")
 )]
 static GIVE_BACK: Flag = Flag::new("RAVANA_POOL_GIVE_BACK", Rule::OnUnlessZero);
 
@@ -191,6 +189,11 @@ fn fresh_block() -> bool {
 #[cfg(not(test))]
 const fn fresh_block() -> bool {
     false
+}
+
+/// The card blocks made past the card's line all the same, since the start.
+pub fn made_past_line() -> u64 {
+    COUNTS[6].load(Ordering::Relaxed)
 }
 
 /// The card blocks given back and the copies let go for them, since the
@@ -415,10 +418,10 @@ const KEY: GUID = GUID::from_u128(0x2a6f_93c1_5d0e_4b7a_9c31_e84d_06b2_f5a7);
 static TELLING: AtomicBool = AtomicBool::new(false);
 
 /// Blocks made, pieces the host refused a placed texture in, card blocks
-/// not made for the card's line, copies made small and apart for it, card
-/// blocks given back past it and the copies let go for them, since the
-/// start.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// not made for the card's line, copies made small for it, card blocks
+/// given back past it and the copies let go for them, and card blocks made
+/// past it all the same, since the start.
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// The free ranges of a block, by start, no two touching, and their bytes.
 #[derive(Debug)]
@@ -574,7 +577,7 @@ impl Pool {
         &mut self,
         (len, align): (u64, u64),
         (now, kept): (u64, usize),
-        make: impl FnOnce() -> Option<ID3D12Heap>,
+        (may_make, make): (bool, impl FnOnce() -> Option<ID3D12Heap>),
     ) -> Option<(Piece, ID3D12Heap)> {
         let size = self.block_size();
         if len == 0 || len > size / 2 {
@@ -602,7 +605,7 @@ impl Pool {
         let (at, start) = if let Some(found) = found {
             found
         } else {
-            if now < self.retry_at {
+            if !may_make || now < self.retry_at {
                 return None;
             }
             let Some(heap) = make() else {
@@ -1083,19 +1086,25 @@ fn texture_in(
     };
     let grows =
         grow && (!in_pc || pc_grows(blocks, super::room::short(), super::room::uploads_refused()));
-    let fits = in_pc || block_fits(budget(), super::room::accounts()[0], size);
-    let (piece, heap) = lock(pool).take(
+    let past = !in_pc && !block_fits(budget(), super::room::accounts()[0], size);
+    let may_pass = !super::copies::pool_only();
+    let taken = lock(pool).take(
         (info.SizeInBytes, info.Alignment.max(1)),
         (now, kept),
-        || {
-            if grows && !fits {
-                COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        (grows && (!past || may_pass), || {
+            let made = make_block(host, size, in_pc);
+            if past && made.is_some() {
+                COUNTS[6].fetch_add(1, Ordering::Relaxed);
             }
-            (grows && fits)
-                .then(|| make_block(host, size, in_pc))
-                .flatten()
-        },
-    )?;
+            made
+        }),
+    );
+    let Some((piece, heap)) = taken else {
+        if grows && past && !may_pass {
+            COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
+    };
     let mut made: Option<ID3D12Resource> = None;
     let created = unsafe {
         device.CreatePlacedResource(
@@ -1213,6 +1222,7 @@ fn speak(_frames: u64, long: bool) {
     let (blocks, free, held, resting) = lock(&CARD).figures();
     let (small_blocks, small_free, small_held, small_resting) = small_figures();
     let (pc_blocks, pc_free, pc_held, pc_resting) = lock(&PC).figures();
+    let levels_apart = super::copies::totals().card_levels_apart;
     tracing::info!(
         target: "d3d12",
         blocks,
@@ -1229,6 +1239,9 @@ fn speak(_frames: u64, long: bool) {
         pc_resting_mib = pc_resting >> 20,
         refused_for_line = COUNTS[2].load(Ordering::Relaxed),
         made_small_for_line = COUNTS[3].load(Ordering::Relaxed),
+        made_past_line = COUNTS[6].load(Ordering::Relaxed),
+        card_levels_apart = levels_apart.0,
+        card_levels_apart_mib = levels_apart.1 >> 20,
         blocks_given_back = COUNTS[4].load(Ordering::Relaxed),
         copies_let_go_for_room = COUNTS[5].load(Ordering::Relaxed),
         "blocks of memory the copies of the title's textures are cut from"
