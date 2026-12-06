@@ -143,7 +143,7 @@ pub const fn short_of_memory(was_short: bool, free_ram: u64, free_commit: u64) -
 }
 
 /// Whether a save of a library of `bytes` waits for the run's end, unless
-/// it is that save, `now`: one past [`BIG`] does.
+/// it is that save, `now`: one past `BIG` does.
 pub const fn waits_for_the_end(now: bool, bytes: u64) -> bool {
     !now && bytes > BIG
 }

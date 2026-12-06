@@ -666,7 +666,7 @@ pub fn sweep_due() -> bool {
 }
 
 /// The line copies are kept under on the card for its `budget` bytes, as
-/// the sweep reads it: [`line`] with `RAVANA_TEXTURE_ROOM_PERCENT`.
+/// the sweep reads it: [`line()`] with `RAVANA_TEXTURE_ROOM_PERCENT`.
 pub fn card_line(budget: u64) -> u64 {
     line(budget, ROOM_PERCENT.get())
 }
