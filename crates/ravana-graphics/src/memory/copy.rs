@@ -1805,8 +1805,11 @@ impl Copy {
     /// title memory, spec 01 3.9: the bytes taken. Ranges shaders of
     /// submissions not done yet may be writing are left alone, and only the
     /// gaps between them brought up; a submission declares its own after its
-    /// refreshes, so these are the flights' alone. Nothing for the fed
-    /// heap, which the title's statements feed.
+    /// refreshes, so these are the flights' alone. Ranges a buffer taken as
+    /// the card's holds, its copy made, are left alone too, as their title
+    /// memory has none of the card's writes and the submission copies them
+    /// in from the take's copy. Nothing for the fed heap, which the title's
+    /// statements feed.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
         self.refresh_with(address, length, false)
     }
@@ -1836,7 +1839,8 @@ impl Copy {
     }
 
     /// [`Copy::refresh_with`] over `[from, to)`, a range of the copy: the
-    /// gaps between the ranges flights may be writing brought up.
+    /// gaps between the ranges flights may be writing and those takes
+    /// hold brought up.
     fn refresh_between(&self, from: u64, to: u64, checked: bool) -> u64 {
         let mut busy: Vec<(u64, u64)> = self
             .pending
@@ -1846,6 +1850,12 @@ impl Copy {
             .map(|writes| (self.start + writes.range.0, self.start + writes.range.1))
             .filter(|&(low, high)| low < to && from < high)
             .collect();
+        busy.extend(
+            super::taken::copies_meeting(from, to - from)
+                .into_iter()
+                .map(|(start, length, _)| (start, start + length))
+                .filter(|&(low, high)| low < to && from < high),
+        );
         if busy.is_empty() {
             return self.refresh_free(from, to, checked);
         }

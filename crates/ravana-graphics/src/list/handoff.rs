@@ -73,6 +73,17 @@ static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag
     ravana_core::switches::Rule::OnUnlessZero,
 );
 
+/// A part of a take copied into another copy refreshed over it: the copy
+/// refreshed and where in it, the take's copy and where in it, and the
+/// bytes.
+type Overlay = (
+    Arc<crate::memory::copy::Copy>,
+    u64,
+    Arc<crate::memory::copy::Copy>,
+    u64,
+    u64,
+);
+
 /// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
 /// objects' uploads, the fed heap's copies, the texture registry's drain
 /// and the tokens' drain; the registry's drain list, when it copies
@@ -307,6 +318,9 @@ impl Run {
             mut cuts,
             firsts,
         } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts));
+        if let Some(overlay) = self.overlay_takes(host) {
+            leads.push(overlay);
+        }
         put_ahead(registry, &mut leads, &mut lists, &mut cuts);
         if apart {
             costs::add(Cost::Preparing, started.elapsed(), 0);
@@ -380,6 +394,64 @@ impl Run {
             .flat_map(|side| side.host.read_back().iter().cloned())
             .collect();
         (plan, crate::memory::readbacks::behind(host, &spans))
+    }
+
+    /// Brings what the card wrote into buffers taken as the card's into the
+    /// other copies its lists refresh over them, windows and exact copies
+    /// of views, whose refreshes leave those bytes alone: a list of its
+    /// own, put on the queue in a call of its own ahead of the
+    /// submission's lists, so the buffers take it from their common
+    /// states, copies each take's part from its copy into the buffer
+    /// shaders bind of the copy refreshed, each part once, counted. The
+    /// list, to keep with the lead-ins until the submission has landed;
+    /// none when there is nothing to copy or no list can be had.
+    fn overlay_takes(&self, host: &Host) -> Option<HostList> {
+        let mut parts: Vec<Overlay> = Vec::new();
+        for step in self.sides.iter().flat_map(|side| side.host.steps()) {
+            let Step::Refresh { copy, from, to } = step else {
+                continue;
+            };
+            if copy.is_fed() {
+                continue;
+            }
+            let (start, length) = copy.range();
+            for (taken, bytes, take) in crate::memory::taken::copies_meeting(*from, to - from) {
+                let low = (*from).max(taken).max(start);
+                let high = (*to).min(taken + bytes).min(start + length);
+                let known = parts
+                    .iter()
+                    .any(|(into, at, _, _, _)| Arc::ptr_eq(into, copy) && *at == low - start);
+                if low < high && !known {
+                    parts.push((Arc::clone(copy), low - start, take, low - taken, high - low));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let mut list = HostList::fresh(host).ok()?;
+        let mut bytes = 0;
+        for (into, at, take, offset, length) in &parts {
+            unsafe {
+                list.list().CopyBufferRegion(
+                    &into.shader_buffer().resource,
+                    *at,
+                    &take.shader_buffer().resource,
+                    *offset,
+                    *length,
+                );
+            }
+            bytes += length;
+        }
+        let count = u64::try_from(parts.len()).unwrap_or(u64::MAX);
+        for (into, _, take, _, _) in parts {
+            list.keep_alive(into);
+            list.keep_alive(take);
+        }
+        list.close().ok()?;
+        host.queue_lists(&[list.command_list()]);
+        crate::memory::taken::overlaid(count, bytes);
+        Some(list)
     }
 
     /// With the cap on lead-ins' staging set and passed by the bytes they
