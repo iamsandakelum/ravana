@@ -1046,14 +1046,14 @@ fn pointer_uses(
 /// No use of a field load keeps bits the query does not give: the loaded
 /// value is followed as it is, into joins and through guarded vector writes
 /// in the lanes outside the guard and through the walks, and every
-/// instruction computing from it is a use.
+/// instruction computing from it is a use, which must drop those bits or
+/// keep a part of them in a value whose own uses are followed the same way.
 fn unknown_bits(
     program: &Program,
     kept: &Kept<'_>,
     lanes: &mut Lanes<'_>,
     at: &BTreeMap<u32, Found>,
 ) -> Result<(), String> {
-    let ops = kept.ops();
     for (&offset, &(_, what, load_block, load_place)) in at {
         let Some(field) = what.field() else {
             continue;
@@ -1062,71 +1062,115 @@ fn unknown_bits(
         if unknown == 0 {
             continue;
         }
-        let mut holds: FastMap<Value, Node> = FastMap::default();
-        let mut changed = true;
-        while changed && !lanes.overflowed() {
-            changed = false;
-            for &block in &kept.order {
-                let held = &program.blocks[block];
-                if kept.joins(block) {
-                    for phi in &held.phis {
-                        let node = lanes.phi(&holds, block, phi);
-                        changed |= raise(lanes, &mut holds, phi.value, node);
-                    }
-                }
-                for (place, op) in held
-                    .ops
-                    .iter()
-                    .enumerate()
-                    .filter(|(place, _)| kept.op(block, *place))
-                {
-                    let new = if (block, place) == (load_block, load_place) {
-                        Node::TRUE
-                    } else {
-                        Node::FALSE
-                    };
-                    for &(register, value) in &op.writes {
-                        let node = lanes.written(&holds, op, (block, place), register, new);
-                        changed |= raise(lanes, &mut holds, value, node);
-                    }
-                }
-            }
-            for (value, node) in kept.through(lanes, &holds) {
-                changed |= raise(lanes, &mut holds, value, node);
+        derived_uses(program, kept, lanes, ((load_block, load_place), unknown, 0)).map_err(
+            |refused| match refused {
+                Refused::TooLarge => String::from(TOO_LARGE),
+                Refused::Use(at, name) => format!(
+                    "the field load at {offset:#x} ({field:?}): its use at {at:#x} ({name}) may keep bits the query does not give"
+                ),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Why [`derived_uses`] refused.
+enum Refused {
+    /// The lane conditions outgrew their store.
+    TooLarge,
+    /// A use at this offset, of this instruction, may keep the bits.
+    Use(u32, &'static str),
+}
+
+/// The deepest chain of derived values [`derived_uses`] follows.
+const DERIVED: u8 = 4;
+
+/// Every use of what the instruction at `seed` writes, followed as
+/// [`held_from`] holds it, drops the bits of it `unknown` marks, or keeps a
+/// part of them in a value whose own uses do, `depth` values from the load
+/// and [`DERIVED`] at most.
+fn derived_uses(
+    program: &Program,
+    kept: &Kept<'_>,
+    lanes: &mut Lanes<'_>,
+    (seed, unknown, depth): ((usize, usize), u32, u8),
+) -> Result<(), Refused> {
+    let holds = held_from(program, kept, lanes, seed).ok_or(Refused::TooLarge)?;
+    for (block, place) in kept.ops() {
+        let op = &program.blocks[block].ops[place];
+        let operands = reads_of(program, op);
+        let mut read: BTreeSet<Register> = BTreeSet::new();
+        for (register, node) in lanes.used(&holds, op, block, &operands) {
+            if lanes.runs(block, place, node) {
+                read.insert(register);
             }
         }
-        if lanes.overflowed() {
-            return Err(String::from(TOO_LARGE));
-        }
-        for &(block, place) in &ops {
-            let op = &program.blocks[block].ops[place];
-            let operands = reads_of(program, op);
-            let mut read: BTreeSet<Register> = BTreeSet::new();
-            for (register, node) in lanes.used(&holds, op, block, &operands) {
-                if lanes.runs(block, place, node) {
-                    read.insert(register);
+        for register in read {
+            match kept_unknown(op, register, unknown) {
+                Some(0) => {}
+                Some(left) if depth < DERIVED => {
+                    derived_uses(program, kept, lanes, ((block, place), left, depth + 1))?;
                 }
-            }
-            for register in read {
-                if !drops_unknown(op, register, unknown) {
-                    return Err(format!(
-                        "the field load at {offset:#x} ({field:?}): its use at {:#x} ({}) may keep bits the query does not give",
-                        op.machine.offset,
-                        op.machine.name()
-                    ));
-                }
+                _ => return Err(Refused::Use(op.machine.offset, op.machine.name())),
             }
         }
     }
     Ok(())
 }
 
-/// Whether `op`, reading `register`, drops every bit of `unknown`: an AND
-/// with a constant clear of them, a right shift by a constant past them, or
-/// a bit-field extract of constants outside them.
-fn drops_unknown(op: &Op, register: Register, unknown: u32) -> bool {
+/// The lanes in which each value holds what the instruction at `seed`
+/// writes, followed into joins, through guarded vector writes in the lanes
+/// outside the guard and through the walks; none when the lane conditions
+/// outgrew their store.
+fn held_from(
+    program: &Program,
+    kept: &Kept<'_>,
+    lanes: &mut Lanes<'_>,
+    seed: (usize, usize),
+) -> Option<FastMap<Value, Node>> {
+    let mut holds: FastMap<Value, Node> = FastMap::default();
+    let mut changed = true;
+    while changed && !lanes.overflowed() {
+        changed = false;
+        for &block in &kept.order {
+            let held = &program.blocks[block];
+            if kept.joins(block) {
+                for phi in &held.phis {
+                    let node = lanes.phi(&holds, block, phi);
+                    changed |= raise(lanes, &mut holds, phi.value, node);
+                }
+            }
+            for (place, op) in held
+                .ops
+                .iter()
+                .enumerate()
+                .filter(|(place, _)| kept.op(block, *place))
+            {
+                let new = if (block, place) == seed {
+                    Node::TRUE
+                } else {
+                    Node::FALSE
+                };
+                for &(register, value) in &op.writes {
+                    let node = lanes.written(&holds, op, (block, place), register, new);
+                    changed |= raise(lanes, &mut holds, value, node);
+                }
+            }
+        }
+        for (value, node) in kept.through(lanes, &holds) {
+            changed |= raise(lanes, &mut holds, value, node);
+        }
+    }
+    (!lanes.overflowed()).then_some(holds)
+}
+
+/// The bits of `unknown` that `op`, reading `register`, keeps in what it
+/// writes: an AND with a constant those under it, a right shift by a
+/// constant those past it moved down, a bit-field extract of constants
+/// those inside it moved down; none for any other use.
+fn kept_unknown(op: &Op, register: Register, unknown: u32) -> Option<u32> {
     if !is_vector_alu(op) || !plain(op) {
-        return false;
+        return None;
     }
     let this = |field: Option<Field>| {
         field.and_then(|field| registers_of(field).first().copied()) == Some(register)
@@ -1134,17 +1178,17 @@ fn drops_unknown(op: &Op, register: Register, unknown: u32) -> bool {
     let sources = op.fields.sources;
     let value = |place: usize| sources.get(place).copied().flatten().and_then(constant);
     match op.machine.name() {
-        "v_and_b32" if this(sources[0]) => value(1).is_some_and(|mask| mask & unknown == 0),
-        "v_and_b32" if this(sources[1]) => value(0).is_some_and(|mask| mask & unknown == 0),
-        "v_lshrrev_b32" if this(sources[1]) => {
-            value(0).is_some_and(|shift| shift < 32 && unknown >> shift == 0)
-        }
+        "v_and_b32" if this(sources[0]) => value(1).map(|mask| mask & unknown),
+        "v_and_b32" if this(sources[1]) => value(0).map(|mask| mask & unknown),
+        "v_lshrrev_b32" if this(sources[1]) => value(0)
+            .filter(|&shift| shift < 32)
+            .map(|shift| unknown >> shift),
         "v_bfe_u32" if this(sources[0]) => match (value(1), value(2)) {
             (Some(offset), Some(width)) if offset < 32 && width < 32 => {
-                (unknown >> offset) & ((1_u32 << width) - 1) == 0
+                Some((unknown >> offset) & ((1_u32 << width) - 1))
             }
-            _ => false,
+            _ => None,
         },
-        _ => false,
+        _ => None,
     }
 }

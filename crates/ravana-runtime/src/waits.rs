@@ -460,11 +460,12 @@ fn table(build: Option<&str>) -> Option<Waits> {
 
 /// Puts code in the place of the functions the game waits in or hands its
 /// work over through, in the image at `base` whose executable hashes to
-/// `build`: the timing with `RAVANA_TITLE_WAITS=1`, the slept fence wait
-/// with `RAVANA_FENCE_SLEEP=1` ([`sleep`]), each start checked first.
+/// `build`: the timing with `RAVANA_TITLE_WAITS=1` or `RAVANA_GAME_SPLIT=1`,
+/// the slept fence wait with `RAVANA_FENCE_SLEEP=1` ([`sleep`]), each start
+/// checked first.
 /// Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    let timing = TITLE_WAITS.on();
+    let timing = TITLE_WAITS.on() || crate::split::on();
     let sleeping = sleep::asked();
     if !timing && !sleeping {
         return;

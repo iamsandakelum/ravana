@@ -13,7 +13,9 @@
 //! records nothing, as the PC's barriers make memory seen, and its wait
 //! for earlier work one global barrier from all work to all work. Records
 //! run as made, where the device takes enhanced barriers, are ordered
-//! after earlier work by one global barrier to the argument fetch.
+//! after earlier work by one global barrier to the argument fetch; with
+//! `RAVANA_CLAMP_TITLE_ORDERS=1` a barrier of the title's own that orders
+//! the fetch after shaders' writes stands for it, none of Ravana's recorded.
 
 pub mod laid;
 pub mod layouts;
@@ -24,6 +26,7 @@ use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
     D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -348,6 +351,7 @@ unsafe fn wait_now(this: *mut c_void) {
         host.title_call();
         host.indirect.waited();
         host.targets.waited();
+        time_barrier(host);
         record(
             host,
             Plan {
@@ -399,6 +403,7 @@ unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier], laid: bool) {
     host.title_call();
     host.indirect.waited();
     host.targets.waited();
+    time_barrier(host);
     let mut plan = plan(given, |resource| unsafe { named(resource) });
     if plan.texture && laid {
         unsafe { laid::transitions(host, given) };
@@ -588,7 +593,39 @@ unsafe fn laid_now(this: *mut c_void, kept: &[scopes::Scope], entries: &[scopes:
     host.title_call();
     host.indirect.waited();
     host.targets.waited();
+    time_barrier(host);
     unsafe { laid::record(host, kept, entries) };
+    title_orders(host, kept);
+}
+
+/// Stamps the card's clock ahead of a barrier of the title's about to be
+/// recorded on `host`, with `RAVANA_CARD_TIMES=1`, while the list did no
+/// work yet: the title's barriers before a list's first work stand as a
+/// stretch of their own (`crate::output::card_times::FIRST_BARRIERS`).
+fn time_barrier(host: &mut HostList) {
+    if crate::output::card_times::on()
+        && let Some(made) = crate::host::made()
+    {
+        let leading = crate::output::card_times::FIRST_BARRIERS;
+        host.time_work(made, crate::output::card_times::Program::Leading(leading));
+    }
+}
+
+/// Whether a barrier of the title's that orders what shaders wrote before
+/// the argument fetch stands for the barrier records executed as made
+/// take, with none of Ravana's recorded for them: `RAVANA_CLAMP_TITLE_ORDERS`,
+/// only with 1.
+static TITLE_ORDERS: Flag = Flag::new("RAVANA_CLAMP_TITLE_ORDERS", Rule::OnlyIfOne);
+
+/// Tells the clamp of `host`, with `RAVANA_CLAMP_TITLE_ORDERS=1`, that the
+/// title's barrier of scopes `kept`, just recorded, orders what shaders
+/// wrote before the argument fetch, where one of its scopes does,
+/// [`scopes::orders_arguments`].
+fn title_orders(host: &mut HostList, kept: &[scopes::Scope]) {
+    if TITLE_ORDERS.on() && scopes::orders_arguments(kept) {
+        let epoch = crate::draw::clamp::epoch(host);
+        host.indirect.title_ordered(epoch);
+    }
 }
 
 /// The scopes `kept` of the title's barriers recorded on the PC list of the
@@ -607,7 +644,9 @@ unsafe fn scopes_now(this: *mut c_void, kept: &[scopes::Scope]) {
     host.title_call();
     host.indirect.waited();
     host.targets.waited();
+    time_barrier(host);
     if let Ok(newer) = host.list().cast::<ID3D12GraphicsCommandList7>() {
         scopes::record(&newer, kept);
+        title_orders(host, kept);
     }
 }

@@ -245,11 +245,13 @@ fn renewed_ranges_are_taken_again() {
 
 /// A copy's refresh forgets what it holds of ranges no longer final that
 /// start inside the range it brings up, and keeps what it holds of the
-/// ranges still final there and of every range outside.
+/// ranges still final there and of every range outside. Its addresses lie
+/// apart from the lock test's megabyte, whose release ends whatever is
+/// final there while the two run side by side.
 #[test]
 fn refreshes_forget_what_ended_inside_them() {
     let class = Class::WriteCombined;
-    let base = BASE + 0x20_0000;
+    let base = BASE + 0x40_0000;
     make(class, (base, base + 0x100), base);
     make(class, (base + 0x200, base + 0x300), base + 0x200);
     make(class, (base + 0x400, base + 0x500), base + 0x400);

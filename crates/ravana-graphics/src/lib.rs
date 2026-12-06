@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ravana_core::Console;
 
 pub mod adapter;
+pub mod aftermath;
 pub mod descriptor;
 pub mod device;
 pub mod draw;

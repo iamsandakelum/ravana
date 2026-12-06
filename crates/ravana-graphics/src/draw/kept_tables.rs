@@ -14,11 +14,19 @@
 //! the map first, under their shard's lock, so no list is copying from it
 //! while it is written, and while its table is made, until it is kept or
 //! given up, no other run is handed out over its slots, however far the
-//! ring goes round meanwhile.
+//! ring goes round meanwhile. A table one of whose textures shows a
+//! stand-in now is made rather than copied, and kept still. With
+//! `RAVANA_KEPT_TABLES_CHECK=1` one kept table copied in 16 is made again
+//! into a run of its own beside the list's slots and compared, every
+//! view's bytes and every entry's stride and hold, a difference counted
+//! and said and the table let go; the slots show the views made. A line a
+//! second tells the tables copied in, kept and let go a frame, and those
+//! checked and found to differ.
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -38,10 +46,112 @@ use crate::list::host::Spread;
 )]
 static KEPT_TABLES: Flag = Flag::new("RAVANA_KEPT_TABLES", Rule::OnlyIfOne);
 
+/// Whether one kept table copied in 16 is made again and compared:
+/// `RAVANA_KEPT_TABLES_CHECK`, only with 1.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests check kept tables only as each test says")
+)]
+static KEPT_TABLES_CHECK: Flag = Flag::new("RAVANA_KEPT_TABLES_CHECK", Rule::OnlyIfOne);
+
 #[cfg(test)]
 thread_local! {
     /// What the tests take [`on`] to say on their thread.
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// What the tests take [`checks`] to say on their thread.
+    pub(crate) static CHECK_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// This thread's kept tables copied in since its last check.
+    static COPIED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether kept tables copied in are checked: `RAVANA_KEPT_TABLES_CHECK=1`;
+/// in tests only as the test on the thread says.
+fn checks() -> bool {
+    #[cfg(test)]
+    {
+        CHECK_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        KEPT_TABLES_CHECK.on()
+    }
+}
+
+/// One kept table copied in this many is checked.
+const CHECKED_ONE_IN: u32 = 16;
+
+/// Whether the kept table this thread just copied in is to be checked:
+/// with checks on, the first of every `CHECKED_ONE_IN` (16) it copies.
+pub fn check_due() -> bool {
+    checks()
+        && COPIED_HERE.with(|copied| {
+            let turn = copied.get();
+            copied.set(turn.wrapping_add(1));
+            turn % CHECKED_ONE_IN == 0
+        })
+}
+
+/// Tables copied in, kept, let go, checked and found to differ, by
+/// [`COPIED`], [`KEPT`], [`GONE`], [`CHECKED`] and [`DIFFERED`].
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The place in [`COUNTS`] of tables copied in.
+const COPIED: usize = 0;
+
+/// The place in [`COUNTS`] of tables kept.
+const KEPT: usize = 1;
+
+/// The place in [`COUNTS`] of tables let go.
+const GONE: usize = 2;
+
+/// The place in [`COUNTS`] of tables checked.
+const CHECKED: usize = 3;
+
+/// The place in [`COUNTS`] of tables a check found to differ.
+const DIFFERED: usize = 4;
+
+thread_local! {
+    /// This thread's counts not yet added to [`COUNTS`].
+    static HELD: crate::output::tally::Held<5> = const { std::cell::Cell::new(([0; 5], 0)) };
+}
+
+/// Whether the line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Differences said so far.
+static SAID: AtomicU64 = AtomicU64::new(0);
+
+/// The most differences said.
+const MOST_SAID: u64 = 16;
+
+/// Counts one at `which` of [`COUNTS`], the line given to the meter the
+/// first time.
+fn count(which: usize) {
+    if !SPEAKING.load(Ordering::Relaxed) && !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    crate::output::tally::add(&HELD, &COUNTS, which);
+}
+
+/// The line each meter second: tables copied in, kept and let go a frame,
+/// and tables checked and found to differ.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
+    let frames = frames.max(1) as f64;
+    let [copied, kept, gone, checked, differed] = COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if copied + kept + gone + checked == 0 {
+        return;
+    }
+    tracing::info!(target: "d3d12", copied = format_args!("{:.1}", copied as f64 / frames), kept = format_args!("{:.1}", kept as f64 / frames), gone = format_args!("{:.1}", gone as f64 / frames), checked, differed, "tables made afresh kept across lists, copied in, kept and let go a frame (RAVANA_KEPT_TABLES)");
 }
 
 /// Whether lists take the tables made afresh other lists kept:
@@ -210,6 +320,34 @@ fn gone(rest: &Rest, answers: u64) -> bool {
     held_gone || (rest.answers != 0 && rest.answers != answers)
 }
 
+/// Whether the entry `rest` of a kept table holds a texture whose view
+/// shows a stand-in now, which the table's maker shows and never keeps.
+fn stands_in(rest: &Rest) -> bool {
+    matches!(&rest.held, Some(Held::Texture(copy)) if crate::descriptor::standin::stands_in(copy))
+}
+
+/// Whether `one` and `other` hold the same: the same texture's copy, copy
+/// of title memory or host texture, or nothing.
+fn same_held(one: Option<&Held>, other: Option<&Held>) -> bool {
+    match (one, other) {
+        (None, None) => true,
+        (Some(Held::Texture(a)), Some(Held::Texture(b))) => Arc::ptr_eq(a, b),
+        (Some(Held::Memory(a)), Some(Held::Memory(b))) => Arc::ptr_eq(a, b),
+        (Some(Held::Registry(a)), Some(Held::Registry(b))) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// What `held` holds, for the check's line.
+fn told(held: Option<&Held>) -> &'static str {
+    match held {
+        None => "nothing",
+        Some(Held::Texture(_)) => "a texture's copy",
+        Some(Held::Memory(_)) => "a copy of title memory",
+        Some(Held::Registry(_)) => "a host texture",
+    }
+}
+
 /// Copies the kept table of `key` on `host` into slots `first` on of
 /// `pc`, under its shard's lock, and hands each entry's rest to `each`
 /// with its number: whether one stood; one gone is let go.
@@ -232,6 +370,11 @@ pub fn copy_into(
     };
     if table.rests.iter().any(|rest| gone(rest, answers)) {
         shard.remove(&key);
+        drop(shard);
+        count(GONE);
+        return false;
+    }
+    if table.rests.iter().any(stands_in) {
         return false;
     }
     let device = host.device();
@@ -245,6 +388,58 @@ pub fn copy_into(
     }
     for (number, rest) in (0..).zip(table.rests.iter()) {
         each(number, rest);
+    }
+    drop(shard);
+    count(COPIED);
+    true
+}
+
+/// The `increment` bytes of the view in `slot` of the heap of kept
+/// tables, on the processor.
+fn view_bytes(kept: &Kept, slot: u32) -> &[u8] {
+    let bytes = usize::try_from(kept.increment).unwrap_or(0);
+    unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::with_exposed_provenance::<u8>(kept.cpu(slot).ptr),
+            bytes,
+        )
+    }
+}
+
+/// Compares on `host` the kept table of `run`'s records with the views
+/// just made into `run`, `made` holding each entry's rest where it could
+/// be kept: every view's bytes, and every entry's stride and hold; a
+/// difference counted and said, and the table let go. Whether it
+/// differed; not when no table of its records stands now.
+pub fn compare(host: &Host, run: Run, made: &[Option<Rest>]) -> bool {
+    let Some(kept) = kept(host) else {
+        return false;
+    };
+    count(CHECKED);
+    let mut shard = kept
+        .shard(run.key)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(table) = shard.get(&run.key) else {
+        return false;
+    };
+    let differs = (0..run.key.1)
+        .zip(made)
+        .zip(table.rests.iter())
+        .find(|&((at, made), rest)| {
+            made.as_ref().is_none_or(|made| {
+                made.stride != rest.stride || !same_held(made.held.as_ref(), rest.held.as_ref())
+            }) || view_bytes(kept, table.first + at) != view_bytes(kept, run.first + at)
+        })
+        .map(|((at, made), rest)| (at, made.clone(), rest.clone()));
+    let Some((at, made, rest)) = differs else {
+        return false;
+    };
+    shard.remove(&run.key);
+    drop(shard);
+    count(DIFFERED);
+    if SAID.fetch_add(1, Ordering::Relaxed) < MOST_SAID {
+        tracing::warn!(target: "d3d12", records = format_args!("{:#x}", run.key.0), entries = run.key.1, entry = at, kept_stride = rest.stride, kept = told(rest.held.as_ref()), made_stride = made.as_ref().map(|made| made.stride), made = made.as_ref().map_or("no view it can keep", |made| told(made.held.as_ref())), "a kept table differs from the one its records make now: let go");
     }
     true
 }
@@ -331,6 +526,7 @@ pub fn publish(host: &Host, run: Run, rests: Vec<Rest>) {
                     rests: rests.into_boxed_slice(),
                 },
             );
+        count(KEPT);
     }
     made(kept, run);
 }

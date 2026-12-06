@@ -16,7 +16,8 @@
 use ravana_sys::font::Letters;
 
 use super::panel::{
-    Colour, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, Span, TRACK, Tab, TabKind, VALUE,
+    CREDIT_GAP, Colour, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, Span, TRACK, Tab,
+    TabKind, VALUE,
 };
 
 /// The fewest pixels a history strip gives each value.
@@ -101,7 +102,7 @@ impl Look {
     /// The height of `line`, the gap under it included.
     fn height(&self, line: &Line) -> u32 {
         match line {
-            Line::Text { .. } | Line::Heading(_) => self.cell.1 + self.gap,
+            Line::Text { .. } | Line::Foot { .. } | Line::Heading(_) => self.cell.1 + self.gap,
             Line::Strip { .. } => self.strip + self.gap,
             Line::Bar(_) | Line::Tabs(_) => self.tabs(),
         }
@@ -114,9 +115,11 @@ impl Look {
     }
 
     /// The width `line` needs, a letter apart where it has two sides; none
-    /// for a line that takes the width it is given.
+    /// for a line that takes the width it is given, and of the foot only
+    /// its left, as its credit goes where it does not fit.
     fn needs(&self, line: &Line) -> u32 {
         match line {
+            Line::Foot { left, .. } => letters_in(left) * self.cell.0,
             Line::Text { left, right } => {
                 let between = u32::from(!left.is_empty() && !right.is_empty());
                 (letters_in(left) + letters_in(right) + between) * self.cell.0
@@ -225,6 +228,16 @@ impl Look {
         let mut folded = panel.clone();
         folded.fold = best.unwrap_or(0);
         folded
+    }
+}
+
+/// The foot's credit as drawn on a line `room` letters across after
+/// `left`: all of it where both fit [`CREDIT_GAP`] letters apart, else none.
+fn credited<'a>(left: &[Span], credit: &'a [Span], room: u32) -> &'a [Span] {
+    if letters_in(left) + CREDIT_GAP + letters_in(credit) <= room {
+        credit
+    } else {
+        &[]
     }
 }
 
@@ -380,6 +393,12 @@ pub(super) fn paint(panel: &Panel, letters: &Letters, look: &Look, picture: &mut
             Line::Text { left, right } => {
                 let set = top + look.centring();
                 text(picture, letters, sides, set, (left, right));
+            }
+            Line::Foot { left, credit } => {
+                let set = top + look.centring();
+                let room = (sides.1 - sides.0) / look.cell.0.max(1);
+                let credit = credited(left, credit, room);
+                text(picture, letters, sides, set, (left, credit));
             }
             Line::Heading(title) => {
                 let set = top + look.centring();
@@ -662,8 +681,8 @@ mod tests {
 
     use super::{Look, Picture, blend, capitals, centred, fuller, paint};
     use crate::output::overlay::panel::{
-        CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, TRACK, Tab, TabKind,
-        VALUE, span, value,
+        CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, SAND, STRIP, TRACK, Tab,
+        TabKind, VALUE, span, value,
     };
 
     /// Letters of a `cell` whose every character is a solid block,
@@ -774,6 +793,61 @@ mod tests {
         let mut wide = Panel::new(2);
         wide.row("label", vec![span("1234567890", GOLD)]);
         assert_eq!(look.size(&wide).0, 2 * margin + 160);
+    }
+
+    /// The foot keeps Ravana's name at the left and, where the line has
+    /// room for both two letters apart, the credit ending at the right
+    /// margin, the heart crimson; the credit never widens the panel, and a
+    /// panel too narrow for both draws the name alone, nothing cut.
+    #[test]
+    fn credits_the_foot_where_it_fits() {
+        let letters = letters();
+        let look = Look::of(&letters);
+        let (margin, edge, step) = (18, 3, 10);
+        let brand = u32::try_from(ravana_core::panel::BRAND.chars().count()).unwrap();
+        let credit = 24;
+        let mut wide = Panel::new(u16::try_from(brand + 2 + credit).unwrap());
+        wide.foot();
+        let mut picture = Picture::default();
+        paint(&wide, &letters, &look, &mut picture);
+        assert_eq!(picture.width, 2 * margin + (brand + 2 + credit) * step);
+        let row = edge + margin + 1;
+        let right = picture.width - margin;
+        assert_eq!(at(&picture, margin, row), SAND, "the name");
+        assert_eq!(
+            at(&picture, margin + brand * step, row),
+            GROUND,
+            "room after it"
+        );
+        assert_eq!(at(&picture, right - credit * step - 1, row), GROUND);
+        assert_eq!(at(&picture, right - credit * step, row), DIM, "the credit");
+        assert_eq!(at(&picture, right - 14 * step, row), CRIMSON, "the heart");
+        assert_eq!(at(&picture, right - 1, row), DIM, "its end at the margin");
+        assert_eq!(at(&picture, right, row), GROUND);
+        let mut narrow = Panel::new(u16::try_from(brand + 1 + credit).unwrap());
+        narrow.foot();
+        paint(&narrow, &letters, &look, &mut picture);
+        assert_eq!(
+            picture.width,
+            2 * margin + (brand + 1 + credit) * step,
+            "the credit never widens it"
+        );
+        assert_eq!(at(&picture, margin, row), SAND);
+        assert_eq!(
+            at(&picture, margin + brand * step - 1, row),
+            SAND,
+            "the name whole"
+        );
+        for x in margin + brand * step..picture.width - margin {
+            assert_eq!(at(&picture, x, row), GROUND, "no credit at {x}");
+        }
+        let mut least = Panel::new(1);
+        least.foot();
+        assert_eq!(
+            look.size(&least).0,
+            2 * margin + brand * step,
+            "as wide as the name"
+        );
     }
 
     /// A history strip fills its values across the panel against the

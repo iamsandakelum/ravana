@@ -3,7 +3,9 @@
 //! is the one the range was found from and still names a view, and what
 //! the lookup of its buffer's bytes rested on stands: the fed heap, which
 //! answers every address it holds before any other, while it is fed; the
-//! memory table's answers otherwise. A range found where a buffer view
+//! memory table's answers otherwise, those over the buffer's own memory
+//! alone with `RAVANA_ANSWERS_BY_REGION=1`, a range kept by them alone
+//! found again and compared with its check. A range found where a buffer view
 //! fell back to the copy holding its buffer is never kept, as a later look
 //! may give it a copy of its own, nor one at an allotment's address. The
 //! ranges are joined by copy as they change rather than at every pass.
@@ -19,6 +21,7 @@ use ravana_core::switches::{Flag, Rule};
 
 use super::Range;
 use crate::descriptor::view::TitleView;
+use crate::memory::table::Kept;
 
 /// Whether the buffer pass keeps ranges: `RAVANA_BUFFER_KEEP`, only with
 /// 1.
@@ -91,13 +94,30 @@ pub(super) fn rests_of((address, width): (u64, u64), answers: u64) -> Option<u64
     Some(if fed { ON_THE_FEED } else { answers })
 }
 
-/// Whether what a range rested on, `rests`, stands with the memory
-/// table's `answers` now.
-pub(super) fn stands(rests: u64, answers: u64) -> bool {
-    if rests == ON_THE_FEED {
-        crate::memory::feed::on()
+/// What a slot's range was found from: its record words, what finding it
+/// rested on, [`rests_of`], and the title memory looked up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Looked {
+    /// The record words.
+    pub(super) record: u64,
+    /// What finding it rested on.
+    pub(super) rests: u64,
+    /// The title memory looked up, its address and bytes.
+    pub(super) memory: (u64, u64),
+}
+
+/// How the range found as `looked` says stands: on the fed heap, still
+/// while it is fed; else as the memory table says of the memory looked up
+/// since its answers were what it rested on.
+pub(super) fn standing(looked: &Looked) -> Kept {
+    if looked.rests == ON_THE_FEED {
+        if crate::memory::feed::on() {
+            Kept::Still
+        } else {
+            Kept::Moved
+        }
     } else {
-        rests == answers
+        crate::memory::table::kept(looked.rests, looked.memory)
     }
 }
 

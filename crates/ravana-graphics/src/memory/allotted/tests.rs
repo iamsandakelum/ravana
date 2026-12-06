@@ -8,7 +8,9 @@
 //! another's bytes shares its allotment; and a fill sends only the part
 //! it wrote, so what the card wrote elsewhere in the allotment stays; the
 //! card past four fifths of its budget, a new buffer of allotments lies
-//! in the PC's memory the card reads.
+//! in the PC's memory the card reads; the upload memory of a send whose
+//! copies were all dropped is cut again; and an allotment let go rests
+//! behind submissions given a value before and not yet signalled.
 
 use super::{
     SLOT, TESTED, UNIT, answer, ended, filled, give_units, holds, make, making, named, of_object,
@@ -251,4 +253,117 @@ fn allotments_past_four_fifths_lie_in_the_pcs_memory() {
     TESTED.store(false, Ordering::Relaxed);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
     let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+}
+
+/// On the card: the copy queued at an allotment's making is dropped at the
+/// next send once its buffer object has ended, so that send sends nothing,
+/// and the upload memory the copy was cut from is noted taken by no send,
+/// to be cut again once nothing waits in it, rather than kept for a send
+/// that never comes. Nothing the test lets go was sent to the card.
+#[test]
+fn upload_memory_of_sends_that_sent_nothing_is_cut_again() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let reserved = ravana_sys::vm::Placement {
+        lowest: 0x70_0000_0000,
+        highest: (1 << 40) - 1,
+        alignment: usize::try_from(SLOT).unwrap(),
+        top_down: false,
+    };
+    let range_bytes = usize::try_from(2 * SLOT).unwrap();
+    let range = ravana_sys::vm::allocate(None, range_bytes, 0x2000, 0x01, reserved)
+        .expect("the tests' range of allotment addresses could not be reserved");
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_F000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, 64 << 10, 0x3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    assert!(ravana_sys::safe::write(memory, &[0x77; 0x800]));
+    TESTED.store(true, Ordering::Relaxed);
+    super::open(range, range_bytes);
+    let at = make(host, 0xA110_0021, memory, 0x800);
+    ended(0xA110_0021);
+    let gone = at.is_some_and(|at| system(at).is_none());
+    send(host);
+    let sent_in = super::state()
+        .as_ref()
+        .map_or_else(Vec::new, |state| state.arenas.sent_in());
+    super::close();
+    TESTED.store(false, Ordering::Relaxed);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+    assert!(gone, "no allotment was made, or it outlived its object");
+    assert_eq!(sent_in, [0]);
+}
+
+/// On the card: an allotment let go while a submission given a value
+/// before has not yet been signalled, as one published to be sent apart
+/// is, rests until the card has finished that value, counted as behind: a
+/// making meanwhile takes other units, and one made once a submission has
+/// taken that value and the card has run it takes the same units again.
+/// Nothing the test lets go was sent to the card.
+#[test]
+fn let_go_allotments_rest_behind_published_submissions() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let reserved = ravana_sys::vm::Placement {
+        lowest: 0x78_0000_0000,
+        highest: (1 << 40) - 1,
+        alignment: usize::try_from(SLOT).unwrap(),
+        top_down: false,
+    };
+    let range_bytes = usize::try_from(2 * SLOT).unwrap();
+    let range = ravana_sys::vm::allocate(None, range_bytes, 0x2000, 0x01, reserved)
+        .expect("the tests' range of allotment addresses could not be reserved");
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_F800_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, 64 << 10, 0x3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    assert!(ravana_sys::safe::write(memory, &[0x66; 0x800]));
+    TESTED.store(true, Ordering::Relaxed);
+    super::open(range, range_bytes);
+    let behind = || super::COUNTS[super::Counted::Behind as usize].load(Ordering::Relaxed);
+    let first = make(host, 0xA110_0031, memory, 0x800);
+    settled(host);
+    let (before, ahead) = (behind(), host.number_ahead());
+    ended(0xA110_0031);
+    let resting = super::state()
+        .as_ref()
+        .and_then(|state| state.resting.back().map(|&(value, _)| value));
+    let counted = behind().saturating_sub(before);
+    let meanwhile = make(host, 0xA110_0032, memory, 0x800);
+    let ran = crate::list::host::HostList::fresh(host).is_ok_and(|mut list| {
+        let ran = list.close().is_ok() && host.run_now(&[list.command_list()]).is_ok();
+        list.recycle();
+        ran
+    });
+    let after = make(host, 0xA110_0033, memory, 0x800);
+    super::close();
+    TESTED.store(false, Ordering::Relaxed);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+    assert!(first.is_some() && meanwhile.is_some() && ran);
+    assert_eq!(resting, Some(ahead));
+    assert_eq!(counted, 1);
+    assert_ne!(meanwhile, first);
+    assert_eq!(after, first);
 }
