@@ -20,14 +20,16 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_INDIRECT_ARGUMENT_DESC,
     D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_SHADER_BYTECODE, ID3D12CommandSignature,
-    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
+    ID3D12GraphicsCommandList7, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
+use windows::core::Interface;
 
 use super::{Clamp, ListIndirect, QUIET_TESTED, Records, count_place, made_by, record, widest};
 use crate::draw::batch::PLACE_BYTES;
 use crate::draw::indirect::{DISPATCH, DRAW, INDEXED, MESH};
 use crate::draw::scratch::Scratch;
 use crate::host::Host;
+use crate::list::barrier::scopes::{self, Scope};
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
 
@@ -641,6 +643,85 @@ fn runs_records_as_made() {
                 [8].as_slice()
             ),
             "host {index}, {kind:?}: {ran_on:?}"
+        );
+    }
+}
+
+/// Records run as made under a barrier of the title's own, on each host
+/// that takes enhanced barriers, with the debug layer when asked: a record
+/// a dispatch wrote, ordered before the argument fetch by the title's
+/// global barrier from compute's unordered writes to the fetch, runs its
+/// two groups with no barrier of Ravana's recorded for it; after another
+/// dispatch, a barrier of the title's that orders only shaders' reads does
+/// not stand, and Ravana's own is recorded; two executions run four
+/// groups.
+#[test]
+fn the_title_s_barrier_stands_for_records_as_made() {
+    let mut ran_on = Vec::new();
+    for (index, (host, _)) in hosts().into_iter().enumerate() {
+        if !crate::list::barrier::takes_enhanced(host.device()) {
+            continue;
+        }
+        let (writer_root, writer) = program(&host, WRITER);
+        let (root, pipeline) = counter(&host);
+        let signature = dispatches(&host, 12);
+        let records = buffer(&host, Kind::Unordered, 256, 0, &[]);
+        let tally = buffer(&host, Kind::Shared, 256, 0, &[0]);
+        let mut list = HostList::make(&host).unwrap();
+        let mut indirect = ListIndirect::default();
+        let write = |list: &HostList| {
+            unsafe { list.list().SetComputeRootSignature(&writer_root) };
+            unsafe { list.list().SetPipelineState(&writer) };
+            unsafe {
+                list.list()
+                    .SetComputeRootUnorderedAccessView(0, records.gpu);
+            }
+            unsafe { list.list().Dispatch(1, 1, 1) };
+        };
+        let execute = |list: &HostList| {
+            unsafe { list.list().SetComputeRootSignature(&root) };
+            unsafe { list.list().SetPipelineState(&pipeline) };
+            unsafe { list.list().SetComputeRootUnorderedAccessView(0, tally.gpu) };
+            let none = None::<&ID3D12Resource>;
+            unsafe {
+                list.list()
+                    .ExecuteIndirect(&signature, 1, &records.resource, 0, none, 0);
+            }
+        };
+        let title = |list: &HostList, scope: Scope| {
+            if let Ok(newer) = list.list().cast::<ID3D12GraphicsCommandList7>() {
+                scopes::record(&newer, &[scope]);
+            }
+            scopes::orders_arguments(&[scope])
+        };
+        let fetch = Scope {
+            sync: [0x80, 0x800],
+            access: [0x10, 0x200],
+        };
+        let reads = Scope {
+            sync: [0x80, 0x80],
+            access: [0x10, 0x80],
+        };
+        let mut barriers = Vec::new();
+        for scope in [fetch, reads] {
+            write(&list);
+            indirect.dispatched();
+            indirect.waited();
+            if title(&list, scope) {
+                indirect.title_ordered(0);
+            }
+            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 0)));
+            execute(&list);
+        }
+        ran(&host, &mut list);
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
+        ran_on.push((index, barriers, words(&tally, 1)));
+    }
+    for (index, barriers, tally) in &ran_on {
+        assert_eq!(
+            (barriers.as_slice(), tally.as_slice()),
+            ([Some(false), Some(true)].as_slice(), [4].as_slice()),
+            "host {index}: {ran_on:?}"
         );
     }
 }
