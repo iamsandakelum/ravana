@@ -60,8 +60,47 @@ pub fn changes_tally() -> [u64; 5] {
 
 /// Since the last counts line: refreshes of memory the write log cannot
 /// answer for and the bytes they took whole, then the bytes of stale runs
-/// of pages the copy held and of pages it never held.
-static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// of pages the copy held and of pages it never held, and of those last
+/// the bytes on a page the refresh held only part of, which the copy's
+/// notes cannot mark taken, so it takes them again at its next refresh.
+static TAKEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The bytes of the runs among `runs` the copy never held that lie on a
+/// page of the copy of bounds `(start, end)` whose part in it `[from,
+/// to)` does not hold whole: only the first and the last page of the
+/// range can be such.
+pub(crate) fn fresh_on_partial_pages(
+    runs: &[Run],
+    (start, end): (u64, u64),
+    (from, to): (u64, u64),
+) -> u64 {
+    if from >= to {
+        return 0;
+    }
+    let partial = |page: u64| {
+        let (low, high) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+        !(from <= low && high <= to)
+    };
+    let (first, last) = (from / PAGE, (to - 1) / PAGE);
+    let edges: &[u64] = if first == last {
+        &[first]
+    } else {
+        &[first, last]
+    };
+    runs.iter()
+        .filter(|run| !run.known)
+        .map(|run| {
+            edges
+                .iter()
+                .filter(|&&page| partial(page))
+                .map(|&page| {
+                    let (low, high) = (run.from.max(page * PAGE), run.to.min((page + 1) * PAGE));
+                    high.saturating_sub(low)
+                })
+                .sum::<u64>()
+        })
+        .sum()
+}
 
 /// Since the last counts line, summed over the threads that refreshed:
 /// microseconds of asking the write log and planning the stale runs,
@@ -117,8 +156,9 @@ fn count_time(kind: usize, since: std::time::Instant) {
 
 /// What the refreshes took since the last call, the counts starting
 /// again: refreshes of memory not watched and their bytes, then bytes of
-/// stale runs held before and never held.
-pub fn taken_tally() -> [u64; 4] {
+/// stale runs held before and never held, and of those last the bytes on
+/// pages a refresh held only part of.
+pub fn taken_tally() -> [u64; 5] {
     TAKEN
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
@@ -1872,41 +1912,19 @@ impl Copy {
     /// in from the take's copy. Nothing for the fed heap, which the title's
     /// statements feed.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
-        self.refresh_with(address, length, false, None)
+        self.refresh_with(address, length, false)
     }
 
     /// [`Copy::refresh`] for a span whose flush has just looked whether the
     /// write log knows nothing new there and found it does not, so the look
     /// is not made again.
     pub fn refresh_checked(&self, address: u64, length: u64) -> u64 {
-        self.refresh_with(address, length, true, None)
-    }
-
-    /// [`Copy::refresh`] of a pending span whose lists read only `reads`,
-    /// sorted and apart, the look whether the log knows nothing new left
-    /// out when `checked`: where final ranges meet the span, the parts
-    /// outside them are asked about and taken only where `reads` holds
-    /// them, the rest left as it is, as no list reads it.
-    pub fn refresh_reading(
-        &self,
-        address: u64,
-        length: u64,
-        checked: bool,
-        reads: &[(u64, u64)],
-    ) -> u64 {
-        self.refresh_with(address, length, checked, Some(reads))
+        self.refresh_with(address, length, true)
     }
 
     /// [`Copy::refresh`], the look whether the log knows nothing new left
-    /// out when `checked`, the parts outside final ranges taken only where
-    /// `reads` holds them when given.
-    fn refresh_with(
-        &self,
-        address: u64,
-        length: u64,
-        checked: bool,
-        reads: Option<&[(u64, u64)]>,
-    ) -> u64 {
+    /// out when `checked`.
+    fn refresh_with(&self, address: u64, length: u64, checked: bool) -> u64 {
         if self.fed {
             return 0;
         }
@@ -1915,7 +1933,7 @@ impl Copy {
         if from >= to {
             return 0;
         }
-        let taken = self.refresh_between(from, to, checked, reads);
+        let taken = self.refresh_between(from, to, checked);
         super::census::count(self.class, super::census::Work::Refreshes, 1);
         super::census::count(self.class, super::census::Work::RefreshBytes, taken);
         taken
@@ -1923,14 +1941,8 @@ impl Copy {
 
     /// [`Copy::refresh_with`] over `[from, to)`, a range of the copy: the
     /// gaps between the ranges flights may be writing and those takes
-    /// hold brought up, with `reads` when given.
-    fn refresh_between(
-        &self,
-        from: u64,
-        to: u64,
-        checked: bool,
-        reads: Option<&[(u64, u64)]>,
-    ) -> u64 {
+    /// hold brought up.
+    fn refresh_between(&self, from: u64, to: u64, checked: bool) -> u64 {
         let mut busy: Vec<(u64, u64)> = self
             .pending
             .lock()
@@ -1946,19 +1958,19 @@ impl Copy {
                 .filter(|&(low, high)| low < to && from < high),
         );
         if busy.is_empty() {
-            return self.refresh_free(from, to, checked, reads);
+            return self.refresh_free(from, to, checked);
         }
         busy.sort_unstable();
         let mut at = from;
         let mut taken = 0;
         for (low, high) in busy {
             if low > at {
-                taken += self.refresh_free(at, low, false, reads);
+                taken += self.refresh_free(at, low, false);
             }
             at = at.max(high);
         }
         if at < to {
-            taken += self.refresh_free(at, to, false, reads);
+            taken += self.refresh_free(at, to, false);
         }
         taken
     }
@@ -1971,9 +1983,7 @@ impl Copy {
     /// written there, looked at unless `checked`; otherwise the log is
     /// asked what was written and only stale runs are taken; memory it
     /// cannot answer for is marked not watched, for good, and taken whole.
-    /// Given `reads`, the parts outside the final ranges met are brought up
-    /// only where `reads` holds them, `super::finals::read_parts`.
-    fn refresh_free(&self, from: u64, to: u64, checked: bool, reads: Option<&[(u64, u64)]>) -> u64 {
+    fn refresh_free(&self, from: u64, to: u64, checked: bool) -> u64 {
         let (Ok(low), Ok(high)) = (usize::try_from(from), usize::try_from(to)) else {
             return self.refresh_plain(from, to, checked);
         };
@@ -1984,10 +1994,6 @@ impl Copy {
         });
         let Some((plain, taken)) = finals else {
             return self.refresh_plain(from, to, checked);
-        };
-        let plain = match reads {
-            Some(reads) => super::finals::read_parts_counted(&plain, reads),
-            None => plain,
         };
         taken
             + plain
@@ -2030,6 +2036,10 @@ impl Copy {
                     let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
                     let bounds = (self.start, self.start + self.length);
                     let runs = notes.stale(bounds, (from, to), &written, now, LIGHT_REFRESH.on());
+                    TAKEN[4].fetch_add(
+                        fresh_on_partial_pages(&runs, bounds, (from, to)),
+                        Ordering::Relaxed,
+                    );
                     (runs, std::mem::take(&mut notes.again))
                 };
                 let runs = if again.is_empty() {

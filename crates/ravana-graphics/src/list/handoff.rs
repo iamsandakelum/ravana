@@ -84,17 +84,87 @@ type Overlay = (
     u64,
 );
 
+/// The pieces of what goes ahead of a submission's lists, timed for their
+/// line, in its order.
+#[derive(Debug, Clone, Copy)]
+enum Ahead {
+    /// Each list's budget of clamps.
+    Clamps = 0,
+    /// The buffer objects its lists used under open locks taken.
+    OpenUses = 1,
+    /// The buffer objects' uploads sent.
+    Objects = 2,
+    /// The fed heap's copies sent.
+    Feed = 3,
+    /// The streamed buffers' allotments' bytes sent.
+    Allotments = 4,
+    /// The texture registry's drain.
+    Registry = 5,
+    /// The streamed levels' tokens' drain.
+    Tokens = 6,
+}
+
+/// How many pieces [`AHEAD`] times.
+const AHEADS: usize = 7;
+
+/// Since its line last spoke, the microseconds each piece of what goes
+/// ahead of a submission's lists took.
+static AHEAD: [AtomicU64; AHEADS] = [const { AtomicU64::new(0) }; AHEADS];
+
+/// Whether the line was given to the meter.
+static AHEAD_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `work`, its time counted as `piece` of what goes ahead of a
+/// submission's lists; what it gives.
+fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
+    if !AHEAD_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_ahead);
+    }
+    let started = Instant::now();
+    let result = work();
+    AHEAD[piece as usize].fetch_add(
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    result
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds each
+/// piece of what goes ahead of a submission's lists took, when any did.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn speak_ahead(frames: u64, _long: bool) {
+    let spent: [u64; AHEADS] = std::array::from_fn(|at| AHEAD[at].swap(0, Ordering::Relaxed));
+    if spent.iter().all(|&micros| micros == 0) {
+        return;
+    }
+    let ms = |piece: Ahead| {
+        format!(
+            "{:.1}",
+            spent[piece as usize] as f64 / frames.max(1) as f64 / 1000.0
+        )
+    };
+    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), objects_ms = ms(Ahead::Objects), feed_ms = ms(Ahead::Feed), allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken, the objects' uploads, the fed heap's copies and the allotments' bytes sent, the texture registry's and the streamed levels' drains");
+}
+
 /// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
 /// objects' uploads, the fed heap's copies, the streamed buffers'
 /// allotments' bytes, the texture registry's drain
-/// and the tokens' drain; the registry's drain list, when it copies
-/// anything, and the tokens' drain.
+/// and the tokens' drain, each timed for its line; the registry's drain
+/// list, when it copies anything, and the tokens' drain.
 fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
-    crate::memory::uploaded::send(host);
-    crate::memory::feed::send(host);
-    crate::memory::allotted::send(host);
-    let registry = crate::resource::events::placing::drain(host);
-    (registry, crate::resource::tokens::send(host))
+    timed_ahead(Ahead::Objects, || crate::memory::uploaded::send(host));
+    timed_ahead(Ahead::Feed, || crate::memory::feed::send(host));
+    timed_ahead(Ahead::Allotments, || crate::memory::allotted::send(host));
+    let registry = timed_ahead(Ahead::Registry, || {
+        crate::resource::events::placing::drain(host)
+    });
+    (
+        registry,
+        timed_ahead(Ahead::Tokens, || crate::resource::tokens::send(host)),
+    )
 }
 
 #[cfg(test)]
@@ -380,12 +450,16 @@ impl Run {
     /// open locks, and the registry's and the streamed levels' sends, as
     /// [`send_ahead`] gives them.
     fn ahead(&self, host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
-        for side in &self.sides {
-            crate::draw::clamped::budget(side.host.submitting());
-        }
-        for side in &self.sides {
-            crate::memory::uploaded::submitting(side.host.open_uses());
-        }
+        timed_ahead(Ahead::Clamps, || {
+            for side in &self.sides {
+                crate::draw::clamped::budget(side.host.submitting());
+            }
+        });
+        timed_ahead(Ahead::OpenUses, || {
+            for side in &self.sides {
+                crate::memory::uploaded::submitting(side.host.open_uses());
+            }
+        });
         send_ahead(host)
     }
 
