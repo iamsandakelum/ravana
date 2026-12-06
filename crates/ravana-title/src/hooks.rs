@@ -13,6 +13,7 @@ mod levels;
 mod phases;
 mod releases;
 mod settings;
+mod streamed;
 mod structures;
 mod tables;
 
@@ -28,6 +29,7 @@ pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
     BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
 };
+pub use streamed::VertexCopyFills;
 pub use structures::StructureMemory;
 pub use tables::{TableFills, TableLayout};
 
@@ -168,6 +170,8 @@ pub struct Hooks {
     pub render_phases: RenderPhases,
     /// The streaming pager's statements that memory is given back.
     pub pager_releases: PagerReleases,
+    /// The fills of vertex copies.
+    pub vertex_copy_fills: VertexCopyFills,
     /// Where the uploads of constant buffers pass their alignment.
     pub constant_uploads: ConstantUploads,
     /// The fills of descriptor tables.
@@ -270,6 +274,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     mip_levels: levels::MIP_LEVELS_1_0_2_1,
     render_phases: phases::RENDER_PHASES_1_0_2_1,
     pager_releases: releases::PAGER_RELEASES_1_0_2_1,
+    vertex_copy_fills: streamed::VERTEX_COPY_FILLS_1_0_2_1,
     constant_uploads: constants::CONSTANT_UPLOADS_1_0_2_1,
     table_fills: tables::TABLE_FILLS_1_0_2_1,
 };
@@ -509,6 +514,31 @@ mod tests {
         assert_eq!(
             uploads.verify(base, &super::ALIGN_16, |address, _| address != base + third),
             Some(third)
+        );
+    }
+
+    /// The vertex copies' fills lie in the code apart, with starts a jump
+    /// fits in, nothing in them moved, and the check names the first that
+    /// differs.
+    #[test]
+    fn the_vertex_copy_fills_lie_in_the_code() {
+        let fills = HOOKS_1_0_2_1.vertex_copy_fills;
+        let functions = fills.functions();
+        for (index, (_, function)) in functions.iter().enumerate() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+            for (_, other) in &functions[index + 1..] {
+                assert_ne!(function.offset, other.offset);
+            }
+        }
+        assert!(fills.copy_at.is_multiple_of(8) && fills.buffer_at.is_multiple_of(8));
+        let base = 0x1_4000_0000;
+        assert_eq!(fills.verify(base, |_, _| true), None);
+        let last = base + fills.fills[2].offset;
+        assert_eq!(
+            fills.verify(base, |address, _| address != last),
+            Some(fills.fills[2].offset)
         );
     }
 
