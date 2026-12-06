@@ -65,6 +65,70 @@ const SCENE_KERNELS: [[u8; 16]; 10] = [
     digest(b"370e87ce062b9a4ded2aa790f9ea6bfd"),
 ];
 
+/// The digests of the compute programs whose console wave is their unit of
+/// work: a block of clusters, a sprite's texels, a range of bins, a probe
+/// or a tile, whose 64 lanes test, add or reduce together; and of the
+/// other programs of the light, shadow, tile and decal passes the local
+/// waves would take inexactly. Two host waves that never exchange would
+/// each give half of every result, which shows as blocks aligned to the
+/// screen; so the ladder widens each as it was built, its skips kept,
+/// before any other rung, whatever its switch says but `never`.
+pub(crate) const WHOLE_WAVE: [[u8; 16]; 53] = [
+    digest(b"dd607f0436e0f39e27c6adf6fe0cbf34"),
+    digest(b"919fa8da66a6eee03bbca04385f0fc36"),
+    digest(b"92328756091f4dd762494dc07e8d80ac"),
+    digest(b"f2dd09fc9ee819e177e843fd9816cd0e"),
+    digest(b"87f6d16d1b30f8319d5fa7cc136b96fc"),
+    digest(b"20cbd0dbb1fd85fad8d8372edde82c03"),
+    digest(b"40b353b4a749119569f7ad67d67f2932"),
+    digest(b"489fa6032f235d7fa7a24ae56321ed52"),
+    digest(b"0fc5f6c655904e0863975f9e388090d7"),
+    digest(b"ee48bcb1aac85b7a51a61c237a4e104b"),
+    digest(b"aaae5257e0f784e51f3fb8c73439f192"),
+    digest(b"cba79ed7e1b4e5273fa4895a502cef0a"),
+    digest(b"89a7c0c9801f34103ade39dfec004736"),
+    digest(b"1b09e725510ea697d0b52aff4bdfaf72"),
+    digest(b"dc5a0dfd197a4c50f3c75b8a48244246"),
+    digest(b"8d4befccef0989da2a9313b1d8f56de7"),
+    digest(b"b15447e459a98d5cef0e93994dfb847d"),
+    digest(b"ee4b3370e5d2bc1956a1eeb15421ebbf"),
+    digest(b"81935bbfe65300d1395a73fce03df9a4"),
+    digest(b"292842d26875689656ba41ee7903a4d4"),
+    digest(b"edeb7ce8a35123150ee5bf4e174b46d6"),
+    digest(b"9b08183fa70b44662c9e66b0df42c5fe"),
+    digest(b"f7244804c29444471d994100b8dba760"),
+    digest(b"1f8aa4fa99b9f5a46bcfa92c05470f38"),
+    digest(b"53546733874ad53c8196506fa649c0e3"),
+    digest(b"f26d9e88200b6acf606b041f7438e076"),
+    digest(b"932bce408feed6b93bd0eee5b51ab19f"),
+    digest(b"8fa0bcb64efb82f1cce475868770749c"),
+    digest(b"253337388fcda0d976d4bcb56d59a0af"),
+    digest(b"eb1c062cf6b491b7f4afa65bd81f0e48"),
+    digest(b"bb07e51de3b97565cf969766d22023ef"),
+    digest(b"419462ab36356be3c70bf74368352b04"),
+    digest(b"1e3505a4e7df61959f14cb86f110c973"),
+    digest(b"754099447d21e824394d18b0872aee98"),
+    digest(b"3b78b49629866cbd3f648be8c6bc104e"),
+    digest(b"690da83a51ef58677c3aee10260fcbcc"),
+    digest(b"b470f8491ce73de2193c05b575022458"),
+    digest(b"fdb7312e9cb7ae10ea5a9eff989b3485"),
+    digest(b"72620bc81caddeb38df9319cddcbd29d"),
+    digest(b"846fb6fb5fa1e2c9d3093c70d1b87b38"),
+    digest(b"35c625366c3797cadaf38fcb34a64f96"),
+    digest(b"11f20e64179a01ca2572c6054cbd1f05"),
+    digest(b"ff9aae55aa673097eb8c23a0dc145fe8"),
+    digest(b"f9e72896d5ec699728dec21d782399d2"),
+    digest(b"4e1ca4457018186fc6dda67b19f3f318"),
+    digest(b"8ba8969c970f9788d566bb034f44198f"),
+    digest(b"0d9811418ea66c88af8729d1041504f8"),
+    digest(b"1226dd445b5f52ddc2ad8769278c3184"),
+    digest(b"6086e1067597ff986789dcc0d2b73a0c"),
+    digest(b"7c35397190cf3944017a34f3343f0ebc"),
+    digest(b"9be8c531e73518b1a0aa8072c9e58edd"),
+    digest(b"4787aca4bc3c4a6b68190f5834df1249"),
+    digest(b"be2ed5267ea5afa03cf2a134aa07e3c9"),
+];
+
 /// The digest of the scene kernel in groups of 128 threads the ladder
 /// widens when its switch says `scenes`.
 const SCENE_KERNEL_128: [u8; 16] = digest(b"50cf28328b58053da89a8da01aa123c6");
@@ -376,11 +440,17 @@ impl Ladder<'_> {
 
     /// The rungs of the wave64 part of the ladder over `prepared`, its
     /// first emission `first` stuck: the first usable emission and its
-    /// rung.
+    /// rung. A program whose console wave is its unit of work is widened as
+    /// it was built first, unless the switch says `never`.
     fn climb(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
         let widest = self.options.host.widest_wave;
         let usable =
             |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
+        if self.whole_wave()
+            && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
+        {
+            return Some(found);
+        }
         let early = self.readied(without_early_outs(&prepared.program));
         let skips = self.readied(without_skips(&prepared.program, false).0);
         for (form, rung) in [(&early, Rung::EarlyOuts), (&skips, Rung::Skips)] {
@@ -499,6 +569,12 @@ impl Ladder<'_> {
             return (widened.outcome, widened_rung);
         }
         (result, rung)
+    }
+
+    /// Whether the program's console wave is its unit of work, which the
+    /// ladder widens first unless its switch says `never`.
+    fn whole_wave(&self) -> bool {
+        self.options.ladder.wide != WaveWide::Never && WHOLE_WAVE.contains(&self.digest)
     }
 
     /// Whether the program is a scene kernel, which the ladder widens when

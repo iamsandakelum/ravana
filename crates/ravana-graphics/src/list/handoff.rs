@@ -293,16 +293,7 @@ impl Run {
             early = after_waiting(early);
         }
         let round = self.round_for(host, early);
-        let mut declared: Vec<crate::memory::back::Declared> = self
-            .sides
-            .iter()
-            .flat_map(|side| side.host.declared().iter().cloned())
-            .collect();
-        if let Some(steps) = steps.as_mut() {
-            declared.extend(steps.take_declared());
-        }
-        let mut plan = crate::memory::back::before(host, declared);
-        crate::memory::back::hand_on(&mut plan, handed);
+        let (plan, readbacks) = self.plans(host, steps.as_mut(), handed);
         for side in &self.sides {
             crate::draw::clamped::budget(side.host.submitting());
         }
@@ -328,6 +319,7 @@ impl Run {
                 plan: Some(plan),
                 steps,
                 tokens: drained,
+                readbacks,
             };
             queue_stamped(host, &mut lists, &cuts, &mut landing);
             landing.publish(host, round);
@@ -347,6 +339,7 @@ impl Run {
             plan: Some(plan),
             steps,
             tokens: drained,
+            readbacks,
         };
         let running = Instant::now();
         queue_stamped(host, &mut lists, &cuts, &mut landing);
@@ -359,6 +352,34 @@ impl Run {
         }
         costs::add(Cost::Card, running.elapsed(), 0);
         landing.land(host);
+    }
+
+    /// What its lists' shaders, and the title copies `steps` did on the
+    /// card in front of them, are declared to write, planned on `host` for
+    /// the compare after the lists with the bytes `handed` on; and the list
+    /// copying behind them what they declared written in read-back objects.
+    fn plans(
+        &self,
+        host: &Host,
+        steps: Option<&mut super::card_steps::Done>,
+        handed: Vec<crate::memory::back::Handed>,
+    ) -> (crate::memory::back::Plan, Option<Behind>) {
+        let mut declared: Vec<crate::memory::back::Declared> = self
+            .sides
+            .iter()
+            .flat_map(|side| side.host.declared().iter().cloned())
+            .collect();
+        if let Some(steps) = steps {
+            declared.extend(steps.take_declared());
+        }
+        let mut plan = crate::memory::back::before(host, declared);
+        crate::memory::back::hand_on(&mut plan, handed);
+        let spans: Vec<crate::memory::readbacks::Span> = self
+            .sides
+            .iter()
+            .flat_map(|side| side.host.read_back().iter().cloned())
+            .collect();
+        (plan, crate::memory::readbacks::behind(host, &spans))
     }
 
     /// With the cap on lead-ins' staging set and passed by the bytes they
@@ -734,9 +755,11 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// lists and behind
 /// the compare when `RAVANA_CARD_STAMPS` asks for it, the card kept awake
 /// from then on: the lists from each place in `cuts` on, where a part of
-/// submissions prepared together begins, go in a call of their own. The
-/// upscalings frame generation noted from the lists are submitted with
-/// them.
+/// submissions prepared together begins, go in a call of their own, and
+/// the copies behind them of what they declared written in read-back
+/// objects in a call of its own after all of them, so the buffers those
+/// read have left the state of their writes. The upscalings frame
+/// generation noted from the lists are submitted with them.
 fn queue_stamped(
     host: &Host,
     lists: &mut Vec<Option<ID3D12CommandList>>,
@@ -779,6 +802,9 @@ fn queue_stamped(
     }
     if from < lists.len() {
         host.queue_lists(&lists[from..]);
+    }
+    if let Some((list, _)) = &landing.readbacks {
+        host.queue_lists(&[list.command_list()]);
     }
     for side in &landing.sides {
         if let Some(number) = side.host.upscale() {
@@ -828,8 +854,9 @@ struct LeadIns {
 
 /// What a submission does once the card has run its lists, spec 03 3.10's
 /// landing: its PC lists with the order they ran in, the lead-ins recorded
-/// ahead of them, the texture copies whose first upload those carry, and
-/// the plan of what shaders wrote to compare.
+/// ahead of them, the texture copies whose first upload those carry, the
+/// plan of what shaders wrote to compare and the copies of read-back
+/// objects behind it.
 struct Landing {
     /// The sides, given back once they have run.
     sides: Vec<Side>,
@@ -846,7 +873,15 @@ struct Landing {
     steps: Option<super::card_steps::Done>,
     /// What the streamed levels' drain sent in front of everything else.
     tokens: Option<crate::resource::tokens::Drained>,
+    /// The list copying what its lists declared written in read-back
+    /// objects behind them, and the copies to land once it has run.
+    readbacks: Option<Behind>,
 }
+
+/// A list copying what a submission's lists declared written in read-back
+/// objects behind them, and the copies to land once it has run,
+/// `crate::memory::readbacks`.
+type Behind = (HostList, Vec<crate::memory::readbacks::Landing>);
 
 impl super::flights::Lands for Landing {
     /// The plan of what its shaders wrote, taken out for the relay's batch.
@@ -924,6 +959,9 @@ impl Landing {
         if let Some(tokens) = self.tokens.as_mut() {
             tokens.sent_under(value);
         }
+        if let Some((list, _)) = self.readbacks.as_mut() {
+            list.sent_under(value);
+        }
         if let Some(plan) = self.plan.as_mut() {
             plan.sent_under(value);
         }
@@ -984,10 +1022,11 @@ impl Landing {
     /// Lands the submission on `host` once the card has run it: the first
     /// uploads noted finished, the lead-ins, the steps done on the card and
     /// the streamed levels' drain list recycled, what the drain sent noted
-    /// sent if no value was given, what shaders wrote brought back unless the relay took its
-    /// plan for its batch, each list's deferred writes done in the order
-    /// the lists ran, their upload memory given back and the lists to the
-    /// pool.
+    /// sent if no value was given, the copies of read-back objects written
+    /// into title memory and their list recycled, what shaders wrote
+    /// brought back unless the relay took its plan for its batch, each
+    /// list's deferred writes done in the order the lists ran, their upload
+    /// memory given back and the lists to the pool.
     fn land_parts(self, host: &Host) {
         let finished = host.finished();
         for copy in self.firsts {
@@ -1001,6 +1040,10 @@ impl Landing {
         }
         if let Some(tokens) = self.tokens {
             tokens.landed(host);
+        }
+        if let Some((list, landings)) = self.readbacks {
+            crate::memory::readbacks::land(landings);
+            list.recycle();
         }
         if let Some(plan) = self.plan {
             let bringing_back = Instant::now();

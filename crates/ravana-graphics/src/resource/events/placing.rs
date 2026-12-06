@@ -83,9 +83,10 @@ static QUEUE: Mutex<Vec<Arc<Late>>> = Mutex::new(Vec::new());
 
 /// Events since the meter last spoke, by kind as [`Kind`] orders them,
 /// then views of address 0, descriptions with no shape, textures with no
-/// footprints, uploads the drains let go in shadow with their bytes, and
-/// drain lists recorded with the textures they filled.
-static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// footprints, uploads the drains let go in shadow with their bytes, drain
+/// lists recorded with the textures they filled, and the game's releases
+/// with the entries they took out.
+static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Where [`COUNTS`] counts views of address 0.
 const NO_MEMORY: usize = 4;
@@ -101,6 +102,10 @@ const LET_GO_BYTES: usize = 8;
 const DRAINED: usize = 9;
 /// Where it counts the textures they filled.
 const COPIED: usize = 10;
+/// Where it counts the game's releases told.
+const RELEASES: usize = 11;
+/// Where it counts the entries they took out.
+const RELEASED: usize = 12;
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -230,6 +235,36 @@ pub fn written(handle: usize) {
             .unwrap_or_else(PoisonError::into_inner)
             .push(handle);
     }
+}
+
+/// The game gave back title memory `[start, start + len)`, told before the
+/// memory goes, as it may be handed out again at once: the entries starting
+/// in it leave the registry, and their queued uploads are dropped, a read
+/// in progress thrown away when it ends; the slots showing their textures
+/// keep them, holding them, until they are made again.
+pub fn released(start: u64, len: u64) {
+    if !on() {
+        return;
+    }
+    tell();
+    COUNTS[RELEASES].fetch_add(1, Ordering::Relaxed);
+    let end = start.saturating_add(len.max(1));
+    let gone = registry().let_go_range(start, end);
+    if gone == 0 {
+        return;
+    }
+    COUNTS[RELEASED].fetch_add(u64::try_from(gone).unwrap_or(u64::MAX), Ordering::Relaxed);
+    QUEUE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|late| {
+            let inside = (start..end).contains(&late.address());
+            if inside {
+                late.drop_before_release();
+                late.hosted().drained();
+            }
+            !inside
+        });
 }
 
 /// Takes the entry at `address` out of the registry, its host texture left
@@ -473,9 +508,10 @@ fn tell() {
 /// its milliseconds, megabytes read by drains, reads thrown away, reads
 /// that found pages not there, reads with no upload memory;
 /// uploads let go in shadow and their megabytes; drain lists recorded
-/// and the textures they filled; the entries now.
+/// and the textures they filled; the game's releases and the entries
+/// they took out; the entries now.
 fn speak(_frames: u64, _long: bool) {
-    let events: [u64; 11] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let events: [u64; 13] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     let read = reads::take_counts();
     if events.iter().chain(&read).all(|&count| count == 0) {
         return;
@@ -499,6 +535,8 @@ fn speak(_frames: u64, _long: bool) {
         let_go_mb = events[LET_GO_BYTES] >> 20,
         drains = events[DRAINED],
         filled = events[COPIED],
+        releases = events[RELEASES],
+        released = events[RELEASED],
         serving = serving(),
         entries = entries(),
         "texture registry events in the last second"

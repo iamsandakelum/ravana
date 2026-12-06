@@ -229,6 +229,9 @@ pub struct HostList {
     /// The ranges declared since the last title copy, by copy serial and
     /// offsets.
     declaring: HashSet<(u64, u64, u64)>,
+    /// The spans of read-back objects its commands' shaders write, copied
+    /// behind its submission, `memory::readbacks`.
+    read_back: Vec<memory::readbacks::Span>,
     /// The buffer objects it read while a write lock on them was open, once
     /// each, whose bytes go up ahead of its submission.
     open_uses: Vec<Arc<memory::uploaded::Object>>,
@@ -440,6 +443,7 @@ impl HostList {
             refreshing: HashMap::new(),
             declared: Vec::new(),
             declaring: HashSet::new(),
+            read_back: Vec::new(),
             open_uses: Vec::new(),
             opened_seen: 0,
             sent_under: 0,
@@ -825,7 +829,9 @@ impl HostList {
     /// runs, spec 03 3.13: what one copy is asked for between two title
     /// copies joins into one range, from the lowest address asked to the
     /// highest end. Nothing for the title's graphics heap fed on the card,
-    /// which the title's statements feed.
+    /// which the title's statements feed, nor for a copy only the card's
+    /// bytes fill; a range first asked over a buffer taken as the card's is
+    /// counted, as title memory there is not what the card wrote.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
             if let Some(object) = copy.object().filter(|object| object.lock_open()) {
@@ -841,6 +847,7 @@ impl HostList {
             *to = (*to).max(end);
             return;
         }
+        memory::taken::note_read(memory::taken::Reader::Refresh, address, length);
         self.refreshing.insert(copy.serial(), self.steps.len());
         self.steps.push(Step::Refresh {
             copy: Arc::clone(copy),
@@ -853,9 +860,14 @@ impl HostList {
     /// commands' shaders, spec 01 3.11 step 3: once each between two title
     /// copies, and taken by its own submission alone; nothing for a range
     /// outside the copy, nor for the title's graphics heap fed on the card,
-    /// where what shaders write stays.
+    /// where what shaders write stays; in a read-back object, kept for the
+    /// copy behind its submission.
     pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
+            if let Some(span) = memory::readbacks::declared(copy, address, length) {
+                self.read_back.push(span);
+                return;
+            }
             if let Some(object) = copy.object() {
                 object.leave(memory::uploaded::Leave::ShaderWrites);
             }
@@ -875,6 +887,11 @@ impl HostList {
     /// The ranges its commands' shaders write.
     pub fn declared(&self) -> &[memory::back::Declared] {
         &self.declared
+    }
+
+    /// The spans of read-back objects its commands' shaders write.
+    pub fn read_back(&self) -> &[memory::readbacks::Span] {
+        &self.read_back
     }
 
     /// The buffer objects it read while a write lock on them was open.
@@ -999,11 +1016,12 @@ impl HostList {
 
     /// The card address of the piece `length` bytes of title memory at
     /// `from` are filled into: the one filled already, or a new one with
-    /// its fill step.
+    /// its fill step, a fill from a buffer taken as the card's counted.
     fn fill_piece(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
         if let Some(gpu) = self.scratch.filled(from, length) {
             return Some(gpu);
         }
+        memory::taken::note_read(memory::taken::Reader::Fill, from, length);
         let piece = self.scratch.take(host, length)?;
         self.worked = true;
         self.steps.push(Step::Fill {
@@ -1281,6 +1299,7 @@ impl HostList {
             && self.slots.is_empty()
             && self.steps.is_empty()
             && self.declared.is_empty()
+            && self.read_back.is_empty()
             && self.uploads.is_empty()
             && self.kept.is_empty()
             && self.alive.is_empty()
@@ -1296,6 +1315,7 @@ impl HostList {
         self.refreshing.clear();
         self.declared.clear();
         self.declaring.clear();
+        self.read_back.clear();
         self.open_uses.clear();
         self.opened_seen = 0;
         self.uploads.clear();

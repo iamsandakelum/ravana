@@ -6,15 +6,25 @@
 use crate::identity;
 
 mod combined;
+mod game_settings;
 mod heap;
 mod levels;
+mod phases;
+mod releases;
 mod settings;
 mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
+pub use game_settings::{
+    Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
+};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
-pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
+pub use phases::RenderPhases;
+pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
+pub use settings::{
+    BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
+};
 pub use structures::StructureMemory;
 
 /// A function of the game's that Ravana's code takes the place of.
@@ -150,6 +160,10 @@ pub struct Hooks {
     pub structure_memory: StructureMemory,
     /// The mip streaming.
     pub mip_levels: MipLevels,
+    /// The making of the render phases.
+    pub render_phases: RenderPhases,
+    /// The streaming pager's statements that memory is given back.
+    pub pager_releases: PagerReleases,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -246,6 +260,8 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     settings: settings::SETTINGS_1_0_2_1,
     structure_memory: structures::STRUCTURE_MEMORY_1_0_2_1,
     mip_levels: levels::MIP_LEVELS_1_0_2_1,
+    render_phases: phases::RENDER_PHASES_1_0_2_1,
+    pager_releases: releases::PAGER_RELEASES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -315,6 +331,7 @@ mod tests {
             .functions()
             .into_iter()
             .chain([("write-back", pager.write_back)])
+            .chain(HOOKS_1_0_2_1.pager_releases.functions())
         {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));
@@ -430,6 +447,69 @@ mod tests {
             settings.verify(base, |address, _| address != apply),
             Some(settings.apply.offset)
         );
+    }
+
+    /// The settings manager's way to take a change while the game runs: its
+    /// set and every use of the offsets lie in the code, the current, the
+    /// pending and the restart block lie one after another, a whole block
+    /// each, before the flags, the set's slot is a vtable's, and the check
+    /// names the first part that differs.
+    #[test]
+    fn the_live_settings_path_lies_where_it_belongs() {
+        let settings = &HOOKS_1_0_2_1.settings;
+        let live = settings.live;
+        assert!(live.set.offset < CODE_END && live.set.moved.is_empty());
+        assert!(
+            live.uses
+                .iter()
+                .all(|&(at, bytes)| at < CODE_END && !bytes.is_empty())
+        );
+        assert_eq!(settings.current + super::BLOCK_SIZE, live.pending);
+        assert_eq!(live.pending + super::BLOCK_SIZE, live.restart);
+        assert!(live.restart + super::BLOCK_SIZE <= live.pending_flag);
+        assert!(live.pending_flag < live.restart_flag);
+        assert_eq!(live.slot % 8, 0);
+        let base = 0x1_4000_0000;
+        assert_eq!(live.verify(base, |_, _| true), None);
+        assert_eq!(live.verify(base, |_, _| false), Some(live.set.offset));
+        let last = live.uses[live.uses.len() - 1].0;
+        assert_eq!(
+            live.verify(base, |address, _| address != base + last),
+            Some(last)
+        );
+    }
+
+    /// The render phases' making lies in the code with a start a jump fits
+    /// in, nothing in it moved, and its check names it when its start
+    /// differs.
+    #[test]
+    fn the_render_phases_making_lies_in_the_code() {
+        let phases = &HOOKS_1_0_2_1.render_phases;
+        for (_, function) in phases.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let base = 0x1_4000_0000;
+        assert_eq!(phases.verify(base, |_, _| true), None);
+        assert_eq!(phases.verify(base, |_, _| false), Some(phases.make.offset));
+    }
+
+    /// The game's settings Ravana offers never touch a byte of the ray
+    /// tracing fields, which ray tracing's own modes set.
+    #[test]
+    fn the_offered_settings_leave_the_ray_tracing_fields_alone() {
+        let settings = &HOOKS_1_0_2_1.settings;
+        for offered in settings.offered {
+            let span = offered.at..offered.at + offered.storage.width();
+            for (at, width) in settings.fields.all() {
+                assert!(
+                    span.end <= at || at + width <= span.start,
+                    "{} meets the ray tracing field at {at:#x}",
+                    offered.key
+                );
+            }
+        }
     }
 
     /// The structure memory's two functions lie in the code with a start a

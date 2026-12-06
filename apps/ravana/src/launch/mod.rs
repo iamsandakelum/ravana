@@ -23,6 +23,7 @@ mod plan;
 mod render;
 mod saves;
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,6 +32,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use ravana_core::Config;
+use ravana_core::choices::{Handed, State};
 use ravana_core::panel::{Mark, Redraw, Surface, Tone};
 use ravana_core::settings::{self, Change};
 use ravana_sys::clock::Local;
@@ -54,6 +56,10 @@ const BACKUPS_SHOWN: usize = 5;
 /// asked to change it.
 const KEPT: &str = "Not in this build yet: the setting stays as ravana.toml holds it.";
 
+/// What the screen says of a setting that takes effect only with ray tracing
+/// off when asked to change it with ray tracing on.
+const RAYS_KEPT: &str = "Only with ray tracing off: the setting stays as ravana.toml holds it, and the game's rays light dark areas.";
+
 /// The work of fetching a download into Ravana's extras as the screen asks
 /// it: what was kept, in words, or why nothing was.
 type Fetch = fn(&Config, Extra) -> Result<String>;
@@ -61,8 +67,10 @@ type Fetch = fn(&Config, Extra) -> Result<String>;
 /// The page the screen shows; Tab goes round them in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
-    /// The settings.
+    /// Ravana's own settings.
     Settings,
+    /// The game's own settings.
+    Game,
     /// The game's saves and their backups.
     Saves,
     /// The logs of the game's last starts.
@@ -145,6 +153,14 @@ pub(crate) struct Screen {
     pub(crate) page: Page,
     /// The setting chosen on the settings page.
     pub(crate) row: usize,
+    /// The game's own settings, grouped as the game settings page lists
+    /// them.
+    pub(crate) offered: Vec<Handed>,
+    /// The values the settings file holds for the game's own settings, by
+    /// key, read as the screen opens and kept as they are changed.
+    pub(crate) game_values: BTreeMap<String, String>,
+    /// The game's own setting chosen on the game settings page.
+    pub(crate) game_row: usize,
     /// The action chosen on the saves page.
     pub(crate) action: usize,
     /// What is chosen on the log page.
@@ -198,39 +214,113 @@ impl Screen {
     }
 
     /// Writes `changes`, made already to the settings shown, to the file,
-    /// which is then the settings file read once it is on the disk; on
-    /// failure the settings go back to `before` and the news says why.
-    /// Without a file Ravana may write, they last for this start and the
-    /// news says so.
+    /// which is then the settings file read once it is on the disk, the
+    /// game's own settings it would hold checked first; on failure the
+    /// settings go back to `before` and the news says why. Without a file
+    /// Ravana may write, they last for this start and the news says so.
     fn write(&mut self, changes: &[Change], before: Config) {
         if changes.is_empty() {
             return;
         }
+        match self.save(changes) {
+            Written::Saved => {}
+            Written::Unwritable(read) => {
+                self.news = Some((
+                    Tone::Warning,
+                    format!(
+                        "Kept for this start only: Ravana does not write {read}, the settings file it read."
+                    ),
+                ));
+            }
+            Written::Refused(why) => {
+                self.config = before;
+                self.news = Some((Tone::Failed, format!("Not saved: {why}")));
+            }
+        }
+    }
+
+    /// Writes `changes` to the settings file, the game's own settings it
+    /// would hold checked first; the file is then the settings file read.
+    fn save(&mut self, changes: &[Change]) -> Written {
         let Some(file) = &self.file else {
-            let read = self
-                .config
-                .source
-                .as_deref()
-                .map_or_else(String::new, crate::words::shown_path);
-            self.news = Some((
-                Tone::Warning,
-                format!(
-                    "Kept for this start only: Ravana does not write {read}, the settings file it read."
-                ),
-            ));
-            return;
+            return Written::Unwritable(
+                self.config
+                    .source
+                    .as_deref()
+                    .map_or_else(String::new, crate::words::shown_path),
+            );
         };
-        match settings::save(file, changes, self.config.game_dir.as_deref()) {
+        let game_dir = self.config.game_dir.as_deref();
+        match settings::save_checked(file, changes, game_dir, |game| {
+            ravana_title::hooks::check_settings(game)
+        }) {
             Ok(()) => {
                 if file.is_file() {
                     self.config.source.get_or_insert_with(|| file.clone());
                 }
+                Written::Saved
             }
-            Err(error) => {
-                self.config = before;
-                self.news = Some((Tone::Failed, format!("Not saved: {error}")));
-            }
+            Err(error) => Written::Refused(error.to_string()),
         }
+    }
+
+    /// Leaves the game's own `setting` at `state` and writes it, its key
+    /// out of the file for the game's own value or the console's; the
+    /// game reads the file at its start, so a change the file cannot take
+    /// is not kept, and the news says why.
+    fn write_game(&mut self, setting: &Handed, state: State) {
+        match self.save(&[setting.writes(state)]) {
+            Written::Saved => match state {
+                State::Set(value) if Some(value) != setting.console => {
+                    self.game_values
+                        .insert(setting.key.to_owned(), value.to_owned());
+                }
+                State::Set(_) | State::Own => {
+                    self.game_values.remove(setting.key);
+                }
+            },
+            Written::Unwritable(read) => {
+                self.news = Some((
+                    Tone::Warning,
+                    format!(
+                        "Not kept: Ravana does not write {read}, the settings file it read, and the game takes its settings from it."
+                    ),
+                ));
+            }
+            Written::Refused(why) => self.news = Some((Tone::Failed, format!("Not saved: {why}"))),
+        }
+    }
+
+    /// Takes every game setting the file holds out of it, so the game
+    /// keeps all its own values; the news says what came of it.
+    fn reset_game(&mut self) {
+        let changes: Vec<Change> = self
+            .offered
+            .iter()
+            .filter(|setting| self.game_values.contains_key(setting.key))
+            .map(|setting| setting.writes(State::Own))
+            .collect();
+        if changes.is_empty() {
+            self.news = Some((
+                Tone::Plain,
+                String::from("The game already keeps all its own settings."),
+            ));
+            return;
+        }
+        self.news = Some(match self.save(&changes) {
+            Written::Saved => {
+                self.game_values.clear();
+                (
+                    Tone::Done,
+                    String::from("The game's own settings are all back to its own values."),
+                )
+            }
+            Written::Unwritable(read) => (
+                Tone::Warning,
+                format!("Not kept: Ravana does not write {read}, the settings file it read."),
+            ),
+            Written::Refused(why) => (Tone::Failed, format!("Not saved: {why}")),
+        });
     }
 
     /// Reads the game's saves and backups again.
@@ -243,6 +333,18 @@ impl Screen {
         self.logs = Logs::read(&self.config.logs_dir());
         self.opening = 0;
     }
+}
+
+/// What came of writing changes to the settings file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Written {
+    /// The file holds them.
+    Saved,
+    /// Ravana may not write the file it read, named here as views show it.
+    Unwritable(String),
+    /// The file would not read back, or the game's settings it would hold
+    /// do not stand, for this reason; nothing was written.
+    Refused(String),
 }
 
 /// What a key asks of the screen's loop.
@@ -348,6 +450,9 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         kept: crate::get::kept(config),
         page: Page::Settings,
         row: first_row(),
+        offered: model::game_settings(),
+        game_values: game_values(config),
+        game_row: 0,
         action: 0,
         opening: 0,
         armed: None,
@@ -356,6 +461,17 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         file: settings::file_for(config),
     };
     (screen, read)
+}
+
+/// The values the settings file `config` was read from holds for the
+/// game's own settings, by key; none without a file, or when it cannot be
+/// read.
+fn game_values(config: &Config) -> BTreeMap<String, String> {
+    config
+        .source
+        .as_deref()
+        .and_then(|file| ravana_core::config::game_settings(file).ok())
+        .unwrap_or_default()
 }
 
 /// The first setting a start honours.
@@ -478,6 +594,7 @@ fn answer(screen: &mut Screen, key: Key) -> Next {
     }
     match screen.page {
         Page::Settings => settings_key(screen, key),
+        Page::Game => game_key(screen, key),
         Page::Saves => saves_key(screen, key),
         Page::Log => log_key(screen, key),
     }
@@ -505,7 +622,7 @@ fn turn(screen: &mut Screen, page: Page) {
     screen.page = page;
     screen.armed = None;
     match page {
-        Page::Settings => {}
+        Page::Settings | Page::Game => {}
         Page::Saves => {
             screen.action = 0;
             screen.read_shelf();
@@ -525,7 +642,8 @@ fn settings_key(screen: &mut Screen, key: Key) -> Next {
         Key::Enter => return screen.fetches().map_or(Next::Play, Next::Fetch),
         Key::Escape | Key::Char('q' | 'Q') => return Next::Quit,
         Key::Left | Key::Right => change(screen, key == Key::Left),
-        Key::Char('s' | 'S') | Key::Tab => turn(screen, Page::Saves),
+        Key::Char('g' | 'G') | Key::Tab => turn(screen, Page::Game),
+        Key::Char('s' | 'S') => turn(screen, Page::Saves),
         Key::Char('l' | 'L') | Key::BackTab => turn(screen, Page::Log),
         Key::Char('r' | 'R') => {
             let before = screen.config.clone();
@@ -543,15 +661,50 @@ fn settings_key(screen: &mut Screen, key: Key) -> Next {
     Next::Stay
 }
 
+/// Does what `key` asks on the game settings page: the arrows choose a
+/// setting and change it, written as it is changed; Enter starts the game;
+/// R gives the game back all its own values.
+fn game_key(screen: &mut Screen, key: Key) -> Next {
+    let last = screen.offered.len().saturating_sub(1);
+    if let Some(row) = moved(screen.game_row, last, key) {
+        screen.game_row = row;
+        return Next::Stay;
+    }
+    match key {
+        Key::Enter => return Next::Play,
+        Key::Escape | Key::Char('g' | 'G' | 'q' | 'Q') | Key::BackTab => {
+            turn(screen, Page::Settings);
+        }
+        Key::Char('s' | 'S') | Key::Tab => turn(screen, Page::Saves),
+        Key::Char('l' | 'L') => turn(screen, Page::Log),
+        Key::Left | Key::Right => {
+            if let Some(setting) = screen.offered.get(screen.game_row).cloned() {
+                let set = screen.game_values.get(setting.key).cloned();
+                if let Some(state) = setting.step(set.as_deref(), key == Key::Left) {
+                    screen.write_game(&setting, state);
+                }
+            }
+        }
+        Key::Char('r' | 'R') => screen.reset_game(),
+        _ => {}
+    }
+    Next::Stay
+}
+
 /// Moves the setting chosen one value on, or back when `back`, and writes
-/// it; a setting this build cannot honour yet stays, and the news says
-/// so.
+/// it; a setting this build cannot honour yet stays, and so does one that
+/// takes effect only with ray tracing off while it is on, the news saying
+/// which.
 fn change(screen: &mut Screen, back: bool) {
     let Some(&row) = Row::ALL.get(screen.row) else {
         return;
     };
     if !row.honoured() {
         screen.news = Some((Tone::Warning, String::from(KEPT)));
+        return;
+    }
+    if model::why_not(row, &screen.config, screen.here()).is_some() {
+        screen.news = Some((Tone::Warning, String::from(RAYS_KEPT)));
         return;
     }
     let before = screen.config.clone();
@@ -574,9 +727,10 @@ fn saves_key(screen: &mut Screen, key: Key) -> Next {
         return Next::Stay;
     }
     match key {
-        Key::Escape | Key::Char('s' | 'S' | 'q' | 'Q') | Key::BackTab => {
+        Key::Escape | Key::Char('s' | 'S' | 'q' | 'Q') => {
             turn(screen, Page::Settings);
         }
+        Key::BackTab => turn(screen, Page::Game),
         Key::Char('l' | 'L') | Key::Tab => turn(screen, Page::Log),
         Key::Enter => match actions.get(screen.action) {
             Some(Action::BackUp) => back_up(screen),
@@ -717,11 +871,13 @@ fn launched(program: &str, path: &Path) -> Option<(Tone, String)> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
 
     use ravana_core::Config;
+    use ravana_core::choices::Setting;
     use ravana_core::display::DisplayMode;
-    use ravana_core::graphics::TextureDetail;
+    use ravana_core::graphics::{RayTracing, TextureDetail};
     use ravana_core::panel::Tone;
     use ravana_sys::keys::Key;
 
@@ -730,8 +886,8 @@ pub(crate) mod tests {
     use super::model::tests::{config, laptop};
     use super::saves::{Places, Shelf};
     use super::{
-        Build, Game, KEPT, Next, Opening, Page, Row, Screen, answer, fetched, first_row, moved,
-        wanted,
+        Build, Game, KEPT, Next, Opening, Page, RAYS_KEPT, Row, Screen, answer, fetched, first_row,
+        moved, wanted,
     };
     use crate::cli::{Cli, parse_from};
     use crate::get::Extra;
@@ -759,6 +915,9 @@ pub(crate) mod tests {
             kept: Vec::new(),
             page: Page::Settings,
             row: first_row(),
+            offered: super::model::game_settings(),
+            game_values: BTreeMap::new(),
+            game_row: 0,
             action: 0,
             opening: 0,
             armed: None,
@@ -873,7 +1032,7 @@ pub(crate) mod tests {
     fn answers_keys() {
         let home = tempfile::tempdir().unwrap();
         let mut screen = screen_in(home.path());
-        assert_eq!(Row::ALL[screen.row], Row::Upscaling);
+        assert_eq!(Row::ALL[screen.row], Row::Setting(Setting::Upscaling));
         assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
         assert_eq!(answer(&mut screen, Key::Escape), Next::Quit);
         assert_eq!(answer(&mut screen, Key::Char('q')), Next::Quit);
@@ -906,10 +1065,94 @@ pub(crate) mod tests {
         assert_eq!(moved(1, 3, Key::Left), None);
     }
 
-    /// Tab goes round the settings, the saves and the log page, and Shift
-    /// and Tab the other way; L opens the log page from the settings, and
-    /// L, Escape or Tab go back; S and L go between the saves and the log
-    /// page.
+    /// On the game settings page the arrows choose one of the game's own
+    /// settings and change it, each change written to `[game]` as it is
+    /// made: while any setting's Series X value is not known yet, from the
+    /// game's own value to the first value and back, which takes the key
+    /// out; a setting whose Series X value is
+    /// known stops at its ends, and its console value takes the key out
+    /// too; R gives the game back all its own values; and the values the
+    /// file holds are read as the screen opens.
+    #[test]
+    fn game_settings_write_as_they_change() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("ravana.toml");
+        let mut screen = screen_in(home.path());
+        answer(&mut screen, Key::Char('g'));
+        assert_eq!(screen.page, Page::Game);
+        let at = |screen: &Screen, key: &str| {
+            screen
+                .offered
+                .iter()
+                .position(|setting| setting.key == key)
+                .unwrap()
+        };
+        if let Some(unknown) = screen
+            .offered
+            .iter()
+            .position(|setting| setting.console.is_none())
+        {
+            screen.game_row = unknown;
+            let setting = screen.offered[unknown].clone();
+            answer(&mut screen, Key::Right);
+            assert_eq!(screen.news, None);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let first = format!("[game]\n{} = \"{}\"", setting.key, setting.values[0]);
+            assert!(text.contains(&first), "{text}");
+            assert_eq!(
+                screen.game_values.get(setting.key).map(String::as_str),
+                Some(setting.values[0])
+            );
+            answer(&mut screen, Key::Left);
+            assert!(
+                !std::fs::read_to_string(&file)
+                    .unwrap()
+                    .contains(setting.key)
+            );
+            assert!(screen.game_values.is_empty());
+            answer(&mut screen, Key::Left);
+            assert!(screen.game_values.is_empty());
+        }
+        screen.game_row = at(&screen, "tinted_shadows");
+        assert_eq!(screen.offered[screen.game_row].console, Some("on"));
+        answer(&mut screen, Key::Right);
+        assert!(screen.game_values.is_empty());
+        answer(&mut screen, Key::Left);
+        assert_eq!(
+            screen.game_values.get("tinted_shadows").map(String::as_str),
+            Some("off")
+        );
+        screen.config.source = Some(file.clone());
+        assert_eq!(super::game_values(&screen.config), screen.game_values);
+        answer(&mut screen, Key::Right);
+        assert!(screen.game_values.is_empty());
+        assert!(
+            !std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("tinted_shadows")
+        );
+        answer(&mut screen, Key::Left);
+        answer(&mut screen, Key::Char('r'));
+        assert_eq!(
+            screen.news.as_ref().map(|(tone, _)| *tone),
+            Some(Tone::Done)
+        );
+        assert!(screen.game_values.is_empty());
+        assert!(
+            !std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("tinted_shadows")
+        );
+        assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
+        answer(&mut screen, Key::Escape);
+        assert_eq!(screen.page, Page::Settings);
+    }
+
+    /// Tab goes round the settings, the game settings, the saves and the
+    /// log page, and Shift and Tab the other way; G opens the game settings
+    /// from the settings and goes back; L opens the log page from the
+    /// settings, and L, Escape or Tab go back; S and L go between the saves
+    /// and the log page.
     #[test]
     fn tab_goes_round_the_pages() {
         let home = tempfile::tempdir().unwrap();
@@ -917,12 +1160,16 @@ pub(crate) mod tests {
         for (key, page) in [
             (Key::Char('l'), Page::Log),
             (Key::Char('L'), Page::Settings),
+            (Key::Tab, Page::Game),
             (Key::Tab, Page::Saves),
             (Key::Tab, Page::Log),
             (Key::Tab, Page::Settings),
             (Key::BackTab, Page::Log),
             (Key::BackTab, Page::Saves),
+            (Key::BackTab, Page::Game),
             (Key::BackTab, Page::Settings),
+            (Key::Char('g'), Page::Game),
+            (Key::Char('G'), Page::Settings),
             (Key::Char('S'), Page::Saves),
             (Key::Char('l'), Page::Log),
             (Key::Char('s'), Page::Saves),
@@ -1007,7 +1254,7 @@ pub(crate) mod tests {
         std::fs::write(&file, "[graphics]\ntexture_detail = \"all\"\n").unwrap();
         screen.row = Row::ALL
             .iter()
-            .position(|row| *row == Row::FrameRate)
+            .position(|row| *row == Row::Setting(Setting::FrameRate))
             .unwrap();
         answer(&mut screen, Key::Right);
         assert_eq!(screen.news, None);
@@ -1015,7 +1262,7 @@ pub(crate) mod tests {
         assert!(text.contains("[game]\nframe_rate = 40"), "{text}");
         screen.row = Row::ALL
             .iter()
-            .position(|row| *row == Row::Textures)
+            .position(|row| *row == Row::Setting(Setting::Textures))
             .unwrap();
         let before = screen.config.clone();
         answer(&mut screen, Key::Right);
@@ -1050,6 +1297,30 @@ pub(crate) mod tests {
         let (tone, said) = screen.news.clone().unwrap();
         assert_eq!(tone, Tone::Warning);
         assert!(said.starts_with("Kept for this start only"), "{said}");
+    }
+
+    /// With ray tracing on the card's ray-tracing hardware the arrows leave
+    /// the dark areas as they are, writing nothing, and the news says they
+    /// take effect only with ray tracing off; with it off they change as
+    /// before.
+    #[test]
+    fn dark_areas_keep_their_value_with_ray_tracing() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        screen.config.graphics.ray_tracing = RayTracing::Hardware;
+        screen.row = Row::ALL
+            .iter()
+            .position(|row| *row == Row::Setting(Setting::DarkAreas))
+            .unwrap();
+        let before = screen.config.clone();
+        answer(&mut screen, Key::Right);
+        assert_eq!(screen.config, before);
+        assert_eq!(screen.news, Some((Tone::Warning, String::from(RAYS_KEPT))));
+        assert!(!home.path().join("ravana.toml").exists());
+        screen.config.graphics.ray_tracing = RayTracing::Off;
+        answer(&mut screen, Key::Right);
+        assert_eq!(screen.news, None);
+        assert_eq!(screen.config.graphics.dark_areas, Some(0.9));
     }
 
     /// A change whose file would not read back as Ravana's settings, as

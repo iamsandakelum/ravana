@@ -1,0 +1,512 @@
+//! Buffers of the game's write-combined heap the card writes, taken as the
+//! card's from their making to their release, behind
+//! `RAVANA_TAKEN_BUFFERS=1`: a buffer whose making allocates it all in
+//! that heap, bound for a write of the card's (unordered access, or exactly
+//! a copy's destination; a member of the ring of buffer objects is judged
+//! without its copy-destination bit), of processor kind 0 or 1, no
+//! texture, not marked as read back by the processor, and no ring's member
+//! unless one of the functions that make rings whose members the card
+//! writes is making it. It is decided where the device makes its resource
+//! inside the making, so whatever the making sets up there finds it taken.
+//! Its copy is made in the card's memory at its first use and is the
+//! buffer: nothing asks the write log about it, brings it up, compares it
+//! or brings it back, and what shaders write stays there, as the console's
+//! card keeps it. The processor's bytes go up whole only from its initial
+//! data and at each close of a write lock seen open on it, on the copy
+//! queue ahead of the next submission, the first queued before the copy
+//! can be found. The processor reading its title memory reads bytes the
+//! card never wrote back: a read lock on one, and each of Ravana's own
+//! reads of title memory there, are counted by reader, expected none. A
+//! making over a take whose release was not heard gives the old one back,
+//! counted as stale. Its release gives the range back, as does a making
+//! that took it and then failed, counted as failed; lists holding its copy
+//! keep it.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use ravana_core::switches::{Flag, Rule};
+
+use super::copy::Copy;
+use super::factory::{self, Kind};
+use super::finals::Lock;
+use super::uploaded::Creating;
+use crate::host::Host;
+
+/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, only
+/// with 1.
+static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread takes buffers whatever the switch
+    /// says, kept to its own thread so other tests' buffers stay theirs.
+    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The XMem flags and protection of the game's write-combined heap.
+const WRITE_COMBINED_HEAP: (u64, u32) = (0x283, 0x2404);
+
+/// The step a copy's bytes are made on.
+const COPY_STEP: u64 = 64 << 10;
+
+/// Why a buffer the game made is not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Out {
+    /// Its making was handed its memory.
+    Borrowed = 0,
+    /// It is bound for no write of the card's.
+    NotCardWritten = 1,
+    /// Its processor kind is a coherent heap's.
+    ProcessorKind = 2,
+    /// It is a texture.
+    Texture = 3,
+    /// It is marked as read back by the processor.
+    ReadBack = 4,
+    /// Its memory lies outside the write-combined heap, or partly.
+    Elsewhere = 5,
+    /// It is a ring's member no maker of card-written rings makes.
+    Ring = 6,
+}
+
+/// How many [`Out`] there are.
+const OUTS: usize = 7;
+
+/// Who read title memory of a taken buffer on the processor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// A fill of a list's scratch.
+    Fill = 0,
+    /// A title copy done on the processor.
+    TitleCopy = 1,
+    /// A refresh of a copy that is no take's, a window or an exact copy of
+    /// a view.
+    Refresh = 2,
+}
+
+/// How many [`Reader`] there are.
+const READERS: usize = 3;
+
+/// A buffer taken as the card's.
+#[derive(Debug)]
+pub struct Taken {
+    /// Its first byte.
+    start: usize,
+    /// Its bytes.
+    length: usize,
+    /// Whether the processor's bytes are to go up when its copy is made:
+    /// initial data, or a write lock closed before the copy.
+    pending: AtomicBool,
+    /// The write locks open on it now.
+    open: AtomicU32,
+    /// Its copy, once made.
+    copy: Mutex<Option<Arc<Copy>>>,
+}
+
+/// The takes by start; they never overlap.
+static TAKEN: RwLock<BTreeMap<usize, Arc<Taken>>> = RwLock::new(BTreeMap::new());
+
+/// Whether any buffer was taken, asked first on the busy paths.
+static ANY: AtomicBool = AtomicBool::new(false);
+
+/// What [`COUNTS`] counts, in order.
+#[derive(Debug, Clone, Copy)]
+enum Counted {
+    /// Buffers taken.
+    Taken = 0,
+    /// Their bytes.
+    TakenBytes = 1,
+    /// Of them, ring members.
+    RingMembers = 2,
+    /// Takes given back at a making over them.
+    Stale = 3,
+    /// Takes released.
+    Released = 4,
+    /// Uploads at a copy's making.
+    FirstUploads = 5,
+    /// Uploads at a close.
+    CloseUploads = 6,
+    /// The uploads' bytes.
+    UploadBytes = 7,
+    /// Closes before the copy was made.
+    ClosesBeforeUse = 8,
+    /// Closes of a write lock not seen open.
+    ClosesUnseen = 9,
+    /// Read locks on taken buffers.
+    ReadLocks = 10,
+    /// Copies or uploads that could not be had.
+    NoMemory = 11,
+    /// Takes given back by a making that failed.
+    Failed = 12,
+    /// Buffers not taken, by [`Out`], from here, then reads of taken
+    /// title memory, by [`Reader`].
+    Out = 13,
+}
+
+/// Where [`COUNTS`] counts buffers not taken.
+const OUT: usize = Counted::Out as usize;
+
+/// Where [`COUNTS`] counts reads of taken title memory.
+const READ: usize = OUT + OUTS;
+
+/// How many kinds [`COUNTS`] counts.
+const COUNTED: usize = READ + READERS;
+
+/// What was counted since the meter last spoke.
+static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
+
+/// Whether the line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Counts `amount` at `at` of [`COUNTS`].
+fn count(at: usize, amount: u64) {
+    COUNTS[at].fetch_add(amount, Ordering::Relaxed);
+}
+
+/// Counts `amount` of `what`.
+fn tally(what: Counted, amount: u64) {
+    count(what as usize, amount);
+}
+
+/// The takes, read.
+fn taken() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Taken>>> {
+    TAKEN.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The takes, to change.
+fn taken_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Taken>>> {
+    TAKEN.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, or a
+/// test that turned them on.
+pub fn wanted() -> bool {
+    #[cfg(test)]
+    if TESTED.get() {
+        return true;
+    }
+    TAKEN_BUFFERS.on()
+}
+
+/// The takes sharing a byte with `[at, end)`.
+fn meeting(
+    map: &BTreeMap<usize, Arc<Taken>>,
+    (at, end): (usize, usize),
+) -> impl Iterator<Item = &Arc<Taken>> {
+    map.range(..end)
+        .rev()
+        .take_while(move |(_, take)| take.start + take.length > at)
+        .map(|(_, take)| take)
+}
+
+/// The rule for a making as `asked` says, `holder` the flags and
+/// protection of the reservation holding all of its memory: none when it
+/// is taken, else why not.
+///
+/// # Errors
+///
+/// Why it is not taken.
+pub fn decide(asked: Creating, holder: Option<(u64, u32)>) -> Result<(), Out> {
+    let bind = asked.class_bind();
+    if !asked.allocates {
+        return Err(Out::Borrowed);
+    }
+    if bind & 0x80 == 0 && bind != 0x104 && bind != 0x108 {
+        return Err(Out::NotCardWritten);
+    }
+    if asked.flags & 3 > 1 {
+        return Err(Out::ProcessorKind);
+    }
+    if asked.texture() {
+        return Err(Out::Texture);
+    }
+    if (asked.flags >> 3) & 2 != 0 {
+        return Err(Out::ReadBack);
+    }
+    if holder != Some(WRITE_COMBINED_HEAP) {
+        return Err(Out::Elsewhere);
+    }
+    if asked.ring && !asked.taken_ring {
+        return Err(Out::Ring);
+    }
+    Ok(())
+}
+
+/// The device makes a buffer resource over `[start, start + length)` as
+/// the first inside a making that asked `asked`: whether it is taken, in
+/// place of every take sharing a byte with it, whose release was not heard
+/// and whose copies lists keep.
+pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
+    if !wanted() || length == 0 {
+        return false;
+    }
+    let holder = ravana_watch::reservations::holding(start, length);
+    if let Err(why) = decide(asked, holder) {
+        count(OUT + why as usize, 1);
+        return false;
+    }
+    let take = Arc::new(Taken {
+        start,
+        length,
+        pending: AtomicBool::new(asked.initial_data),
+        open: AtomicU32::new(0),
+        copy: Mutex::new(None),
+    });
+    let stale = {
+        let mut map = taken_mut();
+        let over: Vec<usize> = meeting(&map, (start, start + length))
+            .map(|known| known.start)
+            .collect();
+        for gone in &over {
+            map.remove(gone);
+        }
+        map.insert(start, take);
+        over.len()
+    };
+    ANY.store(true, Ordering::Release);
+    tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
+    tally(Counted::Taken, 1);
+    tally(Counted::TakenBytes, u64::try_from(length).unwrap_or(0));
+    if asked.ring {
+        tally(Counted::RingMembers, 1);
+    }
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    true
+}
+
+/// Takes the take at `memory` out, its copy let go, which lists keep;
+/// whether one was there.
+fn take_out(memory: usize) -> bool {
+    memory != 0 && ANY.load(Ordering::Acquire) && taken_mut().remove(&memory).is_some()
+}
+
+/// The game gives back the memory at `memory`: the take there, if any,
+/// gives its range back.
+pub fn released(memory: usize) {
+    if take_out(memory) {
+        tally(Counted::Released, 1);
+    }
+}
+
+/// A making that took the buffer at `memory` failed: the take gives its
+/// range back, as the game never had the buffer.
+pub fn failed(memory: usize) {
+    if take_out(memory) {
+        tally(Counted::Failed, 1);
+    }
+}
+
+/// The take holding all of `[at, at + length)` in `map`.
+fn holding_in(map: &BTreeMap<usize, Arc<Taken>>, at: usize, length: usize) -> Option<Arc<Taken>> {
+    map.range(..=at)
+        .next_back()
+        .map(|(_, take)| take)
+        .filter(|take| at + length.max(1) <= take.start + take.length)
+        .cloned()
+}
+
+/// The take `lock` is on: the one at its buffer's memory, else the one
+/// holding its pointer.
+fn lock_take(lock: &Lock) -> Option<Arc<Taken>> {
+    if !ANY.load(Ordering::Acquire) || lock.pointer == 0 || lock.size == 0 {
+        return None;
+    }
+    let map = taken();
+    lock.buffer
+        .and_then(|buffer| map.get(&buffer.memory).cloned())
+        .or_else(|| holding_in(&map, lock.pointer, 1))
+}
+
+/// The game opened `lock`: on a take, a read lock is counted, as the
+/// processor reads bytes the card never wrote back, and any other is noted
+/// open. Whether the lock was on a take, so nothing else is made of it.
+pub fn locked(lock: &Lock) -> bool {
+    let Some(take) = lock_take(lock) else {
+        return false;
+    };
+    if lock.mode == 1 {
+        tally(Counted::ReadLocks, 1);
+    } else {
+        take.open.fetch_add(1, Ordering::AcqRel);
+    }
+    true
+}
+
+/// The game is about to close `lock`: on a take, a write lock's close seen
+/// open takes the whole buffer from title memory now for its copy, or
+/// marks it to go up when its copy is made. Whether the lock was on a
+/// take.
+pub fn unlocking(lock: &Lock) -> bool {
+    let Some(take) = lock_take(lock) else {
+        return false;
+    };
+    if lock.mode == 1 {
+        return true;
+    }
+    let seen = take
+        .open
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |open| {
+            open.checked_sub(1)
+        })
+        .is_ok();
+    if !seen {
+        tally(Counted::ClosesUnseen, 1);
+        return true;
+    }
+    let held = take.copy.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(copy) = held.as_ref() {
+        if super::uploaded::queue_range(take.start, take.length, copy) {
+            tally(Counted::CloseUploads, 1);
+            tally(
+                Counted::UploadBytes,
+                u64::try_from(take.length).unwrap_or(0),
+            );
+        } else {
+            tally(Counted::NoMemory, 1);
+        }
+    } else {
+        take.pending.store(true, Ordering::Release);
+        tally(Counted::ClosesBeforeUse, 1);
+    }
+    true
+}
+
+/// Whether a take holds any byte of `[at, at + length)`.
+pub fn meets(at: u64, length: u64) -> bool {
+    if !ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    let (Ok(at), Ok(length)) = (usize::try_from(at), usize::try_from(length)) else {
+        return false;
+    };
+    meeting(&taken(), (at, at.saturating_add(length.max(1))))
+        .next()
+        .is_some()
+}
+
+/// Counts a read of `reader`'s of title memory `[at, at + length)` when a
+/// take holds any of it.
+pub fn note_read(reader: Reader, at: u64, length: u64) {
+    if meets(at, length) {
+        count(READ + reader as usize, 1);
+    }
+}
+
+/// The copy of the take holding all of `[at, at + length)`, when made.
+pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
+    if !ANY.load(Ordering::Acquire) {
+        return None;
+    }
+    let (at, length) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
+    let take = holding_in(&taken(), at, length)?;
+    take.copy
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// The copy of the take holding all of `[at, at + length)`, made on
+/// `host` when it has none: the processor's bytes, when they are to go up,
+/// are queued for the next submission before the copy can be found. None
+/// where no take holds the range or the card gives no buffer or no upload
+/// memory, which is counted.
+pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
+    if !ANY.load(Ordering::Acquire) {
+        return None;
+    }
+    let (start, bytes) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
+    let take = holding_in(&taken(), start, bytes)?;
+    let mut held = take.copy.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(copy) = held.as_ref() {
+        return Some(Arc::clone(copy));
+    }
+    let size = u64::try_from(take.length).ok()?.next_multiple_of(COPY_STEP);
+    let Some(buffer) = factory::make(host, Kind::Unordered, size) else {
+        tally(Counted::NoMemory, 1);
+        return None;
+    };
+    crate::removal::name(&buffer.resource, || {
+        format!(
+            "the card's own buffer at {:#x}, {} bytes, taken",
+            take.start, take.length
+        )
+    });
+    let base = u64::try_from(take.start).ok()?;
+    let length = u64::try_from(take.length).ok()?;
+    let copy = Arc::new_cyclic(|myself| Copy::fed(base, length, buffer, myself.clone()));
+    if take.pending.swap(false, Ordering::AcqRel) {
+        if !super::uploaded::queue_range(take.start, take.length, &copy) {
+            take.pending.store(true, Ordering::Release);
+            tally(Counted::NoMemory, 1);
+            return None;
+        }
+        tally(Counted::FirstUploads, 1);
+        tally(Counted::UploadBytes, length);
+    }
+    *held = Some(Arc::clone(&copy));
+    drop(held);
+    Some(copy)
+}
+
+/// Tells the card-written buffers of the last second when there are any:
+/// those taken with their kibibytes, the copies made and their kibibytes,
+/// and what was counted, by [`Counted`].
+fn speak(_frames: u64, _long: bool) {
+    let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let (mut alive, mut bytes, mut copies, mut copy_bytes) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for take in taken().values() {
+        let length = u64::try_from(take.length).unwrap_or(0);
+        alive += 1;
+        bytes += length;
+        if take
+            .copy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            copies += 1;
+            copy_bytes += length.next_multiple_of(COPY_STEP);
+        }
+    }
+    if alive == 0 && counts.iter().all(|&amount| amount == 0) {
+        return;
+    }
+    let at = |what: Counted| counts[what as usize];
+    tracing::info!(
+        target: "d3d12",
+        alive,
+        kib = bytes >> 10,
+        copies,
+        copy_kib = copy_bytes >> 10,
+        taken = at(Counted::Taken),
+        taken_kib = at(Counted::TakenBytes) >> 10,
+        ring_members = at(Counted::RingMembers),
+        stale = at(Counted::Stale),
+        released = at(Counted::Released),
+        failed = at(Counted::Failed),
+        first_uploads = at(Counted::FirstUploads),
+        close_uploads = at(Counted::CloseUploads),
+        upload_kib = at(Counted::UploadBytes) >> 10,
+        closes_before_use = at(Counted::ClosesBeforeUse),
+        closes_unseen = at(Counted::ClosesUnseen),
+        read_locks = at(Counted::ReadLocks),
+        no_memory = at(Counted::NoMemory),
+        out_borrowed = counts[OUT],
+        out_not_card_written = counts[OUT + 1],
+        out_processor_kind = counts[OUT + 2],
+        out_texture = counts[OUT + 3],
+        out_read_back = counts[OUT + 4],
+        out_elsewhere = counts[OUT + 5],
+        out_ring = counts[OUT + 6],
+        read_by_fills = counts[READ],
+        read_by_title_copies = counts[READ + 1],
+        read_by_refreshes = counts[READ + 2],
+        "card-written buffers taken in the last second"
+    );
+}
+
+#[cfg(test)]
+mod tests;

@@ -4,6 +4,7 @@
 //! nothing is written; the file is then replaced whole, the new text on the
 //! disk before it takes the old one's place.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -203,10 +204,10 @@ fn value_of(text: &str) -> Result<toml::Value, String> {
         .ok_or_else(|| String::from("no value"))
 }
 
-/// Whether `text` reads as Ravana's settings with every one of `changes`
-/// in it; why not, when it does not.
-fn check(text: &str, changes: &[Change]) -> Result<(), String> {
-    toml::from_str::<FileConfig>(text).map_err(|error| error.message().to_owned())?;
+/// The settings `text` reads as, when they are Ravana's with every one of
+/// `changes` in them; why not, when they are not.
+fn check(text: &str, changes: &[Change]) -> Result<FileConfig, String> {
+    let parsed = toml::from_str::<FileConfig>(text).map_err(|error| error.message().to_owned())?;
     let table: toml::Table = text
         .parse()
         .map_err(|error: toml::de::Error| error.message().to_owned())?;
@@ -222,7 +223,7 @@ fn check(text: &str, changes: &[Change]) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(parsed)
 }
 
 /// Writes `bytes` to a new file at `path` and waits until they are on the
@@ -246,6 +247,23 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// changes in it, and [`CoreError::Io`] when the file cannot be read or
 /// written.
 pub fn save(path: &Path, changes: &[Change], game_dir: Option<&Path>) -> CoreResult<()> {
+    save_checked(path, changes, game_dir, |_| Ok(()))
+}
+
+/// [`save`], the game's own settings `[game]` would hold after the changes
+/// first given to `check`, which says why they cannot stand, as when a key
+/// names none of the game's settings or a value is not its setting's;
+/// nothing is written then.
+///
+/// # Errors
+///
+/// As [`save`], and [`CoreError::Settings`] with what `check` says.
+pub fn save_checked(
+    path: &Path,
+    changes: &[Change],
+    game_dir: Option<&Path>,
+    game_check: impl Fn(&BTreeMap<String, String>) -> Result<(), String>,
+) -> CoreResult<()> {
     guard::ensure_writable(path, game_dir)?;
     let before = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -261,10 +279,12 @@ pub fn save(path: &Path, changes: &[Change], game_dir: Option<&Path>) -> CoreRes
     let after = changes
         .iter()
         .fold(before.clone(), |text, change| apply(&text, change));
-    check(&after, changes).map_err(|reason| CoreError::Settings {
+    let refused = |reason| CoreError::Settings {
         path: path.to_path_buf(),
         reason,
-    })?;
+    };
+    let parsed = check(&after, changes).map_err(refused)?;
+    game_check(&crate::config::game_settings_of(&parsed)).map_err(refused)?;
     if after == before {
         return Ok(());
     }
@@ -293,7 +313,7 @@ pub fn save(path: &Path, changes: &[Change], game_dir: Option<&Path>) -> CoreRes
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Change, apply, check, comment_of, file_for, quoted, save};
+    use super::{Change, apply, check, comment_of, file_for, quoted, save, save_checked};
     use crate::config::Config;
 
     /// A file a person wrote, with comments and a table Ravana does not
@@ -353,8 +373,47 @@ mod tests {
         let good = apply(WRITTEN, &change);
         assert!(check(&good, std::slice::from_ref(&change)).is_ok());
         assert!(check(WRITTEN, &[change]).is_err());
-        let unknown = Change::set("game", "colour", "\"red\"");
+        let unknown = Change::set("play", "colour", "\"red\"");
         assert!(check(&apply(WRITTEN, &unknown), &[unknown]).is_err());
+    }
+
+    /// The game's own settings `[game]` would hold after the changes go to
+    /// the check first: one it refuses leaves the file as it was, with its
+    /// reason in the error; one it takes is written.
+    #[test]
+    fn checks_the_game_settings_before_writing() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ravana.toml");
+        std::fs::write(&file, WRITTEN).unwrap();
+        let only_water = |settings: &std::collections::BTreeMap<String, String>| {
+            settings
+                .keys()
+                .find(|key| key.as_str() != "water")
+                .map_or(Ok(()), |key| {
+                    Err(format!("`{key}` is none of the game's settings"))
+                })
+        };
+        let refused = save_checked(
+            &file,
+            &[Change::set("game", "colour", "\"red\"")],
+            None,
+            only_water,
+        );
+        let said = refused.unwrap_err().to_string();
+        assert!(
+            said.contains("`colour` is none of the game's settings"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), WRITTEN);
+        save_checked(
+            &file,
+            &[Change::set("game", "water", "\"high\"")],
+            None,
+            only_water,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("water = \"high\""));
     }
 
     /// Changes are written to a file made where none was, read back as
