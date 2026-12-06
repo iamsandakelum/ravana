@@ -1,5 +1,5 @@
 //! The opening's movie cards given the time their movies take, with
-//! `RAVANA_TITLE_PACE=1`: a silent card's movie moves one frame a game
+//! `RAVANA_TITLE_PACE` (on unless 0): a silent card's movie moves one frame a game
 //! frame, but the timeline clip that shows it ends by the wall clock, so
 //! below 30 frames a second the clip closed before the movie reached the
 //! game's name. Code put in front of the movie thread's slot update notes
@@ -23,8 +23,8 @@ use ravana_title::hooks::{
     SLOT_PLAYER, SLOT_TYPE,
 };
 
-/// `RAVANA_TITLE_PACE`, only with 1: timelines wait for the movie cards.
-static TITLE_PACE: Flag = Flag::new("RAVANA_TITLE_PACE", Rule::OnlyIfOne);
+/// `RAVANA_TITLE_PACE`, on unless 0: timelines wait for the movie cards.
+static TITLE_PACE: Flag = Flag::new("RAVANA_TITLE_PACE", Rule::OnUnlessZero);
 
 /// The step a paced timeline moves, a thirtieth of a second.
 const STEP: f32 = 1.0 / 30.0;
