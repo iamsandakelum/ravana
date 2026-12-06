@@ -13,7 +13,8 @@
 //! `shipped:` or `pack:`, it is of that book instead, in its folder under
 //! the book's own. `ship` writes the book of the compute pipelines the game
 //! ships, [`super::shipped`], of the archive in `RAVANA_GAME_DIR` and of
-//! this process's image. `library` makes, on every core and through the
+//! this process's image and the game's libraries beside it. `library`
+//! makes, on every core and through the
 //! pipeline library, every pipeline the list [`KEEP_LIST`] in the
 //! pipelines folder names, so the library keeps each, and saves it once
 //! at the end: the warm's builds before it leave each in the driver's own
@@ -270,7 +271,8 @@ fn tell_hosts(
 
 /// Writes the book of the compute pipelines the game in `RAVANA_GAME_DIR`
 /// ships, of its shader archive and of this process's image, the game's
-/// own prepared, and tells how many it holds; the process's exit code.
+/// own prepared, with its libraries beside it, and tells how many it
+/// holds; the process's exit code.
 fn ship() -> u32 {
     let game = std::env::var_os("RAVANA_GAME_DIR").map(PathBuf::from);
     let image = std::env::current_exe().ok();
@@ -280,7 +282,7 @@ fn ship() -> u32 {
     let written = shipped::write(
         &folder.join(shipped::FOLDER),
         &game.join(shipped::ARCHIVE),
-        &image,
+        &shipped::images_of(&image),
     );
     match written {
         Ok(count)

@@ -81,7 +81,7 @@ pub(super) const SOURCES: [Source; 2] = [COMPUTE, PACK];
 const MARK: &str = "source.txt";
 
 /// The form of the books; a new one writes them again.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// The longest the image may take to write a book.
 const WRITING: Duration = Duration::from_secs(600);
