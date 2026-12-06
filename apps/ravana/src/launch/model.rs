@@ -100,6 +100,7 @@ impl Here<'_> {
             refresh: self.pc.refresh,
             card_memory: self.pc.card_memory,
             known: self.known,
+            structures: false,
             dlss: self.kept.contains(&Extra::Dlss),
         }
     }
@@ -123,6 +124,25 @@ pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
                 brief: note,
             }
         }
+    }
+}
+
+/// Whether a start honours `row` with `config` where `here` says: a
+/// setting as [`choices::honoured`] says, with the settings it depends on;
+/// a download's row fetches.
+pub(crate) fn honoured(row: Row, config: &Config, here: Here<'_>) -> bool {
+    match row {
+        Row::Setting(setting) => choices::honoured(setting, config, here.context()),
+        Row::Get(_) => true,
+    }
+}
+
+/// Why a start does not honour `row` with `config` where `here` says, as
+/// [`choices::why_not`] words it; none when it does.
+pub(crate) fn why_not(row: Row, config: &Config, here: Here<'_>) -> Option<&'static str> {
+    match row {
+        Row::Setting(setting) => choices::why_not(setting, config, here.context()),
+        Row::Get(_) => None,
     }
 }
 

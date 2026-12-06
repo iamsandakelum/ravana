@@ -327,8 +327,12 @@ fn card_memory(screen: &Screen) -> String {
 }
 
 /// The dark areas' step: the share of the bounced light shaded places get,
-/// or the game's own light alone.
+/// or the game's own light alone; the game's rays lighting them where ray
+/// tracing makes the fill light step aside.
 fn dark_areas(screen: &Screen) -> String {
+    if !choices::applies(Setting::DarkAreas, &screen.config, screen.here().context()) {
+        return String::from("the game's rays light shaded places");
+    }
     match screen.config.graphics.dark_areas {
         None => format!("shaded places get {DARK_AREAS_UNSET:.1} of the bounced light"),
         Some(share) if share <= 0.0 => String::from("shaded places get the game's own light alone"),

@@ -1,4 +1,5 @@
-//! Asset policy: only small text files are allowed in the repository.
+//! Asset policy: only small text files are allowed in the repository, and
+//! none names a person's own folders or a machine's scratch files.
 
 use std::path::Path;
 
@@ -57,6 +58,27 @@ const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"RPF", "game archive"),
     (b"SGD5", "game shader database"),
 ];
+
+/// The names a Windows user's folder may carry in the repository,
+/// lowercase: the placeholders that stand for whoever runs Ravana.
+const USER_PLACEHOLDERS: &[&str] = &["you", "someone"];
+
+/// The folders, lowercase and in order, that lead into a user profile's
+/// temporary files.
+const PROFILE_TEMP: &[&str] = &["appdata", "local", "temp"];
+
+/// The folder of a session's scratch files.
+const SCRATCH: &str = "scratchpad";
+
+/// What ends a user folder's name once every separator reads `/`: the
+/// quotes, brackets and punctuation code and prose put after a path.
+const NAME_ENDS: &[char] = &[
+    '/', '"', '\'', '`', ')', ']', '}', '>', ',', ';', '|', '*', '?', ':',
+];
+
+/// What opens a variable, or a placeholder in angle brackets, where a user
+/// folder's name would be.
+const NAME_STAND_INS: &[char] = &['%', '$', '{', '<'];
 
 /// Checks the working tree, or only the staged files with `staged`.
 ///
@@ -129,7 +151,10 @@ fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     match std::str::from_utf8(content) {
         Ok(text) if text.contains('\0') => problems.push(String::from("contains NUL bytes")),
-        Ok(text) => problems.extend(encoded_runs(text)),
+        Ok(text) => {
+            problems.extend(encoded_runs(text));
+            problems.extend(personal_paths(text));
+        }
         Err(_) => problems.push(String::from("is not UTF-8 text")),
     }
     problems
@@ -175,9 +200,113 @@ fn longest_run(text: &str, accept: impl Fn(u8) -> bool) -> usize {
         .0
 }
 
+/// Problems for paths that tie a file to one person or one machine: a
+/// Windows user's folder named other than the placeholders, a path into a
+/// user profile's temporary files, or one through a scratch folder; each
+/// with its line, never what it found there.
+fn personal_paths(text: &str) -> Vec<String> {
+    let path = path_form(text);
+    let temp = PROFILE_TEMP.join("/");
+    let mut found: Vec<(usize, &str)> = user_folders(&path)
+        .filter(|&(_, name)| !placeholder(name))
+        .map(|(at, _)| {
+            (
+                at,
+                "names a Windows user's folder; write you or Someone there",
+            )
+        })
+        .chain(
+            whole(&path, &temp)
+                .map(|(at, _, _)| (at, "points into a user profile's temporary files")),
+        )
+        .chain(
+            whole(&path, SCRATCH)
+                .filter(|&(_, before, after)| before == Some('/') || after == Some('/'))
+                .map(|(at, _, _)| (at, "points into a scratch folder")),
+        )
+        .collect();
+    found.sort_unstable();
+    found
+        .into_iter()
+        .map(|(at, what)| format!("line {} {what}", path[..at].matches('\n').count() + 1))
+        .collect()
+}
+
+/// `text` in lower case with every run of slashes and backslashes one `/`,
+/// so a path reads alike however it is written or escaped; its lines stay
+/// as they were.
+fn path_form(text: &str) -> String {
+    let mut form = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '/' | '\\') {
+            if !form.ends_with('/') {
+                form.push('/');
+            }
+        } else {
+            form.extend(character.to_lowercase());
+        }
+    }
+    form
+}
+
+/// Every place in `path`, in [`path_form`], where `word` stands whole, no
+/// letter or digit touching it, with the characters on either side.
+fn whole<'a>(
+    path: &'a str,
+    word: &'a str,
+) -> impl Iterator<Item = (usize, Option<char>, Option<char>)> + 'a {
+    path.match_indices(word).filter_map(move |(at, _)| {
+        let before = path[..at].chars().next_back();
+        let after = path[at + word.len()..].chars().next();
+        let touching = |side: Option<char>| side.is_some_and(char::is_alphanumeric);
+        (!touching(before) && !touching(after)).then_some((at, before, after))
+    })
+}
+
+/// Every Windows user's folder in `path`, in [`path_form`], under a drive
+/// written `C:` or as a shell's `/c`: where it starts and the name it
+/// carries, which ends at a separator, a space or [`NAME_ENDS`], less any
+/// dots it ends with.
+fn user_folders(path: &str) -> impl Iterator<Item = (usize, &str)> {
+    whole(path, "users").filter_map(move |(at, _, after)| {
+        if after != Some('/') || !ends_in_drive(&path[..at]) {
+            return None;
+        }
+        let name = path[at + "users/".len()..]
+            .split(|character: char| character.is_whitespace() || NAME_ENDS.contains(&character))
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(['.', '\u{2026}']);
+        Some((at, name))
+    })
+}
+
+/// Whether `before`, the text up to a `users` folder, ends in a drive and
+/// its separator: a letter and a colon, or a slash and a letter, standing
+/// apart from any name written before it.
+fn ends_in_drive(before: &str) -> bool {
+    let Some(rest) = before.strip_suffix('/') else {
+        return false;
+    };
+    let mut back = rest.chars().rev();
+    let (letter, ahead) = match (back.next(), back.next()) {
+        (Some(':'), Some(letter)) | (Some(letter), Some('/')) => (letter, back.next()),
+        _ => return false,
+    };
+    letter.is_ascii_alphabetic()
+        && !ahead.is_some_and(|character| character.is_alphanumeric() || ".-_~".contains(character))
+}
+
+/// Whether `name`, a user folder's name in lower case, names no one: one of
+/// [`USER_PLACEHOLDERS`], a variable or a placeholder in angle brackets, or
+/// nothing, as an elided or cut path leaves it.
+fn placeholder(name: &str) -> bool {
+    name.is_empty() || name.starts_with(NAME_STAND_INS) || USER_PLACEHOLDERS.contains(&name)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{check, is_allowed_name};
+    use super::{SCRATCH, check, is_allowed_name};
 
     /// Source and documentation files are allowed; binaries and archives are not.
     #[test]
@@ -240,5 +369,59 @@ mod tests {
         );
         let blob = "0123456789abcdef".repeat(20);
         assert_ne!(check("data.txt", blob.as_bytes()), Vec::<String>::new());
+    }
+
+    /// A Windows user's folder is refused unless its name is a placeholder,
+    /// a variable, or elided, however its separators are written or
+    /// escaped; a path into a user profile's temporary files or through a
+    /// scratch folder is refused, the word alone and a web address are
+    /// not. The paths are put together here, so this file holds none whole.
+    #[test]
+    fn personal_paths_are_refused() {
+        let none: Vec<String> = Vec::new();
+        let user = |name: &str, separator: &str| {
+            ["C:", "Users", name, "AppData", "Local", "Ravana"].join(separator)
+        };
+        let kept = [
+            user("you", "\\"),
+            user("Someone", "/"),
+            user("YOU", "\\\\"),
+            user("%USERNAME%", "\\"),
+            user("<name>", "\\"),
+            format!("under {}.", ["C:", "Users", "you"].join("\\")),
+            format!("`{}...`", ["C:", "Users", ""].join("\\")),
+            format!("starts_with(r\"{}\")", ["C:", "Users", ""].join("\\")),
+            String::from("https://example.com/c/users/jdoe"),
+            format!("the {SCRATCH} idea"),
+        ];
+        for text in &kept {
+            assert_eq!(check("notes.md", text.as_bytes()), none, "{text}");
+        }
+        let named = vec![String::from(
+            "line 1 names a Windows user's folder; write you or Someone there",
+        )];
+        let refused = [
+            user("jdoe", "\\"),
+            user("jdoe", "/"),
+            user("jdoe", "\\\\"),
+            user("JDoe~1", "\\"),
+            format!("PATH=$PATH:{}", ["", "c", "Users", "jdoe", "bin"].join("/")),
+            format!("file:///{}", user("jdoe", "/")),
+        ];
+        for text in &refused {
+            assert_eq!(check("notes.md", text.as_bytes()), named, "{text}");
+        }
+        let temp = ["C:", "Users", "you", "AppData", "Local", "Temp", "run.txt"].join("\\");
+        assert_eq!(
+            check("run.sh", format!("one\ntwo {temp}\n").as_bytes()),
+            vec![String::from(
+                "line 2 points into a user profile's temporary files"
+            )]
+        );
+        let scratch = ["", "tmp", SCRATCH, "out.txt"].join("/");
+        assert_eq!(
+            check("run.sh", scratch.as_bytes()),
+            vec![String::from("line 1 points into a scratch folder")]
+        );
     }
 }
