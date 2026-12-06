@@ -41,6 +41,7 @@ use crate::descriptor::write::{target_record, view_at};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::list::state::{DrawState, Root};
+use crate::list::thin::Laps;
 use crate::object::Object;
 use crate::pipeline::Pipeline;
 use crate::pipeline::host_build::HostPipeline;
@@ -154,6 +155,23 @@ static FRAME_PASSES: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes the passes ahead of draws asked uploads of.
 static PASS_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// How many kinds of pass the parts line times.
+pub const PASSES: usize = 3;
+
+/// The kinds of pass on the parts line, in their order: the early pass,
+/// the frame's own pass and the passes ahead of bakes.
+pub const PASS_NAMES: [&str; PASSES] = ["early", "frame", "bake"];
+
+/// Since the parts line, with `RAVANA_THIN_COSTS=1`: the nanoseconds each
+/// kind of pass took.
+static PASS_SPENT: [AtomicU64; PASSES] = [const { AtomicU64::new(0) }; PASSES];
+
+/// The nanoseconds each kind of pass took since the last ask, by
+/// [`PASS_NAMES`], each counted from zero again.
+pub fn take_passes() -> [u64; PASSES] {
+    crate::list::thin::take_laps(&PASS_SPENT)
+}
 
 /// A switch's budget in milliseconds, `default` when it is unset; 0 off.
 fn budget(switch: &Number, default: i64) -> u64 {
@@ -581,12 +599,13 @@ fn count(passes: &AtomicU64, served: Served, bake: bool) {
 /// The early pass, spec 06 3.19 step 7: the texture events waiting served
 /// for `early` milliseconds at most, then the heap texture pass over the
 /// title view heap at `view_heap` on `list` with `early` milliseconds and
-/// 64 MiB, its uploads landing in the list's lead-in.
+/// 64 MiB, its uploads landing in the list's lead-in; timed for the parts line.
 ///
 /// # Safety
 ///
 /// `view_heap` is 0 or a live title descriptor heap.
 pub unsafe fn early_pass(host: &Host, list: &mut HostList, view_heap: usize, early: u64) -> Served {
+    let mut laps = Laps::begin(&PASS_SPENT);
     let budget = Budget {
         milliseconds: millis(early.saturating_mul(1_000)),
         bytes: EARLY_BYTES,
@@ -598,6 +617,7 @@ pub unsafe fn early_pass(host: &Host, list: &mut HostList, view_heap: usize, ear
     if served.ran {
         count(&EARLY_PASSES, served, false);
     }
+    laps.lap(0);
     served
 }
 
@@ -614,7 +634,8 @@ fn drain_events(host: &Host, list: &mut HostList, milliseconds: u32) {
 /// of the title view heap at `view_heap`, as the buffer pass over it runs:
 /// the texture events waiting served for its milliseconds at most, then
 /// the heap texture pass on `list` with `RAVANA_FRAME_TEXTURES_MS` and the
-/// frame's staging bytes, what the frame's other passes asked counted in.
+/// frame's staging bytes, what the frame's other passes asked counted in;
+/// timed for the parts line.
 ///
 /// # Safety
 ///
@@ -624,6 +645,7 @@ pub unsafe fn frame_pass(host: &Host, list: &mut HostList, view_heap: usize) -> 
     if milliseconds == 0 {
         return Served::default();
     }
+    let mut laps = Laps::begin(&PASS_SPENT);
     let budget = Budget {
         milliseconds: millis(milliseconds.saturating_mul(1_000)),
         bytes: copies::window_bytes(),
@@ -635,6 +657,7 @@ pub unsafe fn frame_pass(host: &Host, list: &mut HostList, view_heap: usize) -> 
     if served.ran {
         count(&FRAME_PASSES, served, false);
     }
+    laps.lap(1);
     served
 }
 
@@ -665,6 +688,7 @@ pub unsafe fn bake_pass(
     sources: &[u32],
 ) -> Served {
     let started = Instant::now();
+    let mut laps = Laps::begin(&PASS_SPENT);
     crate::resource::events::drain(host, list, None, true);
     let exact = EXACT.on();
     if exact {
@@ -699,6 +723,7 @@ pub unsafe fn bake_pass(
     }
     let brought = bring_up(host, list, view_heap, sources) as u64;
     heap_pass::set_baking(false);
+    laps.lap(2);
     let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     BAKE_SPENT.fetch_add(spent, Ordering::Relaxed);
     let bakes = BAKES.fetch_add(1, Ordering::Relaxed) + 1;

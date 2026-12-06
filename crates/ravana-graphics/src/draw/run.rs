@@ -61,6 +61,7 @@ use crate::list::host::{HostList, OneView};
 use crate::list::object::{List, ListState};
 use crate::list::record::{RECTANGLE_LIST, Recorded};
 use crate::list::state::DrawState;
+use crate::list::thin::{Laps, take_laps};
 use crate::memory::address::{self, Ready, ReadyInputs};
 use crate::memory::copy::read_title;
 use crate::memory::table;
@@ -516,10 +517,13 @@ impl Heaps for CardHeaps<'_> {
 
     fn strides(&mut self, sweep: bool) -> Option<u64> {
         let (heap, pc) = self.view_heap()?;
-        if sweep && heap_pass::buffer_pass(self.host, self.list, heap) {
-            unsafe { bake::frame_pass(self.host, self.list, self.title[0]) };
-        }
         if sweep {
+            let mut laps = Laps::begin(&SWEEP_SPENT);
+            let passed = heap_pass::buffer_pass(self.host, self.list, heap);
+            laps.lap(0);
+            if passed {
+                unsafe { bake::frame_pass(self.host, self.list, self.title[0]) };
+            }
             heap_pass::note_open_objects(self.list, heap);
         }
         pc.strides()
@@ -633,7 +637,7 @@ fn bind_call(
     (call, indexed, threads, fold): (Call, bool, u32, u32),
 ) -> bool {
     let compute = call == Call::Dispatch;
-    let mut timing = BindTimed::begin();
+    let mut timing = Laps::begin(&BIND_SPENT);
     pc.tables.begin_bind();
     let inputs = Inputs {
         roots: if compute {
@@ -661,7 +665,7 @@ fn bind_call(
     if !compute {
         pc.targets.begin();
     }
-    timing.part(BindPart::Ahead);
+    timing.lap(BindPart::Ahead as usize);
     let mut recorder = CardRecorder {
         list: pc.list().clone(),
     };
@@ -677,11 +681,11 @@ fn bind_call(
         title: heaps,
     };
     let bound = binder::bind(made, &inputs, (&mut card, &words), &mut recorder);
-    timing.part(BindPart::Binder);
+    timing.lap(BindPart::Binder as usize);
     let bound = bound
         && (call != Call::Draw
             || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder));
-    timing.part(BindPart::Buffers);
+    timing.lap(BindPart::Buffers as usize);
     if bound {
         card.list.twins_written();
         if !compute {
@@ -713,34 +717,10 @@ const BIND_PART_NAMES: [&str; BIND_PARTS] = ["ahead", "binder", "buffers"];
 /// Since the parts line: the nanoseconds of each part of binding.
 static BIND_SPENT: [AtomicU64; BIND_PARTS] = [const { AtomicU64::new(0) }; BIND_PARTS];
 
-/// A binding's parts timed as it goes, with `RAVANA_THIN_COSTS=1`: when
-/// the part being timed began; nothing timed without the switch.
-struct BindTimed {
-    /// When the part being timed began.
-    at: Option<Instant>,
-}
-
-impl BindTimed {
-    /// Begins timing a binding when the switch is on.
-    fn begin() -> Self {
-        Self {
-            at: crate::list::thin::costs_on().then(Instant::now),
-        }
-    }
-
-    /// Counts the time since the last part, or the beginning, as `part`.
-    fn part(&mut self, part: BindPart) {
-        let Some(at) = self.at.as_mut() else {
-            return;
-        };
-        let now = Instant::now();
-        let nanos = u64::try_from(now.duration_since(*at).as_nanos()).unwrap_or(u64::MAX);
-        if let Some(spent) = BIND_SPENT.get(part as usize) {
-            spent.fetch_add(nanos, Ordering::Relaxed);
-        }
-        *at = now;
-    }
-}
+/// Since the parts line, with `RAVANA_THIN_COSTS=1`: the nanoseconds the
+/// buffer passes over view heaps took, at the first binds of their stride
+/// tables in a frame.
+static SWEEP_SPENT: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
 
 /// The parts of running a draw, a dispatch or an indirect execution the
 /// parts line times, with `RAVANA_THIN_COSTS=1`.
@@ -849,7 +829,9 @@ impl Timed {
 
 /// The parts line each meter second, with `RAVANA_THIN_COSTS=1`: for each
 /// kind of call run on Ravana's threads, its calls a frame and the
-/// milliseconds a frame each part of running them took.
+/// milliseconds a frame each part of running them took; then the
+/// milliseconds a frame of binding's parts, of the binder's, and of the
+/// texture passes ahead of draws and the buffer passes over view heaps.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
@@ -880,18 +862,26 @@ fn speak_parts(frames: u64, _long: bool) {
             ))
         })
         .collect();
-    let binding: Vec<String> = BIND_SPENT
-        .iter()
-        .zip(BIND_PART_NAMES)
-        .map(|(spent, part)| {
-            let nanos = spent.swap(0, Ordering::Relaxed);
-            format!("{part} {:.2}", nanos as f64 / 1e6 / frames)
-        })
-        .collect();
+    let told = |names: &[&str], nanos: &[u64]| -> String {
+        names
+            .iter()
+            .zip(nanos)
+            .map(|(part, &nanos)| format!("{part} {:.2}", nanos as f64 / 1e6 / frames))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let binding = told(&BIND_PART_NAMES, &take_laps(&BIND_SPENT));
+    let binder = told(&binder::PART_NAMES, &binder::take_parts());
+    let [buffers] = take_laps(&SWEEP_SPENT);
+    let passes = format!(
+        "{} buffers {:.2}",
+        told(&bake::PASS_NAMES, &bake::take_passes()),
+        buffers as f64 / 1e6 / frames
+    );
     if kinds.is_empty() {
         return;
     }
-    tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding.join(" "), "the parts of running the game's draws and dispatches on Ravana's threads, a frame (RAVANA_THIN_COSTS)");
+    tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding, binder_ms = %binder, passes_ms = %passes, "the parts of running the game's draws and dispatches on Ravana's threads, a frame (RAVANA_THIN_COSTS)");
 }
 
 /// The host pipeline of `pipeline` for a call, and whether it is the
