@@ -515,9 +515,9 @@ impl Run {
     }
 
     /// Whether a fill or a title copy of its lists reads bytes only the
-    /// card has, a buffer taken as the card's, or a title copy writes such
-    /// bytes, which the steps on the card then read or write in the take's
-    /// copy there.
+    /// card has, a buffer taken as the card's or the alias pool the card
+    /// owns, or a title copy writes such bytes, which the steps on the card
+    /// then read or write in the card's copy there.
     fn reaches_card_only(&self) -> bool {
         let card_only =
             |at: u64, length: u64| super::card_steps::card_only(at, at.saturating_add(length));
