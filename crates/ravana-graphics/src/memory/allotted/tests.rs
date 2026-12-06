@@ -53,6 +53,18 @@ fn card_writes(host: &crate::host::Host, copy: &crate::memory::copy::Copy, at: u
     list.recycle();
 }
 
+/// Waits, five seconds at most, until the card on `host` has finished
+/// every submission put on its queue so far, by any thread, as units let
+/// go serve again only then: other tests' submissions may still be on the
+/// card when this test's own have run.
+fn settled(host: &crate::host::Host) {
+    let put = crate::host::signalled();
+    let waiting = std::time::Instant::now();
+    while host.finished() < put && waiting.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// `bytes` bytes of the buffer of `copy` at its title address `at`, read
 /// back from the card on `host`.
 fn read_back(
@@ -135,6 +147,7 @@ fn allotments_hold_their_bytes_and_serve_again_once_ended() {
     ended(0xA110_0003);
     assert_eq!(system(first), None);
     let _ = read_back(host, &answer(first, 16).unwrap(), first, 16);
+    settled(host);
     let first = make(host, 0xA110_0001, memory, 0x3010).expect("no allotment made again");
     let copy = answer(first, 16).expect("the allotment's address was not answered");
     assert!(copy.range().0 <= first && first + 0x3100 <= copy.range().0 + copy.range().1);
@@ -158,6 +171,7 @@ fn allotments_hold_their_bytes_and_serve_again_once_ended() {
     ended(0xA110_0001);
     assert_eq!(system(first), None);
     let _ = read_back(host, &copy, first, 16);
+    settled(host);
     let second = make(host, 0xA110_0002, memory, 0x100).expect("no second allotment");
     assert_eq!(second, first);
     super::close();
