@@ -35,6 +35,7 @@ mod settings;
 mod stacks;
 mod structures;
 mod stubs;
+mod tables;
 mod upscaler;
 mod watchdog;
 
@@ -325,6 +326,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     phases::install(base, BUILD.get());
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
+    tables::install(base, BUILD.get());
     Ok(())
 }
 
