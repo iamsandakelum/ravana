@@ -184,7 +184,7 @@ impl History {
 }
 
 /// `count` with a comma between each three figures.
-fn thousands(count: u64) -> String {
+pub(super) fn thousands(count: u64) -> String {
     let figures = count.to_string();
     let mut out = String::with_capacity(figures.len() + figures.len() / 3);
     for (at, figure) in figures.chars().enumerate() {

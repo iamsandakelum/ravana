@@ -1091,14 +1091,15 @@ you sign out or restart.
 
 <kbd>F1</kbd> to <kbd>F4</kbd> open Ravana's panels and menu over the game
 and never reach it; <kbd>F9</kbd> frees the mouse, as above. Each panel has
-its key and shows on its own, so the counter and the full panel may show
-together: the counter in the top left corner and the full panel under it.
+its key and shows on its own, so they may show together: the counter in the
+top left corner, the full panel under it and the extended figures beside the
+full panel.
 
 | Key | What it does |
 |---|---|
 | <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
-| <kbd>F3</kbd> | Extended figures for finding what holds a frame up (coming) |
+| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame's preparing goes, as a bar of its parts and a row for each, the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
 | <kbd>F4</kbd> | The settings menu (coming) |
 
 The full panel stands in the top left corner, about half as wide as it is
@@ -1232,8 +1233,7 @@ a check is deleted, never used.
 
 | Key | Opens |
 |---|---|
-| <kbd>F1</kbd> and <kbd>F2</kbd> | The counter and the full panel, which work today (see [Ravana's own keys](#ravanas-own-keys)) |
-| <kbd>F3</kbd> | Extended figures for finding what holds a frame up: where the frame's preparing goes, the work in flight, texture uploads, streaming |
+| <kbd>F1</kbd> to <kbd>F3</kbd> | The counter, the full panel and the extended figures, which work today (see [Ravana's own keys](#ravanas-own-keys)) |
 | <kbd>F4</kbd> | The settings menu: display, graphics, ray tracing, performance, controls, audio, saves |
 
 The menu will work with mouse, keyboard or controller, with search, a one-line
@@ -1428,8 +1428,8 @@ the extra lines go to the log file and the panel stays as it is.
 - [ ] One-to-one mouse aim, and every key and prompt checked in play
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
-- [ ] In-game counter (<kbd>F1</kbd>) and full panel (<kbd>F2</kbd>): built, being checked in play
-- [ ] Extended figures (<kbd>F3</kbd>) and the in-game menu (<kbd>F4</kbd>)
+- [ ] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>): built, being checked in play
+- [ ] The in-game menu (<kbd>F4</kbd>)
 
 ## Measured on the reference laptop
 

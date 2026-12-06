@@ -865,8 +865,9 @@ pub(crate) fn drain() {
 /// average and at its most, the time its thread worked, the time the
 /// title's threads waited for room, at presents and in drains, the
 /// drains, the waits passed at presents, and the submissions prepared
-/// alone, those others were joined to and those joined to them; nothing
-/// when nothing went.
+/// alone, those others were joined to and those joined to them, the depth
+/// and the times handed to Ravana's extended figures while they show;
+/// nothing when nothing went.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -883,6 +884,12 @@ fn speak(frames: u64, _long: bool) {
     let per = |kind: Count| of(kind) as f64 / frames;
     let ms = |kind: Count| of(kind) as f64 / 1_000.0 / frames;
     let depth = of(Count::Depth) as f64 / of(Count::Submissions).max(1) as f64;
+    crate::output::overlay::line_second(
+        depth,
+        of(Count::Deepest),
+        ms(Count::Working),
+        ms(Count::Room),
+    );
     tracing::info!(
         target: "d3d12",
         submissions = format_args!("{:.1}", per(Count::Submissions)),

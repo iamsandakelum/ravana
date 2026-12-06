@@ -36,7 +36,7 @@ use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
 
 /// The most panels a drawing holds.
-pub(super) const MOST_SHEETS: usize = 2;
+pub(super) const MOST_SHEETS: usize = 3;
 
 /// The DXGI format of a covered panel's texture, `R8G8B8A8_UNORM`: red,
 /// green and blue premultiplied by the cover, then the cover.
