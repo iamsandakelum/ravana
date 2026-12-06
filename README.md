@@ -1985,15 +1985,32 @@ these rules:
    > This project is a fork of [Ravana](https://github.com/iamsandakelum/ravana),
    > the original work of Sandakelum Senevirathna.
    ```
-3. **Keep the licence.** The fork stays under the GPL-3.0-or-later, with
+3. **Say it is a fork.** Never present your fork as Ravana itself, or as
+   made, reviewed or endorsed by Ravana's creator: the notice says where it
+   came from, and the rest of your README speaks for your fork alone.
+4. **Keep the licence.** The fork stays under the GPL-3.0-or-later, with
    `LICENSE` and `NOTICE` as they are, and its source stays open.
+
+**A fork is its own project.** Each fork is run by its owner alone. Ravana's
+creator does not review, control, host or endorse any fork, and takes no
+responsibility for what one contains or says. A fork that names the game, its
+series, its publisher or its studio, uses their marks, or adds any file, code
+or data from the game breaks these rules, does so on its owner's own
+responsibility, and is not part of Ravana.
+
+**For rights holders.** This repository holds no files, code, assets, keys or
+names from the game or its platform, as [Legal](#legal) sets out. A concern
+about a fork is for that fork's owner, or for GitHub about that fork's own
+repository; it does not concern this one.
 
 ## Legal
 
 Ravana contains no files, assets or programs from the game, the console or its
 platform, only the few facts about the supported build that the [FAQ](#faq)
 names, and it is not affiliated with or endorsed by the game's publisher,
-Microsoft, NVIDIA or AMD. Optional downloads come directly from their makers under their
+Microsoft, NVIDIA or AMD. Ravana decrypts nothing and holds no keys: it runs
+only a copy of the game you already have, and it names neither the game nor
+its makers. Forks are not covered by any of this; see [Forking](#forking). Optional downloads come directly from their makers under their
 own licences, which are saved beside the files. Microsoft's BCPack decoder
 tables are not part of Ravana either: you import your own copy.
 
