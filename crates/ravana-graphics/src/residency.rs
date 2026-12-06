@@ -9,15 +9,20 @@
 //! work that runs later and that only lists sent after it wait for; a list
 //! sent before reads its descriptor heaps as they are and faults on a slot
 //! that names new memory, and making memory resident alone came back
-//! before the mapping. Each meter second that made memory resident or
-//! waited for mappings says how often and for how long, by what the
-//! memory was made for.
+//! before the mapping. With `RAVANA_WAIT_RESIDENT=heaps` that is done for
+//! heaps and for memory descriptors may name alone: a buffer only lists
+//! sent after it use is made resident as it is made, with no call of its
+//! own, the lists sent after it waiting for its memory themselves, and a
+//! buffer placed in a heap waited for already waits for nothing. Each
+//! meter second that made memory resident or waited for mappings says how
+//! often and for how long, by what the memory was made for.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::Text;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
@@ -34,8 +39,43 @@ use windows::core::{Interface, PCWSTR};
 
 use crate::error::{GraphicsError, check};
 
-/// Whether new memory is made resident, and its mapping waited for.
-static WAIT_RESIDENT: Flag = Flag::new("RAVANA_WAIT_RESIDENT", Rule::OnUnlessZero);
+/// Which new memory is made resident by hand, and named memory's mapping
+/// waited for: `RAVANA_WAIT_RESIDENT`, read by [`Wait::from_text`].
+static WAIT_RESIDENT: Text = Text::new("RAVANA_WAIT_RESIDENT");
+
+/// The rule, once read.
+static RULE: OnceLock<Wait> = OnceLock::new();
+
+/// Which new memory is made not resident and then resident at once, named
+/// memory's mapping waited for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// None, for diagnosis: `0`.
+    Never,
+    /// Every heap and resource the runtime makes: unset, or anything else.
+    Every,
+    /// Heaps, and resources descriptors may name: `heaps`. A buffer only
+    /// lists sent after it use is made resident as it is made.
+    Heaps,
+}
+
+impl Wait {
+    /// The rule `text` asks for, `None` when unset: `0` none, `heaps` in
+    /// any case heaps and named memory alone, anything else every heap and
+    /// resource.
+    pub fn from_text(text: Option<&str>) -> Self {
+        match text {
+            Some("0") => Self::Never,
+            Some(text) if text.trim().eq_ignore_ascii_case("heaps") => Self::Heaps,
+            _ => Self::Every,
+        }
+    }
+}
+
+/// The rule in force.
+pub fn rule() -> Wait {
+    *RULE.get_or_init(|| Wait::from_text(WAIT_RESIDENT.get()))
+}
 
 /// Memory made resident: how often, for how long.
 static RESIDENT: Timings = Timings::new();
@@ -185,7 +225,14 @@ impl Timings {
 /// Whether new heaps and resources are made not resident and then
 /// resident at once.
 pub fn wanted() -> bool {
-    WAIT_RESIDENT.on()
+    rule() != Wait::Never
+}
+
+/// Whether a buffer only lists sent after it use is made not resident and
+/// then resident at once too, as every resource is by default; with
+/// `RAVANA_WAIT_RESIDENT=heaps` it is made resident as it is made.
+pub fn lists_by_hand() -> bool {
+    rule() == Wait::Every
 }
 
 /// The flags a heap or resource is made with: `flags`, made not resident

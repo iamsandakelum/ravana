@@ -234,17 +234,44 @@ pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     finish(resource, kind, size)
 }
 
-/// A buffer as [`make`] makes it, its mapping waited for when `named`.
+/// A buffer as [`make`] makes it, its mapping waited for when `named`;
+/// made not resident and then resident at once where the residency rule
+/// asks, which for a buffer for lists alone it does unless
+/// `RAVANA_WAIT_RESIDENT=heaps`.
 fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
+    committed(
+        host,
+        kind,
+        size,
+        (named, named || residency::lists_by_hand()),
+    )
+}
+
+/// A committed buffer of `kind` of `size` bytes on `host`'s device, at
+/// least one byte, made not resident and then resident at once when
+/// `by_hand` and the residency rule holds, else resident as it is made,
+/// its mapping waited for when `named`; none, with a warning and the
+/// device's error, when the device refuses it.
+pub fn committed(
+    host: &Host,
+    kind: Kind,
+    size: u64,
+    (named, by_hand): (bool, bool),
+) -> Option<Buffer> {
     let size = size.max(1);
     let (properties, flags, state) = kind.shape();
     let description = description(size, flags);
     let device = host.device();
+    let heap_flags = if by_hand {
+        residency::heap_flags(D3D12_HEAP_FLAG_NONE)
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    };
     let mut made: Option<ID3D12Resource> = None;
     let created = unsafe {
         device.CreateCommittedResource(
             &raw const properties,
-            residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+            heap_flags,
             &raw const description,
             state,
             None,
@@ -271,11 +298,15 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
         (false, Kind::Upload) => residency::Maker::Upload,
         (false, _) => residency::Maker::ForLists,
     };
-    let refused = match resource.cast::<ID3D12Pageable>() {
-        Ok(pageable) => residency::make_resident(device, &pageable, maker)
-            .err()
-            .map(|error| error.to_string()),
-        Err(error) => Some(error.message()),
+    let refused = if by_hand {
+        match resource.cast::<ID3D12Pageable>() {
+            Ok(pageable) => residency::make_resident(device, &pageable, maker)
+                .err()
+                .map(|error| error.to_string()),
+            Err(error) => Some(error.message()),
+        }
+    } else {
+        None
     };
     let unwaited = refused.is_none() && named && host.mapped().wait(device).is_err();
     if refused.is_some() || unwaited {
