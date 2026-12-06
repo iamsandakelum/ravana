@@ -477,7 +477,7 @@ move on.
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game, where it keeps its own files, and which settings file it read |
 | `ravana controls [--defaults]` | Prints the settings of `[controls]`, then every key of every situation and what it presses on the controller, with your changes from `[controls]` marked (`--defaults` leaves them out) |
-| `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
+| `ravana get dlss` · `fsr` · `d3d12` · `aftermath` | Downloads an [optional extra](#optional-extras) from its maker |
 | `ravana get bcpack <file>` | Imports the [BCPack decoder tables](#optional-extras) the game's streamed textures need, from a file you have. Nothing is downloaded |
 
 Every command accepts these options:
@@ -761,6 +761,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_TITLE_WATCHDOG` | `1` | off | Leaves the game's own hang watchdog alone, so the game ends itself after any 30-second stall, a long pipeline build included. Ravana otherwise tells it to quit, on the supported build |
 | `RAVANA_DRED` | `0` | on | Keeps Direct3D 12's removal records, so a lost graphics device is logged with whether it hung or faulted, how far each list got and the page it faulted on. Set it before reproducing a device-removed crash for a report |
 | `RAVANA_D3D12_DEBUG` | `1` or `2` | off | Turns on Direct3D 12's debug layer, from Windows' optional Graphics Tools, which checks every call: what it refuses is logged after each submission, and the first error goes into the crash report, naming the call when the device was removed over one. Runs far slower; with `2` the layer also checks the card's work as it runs, its GPU-based validation, slower still |
+| `RAVANA_AFTERMATH` | a folder | off | Has NVIDIA's Nsight Aftermath keep the graphics driver's own dump of a lost card in that folder, a relative one in Ravana's home: `ravana-<pid>-<date>_<time>.nv-gpudmp`, its decode as a `.json` of the same name and the shaders' line tables as `shader-<id>.nvdbg`, which Nsight Graphics opens together. The crash report then names the files and the fault in one line: its kind, the card address, the resource there by Ravana's name for it, still alive or already destroyed, and the shaders at work. Needs an NVIDIA card and NVIDIA's `GFSDK_Aftermath_Lib.x64.dll` (`ravana get aftermath`); the driver then builds every shader with its line tables and tracks every resource, so shader builds and loading are slower. Unset, nothing of NVIDIA's is loaded |
+| `RAVANA_AFTERMATH_PATH` | a folder | beside `ravana.exe`, else `data\redist\nvidia-aftermath-2026.3.0` in Ravana's home | Where `RAVANA_AFTERMATH` loads `GFSDK_Aftermath_Lib.x64.dll` from. It must carry NVIDIA's valid signature, checked without going online, or the dumps stay off and the log says why |
 | `RAVANA_STACKS` | seconds after the start, comma-separated | off | Logs every thread's stack at that time, every thread's line kept, named by module and offset as crash reports are, to see where a game that stopped moving waits |
 | `RAVANA_CAPTURE` | frame numbers, comma-separated, such as `30,60,120` | none | Saves the frames shown at those numbers as PNG files in the logs folder, and logs a hash of each and whether it is all one colour. |
 | `RAVANA_CAPTURE_EVERY` | a number of frames | `0`: none | Also saves every n-th frame. Shows when a black or frozen picture starts |
@@ -1453,8 +1455,9 @@ a file with a mistake is not applied, and the keys stay as they were.
 
 ## Optional extras
 
-Ravana fetches each download only when you ask, with `ravana get` or from its
-row on the launch screen, straight from the company that makes it; on an RTX
+Ravana fetches each download only when you ask, with `ravana get` or, but for
+the crash dump library, from its row on the launch screen, straight from the
+company that makes it; on an RTX
 card that lacks DLSS's files the launch screen says so and <kbd>D</kbd> fetches
 them. DLSS upscaling and DLAA run from `ravana get dlss`'s files, and with them
 here the upscaling left to Ravana is DLSS Balanced on an RTX card; FSR and
@@ -1466,6 +1469,7 @@ them, and you import them from a file you have.
 | `ravana get dlss` | NVIDIA DLSS upscaling and DLAA, for any RTX card, and frame generation: 2x on RTX 40, up to 6x or dynamic on RTX 50 | NVIDIA's GitHub (Streamline v2.14.16) | ~67 MB | NVIDIA's signature on every file |
 | `ravana get fsr` | AMD FSR upscaling and frame generation for any card: AMD's ML upscaling on Radeon RX 6000 and newer (ML frame generation on RX 9000 with Windows 11), FSR 3.1 on other cards | AMD's GitHub (FSR SDK v2.4.0) | ~83 MB | AMD's signature on every file, and known SHA-256 hashes for two of the three |
 | `ravana get d3d12` | Microsoft's newer Direct3D 12 runtime, only for older Windows builds | nuget.org (Agility SDK 1.614.1) | ~3 MB | Known SHA-256 hashes and Microsoft's signature |
+| `ravana get aftermath` | NVIDIA's Nsight Aftermath library, for [`RAVANA_AFTERMATH`](#switches)'s dumps of a lost graphics card; for bug reports, on NVIDIA cards only | NVIDIA's developer site (Nsight Aftermath SDK 2026.3.0), which asks no login | ~5 MB | Known SHA-256 hashes and NVIDIA's signature |
 | `ravana get bcpack <file>` | Microsoft's BCPack decoder tables, which the game's streamed textures need | A file you already have; nothing is downloaded | 76 KB | Its known SHA-256 hash |
 
 The game streams textures packed as BCPack, the console's lossless texture
@@ -1494,6 +1498,11 @@ the one it knows. `ravana doctor` tells you whether the tables are in place.
 for each of NVIDIA's eight files, its size and NVIDIA's signature, such as
 `sl.interposer.dll` at 637.6 KiB and `nvngx_dlss.dll` at 56.2 MiB; the eight
 come to 66.5 MiB.
+
+NVIDIA offers the crash dump library, `GFSDK_Aftermath_Lib.x64.dll`, in the
+`lib\x64` folder of its Nsight Aftermath SDK at developer.nvidia.com/nsight-aftermath;
+Ravana never ships it. `ravana get aftermath` takes it from there, or put your
+own copy beside `ravana.exe`.
 
 Downloads go into `%LOCALAPPDATA%\Ravana\data\redist`, the BCPack tables into
 `data` itself. Each maker's licence is saved beside its files. A file that fails
@@ -1671,6 +1680,13 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 For a bug report, send the newest log from `%LOCALAPPDATA%\Ravana\logs`. If
 the report asks for more detail, set `RAVANA_LOG` as it says before running;
 the extra lines go to the log file and the panel stays as it is.
+
+When the graphics card is lost, the message says the card's device was
+removed, and the log holds what Direct3D's records say of it. For more, on an
+NVIDIA card, run `ravana get aftermath` once, set `RAVANA_AFTERMATH` to a folder
+(`$env:RAVANA_AFTERMATH = "C:\dumps"`) and play to the loss again. Send the
+newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
+`.json` and the `.nvdbg` files. Unset it afterwards, as it slows shader builds.
 
 ## Status
 
