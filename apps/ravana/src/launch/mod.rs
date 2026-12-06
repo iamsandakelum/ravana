@@ -1,8 +1,9 @@
 //! The launch screen: what `ravana` shows before the game starts when it
 //! has a console of its own, as a double click gives it. It reads like
-//! Ravana's other views: the card, the display, the game and its saves on
-//! top, the settings in the middle with what the one chosen does, the keys
-//! at the foot. Enter starts the game at once with the settings shown:
+//! Ravana's other views, as a dashboard: the facts of this PC and the game
+//! in a band on top, the settings as a table on the left, the one chosen on
+//! the right with every choice and what Enter will do, the keys at the
+//! foot. Enter starts the game at once with the settings shown:
 //! those of the last start, or the ones chosen for this PC the first time.
 //! Each change is written to `ravana.toml` as it is made. Under the
 //! settings, a row for each download `ravana get` fetches says whether its

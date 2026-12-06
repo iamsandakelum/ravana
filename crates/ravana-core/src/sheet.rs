@@ -555,7 +555,9 @@ impl Sheet {
                         .iter()
                         .flat_map(|(first, second)| [first, second])
                         .filter(|fact| !fact.is_empty())
-                        .map(|fact| trimmed(&format!("{:<LABEL$}{}", fact.label, text_of(&fact.value))))
+                        .map(|fact| {
+                            trimmed(&format!("{:<LABEL$}{}", fact.label, text_of(&fact.value)))
+                        })
                         .collect(),
                 ),
                 Holds::Panes { left, right, .. } => sections.extend(
@@ -642,7 +644,12 @@ pub fn pair_height(first: &Fact, second: &Fact, split: usize, inner: usize) -> u
 }
 
 /// The lines of a band of `pairs` of facts, each `inner` columns wide.
-fn pairs_lines(pairs: &[(Fact, Fact)], split: usize, inner: usize, palette: &Palette) -> Vec<String> {
+fn pairs_lines(
+    pairs: &[(Fact, Fact)],
+    split: usize,
+    inner: usize,
+    palette: &Palette,
+) -> Vec<String> {
     pairs
         .iter()
         .flat_map(|(first, second)| pair_lines(first, second, split, inner, palette))
@@ -653,7 +660,13 @@ fn pairs_lines(pairs: &[(Fact, Fact)], split: usize, inner: usize, palette: &Pal
 /// the left `split` columns and the second where the right pane of panes
 /// split there starts, as tall as the taller; a first fact whose second
 /// says nothing takes the whole line.
-fn pair_lines(first: &Fact, second: &Fact, split: usize, inner: usize, palette: &Palette) -> Vec<String> {
+fn pair_lines(
+    first: &Fact,
+    second: &Fact,
+    split: usize,
+    inner: usize,
+    palette: &Palette,
+) -> Vec<String> {
     if second.is_empty() {
         return fact_lines(first, inner, palette);
     }
@@ -1753,7 +1766,11 @@ mod tests {
                     "   ",
                     "display   2560x1600 · 240 Hz"
                 ),
-                line("          8 GB · driver 591.44", "   ", "saves     4 saves ·"),
+                line(
+                    "          8 GB · driver 591.44",
+                    "   ",
+                    "saves     4 saves ·"
+                ),
                 line("", "   ", "          last written today"),
                 rule("┬"),
                 pane("  upscaling", "upscaling          off by default"),
@@ -1792,14 +1809,20 @@ mod tests {
         assert!(Fact::default().is_empty());
         let path = Fact::new(
             "backups",
-            vec![piece(Tone::Plain, r"%LOCALAPPDATA%\Ravana\data\save-backups")],
+            vec![piece(
+                Tone::Plain,
+                r"%LOCALAPPDATA%\Ravana\data\save-backups",
+            )],
         );
         let alone = Sheet::new("saves")
             .pairs(vec![(path.clone(), Fact::default())], 30)
             .framed(71, &PLAIN);
         assert_eq!(
             alone[3],
-            format!("│ {:<66} │", r"backups   %LOCALAPPDATA%\Ravana\data\save-backups")
+            format!(
+                "│ {:<66} │",
+                r"backups   %LOCALAPPDATA%\Ravana\data\save-backups"
+            )
         );
         assert_eq!(super::pair_height(&path, &Fact::default(), 30, 66), 1);
         assert_eq!(

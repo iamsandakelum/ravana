@@ -172,8 +172,9 @@ pub(crate) fn render(
                 folded(screen, inner, room, true).framed(columns, palette)
             }
         }
-        None => folded(screen, columns.saturating_sub(1).max(1), room, false)
-            .compact(columns, palette),
+        None => {
+            folded(screen, columns.saturating_sub(1).max(1), room, false).compact(columns, palette)
+        }
     };
     lines.truncate(room);
     lines
@@ -768,10 +769,7 @@ impl View {
 
 /// The about of `screen`: its news when there is any, else `text` quietly.
 fn about_of(screen: &Screen, text: String) -> (Tone, String) {
-    screen
-        .news
-        .clone()
-        .unwrap_or_else(|| (Tone::Quiet, text))
+    screen.news.clone().unwrap_or((Tone::Quiet, text))
 }
 
 /// The settings page: the facts, the settings and the downloads, and the
@@ -781,14 +779,20 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
     let mut list = Vec::new();
     let mut chosen = 0;
     for (index, &row) in Setting::ALL.iter().enumerate() {
-        if matches!(row, Setting::Get(_)) && !list.iter().any(|entry| matches!(entry, Entry::Rule)) {
+        if matches!(row, Setting::Get(_)) && !list.iter().any(|entry| matches!(entry, Entry::Rule))
+        {
             list.push(Entry::Rule);
         }
         if index == screen.row {
             chosen = list.len();
         }
         let shown = model::shown(row, &screen.config, here);
-        list.push(Entry::Row(setting_row(row, index == screen.row, &shown, left)));
+        list.push(Entry::Row(setting_row(
+            row,
+            index == screen.row,
+            &shown,
+            left,
+        )));
     }
     let row = Setting::ALL
         .get(screen.row)
@@ -838,7 +842,11 @@ fn settings_pane(screen: &Screen, row: Setting, width: usize) -> Pane {
     if let Setting::Get(extra) = row
         && screen.kept.contains(&extra)
     {
-        choices.extend(text_rows("ready: kept in Ravana's data folder", Tone::Plain, width));
+        choices.extend(text_rows(
+            "ready: kept in Ravana's data folder",
+            Tone::Plain,
+            width,
+        ));
         choices.extend(text_rows(uses(extra), Tone::Plain, width));
     }
     Pane {
@@ -897,7 +905,10 @@ fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
             Fact::new("", panel::glued_parts(&memory)),
             Fact::new("saves", saves_fact(screen)),
         ),
-        (Fact::new("game", game), Fact::new("backups", backups_fact(screen))),
+        (
+            Fact::new("game", game),
+            Fact::new("backups", backups_fact(screen)),
+        ),
         (
             Fact::new("settings", settings_fact(screen)),
             Fact::new("logs", logs_fact(screen)),
@@ -1099,7 +1110,9 @@ fn saves_view(screen: &Screen, left: usize, right: usize) -> View {
     let list: Vec<Entry> = actions
         .iter()
         .enumerate()
-        .map(|(index, &action)| Entry::Row(action_row(screen, action, index == screen.action, left)))
+        .map(|(index, &action)| {
+            Entry::Row(action_row(screen, action, index == screen.action, left))
+        })
         .collect();
     let action = actions
         .get(screen.action)
@@ -1151,7 +1164,10 @@ fn saves_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
         .parts
         .iter()
         .map(|part| Fact::new(part.name, shown(&part.folder)))
-        .chain(std::iter::once(Fact::new("backups", shown(&places.backups))))
+        .chain(std::iter::once(Fact::new(
+            "backups",
+            shown(&places.backups),
+        )))
         .map(|fact| (fact, Fact::default()))
         .collect()
 }
@@ -1365,10 +1381,7 @@ fn log_pane(screen: &Screen, opening: Opening, width: usize) -> Pane {
     };
     let (heading, choices) = match log {
         Some(log) => (
-            Row::line(
-                vec![piece(Tone::Bold, log.name())],
-                &panel::bytes(log.size),
-            ),
+            Row::line(vec![piece(Tone::Bold, log.name())], &panel::bytes(log.size)),
             count_rows(&log.count, width),
         ),
         None => (
@@ -1394,7 +1407,11 @@ fn log_pane(screen: &Screen, opening: Opening, width: usize) -> Pane {
 /// columns wide.
 fn count_rows(count: &Count, width: usize) -> Vec<Row> {
     match count {
-        Count::Counting => text_rows("its warnings and errors are being counted", Tone::Quiet, width),
+        Count::Counting => text_rows(
+            "its warnings and errors are being counted",
+            Tone::Quiet,
+            width,
+        ),
         Count::Counted { warnings, errors } => {
             let row = |count: u64, one: &str, many: &str, tone: Tone| {
                 if count == 0 {
@@ -1519,10 +1536,8 @@ mod tests {
     fn clock_at(days: i64, hour: u64, minute: u64) -> (Local, SystemTime) {
         let base = UNIX_EPOCH + Duration::from_secs(1_796_202_279);
         let now = ravana_sys::clock::local(base).unwrap();
-        let since =
-            u64::from(now.hour) * 3600 + u64::from(now.minute) * 60 + u64::from(now.second);
-        let at =
-            base - Duration::from_secs(since) + Duration::from_secs(hour * 3600 + minute * 60);
+        let since = u64::from(now.hour) * 3600 + u64::from(now.minute) * 60 + u64::from(now.second);
+        let at = base - Duration::from_secs(since) + Duration::from_secs(hour * 3600 + minute * 60);
         let shift = Duration::from_secs(days.unsigned_abs() * 86_400);
         (now, if days < 0 { at - shift } else { at + shift })
     }
@@ -1550,9 +1565,9 @@ mod tests {
         screen.shelf = Shelf {
             saves: vec![
                 save("Story", 1_310_720, newest),
-                save("Settings", 2_048, newest - Duration::from_secs(600)),
-                save("Profile", 40_960, newest - Duration::from_secs(86_400)),
-                save("Photos", 524_288, newest - Duration::from_secs(172_800)),
+                save("Settings", 2_048, newest - Duration::from_mins(10)),
+                save("Profile", 40_960, newest - Duration::from_hours(24)),
+                save("Photos", 524_288, newest - Duration::from_hours(48)),
             ],
             copies: (0..6_u16)
                 .map(|step| Backup {
@@ -1793,7 +1808,7 @@ mod tests {
                 _ => room,
             };
             assert_eq!(lines.len(), height, "{room}: {lines:#?}");
-            let (shown, band, saves) = match room {
+            let (expected, band, saves) = match room {
                 ..=23 => (0, false, 0),
                 24 | 25 => (1, false, 0),
                 26..=28 => (room - 24, false, 0),
@@ -1803,7 +1818,7 @@ mod tests {
                 _ => (4, true, 4),
             };
             let seen = facts.iter().filter(|fact| shows(fact)).count();
-            assert_eq!(seen, shown, "{room}: {lines:#?}");
+            assert_eq!(seen, expected, "{room}: {lines:#?}");
             assert_eq!(
                 shows("│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail"),
                 band,
@@ -1818,7 +1833,10 @@ mod tests {
                 assert!(lines[2].starts_with("│ graphics"), "{lines:#?}");
             }
             if room >= 7 {
-                assert!(has("» upscaling") && has("Enter play"), "{room}: {lines:#?}");
+                assert!(
+                    has("» upscaling") && has("Enter play"),
+                    "{room}: {lines:#?}"
+                );
                 assert!(lines[lines.len() - 1].starts_with('╰'), "{room}");
                 assert_eq!(has("Released under"), room >= 9, "{room}");
                 let panes = if room >= 9 { room - 8 } else { room - 6 };
@@ -1872,7 +1890,10 @@ mod tests {
                 if columns >= 94 {
                     let right = right_pane(&lines, columns);
                     for word in shown.brief.split(' ').filter(|word| !word.is_empty()) {
-                        assert!(right.contains(word), "{columns} {setting:?}: {word} in {right}");
+                        assert!(
+                            right.contains(word),
+                            "{columns} {setting:?}: {word} in {right}"
+                        );
                     }
                 }
             }

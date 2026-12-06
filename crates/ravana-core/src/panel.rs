@@ -637,7 +637,7 @@ pub fn rule(width: usize, palette: &Palette) -> String {
 /// of `joints` is a column of the line, counted from the frame's left
 /// edge, and the joint drawn there, `┬` where panes start under the rule
 /// and `┴` where they end above it.
-pub fn split_rule(width: usize, joints: &[(usize, char)], palette: &Palette) -> String {
+pub(crate) fn split_rule(width: usize, joints: &[(usize, char)], palette: &Palette) -> String {
     let line: String = (1..width.saturating_sub(1))
         .map(|column| {
             joints
@@ -651,7 +651,7 @@ pub fn split_rule(width: usize, joints: &[(usize, char)], palette: &Palette) -> 
 
 /// A line of two panes in a frame: `left` and `right`, each as wide as its
 /// pane already, between the frame's edges and the divider.
-pub fn panes(left: &str, right: &str, palette: &Palette) -> String {
+pub(crate) fn panes(left: &str, right: &str, palette: &Palette) -> String {
     let bar = palette.paint(Tone::Quiet, "│");
     format!("{bar} {left} {bar} {right} {bar}")
 }
@@ -659,7 +659,7 @@ pub fn panes(left: &str, right: &str, palette: &Palette) -> String {
 /// A line of two panes whose left pane, `left` columns wide, holds a rule
 /// from the frame's edge to the divider, beside `right`, as wide as its
 /// pane already.
-pub fn left_rule(left: usize, right: &str, palette: &Palette) -> String {
+pub(crate) fn left_rule(left: usize, right: &str, palette: &Palette) -> String {
     format!(
         "{} {right} {}",
         palette.paint(Tone::Quiet, &format!("├{}┤", "─".repeat(left + 2))),

@@ -166,7 +166,10 @@ pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
             Step::of(Topic::Frames, frames(screen)),
             Step::of(Topic::CardMemory, card_memory(screen)),
             Step::of(Topic::DarkAreas, dark_areas(screen)),
-            Step::of(Topic::Closing, "Ctrl+C in the panel closes the game and saves"),
+            Step::of(
+                Topic::Closing,
+                "Ctrl+C in the panel closes the game and saves",
+            ),
         ],
     }
 }
@@ -204,7 +207,11 @@ fn output_size(screen: &Screen) -> (u32, u32) {
     if !screen.here().known {
         return own;
     }
-    config.output.resolve(screen.pc.display).size().unwrap_or(own)
+    config
+        .output
+        .resolve(screen.pc.display)
+        .size()
+        .unwrap_or(own)
 }
 
 /// The picture's step: which upscaler makes the output, and from what
@@ -339,11 +346,7 @@ pub(crate) fn saves_page(screen: &Screen, action: Action) -> Vec<Plan> {
             ],
         },
         Action::BringBack(at) => {
-            let saves = screen
-                .shelf
-                .copies
-                .get(at)
-                .map_or(0, |backup| backup.saves);
+            let saves = screen.shelf.copies.get(at).map_or(0, |backup| backup.saves);
             let count = u64::try_from(saves).unwrap_or(u64::MAX);
             let held = format!(
                 "then its {} and settings take their place",
@@ -441,7 +444,11 @@ mod tests {
         let topics: Vec<Option<Topic>> = plan.steps.iter().map(|step| step.topic).collect();
         assert_eq!(topics[0], Some(Topic::Saves));
         assert_eq!(topics[10], Some(Topic::Closing));
-        assert!(Row::ALL.iter().all(|row| Topic::of(*row).is_none_or(|topic| topics.contains(&Some(topic)))));
+        assert!(
+            Row::ALL
+                .iter()
+                .all(|row| Topic::of(*row).is_none_or(|topic| topics.contains(&Some(topic))))
+        );
     }
 
     /// A start's steps follow the settings: DLSS rebuilding its smaller
@@ -460,7 +467,10 @@ mod tests {
         chosen.config.graphics.vram_limit = VramLimit::Gigabytes(6);
         chosen.config.graphics.dark_areas = Some(0.0);
         let steps = start(&chosen, false).steps;
-        assert_eq!(steps[2].text, "the game's own upscaler makes 2560x1440, not DLSS");
+        assert_eq!(
+            steps[2].text,
+            "the game's own upscaler makes 2560x1440, not DLSS"
+        );
         assert_eq!(steps[7].text, "no frames generated without DLSS's files");
         chosen.kept = vec![Extra::Dlss];
         let steps = start(&chosen, false).steps;
@@ -469,9 +479,15 @@ mod tests {
         assert_eq!(steps[4].text, "60 frames a second, each shown 4 times");
         assert_eq!(steps[7].text, "DLSS shows 3 frames for each drawn");
         assert_eq!(steps[8].text, "Ravana plans for 6 GB of the card");
-        assert_eq!(steps[9].text, "shaded places get the game's own light alone");
+        assert_eq!(
+            steps[9].text,
+            "shaded places get the game's own light alone"
+        );
         chosen.config.frame_rate = FrameRate::Ninety;
-        assert_eq!(start(&chosen, false).steps[4].text, "90 frames a second at a variable refresh");
+        assert_eq!(
+            start(&chosen, false).steps[4].text,
+            "90 frames a second at a variable refresh"
+        );
         chosen.config.vrr = Vrr::Off;
         assert_eq!(
             start(&chosen, false).steps[4].text,
@@ -481,7 +497,11 @@ mod tests {
         lost.game = None;
         let first = &start(&lost, false).steps[0];
         assert_eq!(first.tone, Tone::Warning);
-        assert!(first.text.starts_with("no game was found"), "{}", first.text);
+        assert!(
+            first.text.starts_with("no game was found"),
+            "{}",
+            first.text
+        );
     }
 
     /// On a download whose files are not here, Enter fetches it, saying how

@@ -403,54 +403,8 @@ pub(crate) fn default_words(row: Row, config: &Config, here: Here<'_>) -> Option
 /// offer it, as one this build cannot honour; card memory and the dark
 /// areas' share listed only around the value set. A download offers none.
 pub(crate) fn choices(row: Row, config: &Config, here: Here<'_>) -> Vec<Choice> {
-    let graphics = &config.graphics;
-    let all = match row {
-        Row::Get(_) => Vec::new(),
-        Row::Preset => Preset::ALL
-            .into_iter()
-            .map(|preset| {
-                let mut copy = config.clone();
-                preset.set(&mut copy);
-                Choice {
-                    shown: value(row, &copy, here),
-                    current: Preset::of(config) == Some(preset),
-                    honoured: false,
-                }
-            })
-            .collect(),
-        Row::Upscaling => listed(row, config, here, &upscaling_choices(), graphics.upscaling, |copy, value| {
-            copy.graphics.upscaling = value;
-        }),
-        Row::FrameGeneration => listed(row, config, here, &frame_choices(), graphics.frame_generation, |copy, value| {
-            copy.graphics.frame_generation = value;
-        }),
-        Row::FrameRate => listed(row, config, here, &FrameRate::ALL, config.frame_rate, |copy, value| {
-            copy.frame_rate = value;
-        }),
-        Row::Display => listed(row, config, here, &display_choices(), config.display, |copy, value| {
-            copy.display = value;
-        }),
-        Row::Output => listed(row, config, here, &Output::ALL, config.output, |copy, value| {
-            copy.output = value;
-        }),
-        Row::Textures => listed(row, config, here, &TextureDetail::ALL, graphics.texture_detail, |copy, value| {
-            copy.graphics.texture_detail = value;
-        }),
-        Row::CardMemory => listed(row, config, here, &card_memory_choices(here.pc), graphics.vram_limit, |copy, value| {
-            copy.graphics.vram_limit = value;
-        }),
-        Row::DarkAreas => listed(row, config, here, &dark_area_choices(), dark_areas_now(config), |copy, value| {
-            copy.graphics.dark_areas = dark_areas_kept(value);
-        }),
-        Row::Console => listed(row, config, here, &Console::ALL, config.console, |copy, value| {
-            copy.console = value;
-        }),
-        Row::Warm => listed(row, config, here, &[true, false], config.warm, |copy, value| {
-            copy.warm = value;
-        }),
-    };
     let fixed = row != Row::Output || config.console != Console::SeriesS;
-    let mut all: Vec<Choice> = all
+    let mut all: Vec<Choice> = offered(Lister { row, config, here })
         .into_iter()
         .map(|choice| Choice {
             honoured: choice.honoured && row.honoured() && fixed,
@@ -466,38 +420,117 @@ pub(crate) fn choices(row: Row, config: &Config, here: Here<'_>) -> Vec<Choice> 
     all
 }
 
-/// The choices of `row` among `offered`, `now` the value set, each read
-/// from a copy of `config` that `set` gives that value: the value set
-/// added at the end when it is not offered, and honoured only when it is.
-fn listed<T: Copy + PartialEq>(
-    row: Row,
-    config: &Config,
-    here: Here<'_>,
-    offered: &[T],
-    now: T,
-    set: impl Fn(&mut Config, T),
-) -> Vec<Choice> {
-    let mut values = offered.to_vec();
-    if !values.contains(&now) {
-        values.push(now);
+/// Every value `list`'s row offers, each read as [`choices`] reads it.
+fn offered(list: Lister<'_>) -> Vec<Choice> {
+    let config = list.config;
+    let graphics = &config.graphics;
+    match list.row {
+        Row::Get(_) => Vec::new(),
+        Row::Preset => Preset::ALL
+            .into_iter()
+            .map(|preset| {
+                let mut copy = config.clone();
+                preset.set(&mut copy);
+                Choice {
+                    shown: value(list.row, &copy, list.here),
+                    current: Preset::of(config) == Some(preset),
+                    honoured: false,
+                }
+            })
+            .collect(),
+        Row::Upscaling => list.of(&upscaling_choices(), graphics.upscaling, |copy, value| {
+            copy.graphics.upscaling = value;
+        }),
+        Row::FrameGeneration => list.of(
+            &frame_choices(),
+            graphics.frame_generation,
+            |copy, value| {
+                copy.graphics.frame_generation = value;
+            },
+        ),
+        Row::FrameRate => list.of(&FrameRate::ALL, config.frame_rate, |copy, value| {
+            copy.frame_rate = value;
+        }),
+        Row::Display => list.of(&display_choices(), config.display, |copy, value| {
+            copy.display = value;
+        }),
+        Row::Output => list.of(&Output::ALL, config.output, |copy, value| {
+            copy.output = value;
+        }),
+        Row::Textures => list.of(
+            &TextureDetail::ALL,
+            graphics.texture_detail,
+            |copy, value| {
+                copy.graphics.texture_detail = value;
+            },
+        ),
+        Row::CardMemory => list.of(
+            &card_memory_choices(list.here.pc),
+            graphics.vram_limit,
+            |copy, value| {
+                copy.graphics.vram_limit = value;
+            },
+        ),
+        Row::DarkAreas => list.of(
+            &dark_area_choices(),
+            dark_areas_now(config),
+            |copy, value| {
+                copy.graphics.dark_areas = dark_areas_kept(value);
+            },
+        ),
+        Row::Console => list.of(&Console::ALL, config.console, |copy, value| {
+            copy.console = value;
+        }),
+        Row::Warm => list.of(&[true, false], config.warm, |copy, value| {
+            copy.warm = value;
+        }),
     }
-    values
-        .into_iter()
-        .map(|choice| {
-            let mut copy = config.clone();
-            set(&mut copy, choice);
-            Choice {
-                shown: value(row, &copy, here),
-                current: choice == now,
-                honoured: offered.contains(&choice),
-            }
-        })
-        .collect()
+}
+
+/// What a setting's choices are read against.
+#[derive(Debug, Clone, Copy)]
+struct Lister<'a> {
+    /// The setting.
+    row: Row,
+    /// The settings as they are.
+    config: &'a Config,
+    /// This PC, the game's build and the downloads here.
+    here: Here<'a>,
+}
+
+impl Lister<'_> {
+    /// The choices among `offered`, `now` the value set, each read from a
+    /// copy of the settings that `set` gives that value: the value set
+    /// added at the end when it is not offered, and honoured only when it
+    /// is.
+    fn of<T: Copy + PartialEq>(
+        self,
+        offered: &[T],
+        now: T,
+        set: impl Fn(&mut Config, T),
+    ) -> Vec<Choice> {
+        let mut values = offered.to_vec();
+        if !values.contains(&now) {
+            values.push(now);
+        }
+        values
+            .into_iter()
+            .map(|choice| {
+                let mut copy = self.config.clone();
+                set(&mut copy, choice);
+                Choice {
+                    shown: value(self.row, &copy, self.here),
+                    current: choice == now,
+                    honoured: offered.contains(&choice),
+                }
+            })
+            .collect()
+    }
 }
 
 /// The dark areas' shares offered: none to the most, a step apart.
 fn dark_area_choices() -> Vec<f32> {
-    (0_u16..)
+    (0..=u16::MAX)
         .map(|step| f32::from(step) * DARK_AREAS_STEP)
         .take_while(|share| *share <= DARK_AREAS_MOST + DARK_AREAS_STEP / 2.0)
         .collect()
@@ -534,9 +567,7 @@ fn upscaling_shown(upscaling: Upscaling, config: &Config, here: Here<'_>) -> Sho
     let Upscaling::Dlss(mode) = upscaling else {
         return match upscaling {
             Upscaling::Fsr(_) => Shown::parts(words, &[NOT_YET], NOT_YET_BRIEF),
-            Upscaling::Game | Upscaling::Dlss(_) => {
-                Shown::parts(words, &["as the console"], "")
-            }
+            Upscaling::Game | Upscaling::Dlss(_) => Shown::parts(words, &["as the console"], ""),
         };
     };
     if !here.kept.contains(&Extra::Dlss) {
@@ -652,7 +683,11 @@ pub(crate) fn console_gib(console: Console) -> String {
 /// does not know make their own; auto follows the main display.
 fn output(config: &Config, here: Here<'_>) -> Shown {
     if config.console == Console::SeriesS {
-        return Shown::parts("1920x1080", &["the Series S makes its own"], "Series S's own");
+        return Shown::parts(
+            "1920x1080",
+            &["the Series S makes its own"],
+            "Series S's own",
+        );
     }
     let setting = match config.output {
         Output::Auto => String::from("auto"),
@@ -661,7 +696,10 @@ fn output(config: &Config, here: Here<'_>) -> Shown {
     if !here.known {
         return Shown::parts(
             setting,
-            &["3840x2160, the game's own", "Ravana does not know this build"],
+            &[
+                "3840x2160, the game's own",
+                "Ravana does not know this build",
+            ],
             "3840x2160",
         );
     }
@@ -921,7 +959,11 @@ pub(crate) mod tests {
             .iter()
             .map(|choice| {
                 let mark = if choice.current { "*" } else { "" };
-                format!("{mark}{} | {}", choice.shown.value, choice.shown.note_text())
+                format!(
+                    "{mark}{} | {}",
+                    choice.shown.value,
+                    choice.shown.note_text()
+                )
             })
             .collect()
     }
@@ -956,7 +998,10 @@ pub(crate) mod tests {
         assert!(listed.iter().all(|choice| choice.honoured));
         assert_eq!(listed[3].shown.brief, "1484x835");
         let missing = choices(Row::Upscaling, &config, here(&pc));
-        assert_eq!(missing[2].shown.note_text(), "needs its files · get DLSS below");
+        assert_eq!(
+            missing[2].shown.note_text(),
+            "needs its files · get DLSS below"
+        );
         assert_eq!(missing[2].shown.brief, "no files");
         config.graphics.upscaling = Upscaling::Fsr(FsrMode::Quality);
         let hand = choices(Row::Upscaling, &config, fetched);
@@ -1003,12 +1048,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             read(Row::CardMemory),
-            [
-                "*auto | 8 GB on this card",
-                "6 GB | ",
-                "7 GB | ",
-                "8 GB | "
-            ]
+            ["*auto | 8 GB on this card", "6 GB | ", "7 GB | ", "8 GB | "]
         );
         assert_eq!(
             read(Row::DarkAreas),
@@ -1037,16 +1077,32 @@ pub(crate) mod tests {
             ]
         );
         assert!(presets.iter().all(|choice| !choice.honoured));
-        assert!(choices(Row::Textures, &config, at).iter().all(|choice| !choice.honoured));
-        assert!(choices(Row::Get(Extra::Dlss), &config, at).is_empty());
+        assert!(
+            choices(Row::Textures, &config, at)
+                .iter()
+                .all(|choice| !choice.honoured)
+        );
+        assert_eq!(
+            choices(Row::Get(Extra::Dlss), &config, at),
+            Vec::<Choice>::new()
+        );
         assert_eq!(read(Row::FrameRate).len(), 6);
         assert_eq!(read(Row::FrameGeneration).len(), 6);
         assert_eq!(read(Row::Output)[0], "*auto | 2560x1440 for this display");
         let words = |row| default_words(row, &config, at);
-        assert_eq!(words(Row::Upscaling).as_deref(), Some("the game's own by default"));
-        assert_eq!(words(Row::Preset).as_deref(), Some("as the console by default"));
+        assert_eq!(
+            words(Row::Upscaling).as_deref(),
+            Some("the game's own by default")
+        );
+        assert_eq!(
+            words(Row::Preset).as_deref(),
+            Some("as the console by default")
+        );
         assert_eq!(words(Row::DarkAreas).as_deref(), Some("0.8 by default"));
-        assert_eq!(words(Row::Warm).as_deref(), Some("built before play by default"));
+        assert_eq!(
+            words(Row::Warm).as_deref(),
+            Some("built before play by default")
+        );
         assert_eq!(words(Row::Get(Extra::Fsr)), None);
     }
 
@@ -1108,19 +1164,13 @@ pub(crate) mod tests {
         };
         assert_eq!(
             read(Row::Get(Extra::Dlss)),
-            (
-                String::from("not here"),
-                String::from("about 67 MB")
-            )
+            (String::from("not here"), String::from("about 67 MB"))
         );
         assert_eq!(
             read(Row::Get(Extra::Fsr)),
             (String::from("ready"), String::from("AMD FSR SDK v2.4.0"))
         );
-        assert_eq!(
-            read(Row::Get(Extra::D3d12)).1,
-            "about 3 MB"
-        );
+        assert_eq!(read(Row::Get(Extra::D3d12)).1, "about 3 MB");
         assert_eq!(
             Row::ALL[11..],
             Extra::ALL.map(Row::Get),
@@ -1237,10 +1287,19 @@ pub(crate) mod tests {
         assert_eq!(frames.note_text(), "");
         let mut fsr_frames = config.clone();
         fsr_frames.graphics.frame_generation = FrameGeneration::Fsr2x;
-        assert_eq!(shown(Row::FrameGeneration, &fsr_frames, at).note_text(), NOT_YET_BRIEF);
-        assert_eq!(shown(Row::FrameRate, &config, at).note_text(), "as the console");
+        assert_eq!(
+            shown(Row::FrameGeneration, &fsr_frames, at).note_text(),
+            NOT_YET_BRIEF
+        );
+        assert_eq!(
+            shown(Row::FrameRate, &config, at).note_text(),
+            "as the console"
+        );
         assert_eq!(shown(Row::Textures, &config, at).note_text(), NOT_YET_BRIEF);
-        assert_eq!(shown(Row::DarkAreas, &config, at).note_text(), "Ravana's default");
+        assert_eq!(
+            shown(Row::DarkAreas, &config, at).note_text(),
+            "Ravana's default"
+        );
         assert_eq!(shown(Row::Display, &config, at).note_text(), NOT_YET_BRIEF);
         assert!(Row::Warm.honoured());
         let warm = shown(Row::Warm, &config, at);
