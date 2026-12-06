@@ -720,6 +720,7 @@ pub(crate) mod tests {
     use std::path::Path;
 
     use ravana_core::Config;
+    use ravana_core::choices::Setting;
     use ravana_core::display::DisplayMode;
     use ravana_core::graphics::TextureDetail;
     use ravana_core::panel::Tone;
@@ -873,7 +874,7 @@ pub(crate) mod tests {
     fn answers_keys() {
         let home = tempfile::tempdir().unwrap();
         let mut screen = screen_in(home.path());
-        assert_eq!(Row::ALL[screen.row], Row::Upscaling);
+        assert_eq!(Row::ALL[screen.row], Row::Setting(Setting::Upscaling));
         assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
         assert_eq!(answer(&mut screen, Key::Escape), Next::Quit);
         assert_eq!(answer(&mut screen, Key::Char('q')), Next::Quit);
@@ -1007,7 +1008,7 @@ pub(crate) mod tests {
         std::fs::write(&file, "[graphics]\ntexture_detail = \"all\"\n").unwrap();
         screen.row = Row::ALL
             .iter()
-            .position(|row| *row == Row::FrameRate)
+            .position(|row| *row == Row::Setting(Setting::FrameRate))
             .unwrap();
         answer(&mut screen, Key::Right);
         assert_eq!(screen.news, None);
@@ -1015,7 +1016,7 @@ pub(crate) mod tests {
         assert!(text.contains("[game]\nframe_rate = 40"), "{text}");
         screen.row = Row::ALL
             .iter()
-            .position(|row| *row == Row::Textures)
+            .position(|row| *row == Row::Setting(Setting::Textures))
             .unwrap();
         let before = screen.config.clone();
         answer(&mut screen, Key::Right);
