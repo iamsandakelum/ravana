@@ -488,21 +488,10 @@ vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
 dark_areas = 0.8                  # light for places ray tracing would reach, 0 to 4
 ```
 
-| Graphics setting | What it does |
-|---|---|
-| `vram_limit` | How much of the card's memory Ravana plans for. `auto` takes what Windows reports for your card. Set it lower if other programs need the card too |
-| `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors |
-
-`texture_detail` is still read, so files that set it keep working, but this
-build does not use it yet; the launch screen shows it as not in this build yet.
-
 Beside its own keys, `[game]` takes every one of the game's own settings in
 the tables below, each set to one of its values, written as text or as a
 number. A setting left out keeps the game's own value, which on a Series X is
 the console's, given in the last column where it is known.
-
-<details>
-<summary><b>The game's own settings</b></summary>
 
 **Shadows**
 
@@ -630,10 +619,20 @@ the console's, given in the last column where it is known.
 | `transfer_queues` | Lets the game move data on the card's copy queues | `off`, `on` | `on` |
 | `map_multisampling` | Smoothed edges on the map | `off`, `on` | `off` |
 
-</details>
+`[graphics]` takes Ravana's own settings for the picture:
 
-Unknown keys are refused with a clear message rather than silently ignored,
-and so is a value a game setting does not take.
+| Graphics setting | What it does |
+|---|---|
+| `vram_limit` | How much of the card's memory Ravana plans for. `auto` takes what Windows reports for your card. Set it lower if other programs need the card too |
+| `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors |
+
+`texture_detail` is still read, so files that set it keep working, but this
+build does not use it yet; the launch screen shows it as not in this build yet.
+
+Unknown keys are refused with a clear message rather than silently ignored.
+A key in `[game]` that names none of the game's settings, or a value its
+setting does not take, is refused by the launch screen, and one written by hand
+is named in the game's log and left out.
 When the same setting is given in more than one place, the most specific
 place wins:
 

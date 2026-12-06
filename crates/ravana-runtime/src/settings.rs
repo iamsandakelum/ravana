@@ -49,8 +49,9 @@ pub(crate) fn write_also(writer: Writer) {
         .push(writer);
 }
 
-/// The settings of `offered` that `text` names with their choices, a key
-/// named twice taking its last value, and each pair refused, with why.
+/// The settings of `offered` that `text` names with their choices, as the
+/// game's settings check each pair, a key named twice taking its last
+/// value, and each pair refused, with why.
 pub(crate) fn chosen(text: &str, offered: &[GameSetting]) -> (Picked, Vec<String>) {
     let mut chosen: Picked = Vec::new();
     let mut refused = Vec::new();
@@ -60,28 +61,16 @@ pub(crate) fn chosen(text: &str, offered: &[GameSetting]) -> (Picked, Vec<String
         .filter(|pair| !pair.is_empty())
     {
         let Some((key, value)) = pair.split_once('=') else {
-            refused.push(format!("{pair}: not key=value"));
+            refused.push(format!("`{pair}` is not key=value"));
             continue;
         };
-        let key = key.trim();
-        let Some(setting) = offered
-            .iter()
-            .find(|setting| setting.key.eq_ignore_ascii_case(key))
-        else {
-            refused.push(format!("{key}: no such setting"));
-            continue;
-        };
-        let Some(choice) = setting.choice(value) else {
-            let choices: Vec<&str> = setting.choices.iter().map(|choice| choice.text).collect();
-            refused.push(format!(
-                "{key}={}: not one of {}",
-                value.trim(),
-                choices.join(", ")
-            ));
-            continue;
-        };
-        chosen.retain(|(earlier, _)| earlier.key != setting.key);
-        chosen.push((*setting, choice));
+        match ravana_title::hooks::checked(offered, key, value) {
+            Ok((setting, choice)) => {
+                chosen.retain(|(earlier, _)| earlier.key != setting.key);
+                chosen.push((setting, choice));
+            }
+            Err(why) => refused.push(why),
+        }
     }
     (chosen, refused)
 }

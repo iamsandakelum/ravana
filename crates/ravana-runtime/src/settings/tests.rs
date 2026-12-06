@@ -37,9 +37,9 @@ fn pairs_choose_settings_and_refuse_the_rest() {
         ]
     );
     assert_eq!(refused.len(), 3);
-    assert!(refused[0].starts_with("fog: no such setting"));
-    assert!(refused[1].starts_with("volumetrics=extreme: not one of low, medium"));
-    assert!(refused[2].starts_with("lens_flare_shift: not key=value"));
+    assert_eq!(refused[0], "`fog` is none of the game's settings");
+    assert!(refused[1].starts_with("`volumetrics` takes low, medium"));
+    assert_eq!(refused[2], "`lens_flare_shift` is not key=value");
     assert_eq!(chosen("", offered()), (Vec::new(), Vec::new()));
 }
 

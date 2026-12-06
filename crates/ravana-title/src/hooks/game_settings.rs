@@ -1338,6 +1338,52 @@ pub fn offered() -> &'static [GameSetting] {
     GAME_SETTINGS_1_0_2_1
 }
 
+/// The setting of `offered` whose key `key` is, any case, and the choice
+/// `value` names among its values.
+///
+/// # Errors
+///
+/// Says that `key` names none of the game's settings, or, when `value` is
+/// none of its setting's values, which values the setting takes.
+pub fn checked(
+    offered: &[GameSetting],
+    key: &str,
+    value: &str,
+) -> Result<(GameSetting, Choice), String> {
+    let key = key.trim();
+    let Some(setting) = offered
+        .iter()
+        .find(|setting| setting.key.eq_ignore_ascii_case(key))
+    else {
+        return Err(format!("`{key}` is none of the game's settings"));
+    };
+    let Some(choice) = setting.choice(value) else {
+        let choices: Vec<&str> = setting.choices.iter().map(|choice| choice.text).collect();
+        return Err(format!(
+            "`{}` takes {}, not `{}`",
+            setting.key,
+            choices.join(", "),
+            value.trim()
+        ));
+    };
+    Ok((*setting, choice))
+}
+
+/// Whether every one of `settings`, keys and values as text, is a setting
+/// Ravana offers set to one of its values.
+///
+/// # Errors
+///
+/// Says why of the first that is not, as [`checked`] does.
+pub fn check_settings<'a>(
+    settings: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Result<(), String> {
+    for (key, value) in settings {
+        checked(offered(), key, value)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GAME_SETTINGS_1_0_2_1, GameSetting, Group, Storage};
@@ -1393,6 +1439,34 @@ mod tests {
             })
             .collect();
         tables.join("\n")
+    }
+
+    /// The check takes a key in any case and a value by text or number, and
+    /// names the key in what it says of one no setting has or a value its
+    /// setting does not take.
+    #[test]
+    fn the_check_names_what_it_refuses() {
+        use super::{check_settings, checked};
+        let table = GAME_SETTINGS_1_0_2_1;
+        let (setting, choice) = checked(table, " Water ", "HIGH").unwrap();
+        assert_eq!((setting.key, choice.bits), ("water", 2));
+        assert_eq!(checked(table, "gamma", "15").unwrap().1.bits, 15);
+        assert_eq!(
+            checked(table, "colour", "red").unwrap_err(),
+            "`colour` is none of the game's settings"
+        );
+        assert_eq!(
+            checked(table, "motion_blur", "2").unwrap_err(),
+            "`motion_blur` takes off, on, not `2`"
+        );
+        let good = [(String::from("water"), String::from("low"))];
+        assert_eq!(check_settings(good.iter().map(|(k, v)| (k, v))), Ok(()));
+        let bad = [
+            (String::from("water"), String::from("low")),
+            (String::from("colour"), String::from("red")),
+        ];
+        let said = check_settings(bad.iter().map(|(k, v)| (k, v))).unwrap_err();
+        assert!(said.contains("colour"), "{said}");
     }
 
     /// The README lists every one of the game's settings exactly as the

@@ -121,44 +121,10 @@ struct FileGame {
     /// Whether frames go to the display at a variable refresh.
     vrr: Option<Vrr>,
     /// The game's own settings, by Ravana's key for each: every other key
-    /// of the table, each a setting the game offers set to one of its
-    /// values, or the file is refused.
-    #[serde(flatten, deserialize_with = "offered_settings")]
+    /// of the table, each value as text, which the game's settings check
+    /// where they are saved and where they are applied.
+    #[serde(flatten)]
     settings: BTreeMap<String, GameText>,
-}
-
-/// The rest of `[game]` as the game's own settings, each key one the game
-/// offers and each value one of that setting's.
-///
-/// # Errors
-///
-/// Says which key names none of the game's settings, or which value is not
-/// one of its setting's, and what that setting takes.
-fn offered_settings<'de, D>(deserializer: D) -> Result<BTreeMap<String, GameText>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error as _;
-    let settings = BTreeMap::<String, GameText>::deserialize(deserializer)?;
-    for (key, value) in &settings {
-        let Some(setting) = ravana_title::hooks::offered()
-            .iter()
-            .find(|setting| setting.key == key.as_str())
-        else {
-            return Err(D::Error::custom(format!(
-                "unknown field `{key}`, neither one of Ravana's nor one of the game's own settings"
-            )));
-        };
-        let text = value.text();
-        if setting.choice(&text).is_none() {
-            let choices: Vec<&str> = setting.choices.iter().map(|choice| choice.text).collect();
-            return Err(D::Error::custom(format!(
-                "`{key}` takes {}, not `{text}`",
-                choices.join(", ")
-            )));
-        }
-    }
-    Ok(settings)
 }
 
 /// A value of one of the game's own settings as `ravana.toml` writes it: a
@@ -395,12 +361,18 @@ fn first_file(places: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Option<Path
 /// [`CoreError::Config`] when it does not parse.
 pub fn game_settings(path: &Path) -> CoreResult<BTreeMap<String, String>> {
     let (_, parsed) = read_file(path)?;
-    Ok(parsed
+    Ok(game_settings_of(&parsed))
+}
+
+/// The game's own settings `[game]` of `parsed` holds, by key, each value
+/// as text.
+pub(crate) fn game_settings_of(parsed: &FileConfig) -> BTreeMap<String, String> {
+    parsed
         .game
         .settings
         .iter()
         .map(|(key, value)| (key.clone(), value.text()))
-        .collect())
+        .collect()
 }
 
 /// Reads and parses a configuration file.
@@ -627,11 +599,10 @@ mod tests {
     }
 
     /// The game's own settings sit in `[game]` beside Ravana's keys and are
-    /// read as text: a choice's text as written, numbers in their shortest
-    /// form, `true` and `false` as `on` and `off`; Ravana's own keys are not
-    /// among them and still refuse what they do not know; a key that names
-    /// none of the game's settings, a value its setting does not take, or a
-    /// table under `[game]` refuses the file, saying which.
+    /// read as text, whatever their key: a choice's text as written, numbers
+    /// in their shortest form, `true` and `false` as `on` and `off`; Ravana's
+    /// own keys are not among them and still refuse what they do not know,
+    /// and a table under `[game]` refuses the file.
     #[test]
     fn game_settings_are_read_as_text() {
         let folder = tempfile::tempdir().unwrap();
@@ -662,15 +633,10 @@ mod tests {
             toml::from_str::<FileConfig>("[game]\nvrr = \"maybe\"\nwater = \"low\"\n").is_err()
         );
         assert!(toml::from_str::<FileConfig>("[game]\n[game.water]\nquality = 1\n").is_err());
-        for (refused, said) in [
-            ("[game]\ncolour = \"red\"\n", "unknown field `colour`"),
-            ("[game]\nwater = \"extreme\"\n", "`water` takes low, medium"),
-            ("[game]\ngamma = 31\n", "`gamma` takes 0, 1"),
-            ("[game]\nmotion_blur = 2\n", "`motion_blur` takes off, on"),
-        ] {
-            let error = toml::from_str::<FileConfig>(refused).unwrap_err();
-            assert!(error.message().contains(said), "{refused}: {error}");
-        }
+        std::fs::write(&file, "[game]\ncolour = \"red\"\nwater = \"extreme\"\n").unwrap();
+        let read = game_settings(&file).unwrap();
+        assert_eq!(read.get("colour").map(String::as_str), Some("red"));
+        assert_eq!(read.get("water").map(String::as_str), Some("extreme"));
         std::fs::write(&file, "").unwrap();
         assert!(game_settings(&file).unwrap().is_empty());
     }
