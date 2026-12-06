@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use super::{
     COUNTS, Counted, OUT, Out, READ, Reader, TESTED, copy_for, decide, locked, meets, note_read,
-    released, unlocking,
+    on_whole_pages, released, unlocking,
 };
 use crate::memory::finals::{Buffer, Lock};
 use crate::memory::uploaded::{Creating, create_ended, created, creating, registering};
@@ -119,30 +119,56 @@ fn the_rule_takes_buffers_the_card_writes() {
     assert_eq!(decide(handed, heap), Err(Out::Borrowed));
 }
 
+/// Only buffers on whole 64 KiB pages are taken: one off a page or ending
+/// inside one is not.
+#[test]
+fn takes_lie_on_whole_pages() {
+    let page = 64 << 10;
+    assert!(on_whole_pages(0, page));
+    assert!(on_whole_pages(3 * page, 2 * page));
+    assert!(!on_whole_pages(page + 0x1000, page));
+    assert!(!on_whole_pages(page, page + 0x100));
+    assert!(!on_whole_pages(page, 0x2000));
+}
+
 /// A buffer the card writes is taken as the device makes its resource
-/// inside the making, and nothing else is made of it; a ring member no
-/// maker of card-written rings makes is not taken. A write lock's close
+/// inside the making, and nothing else is made of it; one on part of a
+/// page is not taken, counted with its bytes, and a ring member no maker
+/// of card-written rings makes is not taken. A write lock's close
 /// before its copy marks its bytes to go up, a read lock is counted, a
 /// making over a take whose release was not heard gives the old one back,
-/// counted as stale, and its release gives the range back. A read of title
-/// memory a take holds is counted by its reader.
+/// counted as stale, a making that took a buffer and failed gives it back,
+/// counted as failed, and its release gives the range back. A read of
+/// title memory a take holds is counted by its reader.
 #[test]
 fn takes_are_made_as_buffers_are_made() {
     TESTED.set(true);
     let base = 0x7E_0000_0000_usize;
     ravana_watch::notices::reserved(base, 16 << 20, COMBINED);
-    let first = buffer(base, 0x1000);
+    let page = 0x1_0000;
+    let first = buffer(base, page);
     assert!(make(asked(0x80, 0, true, (false, false)), first));
     let at = u64::try_from(base).unwrap();
-    assert!(meets(at + 0xFFF, 1) && !meets(at + 0x1000, 16));
+    assert!(meets(at + 0xFFFF, 1) && !meets(at + 0x1_0000, 16));
+    let (parts, part_bytes) = (
+        counted(OUT + Out::Pages as usize),
+        counted(Counted::PagesBytes as usize),
+    );
+    assert!(!make(
+        asked(0x80, 0, true, (false, false)),
+        buffer(base + 8 * page, 0x2000)
+    ));
+    assert!(!meets(at + 0x8_0000, 16));
+    assert!(counted(OUT + Out::Pages as usize) > parts);
+    assert!(counted(Counted::PagesBytes as usize) >= part_bytes + 0x2000);
     let ring_out = counted(OUT + Out::Ring as usize);
-    let member = buffer(base + 0x1000, 0x1000);
+    let member = buffer(base + page, page);
     let _ = make(asked(0x88, 0, false, (true, false)), member);
-    assert!(!meets(at + 0x1000, 16));
+    assert!(!meets(at + 0x1_0000, 16));
     assert!(counted(OUT + Out::Ring as usize) > ring_out);
-    let card_member = buffer(base + 0x2000, 0x1000);
+    let card_member = buffer(base + 2 * page, page);
     assert!(make(asked(0x88, 0, false, (true, true)), card_member));
-    assert!(meets(at + 0x2000, 16));
+    assert!(meets(at + 0x2_0000, 16));
     let before_use = counted(Counted::ClosesBeforeUse as usize);
     assert!(locked(&lock(first, 2)));
     assert!(unlocking(&lock(first, 2)));
@@ -152,22 +178,30 @@ fn takes_are_made_as_buffers_are_made() {
     assert!(counted(Counted::ReadLocks as usize) > read_locks);
     let fills = counted(READ + Reader::Fill as usize);
     note_read(Reader::Fill, at + 8, 8);
-    note_read(Reader::Fill, at + 0x1000, 8);
+    note_read(Reader::Fill, at + 0x1_0000, 8);
     assert_eq!(counted(READ + Reader::Fill as usize), fills + 1);
     let stale = counted(Counted::Stale as usize);
     assert!(make(asked(0x80, 0, false, (false, false)), first));
     assert!(counted(Counted::Stale as usize) > stale);
+    let failed = counted(Counted::Failed as usize);
+    creating(asked(0x80, 0, false, (false, false)));
+    registering(at + 0x3_0000, 0x1_0000);
+    assert!(meets(at + 0x3_0000, 16));
+    create_ended();
+    assert!(!meets(at + 0x3_0000, 16));
+    assert!(counted(Counted::Failed as usize) > failed);
     released(base);
-    released(base + 0x2000);
-    assert!(!meets(at, 0x3000));
+    released(base + 2 * page);
+    assert!(!meets(at, 0x3_0000));
 }
 
 /// On the card: a take's copy is made at its first use, its initial data
 /// queued before the copy is handed out and sent up ahead of the next
-/// lists; a list asks nothing of it to bring up and declares nothing of
-/// what its shaders write, which stays on the card; the close of a write
-/// lock seen open sends the whole buffer up again, and one not seen open
-/// sends nothing.
+/// lists, and the table gives it for its whole page, as the directory of
+/// pages read by address asks; a list asks nothing of it to bring up and
+/// declares nothing of what its shaders write, which stays on the card;
+/// the close of a write lock seen open sends the whole buffer up again,
+/// and one not seen open sends nothing.
 #[test]
 fn taken_buffers_go_up_from_initial_data_and_at_each_close() {
     let _turn = crate::tests::host::CARD
@@ -191,13 +225,15 @@ fn taken_buffers_go_up_from_initial_data_and_at_each_close() {
     };
     ravana_watch::notices::reserved(memory, size, COMBINED);
     assert!(ravana_sys::safe::write(memory, &vec![0x51; size]));
-    let made = buffer(memory, 0x2000);
+    let made = buffer(memory, size);
     assert!(make(asked(0x80, 0, true, (false, false)), made));
     let at = u64::try_from(memory).unwrap();
     let copy = copy_for(host, at + 16, 64).unwrap();
     assert!(copy.is_fed() && copy.object().is_none());
     let found = crate::memory::table::find(host, at, 0x2000).unwrap();
     assert!(std::sync::Arc::ptr_eq(&copy, &found));
+    let page = crate::memory::table::find(host, at, crate::memory::address::PAGE).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&copy, &page));
     crate::memory::uploaded::send(host);
     let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
     assert!(read.iter().all(|&byte| byte == 0x51));

@@ -34,8 +34,10 @@ use crate::game::GameView;
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
 use crate::mapper::{Event, Mapper};
+use crate::menu::{self, Feed};
 use crate::motion::{Pointer, Speed, Wheel};
 use crate::pad::{self, Pad};
+use crate::panels;
 use crate::press::Schedule;
 use crate::settings::Prompts;
 use crate::trace::Trace;
@@ -60,6 +62,10 @@ const PROBE: Duration = Duration::from_secs(1);
 
 /// XInput's controller slots.
 const SLOTS: usize = 4;
+
+/// The number of Ravana's key for its menu, F4, which both sticks pressed
+/// together press too.
+const MENU_KEY: u8 = 4;
 
 /// The HID usage page and usages of the mouse and the keyboard.
 const USAGES: [(u16, u16); 2] = [(1, 2), (1, 6)];
@@ -142,6 +148,8 @@ struct Input {
     unread: Option<(Micros, bool)>,
     /// Whether the game's state has read yet.
     read_yet: bool,
+    /// What Ravana's settings menu is told and the pads it keeps back.
+    menu: Feed,
 }
 
 /// Reads the devices for as long as the process runs.
@@ -167,6 +175,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         watched: 0,
         unread: None,
         read_yet: false,
+        menu: Feed::default(),
     };
     context::publish(START, 0);
     loop {
@@ -187,12 +196,17 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
 
 impl Input {
     /// One read: the controllers, the situation, the keys and the mouse,
-    /// merged and published.
+    /// merged and published; while Ravana's menu is open they go to it and
+    /// the game gets a pad at rest.
     fn step(&mut self, reports: &Reports, publish: &dyn Fn(Pad) -> Option<u64>) {
         let now = crate::gameinput::now();
         let elapsed = self.started.elapsed();
         let table = bindings::current();
         let controllers = controllers(&mut self.slots);
+        if self.menu.toggles(&controllers) {
+            panels::press(MENU_KEY);
+        }
+        let open = menu::open();
         let scripted = self.schedule.pad(elapsed);
         self.device_tracker(table);
         if let Some(device) = &mut self.device
@@ -202,7 +216,7 @@ impl Input {
         }
         let window = crate::game_window();
         let focused = window.is_some_and(in_front);
-        let context = self.situation(now);
+        let context = self.situation(now, open);
         let held = self.real[Key::mouse(1).index()];
         let menu = table.settings().menu_cursor;
         let captured = capture::follow(window, focused, context, menu, held, now);
@@ -221,6 +235,13 @@ impl Input {
             }
         }
         self.focused = focused;
+        if let Some(window) = window.filter(|_| open && focused) {
+            self.menu.keys(&reports.strokes, &self.real, window);
+            self.menu
+                .mouse(&reports.strokes, &reports.notches, window, over);
+        }
+        self.menu.pad(&controllers, open, now);
+        let controllers = self.menu.pass(controllers, open);
         self.press_asked(elapsed, &mut events);
         let mut keys = self
             .mapper
@@ -229,7 +250,11 @@ impl Input {
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
         self.move_sticks(&mut keys, motion, context, now, table);
-        let merged = controllers.merged(keys).merged(scripted);
+        let merged = if open {
+            Pad::default()
+        } else {
+            controllers.merged(keys).merged(scripted)
+        };
         if let Some(sequence) = publish(merged) {
             self.mapper.stamp(sequence);
             if keys != self.keys_pad {
@@ -362,10 +387,16 @@ impl Input {
         self.device = Some(tracker);
     }
 
-    /// The situation at `now`: read from the game when its build is
-    /// known, else the unknown layer.
-    fn situation(&mut self, now: Micros) -> Context {
-        let (wanted, signals) = if let Some(game) = crate::game_view() {
+    /// The situation at `now`: Ravana's menu while it is `open`, else read
+    /// from the game when its build is known, else the unknown layer.
+    fn situation(&mut self, now: Micros, open: bool) -> Context {
+        let (wanted, signals) = if open {
+            let menu = Context {
+                stack: Stack::Exclusive(Layer::Overlay),
+                soft_menu: false,
+            };
+            (Some(menu), None)
+        } else if let Some(game) = crate::game_view() {
             let signals = game.signals();
             (
                 signals.map(|signals| context::derive(&signals, false, false)),

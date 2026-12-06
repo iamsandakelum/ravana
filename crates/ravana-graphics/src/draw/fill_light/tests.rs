@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::find::{Shape, depth_32, depth_like, light_place, stencil_plane, suits, twice};
 use super::passes::{GRID_BYTES, Step, TILE_BYTES, constants, steps};
 use super::{
-    Amount, Known, Left, Program, Reflected, Settings, Targets, counted, layer, layer_names, plan,
-    program_among, read_amount, read_creases, read_haze, read_reflected,
+    Amount, FLOOR_MOST, Known, Left, Program, Reflected, Settings, Targets, counted, layer,
+    layer_names, plan, program_among, read_amount, read_creases, read_floor, read_haze,
+    read_reflected,
 };
 use crate::descriptor::view::TitleView;
 use crate::list::state::Root;
@@ -46,6 +47,7 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         reflected,
         haze: 1.5,
         creases: [1.0, 0.6],
+        floor: 0.0,
         own_only: false,
         alpha_too: true,
     }
@@ -191,6 +193,53 @@ fn plans_what_each_program_gets() {
     let nothing = asking(Amount::Off, None);
     assert!(!nothing.asked() && estimate.asked() && only_mirrors.asked());
     assert_eq!(plan(Program::Emitted, &nothing, true), Err(Left::Unasked));
+}
+
+/// The floor reads a finite level above zero, no higher than the most,
+/// else none; with a floor the resolve is lifted to it with no estimate
+/// while none is asked or no frame's light is sampled, the estimate's
+/// share once one is; the other programs are planned as without; and the
+/// floor is kept only while the title's structures are not built on the
+/// host.
+#[test]
+fn plans_the_floor() {
+    assert!((read_floor(" 0.25 ") - 0.25).abs() < 1e-6);
+    assert!((read_floor("9") - FLOOR_MOST).abs() < 1e-6);
+    for none in ["", "0", "-1", "off", "nan", "inf"] {
+        assert!(read_floor(none).abs() < 1e-6, "{none}");
+    }
+    let floor_only = Settings {
+        floor: 0.2,
+        ..asking(Amount::Off, None)
+    };
+    assert!(floor_only.asked());
+    assert_eq!(plan(Program::Diffuse, &floor_only, false), Ok((0.0, 0.0)));
+    assert_eq!(plan(Program::Diffuse, &floor_only, true), Ok((0.0, 0.0)));
+    assert_eq!(
+        plan(Program::Emitted, &floor_only, true),
+        Err(Left::Unasked)
+    );
+    assert_eq!(plan(Program::Haze, &floor_only, true), Err(Left::Unasked));
+    let under_estimate = Settings {
+        floor: 0.2,
+        ..asking(Amount::Estimate(0.8), None)
+    };
+    assert_eq!(
+        plan(Program::Diffuse, &under_estimate, false),
+        Ok((0.0, 0.0))
+    );
+    assert_eq!(
+        plan(Program::Diffuse, &under_estimate, true),
+        Ok((0.8, 0.0))
+    );
+    assert_eq!(
+        plan(Program::Haze, &under_estimate, false),
+        Err(Left::Early)
+    );
+    let built = floor_only.under(true);
+    assert!(built.floor.abs() < 1e-6);
+    assert!(!built.asked());
+    assert!((floor_only.under(false).floor - 0.2).abs() < 1e-6);
 }
 
 /// A reflections' dispatch is of the layer its first root constants'
@@ -389,13 +438,23 @@ fn constants_in_order() {
         own_only: true,
         ..asking(Amount::Estimate(0.7), None)
     };
-    let words = constants((0.7, 0.0), &targets, &settings);
+    let words = constants(
+        (0.7, 0.0),
+        &targets,
+        &Settings {
+            floor: 0.25,
+            ..settings
+        },
+    );
     let floats: Vec<f32> = words[2..]
         .iter()
         .map(|&word| f32::from_bits(word))
         .collect();
     assert_eq!(words[..2], [1920, 1080]);
-    assert_eq!(floats, [0.7, 0.0, 0.1, 0.45, 0.5, 2.0, 0.04, 4.0, 1.5, 1.0]);
+    assert_eq!(
+        floats,
+        [0.7, 0.0, 0.1, 0.45, 0.5, 2.0, 0.04, 4.0, 1.5, 1.0, 0.25]
+    );
 }
 
 /// The light each wall settles at, frame after frame, as the sampling and
@@ -442,4 +501,34 @@ fn own_light_only_is_one_bounce() {
         assert!(counted > 1.2 * own_only);
     }
     assert_eq!(steady_light(0.7, 0.5, &[1.0, 1.0], true), [1.0, 1.0]);
+}
+
+/// With host structures built the fill light gives no light to dark areas,
+/// no floor, none to reflections and no haze ceiling, whatever its
+/// switches ask, and follows none of the four programs; without them, all
+/// as asked.
+#[test]
+fn host_structures_keep_the_fill_light_off() {
+    let asked = Settings {
+        amount: Amount::Estimate(0.8),
+        reflected: Some(Reflected {
+            share: 1.0,
+            sky: 0.25,
+        }),
+        haze: 1.5,
+        creases: [1.0, 0.6],
+        floor: 0.2,
+        own_only: false,
+        alpha_too: true,
+    };
+    let built = asked.under(true);
+    assert_eq!(built.amount, Amount::Off);
+    assert_eq!(built.reflected, None);
+    assert!(built.floor.abs() < 1e-6);
+    assert!(!built.asked());
+    assert_eq!((built.haze, built.creases), (0.0, [1.0, 0.6]));
+    for program in Program::ALL {
+        assert_eq!(plan(program, &built, true), Err(Left::Unasked));
+    }
+    assert_eq!(asked.under(false), asked);
 }

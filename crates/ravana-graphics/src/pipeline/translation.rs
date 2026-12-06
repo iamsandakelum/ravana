@@ -8,19 +8,21 @@
 //! draws ask of the container: whether its code can store to buffers and
 //! by address, its compute thread-group size and the descriptors its
 //! program reads. `RAVANA_SHADER_SAVE` names a folder to write each
-//! container and its translation to.
+//! container and its translation to, as the translation came; a
+//! replacement then takes the place of its code (`replace`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ravana_core::config::{Config, ConfigOverrides};
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
-use ravana_programs::emit::translate::{HostProgram, Options, translate};
+use ravana_programs::emit::translate::{HostProgram, Options, translate_lifted};
 use ravana_programs::fingerprint::fingerprint;
+use ravana_programs::lift::{Lift, Lifted};
 use ravana_programs::lower::options::HostFacts;
 use ravana_programs::native::{self, Binding, Stage, StageIo};
 use ravana_programs::picked::{Stores, container_stores};
@@ -29,6 +31,10 @@ use super::Shader;
 
 /// The folder each container and its translation is written to.
 static SAVE: Text = Text::new("RAVANA_SHADER_SAVE");
+
+/// Lifts the listed programs' walks while host structures are built: on
+/// unless `0`.
+static RAY_LIFT: Flag = Flag::new("RAVANA_RAY_LIFT", Rule::OnUnlessZero);
 
 /// Why a shader is not translated when there is no host device.
 const NO_HOST: &str = "no host graphics device";
@@ -207,16 +213,23 @@ impl Translator {
     ///
     /// Returns why the container is refused, kept or found now.
     pub fn translate(&self, stage: &str, short: &str, data: &[u8]) -> Translated {
+        let lift = lift_mode();
         let (made, kept) = match &self.cache {
-            Some(cache) => cache.translate(data, &self.options),
+            Some(cache) => cache.translate_with(data, &self.options, lift),
             None => (
-                translate(data, &self.options).map_err(|error| error.to_string()),
+                translate_lifted(data, &self.options, lift)
+                    .0
+                    .map_err(|error| error.to_string()),
                 false,
             ),
         };
+        if let Ok(program) = &made {
+            tell_lift(short, program.lift.as_ref());
+        }
         if let Some(folder) = &self.save {
             save(folder, stage, short, data, made.as_ref().ok());
         }
+        let made = made.map(|program| super::replace::apply(stage, short, program));
         match made {
             Ok(program) => {
                 TRANSLATED.fetch_add(1, Ordering::Relaxed);
@@ -237,6 +250,30 @@ impl Translator {
                 Err(Arc::from(reason))
             }
         }
+    }
+}
+
+/// Whether translations lift the listed programs' walks: with host
+/// structures built, as ray tracing on the card's hardware builds them,
+/// unless `RAVANA_RAY_LIFT=0` keeps every walk, the structures still built.
+fn lift_mode() -> Lift {
+    if crate::structures::on() && RAY_LIFT.on() {
+        Lift::On
+    } else {
+        Lift::Off
+    }
+}
+
+/// Says what the lift did to the program whose short hash is `short`.
+fn tell_lift(short: &str, lift: Option<&Lifted>) {
+    match lift {
+        Some(Lifted::Walks(walks)) => {
+            tracing::info!(target: "pipelines", hash = short, walks, "a shader's walks of the game's structures are host ray queries");
+        }
+        Some(Lifted::Kept(reason)) => {
+            tracing::warn!(target: "pipelines", hash = short, %reason, "a shader listed for the lift keeps its walks of the game's structures");
+        }
+        None => {}
     }
 }
 
@@ -272,7 +309,9 @@ fn native_facts(data: &[u8]) -> ([u32; 3], Vec<Binding>) {
 
 /// Writes the container `data` of a shader of `stage` whose short hash is
 /// `short` to `folder` as `<short>.<stage>.cdxil`, and its PC program when
-/// it has one as `<short>.<stage>.dxil`; a write that fails is said.
+/// it has one as `<short>.<stage>.dxil`, with what it binds, as a
+/// replacement may bind it, as `<short>.<stage>.txt`; a write that fails is
+/// said.
 fn save(folder: &Path, stage: &str, short: &str, data: &[u8], program: Option<&HostProgram>) {
     let written = std::fs::create_dir_all(folder)
         .and_then(|()| std::fs::write(folder.join(format!("{short}.{stage}.cdxil")), data))
@@ -280,7 +319,13 @@ fn save(folder: &Path, stage: &str, short: &str, data: &[u8], program: Option<&H
             Some(program) => std::fs::write(
                 folder.join(format!("{short}.{stage}.dxil")),
                 &program.finished.container,
-            ),
+            )
+            .and_then(|()| {
+                std::fs::write(
+                    folder.join(format!("{short}.{stage}.txt")),
+                    program.interface() + "\n",
+                )
+            }),
             None => Ok(()),
         });
     if let Err(error) = written {
@@ -334,6 +379,7 @@ mod tests {
         assert_eq!(second.err().map(|reason| reason.to_string()), reason);
         assert!(save.join("0011223344556677.pixel.cdxil").is_file());
         assert!(!save.join("0011223344556677.pixel.dxil").exists());
+        assert!(!save.join("0011223344556677.pixel.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&save);
     }

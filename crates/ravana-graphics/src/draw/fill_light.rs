@@ -31,6 +31,12 @@
 //! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
 //! share of the estimate, or `constant:` and a level for an even light
 //! shaded in creases; the launcher gives it from `[graphics] dark_areas`.
+//! `RAVANA_AMBIENT_FLOOR=<level>` gives every place the resolve leaves a
+//! floor of an even, slightly warm light of that level, shaded in creases
+//! as the estimate is, which the estimate then adds to, so a room no lamp
+//! on screen lights, at night, is still seen in its shapes; only while the
+//! title's structures are not built on the host, as with ray tracing off,
+//! and off unless set.
 //! `RAVANA_AMBIENT_SHADE=<strength>,<metres>` sets the creases,
 //! `RAVANA_AMBIENT_ONCE=1` keeps the fill light's own light, sent back by
 //! the surfaces it lit, out of the next estimate, and
@@ -40,7 +46,11 @@
 //! the dispatches it left as the title made them. It runs with ray
 //! tracing off as well: the game still lights rooms and reflections
 //! through its traced passes then, which find nothing with no structures
-//! built.
+//! built. Where host structures are built (ray tracing `hardware`, or
+//! `software` with `RAVANA_HOST_STRUCTURES=1`, on a card with DXR 1.1) it
+//! stays off whatever the switches say, light for dark areas, for missed
+//! reflections and the haze ceiling alike: the game's traced light then
+//! finds what it stands in for.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -74,6 +84,12 @@ static ALPHA_LAYER: Text = Text::new("RAVANA_AMBIENT_SPECULAR_ALPHA");
 
 /// The creases' strength and reach.
 static CREASES: Text = Text::new("RAVANA_AMBIENT_SHADE");
+
+/// The floor of light every place gets.
+static FLOOR: Text = Text::new("RAVANA_AMBIENT_FLOOR");
+
+/// The highest floor taken.
+pub const FLOOR_MOST: f32 = 2.0;
 
 /// Whether the estimate leaves the fill light's own light out.
 static OWN_ONLY: Flag = Flag::new("RAVANA_AMBIENT_ONCE", Rule::OnlyIfOne);
@@ -293,6 +309,12 @@ pub fn read_haze(text: &str) -> f32 {
     above_zero(text).unwrap_or(0.0)
 }
 
+/// The floor `text` gives: a finite number above zero, no higher than
+/// [`FLOOR_MOST`]; else 0, no floor.
+pub fn read_floor(text: &str) -> f32 {
+    above_zero(text).map_or(0.0, |level| level.min(FLOOR_MOST))
+}
+
 /// The creases' strength and reach `text` gives, `<strength>,<metres>`:
 /// each that reads as a number in place of [`CREASES_UNSET`]'s.
 pub fn read_creases(text: &str) -> [f32; 2] {
@@ -317,6 +339,9 @@ pub struct Settings {
     pub haze: f32,
     /// The creases' strength and reach in metres.
     pub creases: [f32; 2],
+    /// The floor of light every place the resolve leaves gets; 0 for
+    /// none.
+    pub floor: f32,
     /// Whether the estimate leaves the fill light's own light out.
     pub own_only: bool,
     /// Whether the alpha layer's reflections are followed.
@@ -324,22 +349,43 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The settings the switches give.
+    /// The settings the switches give, under host structures where this
+    /// run builds them.
     fn read() -> Self {
         Self {
             amount: AMOUNT.get().map_or(Amount::Off, read_amount),
             reflected: REFLECTED.get().and_then(read_reflected),
             haze: HAZE.get().map_or(0.0, read_haze),
             creases: CREASES.get().map_or(CREASES_UNSET, read_creases),
+            floor: FLOOR.get().map_or(0.0, read_floor),
             own_only: OWN_ONLY.on(),
             alpha_too: ALPHA_LAYER.get().is_none_or(|text| text.trim() != "0"),
         }
+        .under(crate::structures::on())
     }
 
-    /// Whether anything is asked of the fill light: light for dark areas
-    /// or for reflections.
+    /// These settings where host structures are `built`: no light for dark
+    /// areas, no floor of it, none for reflections and no haze ceiling, as
+    /// the game's own traced light then finds what the fill light makes up
+    /// for.
+    #[must_use]
+    pub fn under(self, built: bool) -> Self {
+        if !built {
+            return self;
+        }
+        Self {
+            amount: Amount::Off,
+            reflected: None,
+            haze: 0.0,
+            floor: 0.0,
+            ..self
+        }
+    }
+
+    /// Whether anything is asked of the fill light: light for dark areas,
+    /// a floor of it, or light for reflections.
     pub fn asked(&self) -> bool {
-        self.amount != Amount::Off || self.reflected.is_some()
+        self.amount != Amount::Off || self.reflected.is_some() || self.floor > 0.0
     }
 
     /// Whether the fill light follows reflection rays of `layer`: the
@@ -370,7 +416,9 @@ pub enum Left {
 /// after `program` with `settings`, a frame's light `sampled` or not yet:
 /// the reflections take theirs, the keeper samples even when only the
 /// reflections ask, and the rest take the amount; an estimate waits for a
-/// frame's light, and the haze for a ceiling and no even light.
+/// frame's light, and the haze for a ceiling and no even light. With a
+/// floor the resolve is lifted to it with no estimate while none is asked
+/// or no frame's light is sampled yet.
 ///
 /// # Errors
 ///
@@ -382,12 +430,16 @@ pub fn plan(program: Program, settings: &Settings, sampled: bool) -> Result<(f32
             (reflected.share, reflected.sky)
         }
         (Program::Emitted, Amount::Off, Some(_)) => (0.0, 0.0),
+        (Program::Diffuse, Amount::Off, _) if settings.floor > 0.0 => (0.0, 0.0),
         (_, Amount::Off, _) => return Err(Left::Unasked),
         (_, Amount::Estimate(share), _) => (share, 0.0),
         (_, Amount::Even(level), _) => (0.0, level),
     };
-    let estimates = program == Program::Reflections || even <= 0.0;
+    let estimates = program == Program::Reflections || (even <= 0.0 && share > 0.0);
     if program != Program::Emitted && estimates && !sampled {
+        if program == Program::Diffuse && settings.floor > 0.0 {
+            return Ok((0.0, 0.0));
+        }
         return Err(Left::Early);
     }
     if program == Program::Haze && (even > 0.0 || settings.haze <= 0.0) {
@@ -501,24 +553,35 @@ pub(crate) fn after_dispatch(
     if FOLLOWED.fetch_add(1, Ordering::Relaxed) < FOLLOWED_TOLD {
         tracing::info!(target: "d3d12", ?program, size = ?targets.size, share, even, image = ?image.place, depth = ?depth.place, depth_size = ?targets.depth_size, depth_format = depth.shape.format, "the fill light follows a program of the title's");
     }
-    follow(pc.list(), passes, program, &targets, (share, even));
+    if crate::output::card_times::on() {
+        pc.time_work(host, crate::output::card_times::Program::Own("fill light"));
+    }
+    follow(
+        pc.list(),
+        passes,
+        program,
+        &targets,
+        (share, even),
+        settings,
+    );
     if program == Program::Reflections {
         tally(Outcome::Ran(rays), settings);
     }
 }
 
 /// Records on `list` the passes after `program` over `targets`, giving
-/// `share` of the estimate or an `even` level, counted; after the keeper,
-/// a frame's light is sampled.
+/// `share` of the estimate or an `even` level with `settings`' floor,
+/// counted; after the keeper, a frame's light is sampled.
 fn follow(
     list: &ID3D12GraphicsCommandList,
     passes: &passes::Passes,
     program: Program,
     targets: &Targets,
     (share, even): (f32, f32),
+    settings: &Settings,
 ) {
-    let constants = passes::constants((share, even), targets, settings());
-    let steps = passes::steps(program, targets, even > 0.0);
+    let constants = passes::constants((share, even), targets, settings);
+    let steps = passes::steps(program, targets, even > 0.0 || share <= 0.0);
     passes::record(list, passes, targets, &constants, &steps);
     count(program, true);
     if program == Program::Emitted {

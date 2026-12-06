@@ -6,7 +6,10 @@
 //! without its copy-destination bit), of processor kind 0 or 1, no
 //! texture, not marked as read back by the processor, and no ring's member
 //! unless one of the functions that make rings whose members the card
-//! writes is making it. It is decided where the device makes its resource
+//! writes is making it, lying on whole 64 KiB pages, so the directory of
+//! pages read by address places every page of it at its copy and no
+//! window around a page holds any of it. It is decided where the device
+//! makes its resource
 //! inside the making, so whatever the making sets up there finds it taken.
 //! Its copy is made in the card's memory at its first use and is the
 //! buffer: nothing asks the write log about it, brings it up, compares it
@@ -15,11 +18,14 @@
 //! data and at each close of a write lock seen open on it, on the copy
 //! queue ahead of the next submission, the first queued before the copy
 //! can be found. The processor reading its title memory reads bytes the
-//! card never wrote back: a read lock on one, and each of Ravana's own
-//! reads of title memory there, are counted by reader, expected none. A
+//! card never wrote back: a fill or a title copy over a take goes on the
+//! card instead, reading its copy there, `crate::list::card_steps`, and a
+//! read lock on one, and each of Ravana's own reads of title memory there
+//! still made, are counted by reader, expected none. A
 //! making over a take whose release was not heard gives the old one back,
-//! counted as stale. Its release gives the range back; lists holding its
-//! copy keep it.
+//! counted as stale. Its release gives the range back, as does a making
+//! that took it and then failed, counted as failed; lists holding its copy
+//! keep it.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -34,7 +40,7 @@ use super::uploaded::Creating;
 use crate::host::Host;
 
 /// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, only
-/// with 1.
+/// with 1, until refreshes of windows over a take read its copy too.
 static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnlyIfOne);
 
 #[cfg(test)]
@@ -67,10 +73,13 @@ pub enum Out {
     Elsewhere = 5,
     /// It is a ring's member no maker of card-written rings makes.
     Ring = 6,
+    /// It begins off a 64 KiB page or ends inside one, which a window
+    /// around the page would read from title memory.
+    Pages = 7,
 }
 
 /// How many [`Out`] there are.
-const OUTS: usize = 7;
+const OUTS: usize = 8;
 
 /// Who read title memory of a taken buffer on the processor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +94,7 @@ pub enum Reader {
 }
 
 /// How many [`Reader`] there are.
-const READERS: usize = 3;
+pub(crate) const READERS: usize = 3;
 
 /// A buffer taken as the card's.
 #[derive(Debug)]
@@ -136,9 +145,13 @@ enum Counted {
     ReadLocks = 10,
     /// Copies or uploads that could not be had.
     NoMemory = 11,
+    /// Takes given back by a making that failed.
+    Failed = 12,
+    /// The bytes of buffers not taken for lying on part of a page.
+    PagesBytes = 13,
     /// Buffers not taken, by [`Out`], from here, then reads of taken
     /// title memory, by [`Reader`].
-    Out = 12,
+    Out = 14,
 }
 
 /// Where [`COUNTS`] counts buffers not taken.
@@ -230,10 +243,20 @@ pub fn decide(asked: Creating, holder: Option<(u64, u32)>) -> Result<(), Out> {
     Ok(())
 }
 
+/// The bytes of a page of the directory of pages read by address.
+const PAGE: usize = 64 << 10;
+
+/// Whether `[start, start + length)` lies on whole 64 KiB pages: it
+/// begins on one and ends on one.
+pub const fn on_whole_pages(start: usize, length: usize) -> bool {
+    start.is_multiple_of(PAGE) && length.is_multiple_of(PAGE)
+}
+
 /// The device makes a buffer resource over `[start, start + length)` as
 /// the first inside a making that asked `asked`: whether it is taken, in
 /// place of every take sharing a byte with it, whose release was not heard
-/// and whose copies lists keep.
+/// and whose copies lists keep; one the rule takes that lies on part of a
+/// page is counted with its bytes and not taken.
 pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
     if !wanted() || length == 0 {
         return false;
@@ -241,6 +264,14 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
     let holder = ravana_watch::reservations::holding(start, length);
     if let Err(why) = decide(asked, holder) {
         count(OUT + why as usize, 1);
+        return false;
+    }
+    if !on_whole_pages(start, length) {
+        count(OUT + Out::Pages as usize, 1);
+        count(
+            Counted::PagesBytes as usize,
+            u64::try_from(length).unwrap_or(u64::MAX),
+        );
         return false;
     }
     let take = Arc::new(Taken {
@@ -274,14 +305,25 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
     true
 }
 
+/// Takes the take at `memory` out, its copy let go, which lists keep;
+/// whether one was there.
+fn take_out(memory: usize) -> bool {
+    memory != 0 && ANY.load(Ordering::Acquire) && taken_mut().remove(&memory).is_some()
+}
+
 /// The game gives back the memory at `memory`: the take there, if any,
-/// gives its range back and lets its copy go, which lists keep.
+/// gives its range back.
 pub fn released(memory: usize) {
-    if memory == 0 || !ANY.load(Ordering::Acquire) {
-        return;
-    }
-    if taken_mut().remove(&memory).is_some() {
+    if take_out(memory) {
         tally(Counted::Released, 1);
+    }
+}
+
+/// A making that took the buffer at `memory` failed: the take gives its
+/// range back, as the game never had the buffer.
+pub fn failed(memory: usize) {
+    if take_out(memory) {
+        tally(Counted::Failed, 1);
     }
 }
 
@@ -472,6 +514,7 @@ fn speak(_frames: u64, _long: bool) {
         ring_members = at(Counted::RingMembers),
         stale = at(Counted::Stale),
         released = at(Counted::Released),
+        failed = at(Counted::Failed),
         first_uploads = at(Counted::FirstUploads),
         close_uploads = at(Counted::CloseUploads),
         upload_kib = at(Counted::UploadBytes) >> 10,
@@ -486,6 +529,8 @@ fn speak(_frames: u64, _long: bool) {
         out_read_back = counts[OUT + 4],
         out_elsewhere = counts[OUT + 5],
         out_ring = counts[OUT + 6],
+        out_pages = counts[OUT + 7],
+        out_pages_kib = at(Counted::PagesBytes) >> 10,
         read_by_fills = counts[READ],
         read_by_title_copies = counts[READ + 1],
         read_by_refreshes = counts[READ + 2],

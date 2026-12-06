@@ -1081,6 +1081,105 @@ fn placed_square(flags: u32) -> (Vec<u8>, *mut c_void) {
     (title, out)
 }
 
+/// Lets the relay land again once dropped, so a test that held it never
+/// leaves it held, however it ends.
+struct RelayHeld;
+
+impl RelayHeld {
+    /// Holds the relay from landing anything.
+    fn take() -> Self {
+        crate::list::flights::hold_relay(true);
+        Self
+    }
+}
+
+impl Drop for RelayHeld {
+    /// Lets the relay land again.
+    fn drop(&mut self) {
+        crate::list::flights::hold_relay(false);
+    }
+}
+
+/// Runs on `host` one PC list that asks for the upload of the texture at
+/// `resource` and reads its first level back into `back`.
+fn ask_and_read(host: &Host, resource: usize, back: &ID3D12Resource) {
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    copy_out(&mut list, &copy, back, (64, 16));
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+}
+
+/// On the card with flights on and the cap on lead-ins' staging at one
+/// byte for this thread: a submission whose lead-in uploads a texture
+/// holds its staging buffer on the card until it lands; the next, asking
+/// an upload that may not wait while the relay is held, waits for room
+/// until a watcher that sees it waiting lets the relay land the first, and
+/// then stages its own; both read back their textures' bytes, and once
+/// both have landed what they held is given back.
+#[test]
+fn staging_past_its_cap_waits_for_flights() {
+    use crate::list::{flights, staging};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (mut first_memory, first) = placed_square(0);
+    let (mut second_memory, second) = placed_square(0);
+    first_memory.fill(3);
+    second_memory.fill(4);
+    let backs = [
+        make(host, Kind::ReadBack, 256 * 16).unwrap(),
+        make(host, Kind::ReadBack, 256 * 16).unwrap(),
+    ];
+    flights::force(true);
+    staging::force(Some(1));
+    let before = staging::held();
+    let relay = RelayHeld::take();
+    ask_and_read(host, first.expose_provenance(), &backs[0].resource);
+    let holding = staging::held();
+    let watcher = std::thread::spawn(move || {
+        let began = std::time::Instant::now();
+        while !staging::waiting() && began.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let seen = staging::waiting();
+        drop(relay);
+        seen
+    });
+    ask_and_read(host, second.expose_provenance(), &backs[1].resource);
+    let waited = watcher.join().unwrap();
+    flights::drain();
+    let after = staging::held();
+    flights::force(false);
+    staging::force(None);
+    let read = |back: &crate::memory::factory::Buffer| {
+        let at = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+        unsafe { std::slice::from_raw_parts(at, 256 * 16) }.to_vec()
+    };
+    let rows = [read(&backs[0]), read(&backs[1])];
+    for made in [first, second] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { release(made) }, 0);
+    }
+    drop((first_memory, second_memory));
+    assert!(holding > before, "the first lead-in held no staging");
+    assert!(waited, "the second submission did not wait for room");
+    assert_eq!(after, before);
+    assert_eq!(rows, [vec![3_u8; 256 * 16], vec![4_u8; 256 * 16]]);
+}
+
 /// On the card, as the reference makes copies whatever the room: while
 /// the room's accounts leave none on the card or in the PC's memory, a
 /// game-filled texture's copy is made on the card all the same, counted

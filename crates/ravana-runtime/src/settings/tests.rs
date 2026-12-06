@@ -1,11 +1,12 @@
 //! Tests of the game's settings chosen by `RAVANA_GAME_SETTINGS` and
 //! written into a settings block of the test's own, at the known build's
-//! offsets.
+//! offsets, and of changes while the game runs handed to a settings
+//! manager of the test's own.
 
-use ravana_title::hooks::{BLOCK_SIZE, GameSetting};
+use ravana_title::hooks::{BLOCK_SIZE, GameSetting, LiveChanges};
 use ravana_title::identity::KNOWN_BUILDS;
 
-use super::{chosen, held, put};
+use super::{Handed, Live, change, changed, chosen, hand_over, held, live, put};
 
 /// The settings the known build offers.
 fn offered() -> &'static [GameSetting] {
@@ -92,11 +93,149 @@ fn the_game_own_settings_are_told_as_held() {
     let told = held(&block, offered);
     assert_eq!(told.len(), offered.len());
     for pair in [
-        "water=high",
+        "water=high (Series X max)",
         "gamma=0 (Series X 15)",
         "motion_blur=off (Series X on)",
         "level_bias=0",
     ] {
         assert!(told.iter().any(|told| told == pair), "{pair}");
     }
+}
+
+/// The known build's way to take a change while the game runs.
+fn changes() -> LiveChanges {
+    ravana_title::hooks::hooks(KNOWN_BUILDS[0].blake3)
+        .unwrap()
+        .settings
+        .live
+}
+
+/// Where the fake manager keeps its vtable.
+const VTABLE: usize = 0x3000;
+
+/// As the game's set does with a block that changes nothing its renderer
+/// is made again for: a copy of it waits as the pending block, its flag up.
+extern "system" fn fake_set(manager: usize, block: usize) -> u8 {
+    let live = changes();
+    let mut copy = vec![0_u8; BLOCK_SIZE];
+    assert!(ravana_sys::safe::read(block, &mut copy));
+    assert!(ravana_sys::safe::write(manager + live.pending, &copy));
+    assert!(ravana_sys::safe::write(manager + live.pending_flag, &[1]));
+    1
+}
+
+/// Some other function of the manager's.
+extern "system" fn not_the_set(_manager: usize, _block: usize) -> u8 {
+    0
+}
+
+/// A fake manager in memory of the test's own, its vtable holding `set` in
+/// the build's slot; none when the memory cannot be had.
+fn manager(set: usize) -> Option<usize> {
+    ravana_sys::safe::install();
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_8000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, 64 << 10, 0x3000, 0x04, placement).ok()?;
+    let vtable = memory + VTABLE;
+    assert!(ravana_sys::safe::write(memory, &vtable.to_le_bytes()));
+    assert!(ravana_sys::safe::write(
+        vtable + changes().slot,
+        &set.to_le_bytes()
+    ));
+    Some(memory)
+}
+
+/// Changes go to the manager's own set in a copy of its current block with
+/// each change written in, every other byte as the current block holds it;
+/// none is handed over while a block of the game's waits, pending or for a
+/// frame reset, and none to a vtable whose slot leads anywhere but the set.
+#[test]
+fn changes_are_handed_to_the_managers_set() {
+    let set = fake_set as *const () as usize;
+    let Some(manager) = manager(set) else {
+        return;
+    };
+    let live = Live {
+        current: 0x848,
+        changes: changes(),
+        set,
+    };
+    let water = *offered().iter().find(|s| s.key == "water").unwrap();
+    let mut current = vec![0x5A_u8; BLOCK_SIZE];
+    current[water.at..water.at + 4].copy_from_slice(&3_i32.to_le_bytes());
+    assert!(ravana_sys::safe::write(manager + live.current, &current));
+    assert_eq!(
+        hand_over(manager, &live, &[(water, 0)]),
+        Handed::Given(true)
+    );
+    let mut pending = vec![0_u8; BLOCK_SIZE];
+    assert!(ravana_sys::safe::read(
+        manager + live.changes.pending,
+        &mut pending
+    ));
+    let mut wanted = current.clone();
+    wanted[water.at..water.at + 4].copy_from_slice(&0_i32.to_le_bytes());
+    assert_eq!(pending, wanted);
+    assert_eq!(hand_over(manager, &live, &[(water, 1)]), Handed::Held);
+    assert!(ravana_sys::safe::write(
+        manager + live.changes.pending_flag,
+        &[0]
+    ));
+    assert!(ravana_sys::safe::write(
+        manager + live.changes.restart_flag,
+        &[1]
+    ));
+    assert_eq!(hand_over(manager, &live, &[(water, 1)]), Handed::Held);
+    assert!(ravana_sys::safe::write(
+        manager + live.changes.restart_flag,
+        &[0]
+    ));
+    let other = not_the_set as *const () as usize;
+    let slot = manager + VTABLE + live.changes.slot;
+    assert!(ravana_sys::safe::write(slot, &other.to_le_bytes()));
+    assert_eq!(hand_over(manager, &live, &[(water, 1)]), Handed::Refused);
+}
+
+/// A change names its setting by key in any case and takes a choice of
+/// it, or the game's own value from its first block; a key no setting has,
+/// a value its setting does not take, or the game's own value before its
+/// first block is refused, with why.
+#[test]
+fn changes_take_a_choice_or_the_game_own_value() {
+    let offered = offered();
+    let index = offered.iter().position(|s| s.key == "motion_blur").unwrap();
+    let mut own = vec![0_u32; offered.len()];
+    own[index] = 1;
+    let (setting, choice, value) =
+        changed(offered, Some(&own), "Motion_Blur", Some("off")).unwrap();
+    assert_eq!(
+        (setting.key, choice.map(|choice| choice.bits), value),
+        ("motion_blur", Some(0), 0)
+    );
+    let (setting, choice, value) = changed(offered, Some(&own), " motion_blur ", None).unwrap();
+    assert_eq!((setting.key, choice, value), ("motion_blur", None, 1));
+    assert_eq!(
+        changed(offered, Some(&own), "fog", None).unwrap_err(),
+        "`fog` is none of the game's settings"
+    );
+    assert!(changed(offered, None, "motion_blur", None).is_err());
+    assert!(
+        changed(offered, Some(&own), "motion_blur", Some("sideways"))
+            .unwrap_err()
+            .starts_with("`motion_blur` takes")
+    );
+}
+
+/// Where the game's settings take no change while it runs, the settings
+/// manager's check not taken over, a change is refused and waits for the
+/// next start.
+#[test]
+fn a_change_waits_for_the_next_start_without_the_live_path() {
+    assert!(!live());
+    let refused = change("water", Some("low")).unwrap_err();
+    assert!(refused.contains("next start"));
 }

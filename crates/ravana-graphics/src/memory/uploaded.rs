@@ -186,8 +186,9 @@ struct Making {
     object: Option<Arc<Object>>,
     /// Why it was left out, when it was.
     out: Option<Out>,
-    /// Whether it was taken as the card's, `super::taken`.
-    taken: bool,
+    /// Whether it was made the card's: a read-back object,
+    /// `super::readbacks`, or taken, `super::taken`.
+    owned: bool,
 }
 
 thread_local! {
@@ -587,7 +588,7 @@ fn let_go_over(start: usize, length: usize) {
 /// The game starts making a buffer as `asked` says: this thread's making
 /// under way, until [`create_ended`].
 pub fn creating(asked: Creating) {
-    if !wanted() && !super::taken::wanted() {
+    if !wanted() && !super::taken::wanted() && !super::readbacks::wanted() {
         return;
     }
     MAKING.with(|making| {
@@ -596,7 +597,7 @@ pub fn creating(asked: Creating) {
             registered: None,
             object: None,
             out: None,
-            taken: false,
+            owned: false,
         });
     });
 }
@@ -605,7 +606,8 @@ pub fn creating(asked: Creating) {
 /// it is the first one inside a making under way on this thread that
 /// allocates the memory, the making is decided now, so whatever it sets up
 /// there already finds the object. A buffer the card writes and the
-/// processor reads back is another class's.
+/// processor reads back is a read-back object, `super::readbacks`, when
+/// they are on, else another class's.
 pub fn registering(start: u64, width: u64) {
     let (Ok(start), Ok(length)) = (usize::try_from(start), usize::try_from(width)) else {
         return;
@@ -623,12 +625,16 @@ pub fn registering(start: u64, width: u64) {
         if !asked.allocates || length == 0 || asked.texture() {
             return;
         }
+        if super::readbacks::registering(asked, start, length) {
+            making.owned = true;
+            return;
+        }
         if asked.bind & 0x80 != 0 && (asked.flags >> 3) & 2 != 0 && heap_of(start, 1).is_some() {
             making.out = Some(Out::ReadBackObject);
             return;
         }
         if super::taken::registering(asked, start, length) {
-            making.taken = true;
+            making.owned = true;
             return;
         }
         if !wanted() {
@@ -650,13 +656,14 @@ pub fn registering(start: u64, width: u64) {
 /// elements times their stride, and one on memory handed to it is
 /// registered when nothing holds that memory and the device made no
 /// resource there, its release heard. A making that allocated and made no
-/// object lets go of the objects over its memory. Whether an object, or a
-/// take as the card's, holds the buffer, so nothing else is made of it.
+/// object lets go of the objects over its memory. Whether an object, a
+/// read-back object or a take as the card's holds the buffer, so nothing
+/// else is made of it.
 pub fn created(made: Buffer) -> bool {
     let Some(making) = MAKING.with(|making| making.borrow_mut().take()) else {
         return false;
     };
-    if making.taken {
+    if making.owned {
         return true;
     }
     if !wanted() || made.memory == 0 || made.length == 0 || making.asked.texture() {
@@ -729,9 +736,17 @@ fn held_elsewhere(start: usize, length: usize) -> Option<Out> {
     (object || resource).then_some(Out::Over)
 }
 
-/// The making under way on this thread is over, made or not.
+/// The making under way on this thread is over, made or not: one still
+/// under way here failed, as a made buffer's return takes it, and gives
+/// back the buffer it made the card's.
 pub fn create_ended() {
-    MAKING.with(|making| making.borrow_mut().take());
+    let Some(making) = MAKING.with(|making| making.borrow_mut().take()) else {
+        return;
+    };
+    if let (true, Some((start, _))) = (making.owned, making.registered) {
+        super::readbacks::failed(start);
+        super::taken::failed(start);
+    }
 }
 
 /// The game gives back the memory at `memory` it allocated for a buffer:

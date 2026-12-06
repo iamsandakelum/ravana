@@ -12,7 +12,7 @@ use super::detile::{Read, pieces, place};
 use super::{
     Content, Count, Destination, Figures, Kind, Layer, Levels, Op, Premise, Range, Shape, Staging,
     TOKEN_BIT, from_record, is_token, moved_view, next_generation, parts, record_bits, shape,
-    shifted, token_of,
+    shifted, take_placed, token_of,
 };
 use crate::resource::sizes::Placed;
 
@@ -918,4 +918,115 @@ fn checked_answers_compare_what_they_read_again() {
     assert_eq!(layer.count(Count::KeptDifferent), 7);
     assert_eq!(layer.broken(Premise::KeptDiffers), 1);
     assert_eq!(layer.broken(Premise::KeptRead), 0);
+}
+
+/// A layer holding one loaded token for the test texture of 64 by 32
+/// texels and seven levels, detiled into plain memory from `bytes`.
+fn loaded(layer: &Layer, bytes: &[u8]) -> u64 {
+    let key = description(64, 32, 1, 7);
+    let asked = range(Kind::Loaded, key, 0, u64::try_from(bytes.len()).unwrap());
+    layer
+        .hand_out_loaded_with(&asked, bytes.as_ptr().addr(), &Staging::plain)
+        .unwrap()
+}
+
+/// A loaded texture is detiled whole at its hand-out from the title memory
+/// given, its upload queued and the token showing it in its turn, every
+/// piece's texels where they belong, and its memory noted for the
+/// placement's end on this thread.
+#[test]
+fn loaded_textures_are_detiled_at_their_hand_out() {
+    let layer = Layer::new(false);
+    let shape = shape(&description(64, 32, 1, 7), 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    take_placed();
+    let token = loaded(&layer, &bytes);
+    let ops = layer.take();
+    assert_eq!(seen(&ops), [Seen::Upload(0), Seen::Shows(token, 0)]);
+    assert_eq!(checked(&shape, &ops[0]), every(0..7, 1));
+    assert_eq!(take_placed(), [(bytes.as_ptr().addr(), bytes.len())]);
+    assert_eq!(layer.count(Count::HandedLoaded), 1);
+    assert_eq!(layer.gauges().tokens, 1);
+}
+
+/// While no drain has sent a loaded token's texture its level images come
+/// from the upload memory it was detiled into, tight rows of each level's
+/// texels, kept once asked; once sent, a level not asked before is read
+/// back from the card, and with no texture made there none is had (said).
+#[test]
+fn loaded_level_images_come_from_upload_memory_until_sent() {
+    let layer = Layer::new(false);
+    let shape = shape(&description(64, 32, 1, 7), 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    let token = loaded(&layer, &bytes);
+    for level in 0..6 {
+        let image = layer.level_image(token, level, 0).unwrap();
+        let (row, rows) = tight(shape.layout(), level);
+        assert_eq!(
+            (image.row_bytes, image.rows),
+            (u32::try_from(row).unwrap(), u32::try_from(rows).unwrap())
+        );
+        assert_eq!(&*image.bytes, &texels(level, 0, row * rows)[..]);
+    }
+    assert_eq!(layer.count(Count::ImagesStaged), 6);
+    layer.level_image(token, 3, 0).unwrap();
+    assert_eq!(layer.count(Count::ImagesStaged), 6);
+    let shown = layer.shown(token).unwrap().levels;
+    layer.sent(token, &shown, 9);
+    assert!(layer.level_image(token, 3, 0).is_some());
+    assert!(layer.level_image(token, 6, 0).is_none());
+    assert_eq!(layer.broken(Premise::NotReadBack), 1);
+}
+
+/// The start of a loaded token's memory is made again from its level
+/// images as the title laid it out, a part of it or the whole.
+#[test]
+fn loaded_memory_starts_are_tiled_back() {
+    let layer = Layer::new(false);
+    let shape = shape(&description(64, 32, 1, 7), 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    let token = loaded(&layer, &bytes);
+    assert_eq!(layer.memory_start(token, 4096).unwrap(), bytes[..4096]);
+    assert_eq!(layer.memory_start(token, bytes.len()).unwrap(), bytes);
+}
+
+/// A loaded token lives while its memory field or an object made at it
+/// names it and goes once neither does; one its field did not name when
+/// made, with no object, goes at once and is counted.
+#[test]
+fn loaded_tokens_go_once_nothing_names_them() {
+    let layer = Layer::new(false);
+    let shape = shape(&description(64, 32, 1, 7), 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    let token = loaded(&layer, &bytes);
+    layer.field_names(token, true);
+    assert!(layer.object_made(token).is_some());
+    layer.field_names(token, false);
+    assert_eq!(layer.gauges().tokens, 1);
+    layer.object_gone(token);
+    assert_eq!(layer.gauges().tokens, 0);
+    let unnamed = loaded(&layer, &bytes);
+    layer.field_names(unnamed, false);
+    assert_eq!(layer.gauges().tokens, 0);
+    assert_eq!(layer.count(Count::LoadedReleased), 2);
+    assert_eq!(layer.count(Count::NamedByNothing), 1);
+}
+
+/// A loaded token taken for a streamed one, or a streamed range handed out
+/// as loaded, is refused and said.
+#[test]
+fn loaded_and_streamed_kinds_are_not_mixed() {
+    let layer = Layer::new(false);
+    let key = description(64, 32, 1, 7);
+    let shape = shape(&key, 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    let streamed = range(Kind::Whole, key, 0, shape.layout().size);
+    assert!(
+        layer
+            .hand_out_loaded_with(&streamed, bytes.as_ptr().addr(), &Staging::plain)
+            .is_none()
+    );
+    let token = loaded(&layer, &bytes);
+    layer.set_levels(token, 2);
+    assert_eq!(layer.broken(Premise::KindsMixed), 2);
 }

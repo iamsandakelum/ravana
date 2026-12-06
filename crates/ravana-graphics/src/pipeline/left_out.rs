@@ -7,9 +7,10 @@
 //! first area played, and the pass that mixes heat haze and in-scattered
 //! light into the picture, which reads distances the glass pass spoils, and
 //! when set, empty or `none` included, names those it lists instead; a
-//! program that resolves the hits of traced rays while the structure
-//! builder is off, `RAVANA_BVH_BUILDER=1`, unless `RAVANA_RT_RESOLVE` is set
-//! to anything but 0; and the screen probes' ray activation with
+//! program that resolves the hits of traced rays while no structures are
+//! built, neither the console builder, `RAVANA_BVH_BUILDER=1`, nor host
+//! structures, unless `RAVANA_RT_RESOLVE` is set to anything but 0; and
+//! the screen probes' ray activation with
 //! `RAVANA_ACTIVATE_RAYS=0`. Programs are known by the length and the
 //! FNV-1a 64 of a name a container holds after `CS_`, so no name of the
 //! title's sits in the source.
@@ -108,14 +109,15 @@ pub struct Rules {
 impl Rules {
     /// The rules the switches choose: the short hashes `RAVANA_LEAVE_OUT`
     /// lists when set, else the defaults; hit resolves kept with the
-    /// builder or `RAVANA_RT_RESOLVE`; the probes' rays unless 0.
+    /// builder, host structures or `RAVANA_RT_RESOLVE`; the probes' rays
+    /// unless 0.
     fn chosen() -> &'static Self {
         static CHOSEN: LazyLock<Rules> = LazyLock::new(|| Rules {
             listed: LEAVE_OUT.get().map_or_else(
                 || DEFAULT.iter().map(|&short| short.to_owned()).collect(),
                 listed,
             ),
-            keep_resolves: super::builder::on() || RT_RESOLVE.on(),
+            keep_resolves: super::builder::on() || crate::structures::wanted() || RT_RESOLVE.on(),
             keep_probe_rays: ACTIVATE_RAYS.on(),
             resolve: HIT_RESOLVE,
             probe_rays: PROBE_RAYS,
@@ -134,7 +136,7 @@ impl Rules {
         }
         let compute = || stages.iter().filter(|shader| shader.stage == "compute");
         if !self.keep_resolves && compute().any(|shader| names(&shader.bytes, self.resolve)) {
-            return Some("a resolve of traced rays' hits while the structure builder is off");
+            return Some("a resolve of traced rays' hits while no structures are built");
         }
         if !self.keep_probe_rays && compute().any(|shader| names(&shader.bytes, self.probe_rays)) {
             return Some("the screen probes' ray activation, switched off");

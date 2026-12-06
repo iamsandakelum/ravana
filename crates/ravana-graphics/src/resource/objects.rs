@@ -236,9 +236,20 @@ impl Resource {
         &self.description
     }
 
-    /// A texture's PC side; none for a buffer.
+    /// A texture's PC side; none for a buffer, or for an object at a
+    /// loaded token, whose texture is the token's and no copy.
     pub fn pc_side(&self) -> Option<&PcSide> {
-        (!self.is_buffer()).then_some(&self.pc)
+        (!self.is_buffer() && self.token().is_none()).then_some(&self.pc)
+    }
+
+    /// The loaded token it stands at; none for an object of title memory.
+    pub fn token(&self) -> Option<u64> {
+        match self.backing {
+            Backing::At { address } => u64::try_from(address)
+                .ok()
+                .filter(|&at| super::tokens::is_token(at)),
+            Backing::Committed { .. } | Backing::Placed { .. } => None,
+        }
     }
 
     /// Whether it is a buffer.
@@ -301,9 +312,28 @@ impl Drop for Resource {
             Backing::Placed { heap, .. } => {
                 unsafe { object::release::<Heap>(std::ptr::with_exposed_provenance_mut(heap)) };
             }
-            Backing::At { .. } => {}
+            Backing::At { .. } => {
+                if let Some(token) = self.token() {
+                    super::tokens::layer().object_gone(token);
+                }
+            }
         }
     }
+}
+
+/// The loaded token the resource object at `resource` stands at; none for
+/// no object of Ravana's or one of title memory.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn token_of(resource: usize) -> Option<u64> {
+    if !is_resource(resource) {
+        return None;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    unsafe { Object::<Resource>::state(object) }.token()
 }
 
 /// The heaps' table: the object methods, `GetDevice` and `GetDesc`.
@@ -626,11 +656,19 @@ pub unsafe extern "system" fn create_placed(
     unsafe { make(resource, iid, out) }
 }
 
+/// The layouts a resource is made in that write it: an object at a loaded
+/// token made in one is said.
+const WRITING_LAYOUTS: [u32; 9] = [2, 3, 4, 8, 10, 20, 23, 26, 29];
+
 /// A resource at an address (`CreatePlacedResourceX`, device slot 133):
 /// the newer description's plain start, in the card's own memory as a
 /// default heap gives, made in the common state; no description or
-/// address 0 is invalid. At a token, whose levels the card alone holds,
-/// it succeeds with no object, counted.
+/// address 0 is invalid. At a streamed level set's token, whose levels the
+/// card alone holds, it succeeds with no object, counted; at a loaded
+/// token it is an object standing for the token's texture, which no copy
+/// is made of, its layout field taken from the token's description where
+/// it leaves the pick to the library, said when made in a layout that
+/// writes, and the token living while it does.
 ///
 /// # Safety
 ///
@@ -640,7 +678,7 @@ pub unsafe extern "system" fn create_at(
     _device: *mut c_void,
     address: u64,
     description: *const ResourceDescription,
-    _layout: u32,
+    layout: u32,
     clear: *const [u32; 5],
     iid: *const GUID,
     out: *mut *mut c_void,
@@ -648,17 +686,30 @@ pub unsafe extern "system" fn create_at(
     if description.is_null() || address == 0 {
         return E_INVALIDARG;
     }
-    if super::tokens::is_token(address) {
-        super::tokens::layer().object_asked();
+    let tokens = super::tokens::layer();
+    let loaded = super::tokens::is_token(address) && tokens.is_loaded(address);
+    if super::tokens::is_token(address) && !loaded {
+        tokens.object_asked();
         if !out.is_null() {
             unsafe { out.write(std::ptr::null_mut()) };
         }
         return S_OK;
     }
+    let token = address;
     let Ok(address) = usize::try_from(address) else {
         return E_INVALIDARG;
     };
-    let description = unsafe { description.read_unaligned() };
+    let mut description = unsafe { description.read_unaligned() };
+    if loaded {
+        if WRITING_LAYOUTS.contains(&layout) {
+            tokens.object_misused(token, "made in a layout that writes");
+        }
+        if description.layout == 0
+            && let Some(key) = tokens.key(token)
+        {
+            description.layout = key[11];
+        }
+    }
     let properties = HeapProperties {
         kind: DEFAULT,
         cpu_page: 0,
@@ -675,12 +726,17 @@ pub unsafe extern "system" fn create_at(
         clear: unsafe { clear_value(clear) },
         pc: PcSide::default(),
     };
-    unsafe { make(resource, iid, out) }
+    let made = unsafe { make(resource, iid, out) };
+    if loaded && made == S_OK {
+        tokens.object_made(token);
+    }
+    made
 }
 
 /// `Map(subresource, range, out)`: the memory is always mapped; its
 /// address is written to `out` when there is one, and the Map noted for the
-/// title's lock events, as [`super::locks::mapped`] says.
+/// title's lock events, as [`super::locks::mapped`] says. An object at a
+/// loaded token has no memory the processor may reach: refused, and said.
 ///
 /// # Safety
 ///
@@ -691,8 +747,15 @@ unsafe extern "system" fn map(
     _range: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
+    let resource = unsafe { Object::<Resource>::state(this) };
+    if let Some(token) = resource.token() {
+        super::tokens::layer().object_misused(token, "mapped for the processor");
+        if !out.is_null() {
+            unsafe { out.write(std::ptr::null_mut()) };
+        }
+        return E_INVALIDARG;
+    }
     if !out.is_null() {
-        let resource = unsafe { Object::<Resource>::state(this) };
         let address = usize::try_from(resource.address()).unwrap_or(0);
         unsafe { out.write(std::ptr::with_exposed_provenance_mut(address)) };
     }
