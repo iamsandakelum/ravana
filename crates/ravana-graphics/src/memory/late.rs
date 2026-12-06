@@ -26,12 +26,12 @@
 //! A line a second counts the runs held, the touches that landed one, by
 //! the game and by Ravana, those asked for, the bytes landed late, the
 //! landings that went in at once and why, and the touches of ranges left
-//! on the card. The first touches are told with their addresses once, so
-//! a reader can be named from the image, and the first touches of ranges
-//! left on the card are warned of.
+//! on the card. The first touches are told with their addresses as they
+//! come, so a reader can be named from the image, and the first touches
+//! of ranges left on the card are warned of.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -80,8 +80,8 @@ const FIRST_TOUCHES: usize = 16;
 /// routine touched it.
 static FIRSTS: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
 
-/// Whether the first touches were told.
-static FIRSTS_TOLD: AtomicBool = AtomicBool::new(false);
+/// How many of the first touches were told.
+static FIRSTS_TOLD: AtomicUsize = AtomicUsize::new(0);
 
 /// The ranges left on the card held only to count their touches: first
 /// byte and end, as declared; two may overlap.
@@ -91,8 +91,8 @@ static LEFT: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 /// the touch.
 static LEFT_FIRSTS: Mutex<Vec<(usize, ravana_watch::held::Touch)>> = Mutex::new(Vec::new());
 
-/// Whether the first touches of ranges left on the card were told.
-static LEFT_TOLD: AtomicBool = AtomicBool::new(false);
+/// How many of the first touches of ranges left on the card were told.
+static LEFT_TOLD: AtomicUsize = AtomicUsize::new(0);
 
 /// What [`COUNTS`] counts, in order.
 #[derive(Debug, Clone, Copy)]
@@ -443,7 +443,7 @@ pub fn land_over(start: usize, length: usize) -> usize {
 }
 
 /// Tells, a frame over the second's `frames`, what the landings held back
-/// came to, and once the first touches with their addresses.
+/// came to, and the first touches with their addresses as they come.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -477,26 +477,27 @@ fn speak(frames: u64, _long: bool) {
         "shader writes landed at their first touch, per frame (RAVANA_LAND_LATE)"
     );
     tell_left_firsts();
-    let firsts = FIRSTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if firsts.len() == FIRST_TOUCHES && !FIRSTS_TOLD.swap(true, Ordering::Relaxed) {
-        let told: Vec<String> = firsts
-            .iter()
-            .map(|&(at, bytes, ours)| {
-                format!("{at:#x} {bytes} B{}", if ours { " (ours)" } else { "" })
-            })
-            .collect();
-        tracing::info!(target: "d3d12", touches = %told.join(", "), "the first touches of shader writes held back, by the game unless ours");
+    let told: Vec<String> = untold(&FIRSTS, &FIRSTS_TOLD)
+        .iter()
+        .map(|&(at, bytes, ours)| format!("{at:#x} {bytes} B{}", if ours { " (ours)" } else { "" }))
+        .collect();
+    if !told.is_empty() {
+        tracing::info!(target: "d3d12", touches = %told.join(", "), "first touches of shader writes held back, by the game unless ours");
     }
 }
 
-/// Warns once of the first touches of ranges left on the card, as soon as
-/// there is one: the premise that leaves them there says none come.
+/// The entries of `firsts` past the `told` first, which count as told
+/// from now on.
+fn untold<T: Clone>(firsts: &Mutex<Vec<T>>, told: &AtomicUsize) -> Vec<T> {
+    let kept = firsts.lock().unwrap_or_else(PoisonError::into_inner);
+    let from = told.swap(kept.len(), Ordering::Relaxed);
+    kept.get(from..).map_or_default(<[T]>::to_vec)
+}
+
+/// Warns of the first touches of ranges left on the card as they come:
+/// the premise that leaves them there says none come.
 fn tell_left_firsts() {
-    let firsts = LEFT_FIRSTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if firsts.is_empty() || LEFT_TOLD.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let told: Vec<String> = firsts
+    let told: Vec<String> = untold(&LEFT_FIRSTS, &LEFT_TOLD)
         .iter()
         .map(|&(at, touch)| {
             let kind = match (touch.ours, touch.write) {
@@ -507,7 +508,9 @@ fn tell_left_firsts() {
             format!("{at:#x} {kind}")
         })
         .collect();
-    tracing::warn!(target: "d3d12", touches = %told.join(", "), "shader writes left on the card in write-combined memory were touched on the processor, which reads what the game's memory holds there (RAVANA_WC_NO_BACK)");
+    if !told.is_empty() {
+        tracing::warn!(target: "d3d12", touches = %told.join(", "), "shader writes left on the card in write-combined memory were touched on the processor, which reads what the game's memory holds there (RAVANA_WC_NO_BACK)");
+    }
 }
 
 #[cfg(test)]

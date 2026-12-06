@@ -248,15 +248,18 @@ impl PcTexture {
 
     /// Its state after the lists submitted so far as legacy barriers know
     /// it: a laid copy's whole layout as the state that stands for it, the
-    /// common state where its subresources differ.
+    /// common state where its subresources differ; a layout no state stands
+    /// for exactly, and subresources apart, counted.
     pub fn state_now(&self) -> u32 {
         self.laid().map_or_else(
             || self.state(),
             |kept| {
-                kept.lock()
+                let layout = kept
+                    .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .layout_of(layouts::WHOLE)
-                    .map_or(COMMON, layouts::state_of)
+                    .layout_of(layouts::WHOLE);
+                laid::near_state(layout);
+                layout.map_or(COMMON, layouts::state_of)
             },
         )
     }
