@@ -177,6 +177,7 @@ unsafe fn placed(
         return;
     }
     let event = view.clone();
+    crate::resource::events::placing::event(&event);
     unsafe { put(handle, view) };
     crate::resource::events::placed(&event, handle);
 }

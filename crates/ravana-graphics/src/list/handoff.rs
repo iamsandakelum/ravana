@@ -298,9 +298,7 @@ impl Run {
         for side in &self.sides {
             crate::memory::uploaded::submitting(side.host.open_uses());
         }
-        crate::memory::uploaded::send(host);
-        crate::memory::feed::send(host);
-        let drained = crate::resource::tokens::send(host);
+        let drained = send_ahead(host);
         let LeadIns {
             leads,
             mut lists,
@@ -758,6 +756,18 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
         let start = copy.range().0;
         (start + from, start + to)
     })
+}
+
+/// Sends on `host` what goes ahead of a submission's lead-ins: the buffer
+/// objects' uploads, the fed heap's, the streamed levels' drain, which goes
+/// with the submission's lists and is given back, and the texture
+/// registry's drain in shadow.
+fn send_ahead(host: &Host) -> Option<crate::resource::tokens::Drained> {
+    crate::memory::uploaded::send(host);
+    crate::memory::feed::send(host);
+    let drained = crate::resource::tokens::send(host);
+    crate::resource::events::placing::drain_in_shadow();
+    drained
 }
 
 /// Makes again on `host`, before a submission's lists run, the slots that
