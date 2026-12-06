@@ -940,6 +940,41 @@ pub fn send(host: &Host) {
     count(Counted::Sent, u64::try_from(ups.len()).unwrap_or(0));
 }
 
+/// The buffers of allotments for the ledger: how many there are, their
+/// bytes, the bytes of the allotments living in them, those of them no
+/// allotment lives in, and the buffers by the share of their bytes
+/// allotments take, under a tenth, a quarter, a half, three quarters and
+/// the rest.
+pub fn holders_filled() -> (u64, u64, u64, u64, [u64; 5]) {
+    let held = state();
+    let Some(state) = held.as_ref() else {
+        return (0, 0, 0, 0, [0; 5]);
+    };
+    let mut live: HashMap<u32, u64> = HashMap::new();
+    for allotment in state.allotments.values() {
+        *live.entry(allotment.slot).or_default() += allotment.length;
+    }
+    let mut filled = [0_u64; 5];
+    let (mut bytes, mut used, mut empty) = (0, 0, 0);
+    for (slot, holder) in &state.holders {
+        let size = holder.buffer.size;
+        let taken = live.get(slot).copied().unwrap_or(0);
+        bytes += size;
+        used += taken;
+        if taken == 0 {
+            empty += 1;
+        }
+        let share = taken.saturating_mul(100) / size.max(1);
+        let bin = [10, 25, 50, 75]
+            .iter()
+            .position(|&bound| share < bound)
+            .unwrap_or(4);
+        filled[bin] += 1;
+    }
+    let count = u64::try_from(state.holders.len()).unwrap_or(u64::MAX);
+    (count, bytes, used, empty, filled)
+}
+
 /// Tells once a meter second what allotments did, when anything did: the
 /// allotments made and their kibibytes, those sent again after a fill and
 /// their kibibytes, those let go by a release and by their object's end

@@ -140,9 +140,11 @@ const MOST_SITES: usize = 40;
 /// blocks, what each site holds, the descriptor heaps, the structures'
 /// slabs, frame generation's estimate, the kept heaps of the card's own
 /// memory, and what none of these names, with the title's alias pool's
-/// size beside its copies; then what holds the blocks' pieces, by pool,
-/// and where levels only the card holds lie. Nothing unless allocations
-/// are counted.
+/// size beside its copies; then the alias pool's copies made while
+/// counting beside the title memory they stand for, and the buffers of
+/// allotments by how full they are; then what holds the blocks' pieces,
+/// by pool, and where levels only the card holds lie. Nothing unless
+/// allocations are counted.
 pub fn tell(card: (u64, u64)) {
     if !on() {
         return;
@@ -164,6 +166,9 @@ pub fn tell(card: (u64, u64)) {
     let unnamed = card.0.saturating_sub(named);
     let shown: Vec<(Site, u64, u64)> = sites.iter().copied().take(MOST_SITES).collect();
     tracing::info!(target: "d3d12", card_mib = mib(card.0), line_mib = mib(card.1), blocks_mib = mib(blocks), made_card_mib = mib(ledger_card), made_pc_mib = mib(ledger_pc), descriptor_heaps_mib = mib(descriptors), structures_mib = mib(structures), frame_generation_mib = mib(generation), card_heaps_mib = mib(heaps), unnamed_mib = mib(unnamed), alias_pool_reserved_mib = mib(super::census::pool_bytes()), sites = %told(&shown), "the card's memory by maker (RAVANA_CARD_LEDGER)");
+    let (aliases, alias_bytes, alias_covered) = super::owned::counted();
+    let (holders, holder_bytes, allotted, empty, filled) = super::allotted::holders_filled();
+    tracing::info!(target: "d3d12", alias_copies = aliases, alias_copies_mib = mib(alias_bytes), alias_title_mib = mib(alias_covered), allotment_buffers = holders, allotment_buffers_mib = mib(holder_bytes), allotments_mib = mib(allotted), empty_buffers = empty, under_tenth = filled[0], under_quarter = filled[1], under_half = filled[2], under_three_quarters = filled[3], fuller = filled[4], "the alias pool's copies beside the title memory they stand for, and the buffers of allotments by how full they are (RAVANA_CARD_LEDGER)");
     let now = crate::resource::room::now_ms();
     let frame = crate::queue::presents();
     let holders =
