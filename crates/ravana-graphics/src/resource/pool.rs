@@ -204,7 +204,7 @@ fn chosen(
 /// placed on 4 KiB (1), with its piece; none for one of the PC's pool or
 /// one made apart.
 fn piece_of(texture: &ID3D12Resource) -> Option<(usize, Piece)> {
-    let mut size = u32::try_from(std::mem::size_of::<*mut c_void>()).ok()?;
+    let mut size = u32::try_from(size_of::<*mut c_void>()).ok()?;
     let mut object: *mut c_void = std::ptr::null_mut();
     unsafe { texture.GetPrivateData(&KEY, &raw mut size, Some((&raw mut object).cast())) }.ok()?;
     if object.is_null() {
@@ -215,9 +215,9 @@ fn piece_of(texture: &ID3D12Resource) -> Option<(usize, Piece)> {
         (reclaim.pool, reclaim.piece)
     };
     unsafe { release(object) };
-    if std::ptr::eq(pool, &CARD) {
+    if std::ptr::eq(pool, &raw const CARD) {
         Some((0, piece))
-    } else if std::ptr::eq(pool, &SMALL_POOL) {
+    } else if std::ptr::eq(pool, &raw const SMALL_POOL) {
         Some((1, piece))
     } else {
         None
