@@ -29,7 +29,7 @@
 //! more copies, the pass refreshes only textures that have their copies
 //! and holds the other slots back until room comes back, spec 06 3.20.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -42,7 +42,7 @@ use super::footprints::{Footprints, Levels, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
 use super::{away, notices};
 use crate::descriptor::VIEWS;
-use crate::descriptor::heap::{DescriptorHeap, heap_of};
+use crate::descriptor::heap::{DescriptorHeap, Marked, heap_of};
 use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot};
 use crate::descriptor::standin::{self, Until};
 use crate::descriptor::view::TitleView;
@@ -436,13 +436,11 @@ fn count_time(began: Instant, baking: bool) {
 /// A range of title memory and the copy holding it.
 type Range = (Arc<TitleCopy>, u64, u64);
 
-/// The buffer slots of a view heap and what the buffer pass learnt.
+/// What the buffer pass of a view heap learnt, its own: the slots showing
+/// buffer views are kept beside it, a bit each, as every slot made changes
+/// them.
 #[derive(Debug, Default)]
 struct BufferSlots {
-    /// The slots showing buffer views.
-    all: BTreeSet<u32>,
-    /// The slots made since the last pass that show buffer views or did.
-    changed: BTreeSet<u32>,
     /// The copy and range of title memory each slot looked at reads.
     ranges: HashMap<u32, Range>,
     /// The passes run.
@@ -463,8 +461,14 @@ pub struct HeapState {
     pub shadow: Arc<Shadow>,
     /// Its table stamps.
     pub stamps: Stamps,
-    /// Its buffer slots.
+    /// What its buffer pass learnt, locked by the pass alone.
     buffers: Mutex<BufferSlots>,
+    /// The slots showing buffer views, a bit each, changed with no lock as
+    /// slots are made.
+    buffer_slots: Marked,
+    /// The slots made since the last buffer pass that show buffer views or
+    /// did, a bit each, taken by the pass.
+    changed_buffers: Marked,
     /// Where its placed texture views lie.
     footprints: Mutex<Footprints>,
     /// The slots that may be noted in the footprints, a bit each: set
@@ -483,6 +487,8 @@ impl HeapState {
             shadow,
             stamps: Stamps::new(slots),
             buffers: Mutex::new(BufferSlots::default()),
+            buffer_slots: Marked::new(slots),
+            changed_buffers: Marked::new(slots),
             footprints: Mutex::new(Footprints::new(Staleness::chosen())),
             spanned: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
@@ -526,9 +532,11 @@ impl HeapState {
     }
 }
 
-/// The state of each title view heap, by the handle of its first slot.
-static STATES: LazyLock<Mutex<HashMap<usize, Arc<HeapState>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The states of the view heaps alive, for the rare readers that look at
+/// every heap's: each put in once, as its heap's state is made, and taken
+/// out as its heap goes. A slot made, a table read and a pass reach their
+/// own heap's state through the heap, without this lock.
+static STATES: Mutex<Vec<Arc<HeapState>>> = Mutex::new(Vec::new());
 
 /// Whether the backlogs' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
@@ -547,21 +555,35 @@ fn count_made(bytes: u64) {
     }
 }
 
-/// The state of the title view heap `heap`, made at its first asking, the
-/// backlogs' line given to the meter with the first; none for a sampler
-/// heap.
-pub fn state_of(heap: &DescriptorHeap) -> Option<Arc<HeapState>> {
+/// The state of the title view heap `heap`, kept on the heap: made at its
+/// first asking, when it is put among the states every heap's readers look
+/// at and the backlogs' line is given to the meter with the first; after
+/// that one atomic load, with no lock and no count of references taken.
+/// None for a sampler heap.
+pub fn state_of(heap: &DescriptorHeap) -> Option<&HeapState> {
     if heap.kind() != VIEWS {
         return None;
     }
-    let mut states = STATES.lock().unwrap_or_else(PoisonError::into_inner);
-    let state = states.entry(heap.start()).or_insert_with(|| {
+    Some(heap.passes(|| {
         if !TELLING.swap(true, Ordering::Relaxed) {
             crate::output::meter::add_speaker(speak_backlogs);
         }
-        Arc::new(HeapState::new(heap.count()))
-    });
-    Some(Arc::clone(state))
+        let state = Arc::new(HeapState::new(heap.count()));
+        STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&state));
+        state
+    }))
+}
+
+/// The states of the view heaps alive, each with its count of references
+/// taken, for a reader that looks at every heap's.
+fn every_state() -> Vec<Arc<HeapState>> {
+    STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Tells, on the meter's longer lines, what the view heaps' pick backlogs
@@ -583,14 +605,8 @@ fn speak_backlogs(_frames: u64, long: bool) {
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let frame = crate::frames_begun();
-    let states: Vec<Arc<HeapState>> = STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .values()
-        .cloned()
-        .collect();
     let mut all = Census::default();
-    for state in states {
+    for state in every_state() {
         let census = state
             .backlog
             .lock()
@@ -621,16 +637,17 @@ fn speak_backlogs(_frames: u64, long: bool) {
     );
 }
 
-/// Forgets the state of the view heap `heap`, as the title lets it go, so
-/// a heap made later at its start begins with none of its slots' notes.
+/// Takes the state of the view heap `heap` out of those every heap's
+/// readers look at, as the title lets the heap go and its state goes with
+/// it; a heap made later at its start begins with a state of its own.
 pub fn forget_heap(heap: &DescriptorHeap) {
-    if heap.kind() != VIEWS {
+    let Some(state) = heap.passes_made() else {
         return;
-    }
+    };
     STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .remove(&heap.start());
+        .retain(|kept| !Arc::ptr_eq(kept, state));
 }
 
 /// What changed in the backlogs: their write numbers summed, which grows
@@ -639,7 +656,7 @@ pub fn news() -> u64 {
     STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .values()
+        .iter()
         .map(|state| state.shadow.counter())
         .sum()
 }
@@ -758,13 +775,7 @@ fn placed_levels(view: &TitleView, start: u64) -> Option<Levels> {
 /// the view heaps' slots show, spec 05 2.13, the level a copy of it may
 /// start at; none where no noted slot views it.
 pub fn first_viewed(start: u64) -> Option<u32> {
-    let states: Vec<Arc<HeapState>> = STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .values()
-        .cloned()
-        .collect();
-    states
+    every_state()
         .iter()
         .filter_map(|state| state.footprints().lowest_level_at(start))
         .min()
@@ -877,15 +888,11 @@ pub fn slot_made(
             backlog.remove(old);
         }
     }
-    {
-        let buffer = view.and_then(buffer_memory).is_some();
-        let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
-        if buffer {
-            buffers.all.insert(slot);
-            buffers.changed.insert(slot);
-        } else if buffers.all.remove(&slot) {
-            buffers.changed.insert(slot);
-        }
+    if view.and_then(buffer_memory).is_some() {
+        state.buffer_slots.mark_one(slot);
+        state.changed_buffers.mark_one(slot);
+    } else if state.buffer_slots.unmark(slot) {
+        state.changed_buffers.mark_one(slot);
     }
     outdated
 }
@@ -904,7 +911,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         return false;
     };
     let frame = crate::frames_begun();
-    let look: Vec<u32> = {
+    let (whole, part) = {
         let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         if buffers.frame == Some(frame) {
             return false;
@@ -913,16 +920,16 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         let whole = buffers.passes == 0 || !HEAP_SPREAD.on();
         let part = buffers.passes % SPREAD_PARTS;
         buffers.passes = buffers.passes.wrapping_add(1);
-        let mut look: BTreeSet<u32> = std::mem::take(&mut buffers.changed);
-        look.extend(
-            buffers
-                .all
-                .iter()
-                .copied()
-                .filter(|slot| whole || slot % SPREAD_PARTS == part),
-        );
-        look.into_iter().collect()
+        (whole, part)
     };
+    let mut look = state.changed_buffers.take_marked();
+    look.extend(
+        state
+            .buffer_slots
+            .marked(|slot| whole || slot % SPREAD_PARTS == part),
+    );
+    look.sort_unstable();
+    look.dedup();
     let found: Vec<(u32, Option<Range>)> = look
         .into_iter()
         .map(|slot| {
@@ -935,7 +942,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         .collect();
     let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
     for (slot, range) in found {
-        let kept = range.filter(|_| buffers.all.contains(&slot));
+        let kept = range.filter(|_| state.buffer_slots.is_marked(slot));
         if let Some(range) = kept {
             buffers.ranges.insert(slot, range);
         } else {
@@ -1225,7 +1232,7 @@ pub unsafe fn texture_pass(
     let (spent, nanos) = spent_in(frame);
     let hold = hold_back(since_last_pass());
     let mut rooms = room_at_start();
-    let due = due_slots(&state, frame, baking, rooms.0);
+    let due = due_slots(state, frame, baking, rooms.0);
     let (budget, catching_up) = catch_up(budget, due.len(), baking, rooms.0 || rooms.1);
     let most_bytes = pass_bytes(budget, spent);
     let began = Instant::now();
