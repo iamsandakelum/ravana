@@ -198,10 +198,11 @@ fn motion_takes_points_where_the_earlier_camera_saw_them() {
 }
 
 /// A frame given the game's camera carries its projection, place, axes and
-/// shape; with none earlier its motion is none and its history starts
-/// again, and the next frame carries the motion from it; a camera not
-/// taken, or none read, leaves the stand-in's constants and the next camera
-/// taken starts again; each is counted.
+/// shape, leaving the history's reset to its caller; with none earlier its
+/// motion is none and a reset is due, and the next frame carries the motion
+/// from it with none due; a camera not taken, or none read, leaves the
+/// stand-in's constants with no reset due, and the next camera taken is
+/// due one again; each is counted.
 #[test]
 fn frames_carry_the_game_s_camera() {
     let view = dispatch().planes_in_order();
@@ -214,10 +215,10 @@ fn frames_carry_the_game_s_camera() {
     };
     let _ = counts_since();
     let first = camera([1000.0, -2000.0, 35.0], 0.30);
+    assert!(reset_due(Some(&first), &view));
     let mut given = stand_in;
     fill(&mut given, Some(&first), &view);
-    assert_eq!(given.switches[abi::RESET], abi::YES);
-    assert!(reset_due());
+    assert_eq!(given.switches[abi::RESET], abi::NO);
     assert_eq!((given.matrices[3], given.matrices[4]), (SAME, SAME));
     assert_eq!(
         given.matrices[0],
@@ -230,10 +231,9 @@ fn frames_carry_the_game_s_camera() {
     assert_eq!(given.axes[3], [-sin, cos, 0.0]);
     assert_eq!(given.planes[3], 16.0 / 9.0);
     let second = camera([1003.5, -1998.0, 35.4], 0.34);
+    assert!(!reset_due(Some(&second), &view));
     let mut next = stand_in;
     fill(&mut next, Some(&second), &view);
-    assert_eq!(next.switches[abi::RESET], abi::NO);
-    assert!(!reset_due());
     let (earlier, now) = (
         Seen::of(&first, &view).unwrap(),
         Seen::of(&second, &view).unwrap(),
@@ -246,24 +246,22 @@ fn frames_carry_the_game_s_camera() {
         next.matrices[4],
         single(&earlier.clip_to_clip(&now, now.place))
     );
+    let wider = Camera {
+        fov_degrees: 70.0,
+        ..second
+    };
+    assert!(!reset_due(Some(&wider), &view));
     let mut kept = stand_in;
-    fill(
-        &mut kept,
-        Some(&Camera {
-            fov_degrees: 70.0,
-            ..second
-        }),
-        &view,
-    );
+    fill(&mut kept, Some(&wider), &view);
     assert!(unchanged(&kept));
-    assert!(!reset_due());
+    assert!(reset_due(Some(&second), &view));
+    assert!(!reset_due(Some(&wider), &view));
+    assert!(!reset_due(None, &view));
     let mut again = stand_in;
     fill(&mut again, Some(&second), &view);
-    assert_eq!(again.switches[abi::RESET], abi::YES);
-    assert!(reset_due());
+    assert_eq!(again.matrices[3], SAME);
     let mut unread = stand_in;
     fill(&mut unread, None, &view);
     assert!(unchanged(&unread));
-    assert!(!reset_due());
     assert_eq!(counts_since(), [3, 1, 1]);
 }

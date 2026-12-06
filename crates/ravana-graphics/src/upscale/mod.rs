@@ -16,6 +16,8 @@ pub mod generation;
 pub mod abi;
 pub mod camera;
 pub mod fidelityfx;
+pub mod hudless;
+pub(crate) mod kept;
 pub mod library;
 pub(crate) mod markers;
 pub mod plan;

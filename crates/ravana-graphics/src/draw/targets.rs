@@ -52,6 +52,15 @@ impl TargetStates {
             .collect()
     }
 
+    /// The one render target bound, with no other and no depth target;
+    /// none otherwise.
+    pub(crate) fn sole_colour(&self) -> Option<Arc<PcTexture>> {
+        match (self.colours.as_slice(), &self.depth) {
+            ([colour], None) => Some(Arc::clone(colour)),
+            _ => None,
+        }
+    }
+
     /// The targets just bound: `colours`, wanted in rendering, and
     /// `depth`, wanted in the state its view asks.
     pub(crate) fn bound(

@@ -262,13 +262,13 @@ fn camera_constants(streamline: &crate::upscale::library::Library) {
             fov_degrees: 50.0,
             aspect: 16.0 / 9.0,
         };
+        let due = crate::upscale::camera::reset_due(Some(&camera), &view);
+        assert_eq!(due, frame == 7, "frame {frame}");
         let mut constants = view.constants([1.0; 2], [1.0; 2]);
         crate::upscale::camera::fill(&mut constants, Some(&camera), &view);
-        assert_eq!(
-            crate::upscale::camera::reset_due(),
-            frame == 7,
-            "frame {frame}"
-        );
+        if due {
+            constants.switches[abi::RESET] = abi::YES;
+        }
         let mut token: *mut abi::Token = std::ptr::null_mut();
         assert_eq!(
             unsafe { (streamline.new_token)(&raw mut token, &raw const frame) },

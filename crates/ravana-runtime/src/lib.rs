@@ -15,6 +15,7 @@
 mod allocator;
 mod allotted;
 mod bind;
+mod blur;
 mod book;
 mod camera;
 mod changes;
@@ -384,6 +385,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     combined::install(base, BUILD.get());
     constants::install(base, BUILD.get());
     rays::install(base, BUILD.get());
+    blur::install(BUILD.get());
     settings::install(base, BUILD.get());
     phases::install(base, BUILD.get());
     structures::install(base, BUILD.get());

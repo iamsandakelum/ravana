@@ -143,7 +143,7 @@ pub(crate) fn chosen(text: &str, offered: &[GameSetting]) -> (Picked, Vec<String
 }
 
 /// The bits `block` holds for `setting`; 0 where the block is too short.
-fn bits(block: &[u8], setting: &GameSetting) -> u32 {
+pub(crate) fn bits(block: &[u8], setting: &GameSetting) -> u32 {
     let width = setting.storage.width();
     let mut word = [0_u8; 4];
     if let (Some(from), Some(to)) = (
@@ -156,7 +156,7 @@ fn bits(block: &[u8], setting: &GameSetting) -> u32 {
 }
 
 /// Writes `value` into `block` for `setting`, in its width.
-fn put_bits(block: &mut [u8], setting: &GameSetting, value: u32) {
+pub(crate) fn put_bits(block: &mut [u8], setting: &GameSetting, value: u32) {
     let width = setting.storage.width();
     if let Some(to) = block.get_mut(setting.at..setting.at + width) {
         to.copy_from_slice(&value.to_le_bytes()[..width]);
@@ -270,6 +270,15 @@ pub(crate) fn change(key: &str, value: Option<&str>) -> Result<Takes, String> {
     Ok(setting.takes)
 }
 
+/// Queues `bits` for `setting` for the manager's next check, as a change
+/// of Ravana's own made while the game runs, beside those of the menu.
+pub(crate) fn queue(setting: GameSetting, bits: u32) {
+    let mut queued = lock(&QUEUED);
+    queued.retain(|(known, _)| known.key != setting.key);
+    queued.push((setting, bits));
+    WAITING.store(true, Ordering::Release);
+}
+
 /// The setting of `offered` that `key` names, any case, the choice `value`
 /// names among its values, or none for the game's own value, and the bits
 /// the setting takes: the choice's, or the game's own as `own` holds them
@@ -297,14 +306,17 @@ fn changed(
 
 /// In the place of the settings manager's check `needs_update(manager)`,
 /// which the game asks every frame on the thread that runs the manager's
-/// update, before the update may run: the changes queued are handed to the
-/// manager the apply ran on, then the function as it was, which then finds
-/// the pending block for the update to commit in the same frame.
+/// update, before the update may run: motion blur's strength queued anew
+/// where the frames frame generation shows changed (`crate::blur`), the
+/// changes queued handed to the manager the apply ran on, then the
+/// function as it was, which then finds the pending block for the update
+/// to commit in the same frame.
 ///
 /// # Safety
 ///
 /// `manager` is the game's settings manager, at the start of its check.
 unsafe extern "system" fn checking(manager: usize) -> u64 {
+    crate::blur::check();
     if WAITING.load(Ordering::Acquire)
         && manager != 0
         && manager == MANAGER.load(Ordering::Acquire)

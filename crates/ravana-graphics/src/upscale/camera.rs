@@ -292,10 +292,6 @@ impl Seen {
 /// one's motion.
 static EARLIER: Mutex<Option<Seen>> = Mutex::new(None);
 
-/// Whether the frame [`fill`] gave constants last had the game's camera
-/// and none earlier to move from.
-static RESET_DUE: AtomicBool = AtomicBool::new(false);
-
 /// Frames given the game's camera, frames whose camera was not read and
 /// frames whose camera was not taken, since the last line.
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -319,9 +315,10 @@ static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 /// camera, the game's `camera` read as the dispatch was recorded, when it
 /// is taken: its projection and the inverse, the motion of its clip space
 /// to the earlier camera's and back, its place, axes and shape; with no
-/// earlier camera the motion stays none and the history starts again. A
-/// camera not read or not taken leaves the constants as they are, counted
-/// while the switch is on, and the next camera taken has none earlier.
+/// earlier camera the motion stays none, the history starting again as
+/// [`reset_due`] told before. A camera not read or not taken leaves the
+/// constants as they are, counted while the switch is on, and the next
+/// camera taken has none earlier.
 pub(crate) fn fill(constants: &mut abi::Constants, camera: Option<&Camera>, view: &View) {
     let mut earlier = EARLIER.lock().unwrap_or_else(PoisonError::into_inner);
     let taken = camera.map(|camera| (camera, Seen::of(camera, view)));
@@ -329,7 +326,6 @@ pub(crate) fn fill(constants: &mut abi::Constants, camera: Option<&Camera>, view
         Some((_, Ok(seen))) => seen,
         Some((camera, Err(why))) => {
             *earlier = None;
-            RESET_DUE.store(false, Ordering::Relaxed);
             COUNTS[REFUSED].fetch_add(1, Ordering::Relaxed);
             if !REFUSED_SAID.swap(true, Ordering::Relaxed) {
                 tracing::warn!(target: "d3d12", ?why, ?camera, near = view.near, far = view.far, fov_y = view.fov_y, "DLSS Frame Generation keeps its stand-in camera for a frame: the game's view record is not the camera of its upscale dispatch; such frames are counted on its line");
@@ -338,7 +334,6 @@ pub(crate) fn fill(constants: &mut abi::Constants, camera: Option<&Camera>, view
         }
         None => {
             *earlier = None;
-            RESET_DUE.store(false, Ordering::Relaxed);
             if GAME_CAMERA.on() {
                 COUNTS[UNREAD].fetch_add(1, Ordering::Relaxed);
             }
@@ -359,11 +354,6 @@ pub(crate) fn fill(constants: &mut abi::Constants, camera: Option<&Camera>, view
     }
     constants.axes = seen.kept_axes();
     constants.planes[SHAPE] = seen.shape;
-    let due = motion.is_none();
-    if due {
-        constants.switches[abi::RESET] = abi::YES;
-    }
-    RESET_DUE.store(due, Ordering::Relaxed);
     *earlier = Some(seen);
     COUNTS[TAKEN].fetch_add(1, Ordering::Relaxed);
     if !TAKEN_SAID.swap(true, Ordering::Relaxed) {
@@ -371,10 +361,13 @@ pub(crate) fn fill(constants: &mut abi::Constants, camera: Option<&Camera>, view
     }
 }
 
-/// Whether the frame given constants last had the game's camera with none
-/// earlier to move from, so its history starts again.
-pub fn reset_due() -> bool {
-    RESET_DUE.load(Ordering::Relaxed)
+/// Whether the frame about to be given constants with the game's `camera`,
+/// read as its dispatch `view` was recorded, starts the history again: its
+/// camera is taken and no frame before it had one to move from. Asked
+/// before [`fill`] gives that frame its constants.
+pub(crate) fn reset_due(camera: Option<&Camera>, view: &View) -> bool {
+    let earlier = EARLIER.lock().unwrap_or_else(PoisonError::into_inner);
+    earlier.is_none() && camera.is_some_and(|camera| Seen::of(camera, view).is_ok())
 }
 
 /// Frames given the game's camera, frames whose camera was not read and
