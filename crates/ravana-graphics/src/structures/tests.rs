@@ -2,9 +2,9 @@
 //! host builds from, structures ended by others over their bytes, and, on
 //! the card, levels built, updated, copied and refused, built from the
 //! console's packed indices and quantised positions, ended as the title
-//! gives their memory back, and the reasons an instance names none; each
-//! card test ends with the debug layer, when it is on, having said
-//! nothing.
+//! gives their memory back, compacted, and the reasons an instance names
+//! none; each card test ends with the debug layer, when it is on, having
+//! said nothing.
 
 use std::collections::BTreeMap;
 use std::sync::PoisonError;
@@ -18,9 +18,9 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::nameless::Why;
 use super::slabs::{give_range, scratch_size, take_range};
 use super::{
-    ALLOW_UPDATE, BLOCKS, BOOK, COUNTS, Inputs, Instances, Job, Refusal, Triangles,
-    UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made, given_back, overlapping,
-    record_copy, record_jobs, shape_of,
+    ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, COMPACTED, COUNTS, Inputs, Instances, Job,
+    Refusal, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES, at,
+    block_made, given_back, overlapping, record_copy, record_jobs, shape_of,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -236,7 +236,7 @@ fn structures_are_built_on_the_card() {
     record_jobs(host, &mut list, &[update], false);
     assert_eq!(at(bottom).unwrap().0, bottom_gpu);
     assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
-    record_copy(host, &mut list, copied, bottom);
+    record_copy(host, &mut list, (copied, bottom), false);
     let (copy_gpu, copy_top) = at(copied).unwrap();
     assert!(!copy_top && copy_gpu != bottom_gpu);
     let built = [bottom, top, copied];
@@ -447,7 +447,7 @@ fn triangles_are_copied_on_the_card() {
         job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles])),
     ];
     record_jobs(host, &mut list, &jobs, false);
-    record_copy(host, &mut list, copied, bottom);
+    record_copy(host, &mut list, (copied, bottom), false);
     let pieces = {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         [bottom, top, copied].map(|address| book.get(&address).unwrap().copy.clone().unwrap())
@@ -531,5 +531,147 @@ fn nameless_instances_are_sorted_by_why() {
     assert_eq!(why(ended), Why::Ended);
     assert_eq!(why(block + 0x7000), Why::Unbuilt);
     assert_eq!(why(0x7D00_0000), Why::Other);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: a bottom level built to be compacted has the card write
+/// its compacted size as its build ends, within its range; a copy asked to
+/// compact before the build ran is made as a clone, counted, and one asked
+/// once it ran takes a range of that size, counted, the card's own size of
+/// it fitting, and is not compacted again; the debug layer, when it is on,
+/// says nothing.
+#[test]
+fn structures_are_compacted_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, early, compacted) = (0x7E30_0000_0000_u64, 0x7E30_0010_0000, 0x7E30_0020_0000);
+    let mut list = HostList::fresh(host).unwrap();
+    let triangles = Inputs::Bottom(vec![triangle(&vertices, &indices)]);
+    record_jobs(
+        host,
+        &mut list,
+        &[job(bottom, ALLOW_COMPACTION, 0, triangles)],
+        false,
+    );
+    let unread = COUNTS[UNCOMPACTED].load(Ordering::Relaxed);
+    record_copy(host, &mut list, (early, bottom), true);
+    assert_eq!(COUNTS[UNCOMPACTED].load(Ordering::Relaxed), unread + 1);
+    brought_up(
+        host,
+        vertices.as_ptr().expose_provenance(),
+        size_of_val(&vertices),
+    );
+    brought_up(
+        host,
+        indices.as_ptr().expose_provenance(),
+        size_of_val(&indices),
+    );
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    list.recycle();
+    let (size, len) = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let standing = book.get(&bottom).unwrap();
+        (
+            standing.compacted.as_ref().unwrap().read(),
+            standing.range.len(),
+        )
+    };
+    assert!(size > 0 && size <= len, "{size} {len}");
+    let count = COUNTS[COMPACTED].load(Ordering::Relaxed);
+    let mut list = HostList::fresh(host).unwrap();
+    record_copy(host, &mut list, (compacted, bottom), true);
+    assert_eq!(COUNTS[COMPACTED].load(Ordering::Relaxed), count + 1);
+    {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let made = book.get(&compacted).unwrap();
+        assert_eq!(made.range.len(), size.div_ceil(256) * 256);
+        assert!(made.compacted.is_none());
+    }
+    let sizes = sizes_on_the_card(host, list, &[compacted]);
+    assert!(sizes[0] > 0 && sizes[0] <= size, "{sizes:?} {size}");
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card, with compaction on Ravana's own asked on the test's
+/// thread: a bottom level built neither for updates nor to be compacted is
+/// built to be compacted and waits until the card wrote its compacted size;
+/// the next call starts by copying it compacted into a range of that size,
+/// which its entry in the book takes, compacted for good, the card's own
+/// size of it fitting; the debug layer, when it is on, says nothing.
+#[test]
+fn structures_are_compacted_on_ravanas_own() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    super::OWN_TESTED.set(true);
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, other) = (0x7E40_0000_0000_u64, 0x7E40_0010_0000);
+    let mut list = HostList::fresh(host).unwrap();
+    let triangles = || Inputs::Bottom(vec![triangle(&vertices, &indices)]);
+    record_jobs(host, &mut list, &[job(bottom, 0, 0, triangles())], false);
+    let built = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let standing = book.get(&bottom).unwrap();
+        assert!(standing.compacted.is_some());
+        standing.range.len()
+    };
+    brought_up(
+        host,
+        vertices.as_ptr().expose_provenance(),
+        size_of_val(&vertices),
+    );
+    brought_up(
+        host,
+        indices.as_ptr().expose_provenance(),
+        size_of_val(&indices),
+    );
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    list.recycle();
+    let size = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        book.get(&bottom)
+            .unwrap()
+            .compacted
+            .as_ref()
+            .unwrap()
+            .read()
+    };
+    assert!(size > 0 && size <= built, "{size} {built}");
+    let mut list = HostList::fresh(host).unwrap();
+    record_jobs(
+        host,
+        &mut list,
+        &[job(other, ALLOW_UPDATE, 0, triangles())],
+        false,
+    );
+    {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let compacted = book.get(&bottom).unwrap();
+        assert_eq!(compacted.range.len(), size.div_ceil(256) * 256);
+        assert!(compacted.compacted.is_none());
+    }
+    let sizes = sizes_on_the_card(host, list, &[bottom]);
+    assert!(sizes[0] > 0 && sizes[0] <= size, "{sizes:?} {size}");
+    super::OWN_TESTED.set(false);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
