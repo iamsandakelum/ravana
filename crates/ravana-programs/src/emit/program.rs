@@ -211,6 +211,9 @@ pub struct Finished {
     pub root_srvs: Vec<u32>,
     /// The title's root parameters it reads and writes as root UAVs.
     pub root_uavs: Vec<u32>,
+    /// The root SRV registers of the host top levels its ray queries
+    /// trace.
+    pub structures: Vec<u32>,
     /// The wave size it needs the host to run it with, if it needs one.
     pub wave_size: Option<u32>,
     /// Why some lane of it may see a value other than the console's, one
@@ -263,6 +266,8 @@ pub struct Program {
     comparisons: u64,
     /// The title's root view handles, by class and root parameter.
     roots: BTreeMap<(Class, u32), Value>,
+    /// The host top levels' handles, by root SRV register.
+    structures: BTreeMap<u32, Value>,
     /// The dwords of the memory the thread group shares.
     shared_dwords: u32,
     /// That memory, once made.
@@ -300,6 +305,7 @@ impl Program {
             samplers: BTreeMap::new(),
             comparisons: 0,
             roots: BTreeMap::new(),
+            structures: BTreeMap::new(),
             shared_dwords: 0,
             shared: None,
             ordered: Vec::new(),
@@ -401,6 +407,22 @@ impl Program {
         }
         let handle = self.bound(class, ROOT_SPACE, slot, described);
         self.roots.insert((class, slot), handle);
+        handle
+    }
+
+    /// The host top level bound at the root SRV `register` of the root
+    /// views' space, a ray-tracing structure, made once.
+    pub fn structure(&mut self, register: u32) -> Value {
+        if let Some(&handle) = self.structures.get(&register) {
+            return handle;
+        }
+        let handle = self.bound(
+            Class::Srv,
+            ROOT_SPACE,
+            register,
+            [properties::ACCELERATION_STRUCTURE, 0],
+        );
+        self.structures.insert(register, handle);
         handle
     }
 
@@ -749,6 +771,7 @@ impl Program {
             root_cbvs: self.slots(Class::Cbv),
             root_srvs: self.slots(Class::Srv),
             root_uavs: self.slots(Class::Uav),
+            structures: self.structures.keys().copied().collect(),
             wave_size: self.wave_size,
             inexact: self.inexact.iter().copied().collect(),
             ordered: self.ordered,
@@ -895,7 +918,7 @@ impl Program {
         let read = self
             .module
             .structure(Some("struct.ByteAddressBuffer"), &[int]);
-        let srvs: Vec<Metadata> = (0..)
+        let mut srvs: Vec<Metadata> = (0..)
             .zip(self.slots(Class::Srv))
             .map(|(id, slot)| {
                 self.module.raw_buffer_srv(Bound {
@@ -906,6 +929,21 @@ impl Program {
                 })
             })
             .collect();
+        if !self.structures.is_empty() {
+            let traced = self
+                .module
+                .structure(Some("struct.RaytracingAccelerationStructure"), &[int]);
+            let registers: Vec<u32> = self.structures.keys().copied().collect();
+            for register in registers {
+                let record = self.module.acceleration_structure(Bound {
+                    id: list_index(&srvs),
+                    ty: traced,
+                    register,
+                    space: ROOT_SPACE,
+                });
+                srvs.push(record);
+            }
+        }
         let written = self
             .module
             .structure(Some("struct.RWByteAddressBuffer"), &[int]);
@@ -959,6 +997,14 @@ impl Program {
             .slots(Class::Srv)
             .into_iter()
             .map(|slot| record(RAW_SRV_RECORD, ROOT_SPACE, slot, properties::RAW_BUFFER));
+        let structures = self.structures.keys().map(|&register| {
+            record(
+                RAW_SRV_RECORD,
+                ROOT_SPACE,
+                register,
+                properties::ACCELERATION_STRUCTURE,
+            )
+        });
         let uavs = self
             .slots(Class::Uav)
             .into_iter()
@@ -978,6 +1024,7 @@ impl Program {
             .chain(cbvs)
             .chain(samplers)
             .chain(srvs)
+            .chain(structures)
             .chain(uavs)
             .chain(ordered)
             .collect()

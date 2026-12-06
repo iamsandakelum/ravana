@@ -13,7 +13,10 @@
 //! points at the medium size, smaller or larger as the settings file says,
 //! and the panels shrink together to fit the output, never below ten
 //! points; on an output too small even then, what does not fit is cut off
-//! at the bottom and the right.
+//! at the bottom and the right. While the settings menu shows, each press
+//! wakes the thread, which does it and draws the menu again in the middle
+//! of the output when it changed, trying again soon while the place it
+//! goes into is still read.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -28,6 +31,7 @@ use super::extended;
 use super::figures::{self, Card, Figures};
 use super::frames::Frames;
 use super::handoff::{Writer, handoff};
+use super::menu::Side;
 use super::paint::{Look, Picture, paint};
 use super::panel::Panel;
 use super::pill;
@@ -35,13 +39,16 @@ use super::ring::Reading;
 use super::sheets::{self, Output, Placed, Slot};
 use super::status::{Counter, History, Sources};
 use super::{
-    BYTES, COUNTER, EXTENDED, LAYER_WANTED, LONGEST, NANOS, OUTPUT, PRESENTS, RING, SHOWING, SPENT,
-    STATUS, UPLOADS, status,
+    BYTES, COUNTER, EXTENDED, LAYER_WANTED, LONGEST, MENU, NANOS, OUTPUT, PRESENTS, RING, SHOWING,
+    SPENT, STATUS, UPLOADS, status,
 };
 use crate::host::Host;
 
 /// How long the thread rests between wakes while a panel shows.
 const TICK: Duration = Duration::from_millis(250);
+
+/// How long it rests while a drawing of the menu is owed.
+const HURRY: Duration = Duration::from_millis(10);
 
 /// How often the full panel is drawn again.
 const FULL_EVERY: Duration = Duration::from_millis(500);
@@ -116,7 +123,8 @@ fn run(writer: Writer<Slot>) {
         }
         let woke = Instant::now();
         worker.tick(showing, woke);
-        std::thread::park_timeout(TICK.saturating_sub(woke.elapsed()));
+        let rest = if worker.menu.owed() { HURRY } else { TICK };
+        std::thread::park_timeout(rest.saturating_sub(woke.elapsed()));
     }
 }
 
@@ -164,15 +172,17 @@ struct Worker {
     drawn: Option<(Instant, u32, Output)>,
     /// The letters drawn, with their cell height.
     letters: Option<(u32, Letters)>,
-    /// The pictures drawn into: the counter's, the full panel's and the
-    /// extended figures'.
-    pictures: [Picture; 3],
+    /// The pictures drawn into: the counter's, the full panel's, the
+    /// extended figures' and the menu's.
+    pictures: [Picture; 4],
     /// The counter's line the counter's picture holds, and the height of
     /// the letters it was drawn at.
     counted: Option<(Counter, u32)>,
     /// The program covered panels are laid with, for the output's format,
     /// or that it could not be made for it.
     blender: Option<Result<Arc<Blender>, u32>>,
+    /// The settings menu's side.
+    menu: Side,
     /// Drawings so far.
     number: u64,
     /// When the cost was last told.
@@ -194,9 +204,10 @@ impl Worker {
             disk: None,
             drawn: None,
             letters: None,
-            pictures: [Picture::default(), Picture::default(), Picture::default()],
+            pictures: std::array::from_fn(|_| Picture::default()),
             counted: None,
             blender: None,
+            menu: Side::new(),
             number: 0,
             told: None,
         }
@@ -213,6 +224,7 @@ impl Worker {
         self.disk = None;
         self.drawn = None;
         self.told = None;
+        self.menu.closed();
     }
 
     /// A wake at `now` while the panels of `showing` show.
@@ -220,6 +232,21 @@ impl Worker {
         let Some(host) = crate::host::host() else {
             return;
         };
+        let output = Output::from_word(OUTPUT.load(Ordering::Acquire));
+        let showing = if showing & MENU == 0 {
+            self.menu.closed();
+            showing
+        } else {
+            let card = self.card.get_or_insert_with(|| Card::of(host));
+            if self.menu.wake(&card.machine, output, now) {
+                showing
+            } else {
+                SHOWING.load(Ordering::Acquire)
+            }
+        };
+        if showing == 0 {
+            return;
+        }
         let reading = self.reading.get_or_insert_with(|| Reading::from_now(&RING));
         self.intervals.clear();
         reading.read(&RING, &mut self.intervals);
@@ -247,18 +274,20 @@ impl Worker {
             };
             self.extended = (gathered, Some(now));
         }
-        if let Some(output) = Output::from_word(OUTPUT.load(Ordering::Acquire)) {
+        if let Some(output) = output {
             let every = if showing & COUNTER == 0 {
                 FULL_EVERY
             } else {
                 TICK
             };
+            let panels = showing & (COUNTER | STATUS | EXTENDED) != 0;
             let due = self.drawn.is_none_or(|(at, shown, drawn_for)| {
                 shown != showing
                     || drawn_for != output
-                    || now.saturating_duration_since(at) >= every.saturating_sub(TICK / 4)
-            });
-            if due && showing & (COUNTER | STATUS | EXTENDED) != 0 {
+                    || (panels
+                        && now.saturating_duration_since(at) >= every.saturating_sub(TICK / 4))
+            }) || self.menu.owed();
+            if due {
                 self.draw(host, showing, output, now);
             }
         }
@@ -350,20 +379,46 @@ impl Worker {
                 Some(blender)
             }
             Err(error) => {
-                tracing::warn!(target: "host", %error, format = output.format, "the counter's program was not made; the counter does not show");
+                tracing::warn!(target: "host", %error, format = output.format, "the covered panels' program was not made; the counter and the menu do not show");
                 self.blender = Some(Err(output.format));
                 None
             }
         }
     }
 
+    /// Where the menu's picture goes in `output` when it `shows`: painted
+    /// again when it changed, in the middle; none when it does not show or
+    /// does not fit.
+    fn menu_corner(&mut self, shows: bool, output: Output) -> Option<(u32, u32)> {
+        if !shows {
+            return None;
+        }
+        let (width, height) = self
+            .menu
+            .paint(
+                output,
+                (super::dpi(), super::panel_size()),
+                &mut self.pictures[3],
+            )
+            .filter(|size| size.0 <= output.width && size.1 <= output.height)?;
+        let corner = ((output.width - width) / 2, (output.height - height) / 2);
+        self.menu.placed(corner);
+        Some(corner)
+    }
+
     /// Draws the panels of `showing` for `output` on `host` at `now`, the
     /// full panel under the counter and the extended figures beside it,
-    /// made smaller together when they do not fit, and hands them over once
-    /// the card is past the place they go into.
+    /// made smaller together when they do not fit, the menu in the middle
+    /// over them, and hands them over once the card is past the place they
+    /// go into.
     fn draw(&mut self, host: &Host, showing: u32, output: Output, now: Instant) {
         let (counter, panels) = self.panels(host, showing, output);
-        let blender = counter.as_ref().and_then(|_| self.blender(host, output));
+        let laid = counter.is_some() || showing & MENU != 0;
+        let blender = if laid {
+            self.blender(host, output)
+        } else {
+            None
+        };
         let counter = counter.filter(|_| blender.is_some());
         let dpi = super::dpi();
         let mut height = letter_height(dpi, super::panel_size());
@@ -401,25 +456,16 @@ impl Worker {
             return;
         };
         let look = Look::of(letters);
-        for (panel, picture) in panels.iter().zip(&mut self.pictures[1..]) {
+        for (panel, picture) in panels.iter().zip(&mut self.pictures[1..3]) {
             if let Some(panel) = panel {
                 paint(panel, letters, &look, picture);
             }
         }
         let at = inset(height);
         let (mut corners, _) = arrange(sizes, at);
-        for (corner, picture) in corners.iter_mut().zip(&mut self.pictures) {
-            if let Some((left, top)) = *corner {
-                let room = (
-                    output.width.saturating_sub(at + left),
-                    output.height.saturating_sub(at + top),
-                );
-                picture.crop(room.0, room.1);
-                if picture.width == 0 || picture.height == 0 {
-                    *corner = None;
-                }
-            }
-        }
+        cut_to(output, at, &mut corners, &mut self.pictures);
+        let menu = self.menu_corner(showing & MENU != 0 && blender.is_some(), output);
+        let corners = [corners[0], corners[1], corners[2], menu];
         let slot = self.writer.place();
         if slot.read_until > host.finished() {
             return;
@@ -453,6 +499,9 @@ impl Worker {
         if sheets::fill(slot, host, output, &placed, (self.number, blender.as_ref())) {
             self.writer.publish();
             self.drawn = Some((now, showing, output));
+            if menu.is_some() {
+                self.menu.handed();
+            }
         }
     }
 }
@@ -496,6 +545,22 @@ fn arrange(sizes: [Option<Pair>; 3], at: u32) -> ([Option<Pair>; 3], Pair) {
         }
     }
     (corners, (width, tall))
+}
+
+/// Cuts each of `pictures` placed at `corners` to what of it fits `output`
+/// `at` from its edges, letting go of the place of one with nothing left.
+fn cut_to(output: Output, at: u32, corners: &mut [Option<Pair>; 3], pictures: &mut [Picture]) {
+    for (corner, picture) in corners.iter_mut().zip(pictures) {
+        if let Some((left, top)) = *corner {
+            picture.crop(
+                output.width.saturating_sub(at + left),
+                output.height.saturating_sub(at + top),
+            );
+            if picture.width == 0 || picture.height == 0 {
+                *corner = None;
+            }
+        }
+    }
 }
 
 /// The letters' cell height that makes a panel of `size` drawn at

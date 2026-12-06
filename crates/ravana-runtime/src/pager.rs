@@ -134,9 +134,30 @@ extern "system" fn span(_address: u64, _size: u64) -> u64 {
     0
 }
 
-/// In the place of the pager's `write_back(map)`: nothing, as the card
-/// reads copies of the memory the processor wrote.
-extern "system" fn write_back(_map: usize) {}
+/// Whether the arena took the pager's place.
+static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the arena took the pager's place.
+pub(crate) fn arena_placed() -> bool {
+    PLACED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// In the place of the pager's `write_back(map)`, which every placement
+/// ends with: the card reads copies of the memory the processor wrote, so
+/// nothing is written back; with loaded textures on the card, the pages of
+/// this thread's placements in the map's chunks are given up.
+extern "system" fn write_back(map: usize) {
+    if !crate::levels::loaded_pages_given_up() {
+        return;
+    }
+    let placed = tokens::take_placed();
+    if placed.is_empty() {
+        return;
+    }
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(map);
+    let (discarded, reset, kept) = unsafe { pager::give_up_pages(at, &placed) };
+    tokens::layer().pages_given(discarded, reset, kept);
+}
 
 /// Whether the read-back takes `format` through the game's substitution:
 /// formats 20, 40, 55 and 118.
@@ -352,6 +373,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) -> Result<(), String> {
     if let Err(error) = unsafe { detour::replace(base + site.offset, site.start, hook) } {
         tracing::warn!(target: "xmem", %error, "the write-back of placed chunks could not be replaced; it writes back their cache lines");
     }
+    PLACED.store(true, std::sync::atomic::Ordering::Release);
     tracing::info!(target: "xmem", "streamed memory comes from Ravana's arena in the place of the game's streaming pager");
     Ok(())
 }

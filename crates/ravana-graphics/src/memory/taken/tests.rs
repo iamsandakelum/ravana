@@ -124,8 +124,9 @@ fn the_rule_takes_buffers_the_card_writes() {
 /// maker of card-written rings makes is not taken. A write lock's close
 /// before its copy marks its bytes to go up, a read lock is counted, a
 /// making over a take whose release was not heard gives the old one back,
-/// counted as stale, and its release gives the range back. A read of title
-/// memory a take holds is counted by its reader.
+/// counted as stale, a making that took a buffer and failed gives it back,
+/// counted as failed, and its release gives the range back. A read of
+/// title memory a take holds is counted by its reader.
 #[test]
 fn takes_are_made_as_buffers_are_made() {
     TESTED.set(true);
@@ -157,6 +158,13 @@ fn takes_are_made_as_buffers_are_made() {
     let stale = counted(Counted::Stale as usize);
     assert!(make(asked(0x80, 0, false, (false, false)), first));
     assert!(counted(Counted::Stale as usize) > stale);
+    let failed = counted(Counted::Failed as usize);
+    creating(asked(0x80, 0, false, (false, false)));
+    registering(at + 0x3000, 0x1000);
+    assert!(meets(at + 0x3000, 16));
+    create_ended();
+    assert!(!meets(at + 0x3000, 16));
+    assert!(counted(Counted::Failed as usize) > failed);
     released(base);
     released(base + 0x2000);
     assert!(!meets(at, 0x3000));

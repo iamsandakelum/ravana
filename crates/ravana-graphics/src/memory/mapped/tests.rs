@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use super::goes;
+use super::{cap_for, goes};
 use crate::memory::factory::{self, Kind};
 
 /// A window goes in the card's mapped memory only with the switch on, on a
@@ -40,7 +40,7 @@ fn when_a_window_goes_in_the_cards_memory() {
 /// it go takes it off the windows there.
 #[test]
 fn a_window_lies_in_the_cards_mapped_memory() {
-    use crate::memory::table::{find, sweep_windows, window_of};
+    use crate::memory::table::{find, has_window, sweep_mapped, sweep_windows, window_of};
     let _turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -51,7 +51,7 @@ fn a_window_lies_in_the_cards_mapped_memory() {
     if !host.card_mapped() {
         return;
     }
-    let size = 4 << 20;
+    let size = 8 << 20;
     let placement = ravana_sys::vm::Placement {
         lowest: 0x1F_4000_0000,
         highest: (1 << 37) - 1,
@@ -99,8 +99,30 @@ fn a_window_lies_in_the_cards_mapped_memory() {
     let at = std::ptr::with_exposed_provenance::<u8>(back.cpu);
     let landed = unsafe { std::slice::from_raw_parts(at, sent.len()) };
     assert_eq!(landed, sent.as_slice());
-    drop(window);
-    sweep_windows(crate::resource::room::now_ms() + 1_000_000, 1_000, 1_000);
+    let beside = address + (4 << 20);
+    super::force(Some(false));
+    let plain = find(host, beside, 64);
+    super::force(None);
+    let plain = plain.unwrap();
+    assert!(!super::holds(window_of(beside, beside + 64)));
+    drop((window, plain));
+    let later = crate::resource::room::now_ms() + 1_000_000;
+    let (gone, _) = sweep_mapped(later, 1_000, 1_000);
+    assert!(gone >= 1);
     assert!(!super::holds(key));
+    assert!(!has_window(address));
+    assert!(has_window(beside));
+    sweep_windows(later, 1_000, 1_000);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// The cap on windows in the card's mapped memory is a sixteenth of the
+/// card's budget, at most 1 GiB, and 1 GiB when the budget is not known.
+#[test]
+fn the_cap_follows_the_budget() {
+    let mib = 1_u64 << 20;
+    assert_eq!(cap_for(7123 * mib), 7123 * mib / 16);
+    assert_eq!(cap_for(16 << 30), 1 << 30);
+    assert_eq!(cap_for(32 << 30), 1 << 30);
+    assert_eq!(cap_for(0), 1 << 30);
 }

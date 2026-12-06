@@ -1,13 +1,17 @@
 //! A send's own memory, spec 01 3.8 step 13 as the spec sends: what a send
 //! takes to card sides is taken out of their PC sides when the send is
-//! made, into one upload buffer of the send's own, and the card copies it
+//! made, into upload memory of the send's own, and the card copies it
 //! from there when it comes to the send, so a card side gets the bytes of
-//! that moment however its PC side is written after. The buffer is the
-//! best fit of those given back, else made of at least 8 MiB and a power
-//! of two; at most 768 MiB of them are kept, and no sweep lets them go. A
-//! run longer than 256 bytes, or off the dword lines, lies at a 32-byte
-//! step and is copied on the card a run at a time; shorter ones go as
-//! pairs of offset and word, which one dispatch per card side stores. The
+//! that moment however its PC side is written after. The memory comes in
+//! pieces of at most 32 MiB, the most the kept heaps cut, so however much
+//! a send takes it makes no memory in the kernel while the heaps have
+//! room, and nothing lies across two pieces. Each piece is the best fit
+//! of those given back, else made of at least 8 MiB and a power of two; at
+//! most 768 MiB of them are kept, and no sweep lets them go. A run longer
+//! than 256 bytes, or off the dword lines, lies at a 32-byte step and is
+//! copied on the card a run at a time, one longer than a piece cut at the
+//! pieces; shorter ones go as pairs of offset and word, a block of them
+//! for each task of 4,096 runs, which one dispatch a block stores. The
 //! bytes are taken on the wide helpers, the runs in tasks of 128 KiB and
 //! the pairs 4,096 runs a task, through the guarded copy: a side whose PC
 //! side cannot be read is copied from it as the card runs the send, as
@@ -52,6 +56,10 @@ const LEAST: u64 = 8 << 20;
 
 /// The most send memory kept for later sends: 768 MiB.
 const KEPT: u64 = 768 << 20;
+
+/// The most bytes of one piece of a send's memory: the most the kept heaps
+/// cut, 32 MiB.
+const PIECE: u64 = super::heaps::MOST;
 
 /// The bytes of runs one task takes: 128 KiB.
 const TASK: usize = 128 << 10;
@@ -181,19 +189,32 @@ pub const fn short(at: u64, length: u64) -> bool {
     length <= SHORT as u64 && at.is_multiple_of(4) && length.is_multiple_of(4)
 }
 
-/// Where one card side's bytes lie in a send's memory.
+/// Where one card side's bytes lie in a send's memory, by places counted
+/// across its pieces, each 32 MiB but the last; nothing lies across two
+/// pieces.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Placed {
     /// Its runs copied: offset in the copy, place in the memory, bytes.
     pub runs: Vec<(u64, u64, u64)>,
-    /// Where its pairs begin in the memory, and how many there are.
-    pub pairs: (u64, u32),
+    /// Its pairs, a block for each task of short runs: where the block
+    /// begins in the memory, and how many pairs it holds.
+    pub pairs: Vec<(u64, u32)>,
+}
+
+/// Where `length` bytes, at most a piece, go at `end` of a send's memory
+/// or after it: there, or at the start of the next piece when they would
+/// reach into it.
+pub const fn fit(end: u64, length: u64) -> u64 {
+    let left = PIECE - end % PIECE;
+    if length > left { end + left } else { end }
 }
 
 /// Lays out what each card side of `sending` takes in a send's memory, the
 /// short runs as pairs when `pairs`, else copied: runs at 32-byte steps,
-/// then the side's pairs at a 16-byte step. Each side's places, and the
-/// bytes of memory they take.
+/// one longer than a piece cut at the pieces, then the side's pairs at a
+/// 16-byte step, a block for each task of 4,096 short runs, a run or block
+/// that would reach into the next piece beginning it. Each side's places,
+/// and the bytes of memory they take.
 pub fn lay_out<'a>(
     sending: impl IntoIterator<Item = &'a [(u64, u64)]>,
     pairs: bool,
@@ -203,22 +224,41 @@ pub fn lay_out<'a>(
         .into_iter()
         .map(|runs| {
             let mut side = Placed::default();
-            let mut words = 0_u64;
+            let mut words = Vec::new();
             for &(from, to) in runs {
-                let length = to - from;
-                if pairs && short(from, length) {
-                    words += length / 4;
-                } else {
-                    side.runs.push((from, end, length));
+                if pairs && short(from, to - from) {
+                    words.push((to - from) / 4);
+                    continue;
+                }
+                let mut at = from;
+                while at < to {
+                    let length = (to - at).min(PIECE);
+                    end = fit(end, length);
+                    side.runs.push((at, end, length));
                     end += length.next_multiple_of(RUN_STEP);
+                    at += length;
                 }
             }
-            side.pairs = (end, u32::try_from(words).unwrap_or(u32::MAX));
-            end += (words * PAIR).next_multiple_of(PAIRS_STEP);
+            for task in words.chunks(RUNS_A_TASK) {
+                let count: u64 = task.iter().sum();
+                end = fit(end, count * PAIR);
+                side.pairs
+                    .push((end, u32::try_from(count).unwrap_or(u32::MAX)));
+                end += (count * PAIR).next_multiple_of(PAIRS_STEP);
+            }
             side
         })
         .collect();
     (placed, end)
+}
+
+/// The processor's address of place `at` of a send's memory whose pieces
+/// are mapped at `pieces`; 0 past them, which the guarded copy refuses.
+fn address(pieces: &[usize], at: u64) -> usize {
+    let (Ok(piece), Ok(within)) = (usize::try_from(at / PIECE), usize::try_from(at % PIECE)) else {
+        return 0;
+    };
+    pieces.get(piece).map_or(0, |&mapped| mapped + within)
 }
 
 /// A part of a run to take: the card side it is for, where it is read and
@@ -370,8 +410,8 @@ impl Taking {
 /// What a send's bytes are taken into, with where each card side's lie.
 #[derive(Debug)]
 pub struct Own {
-    /// The send's memory.
-    memory: Buffer,
+    /// The send's memory, its pieces in order.
+    pieces: Vec<Buffer>,
     /// Where each card side's bytes lie.
     placed: Vec<Placed>,
     /// Per card side, whether its PC side could not be read.
@@ -400,8 +440,9 @@ pub fn take(host: &Host, sending: &[Ranges]) -> Option<Own> {
     if size == 0 {
         return None;
     }
-    let memory = memory(host, size)?;
-    let taking = tasks(sending, &placed, memory.cpu);
+    let pieces = pieces(host, size)?;
+    let mapped: Vec<usize> = pieces.iter().map(|piece| piece.cpu).collect();
+    let taking = tasks(sending, &placed, &mapped);
     let bytes: usize = taking.parts.iter().map(|part| part.bytes).sum();
     let wide = taking.count() > 1 && (!taking.words.is_empty() || bytes as u64 >= WIDE_FROM);
     let taking = Arc::new(taking);
@@ -416,7 +457,11 @@ pub fn take(host: &Host, sending: &[Ranges]) -> Option<Own> {
         .iter()
         .map(|failed| failed.load(Ordering::Relaxed))
         .collect();
-    let words: u64 = placed.iter().map(|side| u64::from(side.pairs.1)).sum();
+    let words: u64 = placed
+        .iter()
+        .flat_map(|side| &side.pairs)
+        .map(|&(_, count)| u64::from(count))
+        .sum();
     let runs: usize = placed.iter().map(|side| side.runs.len()).sum();
     TAKEN[0].fetch_add(bytes as u64, Ordering::Relaxed);
     TAKEN[1].fetch_add(runs as u64, Ordering::Relaxed);
@@ -426,7 +471,7 @@ pub fn take(host: &Host, sending: &[Ranges]) -> Option<Own> {
         Ordering::Relaxed,
     );
     Some(Own {
-        memory,
+        pieces,
         placed,
         failed,
         program,
@@ -434,9 +479,9 @@ pub fn take(host: &Host, sending: &[Ranges]) -> Option<Own> {
 }
 
 /// The tasks that take the bytes of `sending`, laid out as `placed`, into
-/// the memory mapped at `memory`; a side whose PC side has no mapping is
-/// failed at once.
-fn tasks(sending: &[Ranges], placed: &[Placed], memory: usize) -> Taking {
+/// the memory whose pieces are mapped at `memory`; a side whose PC side
+/// has no mapping is failed at once.
+fn tasks(sending: &[Ranges], placed: &[Placed], memory: &[usize]) -> Taking {
     let failed = sending
         .iter()
         .map(|(copy, _)| AtomicBool::new(copy.buffer().cpu == 0))
@@ -449,21 +494,17 @@ fn tasks(sending: &[Ranges], placed: &[Placed], memory: usize) -> Taking {
             continue;
         }
         for &(offset, at, bytes) in &place.runs {
-            let (Ok(offset), Ok(at), Ok(bytes)) = (
-                usize::try_from(offset),
-                usize::try_from(at),
-                usize::try_from(bytes),
-            ) else {
+            let (Ok(offset), Ok(bytes)) = (usize::try_from(offset), usize::try_from(bytes)) else {
                 continue;
             };
             runs.push(Part {
                 side,
                 from: pc + offset,
-                to: memory + at,
+                to: address(memory, at),
                 bytes,
             });
         }
-        if place.pairs.1 == 0 {
+        if place.pairs.is_empty() {
             continue;
         }
         let short: Vec<(u64, u64)> = taken
@@ -471,16 +512,13 @@ fn tasks(sending: &[Ranges], placed: &[Placed], memory: usize) -> Taking {
             .copied()
             .filter(|&(from, to)| short(from, to - from))
             .collect();
-        let mut to = memory + usize::try_from(place.pairs.0).unwrap_or(0);
-        for chunk in short.chunks(RUNS_A_TASK) {
-            let count: u64 = chunk.iter().map(|&(from, end)| (end - from) / 4).sum();
+        for (chunk, &(at, _)) in short.chunks(RUNS_A_TASK).zip(&place.pairs) {
             words.push(Words {
                 side,
                 pc,
                 runs: chunk.to_vec(),
-                to,
+                to: address(memory, at),
             });
-            to += usize::try_from(count * PAIR).unwrap_or(0);
         }
     }
     let (parts, tasks) = cut(&runs);
@@ -494,13 +532,13 @@ fn tasks(sending: &[Ranges], placed: &[Placed], memory: usize) -> Taking {
 
 impl Own {
     /// Records on `list` what brings the card sides of `sending` the bytes
-    /// taken: a copy from the memory for each run, then, for the sides
-    /// with pairs, the pairs' program, a side copied to first moved to
-    /// unordered access; a side whose PC side could not be read is copied
-    /// from it as the list runs. The list holds the memory until it is
-    /// reset, when it is kept for later sends. The state each side of
-    /// `sending` is left in, in its order: copy dest, unordered access, or
-    /// 0 for one the list did not touch.
+    /// taken: a copy from the memory's piece for each run, then, for the
+    /// sides with pairs, the pairs' program a block at a time, a side
+    /// copied to first moved to unordered access; a side whose PC side
+    /// could not be read is copied from it as the list runs. The list holds
+    /// the pieces until it is reset, when they are kept for later sends.
+    /// The state each side of `sending` is left in, in its order: copy
+    /// dest, unordered access, or 0 for one the list did not touch.
     pub fn record(self, list: &mut HostList, sending: &[Ranges]) -> Vec<u32> {
         let mut stored = Vec::new();
         let mut states = Vec::with_capacity(sending.len());
@@ -516,18 +554,21 @@ impl Own {
                 continue;
             }
             for &(offset, at, bytes) in &placed.runs {
+                let Some(piece) = self.piece(at) else {
+                    continue;
+                };
                 unsafe {
                     list.list().CopyBufferRegion(
                         &card.card.resource,
                         offset,
-                        &self.memory.resource,
-                        at,
+                        &piece.resource,
+                        at % PIECE,
                         bytes,
                     );
                 }
             }
             let mut state = if placed.runs.is_empty() { 0 } else { COPY_DEST };
-            if placed.pairs.1 > 0 {
+            if !placed.pairs.is_empty() {
                 if !placed.runs.is_empty() {
                     crate::resource::copies::transition(
                         list.list(),
@@ -536,7 +577,7 @@ impl Own {
                         UNORDERED_ACCESS,
                     );
                 }
-                stored.push((card.card.gpu, placed.pairs));
+                stored.extend(placed.pairs.iter().map(|&block| (card.card.gpu, block)));
                 state = UNORDERED_ACCESS;
             }
             states.push(state);
@@ -547,13 +588,17 @@ impl Own {
             let commands = list.list();
             unsafe { commands.SetComputeRootSignature(root) };
             unsafe { commands.SetPipelineState(pipeline) };
-            unsafe { commands.SetComputeRootShaderResourceView(1, self.memory.gpu) };
             for (side, (first, count)) in stored {
+                let Some(piece) = self.piece(first) else {
+                    continue;
+                };
+                unsafe { commands.SetComputeRootShaderResourceView(1, piece.gpu) };
                 unsafe { commands.SetComputeRootUnorderedAccessView(2, side) };
                 let mut done = 0;
                 while done < count {
                     let pairs = (count - done).min(MOST_PAIRS);
-                    let start = u32::try_from(first + u64::from(done) * PAIR).unwrap_or(u32::MAX);
+                    let start =
+                        u32::try_from(first % PIECE + u64::from(done) * PAIR).unwrap_or(u32::MAX);
                     let constants = [start, pairs];
                     unsafe {
                         commands.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
@@ -563,15 +608,32 @@ impl Own {
                 }
             }
         }
-        list.hold_until_reset(self.memory, give_back);
+        for piece in self.pieces {
+            list.hold_until_reset(piece, give_back);
+        }
         states
+    }
+
+    /// The piece of its memory place `at` lies in.
+    fn piece(&self, at: u64) -> Option<&Buffer> {
+        self.pieces.get(usize::try_from(at / PIECE).ok()?)
     }
 }
 
-/// Send memory of at least `size` bytes on `host`: the best fit of that
-/// given back, else made of at least 8 MiB and a power of two; none when
-/// the host refuses it or it has no mapping.
-fn memory(host: &Host, size: u64) -> Option<Buffer> {
+/// Send memory of at least `size` bytes on `host`, in pieces of [`PIECE`]
+/// bytes but the last, each as [`piece`] has it; none when one cannot be
+/// had.
+fn pieces(host: &Host, size: u64) -> Option<Vec<Buffer>> {
+    (0..size.div_ceil(PIECE))
+        .map(|index| piece(host, (size - index * PIECE).min(PIECE)))
+        .collect()
+}
+
+/// A piece of send memory of at least `size` bytes on `host`: the best fit
+/// of those given back, else made of at least 8 MiB and a power of two,
+/// cut from a kept heap where it can be; none when the host refuses it or
+/// it has no mapping.
+fn piece(host: &Host, size: u64) -> Option<Buffer> {
     let kept = {
         let mut spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
         let best = spare

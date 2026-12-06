@@ -145,6 +145,9 @@ pub struct StageRoots {
     pub srvs: Vec<RootView>,
     /// The title's root UAVs.
     pub uavs: Vec<RootView>,
+    /// The host top levels the stage's ray queries trace, root SRVs at
+    /// their registers, each standing for its structure view.
+    pub structures: Vec<RootView>,
     /// The parameter of the ordered views' table.
     pub ordered: Option<u32>,
 }
@@ -247,6 +250,18 @@ pub fn layout(
                     }
                 });
             }
+        }
+        for &register in &finished.structures {
+            stage.structures.push(RootView {
+                slot: register,
+                parameter: next(&parameters),
+                tabled: false,
+            });
+            parameters.push(Parameter::Root {
+                kind: ViewKind::Srv,
+                slot: register,
+                visibility,
+            });
         }
         if !finished.ordered.is_empty() {
             stage.ordered = Some(next(&parameters));
@@ -482,6 +497,7 @@ mod tests {
                 root_cbvs: views[0].to_vec(),
                 root_srvs: views[1].to_vec(),
                 root_uavs: views[2].to_vec(),
+                structures: Vec::new(),
                 wave_size: None,
                 inexact: Vec::new(),
                 ordered: Vec::new(),
@@ -490,6 +506,8 @@ mod tests {
             sampler_words: Vec::new(),
             static_samplers: vec![sampler; samplers],
             views: Vec::new(),
+            structures: Vec::new(),
+            lift: None,
         }
     }
 

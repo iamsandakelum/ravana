@@ -24,6 +24,14 @@ pub const FAULTS_SLOT: u32 = 253;
 /// reached through descriptor tables.
 pub const TABLE_STRIDES_SLOT: u32 = 252;
 
+/// The root SRV register, in the root views' space, of the host top level
+/// of a program's first structure view, the one its ray queries trace.
+pub const FIRST_STRUCTURE: u32 = 248;
+
+/// The structure views a program's ray queries may trace, each its host top
+/// level bound at its own register from [`FIRST_STRUCTURE`].
+pub const STRUCTURE_VIEWS: u32 = 4;
+
 /// The dwords of a strides table: one for each slot of the view heap.
 pub const STRIDES_DWORDS: u32 = 1 << 21;
 
@@ -87,6 +95,20 @@ pub struct OrderedTable {
     pub kind: u32,
     /// The element its texels are read and written as.
     pub element: u32,
+}
+
+/// A structure view a program's ray queries trace: the root SRV register
+/// its host top level is bound at, and where the title's view of the
+/// structure lies, its table's root parameter and the dword the view's
+/// descriptor starts at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StructureView {
+    /// The root SRV register, from [`FIRST_STRUCTURE`].
+    pub register: u32,
+    /// The title's root parameter of the table holding the view.
+    pub slot: u32,
+    /// The dword of the table the view's descriptor starts at.
+    pub dword: u32,
 }
 
 /// A word the host works out for a program at bind time.

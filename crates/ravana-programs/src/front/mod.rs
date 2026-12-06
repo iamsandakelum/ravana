@@ -12,6 +12,7 @@ pub(crate) mod graph;
 pub mod ir;
 mod loops;
 mod park;
+pub(crate) mod rebuild;
 mod ssa;
 #[cfg(test)]
 mod tests;

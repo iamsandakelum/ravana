@@ -1461,15 +1461,19 @@ fn game_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
         ),
         Fact::new(
             "Series X",
-            panel::glued_parts(&[
-                piece(Tone::Plain, format!("{known} values known")),
-                piece(
-                    Tone::Plain,
-                    format!("{} not yet", offered.saturating_sub(known)),
-                ),
-            ]),
+            panel::glued_parts(&series_x_parts(offered, known)),
         ),
     )]
+}
+
+/// How many of the `offered` settings' Series X values are known: the
+/// `known` ones, and those not yet while there are any.
+fn series_x_parts(offered: u64, known: u64) -> Vec<Piece> {
+    let mut parts = vec![piece(Tone::Plain, format!("{known} values known"))];
+    if known < offered {
+        parts.push(piece(Tone::Plain, format!("{} not yet", offered - known)));
+    }
+    parts
 }
 
 /// The saves page: where the saves, the game's storage and the backups
@@ -2439,8 +2443,9 @@ mod tests {
     /// The frame keeps its height as the choice moves through every row of
     /// the settings page, the band as tall for each, a row with less to say
     /// giving its line to the panes; and through every one of the game's own
-    /// settings, the band two lines for each and the list, longer than the
-    /// panes, filling the room they have.
+    /// settings, the band saying what each changes, wrapped only where it is
+    /// longer than the band, then when a change takes effect, and the list,
+    /// longer than the panes, filling the room they have.
     #[test]
     fn band_keeps_its_height() {
         for (columns, rows) in [(118, 32), (118, 40), (160, 45)] {
@@ -2455,16 +2460,19 @@ mod tests {
         let game = game_page(designed());
         for (columns, rows) in [(118, 32), (96, 26), (160, 45)] {
             let mut heights = Vec::new();
-            for game_row in 0..game.offered.len() {
+            for (game_row, setting) in game.offered.iter().enumerate() {
                 let screen = Screen {
                     game_row,
                     ..game_page(designed())
                 };
                 let lines = render(&screen, columns, rows, &PLAIN);
+                let band = band_of(&lines);
+                let (takes, changes) = band.split_last().unwrap_or_else(|| panic!("{lines:#?}"));
+                assert_eq!(takes, super::takes(setting), "{columns}x{rows}: {lines:#?}");
                 assert_eq!(
-                    band_of(&lines).len(),
-                    2,
-                    "{columns}x{rows} {game_row}: {lines:#?}"
+                    changes.join(" "),
+                    setting.about,
+                    "{columns}x{rows}: {lines:#?}"
                 );
                 heights.push(lines.len());
             }
@@ -2685,26 +2693,26 @@ mod tests {
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · game settings                                                              1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ settings  76 of the game's own · 2 set here                    Series X  42 values known · 34 not yet             │
+│ settings  76 of the game's own · 2 set here                    Series X  76 values known                          │
 ├──────────────────────────────────────────────────────────────┬────────────────────────────────────────────────────┤
-│ Shadows                                                      │ Sun shadows                Series X: not known yet │
-│ » Sun shadows                           < ultra >            │   the game's own  not known yet                    │
-│   Shadows of local lights                 the game's own     │   low                                              │
-│   Screen-space sun shadows                0 · console        │   medium                                           │
-│   Shadows of see-through surfaces         the game's own     │   high                                             │
-│   Tinted shadows                          on · console       │ ● ultra                                            │
-│   Grass shadows                           the game's own     │ Enter starts the game                              │
-│   Long shadows                            off · console      │ · the game is handed 2 of its settings as set here │
-│   Particle shadows                        on · console       │ · the 4 saves are backed up first                  │
-│   Soft shadows                            the game's own     │ · the pipelines are built before play              │
-│   Height-map shadows                      0 · console        │ · DLSS rebuilds 1484x835 to 2560x1440              │
-│ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
-│   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │
-│   Lighting                                the game's own     │ · 13.5 GiB of memory, as on a Series X             │
-│   Fog and light shafts                    the game's own     │ · this window becomes the game's panel             │
-│   Light through thin surfaces             the game's own     │ · no frames generated between the game's           │
-│   Lighting of fog                         the game's own     │ · Ravana plans for the card's 8 GB                 │
-│   and 69 more                                                │ · shaded places get 0.8 of the bounced light       │
+│ Shadows                                                      │ Sun shadows                         Series X: high │
+│ » Sun shadows                           < ultra >            │   low                                              │
+│   Shadows of local lights                 high · console     │   medium                                           │
+│   Screen-space sun shadows                0 · console        │   high    console                                  │
+│   Shadows of see-through surfaces         medium · console   │ ● ultra                                            │
+│   Tinted shadows                          on · console       │ Enter starts the game                              │
+│   Grass shadows                           medium · console   │ · the game is handed 2 of its settings as set here │
+│   Long shadows                            off · console      │ · the 4 saves are backed up first                  │
+│   Particle shadows                        on · console       │ · the pipelines are built before play              │
+│   Soft shadows                            high · console     │ · DLSS rebuilds 1484x835 to 2560x1440              │
+│   Height-map shadows                      0 · console        │ · fullscreen on the 2560x1600 display              │
+│ Lighting                                                     │ · 30 frames a second, each shown 8 times           │
+│   Gamma                                   17                 │ · 13.5 GiB of memory, as on a Series X             │
+│   Lighting                                medium · console   │ · this window becomes the game's panel             │
+│   Fog and light shafts                    max · console      │ · no frames generated between the game's           │
+│   Light through thin surfaces             high · console     │ · Ravana plans for the card's 8 GB                 │
+│   Lighting of fog                         medium · console   │ · shaded places get 0.8 of the bounced light       │
+│   and 69 more                                                │ · Ctrl+C in the panel closes the game and saves    │
 ├──────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────┤
 │ Detail and reach of the shadows the sun casts.                                                                    │
 │ A change takes effect when the game next resets its picture, a short pause.                                       │
@@ -2720,20 +2728,20 @@ mod tests {
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · game settings                                        1.0.2.1 · Xbox Series X │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
-│ settings  76 of the game's own · 2 set here            Series X  42 values known ·          │
-│                                                                  34 not yet                 │
+│ settings  76 of the game's own · 2 set here            Series X  76 values known            │
 ├──────────────────────────────────────────────────────┬──────────────────────────────────────┤
-│ Shadows                                              │ Sun shadows  Series X: not known yet │
-│ » Sun shadows                   < ultra >            │   the game's own  not known yet      │
-│   Shadows of local lights         the game's own     │   low                                │
-│   Screen-space sun shadows        0 · console        │   medium                             │
-│   Shadows of see-through surfac…  the game's own     │   high                               │
-│   Tinted shadows                  on · console       │ ● ultra                              │
-│   Grass shadows                   the game's own     │ Enter starts the game                │
-│   Long shadows                    off · console      │ · the game is handed 2 of its        │
-│   Particle shadows                on · console       │   settings as set here               │
-│   Soft shadows                    the game's own     │ · the 4 saves are backed up first    │
-│   and 76 more                                        │ · Ravana plans for the card's 8 GB   │
+│ Shadows                                              │ Sun shadows           Series X: high │
+│ » Sun shadows                   < ultra >            │   low                                │
+│   Shadows of local lights         high · console     │   medium                             │
+│   Screen-space sun shadows        0 · console        │   high    console                    │
+│   Shadows of see-through surfac…  medium · console   │ ● ultra                              │
+│   Tinted shadows                  on · console       │ Enter starts the game                │
+│   Grass shadows                   medium · console   │ · the game is handed 2 of its        │
+│   Long shadows                    off · console      │   settings as set here               │
+│   Particle shadows                on · console       │ · the 4 saves are backed up first    │
+│   Soft shadows                    high · console     │ · the pipelines are built before     │
+│   Height-map shadows              0 · console        │   play                               │
+│   and 75 more                                        │ · Ravana plans for the card's 8 GB   │
 ├──────────────────────────────────────────────────────┴──────────────────────────────────────┤
 │ Detail and reach of the shadows the sun casts.                                              │
 │ A change takes effect when the game next resets its picture, a short pause.                 │

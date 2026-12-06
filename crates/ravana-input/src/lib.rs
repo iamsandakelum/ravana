@@ -4,6 +4,8 @@
 //! from one table of the game's own actions with the series' PC keys as
 //! defaults, which `[controls]` in `ravana.toml` changes, live;
 //! `RAVANA_PRESS` adds presses at set times for runs nobody sits at.
+//! While Ravana's settings menu is open, the keys, the mouse and the pads
+//! go to it and the game gets a pad at rest.
 
 pub mod action;
 pub mod bindings;
@@ -20,6 +22,7 @@ pub mod key;
 pub mod layer;
 pub mod layout;
 pub mod mapper;
+pub mod menu;
 pub mod motion;
 pub mod pad;
 pub mod panels;
@@ -33,6 +36,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 pub use capture::release as release_cursor;
+pub use menu::on_menu;
 pub use pad::Pad;
 pub use panels::on_panel_key;
 

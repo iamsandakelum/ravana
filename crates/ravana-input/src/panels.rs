@@ -1,7 +1,7 @@
 //! Ravana's keys for its panels and menu: F1 to F4, pressed in the game's
 //! window, go to the listener the runtime sets and never reach the game;
 //! a key held down counts once. Alt with F4 is a system key and still
-//! closes the window.
+//! closes the window. A pad's two sticks pressed together count as F4.
 
 use std::sync::OnceLock;
 
@@ -23,6 +23,21 @@ static LISTENER: OnceLock<fn(u8)> = OnceLock::new();
 /// only the first listener counts.
 pub fn on_panel_key(listener: fn(u8)) {
     let _ = LISTENER.set(listener);
+}
+
+/// Tells the listener of a press of the panel key `number`, as its key
+/// would.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "the input's thread, which tests leave out, presses"
+    )
+)]
+pub(crate) fn press(number: u8) {
+    if let Some(listener) = LISTENER.get() {
+        listener(number);
+    }
 }
 
 /// The number of the panel key a message of `message` with `wparam` and

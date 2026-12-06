@@ -27,6 +27,7 @@ pub mod host_build;
 pub mod left_out;
 pub mod library;
 pub mod record;
+pub mod replace;
 pub mod root;
 pub mod samplers;
 pub mod state;

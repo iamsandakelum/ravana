@@ -155,6 +155,8 @@ struct Row {
     threads: u32,
     /// Its VGPRs.
     vgprs: u16,
+    /// The bytes of its translation's container.
+    bytes: usize,
     /// The rung it was lowered on.
     rung: &'static str,
     /// The forms some lane may see differ from the console's.
@@ -251,6 +253,7 @@ impl Found {
                 wave64: program.wave64,
                 threads: threads(program),
                 vgprs: program.vgprs,
+                bytes: finished.container.len(),
                 rung,
                 inexact: finished.inexact.clone(),
                 implicit,
@@ -435,12 +438,12 @@ fn write_programs(folder: &Path, found: &Found) -> Result<()> {
     let mut rows = found.rows.clone();
     rows.sort_by(|a, b| (a.stage, &a.name).cmp(&(b.stage, &b.name)));
     let mut text = String::from(
-        "digest\theader digest\tname\tstage\twave\tthreads\tvgprs\trung\timplicit level samples\tquad masks\tpast the mesh cap\tinexact\n",
+        "digest\theader digest\tname\tstage\twave\tthreads\tvgprs\tbytes\trung\timplicit level samples\tquad masks\tpast the mesh cap\tinexact\n",
     );
     for row in &rows {
         let _ = writeln!(
             text,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             hex(&row.digest),
             hex(&row.header),
             row.name,
@@ -448,6 +451,7 @@ fn write_programs(folder: &Path, found: &Found) -> Result<()> {
             if row.wave64 { 64 } else { 32 },
             row.threads,
             row.vgprs,
+            row.bytes,
             row.rung,
             row.implicit,
             row.quads,

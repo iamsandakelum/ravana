@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::change::Change;
 use super::detile::Image;
+use super::loaded::Loaded;
 use super::ops::Showing;
 
 /// What a token stands for.
@@ -20,6 +21,10 @@ pub enum Kind {
     /// are resident; one token from its first residency to its release,
     /// its level set changing under it.
     InPlace,
+    /// A loaded texture placed from a streamed resource's memory: every
+    /// level, detiled at its placement, its level set never changing; one
+    /// token while its memory field or an object made at it names it.
+    Loaded,
 }
 
 /// What names a streamed texture's content but its first level: the hash
@@ -102,6 +107,8 @@ pub(super) struct Record {
     pub(super) cpu_slices: BTreeMap<u32, Vec<u8>>,
     /// With processor reads, level 0 once every slice is in.
     pub(super) cpu_image: Option<Image>,
+    /// For a loaded token, what it holds beside.
+    pub(super) loaded: Option<Loaded>,
 }
 
 impl Record {
@@ -120,6 +127,7 @@ impl Record {
             next_change: 0,
             cpu_slices: BTreeMap::new(),
             cpu_image: None,
+            loaded: None,
         }
     }
 
