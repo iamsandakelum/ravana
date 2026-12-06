@@ -14,8 +14,8 @@
 use crate::display::{DisplayMode, FrameRate};
 use crate::graphics::{
     DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode,
-    RayTracing, RtxSeries, SHARPENING_AUTO, Sharpening, TextureDetail, Upscaling,
-    VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling,
+    RayTracing, RtxSeries, SHARPENING_AUTO, Sharpening, TextureDetail, Upscaling, VRAM_LIMIT_LEAST,
+    VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling,
 };
 use crate::panel;
 use crate::settings::{Change, quoted};
