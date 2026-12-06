@@ -230,8 +230,9 @@ pub enum WaveWide {
     /// otherwise.
     Every,
     /// The scene kernels, the compiler's wave loops of programs it made
-    /// natively, and programs reading a lane mask as data: the others in
-    /// local waves.
+    /// natively, programs reading a lane mask as data, and programs left
+    /// only with forms that may give a lane otherwise than the console,
+    /// where widening them is exact: the others in local waves.
     Scenes,
     /// None.
     Never,

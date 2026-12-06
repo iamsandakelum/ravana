@@ -4,8 +4,10 @@
 //! other forms in the order they pay off: without early-outs and without
 //! skips; in local waves where the allocation idiom is proven; without
 //! skips with scalars followed; with the branches around the blocks that
-//! needed every lane taken by the whole console wave; in local waves where
-//! the idiom is not proven; and with every mask read per host wave last.
+//! needed every lane taken by the whole console wave; where only forms that
+//! may give a lane otherwise than the console are left, the program as
+//! built so widened, taken where that is exact; in local waves where the
+//! idiom is not proven; and with every mask read per host wave last.
 //! Every emission also tries the program with its loops' branches taken by
 //! each host wave, which wins where it lowers. A compute program refused
 //! for a lane mask read as data is widened around the blocks that needed
@@ -215,6 +217,14 @@ pub(super) struct Emitted {
 }
 
 impl Emitted {
+    /// Whether it lowered with no form that may give a lane otherwise than
+    /// the console.
+    fn exact(&self) -> bool {
+        self.outcome
+            .as_ref()
+            .is_ok_and(|program| program.finished.inexact.is_empty())
+    }
+
     /// Whether it is a program a host whose waves have `widest` lanes
     /// runs: not one needing waves of 64 on a host of 32.
     fn usable(&self, widest: u32) -> bool {
@@ -516,27 +526,49 @@ impl Ladder<'_> {
                 return Some(found);
             }
         }
+        if matches!(ladder.wide, WaveWide::Scenes | WaveWide::Every)
+            && !self.whole_wave()
+            && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
+            && found.0.exact()
+        {
+            return Some(found);
+        }
         if ladder.local == WaveLocal::Idiom {
             return None;
         }
         if local {
-            for form in forms.iter().flatten() {
-                if !idiom_holds(form)
-                    && let Some(found) =
-                        usable(self.emit(form, local_modes), Rung::LocalApproximate)
-                {
-                    return Some(inexact(found, LOCAL_APPROXIMATE));
-                }
+            return self.local_inexact(&forms, local_modes);
+        }
+        None
+    }
+
+    /// The first of `forms` that lowers in local waves, in `local_modes`,
+    /// without the allocation idiom proven, else the first that lowers with
+    /// every mask and lane read per half, each named inexact; none where
+    /// neither lowers.
+    fn local_inexact(
+        &self,
+        forms: &[Option<&Prepared>],
+        local_modes: LowerModes,
+    ) -> Option<(Emitted, Rung)> {
+        let widest = self.options.host.widest_wave;
+        let usable =
+            |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
+        for form in forms.iter().flatten() {
+            if !idiom_holds(form)
+                && let Some(found) = usable(self.emit(form, local_modes), Rung::LocalApproximate)
+            {
+                return Some(inexact(found, LOCAL_APPROXIMATE));
             }
-            let any = LowerModes {
-                local: true,
-                local_any: true,
-                ..self.modes
-            };
-            for form in forms.iter().flatten() {
-                if let Some(found) = usable(self.emit(form, any), Rung::AnyMask) {
-                    return Some(inexact(found, ANY_MASK));
-                }
+        }
+        let any = LowerModes {
+            local: true,
+            local_any: true,
+            ..self.modes
+        };
+        for form in forms.iter().flatten() {
+            if let Some(found) = usable(self.emit(form, any), Rung::AnyMask) {
+                return Some(inexact(found, ANY_MASK));
             }
         }
         None

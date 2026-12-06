@@ -718,11 +718,13 @@ fn copies_start_at_the_level_the_heaps_view() {
 /// made from there even after another view asked for its first level;
 /// and a copy holding every level, older than a second, is made again
 /// from the third level once the slots view no lower one, the whole one
-/// kept beside it for the views that show it until then.
+/// kept beside it for the views that show it until then. Each step views
+/// the textures from a heap of its own, the one before let go with its
+/// views.
 #[test]
 fn copies_follow_the_levels_the_heaps_view() {
     use crate::descriptor::view::TitleView;
-    use crate::draw::heap_pass::{forget_heap, slot_made};
+    use crate::draw::heap_pass::slot_made;
     use crate::resource::copies::{replaced_of, want_level};
     use crate::resource::placed::placed_texture;
     let _turn = super::host::CARD
@@ -755,32 +757,35 @@ fn copies_follow_the_levels_the_heaps_view() {
             view,
         }
     };
-    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
-    forget_heap(heap);
+    let viewed = |views: *mut c_void, slot: u32, view: &TitleView| {
+        let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+        slot_made(heap, slot, Some(view), false);
+    };
     let at = base + apart;
     placed_gone(base, &resource);
     placed_gone(at, &resource);
-    slot_made(heap, 0, Some(&viewing(base, 2)), false);
+    viewed(views, 0, &viewing(base, 2));
     let object = placed_texture(base, &resource).unwrap();
     assert!(unsafe { want_level(object, 0) }.is_none());
     let (copy, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
     assert_eq!(copy.base(), 2);
     drop(copy);
-    forget_heap(heap);
-    slot_made(heap, 1, Some(&viewing(at, 0)), false);
+    release(views);
+    let views = view_heap(4);
+    viewed(views, 1, &viewing(at, 0));
     let object = placed_texture(at, &resource).unwrap();
     let (whole, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
     assert_eq!(whole.base(), 0);
     std::thread::sleep(Duration::from_millis(1100));
-    forget_heap(heap);
-    slot_made(heap, 2, Some(&viewing(at, 2)), false);
+    release(views);
+    let views = view_heap(4);
+    viewed(views, 2, &viewing(at, 2));
     let taken = unsafe { want_level(object, 2) }.unwrap();
     assert!(Arc::ptr_eq(&taken, &whole));
     assert!(unsafe { replaced_of(object) }.is_some_and(|kept| Arc::ptr_eq(&kept, &whole)));
     let (held, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
     assert_eq!(held.base(), 2);
     drop((held, taken, whole));
-    forget_heap(heap);
     release(views);
     placed_gone(base, &resource);
     placed_gone(at, &resource);
