@@ -178,3 +178,39 @@ fn registry_textures_count_while_alive() {
     drop(hosted);
     assert_eq!(alive(), (count, bytes));
 }
+
+/// On the card, in shadow: the game's release of a range takes out the
+/// entries starting in it and drops their queued uploads, leaving the one
+/// beside it.
+#[test]
+fn releases_take_entries_out() {
+    use super::released;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    TESTED.store(1, Ordering::Relaxed);
+    let title = vec![4_u8; (1 << 20) + (64 << 10)];
+    let first = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10) as u64;
+    let second = first + (512 << 10);
+    event(&placed(first, 2));
+    event(&placed(second, 2));
+    let gone = hosted_at(first).unwrap();
+    released(first, 512 << 10);
+    assert!(hosted_at(first).is_none());
+    assert!(gone.has_left());
+    assert_eq!(gone.queued(), 0);
+    assert!(hosted_at(second).is_some());
+    assert!(drain(host).is_none());
+    released(second, 1);
+    assert!(hosted_at(second).is_none());
+    TESTED.store(0, Ordering::Relaxed);
+    drop(title);
+}
