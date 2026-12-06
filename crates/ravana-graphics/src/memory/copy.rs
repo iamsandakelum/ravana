@@ -748,8 +748,9 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// zeros for the 4 KiB pages it cannot read, as unmapped pages of a tiled
 /// source read as zeros, and a destination that cannot be written whole
 /// cuts the copy short, each warned the first 16 times; what was written
-/// is told to the write log so later refreshes take it. Whether it was
-/// written whole.
+/// is told to the write log so later refreshes take it, and a source a
+/// buffer taken as the card's holds is counted, as title memory there is
+/// not what the card wrote. Whether it was written whole.
 pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     let (Ok(to), Ok(from), Ok(bytes)) = (
         usize::try_from(to),
@@ -758,6 +759,7 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     ) else {
         return false;
     };
+    super::taken::note_read(super::taken::Reader::TitleCopy, from as u64, length);
     let mut held = vec![0_u8; bytes];
     if !read_whole(from, &mut held) {
         left_out(

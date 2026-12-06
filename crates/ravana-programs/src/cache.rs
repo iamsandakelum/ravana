@@ -583,6 +583,17 @@ mod tests {
         assert_eq!(decode(&other), None);
     }
 
+    /// A translation lowered in local waves, which names their forms, reads
+    /// back as it was kept, so it is not made again at every start.
+    #[test]
+    fn keeps_translations_in_local_waves() {
+        use crate::emit::ladder::{ANY_MASK, LOCAL_APPROXIMATE};
+        let mut made = program();
+        made.finished.inexact = vec![ANY_MASK, LOCAL_APPROXIMATE];
+        let made = Ok(made);
+        assert_eq!(decode(&encode(&made)), Some(made));
+    }
+
     /// B9, the cache keyed by its fingerprint: what is kept under one
     /// fingerprint is found under it again, refusals too, and opening the
     /// cache under another fingerprint renews it, so nothing is found.

@@ -5,7 +5,11 @@
 //! memory, the PC and their history; F3 the extended figures, where a
 //! frame's time goes. All may show at once, the counter in the corner, the
 //! full panel under it and the extended figures beside the full panel, or
-//! under the counter without it. `RAVANA_OVERLAY=0` turns the panels off.
+//! under the counter without it. Their letters are as large as text at the
+//! display's own scale, thirteen points at the medium size, a little
+//! smaller or larger as `[overlay] size` in the settings file or
+//! `RAVANA_OVERLAY_SIZE` says, and every line's letters are as large as a
+//! row's. `RAVANA_OVERLAY=0` turns the panels off.
 //!
 //! The panels must never cost the game a frame. These rules keep it so,
 //! and every change here keeps to them:
@@ -68,11 +72,12 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::overlay::PanelSize;
+use ravana_core::switches::{Flag, Rule, Text};
 
 pub use figures::{line_second, second};
 pub(crate) use sheets::Output;
@@ -83,6 +88,17 @@ use sheets::Slot;
 
 /// Whether the panels may show at all: `RAVANA_OVERLAY`, on unless 0.
 static OVERLAY: Flag = Flag::new("RAVANA_OVERLAY", Rule::OnUnlessZero);
+
+/// How large the panels are drawn, over the settings file's size:
+/// `RAVANA_OVERLAY_SIZE`, small, medium or large.
+static SIZE_SWITCH: Text = Text::new("RAVANA_OVERLAY_SIZE");
+
+/// How large the panels are drawn as the settings file says, by the size's
+/// place among [`PanelSize::ALL`]; medium until told.
+static SIZE: AtomicU8 = AtomicU8::new(1);
+
+/// The game's window, as an address, once the presenter is made; 0 before.
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
 
 /// What shows, a bit for each panel; 0 while none does, all a present
 /// reads then.
@@ -164,6 +180,44 @@ pub fn pressed(key: Key) {
     let now = if before & bit == 0 { "shown" } else { "hidden" };
     tracing::info!(target: "host", now, "{name}");
     worker::wake();
+}
+
+/// Draws the panels at `size`, as `[overlay] size` in the settings file
+/// says; `RAVANA_OVERLAY_SIZE` wins over it.
+pub fn set_size(size: PanelSize) {
+    let place = PanelSize::ALL
+        .iter()
+        .position(|&known| known == size)
+        .unwrap_or(1);
+    SIZE.store(u8::try_from(place).unwrap_or(1), Ordering::Relaxed);
+}
+
+/// How large the panels are drawn: `RAVANA_OVERLAY_SIZE` when it names a
+/// size, else as the settings file says.
+fn panel_size() -> PanelSize {
+    SIZE_SWITCH
+        .get()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_else(|| {
+            PanelSize::ALL
+                .get(usize::from(SIZE.load(Ordering::Relaxed)))
+                .copied()
+                .unwrap_or_default()
+        })
+}
+
+/// Tells the panels the window they are drawn over, an address.
+pub(crate) fn tell_window(window: usize) {
+    WINDOW.store(window, Ordering::Relaxed);
+}
+
+/// The dots per inch the game's window is drawn at, as its display's scale
+/// sets them; 96 before the window is known.
+fn dpi() -> u32 {
+    match WINDOW.load(Ordering::Relaxed) {
+        0 => 96,
+        window => ravana_sys::window::dpi(window),
+    }
 }
 
 /// Notes a present the title made at `now`, while a panel shows; with

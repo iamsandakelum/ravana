@@ -323,6 +323,7 @@ impl Presenter {
         };
         let handle = HWND(std::ptr::with_exposed_provenance_mut(window));
         let made = make_chain(host, &factory, handle, &description)?;
+        overlay::tell_window(window);
         let chain: IDXGISwapChain3 = check("a swap chain's newer interface", made.cast())?;
         let shown = crate::upscale::presenting(&chain);
         if let Err(error) = unsafe { factory.MakeWindowAssociation(handle, DXGI_MWA_NO_ALT_ENTER) }

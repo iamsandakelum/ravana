@@ -1,9 +1,9 @@
 //! Ray tracing off, by the game's own settings: every block of graphics
 //! settings reaches the game through its settings manager's apply, and
-//! code put at that function's start writes into the block, before the
-//! game copies and applies it, its ray-traced sun and local lights'
-//! shadows at quality 0, its ray-traced shadows of distant lights and
-//! moving objects off, and its ray-tracing structures', global
+//! code put at that function's start (`crate::settings`) writes into the
+//! block, before the game copies and applies it, its ray-traced sun and
+//! local lights' shadows at quality 0, its ray-traced shadows of distant
+//! lights and moving objects off, and its ray-tracing structures', global
 //! illumination's and reflections' quality at its lowest level. Its global
 //! illumination and reflections still take their traced paths at any
 //! quality, the technique being chosen once at load, and with no
@@ -15,22 +15,19 @@
 //! structure builder's dispatches and those dropped in the second.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ravana_core::graphics::RayTracing;
 use ravana_core::switches::{Flag, Rule};
 use ravana_graphics::draw::drops::{self, Why};
 use ravana_graphics::pipeline::builder;
-use ravana_sys::patch::{self, detour};
-use ravana_title::hooks::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields};
+use ravana_sys::patch;
+use ravana_title::hooks::{LOWEST_QUALITY, LightGates, RayFields};
 
 /// `RAVANA_RAY_TRACING_OFF_DEEP`, on unless `0`: while ray tracing is
 /// off, the structures', global illumination's and reflections' quality
 /// are set to the game's lowest level too, as well as its traced shadows.
 static DEEP: Flag = Flag::new("RAVANA_RAY_TRACING_OFF_DEEP", Rule::OnUnlessZero);
-
-/// The settings manager's apply as it was.
-static APPLY: AtomicUsize = AtomicUsize::new(0);
 
 /// Where a block keeps its ray tracing fields, and whether the deep
 /// variant was asked, set before the apply is taken over.
@@ -90,31 +87,15 @@ pub(crate) fn switch_off(block: &mut [u8], fields: &RayFields, deep: bool) -> ([
     (before, values(block, fields))
 }
 
-/// In the place of the settings manager's `apply(manager, block, flag)`:
-/// ray tracing off written into the block the game is about to make
-/// current, then the function as it was.
-///
-/// # Safety
-///
-/// `block` is the game's settings block of [`BLOCK_SIZE`] bytes, writable
-/// and read whole by the function on this thread.
-unsafe extern "system" fn apply(manager: usize, block: usize, flag: u32) -> u64 {
-    if let Some(&(fields, deep)) = FIELDS.get()
-        && block != 0
-    {
-        let bytes = std::ptr::with_exposed_provenance_mut::<u8>(block);
-        let contents = unsafe { std::slice::from_raw_parts_mut(bytes, BLOCK_SIZE) };
-        let (before, after) = switch_off(contents, &fields, deep);
+/// Ray tracing off written into `block`, which the game is about to make
+/// current, the first time logged.
+fn write(block: &mut [u8]) {
+    if let Some(&(fields, deep)) = FIELDS.get() {
+        let (before, after) = switch_off(block, &fields, deep);
         if !TOLD.swap(true, Ordering::Relaxed) {
             tracing::info!(target: "d3d12", deep, ?before, ?after, "ray tracing off: the game's settings block, its traced sun and local shadows' quality, structures', illumination's and reflections' quality, and distant and moving shadows, before and after");
         }
     }
-    let original = unsafe {
-        std::mem::transmute::<usize, unsafe extern "system" fn(usize, usize, u32) -> u64>(
-            APPLY.load(Ordering::Acquire),
-        )
-    };
-    unsafe { original(manager, block, flag) }
 }
 
 /// The word of `width` bytes of the game's at `at`, read through the
@@ -154,9 +135,10 @@ fn speak(frames: u64, _long: bool) {
 }
 
 /// The line each second for the image at `base`, whose executable hashes
-/// to `build`, and with ray tracing off its settings manager's apply taken
-/// over, its functions checked first; left as it was, and logged, when the
-/// build is unknown or a start differs.
+/// to `build`, and with ray tracing off its writer handed to the settings
+/// manager's apply (`crate::settings`), the manager's functions checked
+/// first; left as it was, and logged, when the build is unknown or a start
+/// differs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     let Some(settings) = build
         .and_then(ravana_title::hooks::hooks)
@@ -177,16 +159,8 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     }
     let deep = DEEP.on();
     let _ = FIELDS.set((settings.fields, deep));
-    let site = settings.apply;
-    let hook = apply as *const () as usize;
-    match unsafe { detour::detour(base + site.offset, site.start, site.moved, hook, &APPLY) } {
-        Ok(()) => {
-            tracing::info!(target: "d3d12", deep, "ray tracing off: the game's settings carry its traced shadows off, and when deep its structures, global illumination and reflections at their lowest, into every block it applies");
-        }
-        Err(error) => {
-            tracing::warn!(target: "d3d12", %error, "ray tracing off: the game's settings apply could not be taken over; its ray tracing settings stay its own");
-        }
-    }
+    crate::settings::write_also(write);
+    tracing::info!(target: "d3d12", deep, "ray tracing off: the game's settings carry its traced shadows off, and when deep its structures, global illumination and reflections at their lowest, into every block it applies");
 }
 
 #[cfg(test)]
