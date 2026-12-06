@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use super::Stream;
+use super::{Chunk, Cost, Stream, top, trimmed};
 
 /// A stream and what its calls added as they were applied.
 type Written = (Arc<Stream>, Arc<Mutex<Vec<u32>>>);
@@ -338,4 +338,45 @@ fn one_call_in_sixteen_is_timed() {
         .join()
         .unwrap();
     assert_eq!(timed, 2);
+}
+
+/// A kind of call the costs test writes down.
+fn kind_one() -> &'static str {
+    "ravana_graphics::list::methods::draw::{{closure}}"
+}
+
+/// Another kind of call the costs test writes down.
+fn kind_two() -> &'static str {
+    "ravana_graphics::list::methods::copy::{{closure}}::{{closure}}"
+}
+
+/// A chunk applied with costs counts each call it applies under its kind,
+/// and none it drops; the kinds come longest first by their trimmed names,
+/// kinds of one name joined.
+#[test]
+fn applied_calls_are_counted_by_kind() {
+    let mut chunk = Chunk::default();
+    for _ in 0..3 {
+        chunk.push(|| std::thread::sleep(Duration::from_micros(200)), kind_one);
+    }
+    for _ in 0..2 {
+        chunk.push(|| {}, kind_two);
+    }
+    let mut costs: Vec<Cost> = Vec::new();
+    assert_eq!(chunk.apply(|| false, Some(&mut costs)), (5, 0));
+    let counted: Vec<(&str, u64)> = costs
+        .iter()
+        .map(|cost| ((cost.kind)(), cost.calls))
+        .collect();
+    assert_eq!(counted, vec![(kind_one(), 3), (kind_two(), 2)]);
+    assert_eq!(trimmed(kind_one()), "list::methods::draw");
+    assert_eq!(trimmed(kind_two()), "list::methods::copy");
+    let doubled = [costs[0], costs[1], costs[0]];
+    let told = top(&doubled, 1);
+    assert_eq!(told.len(), 1);
+    assert_eq!((told[0].0, told[0].1), ("list::methods::draw", 6));
+    chunk.push(|| {}, kind_two);
+    let mut none: Vec<Cost> = Vec::new();
+    assert_eq!(chunk.apply(|| true, Some(&mut none)), (0, 1));
+    assert!(none.is_empty());
 }
