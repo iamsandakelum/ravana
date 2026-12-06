@@ -379,6 +379,14 @@ fn watchable(
     Some(hooks)
 }
 
+/// Whether the card levels and the loaded textures on the card are both
+/// asked for: the arena takes the pager's place only beside them, as the
+/// arena with the game's own levels and textures stopped the game on an
+/// assertion of its own.
+pub(crate) fn whole_set_asked() -> bool {
+    card::asked() && loaded::asked()
+}
+
 /// With `RAVANA_LEVEL_COUNTS=1`, puts the counting code at the start of the
 /// mip streaming's decisions and swap in the image at `base`, whose
 /// executable hashes to `build`, each start checked first; left as it was,
