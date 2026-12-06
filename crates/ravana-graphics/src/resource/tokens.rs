@@ -271,10 +271,13 @@ pub enum Premise {
     KindsMixed,
     /// A level of a loaded token the card did not give back.
     NotReadBack,
+    /// A resource object at a loaded token made in a layout that writes,
+    /// written through a view, or mapped for the processor.
+    LoadedObject,
 }
 
 /// How many premises there are.
-const PREMISES: usize = Premise::NotReadBack as usize + 1;
+const PREMISES: usize = Premise::LoadedObject as usize + 1;
 
 /// Whether each premise was said.
 static SAID: [AtomicBool; PREMISES] = [const { AtomicBool::new(false) }; PREMISES];

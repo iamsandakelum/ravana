@@ -303,6 +303,31 @@ impl Layer {
         }
     }
 
+    /// Whether `token` is a loaded token the layer knows.
+    pub fn is_loaded(&self, token: u64) -> bool {
+        let mut state = self.state();
+        record_in(&mut state.slots, token).is_ok_and(|record| record.loaded.is_some())
+    }
+
+    /// The description key of `token`'s texture, the title's words with
+    /// the padding cleared; none for a token not known.
+    pub fn key(&self, token: u64) -> Option<[u32; 14]> {
+        let mut state = self.state();
+        record_in(&mut state.slots, token)
+            .ok()
+            .map(|record| record.key)
+    }
+
+    /// A resource object at loaded token `token` was made in a layout that
+    /// writes, written through a view, or mapped for the processor, `what`
+    /// saying which: no such object may be, as its levels are the card's
+    /// alone. Said.
+    pub fn object_misused(&self, token: u64, what: &str) {
+        self.counts.premise(Premise::LoadedObject, || {
+            format!("the object at the loaded token {token:#x} was {what}")
+        });
+    }
+
     /// Loaded token `token` goes, with the images kept for its readers.
     fn release_loaded(&self, state: &mut State, token: u64) {
         self.counts.add(Count::LoadedReleased, 1);

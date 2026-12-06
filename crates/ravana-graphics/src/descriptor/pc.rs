@@ -1612,6 +1612,12 @@ fn token_view(
     if !newest {
         levels::note_interim(true);
     }
+    if words.iter().all(|&word| word == 0) {
+        unsafe { device.CreateShaderResourceView(texture.texture(), None, at) };
+        return Some(Shows {
+            held: Some(Held::Texture(Arc::clone(texture))),
+        });
+    }
     let asked = if words[0] == 0 { resource[8] } else { words[0] };
     let Some(format) = view_format(texture.format(), asked).map(read_format) else {
         return unfit(texture.format(), asked, false);
