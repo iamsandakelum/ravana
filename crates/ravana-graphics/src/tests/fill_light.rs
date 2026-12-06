@@ -92,6 +92,7 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         reflected,
         haze: 1.5,
         creases: [1.0, 0.6],
+        floor: 0.0,
         own_only: false,
         alpha_too: true,
     }
@@ -290,10 +291,23 @@ impl Views {
         (resource, at): (&ID3D12Resource, u32),
         value: f32,
     ) {
+        self.clear_float_in(list, (resource, at), value, None);
+    }
+
+    /// Clears view `at`, of `resource`, to the float `value` in `rect`, or
+    /// whole without one.
+    fn clear_float_in(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        (resource, at): (&ID3D12Resource, u32),
+        value: f32,
+        rect: Option<RECT>,
+    ) {
         let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu(at) };
         let cpu = self.cpu(&self.plain, at);
         let values = [value, value, value, 0.0];
-        unsafe { list.ClearUnorderedAccessViewFloat(gpu, cpu, resource, &values, &[]) };
+        let rects: Vec<RECT> = rect.into_iter().collect();
+        unsafe { list.ClearUnorderedAccessViewFloat(gpu, cpu, resource, &values, &rects) };
     }
 }
 
@@ -422,10 +436,26 @@ impl Room {
     /// light cleared, the depth made readable, and the keeper's passes,
     /// so a frame's light is sampled.
     fn light(&self, list: &ID3D12GraphicsCommandList, settings: &Settings) {
+        self.light_stepped(list, settings, None);
+    }
+
+    /// Records on `list` the room lit as [`Room::light`] does, a `step` of
+    /// the wall, a box standing before it, at its depth in its rect.
+    fn light_stepped(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        settings: &Settings,
+        step: Option<(RECT, f32)>,
+    ) {
         let heaps = [Some(self.views.seen.clone())];
         unsafe { list.SetDescriptorHeaps(&heaps) };
         self.views
             .clear_float(list, (&self.depth, DEPTH_WRITE), WALL_DEPTH);
+        if let Some((rect, nearer)) = step {
+            unsafe { list.ResourceBarrier(&[written()]) };
+            self.views
+                .clear_float_in(list, (&self.depth, DEPTH_WRITE), nearer, Some(rect));
+        }
         self.views.clear_float(list, (&self.emitted, EMITTED), ROOM);
         let barriers = [
             written(),
@@ -446,7 +476,8 @@ impl Room {
         self.follow(list, Program::Emitted, &kept, settings);
     }
 
-    /// Records on `list` the passes after `program` over `targets`.
+    /// Records on `list` the passes after `program` over `targets`; none
+    /// for a program nothing is asked of after.
     fn follow(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -454,9 +485,11 @@ impl Room {
         targets: &Targets,
         settings: &Settings,
     ) {
-        let (share, even) = plan(program, settings, true).unwrap();
+        let Ok((share, even)) = plan(program, settings, true) else {
+            return;
+        };
         let constants = passes::constants((share, even), targets, settings);
-        let steps = passes::steps(program, targets, even > 0.0);
+        let steps = passes::steps(program, targets, even > 0.0 || share <= 0.0);
         passes::record(list, &self.passes, targets, &constants, &steps);
     }
 }
@@ -553,6 +586,194 @@ fn lifts_dark_texels() {
                 "quarter {index}: {now:?}"
             );
         }
+    }
+}
+
+/// The resolve's light written in quarters, black, the probes' magenta,
+/// a stale 10 and a lit 0.9, lifted with `settings` and read back at each
+/// quarter's middle on `host`.
+fn lifted_quarters(host: &Host, settings: &Settings) -> [[f32; 3]; 4] {
+    let quarters = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [10.0, 10.0, 10.0],
+        [0.9, 0.9, 0.9],
+    ];
+    let room = Room::new(host);
+    let device = host.device();
+    let light = texture(host, DXGI_FORMAT_R32_UINT, PICTURE, 1);
+    room.views.unordered(device, &light, IMAGE);
+    let mut list = HostList::make(host).unwrap();
+    let pc = list.list().clone();
+    room.light(&pc, settings);
+    let [width, height] = PICTURE;
+    let half = [
+        i32::try_from(width / 2).unwrap(),
+        i32::try_from(height / 2).unwrap(),
+    ];
+    for (index, left) in quarters.iter().enumerate() {
+        let column = i32::try_from(index % 2).unwrap();
+        let row = i32::try_from(index / 2).unwrap();
+        let rect = RECT {
+            left: column * half[0],
+            top: row * half[1],
+            right: (column + 1) * half[0],
+            bottom: (row + 1) * half[1],
+        };
+        room.views.clear(
+            &pc,
+            (&light, IMAGE),
+            [shared_exponent(*left); 4],
+            Some(rect),
+        );
+    }
+    unsafe { pc.ResourceBarrier(&[written()]) };
+    let lifted = Targets {
+        image: room.views.gpu(IMAGE),
+        depth: room.views.gpu(DEPTH_READ),
+        size: PICTURE,
+        layers: 1,
+        depth_size: PICTURE,
+    };
+    room.follow(&pc, Program::Diffuse, &lifted, settings);
+    let back = factory::make(host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
+    let barrier = [moved(
+        &light,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    )];
+    unsafe { pc.ResourceBarrier(&barrier) };
+    copy_out(&pc, (&light, DXGI_FORMAT_R32_UINT), (PICTURE, 1), &back);
+    ran(host, &mut list);
+    std::array::from_fn(|index| {
+        let x = (u32::try_from(index % 2).unwrap() * 2 + 1) * width / 4;
+        let y = (u32::try_from(index / 2).unwrap() * 2 + 1) * height / 4;
+        light_of(word_at(&back, (x, y, 0), height))
+    })
+}
+
+/// Whether each part of `light` is the same part of `wanted`, within
+/// `margin`.
+fn near_each(light: [f32; 3], wanted: [f32; 3], margin: f32) -> bool {
+    light
+        .iter()
+        .zip(wanted)
+        .all(|(part, wanted)| (part - wanted).abs() <= margin)
+}
+
+/// With a floor of 0.25 the black and the probes' magenta take the floor's
+/// warm white, shaded as a flat wall is, not at all; alone it lifts and
+/// holds nothing else, the stale 10 kept; under an estimate of 0.8 of the
+/// room's 0.5 the floor is added to the estimate's 0.4 and the stale 10 is
+/// held at four times the estimate; the lit 0.9 stays either way.
+#[test]
+fn floors_dark_texels() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let warm = [1.0, 0.98, 0.94].map(|part| part * 0.25);
+    let alone = Settings {
+        amount: Amount::Off,
+        floor: 0.25,
+        ..settings(0.8, None)
+    };
+    let under = Settings {
+        floor: 0.25,
+        ..settings(0.8, None)
+    };
+    for host in hosts() {
+        let floored = lifted_quarters(&host, &alone);
+        assert!(
+            near_each(floored[0], warm, SHARED_MARGIN),
+            "black: {:?}",
+            floored[0]
+        );
+        assert!(
+            near_each(floored[1], warm, SHARED_MARGIN),
+            "magenta: {:?}",
+            floored[1]
+        );
+        assert!(near(floored[2], 10.0, 0.1), "stale: {:?}", floored[2]);
+        assert!(
+            near(floored[3], 0.9, SHARED_MARGIN),
+            "lit: {:?}",
+            floored[3]
+        );
+        let added = lifted_quarters(&host, &under);
+        let raised = warm.map(|part| part + 0.4);
+        assert!(
+            near_each(added[0], raised, SHARED_MARGIN),
+            "black: {:?}",
+            added[0]
+        );
+        assert!(
+            near_each(added[1], raised, SHARED_MARGIN),
+            "magenta: {:?}",
+            added[1]
+        );
+        assert!(near(added[2], 1.6, 0.02), "stale: {:?}", added[2]);
+        assert!(near(added[3], 0.9, SHARED_MARGIN), "lit: {:?}", added[3]);
+    }
+}
+
+/// The floor alone over a black resolve before a box standing 20 cm out
+/// from the wall over the picture's right half: shaded in the crease where
+/// the wall meets the box, at the box's edge, darker but not black, and
+/// whole on the open wall far from it.
+#[test]
+fn floors_in_creases() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let alone = Settings {
+        amount: Amount::Off,
+        floor: 0.25,
+        ..settings(0.8, None)
+    };
+    let [width, height] = PICTURE;
+    let box_rect = RECT {
+        left: i32::try_from(width / 2).unwrap(),
+        top: 0,
+        right: i32::try_from(width).unwrap(),
+        bottom: i32::try_from(height).unwrap(),
+    };
+    let nearer = WALL_DEPTH * 10.0 / 9.8;
+    for host in hosts() {
+        let room = Room::new(&host);
+        let device = host.device();
+        let light = texture(&host, DXGI_FORMAT_R32_UINT, PICTURE, 1);
+        room.views.unordered(device, &light, IMAGE);
+        let mut list = HostList::make(&host).unwrap();
+        let pc = list.list().clone();
+        room.light_stepped(&pc, &alone, Some((box_rect, nearer)));
+        room.views
+            .clear(&pc, (&light, IMAGE), [shared_exponent([0.0; 3]); 4], None);
+        unsafe { pc.ResourceBarrier(&[written()]) };
+        let lifted = Targets {
+            image: room.views.gpu(IMAGE),
+            depth: room.views.gpu(DEPTH_READ),
+            size: PICTURE,
+            layers: 1,
+            depth_size: PICTURE,
+        };
+        room.follow(&pc, Program::Diffuse, &lifted, &alone);
+        let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
+        let barrier = [moved(
+            &light,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        unsafe { pc.ResourceBarrier(&barrier) };
+        copy_out(&pc, (&light, DXGI_FORMAT_R32_UINT), (PICTURE, 1), &back);
+        ran(&host, &mut list);
+        let middle = height / 2;
+        let open = light_of(word_at(&back, (width / 8, middle, 0), height));
+        let crease = light_of(word_at(&back, (width / 2 - 1, middle, 0), height));
+        assert!(near(open, 0.25, 0.03), "the open wall: {open:?}");
+        assert!(
+            crease[0] < 0.95 * open[0] && crease[0] > 0.5 * open[0],
+            "the crease: {crease:?}, the open wall {open:?}"
+        );
     }
 }
 
