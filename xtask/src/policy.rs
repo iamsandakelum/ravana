@@ -370,7 +370,10 @@ mod tests {
         let none: Vec<String> = Vec::new();
         let header = "crates/ravana-graphics/src/upscale/nis/NIS_Scaler.h";
         assert_eq!(check(header, b"#define NIS_SCALER 1\n"), none);
-        assert_ne!(check("crates/ravana-graphics/src/other.h", b"int a;\n"), none);
+        assert_ne!(
+            check("crates/ravana-graphics/src/other.h", b"int a;\n"),
+            none
+        );
         assert_ne!(check(header, b"MZ\x90\x00"), none);
         assert_ne!(check(header, &[0xFF, 0xFE, 0x00]), none);
     }

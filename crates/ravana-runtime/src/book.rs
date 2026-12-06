@@ -295,11 +295,13 @@ impl Read {
                 "{label}: {value} for now, but Ravana may not write the settings file it read."
             ));
         };
-        let when = if now { "at once" } else { "from the next start" };
+        let when = if now {
+            "at once"
+        } else {
+            "from the next start"
+        };
         match settings::save(file, changes, self.config.game_dir.as_deref()) {
-            Ok(()) => Outcome::Changed(format!(
-                "{label}: {value}, {when}. Saved to ravana.toml."
-            )),
+            Ok(()) => Outcome::Changed(format!("{label}: {value}, {when}. Saved to ravana.toml.")),
             Err(error) => Outcome::Refused(format!("{label} was not saved: {error}.")),
         }
     }
@@ -505,11 +507,17 @@ mod tests {
         assert_eq!(lively.count(), 1);
         let mut read = read();
         let row = read.row(Setting::Sharpening);
-        assert_eq!((row.value.as_str(), row.note.as_str()), ("Auto", "off with the game's own"));
+        assert_eq!(
+            (row.value.as_str(), row.note.as_str()),
+            ("Auto", "off with the game's own")
+        );
         assert_eq!(row.applies, Applies::NextStart);
         read.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Quality));
         let row = read.row(Setting::Sharpening);
-        assert_eq!((row.note.as_str(), row.mark.as_str()), ("0.5 with DLSS", ""));
+        assert_eq!(
+            (row.note.as_str(), row.mark.as_str()),
+            ("0.5 with DLSS", "")
+        );
         assert_eq!(row.applies, Applies::NextStart);
         read.context.dlss = true;
         read.context.rtx = true;

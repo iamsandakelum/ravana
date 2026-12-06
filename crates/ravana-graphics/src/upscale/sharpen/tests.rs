@@ -99,7 +99,10 @@ fn constants_follow_nvidia_s_formulas() {
         let made = config(strength, hdr, [2560, 1440]);
         let found = tuned(&made);
         assert!(
-            found.iter().zip(wanted).all(|(&found, wanted)| near(found, wanted)),
+            found
+                .iter()
+                .zip(wanted)
+                .all(|(&found, wanted)| near(found, wanted)),
             "{strength} hdr {hdr}: {found:?} against {wanted:?}"
         );
         let (threshold, contrast, start, scale_y) = if hdr {
@@ -312,15 +315,15 @@ fn fill(buffer: &Buffer, format: i32, greys: (f32, f32)) {
 /// The red channel of each pixel of the processor-visible `buffer`, a
 /// picture in DXGI `format`, row after row.
 fn reds(buffer: &Buffer, format: i32) -> Vec<Vec<f32>> {
-    let size = usize::try_from(pixel_bytes(format)).unwrap();
+    let each = usize::try_from(pixel_bytes(format)).unwrap();
     let side = usize::try_from(SIDE).unwrap();
     let start = std::ptr::with_exposed_provenance::<u8>(buffer.cpu);
     (0..side)
         .map(|y| {
             (0..side)
                 .map(|x| {
-                    let at = (y * side + x) * size;
-                    let bytes: Vec<u8> = (0..size)
+                    let at = (y * side + x) * each;
+                    let bytes: Vec<u8> = (0..each)
                         .map(|offset| unsafe { start.wrapping_add(at + offset).read_volatile() })
                         .collect();
                     red(format, &bytes)

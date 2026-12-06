@@ -2042,7 +2042,10 @@ mod tests {
                 "1 | "
             ]
         );
-        assert_eq!(default_words(Setting::Sharpening, &config, at), "auto by default");
+        assert_eq!(
+            default_words(Setting::Sharpening, &config, at),
+            "auto by default"
+        );
         config.graphics.sharpening = Sharpening::Auto;
         let mut written = Vec::new();
         for _ in 0..5 {
@@ -2064,7 +2067,10 @@ mod tests {
         assert_eq!(step(Setting::Sharpening, &mut config, at, true), NONE);
         config.graphics.sharpening = Sharpening::Strength(0.0);
         let changes = step(Setting::Sharpening, &mut config, at, true);
-        assert_eq!((changes[0].key, changes[0].value.as_deref()), ("sharpening", None));
+        assert_eq!(
+            (changes[0].key, changes[0].value.as_deref()),
+            ("sharpening", None)
+        );
         config.graphics.sharpening = Sharpening::Strength(0.3);
         step(Setting::Sharpening, &mut config, at, false);
         assert_eq!(config.graphics.sharpening, Sharpening::Strength(0.5));

@@ -27,7 +27,7 @@ pub const DARK_AREAS_UNSET: f32 = 0.8;
 
 /// The strength [`Sharpening::Auto`] comes to while the upscaling that runs
 /// is DLSS: NVIDIA's middle one.
-pub const SHARPENING_AUTO: f32 = 0.5;
+pub(crate) const SHARPENING_AUTO: f32 = 0.5;
 
 /// The card memory from which [`TextureDetail::Auto`] keeps every texture
 /// whole, in bytes.
@@ -881,14 +881,24 @@ mod tests {
     /// numbers and text alike, and refuses any other.
     #[test]
     fn reads_the_sharpening() {
-        let read = |text: &str| toml::from_str::<Graphics>(text).ok().map(|read| read.sharpening);
+        let read = |text: &str| {
+            toml::from_str::<Graphics>(text)
+                .ok()
+                .map(|read| read.sharpening)
+        };
         assert_eq!(Graphics::default().sharpening, Sharpening::Auto);
         assert_eq!(read("sharpening = \" Auto \""), Some(Sharpening::Auto));
-        assert_eq!(read("sharpening = \"off\""), Some(Sharpening::Strength(0.0)));
+        assert_eq!(
+            read("sharpening = \"off\""),
+            Some(Sharpening::Strength(0.0))
+        );
         assert_eq!(read("sharpening = 0"), Some(Sharpening::Strength(0.0)));
         assert_eq!(read("sharpening = 0.75"), Some(Sharpening::Strength(0.75)));
         assert_eq!(read("sharpening = 1"), Some(Sharpening::Strength(1.0)));
-        assert_eq!(read("sharpening = \"0.25\""), Some(Sharpening::Strength(0.25)));
+        assert_eq!(
+            read("sharpening = \"0.25\""),
+            Some(Sharpening::Strength(0.25))
+        );
         assert!(read("sharpening = 1.5").is_none());
         assert!(read("sharpening = -0.25").is_none());
         assert!(read("sharpening = \"crisp\"").is_none());
