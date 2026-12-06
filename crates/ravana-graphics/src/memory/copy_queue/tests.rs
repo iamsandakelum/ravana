@@ -1,11 +1,14 @@
 //! The copy queue of bytes sent up: copies cut into runs that write no
 //! byte twice, copies whose bytes later ones write left out, copies that
-//! go on where the one before ended joined, and lists put on the host's
-//! queue behind what was sent.
+//! go on where the one before ended joined, lists put on the host's queue
+//! behind what was sent, and the buffers sent into kept until the copies
+//! into them have run.
+
+use windows::core::Interface;
 
 use super::{Up, joins, runs, send};
 use crate::memory::arena::{Arenas, Want};
-use crate::memory::factory::{Kind, make};
+use crate::memory::factory::{Buffer, Kind, make};
 
 /// A copy all of whose bytes later copies of the send write is left out;
 /// one that shares a byte with an earlier copy of its run begins the next
@@ -109,5 +112,67 @@ fn lists_go_behind_what_was_sent_up() {
     assert!(read[..128].iter().all(|&byte| byte == 0x21), "{read:?}");
     assert!(read[128..192].iter().all(|&byte| byte == 0x43), "{read:?}");
     assert!(read[192..].iter().all(|&byte| byte == 0x21), "{read:?}");
+    assert!(super::finished() >= later);
+}
+
+/// On the card: a buffer let go by its maker as soon as copies into it are
+/// sent is kept once, however many of the send's copies write it, until
+/// the copy queue's fence has passed the send, and let go at the next send
+/// after that; the test lets go of nothing a send still reads or writes.
+#[test]
+fn sends_keep_what_they_write_until_they_have_run() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let held = |raw: usize| {
+        super::HELD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, resource)| resource.as_raw().addr() == raw)
+            .count()
+    };
+    let run_behind = || {
+        let mut list = crate::list::host::HostList::fresh(host).unwrap();
+        assert!(list.close().is_ok());
+        assert!(host.run_now(&[list.command_list()]).is_ok());
+        list.recycle();
+    };
+    let target = make(host, Kind::Unordered, 4096).unwrap();
+    let other = make(host, Kind::Unordered, 4096).unwrap();
+    let (raw, other_raw) = (
+        target.resource.as_raw().addr(),
+        other.resource.as_raw().addr(),
+    );
+    let mut arenas = Arenas::new();
+    let mut made = Some(
+        Want {
+            length: 256,
+            own: false,
+        }
+        .make(host)
+        .unwrap(),
+    );
+    let piece = arenas.cut_from(256, &mut made, 0).unwrap();
+    piece.fill(&[0x5a; 256]);
+    let up = |to: &Buffer, at: u64| Up {
+        to: to.resource.clone(),
+        at,
+        from: piece.buffer.resource.clone(),
+        offset: piece.offset + at,
+        length: 128,
+    };
+    let sent = send(host, &[up(&target, 0), up(&target, 128)], Vec::new()).unwrap();
+    drop(target);
+    assert_eq!(held(raw), 1);
+    run_behind();
+    assert!(super::finished() >= sent);
+    let later = send(host, &[up(&other, 0)], Vec::new()).unwrap();
+    assert_eq!(held(raw), 0);
+    assert_eq!(held(other_raw), 1);
+    run_behind();
     assert!(super::finished() >= later);
 }

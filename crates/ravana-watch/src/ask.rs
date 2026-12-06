@@ -568,6 +568,13 @@ pub fn batch(ranges: &[(usize, usize)]) {
     });
 }
 
+/// Whether the log answers questions over `[start, end)` from a coverage
+/// now, a standing submission query's or a batch's, without the kernel.
+pub fn covered(start: usize, end: usize) -> bool {
+    let (first, last) = pages_of(start, end);
+    LOG.read().covered(first, last)
+}
+
 /// Ends a batch: the coverage goes, unless a submission query stands.
 pub fn end_batch() {
     if LOG.standing() {
