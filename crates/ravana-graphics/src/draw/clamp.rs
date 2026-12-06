@@ -105,6 +105,10 @@ fn made_by(switch: Option<&str>, kind: u32) -> bool {
 /// Whether passes of clamps write places of their own and are ordered by
 /// enhanced barriers alone, where the host takes them:
 /// `RAVANA_CLAMP_QUIET`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests take the quiet passes only as each test says")
+)]
 static QUIET: Flag = Flag::new("RAVANA_CLAMP_QUIET", Rule::OnUnlessZero);
 
 #[cfg(test)]
@@ -114,13 +118,17 @@ thread_local! {
 }
 
 /// Whether passes of clamps write places of their own, ordered by enhanced
-/// barriers alone: `RAVANA_CLAMP_QUIET=1`, or the tests' say.
+/// barriers alone: `RAVANA_CLAMP_QUIET`, on unless 0; in tests only as the
+/// test on the thread says, so each test runs the passes it means.
 pub fn quiet_on() -> bool {
     #[cfg(test)]
-    if QUIET_TESTED.get() {
-        return true;
+    {
+        QUIET_TESTED.get()
     }
-    QUIET.on()
+    #[cfg(not(test))]
+    {
+        QUIET.on()
+    }
 }
 
 /// The passes a buffer of quiet places holds, each its own

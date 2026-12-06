@@ -176,6 +176,10 @@ static ROOM_REAL: Flag = Flag::new("RAVANA_ROOM_REAL", Rule::OnUnlessZero);
 /// memory its copy is made from the levels that fit 256 KiB and grows once
 /// there is room, and buffer copies give the card up before such textures
 /// do: `RAVANA_SHOWN_ALWAYS`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests take shown textures as never held back only when a test has it")
+)]
 static SHOWN_ALWAYS: Flag = Flag::new("RAVANA_SHOWN_ALWAYS", Rule::OnUnlessZero);
 
 /// Whether a test has shown textures never held back whatever the switch
@@ -184,13 +188,17 @@ static SHOWN_ALWAYS: Flag = Flag::new("RAVANA_SHOWN_ALWAYS", Rule::OnUnlessZero)
 pub(crate) static SHOWN_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a texture the title shows is never held back for room, as
-/// `RAVANA_SHOWN_ALWAYS` says or a test has it.
+/// `RAVANA_SHOWN_ALWAYS` says; in tests only as a test has it, so the tests
+/// of holding back keep running the pass that holds back.
 pub fn shown_always() -> bool {
     #[cfg(test)]
-    if SHOWN_TESTED.load(Ordering::Relaxed) {
-        return true;
+    {
+        SHOWN_TESTED.load(Ordering::Relaxed)
     }
-    SHOWN_ALWAYS.on()
+    #[cfg(not(test))]
+    {
+        SHOWN_ALWAYS.on()
+    }
 }
 
 /// How near its budget the card's use may come while it has room.
