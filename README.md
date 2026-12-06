@@ -337,43 +337,38 @@ that is not fetches it, on the same panel and with the same checks as
 nothing was:
 
 ```text
-╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 1.0.0 · ready to play                                                              1.0.2.1 · Xbox Series X │
-├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
-│           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
-│ game      D:\Games\MyDump                            backups   6 backups · last made today 13:50                  │
-│ settings  %LOCALAPPDATA%\Ravana\ravana.toml          logs      last start today 14:02 · 2 warnings                │
-├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   preset              balanced · not yet           │ upscaling                          the game's own by default │
-│ » upscaling         < DLSS Balanced > · 1484x835   │   the game's own          as the console                     │
-│   frame generation    off                          │   DLAA                    2560x1440 · every pixel            │
-│   frame rate          30 a second · as the console │   DLSS Quality            1706x960 · 44% of the pixels       │
-│   display             fullscreen                   │ ● DLSS Balanced           1484x835 · 34% of the pixels       │
-│   output              auto · 2560x1440             │   DLSS Performance        1280x720 · 25% of the pixels       │
-│   textures            auto · not yet               │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
-│   card memory         auto · 8 GB on this card     │ Enter starts the game                                        │
-│   dark areas          0.8 · Ravana's default       │ · the 4 saves are backed up first                            │
-│   console             Xbox Series X                │ · the pipelines are built before play                        │
-│   pipelines           built before play            │ · DLSS rebuilds 1484x835 to 2560x1440                        │
-├────────────────────────────────────────────────────┤ · fullscreen on the 2560x1600 display                        │
-│   get DLSS            ready · Streamline v2.14.16  │ · 30 frames a second, each shown 8 times                     │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · 13.5 GiB of memory, as on a Series X                       │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · this window becomes the game's panel                       │
-├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
-│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
-│ is the one the console uses.                                                                                      │
-├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Enter play · Esc quit · S saves · L log · R reset                                        arrows choose and change │
-├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
-╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · ready to play                                        1.0.2.1 · Xbox Series X │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
+├────────────────────────────────────────────────────┬────────────────────────────────────────┤
+│   preset              balanced · not yet           │ upscaling    the game's own by default │
+│ » upscaling         < DLSS Balanced > · 1484x835   │ DLSS draws the scene smaller and       │
+│   frame generation    off                          │ NVIDIA's model rebuilds the detail at  │
+│   frame rate          30 a second · as the console │ the output's size; the game's own      │
+│   display             fullscreen                   │ upscaler is the one the console uses.  │
+│   output              auto · 2560x1440             │   the game's own                       │
+│   textures            auto · not yet               │   DLAA                    2560x1440    │
+│   card memory         auto · 8 GB on this card     │   DLSS Quality            1706x960     │
+│   dark areas          0.8 · Ravana's default       │ ● DLSS Balanced           1484x835     │
+│   console             Xbox Series X                │   DLSS Performance        1280x720     │
+│   pipelines           built before play            │   DLSS Ultra Performance  853x480      │
+├────────────────────────────────────────────────────┤ Enter starts the game                  │
+│   get DLSS            ready · Streamline v2.14.16  │ · the 4 saves are backed up first      │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
+├────────────────────────────────────────────────────┴────────────────────────────────────────┤
+│ Enter play · Esc quit · S saves · L log · R reset                  arrows choose and change │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-The frame is as tall as what it shows and no taller: a taller window adds the
-newest saves, a lower one first drops the facts on top, then scrolls the list
-around the setting you are on, and below 94 columns the right side folds under
-the list. `ravana run` starts the game at once:
+The frame is as tall as what it shows and no taller: a larger window adds the
+rest of the facts on top, then a band under both sides for what the setting
+does, then your newest saves; a lower one first drops the facts, then scrolls
+the list around the setting you are on, and below 94 columns the right side
+folds under the list. `ravana run` starts the game at once:
 
 ```powershell
 .\ravana.exe                                       # the launch screen
