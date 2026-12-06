@@ -53,7 +53,8 @@ pub(super) const MESH_ALIKE_TEST: &str = "a mesh program's test of whether a val
 
 /// Why a mask whose halves meet on their own to exchange it, written in a
 /// block lowered before, is refused: the meeting would start new blocks
-/// inside one already closed.
+/// inside one already closed. A mask an instruction of a later block reads
+/// is exchanged at the end of its own block instead, while that is open.
 const AFTER_BLOCK: &str =
     "a lane mask exchanged after its block, in a group of several console waves";
 
@@ -409,6 +410,75 @@ impl Attempt<'_> {
         self.halves
             .as_ref()
             .is_some_and(|halves| halves.pairs.is_some())
+    }
+
+    /// Makes, at the end of `block`, where each console wave's halves meet
+    /// on their own and a meeting starts new blocks, the numbers of the
+    /// masks it writes that instructions of later blocks read as numbers
+    /// and the bits of the SCCs saying some lane of such a mask is set, as
+    /// they would be made where the mask was written: left to their reading
+    /// they would need the block once it is closed. What fails here fails
+    /// again where the value is read, which reports it; the blocks needed
+    /// are kept as they were.
+    pub(super) fn numbers_at_end(&mut self, block: usize) {
+        if !self.meets_apart() || self.site.block != block {
+            return;
+        }
+        let values = self
+            .numbers_read_later()
+            .get(block)
+            .cloned()
+            .unwrap_or_default();
+        if values.is_empty() {
+            return;
+        }
+        let needs = self.needs.clone();
+        for value in values {
+            if self.lanes.some_lane.contains_key(&value) {
+                let _ = self.some_lane_of(value);
+            } else {
+                let _ = self.ballot_of(value);
+            }
+        }
+        self.needs = needs;
+    }
+
+    /// The lane masks and the SCCs saying some lane of one is set that
+    /// each block writes and instructions of other blocks read as numbers,
+    /// by block, in the order first read.
+    fn numbers_read_later(&self) -> &Vec<Vec<Value>> {
+        self.read_later.get_or_init(|| {
+            let mut found = vec![Vec::new(); self.ir.blocks.len()];
+            for (block, body) in self.ir.blocks.iter().enumerate() {
+                for op in body
+                    .ops
+                    .iter()
+                    .filter(|op| reads_mask_number(op, self.lanes))
+                {
+                    for &(register, value) in &op.reads {
+                        let counted = if register == Register::SCC {
+                            self.lanes.some_lane.contains_key(&value)
+                        } else {
+                            self.lanes.masks.contains_key(&value)
+                                || self.lanes.highs.contains_key(&value)
+                        };
+                        let written = match self.defs.get(value.0 as usize) {
+                            Some(&Def::Op { site, .. }) => site.block,
+                            Some(&Def::Phi { block: joined, .. }) => joined,
+                            _ => continue,
+                        };
+                        if counted
+                            && written != block
+                            && let Some(list) = found.get_mut(written)
+                            && !list.contains(&value)
+                        {
+                            list.push(value);
+                        }
+                    }
+                }
+            }
+            found
+        })
     }
 
     /// Makes the numbers of the masks `op` reads as numbers, both dwords,

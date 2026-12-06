@@ -5,8 +5,9 @@
 //! for it stay, and the replacement's container takes the place of the
 //! translation's. So a replacement binds only what the translation
 //! declares, checked against its container's validation data when the
-//! program is translated; one that binds more, or is no program of its
-//! stage, leaves the translation in place, said with what the translation
+//! program is translated, and runs the threads of the translation's group;
+//! one that binds more, runs another group or is no program of its stage
+//! leaves the translation in place, said with what the translation
 //! declares.
 //!
 //! What a translation declares, and a replacement may bind:
@@ -109,6 +110,9 @@ pub struct Replacement {
     pub digest_set: bool,
     /// The resources it binds by register.
     pub bindings: Vec<Bound>,
+    /// The threads of a group its validation data gives, where it gives
+    /// them.
+    pub threads: Option<[u32; 3]>,
 }
 
 /// Replacements by short hash and stage.
@@ -125,6 +129,10 @@ pub fn apply(stage: &str, short: &str, program: HostProgram) -> HostProgram {
         tracing::warn!(target: "pipelines", stage, hash = short, from = %replacement.from, binds = %described(&bound), declared = %program.interface(), "a shader's replacement binds what its translation does not declare: the translation is used");
         return program;
     }
+    if let Some((asked, given)) = other_group(&program, replacement) {
+        tracing::warn!(target: "pipelines", stage, hash = short, from = %replacement.from, threads = ?given, translation = ?asked, "a shader's replacement runs other threads in a group than its translation: the translation is used");
+        return program;
+    }
     tracing::info!(target: "pipelines", stage, hash = short, from = %replacement.from, bytes = replacement.container.len(), digest_set = replacement.digest_set, declared = %program.interface(), "a shader's code is a replacement");
     swapped(program, replacement)
 }
@@ -137,6 +145,19 @@ pub fn undeclared(program: &HostProgram, replacement: &Replacement) -> Option<Bo
         .iter()
         .find(|bound| !declared(program, bound))
         .copied()
+}
+
+/// The threads of a group the translation `program` runs and those
+/// `replacement` runs, where both say and they differ; none otherwise.
+pub fn other_group(
+    program: &HostProgram,
+    replacement: &Replacement,
+) -> Option<([u32; 3], [u32; 3])> {
+    let asked = Container::parse(&program.finished.container)
+        .ok()
+        .and_then(|container| container.part(Tag::PSV0).and_then(threads))?;
+    let given = replacement.threads?;
+    (asked != given).then_some((asked, given))
 }
 
 /// The translation `program` with `replacement`'s code in place of its
@@ -269,11 +290,11 @@ pub fn read(
             "a root signature of its own: the host's comes from the translation",
         ));
     }
-    let bindings = bindings(
-        container
-            .part(Tag::PSV0)
-            .ok_or("no validation data: what it binds cannot be checked")?,
-    )?;
+    let psv = container
+        .part(Tag::PSV0)
+        .ok_or("no validation data: what it binds cannot be checked")?;
+    let bindings = bindings(psv)?;
+    let threads = threads(psv);
     let digest = ravana_programs::dxil::container::hash(&bytes[20..]);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -286,6 +307,7 @@ pub fn read(
             container: bytes,
             digest_set,
             bindings,
+            threads,
         },
     ))
 }
@@ -345,6 +367,21 @@ pub fn bindings(psv: &[u8]) -> Result<Vec<Bound>, String> {
             })
         })
         .collect()
+}
+
+/// The threads of a group the validation data `psv` gives: from runtime
+/// facts of at least 48 bytes, their dwords at 36, 40 and 44; none from
+/// shorter ones.
+pub fn threads(psv: &[u8]) -> Option<[u32; 3]> {
+    let word = |at: usize| {
+        psv.get(at..at + 4)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let facts = usize::try_from(word(0)?).ok()?;
+    if facts < 48 {
+        return None;
+    }
+    Some([word(40)?, word(44)?, word(48)?])
 }
 
 /// Whether the translation `program` declares every register `bound`
