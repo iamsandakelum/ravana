@@ -488,7 +488,10 @@ fn copied_next(hosted: &Arc<Hosted>) -> bool {
 
 /// Whether the registry serves the placed view of `resource` over `view`
 /// or will once its upload is drained: an entry at the view's address with
-/// its description key, when it serves slots.
+/// its description key whose host texture the card did not refuse, when it
+/// serves slots; one the card had no room for is served from title memory
+/// as before, so a slot of it never shows nothing for want of the card's
+/// memory.
 pub fn takes(resource: &[u32; 14], view: &[u32; 16]) -> bool {
     if !serving() || resource[0] == BUFFER {
         return false;
@@ -497,7 +500,7 @@ pub fn takes(resource: &[u32; 14], view: &[u32; 16]) -> bool {
     let (_, key) = crate::resource::placed::key_of(address, resource);
     registry()
         .get(address)
-        .is_some_and(|entry| entry.key == key)
+        .is_some_and(|entry| entry.key == key && !entry.hosted.unmade())
 }
 
 /// Keeps `hosted` alive for `list`, which may read it, until the list has

@@ -415,3 +415,69 @@ fn bakes_take_textures_their_drain_fills() {
     unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }.unwrap();
     drop(title);
 }
+
+/// On the card, serving, with the card's memory full: a placed view whose
+/// registry texture the card refuses is served from title memory as before,
+/// its slot showing a copy, never nothing, so a full card leaves no black
+/// world behind.
+#[test]
+fn full_cards_leave_slots_showing_copies() {
+    use crate::descriptor::heap::{DescriptorHeap, heap_of};
+    use crate::descriptor::pc::rebuild_slot;
+    use crate::descriptor::write::placed_resource;
+    use crate::object::Object;
+    use crate::resource::events::hosted::REFUSE_TESTED;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let views = view_heap();
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        return;
+    };
+    TESTED.store(2, Ordering::Relaxed);
+    REFUSE_TESTED.store(true, Ordering::Relaxed);
+    let title = vec![4_u8; (512 << 10) + (64 << 10)];
+    let address = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10) as u64;
+    let TitleView::Placed { resource, view, .. } = placed(address, 1) else {
+        unreachable!("a placed view");
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let handle = state.handle(0).unwrap();
+    unsafe {
+        placed_resource(
+            std::ptr::null_mut(),
+            &raw const resource,
+            &raw const view,
+            handle,
+        )
+    };
+    let hosted = hosted_at(address).unwrap();
+    if let Some(drained) = drain(host) {
+        drained.recycle();
+    }
+    assert!(hosted.unmade());
+    assert!(!super::takes(&resource, &view));
+    rebuild_slot(host, &card, heap, 0, true);
+    assert!(card.shows(0));
+    assert_eq!(
+        card.holding_registry(|shown| Arc::ptr_eq(shown, &hosted)),
+        Vec::<u32>::new()
+    );
+    REFUSE_TESTED.store(false, Ordering::Relaxed);
+    super::released(address, 1 << 20);
+    TESTED.store(0, Ordering::Relaxed);
+    drop((hosted, card));
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { crate::tests::method(views, 0x10) };
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+}
