@@ -241,6 +241,10 @@ unsafe extern "system" fn apply(manager: usize, block: usize, flag: u32) -> u64 
 }
 
 /// Whether the game's settings take Ravana's changes while it runs.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the in-game menu calls it once it lands")
+)]
 pub(crate) fn live() -> bool {
     LIVE.get().is_some()
 }
@@ -251,6 +255,10 @@ pub(crate) fn live() -> bool {
 /// at once, or at the frame reset the game asks for; refused, with why,
 /// for a key or value the setting does not take, or where the game takes
 /// no change while it runs, when it waits for the next start.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the in-game menu calls it once it lands")
+)]
 pub(crate) fn change(key: &str, value: Option<&str>) -> Result<Takes, String> {
     let (Some(offered), true) = (OFFERED.get().copied(), live()) else {
         return Err(String::from(
@@ -274,6 +282,10 @@ pub(crate) fn change(key: &str, value: Option<&str>) -> Result<Takes, String> {
 /// names among its values, or none for the game's own value, and the bits
 /// the setting takes: the choice's, or the game's own as `own` holds them
 /// for each offered setting in order.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the in-game menu calls it once it lands")
+)]
 fn changed(
     offered: &[GameSetting],
     own: Option<&[u32]>,
@@ -289,10 +301,9 @@ fn changed(
         .iter()
         .position(|setting| setting.key.eq_ignore_ascii_case(key))
         .ok_or_else(|| format!("`{key}` is none of the game's settings"))?;
-    let own = own
-        .and_then(|own| own.get(index))
-        .copied()
-        .ok_or_else(|| String::from("the game's own values are not known before its first settings block"))?;
+    let own = own.and_then(|own| own.get(index)).copied().ok_or_else(|| {
+        String::from("the game's own values are not known before its first settings block")
+    })?;
     Ok((offered[index], None, own))
 }
 
@@ -332,7 +343,11 @@ fn give(manager: usize, live: &Live) {
     }
     {
         let mut waiting = lock(&QUEUED);
-        waiting.retain(|left| !queued.iter().any(|gone| gone.0.key == left.0.key && gone.1 == left.1));
+        waiting.retain(|left| {
+            !queued
+                .iter()
+                .any(|gone| gone.0.key == left.0.key && gone.1 == left.1)
+        });
         WAITING.store(!waiting.is_empty(), Ordering::Release);
     }
     let held = HELD.swap(0, Ordering::Relaxed);
@@ -369,16 +384,16 @@ fn hand_over(manager: usize, live: &Live, queued: &[(GameSetting, u32)]) -> Hand
         return Handed::Refused;
     };
     let mut copy = vec![0_u128; BLOCK_SIZE.div_ceil(16)];
-    let block = unsafe {
-        std::slice::from_raw_parts_mut(copy.as_mut_ptr().cast::<u8>(), BLOCK_SIZE)
-    };
+    let block =
+        unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr().cast::<u8>(), BLOCK_SIZE) };
     if !ravana_sys::safe::read(manager + live.current, block) {
         return Handed::Refused;
     }
     for (setting, value) in queued {
         put_bits(block, setting, *value);
     }
-    let set = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, usize) -> u8>(set) };
+    let set =
+        unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, usize) -> u8>(set) };
     let took = unsafe { set(manager, block.as_ptr().addr()) };
     Handed::Given(took & 1 != 0)
 }

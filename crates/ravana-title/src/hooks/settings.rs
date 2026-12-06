@@ -52,13 +52,19 @@ pub struct LiveChanges {
     pub set: Function,
     /// The manager's vtable slot holding the set, a byte offset.
     pub slot: usize,
-    /// The pending block's offset in the manager.
+    /// The pending block's offset in the manager: a whole block, which the
+    /// set copies a change into, field by field, and the update applies.
     pub pending: usize,
     /// The pending flag's offset in the manager, a byte: 1 while the
-    /// pending block waits for the update.
+    /// pending block waits for the update, which clears it.
     pub pending_flag: usize,
-    /// The restart flag's offset in the manager, a byte: 1 while a block
-    /// waits for a frame reset, when the update commits nothing.
+    /// The offset in the manager of the block waiting for a frame reset: a
+    /// whole block, which the set copies a change into and the frame
+    /// reset's commit applies.
+    pub restart: usize,
+    /// The restart flag's offset in the manager, a byte: set to 1 by the
+    /// set alone, and while it is 1 the update commits nothing; the frame
+    /// reset's commit clears it and the pending flag.
     pub restart_flag: usize,
     /// Code of the build that names those offsets and slot, each as its
     /// offset from the image's base and its bytes.
@@ -136,21 +142,28 @@ pub(super) const SETTINGS_1_0_2_1: SettingsManager = SettingsManager {
     live: LiveChanges {
         set: Function {
             offset: 0x224_4BF0,
-            start: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE],
+            start: &[
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE,
+            ],
             moved: &[],
         },
         slot: 0x40,
         pending: 0xF40,
         pending_flag: 0x2488,
+        restart: 0x1638,
         restart_flag: 0x248B,
         uses: &[
             (0x224_27F0, &[0xE9, 0xFB, 0x23, 0x00, 0x00]),
             (0x4F_6CB7, &[0x80, 0xB9, 0x88, 0x24, 0x00, 0x00, 0x00]),
+            (0xCA_B44D, &[0x80, 0xBE, 0x88, 0x24, 0x00, 0x00, 0x01]),
             (0x224_4C28, &[0x48, 0x8D, 0x8E, 0x40, 0x0F, 0x00, 0x00]),
             (0x224_4C37, &[0xC6, 0x86, 0x88, 0x24, 0x00, 0x00, 0x01]),
             (0x224_4C40, &[0xC6, 0x86, 0x8B, 0x24, 0x00, 0x00, 0x01]),
+            (0x224_4C47, &[0x48, 0x81, 0xC6, 0x38, 0x16, 0x00, 0x00]),
             (0x224_6720, &[0x80, 0xB9, 0x8B, 0x24, 0x00, 0x00, 0x00]),
             (0x224_672A, &[0x48, 0x8D, 0x91, 0x40, 0x0F, 0x00, 0x00]),
+            (0x224_29D6, &[0x80, 0xB9, 0x8B, 0x24, 0x00, 0x00, 0x01]),
+            (0x224_29DF, &[0x48, 0x8D, 0x91, 0x38, 0x16, 0x00, 0x00]),
         ],
     },
 };

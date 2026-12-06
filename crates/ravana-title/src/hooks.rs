@@ -450,18 +450,23 @@ mod tests {
     }
 
     /// The settings manager's way to take a change while the game runs: its
-    /// set and every use of the offsets lie in the code, the pending block
-    /// lies after the current one and before the flags, a whole block each,
-    /// the set's slot is a vtable's, and the check names the first part
-    /// that differs.
+    /// set and every use of the offsets lie in the code, the current, the
+    /// pending and the restart block lie one after another, a whole block
+    /// each, before the flags, the set's slot is a vtable's, and the check
+    /// names the first part that differs.
     #[test]
     fn the_live_settings_path_lies_where_it_belongs() {
         let settings = &HOOKS_1_0_2_1.settings;
         let live = settings.live;
         assert!(live.set.offset < CODE_END && live.set.moved.is_empty());
-        assert!(live.uses.iter().all(|&(at, bytes)| at < CODE_END && !bytes.is_empty()));
-        assert!(settings.current + super::BLOCK_SIZE <= live.pending);
-        assert!(live.pending + super::BLOCK_SIZE <= live.pending_flag);
+        assert!(
+            live.uses
+                .iter()
+                .all(|&(at, bytes)| at < CODE_END && !bytes.is_empty())
+        );
+        assert_eq!(settings.current + super::BLOCK_SIZE, live.pending);
+        assert_eq!(live.pending + super::BLOCK_SIZE, live.restart);
+        assert!(live.restart + super::BLOCK_SIZE <= live.pending_flag);
         assert!(live.pending_flag < live.restart_flag);
         assert_eq!(live.slot % 8, 0);
         let base = 0x1_4000_0000;
