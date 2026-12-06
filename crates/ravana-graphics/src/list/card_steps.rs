@@ -18,10 +18,10 @@
 //! card too. A submission is refused, and waits as before, when a texture
 //! upload or a snapshot reaches what the flights write or what a copy on
 //! the card writes, or the plan or the copies holding the bytes say no.
-//! With `RAVANA_CARD_STEP_EACH=1`, and its read waits left to its lists,
-//! a submission the plan would refuse whole has its steps taken group by
-//! group of those that clash, a group that cannot go staying with the
-//! processor, its lists waiting for the flights that stop it.
+//! With `RAVANA_CARD_STEP_EACH`, on unless 0, and its read waits left to
+//! its lists, a submission the plan would refuse whole has its steps taken
+//! group by group of those that clash, a group that cannot go staying with
+//! the processor, its lists waiting for the flights that stop it.
 
 mod plan;
 
@@ -52,13 +52,13 @@ static CARD_STEPS: Number = Number::new("RAVANA_CARD_STEPS");
 
 /// Whether a submission the plan would refuse whole has its steps taken
 /// group by group, where its read waits are left to its lists:
-/// `RAVANA_CARD_STEP_EACH`, only when 1.
-static EACH: Flag = Flag::new("RAVANA_CARD_STEP_EACH", Rule::OnlyIfOne);
+/// `RAVANA_CARD_STEP_EACH`, on unless 0.
+static EACH: Flag = Flag::new("RAVANA_CARD_STEP_EACH", Rule::OnUnlessZero);
 
 /// Whether a title copy at its place in a list is in the way only of steps
 /// on the card standing behind it, and fills behind it that read only what
-/// it writes read its source: `RAVANA_CARD_STEPS_ORDERED`, only when 1.
-static ORDERED: Flag = Flag::new("RAVANA_CARD_STEPS_ORDERED", Rule::OnlyIfOne);
+/// it writes read its source: `RAVANA_CARD_STEPS_ORDERED`, on unless 0.
+static ORDERED: Flag = Flag::new("RAVANA_CARD_STEPS_ORDERED", Rule::OnUnlessZero);
 
 /// Refusals for a title copy at its place in the way so far.
 static CLASHES: AtomicU64 = AtomicU64::new(0);

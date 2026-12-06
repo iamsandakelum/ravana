@@ -67,10 +67,10 @@ fn after_waiting(early: Option<Ticket>) -> Option<Ticket> {
 /// flights its processor steps reach list by list, just before each list's
 /// steps, and for those its uploads and snapshots reach just before its
 /// lead-ins, rather than for all of them before any step:
-/// `RAVANA_LATE_READ_WAIT`, only with 1 until runs show it right.
+/// `RAVANA_LATE_READ_WAIT`, on unless 0.
 static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_LATE_READ_WAIT",
-    ravana_core::switches::Rule::OnlyIfOne,
+    ravana_core::switches::Rule::OnUnlessZero,
 );
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
