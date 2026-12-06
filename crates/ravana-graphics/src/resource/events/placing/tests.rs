@@ -458,8 +458,8 @@ fn full_cards_leave_slots_showing_copies() {
             &raw const resource,
             &raw const view,
             handle,
-        )
-    };
+        );
+    }
     let hosted = hosted_at(address).unwrap();
     if let Some(drained) = drain(host) {
         drained.recycle();
