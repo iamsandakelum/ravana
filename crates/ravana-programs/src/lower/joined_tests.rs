@@ -3,15 +3,17 @@
 //! buffers at the slots a descriptor table names. Every lane must store
 //! what it reads through the entry a uniform branch loaded, on each side
 //! of the branch, and the sum of what it reads in two rounds of a loop
-//! that loads the second entry for its next round.
+//! that loads the second entry for its next round. A check on made-up
+//! views is told both entries a branch may choose.
 
 use ravana_d3d::BufferView;
 
 use super::card::{
-    HeapView, Held, LANES, LOADED, STORED, gpus, lane_program, lanes_ran_in_heap, table_program,
-    validated_with,
+    HeapView, Held, LANES, LOADED, STORED, TABLE_SLOT, gpus, lane_program, lanes_ran_in_heap,
+    lowered, table_program, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
+use super::reads::collected;
 use crate::encode::{int, mubuf, smem, sop1, sop2, sopc, sopp, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
 
@@ -92,11 +94,10 @@ fn check(body: &[u32], expected: impl Fn(&[Vec<u32>; 2], u32, usize) -> [u32; 4]
     }
 }
 
-/// A uniform branch loads entry 0 where the choice is 0, else entry 1,
-/// and each lane reads through what it loaded.
-#[test]
-fn reads_through_a_descriptor_a_branch_chose() {
-    let body = [
+/// The words of a uniform branch loading entry 0 where the choice is 0,
+/// else entry 1, and each lane reading through what it loaded.
+fn branch_body() -> Vec<u32> {
+    [
         prologue(),
         vec![sopc("s_cmp_eq_u32", 0, int(0)), sopp("s_cbranch_scc0", 3)],
         chosen(0).to_vec(),
@@ -104,7 +105,14 @@ fn reads_through_a_descriptor_a_branch_chose() {
         chosen(1).to_vec(),
         read(STORED).to_vec(),
     ]
-    .concat();
+    .concat()
+}
+
+/// A uniform branch loads entry 0 where the choice is 0, else entry 1,
+/// and each lane reads through what it loaded.
+#[test]
+fn reads_through_a_descriptor_a_branch_chose() {
+    let body = branch_body();
     check(&body, |buffers, choice, lane| {
         let read = buffers[usize::try_from(choice).unwrap()][lane];
         [read, 0, 0, 0]
@@ -137,4 +145,26 @@ fn reads_through_a_descriptor_a_loop_reloads() {
     check(&body, |buffers, _, lane| {
         [buffers[0][lane].wrapping_add(buffers[1][lane]), 0, 0, 0]
     });
+}
+
+/// A check on made-up views is told both entries a branch may choose, each
+/// by the table's root parameter and its byte, read the same way, and
+/// nothing it cannot give.
+#[test]
+fn notes_both_entries_a_branch_may_choose() {
+    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
+    let words = lane_program(&branch_body(), &[STORED], None);
+    let native = table_program(&words, &entries, false);
+    let (made, reads) = collected(|| lowered(&native, false));
+    assert!(made.is_ok());
+    assert_eq!(reads.unseen, None);
+    let places: Vec<(Option<u32>, u32)> = reads
+        .tables
+        .iter()
+        .map(|read| (read.table, read.byte))
+        .collect();
+    let table = Some(u32::from(TABLE_SLOT));
+    assert_eq!(places, [(table, 0), (table, 32)]);
+    let needs: Vec<_> = reads.tables.iter().map(|read| read.need).collect();
+    assert_eq!(needs[0], needs[1]);
 }

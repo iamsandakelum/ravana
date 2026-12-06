@@ -31,6 +31,10 @@ use crate::{D3dError, D3dResult};
 /// takes longer fails instead of holding its caller for ever.
 pub(crate) const RUN_LIMIT_MS: u32 = 60_000;
 
+/// The milliseconds a wait for the card's work lasts before it asks whether
+/// the device was lost, which a lost device's work never says.
+const WAIT_SLICE_MS: u32 = 100;
+
 /// The thread whose turn it is at the card, and how many of its turns live.
 static HOLDER: Mutex<(Option<ThreadId>, usize)> = Mutex::new((None, 0));
 
@@ -231,8 +235,20 @@ impl Gpu {
         Ok(Vendor::from_pci_id(description.VendorId))
     }
 
+    /// Whether the device still answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the device was lost.
+    pub fn alive(&self) -> D3dResult<()> {
+        check("GetDeviceRemovedReason", unsafe {
+            self.device.GetDeviceRemovedReason()
+        })
+    }
+
     /// Records commands with `record`, executes them and waits until they
-    /// finish, for a minute at most.
+    /// finish, for a minute at most, asking every tenth of a second whether
+    /// the device was lost.
     ///
     /// # Errors
     ///
@@ -254,13 +270,15 @@ impl Gpu {
             self.fence
                 .SetEventOnCompletion(self.fence_value, self.event.0)
         })?;
-        let waited = unsafe { WaitForSingleObject(self.event.0, RUN_LIMIT_MS) };
-        if waited != WAIT_OBJECT_0 {
-            return Err(D3dError::Timeout(RUN_LIMIT_MS / 1000));
+        let mut waited_ms = 0;
+        while unsafe { WaitForSingleObject(self.event.0, WAIT_SLICE_MS) } != WAIT_OBJECT_0 {
+            self.alive()?;
+            waited_ms += WAIT_SLICE_MS;
+            if waited_ms >= RUN_LIMIT_MS {
+                return Err(D3dError::Timeout(RUN_LIMIT_MS / 1000));
+            }
         }
-        check("GetDeviceRemovedReason", unsafe {
-            self.device.GetDeviceRemovedReason()
-        })
+        self.alive()
     }
 }
 

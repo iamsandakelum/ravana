@@ -11,15 +11,18 @@
 //! loads and stores move halves two a dword. A `glc` load through a table
 //! entry for writing makes that entry's view globally coherent. A scalar
 //! load of eight dwords at a computed byte through a picked descriptor
-//! reads the same with wide loads and with constant rows.
+//! reads the same with wide loads and with constant rows. What a
+//! translation reads of its tables is noted where it is collected.
 
 use ravana_d3d::{BufferView, TexelFormat};
 
 use super::card::{
-    DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, UAV_VIEW, gpus, lane_program,
-    lanes_ran_in_heap, lanes_ran_with_strides, lowered, table_program, validated_with, viewing,
+    DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, TABLE_SLOT, UAV_VIEW, gpus,
+    lane_program, lanes_ran_in_heap, lanes_ran_with_strides, lowered, table_program,
+    validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
+use super::reads::{TableRead, ViewNeed, collected};
 use crate::emit::switches::lower_switches;
 use crate::encode::{int, mubuf, smem, smem_offset, sop1, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
@@ -618,4 +621,62 @@ fn scalar_buffers_picked_from_the_heap_at_a_computed_byte() {
             }
         }
     }
+}
+
+/// What a translation reads of its tables is noted where collected: a
+/// constant buffer at the table's first descriptor, read by scalar and by
+/// buffer loads, once, by the table's root parameter and byte; and a
+/// descriptor picked from the heap at a slot a root constant names as one
+/// picked from the heap, with no place named.
+#[test]
+fn notes_the_views_read_from_tables() {
+    let constant = [
+        loaded(1),
+        smem(
+            "s_buffer_load_dwordx4",
+            LOADED_DESCRIPTORS + 4,
+            LOADED_DESCRIPTORS,
+            0x14,
+        )
+        .to_vec(),
+        (0..4)
+            .map(|dword| vop1("v_mov_b32", STORED + dword, LOADED_DESCRIPTORS + 4 + dword))
+            .collect(),
+    ]
+    .concat();
+    let words = lane_program(&constant, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &[(ResourceKind::Cbv, 0, 0)], false);
+    let (made, reads) = collected(|| lowered(&native, false));
+    assert!(made.is_ok());
+    assert_eq!(reads.unseen, None);
+    let expected = TableRead {
+        table: Some(u32::from(TABLE_SLOT)),
+        byte: 0,
+        need: ViewNeed::Constant,
+    };
+    assert_eq!(reads.tables.into_iter().collect::<Vec<_>>(), [expected]);
+    let picked = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem_offset("s_load_dwordx4", LOADED_DESCRIPTORS, ADDRESS, 0, 1).to_vec(),
+        vec![vop1("v_mov_b32", INDEX, vgpr(LOADED + 1))],
+        indexed("buffer_load_dwordx4", STORED, INDEX, 0).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&picked, &[STORED], None);
+    let native = table_program(&words, &[], true);
+    let (made, reads) = collected(|| lowered(&native, false));
+    assert!(made.is_ok());
+    assert_eq!(reads.unseen, None);
+    assert!(reads.tables.is_empty());
+    assert_eq!(
+        reads
+            .picked
+            .iter()
+            .map(|read| read.table)
+            .collect::<Vec<_>>(),
+        [None]
+    );
 }

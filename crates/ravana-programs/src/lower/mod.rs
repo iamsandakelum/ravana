@@ -115,6 +115,7 @@ mod query;
 mod ray;
 #[cfg(test)]
 mod ray_tests;
+pub mod reads;
 mod sample;
 #[cfg(test)]
 mod sample_tests;

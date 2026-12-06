@@ -10,6 +10,7 @@
 
 use super::atomic::{Atomic, atomic_operation};
 use super::attempt::Attempt;
+use super::reads;
 use crate::dxil::op::properties;
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::binding::HostWord;
@@ -18,6 +19,10 @@ use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, Memory};
 use crate::trace::Base;
+
+/// Why a check on made-up views cannot give a program title memory it
+/// reaches by address.
+const BY_ADDRESS: &str = "title memory reached by address";
 
 /// Why a global access whose address the trace does not follow is refused.
 const UNTRACKED: &str = "an untracked global address";
@@ -519,6 +524,7 @@ impl Attempt<'_> {
         let page = self.select(inside, page, last);
         let eight = self.int(8);
         let entry = self.binary(Binary::Mul, page, eight);
+        reads::unseen(BY_ADDRESS);
         let directory = self.out.root_srv(DIRECTORY);
         let undefined = self.out.module.undef(self.out.types.int);
         let found = self.load_raw(directory, [entry, undefined], 2);

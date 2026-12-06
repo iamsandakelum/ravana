@@ -176,6 +176,14 @@ impl<'list> Commands<'list> {
         drop(ManuallyDrop::into_inner(source.pResource));
     }
 
+    /// Binds the table of one view at slot `slot` of `heap` at root
+    /// parameter `index`; nothing for a slot outside the heap.
+    pub fn root_table(&mut self, index: u32, heap: &DescriptorHeap, slot: u32) {
+        if let Some(start) = heap.gpu_slot(slot) {
+            unsafe { self.list.SetComputeRootDescriptorTable(index, start) };
+        }
+    }
+
     /// Binds `buffer` as the root constant buffer view at `index`.
     pub fn root_cbv(&mut self, index: u32, buffer: &Buffer) {
         unsafe {

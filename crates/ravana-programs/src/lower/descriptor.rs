@@ -6,6 +6,7 @@
 //! keeps the title's order, or the raw twin of that slot.
 
 use super::attempt::{Attempt, Form};
+use super::reads::{self, PickedRead, TableRead, ViewNeed};
 use crate::dxil::op::properties;
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::binding::HostWord;
@@ -33,6 +34,13 @@ const CONSTANT_RESOURCE: &str = "a constant resource descriptor";
 
 /// Why a descriptor loaded from anything but a table or a heap is refused.
 const OUTSIDE_HEAPS: &str = "a descriptor outside the heaps";
+
+/// Why a check on made-up views cannot give a program a view read from a
+/// place no table or heap gives.
+const UNPLACED: &str = "a view read outside the tables and heaps";
+
+/// Why a check on made-up views cannot give a program an ordered view.
+const ORDERED_READ: &str = "an ordered view";
 
 /// The bytes of a console view descriptor, as a shift.
 const VIEW_SHIFT: u32 = 5;
@@ -360,6 +368,7 @@ impl<'a> Attempt<'a> {
             },
         );
         self.heap_handles.insert(key, handle);
+        self.note_read(load, first, ViewNeed::Sampler { comparison });
         Ok(handle)
     }
 
@@ -520,6 +529,7 @@ impl<'a> Attempt<'a> {
         }
         let index = self.heap_index(load, first, false)?;
         if let Need::Texture { ordered: true, .. } = need {
+            reads::unseen(ORDERED_READ);
             let non_uniform = self.trace.waterfall.loads.contains(&load);
             let handle = self
                 .out
@@ -546,7 +556,37 @@ impl<'a> Attempt<'a> {
             },
         );
         self.heap_handles.insert(key, handle);
+        self.note_read(load, first, ViewNeed::of(need));
         Ok(handle)
+    }
+
+    /// Notes, for a check that runs the program on made-up views, the view
+    /// a descriptor loaded by `load` from its dword `first` names, taken as
+    /// `need`: its table's root parameter, none for a heap, and its byte
+    /// there where the program names the place outright, else that the
+    /// program picks views there at places it computes.
+    pub(super) fn note_read(&self, load: Site, first: u32, need: ViewNeed) {
+        let placed = self
+            .trace
+            .accesses
+            .get(&load)
+            .and_then(|address| match address.base {
+                Base::Parameter(place) => Some((self.native.layout.get(place)?, address)),
+                _ => None,
+            });
+        let Some((parameter, address)) = placed else {
+            return reads::unseen(UNPLACED);
+        };
+        let table = match parameter.kind {
+            RootKind::Table => Some(u32::from(parameter.slot)),
+            RootKind::ResourceHeap | RootKind::SamplerHeap => None,
+            _ => return reads::unseen(UNPLACED),
+        };
+        let byte = address.offset.wrapping_add(4 * first);
+        if address.computed.is_some() {
+            return reads::picked(PickedRead { table, byte, need });
+        }
+        reads::note(TableRead { table, byte, need });
     }
 
     /// Whether the descriptor a load at `load` reads from its dword `first`

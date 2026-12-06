@@ -9,14 +9,17 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FILTER, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
-    D3D12_SRV_DIMENSION, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D,
+    D3D12_SRV_DIMENSION, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE1D,
+    D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SRV_DIMENSION_TEXTURE2D,
     D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURE3D,
-    D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_TEX2D_ARRAY_SRV,
-    D3D12_TEX2D_ARRAY_UAV, D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEX3D_SRV,
+    D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_TEX1D_ARRAY_SRV,
+    D3D12_TEX1D_ARRAY_UAV, D3D12_TEX1D_SRV, D3D12_TEX1D_UAV, D3D12_TEX2D_ARRAY_SRV,
+    D3D12_TEX2D_ARRAY_UAV, D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEX3D_SRV, D3D12_TEX3D_UAV,
     D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXCUBE_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE2D,
-    D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
+    D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE1D,
+    D3D12_UAV_DIMENSION_TEXTURE1DARRAY, D3D12_UAV_DIMENSION_TEXTURE2D,
+    D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UAV_DIMENSION_TEXTURE3D,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 
@@ -58,6 +61,10 @@ pub enum TextureView {
     Cube,
     /// As a volume of slices.
     Volume,
+    /// As one row of texels: a one-dimensional texture's first layer.
+    Row,
+    /// As an array of rows of texels.
+    Rows,
 }
 
 /// How a sampler filters and addresses texels.
@@ -202,6 +209,19 @@ impl DescriptorHeap {
     /// Where the card finds the heap's first view.
     pub(crate) fn gpu_start(&self) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() }
+    }
+
+    /// Where the card finds the view at `index`; none outside the heap.
+    pub(crate) fn gpu_slot(&self, index: u32) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        if index >= self.count {
+            return None;
+        }
+        let step = u64::try_from(self.stride)
+            .ok()?
+            .checked_mul(u64::from(index))?;
+        Some(D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.gpu_start().ptr.checked_add(step)?,
+        })
     }
 
     /// A heap of `count` views.
@@ -365,7 +385,9 @@ impl DescriptorHeap {
     }
 
     /// Writes at `index` a view of `texture` as `view` sees it, for reading
-    /// and writing when `writable` (writable views see arrays only).
+    /// and writing when `writable` (writable views see a single texture, a
+    /// volume, a row, rows or an array, a cube's faces as an array's
+    /// layers).
     ///
     /// # Errors
     ///
@@ -382,8 +404,8 @@ impl DescriptorHeap {
         let format = texture.format().dxgi();
         let layers = texture.layers();
         if writable {
-            let desc = if view == TextureView::Single {
-                D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            let desc = match view {
+                TextureView::Single => D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: format,
                     ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
@@ -392,9 +414,37 @@ impl DescriptorHeap {
                             PlaneSlice: 0,
                         },
                     },
-                }
-            } else {
-                D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                },
+                TextureView::Volume => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture3D: D3D12_TEX3D_UAV {
+                            MipSlice: 0,
+                            FirstWSlice: 0,
+                            WSize: layers,
+                        },
+                    },
+                },
+                TextureView::Row => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture1D: D3D12_TEX1D_UAV { MipSlice: 0 },
+                    },
+                },
+                TextureView::Rows => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture1DArray: D3D12_TEX1D_ARRAY_UAV {
+                            MipSlice: 0,
+                            FirstArraySlice: 0,
+                            ArraySize: layers,
+                        },
+                    },
+                },
+                _ => D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: format,
                     ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
@@ -405,7 +455,7 @@ impl DescriptorHeap {
                             PlaneSlice: 0,
                         },
                     },
-                }
+                },
             };
             unsafe {
                 gpu.device().CreateUnorderedAccessView(
@@ -454,6 +504,28 @@ fn shader_view(
                 Texture3D: D3D12_TEX3D_SRV {
                     MostDetailedMip: 0,
                     MipLevels: levels,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        TextureView::Row => (
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: levels,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        TextureView::Rows => (
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: levels,
+                    FirstArraySlice: 0,
+                    ArraySize: layers,
                     ResourceMinLODClamp: 0.0,
                 },
             },

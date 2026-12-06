@@ -731,7 +731,7 @@ fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
         Held::Buffer(_, dwords) => Resource::Buffer(filled(gpu, dwords, VIEW_BYTES)),
         Held::Texture(format, size, seen, texels) => {
             let texture = if seen == TextureView::Volume {
-                Texture::volume(gpu, format, size).unwrap()
+                Texture::volume(gpu, format, size, view.writable).unwrap()
             } else {
                 Texture::new(gpu, format, size, view.writable).unwrap()
             };
