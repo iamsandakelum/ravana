@@ -1705,6 +1705,67 @@ const TRACED_VBUFFER: Listed = Listed {
     ],
 };
 
+/// The collision of moving points with the scene: for each point one
+/// closest-hit query from its last place toward its new one, no culling,
+/// its instance mask a uniform register the program picks, and a body for
+/// each non-opaque candidate (the alpha test, its loops serving one texture
+/// a pass) deciding its commit; after it, the hit's contribution, geometry,
+/// instance index and primitive give the triangle whose normal turns the
+/// point back. A program of 64 lanes a wave.
+const COLLISION_RAYS: Listed = Listed {
+    key: 0xcaf9_6a32_2914_5fa6,
+    walks: &[Walk {
+        entry: 0x23c8,
+        exit: 0x3210,
+        test: 0x2630,
+        bottom: None,
+        ray: [42, 46, 48, 51, 45, 47, 49],
+        view: 0x227c,
+        roots: &[0x233c],
+        flags: 0,
+        mask: Mask::Register(41),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (43, Meaning::Hit),
+            (44, Meaning::Instance),
+            (42, Meaning::Distance),
+            (39, Meaning::WeightI),
+            (40, Meaning::WeightJ),
+            (57, Meaning::Zero),
+        ],
+        loads: &[
+            (0x32a0, NodeField::Contribution),
+            (0x32cc, NodeField::Base),
+            (0x32fc, NodeField::Geometry),
+            (0x3348, NodeField::Base),
+            (0x3378, NodeField::Geometry),
+            (0x33c4, NodeField::InstanceIndex),
+            (0x33f4, NodeField::Base),
+            (0x3434, NodeField::Primitive),
+        ],
+        body: Some(Body {
+            c: 0x29e4,
+            j: 0x30a4,
+            decision: 69,
+            commit: Commit::When(u32::MAX),
+            candidates: &[
+                (34, Meaning::Hit),
+                (35, Meaning::Instance),
+                (67, Meaning::WeightI),
+                (68, Meaning::WeightJ),
+            ],
+            loads: &[
+                (0x2a1c, NodeField::Contribution),
+                (0x2a48, NodeField::Base),
+                (0x2a78, NodeField::Geometry),
+                (0x2b08, NodeField::Base),
+                (0x2b50, NodeField::Primitive),
+            ],
+        }),
+        pair: None,
+    }],
+};
+
 /// Every listed program.
 pub(super) const TABLE: &[Listed] = &[
     PROBE_SHADOWS,
@@ -1715,4 +1776,5 @@ pub(super) const TABLE: &[Listed] = &[
     CACHE_GATHER,
     SCREEN_PROBE_RAYS,
     TRACED_VBUFFER,
+    COLLISION_RAYS,
 ];

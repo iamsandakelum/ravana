@@ -17,6 +17,16 @@ use crate::lanes::bdd::Node;
 /// EXEC's low dword.
 const EXEC_LOW: Register = Register::scalar(EXEC as u16);
 
+/// EXEC's high dword, the upper lanes of a wave of 64.
+const EXEC_HIGH: Register = Register::scalar(EXEC as u16 + 1);
+
+/// Whether `register` is a dword of EXEC: the lanes a walk's query runs,
+/// left as at E where the checks of EXEC at X hold, and those a body
+/// runs under, the candidate's.
+fn exec_dword(register: Register) -> bool {
+    register == EXEC_LOW || register == EXEC_HIGH
+}
+
 /// Adds `nodes`' lanes to `reads` at block `at`.
 fn add_read(lanes: &mut Lanes<'_>, live: &mut Live, register: Register, at: usize, node: Node) {
     if node == Node::FALSE {
@@ -60,7 +70,7 @@ pub(super) fn lane_checks(
         let defined = walk_defs(program, inside, end.body.as_ref(), end.vcc_kept);
         let x = x_reach(lanes, walk, end.x);
         let read = live[end.x].iter().find(|&(register, reads)| {
-            *register != EXEC_LOW
+            !exec_dword(*register)
                 && defined.contains(register)
                 && !end.walk.output(*register)
                 && may_read(lanes, x, reads)
@@ -77,7 +87,7 @@ pub(super) fn lane_checks(
         }
         if let Some(range) = &end.body {
             let into = at_c[walk].iter().find(|&(register, reads)| {
-                *register != EXEC_LOW
+                !exec_dword(*register)
                     && defined.contains(register)
                     && !end.walk.candidate(*register)
                     && reads
@@ -411,7 +421,7 @@ pub(super) fn x_reach(lanes: &mut Lanes<'_>, walk: usize, x: usize) -> Node {
 /// if nothing before it writes EXEC; otherwise taken as guarded.
 fn entry_guarded(program: &Program, guards: &[Vec<Option<Node>>], e: usize) -> bool {
     for (place, op) in program.blocks[e].ops.iter().enumerate() {
-        if op.writes.iter().any(|&(register, _)| register == EXEC_LOW) || guards[e][place].is_some()
+        if op.writes.iter().any(|&(register, _)| exec_dword(register)) || guards[e][place].is_some()
         {
             return true;
         }
