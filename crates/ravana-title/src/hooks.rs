@@ -5,6 +5,7 @@
 
 use crate::identity;
 
+mod allotments;
 mod combined;
 mod constants;
 mod game_settings;
@@ -24,6 +25,7 @@ mod unbuilt;
 mod video;
 mod waits;
 
+pub use allotments::{AllotmentSites, Rewrite};
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
 pub use game_settings::{
@@ -212,6 +214,8 @@ pub struct Hooks {
     pub passes: Passes,
     /// The movie slots' update and the timelines' clock.
     pub movie_cards: MovieCards,
+    /// The game's code a streamed buffer's allotment needs changed.
+    pub allotment_sites: AllotmentSites,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -320,6 +324,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     video_planes: video::VIDEO_PLANES_1_0_2_1,
     passes: passes::PASSES_1_0_2_1,
     movie_cards: movies::MOVIE_CARDS_1_0_2_1,
+    allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to

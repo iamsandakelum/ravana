@@ -670,7 +670,10 @@ const WRITING_LAYOUTS: [u32; 9] = [2, 3, 4, 8, 10, 20, 23, 26, 29];
 /// it leaves the pick to the library, said when made in a layout that
 /// writes, and the token living while it does. A texture the title makes
 /// through its device, at no token, is noted as its own object at that
-/// address, which the placed views of its memory are left to.
+/// address, which the placed views of its memory are left to. Made while
+/// the game makes a streamed buffer with an allotment, at the arena
+/// address of its bytes, it lies at the allotment
+/// (`crate::memory::allotted::making`).
 ///
 /// # Safety
 ///
@@ -697,6 +700,7 @@ pub unsafe extern "system" fn create_at(
         }
         return S_OK;
     }
+    let address = crate::memory::allotted::named(address);
     let token = address;
     let Ok(address) = usize::try_from(address) else {
         return E_INVALIDARG;
@@ -745,7 +749,8 @@ pub unsafe extern "system" fn create_at(
 }
 
 /// `Map(subresource, range, out)`: the memory is always mapped; its
-/// address is written to `out` when there is one, and the Map noted for the
+/// address is written to `out` when there is one, at an allotment the
+/// arena memory its bytes were made from, and the Map noted for the
 /// title's lock events, as [`super::locks::mapped`] says. An object at a
 /// loaded token has no memory the processor may reach: refused, and said.
 ///
@@ -767,7 +772,8 @@ unsafe extern "system" fn map(
         return E_INVALIDARG;
     }
     if !out.is_null() {
-        let address = usize::try_from(resource.address()).unwrap_or(0);
+        let address = crate::memory::allotted::system(resource.address())
+            .unwrap_or_else(|| usize::try_from(resource.address()).unwrap_or(0));
         unsafe { out.write(std::ptr::with_exposed_provenance_mut(address)) };
     }
     super::locks::mapped(this.expose_provenance());

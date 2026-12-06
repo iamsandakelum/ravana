@@ -30,6 +30,7 @@
 //! every submission put on its queue before then. A line a second counts
 //! what was made, sent again and let go, and what lives.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
@@ -78,6 +79,35 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The copy of the buffer holding each slot, read at every lookup without
 /// the state's lock.
 static COPIES: RwLock<Vec<Option<Arc<Copy>>>> = RwLock::new(Vec::new());
+
+thread_local! {
+    /// While the game makes a buffer whose card bytes have an allotment,
+    /// on this thread: where its bytes lie in the arena and the
+    /// allotment's address.
+    static MAKING: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// Runs `work`, the game's making of a buffer whose bytes lie at `memory`
+/// in the arena, with the device's calls on this thread naming the
+/// allotment at `allotted` where they are given `memory`: the resource and
+/// the constant view the making makes lie at the allotment. What `work`
+/// gives.
+pub fn making<T>(memory: u64, allotted: u64, work: impl FnOnce() -> T) -> T {
+    let before = MAKING.replace(Some((memory, allotted)));
+    let result = work();
+    MAKING.set(before);
+    result
+}
+
+/// `address` as a device's call on this thread takes it: the allotment's
+/// where the game is making a buffer whose bytes lie at `address` in the
+/// arena ([`making`]), `address` itself otherwise.
+pub fn named(address: u64) -> u64 {
+    match MAKING.get() {
+        Some((memory, allotted)) if memory == address => allotted,
+        _ => address,
+    }
+}
 
 /// What [`COUNTS`] counts, in order.
 #[derive(Debug, Clone, Copy)]
@@ -136,6 +166,9 @@ struct Allotment {
     used: usize,
     /// The buffer object it was made for.
     object: usize,
+    /// The buffer objects it stands for: the one it was made for and
+    /// those made over its bytes to share it.
+    holders: u32,
 }
 
 impl Allotment {
@@ -420,15 +453,14 @@ impl State {
         None
     }
 
-    /// A buffer on `host` of `size` bytes over `slots` free slots, its copy
-    /// answering their addresses; a large one with every unit free when
-    /// `large`. Its first slot.
-    fn new_holder(&mut self, host: &Host, size: u64, slots: u32, large: bool) -> Option<u32> {
+    /// Puts `buffer`, of `size` bytes, made with the lock let go, over the
+    /// first run of free slots that holds it, its copy answering their
+    /// addresses; a large one with every unit free when `large`. Its first
+    /// slot; none where the range has no such run, `buffer` let go.
+    fn new_holder(&mut self, buffer: Buffer, large: bool) -> Option<u32> {
+        let size = buffer.size;
+        let slots = u32::try_from(size.div_ceil(SLOT)).ok()?;
         let slot = self.free_slots(slots)?;
-        let buffer = factory::make(host, Kind::Unordered, size)?;
-        crate::removal::name(&buffer.resource, || {
-            format!("allotments of streamed buffers, {size} bytes")
-        });
         let start = slot_address(slot);
         let shown = buffer.clone();
         let copy = Arc::new_cyclic(|myself| Copy::fed(start, size, shown, myself.clone()));
@@ -455,29 +487,41 @@ impl State {
         Some(slot)
     }
 
-    /// Room for an allotment of `length` bytes, on [`UNIT`]: the slot of
-    /// its buffer and its offset there, a buffer made on `host` where none
-    /// has room.
-    fn room(&mut self, host: &Host, length: u64) -> Option<(u32, u64)> {
+    /// Room for an allotment of `length` bytes, on [`UNIT`], in the
+    /// buffers there are or in `made`, a buffer made with the lock let go,
+    /// put over free slots: the slot of its buffer and its offset there.
+    ///
+    /// # Errors
+    ///
+    /// The bytes of the buffer wanted, with whether it is a large one,
+    /// where none has room and `made` is none or cannot be put in.
+    fn room(&mut self, length: u64, made: Option<Buffer>) -> Result<(u32, u64), (u64, bool)> {
         if length > OWN {
             let size = length + TAIL;
-            let slots = u32::try_from(size.div_ceil(SLOT)).ok()?;
-            return self
-                .new_holder(host, size, slots, false)
-                .map(|slot| (slot, 0));
+            return made
+                .filter(|buffer| buffer.size >= size)
+                .and_then(|buffer| self.new_holder(buffer, false))
+                .map(|slot| (slot, 0))
+                .ok_or((size, false));
         }
-        let units = u32::try_from(length / UNIT).ok()?;
+        let units = u32::try_from(length / UNIT).unwrap_or(u32::MAX);
         for (&slot, holder) in &mut self.holders {
             if let Some(free) = holder.free.as_mut()
                 && let Some(first) = take_units(free, units)
             {
-                return Some((slot, u64::from(first) * UNIT));
+                return Ok((slot, u64::from(first) * UNIT));
             }
         }
-        let slot = self.new_holder(host, SLOT, 1, true)?;
-        let free = self.holders.get_mut(&slot)?.free.as_mut()?;
-        let first = take_units(free, units)?;
-        Some((slot, u64::from(first) * UNIT))
+        let slot = made
+            .filter(|buffer| buffer.size == SLOT)
+            .and_then(|buffer| self.new_holder(buffer, true))
+            .ok_or((SLOT, true))?;
+        self.holders
+            .get_mut(&slot)
+            .and_then(|holder| holder.free.as_mut())
+            .and_then(|free| take_units(free, units))
+            .map(|first| (slot, u64::from(first) * UNIT))
+            .ok_or((SLOT, true))
     }
 
     /// Notes `allotment` at `at`, indexed by its bytes and its object.
@@ -490,6 +534,19 @@ impl State {
             self.by_object.insert(allotment.object, at);
         }
         self.allotments.insert(at, allotment);
+    }
+
+    /// `object` stands for its allotment no more: the allotment is
+    /// forgotten when no other object stands for it. Whether it was.
+    fn unhold(&mut self, object: usize) -> bool {
+        let Some(at) = self.by_object.remove(&object) else {
+            return false;
+        };
+        let Some(allotment) = self.allotments.get_mut(&at) else {
+            return false;
+        };
+        allotment.holders = allotment.holders.saturating_sub(1);
+        allotment.holders == 0 && self.forget(at).is_some()
     }
 
     /// Forgets the allotment at `at`, its units or buffer resting until
@@ -505,7 +562,9 @@ impl State {
                 }
             }
         }
-        if self.by_object.get(&allotment.object) == Some(&at) {
+        if allotment.holders > 1 {
+            self.by_object.retain(|_, &mut other| other != at);
+        } else if self.by_object.get(&allotment.object) == Some(&at) {
             self.by_object.remove(&allotment.object);
         }
         let rest = if self
@@ -624,19 +683,33 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
         return None;
     }
     let length = u64::try_from(used.max(1)).ok()?.next_multiple_of(UNIT);
-    let allotment = {
+    let mut made: Option<Buffer> = None;
+    let allotment = loop {
         let mut held = state();
         let state = held.as_mut()?;
         state.settle();
-        if object != 0
-            && let Some(before) = state.by_object.get(&object).copied()
-        {
-            state.forget(before);
+        if object != 0 {
+            state.unhold(object);
         }
-        let Some((slot, offset)) = state.room(host, length) else {
-            drop(held);
-            count(Counted::Refused, 1);
-            return None;
+        let (slot, offset) = match state.room(length, made.take()) {
+            Ok(room) => room,
+            Err((size, _)) if made.is_none() && size != 0 => {
+                drop(held);
+                let Some(buffer) = factory::make(host, Kind::Unordered, size) else {
+                    count(Counted::Refused, 1);
+                    return None;
+                };
+                crate::removal::name(&buffer.resource, || {
+                    format!("allotments of streamed buffers, {size} bytes")
+                });
+                made = Some(buffer);
+                continue;
+            }
+            Err(_) => {
+                drop(held);
+                count(Counted::Refused, 1);
+                return None;
+            }
         };
         let allotment = Allotment {
             id: state.next_id,
@@ -646,10 +719,11 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
             system,
             used,
             object,
+            holders: 1,
         };
         state.next_id += 1;
         state.note(slot_address(slot) + offset, allotment);
-        allotment
+        break allotment;
     };
     count(Counted::Made, 1);
     count(Counted::MadeBytes, allotment.length);
@@ -703,7 +777,8 @@ pub fn released(system: usize, length: usize) {
     }
 }
 
-/// The game ended the buffer object `object`: its allotment is let go.
+/// The game ended the buffer object `object`: its allotment is let go
+/// once no other object stands for it.
 pub fn ended(object: usize) {
     if RANGE[1].load(Ordering::Acquire) == 0 || object == 0 {
         return;
@@ -712,11 +787,42 @@ pub fn ended(object: usize) {
     let Some(state) = held.as_mut() else {
         return;
     };
-    if let Some(at) = state.by_object.get(&object).copied()
-        && state.forget(at).is_some()
-    {
+    if state.unhold(object) {
         count(Counted::Ended, 1);
     }
+}
+
+/// The address of the allotment the buffer object `object` stands for;
+/// none where it stands for none.
+pub fn of_object(object: usize) -> Option<u64> {
+    if RANGE[1].load(Ordering::Acquire) == 0 || object == 0 {
+        return None;
+    }
+    state().as_ref()?.by_object.get(&object).copied()
+}
+
+/// The buffer object `object`, made over the bytes of the allotment at
+/// `at`, shares it: the allotment lives while either stands for it, and
+/// what either's card address names is the same bytes. Whether there was
+/// such an allotment; an allotment `object` stood for before is let go.
+pub fn share(object: usize, at: u64) -> bool {
+    if RANGE[1].load(Ordering::Acquire) == 0 || object == 0 {
+        return false;
+    }
+    let mut held = state();
+    let Some(state) = held.as_mut() else {
+        return false;
+    };
+    if state.by_object.get(&object) == Some(&at) {
+        return true;
+    }
+    state.unhold(object);
+    let Some(allotment) = state.allotments.get_mut(&at) else {
+        return false;
+    };
+    allotment.holders += 1;
+    state.by_object.insert(object, at);
+    true
 }
 
 /// Sends on `host`'s copy queue, ahead of a submission, every copy queued

@@ -594,8 +594,13 @@ pub fn read_whole(source: usize, out: &mut [u8]) -> bool {
 /// Reads title memory at `source` into `out` as [`read_title`] does; the
 /// offset in `out` of the first byte it could not read, none when it read
 /// every one. A texture's smaller levels lie at the start of its memory,
-/// so the bytes before the gap tell which of its levels are all there.
+/// so the bytes before the gap tell which of its levels are all there. At
+/// a streamed buffer's allotment, which is no memory, the bytes it was made
+/// from in the arena are read.
 pub fn read_gap(source: usize, out: &mut [u8]) -> Option<usize> {
+    if let Some(system) = u64::try_from(source).ok().and_then(super::allotted::system) {
+        return read_gap(system, out);
+    }
     let mut runs = Vec::new();
     ravana_watch::hooks::book_runs(source, out.len(), &mut runs);
     let mut gap = None;

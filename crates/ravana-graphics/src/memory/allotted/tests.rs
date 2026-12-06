@@ -2,9 +2,15 @@
 //! joined; on the card, an allotment made from memory of the tests' own
 //! holds its bytes once sent, goes up again after a fill, and its units
 //! serve a later making once its buffer object has ended and the card has
-//! finished what was sent before.
+//! finished what was sent before, while the processor's reads at it read
+//! the arena; the device's calls name an allotment only inside the making
+//! of its buffer, at its bytes' address; and a buffer object made over
+//! another's bytes shares its allotment.
 
-use super::{SLOT, TESTED, UNIT, answer, ended, filled, give_units, holds, make, send, system};
+use super::{
+    SLOT, TESTED, UNIT, answer, ended, filled, give_units, holds, make, making, named, of_object,
+    send, share, system,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
@@ -96,6 +102,17 @@ fn allotments_hold_their_bytes_and_serve_again_once_ended() {
     let first = make(host, 0xA110_0001, memory, 0x3010).expect("no allotment was made");
     assert!(holds(first) && first.is_multiple_of(UNIT));
     assert_eq!(system(first + 0x20), Some(memory + 0x20));
+    let mut read = [0_u8; 0x40];
+    crate::memory::copy::read_title(usize::try_from(first + 0x20).unwrap(), &mut read);
+    assert_eq!(read[..], pattern[0x20..0x60]);
+    assert_eq!(of_object(0xA110_0001), Some(first));
+    assert!(share(0xA110_0003, first));
+    ended(0xA110_0001);
+    assert_eq!(system(first), Some(memory));
+    ended(0xA110_0003);
+    assert_eq!(system(first), None);
+    let _ = read_back(host, &answer(first, 16).unwrap(), first, 16);
+    let first = make(host, 0xA110_0001, memory, 0x3010).expect("no allotment made again");
     let copy = answer(first, 16).expect("the allotment's address was not answered");
     assert!(copy.range().0 <= first && first + 0x3100 <= copy.range().0 + copy.range().1);
     send(host);
@@ -118,4 +135,19 @@ fn allotments_hold_their_bytes_and_serve_again_once_ended() {
     TESTED.store(false, Ordering::Relaxed);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
     let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+}
+
+/// A device's call names an allotment only inside the making of its
+/// buffer, and only at its bytes' address in the arena; a making inside
+/// another gives the outer one back when it ends.
+#[test]
+fn device_calls_name_allotments_inside_their_making() {
+    assert_eq!(named(0x5000), 0x5000);
+    let inner = making(0x5000, 0x60_0000_0100, || {
+        assert_eq!(named(0x5000), 0x60_0000_0100);
+        assert_eq!(named(0x5100), 0x5100);
+        making(0x7000, 0x60_0000_0200, || named(0x7000))
+    });
+    assert_eq!(inner, 0x60_0000_0200);
+    assert_eq!(named(0x5000), 0x5000);
 }

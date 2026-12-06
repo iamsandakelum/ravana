@@ -130,11 +130,15 @@ fn call1(place: usize, first: usize) -> u64 {
 }
 
 /// In place of the lock: the function, then, when it pointed the lock at
-/// memory, the lock as it stands told to read-back objects, taken buffers
-/// and buffer objects in turn, and to final ranges when it is on none of
-/// theirs.
+/// memory, a pointer at a streamed buffer's allotment moved to its bytes in
+/// the arena (`crate::allotted`), and the lock as it stands told to
+/// read-back objects, taken buffers and buffer objects in turn, and to
+/// final ranges when it is on none of theirs.
 extern "system" fn locking(lock: usize) -> u64 {
     let result = call1(LOCK, lock);
+    if result & 0xFF != 0 {
+        crate::allotted::locked(lock);
+    }
     if result & 0xFF != 0
         && let Some((table, _)) = TABLE.get()
     {
@@ -172,10 +176,13 @@ fn asked_of(
 }
 
 /// In place of a buffer's creation: what it is asked told to buffer
-/// objects first, as the device's resource made inside it decides it; then
-/// the function, and, when it made the buffer, the buffer told to buffer
-/// objects and then to final ranges, which make no final range of an
-/// object's; the creation's end told whatever it came to.
+/// objects first, as the device's resource made inside it decides it, and
+/// a streamed buffer's allotment made (`crate::allotted`); then the
+/// function, the resource and constant view it makes lying at the
+/// allotment, and, when it made the buffer, the allotment named by its
+/// card address, the buffer told to buffer objects and then to final
+/// ranges, which make no final range of an object's; the creation's end
+/// told whatever it came to.
 extern "system" fn creating(buffer: usize, initial: usize) -> u64 {
     let at = ORIGINALS[CREATE].load(Ordering::Acquire);
     let function =
@@ -194,7 +201,16 @@ extern "system" fn creating(buffer: usize, initial: usize) -> u64 {
     if let Some(asked) = asked {
         uploaded::creating(asked);
     }
-    let result = function(buffer, initial);
+    let allotment = crate::allotted::before_making(buffer, initial);
+    let result = match allotment {
+        Some((memory, address)) => {
+            ravana_graphics::memory::allotted::making(memory, address, || function(buffer, initial))
+        }
+        None => function(buffer, initial),
+    };
+    if let Some(allotment) = allotment {
+        crate::allotted::after_making(buffer, allotment, result & 0xFF != 0);
+    }
     if result & 0xFF != 0
         && let (Some((table, _)), Some(asked)) = (TABLE.get(), asked)
     {
@@ -307,8 +323,9 @@ extern "system" fn releasing(parts: usize) -> u64 {
 
 /// In place of a buffer's release: the buffer told to buffer objects and
 /// to final ranges, as its memory may be borrowed and never given back,
-/// then the function.
+/// and its allotment let go (`crate::allotted`), then the function.
 extern "system" fn buffer_releasing(buffer: usize) -> u64 {
+    crate::allotted::released(buffer);
     if let Some((table, _)) = TABLE.get() {
         let released = buffer_at(&table.layout, buffer);
         uploaded::buffer_released(released);
