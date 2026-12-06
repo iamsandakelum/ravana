@@ -2,10 +2,12 @@
 //! a program on made-up views: each descriptor a table or the view heap
 //! holds at a place the program names outright, with what the program takes
 //! it as; each table or heap the program picks views from at places it
-//! computes, with what it takes them as; and why a program reads views no
-//! such list can give, one control flow chooses among others or title
-//! memory reached by address. Nothing is noted unless a caller collects it,
-//! on its thread, around the translations it makes.
+//! computes, with what it takes them as and, where the program takes the
+//! index from a root constant or a constant buffer it names outright, where
+//! from; and why a program reads views no such list can give, one control
+//! flow chooses among others or title memory reached by address. Nothing is
+//! noted unless a caller collects it, on its thread, around the
+//! translations it makes.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -105,6 +107,40 @@ pub struct TableRead {
     pub need: ViewNeed,
 }
 
+/// Where the index of descriptors a program picks at places it computes
+/// comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum IndexSource {
+    /// A root constant: the title's root parameter and the dword in it.
+    Root {
+        /// The title's root parameter.
+        parameter: u32,
+        /// The dword in it.
+        dword: u32,
+    },
+    /// A dword of a constant buffer whose descriptor a table or the heap
+    /// holds at a place the program names outright.
+    Constants {
+        /// The title's root parameter of the table; none for the heap.
+        table: Option<u32>,
+        /// The descriptor's byte past the table's start.
+        byte: u32,
+        /// The dword of the constant buffer.
+        dword: u32,
+    },
+}
+
+/// The index of descriptors a program picks at places it computes: where
+/// it comes from, and how far it is shifted left before the place's
+/// constant byte is added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PickedIndex {
+    /// Where it comes from.
+    pub source: IndexSource,
+    /// The bits it is shifted left by.
+    pub shift: u32,
+}
+
 /// Descriptors a program reads at places it computes, in a table or a
 /// heap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -117,6 +153,10 @@ pub struct PickedRead {
     pub byte: u32,
     /// What the program takes them as.
     pub need: ViewNeed,
+    /// Where the computed part comes from, where it is a root constant or a
+    /// constant buffer's dword named outright, shifted or not; none for
+    /// any other.
+    pub index: Option<PickedIndex>,
 }
 
 /// What the translations made while collecting read of their tables.
@@ -193,6 +233,7 @@ mod tests {
             table: None,
             byte: 64,
             need: ViewNeed::Raw { writable: false },
+            index: None,
         };
         note(read);
         picked(chosen);

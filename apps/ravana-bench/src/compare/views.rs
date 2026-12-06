@@ -1,7 +1,10 @@
 //! The made-up inputs of a comparison and its runs on the card: a view heap
 //! holding at each place a program's tables name a buffer or texture of
 //! known contents, every slot picked from at places it computes a view of
-//! the kind it picks there, each table's start in its user data, its root
+//! the kind it picks there, or where it takes the index from a root
+//! constant or a constant buffer it names outright, a number planted there
+//! that sends it to a slot of its own holding a view of that kind, each
+//! table's start in its user data, its root
 //! views and constant buffers as tables of one view, Ravana's strides table,
 //! and what a run leaves in the views it writes. Every resource lives until
 //! the run that shows it has ended.
@@ -16,7 +19,7 @@ use ravana_d3d::{
 };
 use ravana_programs::emit::binding::{ROOT_SPACE, STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind};
 use ravana_programs::emit::translate::HostProgram;
-use ravana_programs::lower::reads::{PickedRead, Reads, TableRead, ViewNeed};
+use ravana_programs::lower::reads::{IndexSource, PickedRead, Reads, TableRead, ViewNeed};
 
 /// The views of the made-up view heap.
 const HEAP_SLOTS: u32 = 8192;
@@ -46,6 +49,10 @@ const SAMPLER_TABLE_SLOTS: u32 = 64;
 
 /// The slot of the first view behind a root view or root constant buffer.
 const FIRST_ROOT_VIEW: u32 = 7168;
+
+/// The first slot of the views planted indices send picks to, before the
+/// root views' and past the tables'.
+const FIRST_PLANTED: u32 = 6912;
 
 /// The bytes a table's place in user data counts a view by.
 const VIEW_BYTES: u32 = 32;
@@ -136,6 +143,22 @@ pub(super) struct Views {
     samplers: BTreeMap<u32, bool>,
     /// The runs of slots picked from.
     fills: Fills,
+    /// The numbers planted where picked indices come from.
+    plants: Plants,
+    /// The strides table's word, in bytes, of each slot a check sets it for.
+    strides: BTreeMap<u32, u32>,
+}
+
+/// The numbers a check plants where programs take the indices of views
+/// they pick.
+#[derive(Default)]
+struct Plants {
+    /// By the slot of a buffer view, the number for each dword planted: a
+    /// constant buffer's where a pick's index comes from it, or any buffer's
+    /// a poke names.
+    constants: BTreeMap<u32, BTreeMap<u32, u32>>,
+    /// By a root constant's root parameter and dword, its number.
+    roots: BTreeMap<(u32, u32), u32>,
 }
 
 impl Views {
@@ -149,6 +172,67 @@ impl Views {
     pub(super) const fn zeros(&self) -> bool {
         self.fills.zeros
     }
+
+    /// Sets the dwords `pokes` name in place of the made-up ones, in the
+    /// buffer views of the tables the program reads, over any planted
+    /// there; a dword past a view's end is not set.
+    pub(super) fn poke(&mut self, pokes: &[Poke]) {
+        for poke in pokes {
+            let Some(&start) = self.tables.get(&poke.table) else {
+                continue;
+            };
+            let slot = start.wrapping_add(poke.byte) / VIEW_BYTES;
+            let set = self.plants.constants.entry(slot).or_default();
+            for dword in (0..poke.count)
+                .filter_map(|at| at.checked_mul(poke.stride)?.checked_add(poke.dword))
+                .filter(|&dword| u64::from(dword) < BUFFER_BYTES / 4)
+            {
+                set.insert(dword, poke.value);
+            }
+        }
+    }
+
+    /// Gives the buffer views `strides` names, of the tables the program
+    /// reads, their strides in the strides table.
+    pub(super) fn strided(&mut self, strides: &[Stride]) {
+        for stride in strides {
+            if let Some(&start) = self.tables.get(&stride.table) {
+                let slot = start.wrapping_add(stride.byte) / VIEW_BYTES;
+                self.strides.insert(slot, stride.bytes);
+            }
+        }
+    }
+}
+
+/// Dwords a check sets in a made-up buffer view a table holds, in place of
+/// the made-up ones: `count` of them, `stride` dwords apart, from `dword`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Poke {
+    /// The title's root parameter of the table.
+    pub(super) table: u32,
+    /// The view's byte past the table's start.
+    pub(super) byte: u32,
+    /// The first dword set.
+    pub(super) dword: u32,
+    /// The dwords from one set to the next.
+    pub(super) stride: u32,
+    /// How many are set.
+    pub(super) count: u32,
+    /// The value each is set to.
+    pub(super) value: u32,
+}
+
+/// The stride a check gives the buffer view a table holds, in place of the
+/// made-up one: the bytes from one element to the next where the program
+/// indexes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stride {
+    /// The title's root parameter of the table.
+    pub(super) table: u32,
+    /// The view's byte past the table's start.
+    pub(super) byte: u32,
+    /// The bytes from one element to the next.
+    pub(super) bytes: u32,
 }
 
 /// The runs of slots a program picks from at places it computes.
@@ -241,12 +325,117 @@ pub(super) fn placed(reads: &[&Reads]) -> Result<Views, &'static str> {
             slots.insert(slot, held);
         }
     }
+    let (plants, unplanted) = planted(&picked, &tables, &mut slots)?;
     Ok(Views {
         tables,
         slots,
         samplers,
-        fills: filled(&picked, &firsts)?,
+        fills: filled(&unplanted, &firsts)?,
+        plants,
+        strides: BTreeMap::new(),
     })
+}
+
+/// The numbers to plant for the views `picked` whose index comes from a
+/// root constant or from a dword of a constant buffer `slots` holds, each
+/// table's start in bytes by `tables`, with the views they send to put in
+/// `slots`; and the picks no number places. One number a source: the first
+/// pick from it sends to the next slot from [`FIRST_PLANTED`] its shift
+/// lets it reach, and every other pick from it lands where that number
+/// takes it.
+///
+/// # Errors
+///
+/// Refuses two kinds of view a planted number sends to one slot.
+fn planted(
+    picked: &BTreeSet<PickedRead>,
+    tables: &BTreeMap<u32, u32>,
+    slots: &mut BTreeMap<u32, ViewNeed>,
+) -> Result<(Plants, BTreeSet<PickedRead>), &'static str> {
+    let mut plants = Plants::default();
+    let mut numbers: BTreeMap<IndexSource, u32> = BTreeMap::new();
+    let mut unplanted = BTreeSet::new();
+    let mut next = FIRST_PLANTED;
+    let start = |table: Option<u32>| {
+        table
+            .and_then(|table| tables.get(&table))
+            .copied()
+            .unwrap_or(0)
+    };
+    for read in picked {
+        let Some(index) = read
+            .index
+            .filter(|_| !matches!(read.need, ViewNeed::Sampler { .. }))
+        else {
+            unplanted.insert(*read);
+            continue;
+        };
+        let held = match index.source {
+            IndexSource::Constants { table, byte, .. } => {
+                let at = start(table).wrapping_add(byte) / VIEW_BYTES;
+                slots.get(&at) == Some(&ViewNeed::Constant)
+            }
+            IndexSource::Root { .. } => true,
+        };
+        let base = start(read.table).wrapping_add(read.byte);
+        let number = match numbers.get(&index.source) {
+            Some(&number) => Some(number),
+            None if held => reach(base, index.shift, &mut next),
+            None => None,
+        };
+        let Some(number) = number else {
+            unplanted.insert(*read);
+            continue;
+        };
+        numbers.insert(index.source, number);
+        let slot = number
+            .checked_shl(index.shift)
+            .and_then(|moved| base.checked_add(moved))
+            .map_or(u32::MAX, |byte| byte / VIEW_BYTES);
+        if slot >= FIRST_ROOT_VIEW {
+            unplanted.insert(*read);
+            continue;
+        }
+        let need = made_need(read.need);
+        let held = match slots.get(&slot) {
+            Some(&was) => joined(was, need).ok_or(TWO_PICKED)?,
+            None => need,
+        };
+        slots.insert(slot, held);
+    }
+    for (source, number) in numbers {
+        match source {
+            IndexSource::Root { parameter, dword } => {
+                plants.roots.insert((parameter, dword), number);
+            }
+            IndexSource::Constants { table, byte, dword } => {
+                let at = start(table).wrapping_add(byte) / VIEW_BYTES;
+                plants
+                    .constants
+                    .entry(at)
+                    .or_default()
+                    .insert(dword, number);
+            }
+        }
+    }
+    Ok((plants, unplanted))
+}
+
+/// The number that, shifted left by `shift` and added to `base`, reaches
+/// the first slot from `next` it can, before the root views', moving `next`
+/// past it; none where no such slot is left.
+fn reach(base: u32, shift: u32, next: &mut u32) -> Option<u32> {
+    let step = 1_u32.checked_shl(shift)?;
+    for slot in *next..FIRST_ROOT_VIEW {
+        let Some(gap) = (slot * VIEW_BYTES).checked_sub(base) else {
+            continue;
+        };
+        if gap.is_multiple_of(step) {
+            *next = slot + 1;
+            return Some(gap >> shift);
+        }
+    }
+    None
 }
 
 /// Each table's first slot and its user word value, by its root
@@ -277,7 +466,7 @@ fn table_places(
             _ => {
                 let first = FIRST_TABLE + views * TABLE_SLOTS;
                 views += 1;
-                if first + TABLE_SLOTS > FIRST_ROOT_VIEW {
+                if first + TABLE_SLOTS > FIRST_PLANTED {
                     return Err(TOO_MANY);
                 }
                 (first, first * VIEW_BYTES)
@@ -625,12 +814,13 @@ fn inputs(gpu: &mut Gpu, views: &Views) -> D3dResult<Inputs> {
     let mut kept = Vec::new();
     let mut strides = vec![0_u32; HEAP_SLOTS as usize];
     for (&slot, &need) in &views.slots {
-        let Some(shown) = shown(gpu, views.seed(slot), need)? else {
+        let planted = views.plants.constants.get(&slot);
+        let Some(shown) = shown(gpu, views.seed(slot), need, planted)? else {
             continue;
         };
         show(gpu, &heap, slot, &shown)?;
         if let Some(word) = strides.get_mut(slot as usize) {
-            *word = shown.stride;
+            *word = views.strides.get(&slot).copied().unwrap_or(shown.stride);
         }
         if shown.writable {
             held.push((format!("slot {slot} {need:?}"), shown.seen.held()));
@@ -639,7 +829,7 @@ fn inputs(gpu: &mut Gpu, views: &Views) -> D3dResult<Inputs> {
         }
     }
     for ((run, need), seed) in views.fills.views.iter().zip(FILL_SEED..) {
-        let Some(shown) = shown(gpu, views.seed(seed), *need)? else {
+        let Some(shown) = shown(gpu, views.seed(seed), *need, None)? else {
             continue;
         };
         for slot in run.clone().filter(|slot| !views.slots.contains_key(slot)) {
@@ -673,6 +863,30 @@ fn inputs(gpu: &mut Gpu, views: &Views) -> D3dResult<Inputs> {
 ///
 /// Returns the card's error.
 pub(super) fn ran(gpu: &mut Gpu, made: &Made<'_>, views: &Views) -> D3dResult<Vec<Written>> {
+    run_on(gpu, made, views, true)
+}
+
+/// What the views `made` writes hold as inputs made afresh from `views` on
+/// `gpu`, nothing run: what a run that writes nothing leaves.
+///
+/// # Errors
+///
+/// Returns the card's error.
+pub(super) fn unran(gpu: &mut Gpu, made: &Made<'_>, views: &Views) -> D3dResult<Vec<Written>> {
+    run_on(gpu, made, views, false)
+}
+
+/// [`ran`] where `dispatch`, else [`unran`].
+///
+/// # Errors
+///
+/// Returns the card's error.
+fn run_on(
+    gpu: &mut Gpu,
+    made: &Made<'_>,
+    views: &Views,
+    dispatch: bool,
+) -> D3dResult<Vec<Written>> {
     let Inputs {
         heap,
         samplers,
@@ -713,22 +927,24 @@ pub(super) fn ran(gpu: &mut Gpu, made: &Made<'_>, views: &Views) -> D3dResult<Ve
     let table = strides_table(gpu, &strides)?;
     heap.buffer_view(gpu, STRIDES_VIEW, &table, BufferView::Raw, false)?;
     let user = user_data(made.program, views);
-    gpu.run(|commands| {
-        commands.use_heaps(&heap, &samplers);
-        commands.use_program(&made.pipeline);
-        for (index, root) in (0..).zip(&made.roots) {
-            match *root {
-                Root::User => commands.root_constants(index, &user),
-                Root::Title(kind, slot) => {
-                    if let Some(&place) = title_views.get(&(kind, slot)) {
-                        commands.root_table(index, &heap, place);
+    if dispatch {
+        gpu.run(|commands| {
+            commands.use_heaps(&heap, &samplers);
+            commands.use_program(&made.pipeline);
+            for (index, root) in (0..).zip(&made.roots) {
+                match *root {
+                    Root::User => commands.root_constants(index, &user),
+                    Root::Title(kind, slot) => {
+                        if let Some(&place) = title_views.get(&(kind, slot)) {
+                            commands.root_table(index, &heap, place);
+                        }
                     }
+                    Root::Strides => commands.root_table(index, &heap, STRIDES_VIEW),
                 }
-                Root::Strides => commands.root_table(index, &heap, STRIDES_VIEW),
             }
-        }
-        commands.dispatch(GROUPS[0], GROUPS[1], 1);
-    })?;
+            commands.dispatch(GROUPS[0], GROUPS[1], 1);
+        })?;
+    }
     drop(kept);
     let mut left = Vec::new();
     for (label, made_view) in held {
@@ -745,13 +961,19 @@ pub(super) fn ran(gpu: &mut Gpu, made: &Made<'_>, views: &Views) -> D3dResult<Ve
     Ok(left)
 }
 
-/// The view `need` asks for made up on `gpu`, its contents from `seed`;
-/// none for a view the check does not make.
+/// The view `need` asks for made up on `gpu`, its contents from `seed`
+/// with the dwords `planted` gives in place; none for a view the check does
+/// not make.
 ///
 /// # Errors
 ///
 /// Returns the card's error.
-fn shown(gpu: &mut Gpu, seed: u32, need: ViewNeed) -> D3dResult<Option<Shown>> {
+fn shown(
+    gpu: &mut Gpu,
+    seed: u32,
+    need: ViewNeed,
+    planted: Option<&BTreeMap<u32, u32>>,
+) -> D3dResult<Option<Shown>> {
     let writable = need.writable();
     let (view, stride) = match need {
         ViewNeed::Raw { .. } => (BufferView::Raw, 1),
@@ -763,8 +985,12 @@ fn shown(gpu: &mut Gpu, seed: u32, need: ViewNeed) -> D3dResult<Option<Shown>> {
         }
         ViewNeed::Sampler { .. } => return Ok(None),
     };
+    let made = buffer(gpu, seed, writable)?;
+    for (&dword, &number) in planted.into_iter().flatten() {
+        made.write(dword as usize * 4, &number.to_le_bytes());
+    }
     Ok(Some(Shown {
-        seen: Seen::Buffer(buffer(gpu, seed, writable)?, view),
+        seen: Seen::Buffer(made, view),
         writable,
         stride,
     }))
@@ -902,7 +1128,12 @@ fn user_data(program: &HostProgram, views: &Views) -> Vec<u32> {
         *place = match word.kind {
             WordKind::Table => views.tables.get(&word.slot).copied().unwrap_or(0),
             WordKind::Host(_) => 0,
-            WordKind::Constants => constant(word.index),
+            WordKind::Constants => views
+                .plants
+                .roots
+                .get(&(word.slot, word.dword))
+                .copied()
+                .unwrap_or_else(|| constant(word.index)),
         };
     }
     user

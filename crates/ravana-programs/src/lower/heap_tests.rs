@@ -22,9 +22,9 @@ use super::card::{
     validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
-use super::reads::{TableRead, ViewNeed, collected};
+use super::reads::{IndexSource, PickedIndex, TableRead, ViewNeed, collected};
 use crate::emit::switches::lower_switches;
-use crate::encode::{int, mubuf, smem, smem_offset, sop1, vgpr, vop1, vop2};
+use crate::encode::{int, mubuf, smem, smem_offset, sop1, sop2, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
 
 /// The heap slot the table starts at.
@@ -627,7 +627,8 @@ fn scalar_buffers_picked_from_the_heap_at_a_computed_byte() {
 /// constant buffer at the table's first descriptor, read by scalar and by
 /// buffer loads, once, by the table's root parameter and byte; and a
 /// descriptor picked from the heap at a slot a root constant names as one
-/// picked from the heap, with no place named.
+/// picked from the heap, with no place named, its index from that root
+/// constant.
 #[test]
 fn notes_the_views_read_from_tables() {
     let constant = [
@@ -678,5 +679,64 @@ fn notes_the_views_read_from_tables() {
             .map(|read| read.table)
             .collect::<Vec<_>>(),
         [None]
+    );
+    let root = IndexSource::Root {
+        parameter: 0,
+        dword: 1,
+    };
+    assert_eq!(
+        reads
+            .picked
+            .iter()
+            .map(|read| read.index)
+            .collect::<Vec<_>>(),
+        [Some(PickedIndex {
+            source: root,
+            shift: 0
+        })]
+    );
+}
+
+/// A descriptor picked from a table at the byte a constant buffer's dword
+/// gives, shifted left by 5, is noted with where its index comes from: the
+/// constant buffer at the table's first descriptor, its dword 2, shifted
+/// by 5; the constant buffer as read from the table.
+#[test]
+fn notes_where_a_picked_index_comes_from() {
+    let picked = LOADED_DESCRIPTORS + 8;
+    let index = LOADED_DESCRIPTORS + 4;
+    let body = [
+        loaded(1),
+        smem("s_buffer_load_dword", index, LOADED_DESCRIPTORS, 8).to_vec(),
+        vec![sop2("s_lshl_b32", index + 1, index, int(5))],
+        smem_offset("s_load_dwordx4", picked, ADDRESS, 0, index + 1).to_vec(),
+        vec![vop1("v_mov_b32", INDEX, vgpr(LOADED + 1))],
+        indexed("buffer_load_dword", STORED, INDEX, 2).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &[(ResourceKind::Cbv, 0, 0)], false);
+    let (made, reads) = collected(|| lowered(&native, false));
+    assert!(made.is_ok());
+    assert_eq!(reads.unseen, None);
+    let table = Some(u32::from(TABLE_SLOT));
+    let constants = TableRead {
+        table,
+        byte: 0,
+        need: ViewNeed::Constant,
+    };
+    assert!(reads.tables.contains(&constants));
+    let source = IndexSource::Constants {
+        table,
+        byte: 0,
+        dword: 2,
+    };
+    assert_eq!(
+        reads
+            .picked
+            .iter()
+            .map(|read| (read.table, read.byte, read.index))
+            .collect::<Vec<_>>(),
+        [(table, 0, Some(PickedIndex { source, shift: 5 }))]
     );
 }

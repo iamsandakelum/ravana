@@ -16,12 +16,20 @@
 //! must come out equal. Programs whose views the check cannot make, and
 //! those the switches leave as they were, are counted by why; a line names
 //! each program that differs, or whose own runs do, with the views and
-//! dwords it differs in. With `--first`, only the first programs that come
-//! to the card are run; with `--only`, only the programs of the short hashes
+//! dwords it differs in, and an equal program whose run leaves every view
+//! it writes as the inputs made it is counted apart. With `--first`, only
+//! the first programs that come to the card are run; with `--only`, only the programs of the short hashes
 //! it lists, a comma between, and with `--named`, only those whose names
 //! hold one of the words it lists, each told with the views it reads; with
 //! `--save`, both forms of each program run are written to the folder it
-//! names as `<short>.today.dxil` and `<short>.switched.dxil`. Each program's
+//! names as `<short>.today.dxil` and `<short>.switched.dxil`; with
+//! `--poke t<table>+<byte>:<dword>[+<stride>x<count>]=<value>`, given again
+//! or with a comma between, the buffer view at that byte of that table
+//! holds the value at that dword, and at `count` dwords `stride` apart,
+//! numbers in decimal or after `0x`, where its made-up dwords would be, in
+//! every program run that reads the table; with `--stride
+//! t<table>+<byte>=<bytes>` that view's elements are that many bytes apart
+//! where the program indexes it. Each program's
 //! outcome is told on the error stream as it comes. A container the archive
 //! holds more than once is run once.
 
@@ -49,7 +57,7 @@ use ravana_programs::lower::reads::{Reads, collected};
 use ravana_programs::native::{self, Stage};
 
 use crate::lowering::card_options;
-use views::{NULL_SLOT, Views, Written, made, makes, placed, ran};
+use views::{NULL_SLOT, Poke, Stride, Views, Written, made, makes, placed, ran, unran};
 
 /// The game's shader archive, in its folder.
 const ARCHIVE: &str = "shaders.rpf";
@@ -86,6 +94,10 @@ struct Asked {
     named: Option<Vec<String>>,
     /// The switch settings, by name.
     settings: BTreeMap<String, String>,
+    /// The dwords set in made-up views in place of the made-up ones.
+    pokes: Vec<Poke>,
+    /// The strides given made-up views in place of the made-up ones.
+    strides: Vec<Stride>,
 }
 
 impl Asked {
@@ -140,6 +152,9 @@ struct Tally {
     zeros: usize,
     /// Programs run, by outcome.
     equal: usize,
+    /// Of the programs equal, those that left every view they write as it
+    /// was made, by short hash and name.
+    untouched: Vec<(String, String)>,
     /// Programs whose forms left different bytes, by short hash and name.
     differ: Vec<(String, String)>,
     /// Programs whose today's form left different bytes in its own runs.
@@ -224,6 +239,8 @@ fn asked(args: &[String]) -> Result<Asked> {
         save: None,
         named: None,
         settings: BTreeMap::new(),
+        pokes: Vec::new(),
+        strides: Vec::new(),
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -245,6 +262,18 @@ fn asked(args: &[String]) -> Result<Asked> {
                         .collect(),
                 );
             }
+            "--poke" => {
+                let pokes = args.next().context("--poke takes dwords to set")?;
+                for spec in pokes.split(',') {
+                    asked.pokes.push(poke(spec.trim())?);
+                }
+            }
+            "--stride" => {
+                let strides = args.next().context("--stride takes strides to give")?;
+                for spec in strides.split(',') {
+                    asked.strides.push(stride(spec.trim())?);
+                }
+            }
             "--only" => {
                 let hashes = args.next().context("--only takes short hashes")?;
                 asked.only = Some(
@@ -265,6 +294,64 @@ fn asked(args: &[String]) -> Result<Asked> {
         }
     }
     Ok(asked)
+}
+
+/// The poke `spec` gives, `t<table>+<byte>:<dword>[+<stride>x<count>]=<value>`.
+///
+/// # Errors
+///
+/// Refuses a spec of another shape or a number that is none.
+fn poke(spec: &str) -> Result<Poke> {
+    let shape = || format!("a poke is t<table>+<byte>:<dword>[+<stride>x<count>]=<value>: {spec}");
+    let (place, value) = spec.split_once('=').with_context(shape)?;
+    let (view, dwords) = place.split_once(':').with_context(shape)?;
+    let (table, byte) = view
+        .strip_prefix('t')
+        .and_then(|view| view.split_once('+'))
+        .with_context(shape)?;
+    let (dword, run) = dwords.split_once('+').unwrap_or((dwords, "1x1"));
+    let (stride, count) = run.split_once('x').with_context(shape)?;
+    Ok(Poke {
+        table: number(table)?,
+        byte: number(byte)?,
+        dword: number(dword)?,
+        stride: number(stride)?,
+        count: number(count)?,
+        value: number(value)?,
+    })
+}
+
+/// The stride `spec` gives, `t<table>+<byte>=<bytes>`.
+///
+/// # Errors
+///
+/// Refuses a spec of another shape or a number that is none.
+fn stride(spec: &str) -> Result<Stride> {
+    let shape = || format!("a stride is t<table>+<byte>=<bytes>: {spec}");
+    let (view, bytes) = spec.split_once('=').with_context(shape)?;
+    let (table, byte) = view
+        .strip_prefix('t')
+        .and_then(|view| view.split_once('+'))
+        .with_context(shape)?;
+    Ok(Stride {
+        table: number(table)?,
+        byte: number(byte)?,
+        bytes: number(bytes)?,
+    })
+}
+
+/// The number `text` gives, in decimal or after `0x`.
+///
+/// # Errors
+///
+/// Refuses text that is no such number.
+fn number(text: &str) -> Result<u32> {
+    let text = text.trim();
+    let parsed = match text.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    parsed.with_context(|| format!("not a number: {text}"))
 }
 
 /// What the translation is told for the check: this machine's card, its
@@ -368,13 +455,15 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
             continue;
         }
         let fitted = bindable(&pair).and_then(|()| placed(&[&pair.today.1, &pair.switched.1]));
-        let views = match fitted {
+        let mut views = match fitted {
             Ok(views) => views,
             Err(why) => {
                 *tally.left.entry(why).or_default() += 1;
                 continue;
             }
         };
+        views.poke(&asked.pokes);
+        views.strided(&asked.strides);
         tried += 1;
         if let Some(folder) = &asked.save {
             saved(folder, &pair)?;
@@ -387,6 +476,7 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
         }
         let told = match &outcome {
             Ok(Outcome::Equal) => String::from("equal"),
+            Ok(Outcome::Untouched) => String::from("equal, every view it writes as it was made"),
             Ok(Outcome::Differ(_)) => String::from("differ"),
             Ok(Outcome::Uneven(_)) => String::from("uneven"),
             Ok(Outcome::Left(why)) => format!("left: {why}"),
@@ -399,7 +489,10 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
         } else {
             ""
         };
-        if matches!(outcome, Ok(Outcome::Equal | Outcome::Left(_))) {
+        if matches!(
+            outcome,
+            Ok(Outcome::Equal | Outcome::Untouched | Outcome::Left(_))
+        ) {
             eprintln!("{tried} {} {told}{zeros} {ms} ms", pair.short);
         } else {
             eprintln!(
@@ -410,6 +503,10 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
         let named = (pair.short.clone(), pair.name.clone());
         match outcome {
             Ok(Outcome::Equal) => tally.equal += 1,
+            Ok(Outcome::Untouched) => {
+                tally.equal += 1;
+                tally.untouched.push(named);
+            }
             Ok(Outcome::Differ(views)) => {
                 for view in views {
                     eprintln!("    {view}");
@@ -498,9 +595,12 @@ fn tell_reads(out: &mut String, form: &str, reads: &Reads) {
     }
     for read in &reads.picked {
         let table = place(read.table);
+        let index = read
+            .index
+            .map_or_else(String::new, |index| format!(", index {index:?}"));
         let _ = writeln!(
             out,
-            "  {form}: picked from {table} past byte {}: {:?}",
+            "  {form}: picked from {table} past byte {}: {:?}{index}",
             read.byte, read.need
         );
     }
@@ -561,6 +661,8 @@ const fn plain_host(host: HostWord) -> bool {
 enum Outcome {
     /// Both forms left the same bytes.
     Equal,
+    /// Both forms left the same bytes, every view written as it was made.
+    Untouched,
     /// The forms left different bytes, in the views told.
     Differ(Vec<String>),
     /// Today's form left different bytes in its own runs, in the views
@@ -574,7 +676,9 @@ enum Outcome {
 /// each on inputs made afresh alike from `views`, and compares what they
 /// leave. Where the switched form differs, today's form runs four times
 /// more, and a program whose own runs then differ is uneven, as is one
-/// whose two forms are one program; what differs is told either way.
+/// whose two forms are one program; what differs is told either way. An
+/// equal program whose run leaves every view it writes as the inputs made
+/// it is untouched: its inputs never reach a write.
 ///
 /// # Errors
 ///
@@ -598,7 +702,12 @@ fn compared(gpu: &mut Gpu, pair: &Pair, views: &Views) -> ravana_d3d::D3dResult<
     }
     let other = ran(gpu, switched.as_ref().unwrap_or(&today), views)?;
     if other == first {
-        return Ok(Outcome::Equal);
+        let untouched = unran(gpu, &today, views)? == first;
+        return Ok(if untouched {
+            Outcome::Untouched
+        } else {
+            Outcome::Equal
+        });
     }
     if switched.is_none() {
         return Ok(Outcome::Uneven(differences(&first, &other)));
@@ -684,18 +793,21 @@ fn report(tally: &Tally, named: &[String]) -> String {
     let run = tally.equal + tally.differ.len() + tally.uneven.len() + tally.lost.len();
     let _ = writeln!(
         out,
-        "  run {run}: equal {}, differ {}, uneven {}, lost {}; unchanged {}; run on zeros {}",
+        "  run {run}: equal {}, differ {}, uneven {}, lost {}; unchanged {}; run on zeros {}; \
+         equal with every view written as made {}",
         tally.equal,
         tally.differ.len(),
         tally.uneven.len(),
         tally.lost.len(),
         tally.unchanged,
-        tally.zeros
+        tally.zeros,
+        tally.untouched.len()
     );
     for (why, count) in &tally.left {
         let _ = writeln!(out, "  left out {count}: {why}");
     }
     for (outcome, list) in [
+        ("equal with every view written as made", &tally.untouched),
         ("differ", &tally.differ),
         ("uneven", &tally.uneven),
         ("lost", &tally.lost),
