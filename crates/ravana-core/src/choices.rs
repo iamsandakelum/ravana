@@ -258,7 +258,8 @@ impl Preset {
 }
 
 /// What the settings' values are read against: the PC's main display and
-/// card, the game's build and whether DLSS's files are here.
+/// card, the game's build, whether its ray-tracing structures are built and
+/// whether DLSS's files are here.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Context {
     /// The main display's size in pixels, when known.

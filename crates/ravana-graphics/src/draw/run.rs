@@ -759,6 +759,12 @@ unsafe fn run(
     pc.indirect.keep(Arc::clone(&made));
     note_call(pc, pipeline, || format!("{call:?}"));
     snap(host, pc, &watched, "before");
+    if crate::output::card_times::on() {
+        pc.time_work(
+            host,
+            crate::output::card_times::Program::Title(Arc::clone(&made)),
+        );
+    }
     let recorded_call = record(pc, state, recorded.topology, &made);
     snap(host, pc, &watched, "after");
     if recorded_call {
