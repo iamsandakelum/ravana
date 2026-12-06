@@ -23,7 +23,10 @@
 //! beside this: [`shape`] works out the levels a view's host texture holds
 //! and where their bytes lie, with the card's answer for block-compressed
 //! top levels of no whole block, and [`registry`] keeps the entries by
-//! address with the ranges they meet. Nothing serves views from them yet.
+//! address with the ranges they meet; [`placing`] takes the game's placed
+//! views as its events in shadow, [`hosted`] describes their host
+//! textures and [`reads`] reads and detiles their bytes on a texture
+//! thread. Nothing serves views from them yet.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,6 +42,9 @@ use crate::descriptor::view::TitleView;
 use crate::host::Host;
 use crate::list::host::HostList;
 
+pub mod hosted;
+pub mod placing;
+pub mod reads;
 pub mod registry;
 pub mod shape;
 

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::{Entry, Kind, Registry, kind_of, next_serial};
+use crate::resource::events::hosted::Hosted;
 use crate::resource::events::shape::Shape;
 
 /// The key of a 256 by 256 RGBA texture of nine levels, `wide` texels
@@ -16,12 +17,14 @@ fn key(wide: u32) -> [u32; 14] {
 /// An entry of the texture of `key` from level `first`.
 fn entry(key: [u32; 14], first: u32) -> Entry {
     let description = crate::resource::placed::description_of(&key);
+    let shape = Arc::new(Shape::of(&description, first, false).unwrap());
     Entry {
         key,
         first,
         serial: next_serial(),
         kind: Kind::New,
-        shape: Arc::new(Shape::of(&description, first, false).unwrap()),
+        hosted: Arc::new(Hosted::describe(&shape)),
+        shape,
     }
 }
 

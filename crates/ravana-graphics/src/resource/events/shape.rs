@@ -12,12 +12,15 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use ravana_formats::Texture;
+use ravana_formats::{Error as LayoutError, Texture};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS8, D3D12_FEATURE_DATA_D3D12_OPTIONS8,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
-use crate::resource::copies::held_bytes;
+use crate::resource::copies::{held_bytes, host_format};
 use crate::resource::formats::{ResourceDescription, layout};
 use crate::resource::levels::{MOST_FIRST, cut, read_from};
 use crate::resource::placed::description_of;
@@ -47,6 +50,35 @@ pub struct Shape {
     len: u64,
     /// The title's description cut to start at `base`: the host texture's.
     host: ResourceDescription,
+    /// Where an upload's subresources lie in upload memory, worked out
+    /// once from the host texture's description.
+    footprints: OnceLock<Option<Footprints>>,
+}
+
+/// One subresource of an upload: the title level and slice it is detiled
+/// from, and where the host lays it in upload memory.
+#[derive(Debug, Clone, Copy)]
+pub struct Part {
+    /// The title level.
+    pub level: u32,
+    /// The slice.
+    pub slice: u32,
+    /// Where it lies in upload memory, from the memory's start.
+    pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// Its rows of blocks.
+    pub rows: u32,
+}
+
+/// The subresources an upload of a shape copies: each part, the host
+/// subresource it goes into, and the bytes of upload memory they take.
+#[derive(Debug)]
+pub struct Footprints {
+    /// The parts, in order.
+    pub parts: Vec<Part>,
+    /// The host subresource of each part.
+    pub subresources: Vec<u32>,
+    /// The bytes they take together.
+    pub total: u64,
 }
 
 impl Shape {
@@ -90,8 +122,73 @@ impl Shape {
             size: held_bytes(&texture, held),
             len,
             host: cut(description, base),
+            footprints: OnceLock::new(),
             texture,
         })
+    }
+
+    /// The host texture's description for the card: the cut description
+    /// in the host's format, one sample, the card's own layout, no flags.
+    pub fn host_desc(&self) -> D3D12_RESOURCE_DESC {
+        let host = &self.host;
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION(host.dimension.cast_signed()),
+            Alignment: 0,
+            Width: host.width,
+            Height: host.height,
+            DepthOrArraySize: host.depth_or_array.max(1),
+            MipLevels: host.mips,
+            Format: DXGI_FORMAT(host_format(host.format, 0, |_| false).cast_signed()),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        }
+    }
+
+    /// Where an upload's subresources lie in upload memory, as `device`
+    /// lays them out for the host texture's description, worked out once:
+    /// each run of [`Shape::subresources`] starting on 512 bytes; none
+    /// where the device gives no footprints.
+    pub fn footprints(&self, device: &ID3D12Device) -> Option<&Footprints> {
+        self.footprints
+            .get_or_init(|| footprints_of(device, &self.host_desc(), self))
+            .as_ref()
+    }
+
+    /// Detiles `title`, the bytes of the texture's memory from its start
+    /// with at least [`Shape::size`] of them read, into `upload` at the
+    /// footprints `footprints`, part after part.
+    ///
+    /// # Errors
+    ///
+    /// The layout's error for a part it cannot place, or memory too small
+    /// for one.
+    pub fn detile(
+        &self,
+        title: &[u8],
+        footprints: &Footprints,
+        upload: &mut [u8],
+    ) -> Result<(), LayoutError> {
+        let plane = self.texture.planes.first().ok_or(LayoutError::Invalid)?;
+        let from = usize::try_from(plane.offset).map_err(|_| LayoutError::Invalid)?;
+        let tiled = title.get(from..).ok_or(LayoutError::TooSmall)?;
+        for part in &footprints.parts {
+            let at = usize::try_from(part.footprint.Offset).map_err(|_| LayoutError::Invalid)?;
+            let pitch = usize::try_from(part.footprint.Footprint.RowPitch)
+                .map_err(|_| LayoutError::Invalid)?;
+            let rows = usize::try_from(part.rows).map_err(|_| LayoutError::Invalid)?;
+            let depth = usize::try_from(part.footprint.Footprint.Depth)
+                .map_err(|_| LayoutError::Invalid)?;
+            let end = (at + pitch * rows * depth.max(1)).min(upload.len());
+            let linear = upload.get_mut(at..end).ok_or(LayoutError::TooSmall)?;
+            plane
+                .layout
+                .detile(tiled, part.level, part.slice, linear, pitch, pitch * rows)?;
+        }
+        Ok(())
     }
 
     /// The console layout of the whole description.
@@ -150,6 +247,62 @@ impl Shape {
         };
         ranges(self.levels, slices, self.held - self.base)
     }
+}
+
+/// The footprints of `shape`'s upload as `device` lays out a texture of
+/// `desc`: each run of its subresources from 512 bytes on, its parts with
+/// the title levels they hold; none where the device gives none.
+fn footprints_of(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+    shape: &Shape,
+) -> Option<Footprints> {
+    let levels = u32::from(desc.MipLevels).max(1);
+    let volume = desc.Dimension.0 == 4;
+    let mut made = Footprints {
+        parts: Vec::new(),
+        subresources: Vec::new(),
+        total: 0,
+    };
+    for (start, count) in shape.subresources() {
+        made.total = made.total.next_multiple_of(512);
+        let length = usize::try_from(count).ok()?;
+        let mut placed = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); length];
+        let mut rows = vec![0_u32; length];
+        let mut bytes = 0_u64;
+        unsafe {
+            device.GetCopyableFootprints(
+                desc,
+                start,
+                count,
+                0,
+                Some(placed.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                None,
+                Some(&raw mut bytes),
+            );
+        }
+        if bytes == u64::MAX {
+            return None;
+        }
+        for (sub, (mut footprint, rows)) in (start..).zip(placed.into_iter().zip(rows)) {
+            footprint.Offset += made.total;
+            let (level, slice) = if volume {
+                (sub, 0)
+            } else {
+                (sub % levels, sub / levels)
+            };
+            made.parts.push(Part {
+                level: shape.base + level,
+                slice,
+                footprint,
+                rows,
+            });
+            made.subresources.push(sub);
+        }
+        made.total += bytes;
+    }
+    Some(made)
 }
 
 /// The runs of host subresources from level `first` on of a texture of

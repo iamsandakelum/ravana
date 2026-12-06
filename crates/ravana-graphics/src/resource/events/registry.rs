@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::hosted::Hosted;
 use super::shape::Shape;
 
 /// How an event found the registry at its address.
@@ -56,6 +57,8 @@ pub struct Entry {
     pub kind: Kind,
     /// Its levels' shape.
     pub shape: Arc<Shape>,
+    /// Its host texture.
+    pub hosted: Arc<Hosted>,
 }
 
 /// The entries by start address.
@@ -93,6 +96,15 @@ impl Registry {
     /// Puts `entry` in at `address`, the entry it replaces given back.
     pub fn place(&mut self, address: u64, entry: Entry) -> Option<Entry> {
         self.entries.insert(address, entry)
+    }
+
+    /// Notes event `serial` at `address` again for its entry, the same
+    /// description and first level filling its host texture again.
+    pub fn refresh(&mut self, address: u64, serial: u64) {
+        if let Some(entry) = self.entries.get_mut(&address) {
+            entry.serial = serial;
+            entry.kind = Kind::Again;
+        }
     }
 
     /// Takes the entry at `address` out.
