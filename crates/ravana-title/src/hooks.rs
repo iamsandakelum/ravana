@@ -6,24 +6,34 @@
 use crate::identity;
 
 mod combined;
+mod constants;
 mod game_settings;
 mod heap;
 mod levels;
+mod loaded;
 mod phases;
 mod releases;
 mod settings;
+mod streamed;
 mod structures;
+mod tables;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
+pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
 pub use game_settings::{
     Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
 };
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
+pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
 pub use phases::RenderPhases;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
-pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
+pub use settings::{
+    BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
+};
+pub use streamed::VertexCopyFills;
 pub use structures::StructureMemory;
+pub use tables::{TableFills, TableLayout};
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,10 +168,18 @@ pub struct Hooks {
     pub structure_memory: StructureMemory,
     /// The mip streaming.
     pub mip_levels: MipLevels,
+    /// The loaded textures.
+    pub loaded_textures: LoadedTextures,
     /// The making of the render phases.
     pub render_phases: RenderPhases,
     /// The streaming pager's statements that memory is given back.
     pub pager_releases: PagerReleases,
+    /// The fills of vertex copies.
+    pub vertex_copy_fills: VertexCopyFills,
+    /// Where the uploads of constant buffers pass their alignment.
+    pub constant_uploads: ConstantUploads,
+    /// The fills of descriptor tables.
+    pub table_fills: TableFills,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -258,8 +276,12 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     settings: settings::SETTINGS_1_0_2_1,
     structure_memory: structures::STRUCTURE_MEMORY_1_0_2_1,
     mip_levels: levels::MIP_LEVELS_1_0_2_1,
+    loaded_textures: loaded::LOADED_TEXTURES_1_0_2_1,
     render_phases: phases::RENDER_PHASES_1_0_2_1,
     pager_releases: releases::PAGER_RELEASES_1_0_2_1,
+    vertex_copy_fills: streamed::VERTEX_COPY_FILLS_1_0_2_1,
+    constant_uploads: constants::CONSTANT_UPLOADS_1_0_2_1,
+    table_fills: tables::TABLE_FILLS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -447,6 +469,110 @@ mod tests {
         );
     }
 
+    /// The settings manager's way to take a change while the game runs: its
+    /// set and every use of the offsets lie in the code, the current, the
+    /// pending and the restart block lie one after another, a whole block
+    /// each, before the flags, the set's slot is a vtable's, and the check
+    /// names the first part that differs.
+    #[test]
+    fn the_live_settings_path_lies_where_it_belongs() {
+        let settings = &HOOKS_1_0_2_1.settings;
+        let live = settings.live;
+        assert!(live.set.offset < CODE_END && live.set.moved.is_empty());
+        assert!(
+            live.uses
+                .iter()
+                .all(|&(at, bytes)| at < CODE_END && !bytes.is_empty())
+        );
+        assert_eq!(settings.current + super::BLOCK_SIZE, live.pending);
+        assert_eq!(live.pending + super::BLOCK_SIZE, live.restart);
+        assert!(live.restart + super::BLOCK_SIZE <= live.pending_flag);
+        assert!(live.pending_flag < live.restart_flag);
+        assert_eq!(live.slot % 8, 0);
+        let base = 0x1_4000_0000;
+        assert_eq!(live.verify(base, |_, _| true), None);
+        assert_eq!(live.verify(base, |_, _| false), Some(live.set.offset));
+        let last = live.uses[live.uses.len() - 1].0;
+        assert_eq!(
+            live.verify(base, |address, _| address != base + last),
+            Some(last)
+        );
+    }
+
+    /// The constant uploads' alignments lie in the code, one apart from
+    /// another by more than an instruction, the patched instruction as long
+    /// as the old, and the check names the first that differs.
+    #[test]
+    fn the_constant_uploads_lie_in_the_code() {
+        let uploads = HOOKS_1_0_2_1.constant_uploads;
+        assert_eq!(uploads.sites.len(), 6);
+        for (index, &site) in uploads.sites.iter().enumerate() {
+            assert!(site < CODE_END);
+            for &other in &uploads.sites[index + 1..] {
+                assert!(site.abs_diff(other) >= super::ALIGN_16.len());
+            }
+        }
+        assert_eq!(super::ALIGN_16.len(), super::ALIGN_256.len());
+        let base = 0x1_4000_0000;
+        assert_eq!(uploads.verify(base, &super::ALIGN_16, |_, _| true), None);
+        let third = uploads.sites[2];
+        assert_eq!(
+            uploads.verify(base, &super::ALIGN_16, |address, _| address != base + third),
+            Some(third)
+        );
+    }
+
+    /// The vertex copies' fills lie in the code apart, with starts a jump
+    /// fits in, nothing in them moved, and the check names the first that
+    /// differs.
+    #[test]
+    fn the_vertex_copy_fills_lie_in_the_code() {
+        let fills = HOOKS_1_0_2_1.vertex_copy_fills;
+        let functions = fills.functions();
+        for (index, (_, function)) in functions.iter().enumerate() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+            for (_, other) in &functions[index + 1..] {
+                assert_ne!(function.offset, other.offset);
+            }
+        }
+        assert!(fills.copy_at.is_multiple_of(8) && fills.buffer_at.is_multiple_of(8));
+        let base = 0x1_4000_0000;
+        assert_eq!(fills.verify(base, |_, _| true), None);
+        let last = base + fills.fills[2].offset;
+        assert_eq!(
+            fills.verify(base, |address, _| address != last),
+            Some(fills.fills[2].offset)
+        );
+    }
+
+    /// The descriptor table fills lie in the code with starts a jump fits
+    /// in, nothing in them moved, a layout's fields inside its head before
+    /// its entries, and the check names the first fill that differs.
+    #[test]
+    fn the_table_fills_lie_in_the_code() {
+        let fills = HOOKS_1_0_2_1.table_fills;
+        for (_, function) in fills.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let layout = fills.layout;
+        assert!(layout.count_at + 2 <= layout.resources_at);
+        assert!(layout.resources_at < layout.unordered_at);
+        assert!(layout.unordered_at < layout.constants_at);
+        assert!(layout.constants_at < layout.entries_at);
+        assert!(layout.slot_shift + 10 <= 32);
+        let base = 0x1_4000_0000;
+        assert_eq!(fills.verify(base, |_, _| true), None);
+        let compute = base + fills.compute.offset;
+        assert_eq!(
+            fills.verify(base, |address, _| address != compute),
+            Some(fills.compute.offset)
+        );
+    }
+
     /// The render phases' making lies in the code with a start a jump fits
     /// in, nothing in it moved, and its check names it when its start
     /// differs.
@@ -497,6 +623,43 @@ mod tests {
         assert_eq!(
             memory.verify(base, |address, _| address != given_back),
             Some(memory.given_back.offset)
+        );
+    }
+
+    /// The loaded textures' functions and call sites lie in the code with
+    /// starts a jump fits in, the functions their replacements call too,
+    /// their table of methods and view parameters in the read-only data,
+    /// their other globals in the data, and their check names a differing
+    /// one.
+    #[test]
+    fn the_loaded_textures_entries_lie_where_they_belong() {
+        let loaded = &HOOKS_1_0_2_1.loaded_textures;
+        assert!(
+            loaded
+                .functions()
+                .iter()
+                .all(|(_, function)| function.offset < CODE_END && function.start.len() >= 5)
+        );
+        assert!(loaded.called().iter().all(|&at| at < CODE_END));
+        let g = &loaded.globals;
+        assert!(
+            [g.vtable, g.view_params]
+                .iter()
+                .all(|&at| (CODE_END..DATA_START).contains(&at))
+        );
+        assert!(
+            [g.layouts, g.default_view]
+                .iter()
+                .chain(&g.views)
+                .chain(&g.textures)
+                .all(|&at| at >= DATA_START)
+        );
+        let base = 0x1_4000_0000;
+        assert_eq!(loaded.verify(base, |_, _| true), None);
+        let rows = base + loaded.rows.offset;
+        assert_eq!(
+            loaded.verify(base, |at, _| at != rows),
+            Some(loaded.rows.offset)
         );
     }
 

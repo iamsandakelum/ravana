@@ -468,7 +468,13 @@ fn make_all(host: &Host, title: &DescriptorHeap, card: &PcHeap, slots: &[u32]) {
 /// which the draw makes, or a constant or placed view's, which waits 4
 /// frames for a draw; then made, with those that waited, unless a draw
 /// reads them through a table by then. Whether any was made.
-fn round_of(host: &Host, title: &DescriptorHeap, card: &PcHeap, frame: u64) -> bool {
+fn round_of(
+    host: &Host,
+    title: &DescriptorHeap,
+    card: &PcHeap,
+    frame: u64,
+    described: &[(u64, u32)],
+) -> bool {
     let shape = Shape {
         start: title.start() as u64,
         step: u64::from(title.increment()),
@@ -491,6 +497,7 @@ fn round_of(host: &Host, title: &DescriptorHeap, card: &PcHeap, frame: u64) -> b
             seen.take_waited(frame),
         )
     };
+    let runs = left_to_their_draws(shape, runs, described);
     spend(Spent::Asking, asking);
     let mut make = Vec::new();
     for slot in waited.into_iter().filter(|&slot| slot < shape.count) {
@@ -555,22 +562,50 @@ fn round_of(host: &Host, title: &DescriptorHeap, card: &PcHeap, frame: u64) -> b
     !make.is_empty()
 }
 
+/// The written runs `runs` of `shape` less the slots of the tables the
+/// game's fills told since the last round, `described` by address and slot
+/// count, which the draws that read them make (`super::fills`); those
+/// slots counted.
+fn left_to_their_draws(
+    shape: Shape,
+    runs: Vec<(u64, u64)>,
+    described: &[(u64, u32)],
+) -> Vec<(u64, u64)> {
+    if described.is_empty() || runs.is_empty() {
+        return runs;
+    }
+    let tables: Vec<(u64, u64)> = described
+        .iter()
+        .map(|&(at, count)| (at, at + u64::from(count) * shape.step))
+        .filter(|&(from, to)| to > shape.start && from < shape.end())
+        .collect();
+    let (left, bytes) = super::fills::cut(&runs, &tables);
+    super::fills::left(bytes / shape.step.max(1));
+    left
+}
+
 /// Runs a round on `host` over every placed shader-visible heap with a
-/// card side, before a submission's lists run; the first slot made is
-/// said once, with the slots looked at so far, and the rounds' line is
-/// given to the meter.
+/// card side, before a submission's lists run, leaving to their draws the
+/// slots of the tables the game's fills told since the round before when
+/// rounds do so; the first slot made is said once, with the slots looked
+/// at so far, and the rounds' line is given to the meter.
 pub fn round(host: &Host) {
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
     let frame = crate::frames_begun();
+    let described = if super::fills::rounds_leave() {
+        super::fills::take_described()
+    } else {
+        Vec::new()
+    };
     let mut asked = false;
     heap::each_visible(|title| {
         if !title.placed() {
             return;
         }
         if let Some(card) = title.made_card_side() {
-            asked |= round_of(host, title, &card, frame);
+            asked |= round_of(host, title, &card, frame, &described);
         }
     });
     if asked && !FIRST_SAID.swap(true, Ordering::Relaxed) {
@@ -581,6 +616,7 @@ pub fn round(host: &Host) {
             "the title's own writes into its placed descriptor heaps are followed at each submission"
         );
     }
+    heap::make_copied(host);
 }
 
 /// Slots rounds looked at, and slots they made again on the card.

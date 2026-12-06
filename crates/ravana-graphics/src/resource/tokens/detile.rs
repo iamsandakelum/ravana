@@ -308,8 +308,8 @@ impl Staging {
     }
 
     /// The upload buffer, given up; none for plain memory.
-    pub fn into_buffer(self) -> Option<Buffer> {
-        self.buffer
+    pub fn into_buffer(mut self) -> Option<Buffer> {
+        self.buffer.take()
     }
 
     /// Its bytes.
@@ -333,6 +333,15 @@ impl Staging {
                 unsafe { std::slice::from_raw_parts_mut(start, size) }
             }
             None => &mut self.plain,
+        }
+    }
+}
+
+impl Drop for Staging {
+    /// An upload buffer goes back to the host's pool.
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            factory::give_back(buffer);
         }
     }
 }

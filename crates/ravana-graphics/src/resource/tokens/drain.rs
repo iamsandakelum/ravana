@@ -137,9 +137,7 @@ pub fn send_from(tokens: &'static Layer, host: &Host) -> Option<Drained> {
     for op in ops {
         match op {
             Op::Upload { into, staging, .. } => {
-                if let Some(buffer) = staging.into_buffer() {
-                    list.hold_pooled(buffer);
-                }
+                list.keep_alive(staging);
                 list.keep_alive(into);
             }
             Op::Copy { from, into, .. } => {
@@ -233,23 +231,20 @@ fn into_state(
     }
 }
 
-/// Records into `list` the copy of the footprint `placed` of `buffer` into
-/// subresource `index` of `texture`.
-fn copy_footprint(
-    list: &ID3D12GraphicsCommandList,
-    texture: &ID3D12Resource,
-    index: u32,
-    buffer: &ID3D12Resource,
-    placed: &Placed,
-) {
-    let target = D3D12_TEXTURE_COPY_LOCATION {
+/// Where subresource `index` of `texture` lies, for a copy.
+fn subresource_at(texture: &ID3D12Resource, index: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(texture.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             SubresourceIndex: index,
         },
-    };
-    let source = D3D12_TEXTURE_COPY_LOCATION {
+    }
+}
+
+/// Where the footprint `placed` of `buffer` lies, for a copy.
+fn footprint_at(buffer: &ID3D12Resource, placed: &Placed) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(buffer.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -264,10 +259,51 @@ fn copy_footprint(
                 },
             },
         },
-    };
+    }
+}
+
+/// Records into `list` the copy of `source` into `target`, letting both go
+/// after.
+fn copy_between(
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_TEXTURE_COPY_LOCATION,
+    source: D3D12_TEXTURE_COPY_LOCATION,
+) {
     unsafe { list.CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None) };
     drop(ManuallyDrop::into_inner(target.pResource));
     drop(ManuallyDrop::into_inner(source.pResource));
+}
+
+/// Records into `list` the copy of the footprint `placed` of `buffer` into
+/// subresource `index` of `texture`.
+fn copy_footprint(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    index: u32,
+    buffer: &ID3D12Resource,
+    placed: &Placed,
+) {
+    copy_between(
+        list,
+        subresource_at(texture, index),
+        footprint_at(buffer, placed),
+    );
+}
+
+/// Records into `list` the copy of subresource `index` of `texture` into
+/// the footprint `placed` of `buffer`.
+pub(super) fn copy_out(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    index: u32,
+    buffer: &ID3D12Resource,
+    placed: &Placed,
+) {
+    copy_between(
+        list,
+        footprint_at(buffer, placed),
+        subresource_at(texture, index),
+    );
 }
 
 /// Records into `list` the copy of subresource `from` of `source` into
@@ -277,23 +313,11 @@ fn copy_subresource(
     (source, from): (&ID3D12Resource, u32),
     (target, to): (&ID3D12Resource, u32),
 ) {
-    let into = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: ManuallyDrop::new(Some(target.clone())),
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: to,
-        },
-    };
-    let out_of = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: ManuallyDrop::new(Some(source.clone())),
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: from,
-        },
-    };
-    unsafe { list.CopyTextureRegion(&raw const into, 0, 0, 0, &raw const out_of, None) };
-    drop(ManuallyDrop::into_inner(into.pResource));
-    drop(ManuallyDrop::into_inner(out_of.pResource));
+    copy_between(
+        list,
+        subresource_at(target, to),
+        subresource_at(source, from),
+    );
 }
 
 /// Makes again on `host`, before a submission's lists run, the slots of the

@@ -14,8 +14,10 @@
 
 mod allocator;
 mod bind;
+mod book;
 mod changes;
 mod combined;
+mod constants;
 mod cpu;
 mod crash;
 mod exit;
@@ -32,8 +34,10 @@ mod rays;
 mod releases;
 mod settings;
 mod stacks;
+mod streamed;
 mod structures;
 mod stubs;
+mod tables;
 mod upscaler;
 mod watchdog;
 
@@ -272,6 +276,53 @@ fn panel_key(number: u8) {
     pressed(key);
 }
 
+/// Gives Ravana's panels and menu their keys and the input's presses, the
+/// panels the size the settings file sets, and the menu the book of
+/// Ravana's own settings.
+fn wire_panels() {
+    ravana_input::on_panel_key(panel_key);
+    let known = BUILD
+        .get()
+        .and_then(ravana_title::identity::identify)
+        .is_some();
+    ravana_graphics::output::overlay::menu::set_book(Box::new(book::Settings::new(known)));
+    if let Some(size) = std::env::var_os("RAVANA_CONFIG")
+        .and_then(|file| ravana_core::overlay::size_in(Path::new(&file)))
+    {
+        ravana_graphics::output::overlay::set_size(size);
+    }
+    ravana_input::on_menu(ravana_input::menu::Listener {
+        open: ravana_graphics::output::overlay::menu_open,
+        press: menu_press,
+    });
+}
+
+/// Hands the settings menu a press the input made, by a pad when `by_pad`.
+fn menu_press(press: ravana_input::menu::Press, by_pad: bool) {
+    use ravana_graphics::output::overlay::menu::Press as Menu;
+    use ravana_input::menu::Press as Input;
+    let press = match press {
+        Input::Up => Menu::Up,
+        Input::Down => Menu::Down,
+        Input::Left => Menu::Left,
+        Input::Right => Menu::Right,
+        Input::PageUp => Menu::PageUp,
+        Input::PageDown => Menu::PageDown,
+        Input::Home => Menu::Home,
+        Input::End => Menu::End,
+        Input::Accept => Menu::Accept,
+        Input::Back => Menu::Back,
+        Input::NextPage => Menu::NextPage,
+        Input::PreviousPage => Menu::PreviousPage,
+        Input::Erase => Menu::Erase,
+        Input::Letter(letter) => Menu::Letter(letter),
+        Input::Point(x, y) => Menu::Point(x, y),
+        Input::Click(x, y) => Menu::Click(x, y),
+        Input::Wheel(turn) => Menu::Wheel(turn),
+    };
+    ravana_graphics::output::overlay::menu_press(press, by_pad);
+}
+
 /// The folder the prepared executable was started from, where the
 /// launcher prepares the title's libraries too.
 ///
@@ -301,6 +352,32 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
         static_tls: image.has_static_tls(),
         quiet: false,
     })
+}
+
+/// Puts Ravana's hooks into the title's executable mapped at `base`, for
+/// the build it is: input, prompts, the pager, streamed levels, heaps,
+/// combined passes, rays, settings, render phases, structures and the
+/// pager's releases.
+///
+/// # Errors
+///
+/// A message when the pager's hooks cannot go in.
+fn install_hooks(base: usize) -> Result<(), String> {
+    ravana_input::install(base, BUILD.get());
+    ravana_prompts::install(base, BUILD.get());
+    pager::install(base, BUILD.get())?;
+    levels::install(base, BUILD.get());
+    heap::install(base, BUILD.get());
+    combined::install(base, BUILD.get());
+    constants::install(base, BUILD.get());
+    rays::install(base, BUILD.get());
+    settings::install(base, BUILD.get());
+    phases::install(base, BUILD.get());
+    structures::install(base, BUILD.get());
+    releases::install(base, BUILD.get());
+    streamed::install(base, BUILD.get());
+    tables::install(base, BUILD.get());
+    Ok(())
 }
 
 /// Runs the title; its exit code.
@@ -350,12 +427,7 @@ fn bootstrap() -> Result<u32, String> {
     lifecycle::on_end(ravana_graphics::pipeline::build_queue::save_now);
     window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
-    ravana_input::on_panel_key(panel_key);
-    if let Some(size) = std::env::var_os("RAVANA_CONFIG")
-        .and_then(|file| ravana_core::overlay::size_in(Path::new(&file)))
-    {
-        ravana_graphics::output::overlay::set_size(size);
-    }
+    wire_panels();
     ravana_input::on_press(left_start_screen);
     ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
     ravana_graphics::output::meter::set_figures(figures);
@@ -379,17 +451,7 @@ fn bootstrap() -> Result<u32, String> {
     }
     let report = bind::bind(image, boot.imports, &libraries::mapped(), places.policy)?;
     tracing::info!(target: "imports", ravana = report.ravana, pc = report.host, game = report.game, missing = report.missing, "the executable's imports are bound");
-    ravana_input::install(image.base_address(), BUILD.get());
-    ravana_prompts::install(image.base_address(), BUILD.get());
-    pager::install(image.base_address(), BUILD.get())?;
-    levels::install(image.base_address(), BUILD.get());
-    heap::install(image.base_address(), BUILD.get());
-    combined::install(image.base_address(), BUILD.get());
-    rays::install(image.base_address(), BUILD.get());
-    settings::install(image.base_address(), BUILD.get());
-    phases::install(image.base_address(), BUILD.get());
-    structures::install(image.base_address(), BUILD.get());
-    releases::install(image.base_address(), BUILD.get());
+    install_hooks(image.base_address())?;
     output::apply(image, console);
     upscaler::apply(image, console);
     changes::write_sites(image);

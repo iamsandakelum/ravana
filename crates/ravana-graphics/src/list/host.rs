@@ -197,6 +197,8 @@ pub struct HostList {
     /// When left open for the title's next reset: (title calls + 1, epoch
     /// + 1); zeros when not.
     left_open: (u64, u64),
+    /// Its stamps of the card's clock by program, `RAVANA_CARD_TIMES`.
+    card_times: Option<crate::output::card_times::Stamps>,
     /// Whether it is open, recording.
     open: bool,
     /// Buffers its commands read, kept until its next reset.
@@ -227,6 +229,9 @@ pub struct HostList {
     /// The ranges declared since the last title copy, by copy serial and
     /// offsets.
     declaring: HashSet<(u64, u64, u64)>,
+    /// The spans of read-back objects its commands' shaders write, copied
+    /// behind its submission, `memory::readbacks`.
+    read_back: Vec<memory::readbacks::Span>,
     /// The buffer objects it read while a write lock on them was open, once
     /// each, whose bytes go up ahead of its submission.
     open_uses: Vec<Arc<memory::uploaded::Object>>,
@@ -426,6 +431,7 @@ impl HostList {
             title_calls: 0,
             title_writes: 0,
             left_open: (0, 0),
+            card_times: None,
             open: true,
             held: Vec::new(),
             states: Vec::new(),
@@ -437,6 +443,7 @@ impl HostList {
             refreshing: HashMap::new(),
             declared: Vec::new(),
             declaring: HashSet::new(),
+            read_back: Vec::new(),
             open_uses: Vec::new(),
             opened_seen: 0,
             sent_under: 0,
@@ -841,6 +848,7 @@ impl HostList {
             return;
         }
         memory::taken::note_read(memory::taken::Reader::Refresh, address, length);
+        memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
         self.refreshing.insert(copy.serial(), self.steps.len());
         self.steps.push(Step::Refresh {
             copy: Arc::clone(copy),
@@ -853,9 +861,14 @@ impl HostList {
     /// commands' shaders, spec 01 3.11 step 3: once each between two title
     /// copies, and taken by its own submission alone; nothing for a range
     /// outside the copy, nor for the title's graphics heap fed on the card,
-    /// where what shaders write stays.
+    /// where what shaders write stays; in a read-back object, kept for the
+    /// copy behind its submission.
     pub fn declare_written(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
+            if let Some(span) = memory::readbacks::declared(copy, address, length) {
+                self.read_back.push(span);
+                return;
+            }
             if let Some(object) = copy.object() {
                 object.leave(memory::uploaded::Leave::ShaderWrites);
             }
@@ -875,6 +888,11 @@ impl HostList {
     /// The ranges its commands' shaders write.
     pub fn declared(&self) -> &[memory::back::Declared] {
         &self.declared
+    }
+
+    /// The spans of read-back objects its commands' shaders write.
+    pub fn read_back(&self) -> &[memory::readbacks::Span] {
+        &self.read_back
     }
 
     /// The buffer objects it read while a write lock on them was open.
@@ -999,12 +1017,11 @@ impl HostList {
 
     /// The card address of the piece `length` bytes of title memory at
     /// `from` are filled into: the one filled already, or a new one with
-    /// its fill step, a fill from a buffer taken as the card's counted.
+    /// its fill step.
     fn fill_piece(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
         if let Some(gpu) = self.scratch.filled(from, length) {
             return Some(gpu);
         }
-        memory::taken::note_read(memory::taken::Reader::Fill, from, length);
         let piece = self.scratch.take(host, length)?;
         self.worked = true;
         self.steps.push(Step::Fill {
@@ -1237,6 +1254,13 @@ impl HostList {
         self.close()
     }
 
+    /// Before a piece of work of `program` recorded into it on `host`: the
+    /// card's clock stamped when the program changes, with
+    /// `RAVANA_CARD_TIMES=1`.
+    pub fn time_work(&mut self, host: &Host, program: crate::output::card_times::Program) {
+        crate::output::card_times::work(host, &self.list, &mut self.card_times, program);
+    }
+
     /// Closes the list.
     ///
     /// # Errors
@@ -1246,6 +1270,7 @@ impl HostList {
         self.planes_given_back();
         self.left_open = (0, 0);
         self.indirect.close(&self.list);
+        crate::output::card_times::close(&self.list, &mut self.card_times);
         self.open = false;
         check("Close", unsafe { self.list.Close() })
     }
@@ -1262,6 +1287,9 @@ impl HostList {
     #[track_caller]
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
         self.wait_for_card(std::panic::Location::caller());
+        if let Some(stamps) = self.card_times.take() {
+            crate::output::card_times::landed(stamps);
+        }
         self.sent_under = 0;
         let marks = std::mem::take(&mut self.left_open);
         let untouched = marks != (0, 0)
@@ -1271,6 +1299,7 @@ impl HostList {
             && self.slots.is_empty()
             && self.steps.is_empty()
             && self.declared.is_empty()
+            && self.read_back.is_empty()
             && self.uploads.is_empty()
             && self.kept.is_empty()
             && self.alive.is_empty()
@@ -1286,6 +1315,7 @@ impl HostList {
         self.refreshing.clear();
         self.declared.clear();
         self.declaring.clear();
+        self.read_back.clear();
         self.open_uses.clear();
         self.opened_seen = 0;
         self.uploads.clear();

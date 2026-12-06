@@ -389,6 +389,12 @@ pub fn exact_levels<T>(work: impl FnOnce() -> T) -> T {
     answer
 }
 
+/// Whether this thread makes and asks copies for a bake, inside
+/// [`exact_levels`].
+pub fn baking() -> bool {
+    exact()
+}
+
 /// Whether this thread makes and asks copies for a bake.
 fn exact() -> bool {
     EXACT.with(std::cell::Cell::get)
@@ -868,13 +874,25 @@ fn note_made(resource: usize, copy: &Arc<PcTexture>, (coarse, floored): (bool, b
 /// still, at the first level of 1024 texels a side or fewer, blurred until
 /// it grows once the card has room, rather than taking room the card lacks
 /// or memory the PC lacks. A copy made for a bake starts at the views'
-/// base whatever the room and memory. With whether it starts coarse for
-/// room, and whether for memory not there.
+/// base whatever the room, and with `RAVANA_BAKE_COARSER=1` at the first
+/// level from there whose memory is all there, as [`bake_coarser`] says.
+/// With whether it starts coarse for room, and whether for memory not
+/// there.
 fn held_base(state: &Resource, side: &PcSide) -> (u32, bool, bool) {
     let (base, start) = base_and_start(state, side);
     super::levels::note_start(start);
-    if !start.may_hold() || exact() {
+    if !start.may_hold() {
         return (base, false, false);
+    }
+    if exact() {
+        if !bake_coarser() || partial_uploads() {
+            return (base, false, false);
+        }
+        let there = whole_base(state, base);
+        if there > base {
+            side.floor.fetch_max(there, Ordering::AcqRel);
+        }
+        return (there, false, there > base);
     }
     let there = if partial_uploads() {
         base
@@ -891,6 +909,44 @@ fn held_base(state: &Resource, side: &PcSide) -> (u32, bool, bool) {
     (there, false, there > base)
 }
 
+/// Whether a bake whose source's finer levels' memory is not all there
+/// reads the finest levels whose memory is, from a copy filled already or
+/// one made from there, rather than the levels its view asks staged with
+/// zeros where their memory is missing, which the bake would keep for the
+/// run: `RAVANA_BAKE_COARSER`, only when set to 1.
+static BAKE_COARSER: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_BAKE_COARSER",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether the tests have bakes read coarser levels whatever the switch
+/// says.
+#[cfg(test)]
+pub(crate) static COARSER_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a bake reads the finest levels of a source whose memory is all
+/// there, as `RAVANA_BAKE_COARSER` says or a test has it.
+pub fn bake_coarser() -> bool {
+    #[cfg(test)]
+    if COARSER_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    BAKE_COARSER.on()
+}
+
+/// Whether the memory of the levels from `base` on of the texture `state`
+/// describes is all there.
+fn levels_there(state: &Resource, base: u32) -> bool {
+    let (Some(texture), Ok(address)) = (
+        layout(state.description()),
+        usize::try_from(state.address()),
+    ) else {
+        return false;
+    };
+    usize::try_from(held_bytes(&texture, base))
+        .is_ok_and(|bytes| crate::memory::copy::whole_there(address, bytes))
+}
+
 /// The first base level from `base` on, as [`super::levels::base_level`]
 /// holds it, of a copy of the texture `state` describes whose memory the
 /// game has mapped whole; the coarsest when no level's is, so the copy is
@@ -905,6 +961,24 @@ fn whole_base(state: &Resource, base: u32) -> u32 {
         usize::try_from(bytes).is_ok_and(|bytes| crate::memory::copy::whole_there(address, bytes))
     })
     .unwrap_or_else(|| super::levels::coarsest(description).max(base))
+}
+
+/// The title memory the copy of the live title texture at `resource`
+/// holds, its start and bytes, from its base level on; none without a copy
+/// or a console layout.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn held_span(resource: usize) -> Option<(usize, usize)> {
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }?;
+    let description = unsafe { description_at(resource) }?;
+    let texture = layout(&description)?;
+    let size = usize::try_from(held_bytes(&texture, copy.base())).ok()?;
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let address = usize::try_from(unsafe { Object::<Resource>::state(object) }.address()).ok()?;
+    Some((address, size))
 }
 
 /// Whether the live title texture at `resource` names `copy` as its copy
@@ -1028,7 +1102,10 @@ pub unsafe fn floor_lifted(resource: usize, copy: &Arc<PcTexture>) -> Option<boo
 /// with levels by views on; a copy made coarse for want of room is kept
 /// while the card has none, as the one made in its place would be as
 /// coarse, and a bake's views take out any copy coarser than they ask,
-/// whatever the floor; but never one the card wrote, as the spec
+/// whatever the floor, unless with `RAVANA_BAKE_COARSER=1` that copy is
+/// filled and the memory of the levels they ask is not all there, when the
+/// bake reads its coarser levels rather than zeros; but never one the card
+/// wrote, as the spec
 /// uploads no title memory over the card's writes once a texture has any,
 /// and the copy made in its place would be filled from title memory. The
 /// copy taken out; none otherwise.
@@ -1061,6 +1138,9 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
         return None;
     }
     let needed = if exact() {
+        if bake_coarser() && copy.filled() && copy.base > views && !levels_there(state, views) {
+            return None;
+        }
         views
     } else {
         lifted(state, side, copy, views)
@@ -1962,6 +2042,19 @@ pub struct Staged {
     digest: u64,
 }
 
+impl Staged {
+    /// The write log's stamp of the bytes staged.
+    pub const fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    /// The fingerprint of the bytes staged; 0 for a video's bytes
+    /// uploaded unread.
+    pub const fn digest(&self) -> u64 {
+        self.digest
+    }
+}
+
 /// Asks `list` for an upload of the title texture at `resource` into its
 /// copy, made now if it has none, before the list runs, spec 07 3.8's
 /// request at its plainest, for a draw or a title copy that reads it:
@@ -2053,6 +2146,9 @@ unsafe fn ask(
                 Some(changed) => upload.changed = changed,
                 None => return false,
             }
+            if upload.changed {
+                super::ahead::reread(&upload);
+            }
         }
     }
     list.ask_upload(upload);
@@ -2065,14 +2161,14 @@ unsafe fn ask(
 /// copy holds what memory holds before it stages an upload: none, the
 /// upload not asked, where the write log saw no write to its memory since
 /// the last upload and it is neither the texture's turn nor hot, or where
-/// the digest of its memory taken in place is the one its copy was filled
-/// with, counted as left out, the copy then noted as holding the memory
-/// as the log's stamp has it; else whether the digest found a change,
+/// the fingerprint of its memory taken where it lies, as
+/// [`super::prints`] takes it, is the one its copy was filled with,
+/// counted as left out, the copy then noted as holding the memory as the
+/// log's stamp has it; else whether the fingerprint found a change,
 /// which keeps guarded memory hot and has the submission stage the bytes
-/// unread. A copy never filled or filled without a digest, memory the
-/// write log cannot answer for, a texture without a console layout and
-/// memory not digested in place are asked as before, decided at
-/// submission.
+/// unread. A copy never filled or filled without a fingerprint, memory the
+/// write log cannot answer for and a texture without a console layout are
+/// asked as before, decided at submission.
 fn looked_in_pass(upload: &Upload) -> Option<bool> {
     let copy = &upload.copy;
     let held = copy.digest.load(Ordering::Acquire);
@@ -2089,7 +2185,7 @@ fn looked_in_pass(upload: &Upload) -> Option<bool> {
     if check == Check::Unwatched {
         return Some(false);
     }
-    let Some(digest) = digest_in_place(from, to - from) else {
+    let Some(digest) = super::prints::in_place(from, to - from) else {
         return Some(false);
     };
     if changed_found(copy, (check, frame), digest) {
@@ -2283,14 +2379,18 @@ impl Unwatched {
 /// faulting and every subresource of the copy detiled into a staging
 /// buffer at the host's footprints: due the first time, then when the
 /// write log says pages of the texture were written since the last
-/// upload; guarded pages the log saw no write to are digested all the
+/// upload; guarded pages the log saw no write to are looked at all the
 /// same on the texture's turn and while it is hot, as `due` says, and
-/// where the log cannot answer the bytes are digested at every asking, a
-/// video's uploaded unread, as [`Unwatched`] says; a digest that differs
-/// from the last upload's makes it due. One the pass found changed is
-/// due unread, its digest taken then. The digest of the bytes staged is
-/// noted with every upload but a video's taken unread, so that the pass
-/// can tell whether the copy still holds what memory holds; with
+/// where the log cannot answer the bytes are looked at every asking, a
+/// video's uploaded unread, as [`Unwatched`] says; a look takes the
+/// fingerprint of the memory, at most 48 KiB of it, as
+/// [`super::prints`] says, and one that differs from the last upload's
+/// makes it due. One the pass found changed is due unread, its
+/// fingerprint taken then, or taken as the reading ahead staged it while
+/// its memory holds what was read, as [`super::ahead`] says. The
+/// fingerprint of the bytes staged is noted
+/// with every upload but a video's taken unread, so that the pass can
+/// tell whether the copy still holds what memory holds; with
 /// `RAVANA_PASS_LOOKS` at 0 none is noted for an upload the write log
 /// called for, as before. A read that finds the memory not all there is
 /// never staged, as `left_partly` says, the copy left as it was and the
@@ -2338,6 +2438,11 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         count_upload(LEFT_OUT);
         return None;
     }
+    if upload.changed
+        && let Some(read) = super::ahead::take_reread(upload, (from, size))
+    {
+        return Some(read);
+    }
     let unwatched = || {
         copy.unwatched
             .lock()
@@ -2349,7 +2454,9 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     };
     let taken = copy.taken.load(Ordering::Acquire);
     let looked = check != Check::Written && look != Look::Changing && !upload.changed;
-    let in_place = looked.then(|| digest_in_place(from, size)).flatten();
+    let in_place = looked
+        .then(|| super::prints::in_place(from, size))
+        .flatten();
     if in_place.is_some_and(|digest| !changed_found(copy, (check, frame), digest)) {
         count_upload(LEFT_OUT);
         return None;
@@ -2374,7 +2481,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         count_upload(UNREAD);
         0
     } else {
-        let digest = digest_of(&title);
+        let digest = super::prints::of(&title);
         let changed = !looked
             || match in_place {
                 Some(_) => taken == 0 || copy.digest.load(Ordering::Acquire) != digest,
@@ -2842,9 +2949,10 @@ impl Before {
 /// copy cut from a block of the card's memory after the aliasing barrier
 /// its piece takes, as the reference records one; the copy moved from its
 /// tracked state to copy-dest, which it is then, every subresource copied
-/// from the staging buffer, which the list holds, and what the copy holds
-/// noted. What it held and how it stood before, to put back should the
-/// list never go to the queue.
+/// from the staging buffer, which the list holds, counted among the bytes
+/// lead-ins hold on the card, `crate::list::staging`, and what the copy
+/// holds noted. What it held and how it stood before, to put back should
+/// the list never go to the queue.
 pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged) -> Before {
     let before = Before::of(copy);
     if copy.taken.load(Ordering::Acquire) == 0 && super::pool::in_card_block(copy.texture()) {
@@ -2865,7 +2973,7 @@ pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged)
     }
     copy.digest.store(staged.digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
-    list.hold_pooled(staged.buffer);
+    crate::list::staging::hold(list, staged.buffer);
     before
 }
 

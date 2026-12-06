@@ -43,6 +43,40 @@ const MOST_WAITED_OUT: usize = 4_096;
 /// The sources whose waits are told by address.
 const MOST_TOLD: u64 = 32;
 
+/// The milliseconds a test has a source wait whatever the switch says; 0
+/// for the switch's.
+#[cfg(test)]
+pub(crate) static TEST_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Sources that started waiting for their memory, since the start, for a
+/// test to map memory only once a wait is under way.
+#[cfg(test)]
+pub(crate) static STARTED_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// Forgets the sources that waited out their time and what the frame's
+/// sources waited, so a test's source waits whatever earlier tests did.
+#[cfg(test)]
+pub(crate) fn forget_waits() {
+    WAITED_OUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    *FRAME_WAITED.lock().unwrap_or_else(PoisonError::into_inner) = (u64::MAX, 0);
+}
+
+/// The milliseconds one source waits, as `RAVANA_BAKE_SOURCE_WAIT_MS` says
+/// or a test has it.
+fn source_wait_ms() -> u64 {
+    #[cfg(test)]
+    {
+        let tested = TEST_WAIT_MS.load(Ordering::Relaxed);
+        if tested != 0 {
+            return tested;
+        }
+    }
+    u64::try_from(SOURCE_WAIT.or(SOURCE_WAIT_MS)).unwrap_or(0)
+}
+
 /// The frame whose sources' waits are being added up, and the
 /// milliseconds they waited.
 static FRAME_WAITED: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
@@ -69,16 +103,37 @@ const PARTLY: usize = 4;
 /// Where the milliseconds all sources waited are added up.
 const WAITED_MS: usize = 5;
 
+/// Where a source staged missing whose memory came later is counted.
+const CAME: usize = 6;
+
+/// Where a source staged missing whose memory had not come 30 seconds on
+/// is counted.
+const NEVER: usize = 7;
+
 /// Bake sources by what came of their memory, and the milliseconds they
 /// waited, since the start.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The sources staged with their memory missing, watched until it comes:
+/// address, bytes and when they were staged.
+static WATCHED: Mutex<Vec<(usize, usize, Instant)>> = Mutex::new(Vec::new());
+
+/// The most sources watched at once.
+const MOST_WATCHED: usize = 1_024;
+
+/// The sources looked at again a frame at most.
+const LOOKS_A_FRAME: usize = 64;
+
+/// How long a source staged missing is watched.
+const WATCH_FOR: Duration = Duration::from_secs(30);
 
 /// The bake sources since the start whose memory was all there, those
 /// that waited for it and got it, those staged with it still missing,
 /// those filled and kept as they were while it was partly gone, those
-/// whose read found it there only in part, and the milliseconds they all
-/// waited.
-pub fn counts() -> [u64; 6] {
+/// whose read found it there only in part, the milliseconds they all
+/// waited, and of those staged missing, those whose memory came later and
+/// those whose memory had not come 30 seconds on.
+pub fn counts() -> [u64; 8] {
     COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
 }
 
@@ -109,7 +164,7 @@ pub fn ready(upload: &Upload, (from, size): (usize, usize), frame: Option<u64>) 
 /// `frame`'s, whichever is less; memory that waited out its time once is
 /// not waited for again. Whether it came.
 fn wait((from, size): (usize, usize), frame: Option<u64>) -> bool {
-    let each = u64::try_from(SOURCE_WAIT.or(SOURCE_WAIT_MS)).unwrap_or(0);
+    let each = source_wait_ms();
     let waited_out = || WAITED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
     if each == 0 || waited_out().contains(&from) {
         return false;
@@ -117,6 +172,10 @@ fn wait((from, size): (usize, usize), frame: Option<u64>) -> bool {
     let most = Duration::from_millis(each.min(room(frame.unwrap_or(0), each)));
     if most.is_zero() {
         return false;
+    }
+    #[cfg(test)]
+    {
+        STARTED_WAITING.fetch_add(1, Ordering::Relaxed);
     }
     let started = Instant::now();
     let mut there = false;
@@ -162,15 +221,68 @@ fn spend(frame: u64, took: Duration) {
 }
 
 /// Counts the bake source `upload` of `size` bytes staged with its memory
-/// still not all there, told among the first 32 by address, bytes,
-/// format, size and the level its copy starts at.
+/// still not all there and watches it until its memory comes; told among
+/// the first 32 by address, bytes, format, size and the level its copy
+/// starts at, with the bytes book views show of it, the 64 KiB pages of it
+/// a view of the platform's shows a pool page at, and how long a page
+/// mapping over it not made yet has waited.
 fn note_missing(upload: &Upload, size: usize) {
+    let address = usize::try_from(upload.address).unwrap_or(0);
+    {
+        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        if watched.len() < MOST_WATCHED && !watched.iter().any(|&(at, _, _)| at == address) {
+            watched.push((address, size, Instant::now()));
+        }
+    }
     let seen = COUNTS[MISSING].fetch_add(1, Ordering::Relaxed) + 1;
     if seen > MOST_TOLD {
         return;
     }
     let description = &upload.description;
-    tracing::warn!(target: "d3d12", seen, address = format_args!("{:#x}", upload.address), size, format = description.format, width = description.width, height = description.height, levels = description.mips, base = upload.copy.base(), "a bake's source is staged with its memory not all there");
+    let mut runs = Vec::new();
+    ravana_watch::hooks::book_runs(address, size, &mut runs);
+    let book: usize = runs.iter().map(|&(start, end)| end - start).sum();
+    let (shown, pages) =
+        crate::queue::pages::shown_pages(upload.address, size as u64).unwrap_or_default();
+    let pending_ms =
+        crate::queue::pages::pending_over(upload.address, size as u64).map(|age| age.as_millis());
+    tracing::warn!(target: "d3d12", seen, address = format_args!("{address:#x}"), size, format = description.format, width = description.width, height = description.height, levels = description.mips, base = upload.copy.base(), book, shown, pages, ?pending_ms, "a bake's source is staged with its memory not all there");
+}
+
+/// Looks again, 64 a call at most in turn, at the bake sources staged with
+/// their memory missing: one whose memory is all there now is counted as
+/// come, the first 32 told with how long after its staging and the pages
+/// a view of the platform's shows of it now; one still missing 30 seconds
+/// on is counted as never come and no longer watched.
+pub fn look_again() {
+    let taken: Vec<(usize, usize, Instant)> = {
+        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = watched.len().min(LOOKS_A_FRAME);
+        watched.drain(..count).collect()
+    };
+    if taken.is_empty() {
+        return;
+    }
+    let mut still = Vec::with_capacity(taken.len());
+    for (address, size, since) in taken {
+        if crate::memory::copy::whole_there(address, size) {
+            let came = COUNTS[CAME].fetch_add(1, Ordering::Relaxed) + 1;
+            if came <= MOST_TOLD {
+                let after_ms = since.elapsed().as_millis();
+                let (shown, pages) = crate::queue::pages::shown_pages(address as u64, size as u64)
+                    .unwrap_or_default();
+                tracing::warn!(target: "d3d12", came, address = format_args!("{address:#x}"), size, after_ms, shown, pages, "a bake's source staged missing has its memory now");
+            }
+        } else if since.elapsed() >= WATCH_FOR {
+            COUNTS[NEVER].fetch_add(1, Ordering::Relaxed);
+        } else {
+            still.push((address, size, since));
+        }
+    }
+    WATCHED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(still);
 }
 
 /// Counts the bake source `upload` whose read found its memory there only

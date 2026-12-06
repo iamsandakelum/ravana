@@ -51,7 +51,10 @@ const SETTLE_RATE: f32 = 0.04;
 const CEILING: f32 = 4.0;
 
 /// The root constants the passes take.
-const CONSTANTS: u32 = 12;
+const CONSTANTS: u32 = 13;
+
+/// The root constants, as words.
+pub type Constants = [u32; 13];
 
 /// A pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,9 +199,10 @@ pub fn shared(host: &Host) -> Option<&'static Passes> {
 /// The passes after `program` over `targets`, each with its groups: after
 /// the keeper, the sampling and the slow mean; after the haze pass, its
 /// ceiling over the volume; after the diffuse resolve, the lift over the
-/// image, behind the grid's making unless the light is `even`; after the
-/// reflections, the grid's making and the reflections over their image.
-pub fn steps(program: Program, targets: &Targets, even: bool) -> Vec<(Step, [u32; 3])> {
+/// image, behind the grid's making unless it lifts with no estimate,
+/// `alone`, to an even light or a floor; after the reflections, the
+/// grid's making and the reflections over their image.
+pub fn steps(program: Program, targets: &Targets, alone: bool) -> Vec<(Step, [u32; 3])> {
     let tiles = [TILES[0] / 8, TILES[1] / 4, 1];
     let grid = [GRID[0] / 8, GRID[1] / 2, 1];
     let [width, height] = targets.size;
@@ -213,7 +217,7 @@ pub fn steps(program: Program, targets: &Targets, even: bool) -> Vec<(Step, [u32
                 targets.layers.div_ceil(2),
             ],
         )],
-        Program::Diffuse if even => vec![(Step::Lift, over_image)],
+        Program::Diffuse if alone => vec![(Step::Lift, over_image)],
         Program::Diffuse => vec![
             (Step::Locate, tiles),
             (Step::Spread, grid),
@@ -227,12 +231,12 @@ pub fn steps(program: Program, targets: &Targets, even: bool) -> Vec<(Step, [u32
     }
 }
 
-/// The twelve root constants of passes giving `share` of the estimate or
+/// The thirteen root constants of passes giving `share` of the estimate or
 /// an `even` level over `targets` with `settings`: the depth's size, the
 /// share and level, the depth's near plane and field of view, the creases,
-/// the slow mean's rate, the ceiling, the haze's ceiling and whether the
-/// fill light's own light is left out.
-pub fn constants((share, even): (f32, f32), targets: &Targets, settings: &Settings) -> [u32; 12] {
+/// the slow mean's rate, the ceiling, the haze's ceiling, whether the fill
+/// light's own light is left out, and the floor.
+pub fn constants((share, even): (f32, f32), targets: &Targets, settings: &Settings) -> Constants {
     let [strength, reach] = settings.creases;
     let own_only = if settings.own_only { 1.0_f32 } else { 0.0 };
     [
@@ -248,6 +252,7 @@ pub fn constants((share, even): (f32, f32), targets: &Targets, settings: &Settin
         CEILING.to_bits(),
         settings.haze.to_bits(),
         own_only.to_bits(),
+        settings.floor.to_bits(),
     ]
 }
 
@@ -272,7 +277,7 @@ pub fn record(
     list: &ID3D12GraphicsCommandList,
     passes: &Passes,
     targets: &Targets,
-    constants: &[u32; 12],
+    constants: &Constants,
     steps: &[(Step, [u32; 3])],
 ) {
     let done = [writes_done()];

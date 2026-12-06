@@ -13,8 +13,8 @@
 
 use crate::display::{DisplayMode, FrameRate};
 use crate::graphics::{
-    DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, FrameGeneration, FrameKind, TextureDetail,
-    Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit,
+    DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, FrameGeneration, FrameKind, RayTracing,
+    TextureDetail, Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit,
 };
 use crate::panel;
 use crate::settings::{Change, quoted};
@@ -22,10 +22,17 @@ use crate::{Config, Console, Output};
 
 /// What a setting a start cannot honour yet reads, in place of what it
 /// comes to.
-pub const NOT_YET: &str = "not in this build yet";
+const NOT_YET: &str = "not in this build yet";
 
 /// [`NOT_YET`] made short, for a list of settings.
 const NOT_YET_BRIEF: &str = "not yet";
+
+/// What a setting reads where the game's rays bring the light it would stand
+/// in for, in place of what it comes to.
+const RAYS_ONLY: &str = "only with ray tracing off";
+
+/// [`RAYS_ONLY`] made short, for a list of settings.
+const RAYS_ONLY_BRIEF: &str = "not with ray tracing";
 
 /// What the value the game gives a setting on its own reads, while it is
 /// not known.
@@ -251,7 +258,8 @@ impl Preset {
 }
 
 /// What the settings' values are read against: the PC's main display and
-/// card, the game's build and whether DLSS's files are here.
+/// card, the game's build, whether its ray-tracing structures are built and
+/// whether DLSS's files are here.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Context {
     /// The main display's size in pixels, when known.
@@ -262,6 +270,9 @@ pub struct Context {
     pub card_memory: u64,
     /// Whether Ravana knows the game's build.
     pub known: bool,
+    /// Whether the game's ray-tracing structures are built, so its own rays
+    /// on the shader cores find what the fill light would stand in for.
+    pub structures: bool,
     /// Whether DLSS's files are here, so DLSS can run.
     pub dlss: bool,
 }
@@ -392,8 +403,55 @@ pub fn shown(setting: Setting, config: &Config, context: Context) -> Shown {
     if !setting.honoured() || fsr || frames || borderless {
         shown.note = vec![NOT_YET_BRIEF.to_owned()];
         NOT_YET_BRIEF.clone_into(&mut shown.brief);
+    } else if !applies(setting, config, context) {
+        shown.note = vec![RAYS_ONLY.to_owned()];
+        RAYS_ONLY_BRIEF.clone_into(&mut shown.brief);
     }
     shown
+}
+
+/// Whether `setting` takes effect with `config` against `context`: the
+/// dark areas' fill light stands in for the light the game's rays would
+/// bring where they find nothing, so only with ray tracing off, or on the
+/// shader cores while the game's structures are not built; every other
+/// setting whenever this build has it.
+pub fn applies(setting: Setting, config: &Config, context: Context) -> bool {
+    match setting {
+        Setting::DarkAreas => match config.graphics.ray_tracing {
+            RayTracing::Off => true,
+            RayTracing::Software => !context.structures,
+            RayTracing::Hardware => false,
+        },
+        Setting::Preset
+        | Setting::Upscaling
+        | Setting::FrameGeneration
+        | Setting::FrameRate
+        | Setting::Display
+        | Setting::Output
+        | Setting::Textures
+        | Setting::CardMemory
+        | Setting::Console
+        | Setting::Warm => true,
+    }
+}
+
+/// Whether a start honours `setting` with `config` against `context`: this
+/// build has it, and it takes effect with the settings it depends on.
+pub fn honoured(setting: Setting, config: &Config, context: Context) -> bool {
+    setting.honoured() && applies(setting, config, context)
+}
+
+/// Why a start does not honour `setting` with `config` against `context`,
+/// in words: not in this build yet, or only with ray tracing off; none when
+/// it does.
+pub fn why_not(setting: Setting, config: &Config, context: Context) -> Option<&'static str> {
+    if !setting.honoured() {
+        Some(NOT_YET)
+    } else if !applies(setting, config, context) {
+        Some(RAYS_ONLY)
+    } else {
+        None
+    }
 }
 
 /// What `setting` is by default, in words, for the head of its choices.
@@ -418,7 +476,7 @@ pub fn choices(setting: Setting, config: &Config, context: Context) -> Vec<Choic
     })
     .into_iter()
     .map(|choice| Choice {
-        honoured: choice.honoured && setting.honoured() && fixed,
+        honoured: choice.honoured && honoured(setting, config, context) && fixed,
         ..choice
     })
     .collect();
@@ -792,9 +850,9 @@ pub fn uneven(frames: u32, refresh: Option<f64>) -> bool {
 
 /// Moves `setting` of `config` one value on, or back when `back`, against
 /// `context`; the changes to write, empty when the value stayed, as it does
-/// for a setting a start cannot honour yet.
+/// for a setting a start does not honour with these settings.
 pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool) -> Vec<Change> {
-    if !setting.honoured() {
+    if !honoured(setting, config, context) {
         return Vec::new();
     }
     let graphics = &mut config.graphics;
@@ -1057,14 +1115,16 @@ mod tests {
 
     use crate::display::{DisplayMode, FrameRate, Vrr};
     use crate::graphics::{
-        DlssMode, FrameGeneration, FsrMode, Graphics, TextureDetail, Upscaling, VramLimit,
+        DlssMode, FrameGeneration, FsrMode, Graphics, RayTracing, TextureDetail, Upscaling,
+        VramLimit,
     };
     use crate::settings::Change;
     use crate::{Config, ConfigOverrides, Console, Output};
 
     use super::{
         CONSOLE, Choice, Context, GAME_OWN, Handed, NOT_KNOWN, NOT_YET, NOT_YET_BRIEF, Preset,
-        Setting, State, card_gigabytes, choices, default_words, reset, shown, step, value, writes,
+        RAYS_ONLY, Setting, State, applies, card_gigabytes, choices, default_words, honoured,
+        reset, shown, step, value, why_not, writes,
     };
 
     /// No change to write.
@@ -1095,6 +1155,7 @@ mod tests {
             refresh: Some(240.0),
             card_memory: 8 << 30,
             known: true,
+            structures: false,
             dlss: false,
         }
     }
@@ -1597,6 +1658,61 @@ mod tests {
         assert!(!card(16).textures_on_demand(TextureDetail::Auto));
         assert!(!card(8).textures_on_demand(TextureDetail::All));
         assert!(!card(0).textures_on_demand(TextureDetail::OnDemand));
+    }
+
+    /// The dark areas' light stands in for what the game's rays would bring,
+    /// so it is honoured with ray tracing off and on the shader cores while
+    /// the game's structures are not built, as now by default; with them
+    /// built, or on the ray-tracing hardware, it reads only with ray
+    /// tracing off, offers its values unhonoured, keeps its value against
+    /// the arrows, and says why; every other setting stays as it was.
+    #[test]
+    fn dark_areas_only_with_ray_tracing_off() {
+        let mut config = config(PathBuf::from("home"));
+        let at = laptop();
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Software);
+        assert!(honoured(Setting::DarkAreas, &config, at));
+        assert_eq!(why_not(Setting::DarkAreas, &config, at), None);
+        config.graphics.ray_tracing = RayTracing::Off;
+        assert!(honoured(Setting::DarkAreas, &config, at));
+        let built = Context {
+            structures: true,
+            ..at
+        };
+        config.graphics.ray_tracing = RayTracing::Software;
+        assert!(!honoured(Setting::DarkAreas, &config, built));
+        config.graphics.ray_tracing = RayTracing::Hardware;
+        for context in [at, built] {
+            assert!(!applies(Setting::DarkAreas, &config, context));
+            assert_eq!(
+                why_not(Setting::DarkAreas, &config, context),
+                Some(RAYS_ONLY)
+            );
+            let read = shown(Setting::DarkAreas, &config, context);
+            assert_eq!(
+                (
+                    read.value.as_str(),
+                    read.note_text().as_str(),
+                    read.brief.as_str()
+                ),
+                ("0.8", RAYS_ONLY, "not with ray tracing")
+            );
+            assert!(
+                choices(Setting::DarkAreas, &config, context)
+                    .iter()
+                    .all(|choice| !choice.honoured)
+            );
+            let before = config.clone();
+            assert_eq!(step(Setting::DarkAreas, &mut config, context, false), NONE);
+            assert_eq!(config, before);
+        }
+        assert_eq!(why_not(Setting::Textures, &config, at), Some(NOT_YET));
+        assert!(
+            Setting::ALL
+                .into_iter()
+                .filter(|setting| *setting != Setting::DarkAreas)
+                .all(|setting| applies(setting, &config, built))
+        );
     }
 
     /// A setting handed in whose console value is known reads its value

@@ -42,9 +42,7 @@ use std::sync::OnceLock;
 
 use ravana_core::switches::Text;
 use ravana_programs::container::{Container, Tag};
-use ravana_programs::emit::binding::{
-    FIRST_STRUCTURE, ROOT_SPACE, STRUCTURE_VIEWS, USER_SPACE, WordKind,
-};
+use ravana_programs::emit::binding::{FIRST_STRUCTURE, ROOT_SPACE, STRUCTURE_VIEWS, USER_SPACE};
 use ravana_programs::emit::translate::HostProgram;
 
 #[cfg(test)]
@@ -124,10 +122,10 @@ pub fn apply(stage: &str, short: &str, program: HostProgram) -> HostProgram {
         return program;
     };
     if let Some(bound) = undeclared(&program, replacement) {
-        tracing::warn!(target: "pipelines", stage, hash = short, from = %replacement.from, binds = %described(&bound), declared = %interface(&program), "a shader's replacement binds what its translation does not declare: the translation is used");
+        tracing::warn!(target: "pipelines", stage, hash = short, from = %replacement.from, binds = %described(&bound), declared = %program.interface(), "a shader's replacement binds what its translation does not declare: the translation is used");
         return program;
     }
-    tracing::info!(target: "pipelines", stage, hash = short, from = %replacement.from, bytes = replacement.container.len(), digest_set = replacement.digest_set, declared = %interface(&program), "a shader's code is a replacement");
+    tracing::info!(target: "pipelines", stage, hash = short, from = %replacement.from, bytes = replacement.container.len(), digest_set = replacement.digest_set, declared = %program.interface(), "a shader's code is a replacement");
     swapped(program, replacement)
 }
 
@@ -399,43 +397,4 @@ fn described(bound: &Bound) -> String {
             bound.lower, bound.upper, bound.space
         )
     }
-}
-
-/// What the translation `program` declares, as a line of the log.
-pub fn interface(program: &HostProgram) -> String {
-    let finished = &program.finished;
-    let list = |registers: &[u32]| {
-        registers
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let words: Vec<String> = program
-        .user_words
-        .iter()
-        .map(|word| {
-            let kind = match word.kind {
-                WordKind::Constants => String::from("constant"),
-                WordKind::Table => String::from("table"),
-                WordKind::Host(host) => format!("{host:?}"),
-            };
-            format!("{}:{kind}/{}/{}", word.index, word.slot, word.dword)
-        })
-        .collect();
-    let spaces: Vec<u32> = finished.ordered.iter().map(|table| table.space).collect();
-    let samplers = match finished.samplers {
-        0 => String::from("none"),
-        count => format!("s0 to s{}", count - 1),
-    };
-    format!(
-        "user data b0 space0 {} dwords [{}]; constant buffers b space1 [{}]; raw views t space1 [{}]; raw views u space1 [{}]; structures t space1 [{}]; ordered views from u0 of spaces [{}]; samplers {samplers} space0",
-        finished.user_dwords,
-        words.join(" "),
-        list(&finished.root_cbvs),
-        list(&finished.root_srvs),
-        list(&finished.root_uavs),
-        list(&finished.structures),
-        list(&spaces),
-    )
 }

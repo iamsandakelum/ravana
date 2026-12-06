@@ -1,0 +1,286 @@
+//! The card's time by program, `RAVANA_CARD_TIMES=1`. Each PC list the
+//! title's lists are recorded into stamps the card's clock whenever the
+//! program its work runs changes, once ahead of the first piece of work
+//! and once more as it closes, and resolves the stamps into a read-back
+//! buffer of its own; once the card has run the list and it is reset, a
+//! frame or two later, each stretch between two stamps is counted for
+//! the program that ran in it, with its calls. A line a second tells the
+//! twenty programs the card spent longest on, each with its milliseconds
+//! and calls a frame and its share of the card time measured. Off, a call
+//! of work costs one load of the switch.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use ravana_core::switches::{Flag, Rule};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP,
+    ID3D12GraphicsCommandList, ID3D12QueryHeap,
+};
+
+use crate::host::Host;
+use crate::memory::factory::{self, Buffer, Kind};
+use crate::pipeline::host_build::HostPipeline;
+
+/// Whether lists stamp the card's clock by program: `RAVANA_CARD_TIMES`,
+/// only when 1.
+static TIMES: Flag = Flag::new("RAVANA_CARD_TIMES", Rule::OnlyIfOne);
+
+/// The stamps a list takes at most; work past them counts with the last
+/// stretch.
+const MOST: u32 = 4096;
+
+/// The bytes of one stamp.
+const STAMP: u64 = 8;
+
+/// The programs the line tells.
+const TOLD: usize = 20;
+
+/// A query heap and the read-back buffer its stamps are resolved into,
+/// kept for the lists to come once one is done with them.
+#[derive(Debug)]
+struct Slab {
+    /// The heap, [`MOST`] stamps.
+    heap: ID3D12QueryHeap,
+    /// The read-back buffer, a stamp's bytes each.
+    back: Buffer,
+}
+
+/// What a stretch of a list's work runs: one of the title's programs, or
+/// a pass of Ravana's own.
+#[derive(Debug, Clone)]
+pub enum Program {
+    /// A title program, as the host pipeline made of it.
+    Title(Arc<HostPipeline>),
+    /// A pass of Ravana's own, by name.
+    Own(&'static str),
+}
+
+impl Program {
+    /// Whether it is `other`.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Title(this), Self::Title(that)) => Arc::ptr_eq(this, that),
+            (Self::Own(this), Self::Own(that)) => this == that,
+            _ => false,
+        }
+    }
+
+    /// Its name in the line: the title program's stages and short hashes,
+    /// or the pass's name.
+    fn name(&self) -> String {
+        match self {
+            Self::Title(pipeline) => pipeline.name.clone(),
+            Self::Own(name) => (*name).to_owned(),
+        }
+    }
+}
+
+/// A list's stamps: its slab, the stamps taken so far and, for each
+/// stretch from one stamp to the next, the program that ran in it and its
+/// calls.
+#[derive(Debug)]
+pub struct Stamps {
+    /// The slab.
+    slab: Slab,
+    /// Stamps taken.
+    taken: u32,
+    /// The stretches, the program of each and its calls.
+    stretches: Vec<(Program, u64)>,
+    /// Whether the stamps were resolved as the list closed.
+    resolved: bool,
+}
+
+/// Slabs given back.
+static SLABS: Mutex<Vec<Slab>> = Mutex::new(Vec::new());
+
+/// Ticks and calls by program since the last line.
+static TOTALS: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
+
+/// The card's ticks a millisecond, once read.
+static TICKS: OnceLock<f64> = OnceLock::new();
+
+/// Whether the line was given to the meter.
+static TELLING: AtomicBool = AtomicBool::new(false);
+
+/// Whether lists stamp the card's clock by program.
+pub fn on() -> bool {
+    TIMES.on()
+}
+
+/// A slab, one given back when there is, else made on `host`: none when
+/// the device refuses one.
+fn slab(host: &Host) -> Option<Slab> {
+    if let Some(slab) = SLABS.lock().unwrap_or_else(PoisonError::into_inner).pop() {
+        return Some(slab);
+    }
+    let description = D3D12_QUERY_HEAP_DESC {
+        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+        Count: MOST,
+        NodeMask: 0,
+    };
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    unsafe {
+        host.device()
+            .CreateQueryHeap(&raw const description, &raw mut heap)
+    }
+    .ok()?;
+    let back = factory::make(host, Kind::ReadBack, u64::from(MOST) * STAMP)?;
+    (back.cpu != 0).then_some(Slab { heap: heap?, back })
+}
+
+/// Before a piece of work of `program` recorded into `list` on `host`, the
+/// list's stamps `stamps`: a stamp taken when the program changes, else
+/// the call counted with the stretch running.
+pub fn work(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    stamps: &mut Option<Stamps>,
+    program: Program,
+) {
+    if !on() {
+        return;
+    }
+    if stamps.is_none() {
+        let Some(slab) = slab(host) else {
+            return;
+        };
+        *stamps = Some(Stamps {
+            slab,
+            taken: 0,
+            stretches: Vec::new(),
+            resolved: false,
+        });
+        if !TELLING.swap(true, Ordering::Relaxed) {
+            crate::output::meter::add_speaker(speak);
+        }
+    }
+    let Some(stamps) = stamps.as_mut() else {
+        return;
+    };
+    if let Some((running, calls)) = stamps.stretches.last_mut()
+        && (running.same(&program) || stamps.taken + 1 >= MOST)
+    {
+        *calls += 1;
+        return;
+    }
+    unsafe { list.EndQuery(&stamps.slab.heap, D3D12_QUERY_TYPE_TIMESTAMP, stamps.taken) };
+    stamps.taken += 1;
+    stamps.stretches.push((program, 1));
+}
+
+/// As `list` closes, its stamps `stamps`: a last stamp ending the last
+/// stretch, and every stamp resolved into the read-back buffer.
+pub fn close(list: &ID3D12GraphicsCommandList, stamps: &mut Option<Stamps>) {
+    let Some(stamps) = stamps
+        .as_mut()
+        .filter(|stamps| stamps.taken > 0 && !stamps.resolved)
+    else {
+        return;
+    };
+    unsafe { list.EndQuery(&stamps.slab.heap, D3D12_QUERY_TYPE_TIMESTAMP, stamps.taken) };
+    stamps.taken += 1;
+    unsafe {
+        list.ResolveQueryData(
+            &stamps.slab.heap,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            stamps.taken,
+            &stamps.slab.back.resource,
+            0,
+        );
+    }
+    stamps.resolved = true;
+}
+
+/// The ticks of each stretch between the stamps `ticks`, the stretch's
+/// program and calls from `stretches`: a stretch whose stamps were never
+/// written or run backwards counts nothing.
+pub fn stretches(ticks: &[u64], stretches: &[(String, u64)]) -> Vec<(String, u64, u64)> {
+    stretches
+        .iter()
+        .zip(ticks.windows(2))
+        .filter(|(_, pair)| pair[0] != 0 && pair[1] >= pair[0])
+        .map(|((name, calls), pair)| (name.clone(), pair[1] - pair[0], *calls))
+        .collect()
+}
+
+/// Once the card has run the list whose stamps are `stamps`, as it is
+/// reset: each stretch counted for its program, the slab kept for the
+/// lists to come.
+pub fn landed(stamps: Stamps) {
+    if stamps.resolved && stamps.taken > 1 {
+        let count = usize::try_from(stamps.taken).unwrap_or(0);
+        let at = std::ptr::with_exposed_provenance::<u64>(stamps.slab.back.cpu);
+        let ticks: Vec<u64> = (0..count)
+            .map(|index| unsafe { at.wrapping_add(index).read_volatile() })
+            .collect();
+        let named: Vec<(String, u64)> = stamps
+            .stretches
+            .iter()
+            .map(|(program, calls)| (program.name(), *calls))
+            .collect();
+        let mut totals = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let totals = totals.get_or_insert_with(HashMap::new);
+        for (name, spent, calls) in stretches(&ticks, &named) {
+            let total = totals.entry(name).or_default();
+            total.0 += spent;
+            total.1 += calls;
+        }
+    }
+    let mut slabs = SLABS.lock().unwrap_or_else(PoisonError::into_inner);
+    slabs.push(stamps.slab);
+}
+
+/// The `told` programs of `totals` the card spent longest on, longest first.
+pub fn top<S: std::hash::BuildHasher>(
+    totals: &HashMap<String, (u64, u64), S>,
+    told: usize,
+) -> Vec<(&str, u64, u64)> {
+    let mut all: Vec<(&str, u64, u64)> = totals
+        .iter()
+        .map(|(name, &(ticks, calls))| (name.as_str(), ticks, calls))
+        .collect();
+    all.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    all.truncate(told);
+    all
+}
+
+/// Says, a frame over the second's `frames`, the twenty programs the card
+/// spent longest on with their milliseconds, calls and share of the card
+/// time measured; nothing in a second with none.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's ticks, calls and frames are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
+    let Some(totals) = TOTALS.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+        return;
+    };
+    let all: u64 = totals.values().map(|&(ticks, _)| ticks).sum();
+    if all == 0 {
+        return;
+    }
+    let ticks_in_a_ms = *TICKS.get_or_init(|| {
+        crate::host::made()
+            .and_then(|host| unsafe { host.queue().GetTimestampFrequency() }.ok())
+            .map_or(1.0, |frequency| frequency as f64 / 1_000.0)
+    });
+    let frames = frames.max(1) as f64;
+    let rows: Vec<String> = top(&totals, TOLD)
+        .into_iter()
+        .map(|(name, ticks, calls)| {
+            format!(
+                "{name}: {:.2} ms {:.1} calls {:.1}%",
+                ticks as f64 / ticks_in_a_ms / frames,
+                calls as f64 / frames,
+                ticks as f64 * 100.0 / all as f64
+            )
+        })
+        .collect();
+    tracing::info!(target: "d3d12", card_ms = format_args!("{:.1}", all as f64 / ticks_in_a_ms / frames), programs = totals.len(), top = %rows.join("; "), "the card's time by program, a frame (RAVANA_CARD_TIMES)");
+}
+
+#[cfg(test)]
+mod tests;

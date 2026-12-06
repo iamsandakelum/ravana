@@ -1008,13 +1008,18 @@ fn make_slot_in(
         .as_ref()
         .and_then(|view| make_view(host, staging, view, for_draw));
     let made = shows.is_some();
-    if let (Some(old), Some(new)) = (before, view.as_ref())
-        && ((!made && !for_draw)
-            || held_for(shows.as_ref(), old, new, handle)
-            || token_waits(shows.as_ref(), new))
-        && super::kin::keeps(old, new)
-    {
-        return Slot::Kept;
+    if let (Some(old), Some(new)) = (before, view.as_ref()) {
+        let kept = if !made && registry_waits_for(new) {
+            registry_keeps(old, new)
+        } else {
+            ((!made && !for_draw)
+                || held_for(shows.as_ref(), old, new, handle)
+                || token_waits(shows.as_ref(), new))
+                && super::kin::keeps(old, new)
+        };
+        if kept {
+            return Slot::Kept;
+        }
     }
     if !made {
         if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
@@ -1296,6 +1301,9 @@ fn read_placed(
         && let Some((hosted, _)) = crate::resource::events::placing::lookup(resource, view)
     {
         crate::resource::events::placing::hold_for(list, hosted);
+        return;
+    }
+    if registry_waits(unordered.is_some(), resource, view) {
         return;
     }
     let Some(object) = placed_texture(address, resource) else {
@@ -1615,6 +1623,12 @@ fn token_view(
     if !newest {
         levels::note_interim(true);
     }
+    if words.iter().all(|&word| word == 0) {
+        unsafe { device.CreateShaderResourceView(texture.texture(), None, at) };
+        return Some(Shows {
+            held: Some(Held::Texture(Arc::clone(texture))),
+        });
+    }
     let asked = if words[0] == 0 { resource[8] } else { words[0] };
     let Some(format) = view_format(texture.format(), asked).map(read_format) else {
         return unfit(texture.format(), asked, false);
@@ -1653,10 +1667,58 @@ fn placed_texture_view(
     if !unordered && let Some(shows) = registry_view(device, at, resource, view) {
         return Some(shows);
     }
+    if registry_waits(unordered, resource, view) {
+        return None;
+    }
     let object = placed_texture(placed_address(view), resource)?;
     let mut words = [0_u32; 10];
     words.copy_from_slice(&view[..10]);
     texture_view(device, at, object, Some(words), for_draw, unordered)
+}
+
+/// Whether the shader view of `resource` over `view`, `unordered` or not,
+/// is the registry's while it serves slots, its host texture not yet
+/// filled ahead of every list that can read the slot: no copy is made of
+/// title memory for it, as the registry's texture is the only one a slot
+/// of it shows, so the slot keeps what it showed where the two views are
+/// of one texture, else shows nothing, until the drain's copy is ahead of
+/// its readers; a bake's slots, made for the bake's own submission, are
+/// made from title memory as before.
+fn registry_waits(unordered: bool, resource: &[u32; 14], view: &[u32; 16]) -> bool {
+    !unordered && !copies::baking() && crate::resource::events::placing::takes(resource, view)
+}
+
+/// Whether a slot showing the title view `old` keeps showing it while the
+/// registry's texture for `new` waits, as the reference holds a slot: the
+/// same texture at other levels or at another residency, or at the same
+/// levels placed elsewhere or made again since, as
+/// [`crate::resource::events::kept`] says; a slot of another texture is
+/// made at once.
+fn registry_keeps(old: &TitleView, new: &TitleView) -> bool {
+    let (
+        TitleView::Placed {
+            unordered: false,
+            resource: was,
+            view: shown,
+        },
+        TitleView::Placed {
+            unordered: false,
+            resource: now,
+            view: asked,
+        },
+    ) = (old, new)
+    else {
+        return false;
+    };
+    let (_, was) = crate::resource::placed::key_of(0, was);
+    let (_, now) = crate::resource::placed::key_of(0, now);
+    crate::resource::events::kept::keeps(&was, shown, &now, asked)
+}
+
+/// Whether the title view `new`, of which no view could be made, waits for
+/// the registry's texture, as [`registry_waits`] says.
+fn registry_waits_for(new: &TitleView) -> bool {
+    matches!(new, TitleView::Placed { unordered, resource, view } if registry_waits(*unordered, resource, view))
 }
 
 /// A shader view at `at` on `device` of the registry's host texture for the
