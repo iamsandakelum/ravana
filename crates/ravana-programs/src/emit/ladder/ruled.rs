@@ -110,6 +110,26 @@ const AFTER_EXACT: [u64; 6] = [
 /// The programs taken in local waves first: the water's tile lists.
 const LOCAL_FIRST: [u64; 1] = [0x1AA2_47ED_3653_B616];
 
+/// The programs of several console waves a group whose first lanes may
+/// reserve on a counter in the group's LDS with the allocation idiom's
+/// further rules: the meshlets' and the plain triangle collections and the
+/// decal trails' vertex and box builds, whose LDS dwords one lane writes
+/// and another reads between two of the console's barriers are touched only
+/// by atomics or by one lane alone, so a host wave reserving its own slots
+/// there keeps every order the program relies on.
+const LDS_COUNTERS: [u64; 4] = [
+    0x6B82_BC7D_2201_6CB5,
+    0x6832_A9DA_15C2_E584,
+    0x1D43_4307_D981_352A,
+    0x3B02_415F_67C6_B0D8,
+];
+
+/// Whether the program of short key `key` may reserve on a counter in its
+/// group's LDS.
+pub(super) fn lds_counter(key: u64) -> bool {
+    LDS_COUNTERS.contains(&key)
+}
+
 /// How the default order takes the program of short key `key`; none for
 /// the order every other program takes.
 pub(super) fn ruled(key: u64) -> Option<Ruled> {
@@ -126,7 +146,16 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ruled, ruled};
+    use super::{Ruled, lds_counter, ruled};
+
+    /// The programs sharing a counter in LDS are found by their short keys,
+    /// and no other.
+    #[test]
+    fn lds_counters_are_found_by_short_key() {
+        assert!(lds_counter(0x1D43_4307_D981_352A));
+        assert!(lds_counter(0x6B82_BC7D_2201_6CB5));
+        assert!(!lds_counter(0x3C19_6D81_ECA7_FF15));
+    }
 
     /// A program of each rule is found by its short key, and one of none.
     #[test]
