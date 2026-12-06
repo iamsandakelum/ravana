@@ -243,7 +243,7 @@ impl Attempt<'_> {
         let Some(index) = self.marks.inner.get(block).copied().flatten() else {
             return Ok(None);
         };
-        self.gone_at(index).map(Some)
+        self.answer_of_mark(index).map(Some)
     }
 
     /// What the mark of index `index` answers, made at the end of its
@@ -252,7 +252,7 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// As [`Attempt::mark_answer`].
-    fn gone_at(&mut self, index: usize) -> Result<Gone, &'static str> {
+    fn answer_of_mark(&mut self, index: usize) -> Result<Gone, &'static str> {
         if let Some(&answer) = self.marks.answers.get(&index) {
             return Ok(answer);
         }
@@ -606,7 +606,7 @@ impl Attempt<'_> {
         let Some(index) = site else {
             return Ok(condition);
         };
-        let gone = self.gone_at(index)?;
+        let gone = self.answer_of_mark(index)?;
         let alone = self.alone(index);
         if gone.ended && !alone {
             return Ok(condition);
