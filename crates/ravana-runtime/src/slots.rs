@@ -61,7 +61,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         )
     };
     match placed {
-        Ok(_) => {
+        Ok(()) => {
             tracing::info!(target: "d3d12", "freed view slots go back to the game's pool once no list can name them");
         }
         Err(error) => {

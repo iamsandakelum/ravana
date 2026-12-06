@@ -127,7 +127,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         )
     };
     match placed {
-        Ok(_) => {
+        Ok(()) => {
             tracing::info!(target: "d3d12", "video planes are filled again at each write-back of the player");
         }
         Err(error) => {
