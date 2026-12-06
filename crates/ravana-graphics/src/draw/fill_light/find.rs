@@ -38,6 +38,7 @@ use crate::object::Object;
 use crate::resource::copies::{Ask, copy_of};
 use crate::resource::formats::pc_format;
 use crate::resource::placed::placed_texture;
+use crate::resource::tokens;
 
 /// The DXGI format of the diffuse light: R9G9B9E5 as 32-bit integers.
 pub const DIFFUSE_FORMAT: u32 = 42;
@@ -249,6 +250,29 @@ fn texture_of(view: &TitleView) -> Option<(usize, bool)> {
     }
 }
 
+/// The shape of the texture a slot made now shows for `view`, a shader view
+/// of a token's texture; none for any other view, or a token with none to
+/// show yet.
+fn token_shape(view: &TitleView) -> Option<Shape> {
+    let TitleView::Placed {
+        unordered: false,
+        resource,
+        view: placed,
+    } = view
+    else {
+        return None;
+    };
+    let token = placed_address(placed);
+    if resource[0] == 1 || !tokens::is_token(token) {
+        return None;
+    }
+    let finished = crate::host::made().map_or(0, Host::finished);
+    let showing = tokens::layer().readable(token, finished)?;
+    let texture = showing.levels.made()?;
+    let description = unsafe { texture.texture().GetDesc() };
+    Some(Shape::of(&description))
+}
+
 /// The shape of the copy of the title texture at `resource`, when it has
 /// one.
 fn copy_shape(resource: usize) -> Option<Shape> {
@@ -314,16 +338,18 @@ impl<'a> Tables<'a> {
     }
 
     /// The program's own descriptor of `kind` at `place`, a shader or
-    /// unordered view of a texture with a copy.
+    /// unordered view of a texture with a copy, or a shader view of a
+    /// token's texture a slot shows.
     pub fn entry(&self, kind: ResourceKind, place: Place) -> Option<Hit> {
         if !self.declares(kind, place) {
             return None;
         }
-        let (resource, _) = texture_of(&self.view(place)?)?;
-        Some(Hit {
-            place,
-            shape: copy_shape(resource)?,
-        })
+        let view = self.view(place)?;
+        let shape = match texture_of(&view) {
+            Some((resource, _)) => copy_shape(resource)?,
+            None => token_shape(&view)?,
+        };
+        Some(Hit { place, shape })
     }
 
     /// Whether the view at `place` reads only a stencil plane.

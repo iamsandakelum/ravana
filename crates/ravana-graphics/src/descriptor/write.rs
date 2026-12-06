@@ -10,7 +10,8 @@ use std::ffi::c_void;
 use super::heap;
 use super::record::{self, DEPTH_TAG, TARGET_TAG, VIEW_TAG};
 use super::table;
-use super::view::TitleView;
+use super::view::{TitleView, placed_address};
+use crate::resource::tokens;
 
 /// A target record as it lies at its handle.
 #[repr(C)]
@@ -146,7 +147,8 @@ pub unsafe extern "system" fn console_sampler(
 
 /// A view of placed memory, unordered when `unordered`, an event of the
 /// title's for the texture events once written; nothing when either
-/// description is absent.
+/// description is absent. A view of a token's texture is no event: it is
+/// told to the tokens, which count a description other than the token's.
 ///
 /// # Safety
 ///
@@ -162,15 +164,33 @@ unsafe fn placed(
     else {
         return;
     };
+    let token = placed_address(&view);
+    let first = first_shown(&view);
     let view = TitleView::Placed {
         unordered,
         resource,
         view,
     };
+    if tokens::is_token(token) {
+        unsafe { put(handle, view) };
+        tokens::layer().viewed(token, &resource, first);
+        return;
+    }
     let event = view.clone();
     crate::resource::events::placing::event(&event);
     unsafe { put(handle, view) };
     crate::resource::events::placed(&event, handle);
+}
+
+/// The first level a view of a texture described by `view` shows, its
+/// fifth word for the dimensions with levels, held to 15; 0 for the
+/// others.
+fn first_shown(view: &[u32; 16]) -> u32 {
+    if matches!(view[1], 2 | 3 | 4 | 5 | 8 | 9 | 10) {
+        view[4].min(15)
+    } else {
+        0
+    }
 }
 
 /// The placed shader-resource view, device slot 0x230.

@@ -48,6 +48,7 @@ use crate::resource::objects::buffer_memory_at;
 use crate::resource::objects::description_at;
 use crate::resource::placed::placed_texture;
 use crate::resource::targets::Shape;
+use crate::resource::tokens;
 
 /// The view limit at or above which a card is not capped.
 const UNCAPPED: u32 = 1_000_000;
@@ -423,6 +424,17 @@ impl PcHeap {
         self.gates
             .get(shard)
             .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The texture's copy slot `slot` keeps alive, when it keeps one.
+    pub fn held_texture(&self, slot: u32) -> Option<Arc<copies::PcTexture>> {
+        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
+        let map = self.held.get(shard)?;
+        let map = map.lock().unwrap_or_else(PoisonError::into_inner);
+        match map.get(&slot)? {
+            Held::Texture(copy) => Some(Arc::clone(copy)),
+            Held::Memory(_) => None,
+        }
     }
 
     /// Whether slot `slot` keeps something alive.
@@ -978,7 +990,9 @@ fn make_slot_in(
         .and_then(|view| make_view(host, staging, view, for_draw));
     let made = shows.is_some();
     if let (Some(old), Some(new)) = (before, view.as_ref())
-        && ((!made && !for_draw) || held_for(shows.as_ref(), old, new, handle))
+        && ((!made && !for_draw)
+            || held_for(shows.as_ref(), old, new, handle)
+            || token_waits(shows.as_ref(), new))
         && super::kin::keeps(old, new)
     {
         return Slot::Kept;
@@ -1023,6 +1037,16 @@ fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usi
     }
     standin::hold(handle, copy);
     true
+}
+
+/// Whether `new`, a view of a token's texture, `shows` a stand-in, the
+/// token having no texture ahead of its readers yet: a slot keeps what it
+/// showed where the two views read as one another, as a held slot does,
+/// and is made again at its next asking.
+fn token_waits(shows: Option<&Shows>, new: &TitleView) -> bool {
+    matches!(shows, Some(Shows { held: None }))
+        && matches!(new, TitleView::Placed { unordered: false, resource, view }
+            if resource[0] != 1 && tokens::is_token(placed_address(view)))
 }
 
 /// The title address and bytes of the constant view recorded at the
@@ -1197,12 +1221,31 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
         }) => unsafe {
             read_resource(host, list, resource, description, Some(stores));
         },
+        Some(TitleView::Placed { resource, view, .. })
+            if tokens::is_token(placed_address(&view)) && resource[0] != 1 =>
+        {
+            read_token(list, heap, slot);
+        }
         Some(TitleView::Placed {
             unordered,
             resource,
             view,
         }) => read_placed(host, list, &resource, &view, unordered.then_some(stores)),
         _ => {}
+    }
+}
+
+/// Makes slot `slot` of the title heap `heap`, a view of a token's
+/// texture, readable by the commands of `list`: the texture its card slot
+/// shows wanted in the shader-read states it rests in, kept by the list
+/// while it may run; nothing while it shows none.
+fn read_token(list: &mut HostList, heap: &DescriptorHeap, slot: u32) {
+    let shown = heap
+        .made_card_side()
+        .and_then(|card| card.held_texture(slot))
+        .filter(|texture| texture.card_held());
+    if let Some(texture) = shown {
+        list.want(&texture, SHADER_READ);
     }
 }
 
@@ -1494,9 +1537,70 @@ fn make_view(
             unordered,
             resource,
             view,
+        } if tokens::is_token(placed_address(&view)) && resource[0] != 1 => {
+            token_view(host, at, unordered, (&resource, &view), for_draw)
+        }
+        TitleView::Placed {
+            unordered,
+            resource,
+            view,
         } => placed_buffer_view(host, at, unordered, &resource, &view)
             .or_else(|| placed_texture_view(device, at, unordered, &resource, &view, for_draw)),
     }
+}
+
+/// A shader view of the token's texture the placed view `view` of the
+/// resource words `resource` names, its address words holding the token:
+/// over the newest of the token's textures whose copies are ahead of every
+/// list that can read the slot, the view's words moved to it, its format,
+/// or the resource's where it names none, the texture's own where it names
+/// that and its own where the texture is typeless of its family; one shown
+/// before the token's newest stands for it until that
+/// one is so, the slot then made again, as it is while none is, showing
+/// the grey stand-in for a draw and nothing otherwise. Tokens are never
+/// written through unordered views.
+fn token_view(
+    host: &Host,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    unordered: bool,
+    (resource, view): (&[u32; 14], &[u32; 16]),
+    for_draw: bool,
+) -> Option<Shows> {
+    if unordered {
+        return None;
+    }
+    let device = host.device();
+    let token = placed_address(view);
+    let mut words = [0_u32; 10];
+    words.copy_from_slice(&view[..10]);
+    let layer = tokens::layer();
+    let showing = layer.readable(token, host.finished());
+    let texture = showing.as_ref().and_then(|showing| showing.levels.made());
+    let (Some(showing), Some(texture)) = (showing.as_ref(), texture) else {
+        levels::note_interim(true);
+        return (for_draw && standin::show(device, at, &words)).then_some(Shows { held: None });
+    };
+    let newest = layer
+        .shown(token)
+        .is_some_and(|shown| Arc::ptr_eq(&shown.levels, &showing.levels));
+    if !newest {
+        levels::note_interim(true);
+    }
+    let asked = if words[0] == 0 { resource[8] } else { words[0] };
+    let Some(format) = view_format(texture.format(), asked).map(read_format) else {
+        return unfit(texture.format(), asked, false);
+    };
+    words[0] = format;
+    let moved = tokens::moved_view(words, showing.levels.shape());
+    let shape = Shape::of(texture.texture());
+    let Some(words) = super::fit::fit(moved, shape, false) else {
+        return misshapen(moved[1], shape, false);
+    };
+    let described: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(words) };
+    unsafe { device.CreateShaderResourceView(texture.texture(), Some(&raw const described), at) };
+    Some(Shows {
+        held: Some(Held::Texture(Arc::clone(texture))),
+    })
 }
 
 /// The title address a placed view names, its words 10 and 11.

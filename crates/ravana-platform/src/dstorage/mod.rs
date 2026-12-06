@@ -502,7 +502,8 @@ unsafe fn lane(this: *mut c_void) -> u64 {
     unsafe { Shared::<QueueState>::state(this) }.lane
 }
 
-/// Enqueues a copy of the request at `request`; null does nothing.
+/// Enqueues a copy of the request at `request`, with where its bytes go as
+/// the streamed levels' tokens answer at its enqueue; null does nothing.
 ///
 /// # Safety
 ///
@@ -513,7 +514,11 @@ unsafe extern "system" fn enqueue_request(this: *mut c_void, request: *const Req
         return;
     }
     let request = unsafe { request.read_unaligned() };
-    scheduler::enqueue(unsafe { lane(this) }, Command::Read(request, log::stamp()));
+    let destination = scheduler::destination_of(&request);
+    scheduler::enqueue(
+        unsafe { lane(this) },
+        Command::Read(request, log::stamp(), destination),
+    );
 }
 
 /// Enqueues status entry `index`, which reads as pending from now on; a
