@@ -464,8 +464,10 @@ impl Run {
     /// waited for until there is room, as [`Run::make_room_to_stage`] says;
     /// the slots of grown copies the relay left due made again, rounds kept
     /// off meanwhile; then, while its lists reach title memory flights in
-    /// the air may write, what does so done on the card when all of it can
-    /// be, spec 03's steps on the card, else the line waited for until the
+    /// the air may write, or a fill or title copy of theirs reaches a
+    /// buffer taken as the card's, [`Run::reaches_card_only`], what does so
+    /// done on the card when all of it can be, spec 03's steps on the card,
+    /// else the line waited for until the
     /// flights that may write it have landed, those after them left in the
     /// air, spec 03 3.7 step 7, or, with `RAVANA_LATE_READ_WAIT`, nothing
     /// waited for here, each list waiting for its own reach just before its
@@ -494,7 +496,7 @@ impl Run {
         }) || made_room;
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
-        if !super::flights::touches(&ranges) {
+        if !super::flights::touches(&ranges) && !self.reaches_card_only() {
             return (crossed, None, false);
         }
         let late = late_read_wait();
@@ -510,6 +512,25 @@ impl Run {
         super::flights::count_read_waits(&reach);
         let waited = wait_for_flights(Why::Read, || super::flights::touches(&ranges));
         (waited || crossed, None, false)
+    }
+
+    /// Whether a fill or a title copy of its lists reads bytes only the
+    /// card has, a buffer taken as the card's or the alias pool the card
+    /// owns, or a title copy writes such bytes, which the steps on the card
+    /// then read or write in the card's copy there.
+    fn reaches_card_only(&self) -> bool {
+        let card_only =
+            |at: u64, length: u64| super::card_steps::card_only(at, at.saturating_add(length));
+        self.sides
+            .iter()
+            .flat_map(|side| side.host.steps())
+            .any(|step| match step {
+                Step::Fill { from, length, .. } => card_only(*from, *length),
+                Step::Copy { to, from, length } => {
+                    card_only(*from, *length) || card_only(*to, *length)
+                }
+                _ => false,
+            })
     }
 
     /// With its read waits left to its lists, `RAVANA_LATE_READ_WAIT`: the

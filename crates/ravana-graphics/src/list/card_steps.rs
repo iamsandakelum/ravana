@@ -18,6 +18,12 @@
 //! card too. A submission is refused, and waits as before, when a texture
 //! upload or a snapshot reaches what the flights write or what a copy on
 //! the card writes, or the plan or the copies holding the bytes say no.
+//! A fill or a title copy that reads a buffer taken as the card's or the
+//! alias pool while the pool is the card's, or a title copy that writes
+//! either, is taken on the card whatever the flights write, reading or
+//! writing the card's copy there, as title memory there holds none of what
+//! the card wrote and the card reads none of what the processor writes
+//! there.
 //! With `RAVANA_CARD_STEP_EACH`, on unless 0, and its read waits left to
 //! its lists, a submission the plan would refuse whole has its steps taken
 //! group by group of those that clash, a group that cannot go staying with
@@ -557,9 +563,21 @@ pub fn take(
     }
 }
 
+/// Whether title memory `[from, to)` holds bytes only the card has: a
+/// buffer taken as the card's holds some of it, or it lies in the alias
+/// pool while the pool is the card's; title memory there has none of the
+/// card's writes.
+pub fn card_only(from: u64, to: u64) -> bool {
+    let length = to.saturating_sub(from);
+    crate::memory::taken::meets(from, length)
+        || (crate::memory::owned::wanted() && crate::memory::owned::in_pool(from, length))
+}
+
 /// The steps of `sides`, run in `order`, as items the plan chooses from,
 /// each with which step it is, `writers` what flights write: a title copy
-/// done at its place in a list is never one they stop.
+/// done at its place in a list is never one they stop, and a step that
+/// reads or writes bytes only the card has, [`card_only`], is asked to go
+/// on the card whatever they write.
 fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, Vec<Seen>) {
     let mut items = Vec::new();
     let mut seen = Vec::new();
@@ -601,7 +619,10 @@ fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, V
                 Step::Refresh { .. } => continue,
             };
             let asked = kind != plan::Kind::CopyInList
-                && (writers.touches(read.0, read.1) || writers.touches(write.0, write.1));
+                && (writers.touches(read.0, read.1)
+                    || writers.touches(write.0, write.1)
+                    || card_only(read.0, read.1)
+                    || card_only(write.0, write.1));
             items.push(Item {
                 kind,
                 read,
