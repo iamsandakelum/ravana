@@ -378,7 +378,7 @@ fn lock_take(lock: &Lock) -> Option<Arc<Taken>> {
 }
 
 /// The game opened `lock`: on a take, a read lock is counted and takes it
-/// out of the class, as [`untake`] does, and any other is noted open.
+/// out of the class, as `untake` does, and any other is noted open.
 /// Whether the lock was on a take, so nothing else is made of it.
 pub fn locked(lock: &Lock) -> bool {
     let Some(take) = lock_take(lock) else {

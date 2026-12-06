@@ -423,7 +423,7 @@ pub fn record_on(list: &ID3D12GraphicsCommandList7, globals: &[Scope], textures:
     }
 }
 
-/// What [`COUNTS`] counts, in order.
+/// What `COUNTS` counts, in order.
 #[derive(Debug, Clone, Copy)]
 pub enum Counted {
     /// Texture barriers recorded on laid copies.
