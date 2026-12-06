@@ -4,7 +4,7 @@
 use super::indirect::words;
 use super::pixels::{half_float, png, rgb, scaled, small_float, texel};
 use super::views::{covers, told};
-use super::{Frame, file_name, uniform};
+use super::{Frame, MOST_BURST, NOT_BEGUN, burst_of, file_name, in_burst, uniform};
 use crate::descriptor::view::{TitleView, with_address};
 
 /// Frame 1, `width` by `height` in `format`, holding `pixels`, not the
@@ -222,4 +222,22 @@ fn watched_programs_are_named_by_short_hashes() {
         vec!["f0c91b4d2578f5bf".to_owned(), "e070816c3b889df0".to_owned()]
     );
     assert_eq!(super::at::parse(""), Vec::<String>::new());
+}
+
+/// A burst reads as seconds and frames, the frames held to the most a
+/// burst keeps, and nothing else reads; it holds the frames from its first
+/// on, as many as asked, and none before it has begun.
+#[test]
+fn bursts_read_and_hold_their_frames() {
+    assert_eq!(burst_of("100,30"), Some((100.0, 30)));
+    assert_eq!(burst_of(" 98.5 , 4 "), Some((98.5, 4)));
+    assert_eq!(burst_of("10,1000"), Some((10.0, MOST_BURST)));
+    assert_eq!(burst_of("10,0"), None);
+    assert_eq!(burst_of("-1,5"), None);
+    assert_eq!(burst_of("30"), None);
+    assert!(in_burst(500, 500, 30));
+    assert!(in_burst(529, 500, 30));
+    assert!(!in_burst(530, 500, 30));
+    assert!(!in_burst(499, 500, 30));
+    assert!(!in_burst(500, NOT_BEGUN, 30));
 }

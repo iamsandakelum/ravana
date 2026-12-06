@@ -11,12 +11,17 @@
 //! paused timeline, stays nothing. A session paces 4,000 frames at most,
 //! then the pacing stops, said. Each second it paces, a line tells the
 //! frames paced, the largest step asked and the card with its frame; a
-//! card that stops is told with the frame it reached of its frames.
+//! card that stops is told with the frame it reached of its frames. With
+//! `RAVANA_HOLD=seconds,length` the picker gives every timeline a step of
+//! nothing for that length from that many seconds after the game opens its
+//! input, so a cutscene stands still while its frames are drawn, for
+//! measuring how the picture changes when nothing moves; its start and end
+//! are said.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::{Flag, Rule, Text};
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::{
     CARD_PLAYING as PLAYING, CARD_STATE as PLAYER_STATE, MovieCards, NOT_CARDS, PLAYER_FRAME,
@@ -25,6 +30,52 @@ use ravana_title::hooks::{
 
 /// `RAVANA_TITLE_PACE`, on unless 0: timelines wait for the movie cards.
 static TITLE_PACE: Flag = Flag::new("RAVANA_TITLE_PACE", Rule::OnUnlessZero);
+
+/// `RAVANA_HOLD`: from when, in seconds after the game opens its input,
+/// and for how long every timeline stands still.
+static HOLD: Text = Text::new("RAVANA_HOLD");
+
+/// Whether the timelines stood still at the last step.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+/// The start and the length, in seconds, `text` asks a hold for, as
+/// `seconds,length`; none for anything else or for no length.
+fn hold_of(text: &str) -> Option<(f64, f64)> {
+    let (from, length) = text.split_once(',')?;
+    let from = from.trim().parse::<f64>().ok()?;
+    let length = length.trim().parse::<f64>().ok()?;
+    (from.is_finite() && from >= 0.0 && length.is_finite() && length > 0.0)
+        .then_some((from, length))
+}
+
+/// The hold `RAVANA_HOLD` asks for.
+fn hold_asked() -> Option<(f64, f64)> {
+    static ASKED: std::sync::OnceLock<Option<(f64, f64)>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| HOLD.get().and_then(hold_of))
+}
+
+/// Whether `since`, in seconds after the game opened its input, lies in
+/// the hold of `from` and `length`.
+fn within(since: f64, (from, length): (f64, f64)) -> bool {
+    since >= from && since < from + length
+}
+
+/// Whether every timeline stands still now, its start and end said.
+fn held() -> bool {
+    let Some(hold) = hold_asked() else {
+        return false;
+    };
+    let now =
+        ravana_input::press::since_opened().is_some_and(|since| within(since.as_secs_f64(), hold));
+    if HOLDING.swap(now, Ordering::Relaxed) != now {
+        if now {
+            tracing::info!(target: "host", from = hold.0, seconds = hold.1, "every timeline stands still (RAVANA_HOLD)");
+        } else {
+            tracing::info!(target: "host", "the timelines move again (RAVANA_HOLD)");
+        }
+    }
+    now
+}
 
 /// The step a paced timeline moves, a thirtieth of a second.
 const STEP: f32 = 1.0 / 30.0;
@@ -210,12 +261,16 @@ fn count(frame: u64, asked: f32) {
     }
 }
 
-/// In place of the timelines' clock picker: its step, held to a thirtieth
-/// of a second while a card plays.
+/// In place of the timelines' clock picker: its step, nothing while
+/// `RAVANA_HOLD` holds every timeline still, else held to a thirtieth of a
+/// second while a card plays.
 extern "system" fn clock_step(kind: u64, custom: f32, r8: u64, r9: u64) -> f32 {
     let at = ORIGINALS[CLOCK].load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, Clock>(at) };
     let asked = original(kind, custom, r8, r9);
+    if held() {
+        return 0.0;
+    }
     let frame = frame_count().unwrap_or(0);
     let on = armed(
         frame,
@@ -327,7 +382,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{NEVER, STEP, armed, is_card, paced_step};
+    use super::{NEVER, STEP, armed, hold_of, is_card, paced_step, within};
 
     /// A movie is a card while its player stands asked for through
     /// playing, unless it is a screen in the world or a texture kept in
@@ -362,5 +417,21 @@ mod tests {
         assert!((paced_step(0.02, true) - 0.02).abs() < f32::EPSILON);
         assert!(paced_step(0.0, true).abs() < f32::EPSILON);
         assert!((paced_step(0.1, false) - 0.1).abs() < f32::EPSILON);
+    }
+
+    /// A hold reads as a start and a length in seconds, and holds from its
+    /// start up to, not at, its end; nothing else reads.
+    #[test]
+    fn holds_read_and_hold_their_seconds() {
+        let hold = hold_of("98,6").unwrap();
+        assert_eq!(hold, (98.0, 6.0));
+        assert_eq!(hold_of(" 98.5 , 2 "), Some((98.5, 2.0)));
+        assert_eq!(hold_of("98"), None);
+        assert_eq!(hold_of("98,0"), None);
+        assert_eq!(hold_of("-1,3"), None);
+        assert!(!within(97.9, hold));
+        assert!(within(98.0, hold));
+        assert!(within(103.9, hold));
+        assert!(!within(104.0, hold));
     }
 }

@@ -5,11 +5,14 @@
 //! written as PNG files to the logs folder. With `RAVANA_CAPTURE_EVERY=n`
 //! every n-th frame is kept as well, and with `RAVANA_CAPTURE_WORLD=n` the
 //! frame after every n-th frame of the world, one of at least 1000 draws,
-//! up to 24 of them. A frame shown alone has the swap chain's buffer it was
-//! drawn into kept too, as the screen showed it, the logo included; a
-//! frame of two planes is kept as the screen showed it. The first frame
-//! kept that is not all one colour is said. The copies are read and saved
-//! on a thread of their own.
+//! up to 24 of them. With `RAVANA_CAPTURE_BURST=seconds,frames` that many
+//! frames in a row are kept from the first presented at or after that many
+//! seconds on the clock the runtime gives, the time since the game opened
+//! its input, so a scene's flashing can be measured frame to frame. A frame
+//! shown alone has the swap chain's buffer it was drawn into kept too, as
+//! the screen showed it, the logo included; a frame of two planes is kept
+//! as the screen showed it. The first frame kept that is not all one
+//! colour is said. The copies are read and saved on a thread of their own.
 
 pub mod at;
 pub mod indirect;
@@ -21,6 +24,7 @@ pub mod views;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use ravana_core::switches::{Number, Text};
 use windows::Win32::Foundation::E_FAIL;
@@ -63,6 +67,57 @@ static FOUND: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Whether a frame kept has shown more than one colour yet.
 static SHOWN_SOMETHING: AtomicBool = AtomicBool::new(false);
 
+/// The seconds and the count of a burst of frames kept in a row.
+static BURST: Text = Text::new("RAVANA_CAPTURE_BURST");
+
+/// The most frames a burst keeps.
+const MOST_BURST: u64 = 120;
+
+/// No frame: the burst has not begun.
+const NOT_BEGUN: u64 = u64::MAX;
+
+/// The first frame of the burst, once its time came; [`NOT_BEGUN`] before.
+static BURST_FROM: AtomicU64 = AtomicU64::new(NOT_BEGUN);
+
+/// The clock bursts are timed by, which the runtime gives: the time since
+/// the game opened its input.
+static CLOCK: OnceLock<fn() -> Option<Duration>> = OnceLock::new();
+
+/// Gives the clock bursts are timed by, `clock`, the time since the game
+/// opened its input; the first given stays.
+pub fn time_bursts_by(clock: fn() -> Option<Duration>) {
+    let _ = CLOCK.set(clock);
+}
+
+/// The seconds and the frames `text` asks a burst for, as
+/// `seconds,frames`, the frames held to [`MOST_BURST`]; none for anything
+/// else or for no frames.
+fn burst_of(text: &str) -> Option<(f64, u64)> {
+    let (seconds, frames) = text.split_once(',')?;
+    let seconds = seconds
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)?;
+    let frames = frames
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&frames| frames > 0)?;
+    Some((seconds, frames.min(MOST_BURST)))
+}
+
+/// The burst `RAVANA_CAPTURE_BURST` asks for.
+fn burst_asked() -> Option<(f64, u64)> {
+    static ASKED: OnceLock<Option<(f64, u64)>> = OnceLock::new();
+    *ASKED.get_or_init(|| BURST.get().and_then(burst_of))
+}
+
+/// Whether frame `number` lies in a burst of `frames` from `from`.
+const fn in_burst(number: u64, from: u64, frames: u64) -> bool {
+    from != NOT_BEGUN && number >= from && number - from < frames
+}
+
 /// The frame numbers `RAVANA_CAPTURE` names.
 fn named() -> &'static [u64] {
     static NAMED: OnceLock<Vec<u64>> = OnceLock::new();
@@ -86,12 +141,37 @@ fn count(switch: &Number) -> u64 {
 /// Whether the title's frame `number` is one to keep.
 pub fn wanted(number: u64) -> bool {
     let every = count(&EVERY);
+    let burst = burst_asked()
+        .is_some_and(|(_, frames)| in_burst(number, BURST_FROM.load(Ordering::Relaxed), frames));
     named().contains(&number)
         || (every > 0 && number.is_multiple_of(every))
+        || burst
         || FOUND
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&number)
+}
+
+/// Begins the burst `RAVANA_CAPTURE_BURST` asks for at the frame after
+/// `number` once its time has come on the clock given, said once.
+fn begin_burst(number: u64) {
+    let Some((seconds, frames)) = burst_asked() else {
+        return;
+    };
+    if BURST_FROM.load(Ordering::Relaxed) != NOT_BEGUN {
+        return;
+    }
+    let due = CLOCK
+        .get()
+        .and_then(|clock| clock())
+        .is_some_and(|since| since.as_secs_f64() >= seconds);
+    if due
+        && BURST_FROM
+            .compare_exchange(NOT_BEGUN, number + 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(target: "host", first = number + 1, frames, seconds, "frames are kept in a row from here (RAVANA_CAPTURE_BURST)");
+    }
 }
 
 /// Notes that the title presented frame `number` after `draws` draws:
@@ -99,8 +179,10 @@ pub fn wanted(number: u64) -> bool {
 /// first frame of at least `WORLD_DRAWS` draws are kept; with
 /// `RAVANA_CAPTURE_WORLD=n`, the frame after every n-th frame of at least
 /// `WORLD_DRAWS` draws is kept, up to `MOST_WORLD` of them, whatever number
-/// the world starts at.
+/// the world starts at; with `RAVANA_CAPTURE_BURST`, the burst begins at
+/// the next frame once its time has come.
 pub fn presented(number: u64, draws: u64) {
+    begin_burst(number);
     if draws >= WORLD_DRAWS && !WORLD_BEGUN.swap(true, Ordering::Relaxed) {
         let after: Vec<u64> = WORLD_AFTER.get().map_or_else(Vec::new, |list| {
             list.split(',')
