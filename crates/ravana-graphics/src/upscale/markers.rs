@@ -143,9 +143,9 @@ fn set(marker: u32, frame: u64) {
     let index = u32::try_from(frame & u64::from(u32::MAX)).unwrap_or(0);
     let mut token: *mut abi::Token = std::ptr::null_mut();
     let given = unsafe { (library.new_token)(&raw mut token, &raw const index) };
-    let taken =
+    let accepted =
         given == 0 && !token.is_null() && unsafe { (generation.marker)(marker, token) } == 0;
-    if !taken {
+    if !accepted {
         COUNTS[REFUSED].fetch_add(1, Ordering::Relaxed);
     }
 }

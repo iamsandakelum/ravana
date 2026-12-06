@@ -236,7 +236,7 @@ impl Seen {
 
     /// Its view to the world with `origin` taken from it: its axes as rows
     /// and its place, less `origin`, below them.
-    fn to_world(&self, origin: [f64; 3]) -> Wide {
+    fn view_to_world(&self, origin: [f64; 3]) -> Wide {
         let [right, up, forward] = self.axes;
         let place = less(self.place, origin);
         [
@@ -248,9 +248,9 @@ impl Seen {
     }
 
     /// The world with `origin` taken from it to its view, the inverse of
-    /// [`Seen::to_world`]: its axes as columns, their length one and at
+    /// [`Seen::view_to_world`]: its axes as columns, their length one and at
     /// right angles, and its place taken back through them.
-    fn from_world(&self, origin: [f64; 3]) -> Wide {
+    fn world_to_view(&self, origin: [f64; 3]) -> Wide {
         let [right, up, forward] = self.axes;
         let place = less(self.place, origin);
         [
@@ -269,9 +269,9 @@ impl Seen {
     /// What takes a point of this camera's clip space to `other`'s, the
     /// world taken around `origin`.
     fn clip_to_clip(&self, other: &Self, origin: [f64; 3]) -> Wide {
-        let into_world = times(&self.from_clip, &self.to_world(origin));
+        let into_world = times(&self.from_clip, &self.view_to_world(origin));
         times(
-            &times(&into_world, &other.from_world(origin)),
+            &times(&into_world, &other.world_to_view(origin)),
             &other.to_clip,
         )
     }
