@@ -382,14 +382,40 @@ pub const fn idle_ms(available: u64, quick: bool) -> u64 {
 /// has run that long, a window asked for at its first millisecond among
 /// them.
 pub fn sweep_windows(now: u64, frame: u64, idle: u64) -> (u64, u64) {
+    sweep_where(now, frame, idle, |_| true)
+}
+
+/// Lets go of the windows in the card's mapped memory idle `idle`
+/// milliseconds and four frames at time `now` and frame `frame` that the
+/// table alone holds, as the sweep does while the card is over its line,
+/// so the textures that need the card have it back; they are made again
+/// in the PC's memory at their next use. The windows let go and their
+/// bytes.
+pub fn sweep_mapped(now: u64, frame: u64, idle: u64) -> (u64, u64) {
+    let mapped = super::mapped::keys();
+    if mapped.is_empty() {
+        return (0, 0);
+    }
+    sweep_where(now, frame, idle, |key| mapped.contains(key))
+}
+
+/// [`sweep_windows`] for the windows whose (start, length) `wanted` takes.
+fn sweep_where(
+    now: u64,
+    frame: u64,
+    idle: u64,
+    wanted: impl Fn(&(u64, u64)) -> bool,
+) -> (u64, u64) {
     let Some(before) = now.checked_sub(idle) else {
         return (0, 0);
     };
     let gone: Vec<Arc<Copy>> = {
         let mut windows = WINDOWS.write().unwrap_or_else(PoisonError::into_inner);
         let mut gone = Vec::new();
-        windows.retain(|_, copy| {
-            let idle = Arc::strong_count(copy) == 1 && copy.idle(before, frame, IDLE_FRAMES);
+        windows.retain(|key, copy| {
+            let idle = wanted(key)
+                && Arc::strong_count(copy) == 1
+                && copy.idle(before, frame, IDLE_FRAMES);
             if idle {
                 gone.push(Arc::clone(copy));
             }
