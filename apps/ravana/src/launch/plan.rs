@@ -591,7 +591,7 @@ mod tests {
         let steps = start(&chosen, false).steps;
         assert_eq!(
             steps[2].text,
-            "DLSS rebuilds 1484x835 to 2560x1440 with model M"
+            "DLSS rebuilds 1472x832 to 2560x1440 with model M"
         );
         assert_eq!(steps[3].text, "NIS sharpens DLSS's picture at 0.5");
         assert_eq!(steps[4].text, "in a window on the 2560x1600 display");
@@ -647,7 +647,7 @@ mod tests {
         chosen.kept = vec![Extra::Dlss];
         assert_eq!(
             start(&chosen, false).steps[2].text,
-            "DLSS rebuilds 1484x835 to 2560x1440 with model M"
+            "DLSS rebuilds 1472x832 to 2560x1440 with model M"
         );
         chosen.pc.card = Some(String::from("NVIDIA GeForce GTX 1660 SUPER"));
         assert_eq!(

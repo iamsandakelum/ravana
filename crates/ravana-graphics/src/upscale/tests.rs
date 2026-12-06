@@ -331,10 +331,50 @@ fn dlss_runs_where_it_can() {
         0
     );
     assert_eq!(sizes.best, [1485, 835]);
+    takes_every_render_size(dlss);
     for frame in 1..=3 {
         run_on_stand_ins(&device, dlss, frame);
     }
     super::library::shut_down();
+}
+
+/// Every DLSS mode's scene, on the grid as the game is made to draw it at
+/// 2560x1440, 1920x1080 and 3840x2160, lies within what DLSS takes for the
+/// mode Ravana gives it, for the model DLSS picks and for M: no larger than
+/// that mode's own size, which Streamline makes the feature at, and no
+/// smaller than the least it takes.
+fn takes_every_render_size(dlss: super::library::Dlss) {
+    use ravana_core::graphics::Upscaling;
+    for output in [[2560, 1440], [1920, 1080], [3840, 2160]] {
+        for model in [0, 13] {
+            let answer = |mode: u32| {
+                let options = DlssOptions::at(mode, output, model);
+                let mut sizes = DlssSizes::empty();
+                let code = unsafe { (dlss.sizes)(&raw const options, &raw mut sizes) };
+                (code == 0 && sizes.best[0] > 0).then_some(sizes)
+            };
+            let modes = Upscaling::ALL
+                .into_iter()
+                .filter(|setting| matches!(setting, Upscaling::Dlss(_)));
+            for setting in modes {
+                let (width, height) = setting
+                    .render_size_on((output[0], output[1]), true)
+                    .unwrap();
+                let render = [width, height];
+                let chosen = plan::mode_for(render, output, &|tried| {
+                    answer(tried).map(|sizes| sizes.best)
+                })
+                .unwrap_or_else(|| panic!("{setting} at {output:?}: no mode holds {render:?}"));
+                let sizes = answer(chosen).unwrap();
+                assert!(
+                    render[0] >= sizes.least[0] && render[1] >= sizes.least[1],
+                    "{setting} at {output:?} draws {render:?}, under the least {:?} of {}",
+                    sizes.least,
+                    plan::mode_name(chosen)
+                );
+            }
+        }
+    }
 }
 
 /// A texture of the test's own: `size`, DXGI `format`, `flags`, made in

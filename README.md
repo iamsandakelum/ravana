@@ -341,15 +341,15 @@ nothing was:
 │   ray tracing         off · no rays                │ ● auto                                 │
 │   frame rate          30 a second · as the console │   the game's own                       │
 │   display             fullscreen                   │   DLAA                       2560x1440 │
-│   output              auto · 2560x1440             │   DLSS Quality               1706x960  │
-│   textures            auto · on demand             │   DLSS Balanced              1484x835  │
+│   output              auto · 2560x1440             │   DLSS Quality               1696x960  │
+│   textures            auto · on demand             │   DLSS Balanced              1472x832  │
 │   card memory         auto · 8 GB on this card     │   DLSS Performance           1280x720  │
 │   dark areas          0.8 · Ravana's default       │   DLSS Ultra Performance     853x480   │
 │   console             Xbox Series X                │   AMD FSR Native AA          2560x1440 │
-│   pipelines           built before play            │   AMD FSR Quality            1706x960  │
-├────────────────────────────────────────────────────┤   AMD FSR Balanced           1505x847  │
+│   pipelines           built before play            │   AMD FSR Quality            1696x960  │
+├────────────────────────────────────────────────────┤   AMD FSR Balanced           1504x832  │
 │   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Performance        1280x720  │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │   AMD FSR Ultra Performance  853x480   │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │   AMD FSR Ultra Performance  848x480   │
 │   get D3D12           ready · Agility SDK 1.614.1  │ Enter starts the game                  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
@@ -755,6 +755,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_DLSS_FG_CAMERA` | `0` | on | While DLSS Frame Generation runs on the supported build, it is given the game's own camera, read from the game's view record as each upscale call is recorded: the camera's projection, place and axes, and the motion of its clip space since the camera of the frame before, worked out in double precision. A camera is taken only when its axes are of length one and at right angles and its planes and field of view are the upscale call's; frame generation's line counts the frames given it and those whose camera was not read or not taken, which keep the stand-in camera, and a frame with no camera before it starts generation's history again. `0` keeps the stand-in camera at the origin, whose motion lies in the motion vectors |
 | `RAVANA_DLSS_FG_MARKERS` | `0` | on | While DLSS Frame Generation runs, its latency markers stand where the game's frame loop does what they name: the game's present call ends its frame's render submission, the call's return starts the next frame's simulation, and the game's next frame start or submission ends that simulation and starts its render submission; Ravana's present sets its present start and end and anything of its frame still missing, each marker with a token of its own. Frame generation's line counts the frames the game's side marked and those the present did. `0` sets every marker at Ravana's present, as before |
 | `RAVANA_DLSS_REACTIVE` | `0` | on | `0` leaves the game's reactive mask out of what DLSS reads |
+| `RAVANA_RENDER_GRID` | `0` | on | DLSS and FSR take the scene at a size on 16-pixel lines: the game's size for the mode, down to the last line at or below it, so the game's targets of a half, a quarter and a sixteenth of the scene come out whole and of one size. DLSS Balanced at 2560x1440 draws 1472x832 rather than 1484x835, whose odd rows gave its half-size targets two heights. DLSS Quality and Balanced and every FSR mode below native go on the lines; DLSS Performance and Ultra Performance keep the one size DLSS takes for each, and DLAA and native the output's. The launch screen shows the sizes drawn. `0` keeps the game's own size |
 | `RAVANA_FRAME_GENERATION` | `off`, `dlss-2x`, `dlss-3x`, `dlss-4x`, `dlss-5x`, `dlss-6x`, `dlss-dynamic`, `fsr-2x` | `[graphics] frame_generation`, else `off` | Frames made between the game's own, and how many are shown for each it draws. The launcher sets it from the file, held to what the card's series makes (two on RTX 40, none on older cards), and the runtime takes it once frame generation runs. DLSS's is given copies of the depth and motion vectors the upscaling read, the picture without the game's interface where Ravana has it, and the interface itself, which it lays back over the frames it makes, so text and the map stay sharp |
 | `RAVANA_GENERATION_BLUR` | `1` | off | While DLSS Frame Generation runs, gives the game its motion blur strength divided by the frames shown for each one drawn, as NVIDIA asks, so frames made between the game's own carry less blur. Off by default: the game keeps its settings where it saves them, so saving its settings while generation runs could keep the divided strength as yours |
 | `RAVANA_LOGO` | `0` | on | `0` leaves Ravana's logo off the start screen |

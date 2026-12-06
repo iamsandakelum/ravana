@@ -13,9 +13,15 @@
 //!   scaled branch loads it from there;
 //! - the temporal pass's scene scale becomes the mode's too.
 //!
+//! The upscaler's sizing function itself, [`SIZING_FUNCTION`], is where
+//! Ravana's code follows the game's to put the scene's size on 16-pixel
+//! lines.
+//!
 //! The stock bytes of each place are kept as their BLAKE3 hash, so none of
 //! the game's bytes are in Ravana, and every place is checked before
 //! anything is written.
+
+use crate::hooks::{Function, PUSH_R14_RSI_RDI_RBX};
 
 /// What a place must hold before anything is written.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +74,16 @@ const SCENE_SCALE: u32 = 0x028F_1E7E;
 /// The FidelityFX quality mode whose scale the scaled branch loads as it
 /// is: Quality's two thirds.
 const QUALITY: u32 = 1;
+
+/// The upscaler's sizing function, `(upscaler, width, height, output
+/// width, output height) -> height`: it writes the size the scene is drawn
+/// at, each side of the output times the scale truncated, and returns the
+/// height. Its four pushes lie before the sizing's changed bytes.
+pub const SIZING_FUNCTION: Function = Function {
+    offset: 0x028E_F680,
+    start: PUSH_R14_RSI_RDI_RBX,
+    moved: &[],
+};
 
 /// The checks and writes that make the known build draw its scene at
 /// `scale` of the output through its upscaler, noting FidelityFX quality
@@ -149,7 +165,17 @@ pub fn holds(bytes: &[u8], stock: &Stock) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Stock, changes, holds};
+    use super::{SIZING, SIZING_FUNCTION, Stock, changes, holds};
+
+    /// The sizing function's start, which a jump covers, ends before the
+    /// first byte the path change writes in it.
+    #[test]
+    fn the_sizing_function_starts_before_its_changes() {
+        let start_end = SIZING_FUNCTION.offset + SIZING_FUNCTION.start.len();
+        assert!(start_end <= usize::try_from(SIZING).unwrap());
+        assert_eq!(SIZING_FUNCTION.start.len(), 5);
+        assert_eq!(SIZING_FUNCTION.moved, &[] as &[usize]);
+    }
 
     /// Balanced writes its quality mode, its scale in place of the native
     /// branch's 1.0 with the scaled branch reaching it, and the scene

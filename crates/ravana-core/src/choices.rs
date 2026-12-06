@@ -1563,18 +1563,18 @@ mod tests {
         assert_eq!(
             read_out(&listed)[..7],
             [
-                "auto | DLSS Balanced · 1484x835 · 34% of the pixels",
+                "auto | DLSS Balanced · 1472x832 · 33% of the pixels",
                 "the game's own | as the console",
                 "DLAA | 2560x1440 · every pixel",
-                "DLSS Quality | 1706x960 · 44% of the pixels",
-                "*DLSS Balanced | 1484x835 · 34% of the pixels",
+                "DLSS Quality | 1696x960 · 44% of the pixels",
+                "*DLSS Balanced | 1472x832 · 33% of the pixels",
                 "DLSS Performance | 1280x720 · 25% of the pixels",
                 "DLSS Ultra Performance | 853x480 · 11% of the pixels",
             ]
         );
         assert_eq!(listed.len(), 12);
         assert!(listed.iter().all(|choice| choice.honoured));
-        assert_eq!(listed[4].shown.brief, "1484x835");
+        assert_eq!(listed[4].shown.brief, "1472x832");
         let missing = choices(Setting::Upscaling, &config, laptop());
         assert_eq!(
             missing[3].shown.note_text(),
@@ -1591,10 +1591,10 @@ mod tests {
             read_out(&listed)[7..],
             [
                 "AMD FSR Native AA | 2560x1440 · every pixel",
-                "*AMD FSR Quality | 1706x960 · 44% of the pixels",
-                "AMD FSR Balanced | 1505x847 · 35% of the pixels",
+                "*AMD FSR Quality | 1696x960 · 44% of the pixels",
+                "AMD FSR Balanced | 1504x832 · 34% of the pixels",
                 "AMD FSR Performance | 1280x720 · 25% of the pixels",
-                "AMD FSR Ultra Performance | 853x480 · 11% of the pixels",
+                "AMD FSR Ultra Performance | 848x480 · 11% of the pixels",
             ]
         );
         assert!(listed.iter().all(|choice| choice.honoured));
@@ -1632,7 +1632,7 @@ mod tests {
             read(&config, fetched),
             (
                 String::from("auto"),
-                String::from("DLSS Balanced · 1484x835 · 34% of the pixels"),
+                String::from("DLSS Balanced · 1472x832 · 33% of the pixels"),
                 String::from("DLSS Balanced")
             )
         );
@@ -1867,7 +1867,7 @@ mod tests {
         let fetched = Context { dlss: true, ..at };
         assert_eq!(
             shown(Setting::Upscaling, &config, fetched).note_text(),
-            "1706x960 · 44% of the pixels"
+            "1696x960 · 44% of the pixels"
         );
         let mut fsr = config.clone();
         fsr.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
