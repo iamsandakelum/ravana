@@ -91,11 +91,6 @@ pub fn use_window(window: usize) {
     super::caption::name(window);
 }
 
-/// The title's window as an address, 0 before the runtime gives it.
-pub(crate) fn window() -> usize {
-    WINDOW.load(Ordering::Acquire)
-}
-
 /// Whether frames may go out between refreshes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tearing {

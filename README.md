@@ -1048,23 +1048,27 @@ together: the counter in the top left corner and the full panel under it.
 
 | Key | What it does |
 |---|---|
-| <kbd>F1</kbd> | Shows or hides the counter: the frame rate the game draws, with the rate frame generation shows in brackets only while it is on and making frames |
+| <kbd>F1</kbd> | Shows or hides the counter: the frame rate the game draws, to a tenth, and under it the rate frame generation shows, only while it is on and making frames |
 | <kbd>F2</kbd> | Shows or hides the full panel |
 | <kbd>F3</kbd> | Extended figures for finding what holds a frame up (coming) |
 | <kbd>F4</kbd> | The settings menu (coming) |
 
-The full panel shows the frame rate and frame time, a graph of the last
-frames with the long ones in amber, the 1% and 0.1% lows and the longest frame
-of the last minute; the output, the upscaling, frame generation and ray
-tracing that run; how busy the card is, what a frame copies, its draws and any
-left out; the game's memory, the PC's free memory and commit, and the
-processors; the card's memory against its budget, with a bar and a row for
-each part Ravana keeps there; history strips of the frame rate, the
-processors and both memories; and the pipelines ready and the PC itself.
-Colour only marks a figure that means something: amber near a limit, red past
-it. The panels are drawn on a thread of their own at the lowest priority and
-copied over the picture from the card, so showing one costs the game no
-frames.
+The full panel is a tall narrow box in the top left corner. It shows the
+frame rate, the frame time and the longest frame of the last second; the
+console and the game's build; the output, the DLSS mode with the size it draws
+from, frame generation and ray tracing; the milliseconds a frame the card's
+3D engine works and the share of the time that is, how long the game waits
+for the card, the draws and any left out; the game's memory, the card's memory
+against its budget and the shared memory; the processors, the PC's free
+memory, the memory and page file left, and whether the pipelines are ready;
+the PC itself; history strips of the frame rate, the processors and both
+memories; and two bars, of where a frame's time goes and of what fills the
+card's memory. Colour only marks a figure that means something: the frame
+rate in cyan, nothing dropped in green, amber near a limit, red past it. The
+card's busy time counts its 3D engine alone, as Ravana keeps the card's clocks
+up with work on a compute engine of its own. The panels are drawn on a thread
+of their own at the lowest priority and copied over the picture from the
+card, so showing one costs the game no frames.
 
 #### Changing keys
 

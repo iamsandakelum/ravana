@@ -1,9 +1,10 @@
 //! Ravana's panels over the game's picture, each shown and hidden with a
 //! key of Ravana's own: F1 the small counter of the frame rate the game
-//! draws, with the rate frame generation shows in brackets only while it
-//! makes frames; F2 the full panel of frame times, the card's work and
-//! memory. Both may show at once, the counter in the corner and the panel
-//! under it. `RAVANA_OVERLAY=0` turns the panels off.
+//! draws, with the rate frame generation shows under it only while it
+//! makes frames; F2 the full panel of the frames, the card's work and
+//! memory, the PC and their history. Both may show at once, the counter in
+//! the corner and the panel under it. `RAVANA_OVERLAY=0` turns the panels
+//! off.
 //!
 //! The panels must never cost the game a frame. These rules keep it so,
 //! and every change here keeps to them:
@@ -15,12 +16,14 @@
 //!    atomic step to claim a slot and one to fill it; every other figure is
 //!    read from counters kept already, or published by work that runs
 //!    already (the meter's once-a-second line, the sweep of the card's
-//!    room), with a store or two.
+//!    room, the build queue's count as it changes under its lock, DLSS's
+//!    sizes when they change), with a store or two.
 //! 2. The figures are gathered and the panels drawn on one thread of the
 //!    overlay's own, at the lowest priority, run for efficiency on the
 //!    efficiency cores, and awake only while a panel shows. Four times a
 //!    second it reads the presents' moments; once a second the process's
-//!    memory, the card's budget and how busy its engines were; it redraws
+//!    memory, the card's budget and how busy its 3D engine was, and once
+//!    the machine's description; it redraws
 //!    the counter four times a second and the full panel twice, into
 //!    buffers kept from one drawing to the next, and hands the newest over
 //!    with one atomic swap, through the handoff module. It shares no lock

@@ -1,17 +1,17 @@
 //! Letters drawn by Windows for Ravana's own panels: a monospace system
-//! face, Cascadia Mono where Windows has it and Consolas otherwise, drawn
-//! by GDI with grey smoothing at a cell height in pixels, one cell of
-//! coverage for each printable ASCII character and a few marks every
-//! Windows face has. Nothing is shipped: the letters are the system's own,
-//! drawn once when a panel needs them.
+//! face, Cascadia Mono where Windows has it and Consolas otherwise, in its
+//! regular weight or a heavier cut, drawn by GDI with grey smoothing at a
+//! cell height in pixels, one cell of coverage for each printable ASCII
+//! character and a few marks every Windows face has. Nothing is shipped:
+//! the letters are the system's own, drawn once when a panel needs them.
 
 use windows::Win32::Foundation::{COLORREF, SIZE};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, FF_MODERN, FIXED_PITCH, FW_NORMAL, GdiFlush, GetTextExtentPoint32W, GetTextFaceW,
-    GetTextMetricsW, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_TT_PRECIS, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, TEXTMETRICW, TextOutW,
+    DeleteObject, FF_MODERN, FIXED_PITCH, FW_BOLD, FW_NORMAL, GdiFlush, GetTextExtentPoint32W,
+    GetTextFaceW, GetTextMetricsW, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_TT_PRECIS,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TextOutW,
 };
 use windows::core::PCWSTR;
 
@@ -31,8 +31,29 @@ pub const MARKS: [char; 7] = ['·', '×', '»', '√', '●', '•', '♥'];
 /// The characters drawn.
 pub const COUNT: usize = ASCII + MARKS.len();
 
-/// The faces tried, in order.
-const FACES: [&str; 2] = ["Cascadia Mono", "Consolas"];
+/// How heavy letters are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weight {
+    /// The face's regular weight.
+    Regular,
+    /// A heavier cut: the semibold Cascadia Mono, or the bold Consolas.
+    Heavy,
+}
+
+impl Weight {
+    /// The faces tried for the weight, in order, each with the weight GDI
+    /// is asked to draw it at: Cascadia Mono's semibold is a face of its
+    /// own, so it is asked for at the regular weight and never thickened.
+    fn faces(self) -> [(&'static str, u32); 2] {
+        match self {
+            Self::Regular => [("Cascadia Mono", FW_NORMAL.0), ("Consolas", FW_NORMAL.0)],
+            Self::Heavy => [
+                ("Cascadia Mono SemiBold", FW_NORMAL.0),
+                ("Consolas", FW_BOLD.0),
+            ],
+        }
+    }
+}
 
 /// Cells across the sheet the letters are drawn on.
 const ACROSS: u32 = 16;
@@ -120,10 +141,10 @@ impl Sheet {
         }
     }
 
-    /// Chooses the face `name` at a cell `height` pixels high, letting the
-    /// last go: the face Windows chose, and whether it is the one asked;
-    /// none when GDI makes no font.
-    fn face(&mut self, name: &str, height: u32) -> Option<(String, bool)> {
+    /// Chooses the face `name` at a cell `height` pixels high and `weight`,
+    /// letting the last go: the face Windows chose, and whether it is the
+    /// one asked; none when GDI makes no font.
+    fn face(&mut self, name: &str, height: u32, weight: u32) -> Option<(String, bool)> {
         let wide = to_wide(name);
         let font = unsafe {
             CreateFontW(
@@ -131,7 +152,7 @@ impl Sheet {
                 0,
                 0,
                 0,
-                i32::try_from(FW_NORMAL.0).unwrap_or(400),
+                i32::try_from(weight).unwrap_or(400),
                 0,
                 0,
                 0,
@@ -264,15 +285,15 @@ impl Drop for Sheet {
     }
 }
 
-/// The letters of the first of the faces Windows has, at a cell `height`
-/// pixels high, kept between 6 and 160; the face Windows puts in place of
-/// the last when it has neither. None when GDI draws nothing.
-pub fn monospace(height: u32) -> Option<Letters> {
+/// The letters of the first of the faces of `weight` Windows has, at a
+/// cell `height` pixels high, kept between 6 and 160; the face Windows puts
+/// in place of the last when it has neither. None when GDI draws nothing.
+pub fn monospace(height: u32, weight: Weight) -> Option<Letters> {
     let height = height.clamp(HEIGHTS.0, HEIGHTS.1);
     let mut sheet = Sheet::new()?;
     let mut face = String::new();
-    for name in FACES {
-        let (chosen, matched) = sheet.face(name, height)?;
+    for (name, asked) in weight.faces() {
+        let (chosen, matched) = sheet.face(name, height, asked)?;
         face = chosen;
         if matched {
             break;
@@ -290,14 +311,14 @@ pub fn monospace(height: u32) -> Option<Letters> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COUNT, MARKS, monospace};
+    use super::{COUNT, MARKS, Weight, monospace};
 
     /// A monospace face draws at the height asked: cells as high as asked,
     /// narrower than high, a cell for every character, the space blank and
     /// letters inked, and the same cells drawn again at the same height.
     #[test]
     fn draws_monospace_letters() {
-        let letters = monospace(20).unwrap();
+        let letters = monospace(20, Weight::Regular).unwrap();
         assert!(["Cascadia Mono", "Consolas"].contains(&letters.face.as_str()));
         let (width, height) = letters.cell;
         assert!((18..=22).contains(&height), "{height}");
@@ -316,8 +337,31 @@ mod tests {
         assert!(letters.cell_of('\u{7f}').is_none());
         assert!(letters.cell_of('\u{1f}').is_none());
         assert!(letters.cell_of('━').is_none());
-        assert_eq!(monospace(20), Some(letters));
-        let small = monospace(1).unwrap();
+        assert_eq!(monospace(20, Weight::Regular), Some(letters));
+        let small = monospace(1, Weight::Regular).unwrap();
         assert!(small.cell.1 >= 6);
+    }
+
+    /// The heavier cut is a face of its own, the semibold Cascadia Mono or
+    /// Consolas, and lays more ink on the same letters than the regular.
+    #[test]
+    fn draws_a_heavier_cut() {
+        let regular = monospace(24, Weight::Regular).unwrap();
+        let heavy = monospace(24, Weight::Heavy).unwrap();
+        assert!(
+            ["Cascadia Mono SemiBold", "Consolas"].contains(&heavy.face.as_str()),
+            "{}",
+            heavy.face
+        );
+        let ink = |letters: &super::Letters| -> u64 {
+            "ABCDEFGH0123"
+                .chars()
+                .filter_map(|c| letters.cell_of(c))
+                .flatten()
+                .map(|&ink| u64::from(ink))
+                .sum()
+        };
+        let (light, dark) = (ink(&regular), ink(&heavy));
+        assert!(dark * 100 > light * 108, "{light} {dark} {}", heavy.face);
     }
 }

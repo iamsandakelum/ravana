@@ -565,3 +565,18 @@ fn work_keeps_its_place_in_the_list() {
     assert_eq!(calls(list), before + 3);
     assert_eq!(unsafe { release::<List>(list) }, 0);
 }
+
+/// The sizes DLSS was asked to upscale between pack into one word for the
+/// panels and read back side for side, a side past 16 bits kept to them;
+/// nothing packed reads as none.
+#[test]
+fn packs_the_sizes_the_panels_read() {
+    let word = super::record::packed([1484, 835], [2560, 1440]);
+    assert_eq!(
+        super::record::unpacked(word),
+        Some(([1484, 835], [2560, 1440]))
+    );
+    let wide = super::record::packed([70_000, 1], [2, 3]);
+    assert_eq!(super::record::unpacked(wide), Some(([0xFFFF, 1], [2, 3])));
+    assert_eq!(super::record::unpacked(0), None);
+}
