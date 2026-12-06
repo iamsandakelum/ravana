@@ -6,7 +6,9 @@
 //! the arena; the device's calls name an allotment only inside the making
 //! of its buffer, at its bytes' address; and a buffer object made over
 //! another's bytes shares its allotment; and a fill sends only the part
-//! it wrote, so what the card wrote elsewhere in the allotment stays.
+//! it wrote, so what the card wrote elsewhere in the allotment stays; the
+//! card past four fifths of its budget, a new buffer of allotments lies
+//! in the PC's memory the card reads.
 
 use super::{
     SLOT, TESTED, UNIT, answer, ended, filled, give_units, holds, make, making, named, of_object,
@@ -193,4 +195,60 @@ fn device_calls_name_allotments_inside_their_making() {
     });
     assert_eq!(inner, 0x60_0000_0200);
     assert_eq!(named(0x5000), 0x5000);
+}
+
+/// On the card, the card past four fifths of its budget: the buffer an
+/// allotment's making needs is placed in the PC's memory the card reads,
+/// counted there, and the card reads the allotment's bytes from it as
+/// from one in its own memory.
+#[test]
+fn allotments_past_four_fifths_lie_in_the_pcs_memory() {
+    use crate::resource::room::{keep, read};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let reserved = ravana_sys::vm::Placement {
+        lowest: 0x68_0000_0000,
+        highest: (1 << 40) - 1,
+        alignment: usize::try_from(SLOT).unwrap(),
+        top_down: false,
+    };
+    let range_bytes = usize::try_from(2 * SLOT).unwrap();
+    let range = ravana_sys::vm::allocate(None, range_bytes, 0x2000, 0x01, reserved)
+        .expect("the tests' range of allotment addresses could not be reserved");
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_E800_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, 64 << 10, 0x3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    let pattern: Vec<u8> = (0..0x1000_usize)
+        .map(|at| u8::try_from(at % 241).unwrap())
+        .collect();
+    assert!(ravana_sys::safe::write(memory, &pattern));
+    TESTED.store(true, Ordering::Relaxed);
+    super::open(range, range_bytes);
+    let gib = 1_u64 << 30;
+    read((7 * gib, 0), (0, 0), false);
+    keep(8 * gib, 0, 0, 0);
+    let at = make(host, 0xA110_0011, memory, 0x1000).expect("no allotment was made");
+    let in_pc = super::state()
+        .as_ref()
+        .is_some_and(|state| state.holders.values().all(|holder| holder.buffer.cpu != 0));
+    read((0, 0), (0, 0), false);
+    assert!(in_pc, "the allotment's buffer lies in the card's memory");
+    send(host);
+    let copy = answer(at, 16).expect("the allotment's address was not answered");
+    assert_eq!(read_back(host, &copy, at, 0x1000), pattern);
+    super::close();
+    TESTED.store(false, Ordering::Relaxed);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
 }

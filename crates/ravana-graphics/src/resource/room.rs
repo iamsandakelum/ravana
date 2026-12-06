@@ -114,6 +114,19 @@ impl Account {
             .is_ok()
     }
 
+    /// Takes `bytes` when the use with them, what was taken since the
+    /// last reading counted, stays at or under `line`: whether they were
+    /// taken.
+    pub fn take_under(&self, bytes: u64, line: u64) -> bool {
+        let used = self.used.load(Ordering::Relaxed);
+        self.since
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |since| {
+                let after = since.saturating_add(bytes);
+                (used.saturating_add(after) <= line).then_some(after)
+            })
+            .is_ok()
+    }
+
     /// Gives back `bytes` taken since the last reading.
     pub fn give_back(&self, bytes: u64) {
         let _ = self
@@ -523,6 +536,51 @@ pub fn limited_ram() -> bool {
 /// whatever the room.
 pub fn count_card(bytes: u64) {
     CARD.count(bytes);
+}
+
+/// The least margin between the card's budget and its target.
+const MARGIN_LEAST: u64 = 256 << 20;
+
+/// The card's target, what everything Ravana puts on it aims to stay
+/// under: its known budget less a sixteenth of it, at least 256 MiB; 0
+/// with no budget known.
+pub fn target() -> u64 {
+    let budget = BUDGET.load(Ordering::Relaxed);
+    budget.saturating_sub((budget / 16).max(MARGIN_LEAST))
+}
+
+/// Whether `bytes` more on the card keep its use, with what was taken
+/// since the last reading, at or under its target; yes with no budget
+/// known. Nothing is taken.
+pub fn stays_under_target(bytes: u64) -> bool {
+    BUDGET.load(Ordering::Relaxed) == 0 || CARD.in_use().saturating_add(bytes) <= target()
+}
+
+/// Takes `bytes` of the card's memory when its use with them, what was
+/// taken since the last reading counted, stays at or under its target,
+/// or with no budget known, counted then: whether they were taken.
+pub fn take_under_target(bytes: u64) -> bool {
+    if BUDGET.load(Ordering::Relaxed) == 0 {
+        CARD.count(bytes);
+        return true;
+    }
+    CARD.take_under(bytes, target())
+}
+
+/// Whether `bytes` of the card's memory may go to a copy that has its
+/// variant in the PC's memory the card reads, a streamed buffer's
+/// allotment, a buffer taken as the card's or the alias pool's copy:
+/// while the card's use with them, what was taken since the last reading
+/// counted, stays at or under four fifths of its budget, the last fifth
+/// left to textures and targets; taken when they may, and with no budget
+/// known counted and allowed.
+pub fn may_place(bytes: u64) -> bool {
+    let budget = BUDGET.load(Ordering::Relaxed);
+    if budget == 0 {
+        CARD.count(bytes);
+        return true;
+    }
+    CARD.take_under(bytes, budget / 5 * 4)
 }
 
 /// Takes `bytes` of the PC's memory the card reads for a copy: when they

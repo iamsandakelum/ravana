@@ -40,7 +40,7 @@ use ravana_core::switches::{Flag, Rule};
 use super::arena::{Arenas, Made, Piece, Want};
 use super::copy::Copy;
 use super::copy_queue::{self, Up};
-use super::factory::{self, Buffer, Kind};
+use super::factory::{self, Buffer};
 use crate::host::Host;
 
 /// Whether buffers placed in streamed memory are read by the card from
@@ -130,10 +130,13 @@ enum Counted {
     Sent = 7,
     /// Bytes of the arena that could not be read, sent as zeros.
     Unread = 8,
+    /// Buffers placed in the PC's memory the card reads, the card past
+    /// four fifths of its budget.
+    InPc = 9,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 9;
+const COUNTED: usize = 10;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -712,10 +715,13 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
             Ok(room) => room,
             Err((size, _)) if made.is_none() && size != 0 => {
                 drop(held);
-                let Some(buffer) = factory::make(host, Kind::Unordered, size) else {
+                let Some((buffer, on_card)) = factory::placeable(host, size) else {
                     count(Counted::Refused, 1);
                     return None;
                 };
+                if !on_card {
+                    count(Counted::InPc, 1);
+                }
                 crate::removal::name(&buffer.resource, || {
                     format!("allotments of streamed buffers, {size} bytes")
                 });
@@ -946,6 +952,7 @@ fn speak(_frames: u64, _long: bool) {
         refused = at(Counted::Refused),
         sent = at(Counted::Sent),
         unread_kib = at(Counted::Unread) >> 10,
+        in_pc = at(Counted::InPc),
         live,
         live_mib = live_bytes >> 20,
         buffers,

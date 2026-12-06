@@ -425,8 +425,12 @@ const OUT: usize = Counted::Out as usize;
 /// wrote them since the last, with `RAVANA_LOCKED_PARTS=1`.
 const SAVED: usize = OUT + 6;
 
+/// Where [`COUNTS`] counts the write locks opened on objects that reach
+/// all of their object, then those that reach only part of it.
+const LOCK_SHAPES: usize = OUT + 7;
+
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = OUT + 7;
+const COUNTED: usize = OUT + 9;
 
 /// What was counted since the meter last spoke, in the order of
 /// [`Counted`].
@@ -904,8 +908,11 @@ pub fn locked(lock: &Lock) -> bool {
     if lock.mode == 1 {
         object.leave(Leave::ReadLock);
     } else {
+        let range = lock_range(&object, lock);
+        let whole = range == Some((object.start, object.start + object.length));
+        count(LOCK_SHAPES + usize::from(!whole), 1);
         if parts_wanted()
-            && let Some(range) = lock_range(&object, lock)
+            && let Some(range) = range
         {
             let mut parts = object.parts.lock().unwrap_or_else(PoisonError::into_inner);
             parts.open.push(range);
@@ -1384,6 +1391,8 @@ fn speak(_frames: u64, _long: bool) {
         out_device = counts[OUT + 4],
         out_read_back_object = counts[OUT + 5],
         parts_saved_kib = counts[SAVED] >> 10,
+        whole_locks = counts[LOCK_SHAPES],
+        part_locks = counts[LOCK_SHAPES + 1],
         "buffer objects in the last second"
     );
 }

@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use ravana_core::switches::{Flag, Rule};
 
 use super::copy::Copy;
-use super::factory::{self, Kind};
+use super::factory;
 use super::finals::Lock;
 use super::uploaded::Creating;
 use crate::host::Host;
@@ -160,8 +160,12 @@ const OUT: usize = Counted::Out as usize;
 /// Where [`COUNTS`] counts reads of taken title memory.
 const READ: usize = OUT + OUTS;
 
+/// Where [`COUNTS`] counts copies placed in the PC's memory the card
+/// reads, the card past four fifths of its budget.
+const IN_PC: usize = READ + READERS;
+
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = READ + READERS;
+const COUNTED: usize = IN_PC + 1;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -491,10 +495,13 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
         return Some(Arc::clone(copy));
     }
     let size = u64::try_from(take.length).ok()?.next_multiple_of(COPY_STEP);
-    let Some(buffer) = factory::make(host, Kind::Unordered, size) else {
+    let Some((buffer, on_card)) = factory::placeable(host, size) else {
         tally(Counted::NoMemory, 1);
         return None;
     };
+    if !on_card {
+        count(IN_PC, 1);
+    }
     crate::removal::name(&buffer.resource, || {
         format!(
             "the card's own buffer at {:#x}, {} bytes, taken",
@@ -520,7 +527,8 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
 
 /// Tells the card-written buffers of the last second when there are any:
 /// those taken with their kibibytes, the copies made and their kibibytes,
-/// and what was counted, by [`Counted`].
+/// what was counted, by [`Counted`], and the copies placed in the PC's
+/// memory the card reads.
 fn speak(_frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     let (mut alive, mut bytes, mut copies, mut copy_bytes) = (0_u64, 0_u64, 0_u64, 0_u64);
@@ -573,6 +581,7 @@ fn speak(_frames: u64, _long: bool) {
         read_by_fills = counts[READ],
         read_by_title_copies = counts[READ + 1],
         read_by_refreshes = counts[READ + 2],
+        copies_in_pc = counts[IN_PC],
         "card-written buffers taken in the last second"
     );
 }

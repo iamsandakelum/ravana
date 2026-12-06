@@ -4221,3 +4221,59 @@ fn copies_noting_parts_skip_only_what_was_not_written() {
     }
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
+
+/// The one budget for copies that have their variant in the PC's memory
+/// the card reads: with the card's budget known, such a copy may go on
+/// the card while its use, with what was taken since the last reading,
+/// stays at or under four fifths of the budget; the target, a sixteenth
+/// under the budget, bounds what asks against it, taken or only looked
+/// at; and with no budget known everything may.
+#[test]
+fn copies_go_on_the_card_under_four_fifths_of_its_budget() {
+    use crate::resource::room::{
+        keep, may_place, read, stays_under_target, take_under_target, target,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gib = 1_u64 << 30;
+    read((5 * gib, 7 * gib), (0, 0), false);
+    keep(8 * gib, 0, 0, 0);
+    assert_eq!(target(), 8 * gib - gib / 2);
+    assert!(may_place(gib));
+    assert!(!may_place(gib / 2));
+    assert!(stays_under_target(gib));
+    assert!(!stays_under_target(2 * gib));
+    assert!(take_under_target(gib));
+    assert!(!take_under_target(gib));
+    read((5 * gib, 7 * gib), (0, 0), false);
+    assert!(may_place(16 * gib));
+    read((0, 0), (0, 0), false);
+}
+
+/// On the card, the card past four fifths of its budget: a buffer that has
+/// its variant in the PC's memory the card reads is made there, mapped for
+/// the processor; with room it is made in the card's own memory.
+#[test]
+fn placeable_buffers_follow_the_card_room() {
+    use crate::memory::factory::placeable;
+    use crate::resource::room::{keep, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let gib = 1_u64 << 30;
+    read((7 * gib, 0), (0, 0), false);
+    keep(8 * gib, 0, 0, 0);
+    let past = placeable(host, 64 << 10);
+    read((gib, 0), (0, 0), false);
+    keep(8 * gib, 0, 0, 0);
+    let under = placeable(host, 64 << 10);
+    read((0, 0), (0, 0), false);
+    let (past, on_card) = past.expect("no buffer past four fifths");
+    assert!(!on_card && past.cpu != 0);
+    let (under, on_card) = under.expect("no buffer under four fifths");
+    assert!(on_card && under.cpu == 0);
+}

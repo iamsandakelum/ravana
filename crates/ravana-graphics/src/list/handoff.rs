@@ -84,6 +84,46 @@ type Overlay = (
     u64,
 );
 
+/// Since its line last spoke, the microseconds each part of clearing the
+/// way took: the staging room and the levels settled, the refreshes looked
+/// at against the card's copies with the flights waited for there, the
+/// reach worked out, what flights or the card alone hold looked at, and
+/// the steps on the card planned and recorded.
+static CLEARING: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether the clearing's line was given to the meter.
+static CLEARING_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Adds the times of the parts of a submission's clearing, in
+/// [`CLEARING`]'s order.
+fn clearing_spent(parts: [std::time::Duration; 5]) {
+    if !CLEARING_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_clearing);
+    }
+    for (total, part) in CLEARING.iter().zip(parts) {
+        total.fetch_add(
+            u64::try_from(part.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds each
+/// part of clearing the way took, waits for flights within them included,
+/// when any did.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn speak_clearing(frames: u64, _long: bool) {
+    let spent: [u64; 5] = std::array::from_fn(|at| CLEARING[at].swap(0, Ordering::Relaxed));
+    if spent.iter().all(|&micros| micros == 0) {
+        return;
+    }
+    let ms = |at: usize| format!("{:.1}", spent[at] as f64 / frames.max(1) as f64 / 1000.0);
+    tracing::info!(target: "host", room_and_levels_ms = ms(0), card_copies_ms = ms(1), reach_ms = ms(2), touches_ms = ms(3), steps_ms = ms(4), "clearing the way, a frame, waits for flights within included: the staging room and the levels settled, the refreshes against the card's copies, the reach, what flights or the card alone hold, and the steps on the card planned and recorded");
+}
+
 /// Since its line last spoke: the microseconds the lead-ins spent staging
 /// their uploads and recording their lists, the lead-in lists made, and
 /// the lists that might have had one.
@@ -750,25 +790,43 @@ impl Run {
         if !flying {
             return (false, None, false);
         }
+        let started = Instant::now();
         let made_room = self.make_room_to_stage();
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
             drop(calm);
         }
+        let levels = started.elapsed();
         let refreshes = self.refreshes();
         let crossed = wait_for_flights(Why::Read, || {
             super::flights::refreshes_meet_card_copies(&refreshes)
         }) || made_room;
+        let crossing = started.elapsed();
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
+        let reaching = started.elapsed();
         if !super::flights::touches(&ranges) && !self.reaches_card_only() {
+            clearing_spent([
+                levels,
+                crossing.saturating_sub(levels),
+                reaching.saturating_sub(crossing),
+                started.elapsed().saturating_sub(reaching),
+                std::time::Duration::ZERO,
+            ]);
             return (crossed, None, false);
         }
+        let touched = started.elapsed();
         let late = late_read_wait();
-        if let Some(steps) =
-            super::card_steps::take(host, &mut self.sides, &self.order, &reach, late)
-        {
+        let taken = super::card_steps::take(host, &mut self.sides, &self.order, &reach, late);
+        clearing_spent([
+            levels,
+            crossing.saturating_sub(levels),
+            reaching.saturating_sub(crossing),
+            touched.saturating_sub(reaching),
+            started.elapsed().saturating_sub(touched),
+        ]);
+        if let Some(steps) = taken {
             let left = steps.left() > 0;
             return (made_room, Some(steps), left);
         }
