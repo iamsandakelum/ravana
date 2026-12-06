@@ -362,10 +362,12 @@ pub fn on() -> bool {
     wanted() && crate::rays::dxr_1_1().is_some()
 }
 
-/// The card memory the buffers of host structures take, read without
-/// their lock, for Ravana's panels.
+/// The card memory host structures take, read without their locks, for
+/// Ravana's panels: the buffers they lie in, the pool of their copies of
+/// triangles and the scratch made for their builds.
 pub fn card_bytes() -> u64 {
-    slabs::bytes()
+    let (pool, _) = positions::figures();
+    slabs::bytes() + pool + slabs::scratch_made()
 }
 
 /// Notes the block of structure memory of `size` bytes the title was given
@@ -1596,8 +1598,9 @@ pub fn overlapping<T>(
 /// gave their memory back, the compactions with the bytes they took the
 /// ranges from and to and those made as clones for want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
-/// built by why, those in the book, and
-/// the buffers they lie in; then the card's sample of the addresses
+/// built by why, those in the book, the buffers they lie in, the
+/// scratch made and kept and the title's blocks of structure memory;
+/// then the card's sample of the addresses
 /// instances naming none named, sorted by why.
 fn speak(_frames: u64, long: bool) {
     if !long {
@@ -1608,12 +1611,13 @@ fn speak(_frames: u64, long: bool) {
         .each_ref()
         .map(|count| count.load(Ordering::Relaxed));
     let (nameless, _) = instances::missed();
-    let standing = {
+    let (standing, blocks_bytes) = {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         let blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
         nameless::sort_sampled(&book, &blocks);
-        book.len()
+        (book.len(), blocks.values().sum::<u64>())
     };
+    let (scratch, scratch_kept) = (slabs::scratch_made(), slabs::scratch_kept());
     let (buffers, bytes) = slabs::figures();
     let (pool, copied) = positions::figures();
     let [bound_built, bound_empty] = binds();
@@ -1655,6 +1659,9 @@ fn speak(_frames: u64, long: bool) {
         buffers_mib = bytes >> 20,
         copies_mib = copied >> 20,
         copies_pool_mib = pool >> 20,
+        scratch_mib = scratch >> 20,
+        scratch_kept_mib = scratch_kept >> 20,
+        title_blocks_mib = blocks_bytes >> 20,
         "ray-tracing structures built on the host since the start"
     );
     let (whys, last) = nameless::figures();
