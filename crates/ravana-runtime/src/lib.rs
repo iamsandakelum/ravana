@@ -29,6 +29,7 @@ mod output;
 mod pager;
 mod phases;
 mod rays;
+mod releases;
 mod settings;
 mod stacks;
 mod structures;
@@ -383,6 +384,7 @@ fn bootstrap() -> Result<u32, String> {
     settings::install(image.base_address(), BUILD.get());
     phases::install(image.base_address(), BUILD.get());
     structures::install(image.base_address(), BUILD.get());
+    releases::install(image.base_address(), BUILD.get());
     output::apply(image, console);
     upscaler::apply(image, console);
     changes::write_sites(image);

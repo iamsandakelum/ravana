@@ -328,8 +328,14 @@ the last start went. The settings are on the left, each with what it comes to
 on your PC; on the right is the setting you are on, every choice with what it
 comes to, and what Enter will do, step by step. The arrows choose and change;
 Enter starts the game with the settings shown, your last start's or the ones
-chosen for your PC the first time; Esc closes, S opens the saves page and L the
-log page. Each change is saved to `ravana.toml` as you make it. Under the
+chosen for your PC the first time; Esc closes, G opens the game's own settings,
+S the saves page and L the log page. Each change is saved to `ravana.toml` as
+you make it. The game settings page lists every one of the game's own settings
+Ravana can set, under the groups of [the tables below](#settings), each with
+its value and `console` beside the one the game uses on a Series X where that
+is known; on the right are what the setting changes, when a change takes
+effect, and every value it takes. A change there goes to `[game]`, and R gives
+the game back all its own values. Under the
 settings, the rows get DLSS, get FSR and get D3D12 say whether each
 [optional extra](#optional-extras) is here, and which release; Enter on one
 that is not fetches it, on the same panel and with the same checks as
@@ -358,7 +364,7 @@ nothing was:
 │   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
 │   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
-│ Enter play · Esc quit · S saves · L log · R reset                  arrows choose and change │
+│ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯
@@ -995,6 +1001,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_TEXTURE_EVENTS` | `1` | off | Textures the game places in memory are made when it makes or changes their views, holding the levels each view shows; off until a texture keeps its old picture while the new one uploads |
 | `RAVANA_BAKE_TEXTURES_MS` | milliseconds a frame; `0` turns it off | 1500 | Time a frame may spend bringing up the textures read by the draws that bake characters' skin and decorations while the game loads. With `0`, a source not yet on the card bakes as nothing for the rest of the run |
 | `RAVANA_BAKE_EXACT` | `0` | on | After a frame's first draw, the texture pass ahead of a bake runs only when there is texture news. `0` runs it ahead of every bake draw, which is slower |
+| `RAVANA_BAKE_SOURCE_WAIT_MS` | milliseconds; `0` turns it off | 400 | How long a bake waits for the memory of a texture it reads that the game has not mapped all of yet, so skin and decorations, baked once for the run, are not baked from black; a frame's bakes wait two and a half times that at most together (1000 ms by default), and a texture whose wait ran out once is not waited for again. A texture already uploaded whose memory is partly gone keeps what it holds. `0` bakes from what is there, black for the rest |
 | `RAVANA_UNORDERED_NOW_KB` | KiB; `0` turns it off | 1024 | A texture only shaders write, up to this size, gets its card copy as soon as a view of it is written rather than at a draw |
 | `RAVANA_TEXTURE_AWAY_MS` | milliseconds | 3000 | How long a texture whose memory the game has unmapped keeps showing before its slot goes blank, so textures the game moves do not flash black |
 | `RAVANA_SHOW_AFTER` | `0` | on | A texture the texture pass brings in for programs that pick it by index shows mid grey until its upload is in, so nothing flashes black while uploads wait their turn; a draw's own textures show at once, their uploads in the draw's submission. `0` shows every texture at once, before it is filled |
@@ -1025,8 +1032,8 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_UPLOAD_AHEAD` | `0` | on | While unfilled textures show grey, the first upload of a texture that shaders pick by index is read, detiled and copied by two threads of their own on a copy queue of their own instead of with the frame that asked for it, at most 96 MiB at a time, and the texture shows once it is there. `0` uploads it in the asking frame's lists, within the staging budget, as before |
 | `RAVANA_LEVELS_BY_VIEWS` | `0` | on | A copy of a placed texture holds only the levels the game's views in its descriptor heaps show: made from their lowest level where another view asked for the whole texture, and made again from there when it holds levels below every level viewed, so levels whose memory the game never streamed are not uploaded as black. `0` keeps a copy whole once any view asked for level 0 |
 | `RAVANA_PARTIAL_UPLOADS` | `1` | off | A texture whose memory the game has not mapped all of yet is never uploaded with black where pages are missing: its copy holds the coarser levels whose memory is all there, shown blurred rather than black or patched, and grows to the finer levels within a few frames of their memory coming; a texture none of whose memory is there yet, as at a cut, reads a neutral grey (a flat normal for normal maps, a middling roughness, cover just under a half so hair and leaves stay unseen rather than grey sheets) until its smallest levels come. `1` uploads what can be read with black for the rest, fills an unfilled copy with black, and lets grey textures show whatever their copies hold once their wait is over, as before |
-| `RAVANA_TEXTURE_HOLDS` | `0` | on | A texture slot the game rewrites with the same texture, or one of its description placed elsewhere or in another size, keeps showing its old picture until the new texture's copy is filled, as at a cut or after the game streams a texture out and back, for 120 frames at most. `0` shows the new copy at once, grey or blank until it fills |
-| `RAVANA_TEXTURE_REGISTRY` | `1`, `2` | off | Placed textures taken at the game's own view writes, as the game says their levels are complete: at `1` in shadow, their levels read and detiled on a texture thread of their own and let go, counted on a line each second, nothing shown; at `2` their host textures are filled by one copy list ahead of each frame's lists and shown by their slots, with no uploads asked of the frame's lists, and bakes read them as filled |
+| `RAVANA_TEXTURE_HOLDS` | `0` | on | A texture slot the game rewrites with the same texture, at the same address with the same description, keeps showing its old picture until the texture's new copy is filled, as after the game streams a texture out and back, for 120 frames at most; a slot rewritten with any other texture shows the new one at once. `0` shows the new copy at once, grey or blank until it fills |
+| `RAVANA_TEXTURE_REGISTRY` | `1`, `2` | off | Placed textures taken at the game's own view writes, as the game says their levels are complete: at `1` in shadow, their levels read and detiled on a texture thread of their own and let go, counted on a line each second, nothing shown; at `2` their host textures are filled by one copy list ahead of each frame's lists and shown by their slots once no earlier frame can read them unfilled, with no uploads asked of the frame's lists, and bakes read them as filled. Entries leave when the game gives their memory back, heard at its streaming pager's releases or the arena's, or after a while unseen |
 | `RAVANA_UPLOAD_STAGE_MS` | milliseconds, 1 or more | 8 | How long staging texture uploads may take in one window |
 
 **Draws, lists and queues**

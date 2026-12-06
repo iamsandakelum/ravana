@@ -6,12 +6,13 @@
 //! thing, so the pane can keep the step of the setting chosen when it has
 //! room for only some.
 
+use ravana_core::choices::{self, Setting};
 use ravana_core::display::{DisplayMode, Vrr};
 use ravana_core::graphics::{DARK_AREAS_UNSET, DlssMode, FrameKind, Upscaling, VramLimit};
 use ravana_core::panel::Tone;
 use ravana_core::{Console, Output};
 
-use super::model::{self, Row};
+use super::model::Row;
 use super::{Action, Opening, Screen};
 use crate::get::Extra;
 
@@ -46,16 +47,19 @@ impl Topic {
     /// The topic of the step that tells of `row`; none for a row no step
     /// tells of.
     pub(crate) const fn of(row: Row) -> Option<Self> {
-        match row {
-            Row::Preset | Row::Upscaling | Row::Output => Some(Self::Picture),
-            Row::FrameGeneration => Some(Self::Frames),
-            Row::FrameRate => Some(Self::Pace),
-            Row::Display => Some(Self::Display),
-            Row::CardMemory => Some(Self::CardMemory),
-            Row::DarkAreas => Some(Self::DarkAreas),
-            Row::Console => Some(Self::Memory),
-            Row::Warm => Some(Self::Pipelines),
-            Row::Textures | Row::Get(_) => None,
+        let Row::Setting(setting) = row else {
+            return None;
+        };
+        match setting {
+            Setting::Preset | Setting::Upscaling | Setting::Output => Some(Self::Picture),
+            Setting::FrameGeneration => Some(Self::Frames),
+            Setting::FrameRate => Some(Self::Pace),
+            Setting::Display => Some(Self::Display),
+            Setting::CardMemory => Some(Self::CardMemory),
+            Setting::DarkAreas => Some(Self::DarkAreas),
+            Setting::Console => Some(Self::Memory),
+            Setting::Warm => Some(Self::Pipelines),
+            Setting::Textures => None,
         }
     }
 }
@@ -158,7 +162,7 @@ pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
                 Topic::Memory,
                 format!(
                     "{} GiB of memory, as on a {}",
-                    model::console_gib(config.console),
+                    choices::console_gib(config.console),
                     config.console.name().trim_start_matches("Xbox ")
                 ),
             ),
@@ -264,7 +268,7 @@ fn pace(screen: &Screen) -> String {
         };
     };
     let rate = format!("{frames} frames a second");
-    let uneven = model::uneven(frames, refresh);
+    let uneven = choices::uneven(frames, refresh);
     let variable = match config.vrr {
         Vrr::On => true,
         Vrr::Auto => uneven,
@@ -330,6 +334,24 @@ fn dark_areas(screen: &Screen) -> String {
         Some(share) if share <= 0.0 => String::from("shaded places get the game's own light alone"),
         Some(share) => format!("shaded places get {share:.1} of the bounced light"),
     }
+}
+
+/// What Enter does on the game settings page: starting the game, the game
+/// first handed its own settings as the file holds them, or keeping all
+/// its own values.
+pub(crate) fn game_page(screen: &Screen) -> Vec<Plan> {
+    let count = u64::try_from(screen.game_values.len()).unwrap_or(u64::MAX);
+    let handed = if count == 0 {
+        String::from("the game keeps all its own settings")
+    } else {
+        format!(
+            "the game is handed {} as set here",
+            ravana_core::panel::counted(count, "of its settings", "of its settings")
+        )
+    };
+    let mut plan = start(screen, false);
+    plan.steps.insert(0, Step::plain(handed));
+    vec![plan]
 }
 
 /// What Enter does on the saves page with `action` chosen, once `armed`
