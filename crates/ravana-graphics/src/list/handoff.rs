@@ -85,12 +85,14 @@ type Overlay = (
 );
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
-/// objects' uploads, the fed heap's copies, the texture registry's drain
+/// objects' uploads, the fed heap's copies, the streamed buffers'
+/// allotments' bytes, the texture registry's drain
 /// and the tokens' drain; the registry's drain list, when it copies
 /// anything, and the tokens' drain.
 fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
     crate::memory::uploaded::send(host);
     crate::memory::feed::send(host);
+    crate::memory::allotted::send(host);
     let registry = crate::resource::events::placing::drain(host);
     (registry, crate::resource::tokens::send(host))
 }
