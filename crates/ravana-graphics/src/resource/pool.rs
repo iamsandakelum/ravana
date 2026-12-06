@@ -682,6 +682,23 @@ pub fn small_figures() -> (usize, u64, u64, u64) {
     lock(&SMALL_POOL).figures()
 }
 
+/// The card's pools, its own and that of textures placed on 4 KiB: each
+/// one's blocks' bytes, then the bytes of the pieces textures hold, of
+/// those lying free and of those resting before reuse.
+pub fn block_bytes() -> [(u64, u64, u64, u64); 2] {
+    [&CARD, &SMALL_POOL].map(|pool| {
+        let pool = lock(pool);
+        let (blocks, free, held, resting) = pool.figures();
+        let blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
+        (
+            blocks.saturating_mul(pool.block_size()),
+            held,
+            free,
+            resting,
+        )
+    })
+}
+
 /// The bytes of the card's blocks, those of textures placed on 4 KiB with
 /// them, no texture holds and no piece rests in: the card's memory in use
 /// that new copies take first, as the reference counts it. Resting pieces
@@ -775,6 +792,11 @@ fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
         crate::failure::if_lost(|| format!("making a block of {} MiB for textures", size >> 20));
         tracing::warn!(target: "d3d12", mib = size >> 20, in_pc, "no block of memory for copies of the title's textures");
         return None;
+    }
+    if in_pc {
+        super::room::count_pc(size);
+    } else {
+        super::room::count_card(size);
     }
     let made = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
     let memory = if in_pc { "PC's" } else { "card's" };

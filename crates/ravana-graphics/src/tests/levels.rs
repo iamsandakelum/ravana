@@ -646,6 +646,43 @@ fn shown_textures_leave_the_buffers_room() {
     drop(title);
 }
 
+/// On the card, the card's account counts the texture pool's blocks, not
+/// the copies cut from them: a pooled copy takes from it nothing but the
+/// bytes of any block made for it, a copy made apart its own bytes; the
+/// totals tell the copies made apart and the card-level textures.
+#[test]
+fn card_account_counts_blocks() {
+    use crate::resource::copies::{card_levels, totals};
+    use crate::resource::room::{accounts, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let gib = 1_u64 << 30;
+    read((gib, 100 * gib), (0, 0), false);
+    let (pooled_title, pooled) = placed(&texture(256, 256, 9, 28, 9, 0));
+    let (copy, _) = unsafe { copy_of(pooled.expose_provenance(), Ask::Make) }.unwrap();
+    let grew = accounts()[0].0 - gib;
+    assert!(crate::resource::pool::pooled(copy.texture()));
+    assert_eq!(grew % (64 << 20), 0);
+    let before = totals();
+    let (apart_title, apart) = placed(&texture(256, 256, 1, 28, 9, RENDER_TARGET));
+    let in_use = accounts()[0].0;
+    let (written, _) = unsafe { copy_of(apart.expose_provenance(), Ask::Make) }.unwrap();
+    assert_eq!(accounts()[0].0 - in_use, written.bytes());
+    assert_eq!(totals().apart.0, before.apart.0 + 1);
+    let level = card_levels(host, &texture(256, 256, 9, 28, 9, 0), 2).unwrap();
+    assert_eq!(totals().card_levels.0, before.card_levels.0 + 1);
+    read((0, 0), (0, 0), false);
+    drop((copy, written, level));
+    release(pooled);
+    release(apart);
+    drop((pooled_title, apart_title));
+}
+
 /// On the card, spec 07 3.5 as the spec keeps what the card wrote: a copy
 /// holding the levels from the third that the card wrote is not grown for
 /// a view from the first level, as the copy made in its place would be

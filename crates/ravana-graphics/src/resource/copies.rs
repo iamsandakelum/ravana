@@ -427,24 +427,26 @@ pub fn pc_fit(description: &ResourceDescription, clear: [u32; 5]) -> bool {
     host_flags(description.flags) == 0 && clear[0] == 0
 }
 
-/// Where a new copy of `bytes` of a texture of `description` with clear
-/// value `clear` goes, whether to the PC's memory, as the reference's
-/// copies go whatever the room: a game-filled one, with textures in the
-/// PC's memory allowed, there while this thread asks for that, which only
-/// the texture pass does once the card has no room and the PC has; any
-/// other to the card, counted there, the card's line passed when it has
-/// no room, so a draw never waits for its textures.
-fn place(description: &ResourceDescription, clear: [u32; 5], bytes: u64) -> bool {
+/// Where a new copy of a texture of `description` with clear value
+/// `clear` goes, whether to the PC's memory, as the reference's copies go
+/// whatever the room: a game-filled one, with textures in the PC's memory
+/// allowed, there while this thread asks for that, which only the texture
+/// pass does once the card has no room and the PC has; any other to the
+/// card, counted as made past the card's line when it has no room, so a
+/// draw never waits for its textures.
+fn place(description: &ResourceDescription, clear: [u32; 5]) -> bool {
     if pc_fit(description, clear) && TEXTURES_IN_PC.on() && PC_MODE.with(std::cell::Cell::get) {
-        super::room::count_pc(bytes);
         return true;
     }
     if !super::room::has_room() {
         OVER_LINE.fetch_add(1, Ordering::Relaxed);
     }
-    super::room::count_card(bytes);
     false
 }
+
+/// The card-level textures made for tokens, cut from the pool's blocks or
+/// made apart, for the totals.
+static CARD_LEVELS: Mutex<Vec<Weak<PcTexture>>> = Mutex::new(Vec::new());
 
 /// Notes `copy` of the title texture at `resource` as made in the PC's
 /// memory, for the way back to the card; told at the first and every
@@ -611,6 +613,12 @@ pub struct Totals {
     /// The bytes on the card of copies the card writes, render targets,
     /// depth and unordered textures, with their colour twins.
     pub written: u64,
+    /// Copies on the card made apart from the pool's blocks, and their
+    /// bytes.
+    pub apart: (u64, u64),
+    /// The card-level textures made for tokens on the card, and their
+    /// bytes.
+    pub card_levels: (u64, u64),
 }
 
 /// The live copies' totals, the copies that went forgotten on the way.
@@ -632,6 +640,10 @@ pub fn totals() -> Totals {
         if copy.in_pc {
             continue;
         }
+        if !super::pool::pooled(&copy.texture) {
+            totals.apart.0 += 1;
+            totals.apart.1 += copy.bytes;
+        }
         if copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) == 0 {
             totals.filled += copy.bytes;
         } else {
@@ -643,6 +655,17 @@ pub fn totals() -> Totals {
             .chain(&copy.plane)
             .map(|twin| twin.bytes)
             .sum::<u64>();
+    }
+    drop(live);
+    let mut levels = CARD_LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
+    levels.retain(|copy| copy.strong_count() > 0);
+    for copy in levels
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|copy| !copy.in_pc)
+    {
+        totals.card_levels.0 += 1;
+        totals.card_levels.1 += copy.bytes;
     }
     totals
 }
@@ -1585,7 +1608,7 @@ pub fn card_levels(
             description.width, description.height, description.depth_or_array, description.format
         )
     });
-    Some(Arc::new(PcTexture {
+    let copy = Arc::new(PcTexture {
         texture,
         state: AtomicU32::new(initial),
         base,
@@ -1616,7 +1639,12 @@ pub fn card_levels(
         stuck_told: AtomicBool::new(true),
         coarse_for_room: false,
         card_held: true,
-    }))
+    });
+    CARD_LEVELS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Arc::downgrade(&copy));
+    Some(copy)
 }
 
 /// Whether the host refuses render targets or typed unordered access of
@@ -1841,7 +1869,7 @@ fn make_texture(
     let device = host.device();
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
-    let in_pc = bytes != u64::MAX && place(description, clear, bytes);
+    let in_pc = bytes != u64::MAX && place(description, clear);
     let pooled = poolable(description, flags, clear_value.is_some());
     if pooled && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc) {
         return Some(made);
@@ -1867,13 +1895,8 @@ fn make_texture(
     let in_pc = in_pc && !super::pool::pc_capped();
     let (texture, in_pc) = match in_pc.then(|| committed(true)) {
         Some(Ok(texture)) => (texture, true),
-        tried => match committed(false) {
-            Ok(texture) => {
-                if tried.is_some() {
-                    super::room::count_card(bytes);
-                }
-                (texture, false)
-            }
+        _ => match committed(false) {
+            Ok(texture) => (texture, false),
             Err(error) => {
                 crate::failure::if_lost(|| {
                     format!(
@@ -1887,6 +1910,11 @@ fn make_texture(
             }
         },
     };
+    if in_pc {
+        super::room::count_pc(bytes);
+    } else {
+        super::room::count_card(bytes);
+    }
     let resident = texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
         residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
     });
