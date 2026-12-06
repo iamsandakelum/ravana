@@ -626,7 +626,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_HDR_INFO` | `1`, or `<darkest>,<brightest>,<brightest full screen>` in nits | the game's own range | The display range the game is given when it asks for HDR; `1` gives 0.01, 1000 and 1000. Frames are still presented in SDR |
 | `RAVANA_HDR_ENABLED` | `1` | off | Tells the game its HDR request succeeded, though frames stay SDR. For tests |
 | `RAVANA_KEEP_AWAKE` | `0` | on | `0` lets Windows sleep the PC and the display while the game runs. They stay awake by default, as a controller alone does not reset Windows' idle timer |
-| `RAVANA_OVERLAY` | `0` | on | `0` turns Ravana's in-game panels off: <kbd>F2</kbd> then shows nothing. Hidden, the panels cost the game nothing either way |
+| `RAVANA_OVERLAY` | `0` | on | `0` turns Ravana's in-game panels off: <kbd>F1</kbd> and <kbd>F2</kbd> then show nothing. Hidden, the panels cost the game nothing either way |
 
 **Frames and pacing**
 
@@ -983,7 +983,7 @@ included.
 | Menus and the first screens | Keys (<kbd>Enter</kbd> accepts, <kbd>Esc</kbd> goes back, the arrows move), a left click to accept, a right click to go back, the wheel to scroll | A pointer that hovers over items: the game's menus read none, so the full map's own pointer comes first |
 | Playing | | Trying every key below in play, once the story runs at a playable frame rate: each is already placed on the game's own pad layout and tested against it. The mouse turning the camera one-to-one (until then it turns it through the right stick) |
 | Prompts | Every hint drawn as *your* key in the game's own icon style while you use the keyboard and mouse, and the game's controller buttons while you use a controller, switching on screen the moment you pick up the other: the letter or word on the cap, the signs a keyboard prints (↵ Enter, ⇧ Shift, ⟵ Backspace, ↹ Tab, ⇪ Caps Lock, the arrows), the mouse with its button or wheel filled. Checked in menus and the first screens | Checking the prompts in play, once the story runs at a playable frame rate |
-| Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F1</kbd> menu, which is planned; one in the game's own settings menu is being looked into |
+| Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F4</kbd> menu, which is planned; one in the game's own settings menu is being looked into |
 
 Keys count only while the game's window is in front, and Ravana never keeps
 or logs what you type anywhere else.
@@ -1041,14 +1041,17 @@ you sign out or restart.
 
 #### Ravana's own keys
 
-<kbd>F1</kbd>, <kbd>F2</kbd> and <kbd>F3</kbd> open Ravana's panels over the
-game and never reach it; <kbd>F9</kbd> frees the mouse, as above.
+<kbd>F1</kbd> to <kbd>F4</kbd> open Ravana's panels and menu over the game
+and never reach it; <kbd>F9</kbd> frees the mouse, as above. Each panel has
+its key and shows on its own, so the counter and the full panel may show
+together: the counter in the top left corner and the full panel under it.
 
 | Key | What it does |
 |---|---|
-| <kbd>F2</kbd> | Steps the status panel in the top left corner: a small frame-rate counter, with the rate frame generation shows in brackets while it runs; then the full panel; then hidden again |
+| <kbd>F1</kbd> | Shows or hides the counter: the frame rate the game draws, with the rate frame generation shows in brackets only while it is on and making frames |
+| <kbd>F2</kbd> | Shows or hides the full panel |
 | <kbd>F3</kbd> | Extended figures for finding what holds a frame up (coming) |
-| <kbd>F1</kbd> | The settings menu (coming) |
+| <kbd>F4</kbd> | The settings menu (coming) |
 
 The full panel shows the frame rate and frame time, a graph of the last
 frames with the long ones in amber, the 1% and 0.1% lows and the longest frame
@@ -1109,11 +1112,11 @@ Until it does, the keys of on foot, or of the seat you are in, stay in use, and
 changes to `aiming`, `swimming`, `parachute`, `melee` and `phone` take effect
 only once it reads them.
 
-Keys are named as on a US keyboard: letters, digits, `F4` to `F12`, `LShift`,
+Keys are named as on a US keyboard: letters, digits, `F5` to `F12`, `LShift`,
 `RCtrl`, `LAlt`, `Space`, `Enter`, `Tab`, `CapsLock`, `Grave`, `Minus`, `Num0`
 to `Num9`, `Up`, `PageDown`, `Mouse1` to `Mouse5`, `WheelUp`, `WheelDown` and
 so on; the keys sit where they do on any layout. <kbd>F1</kbd> to
-<kbd>F3</kbd>, <kbd>F9</kbd>, the Windows keys and <kbd>Print Screen</kbd> are
+<kbd>F4</kbd>, <kbd>F9</kbd>, the Windows keys and <kbd>Print Screen</kbd> are
 Ravana's own. A key doing two things in one situation, a long press on a wheel
 notch, one of Ravana's own keys, or <kbd>Enter</kbd> or <kbd>Esc</kbd> given
 another job in a menu is refused with its line and column, before the game
@@ -1175,9 +1178,9 @@ a check is deleted, never used.
 
 | Key | Opens |
 |---|---|
-| <kbd>F1</kbd> | The settings menu: display, graphics, ray tracing, performance, controls, audio, saves |
-| <kbd>F2</kbd> | The status panel, which works today (see [Ravana's own keys](#ravanas-own-keys)) |
+| <kbd>F1</kbd> and <kbd>F2</kbd> | The counter and the full panel, which work today (see [Ravana's own keys](#ravanas-own-keys)) |
 | <kbd>F3</kbd> | Extended figures for finding what holds a frame up: where the frame's preparing goes, the work in flight, texture uploads, streaming |
+| <kbd>F4</kbd> | The settings menu: display, graphics, ray tracing, performance, controls, audio, saves |
 
 The menu will work with mouse, keyboard or controller, with search, a one-line
 description on every item, and changes that apply as you make them; the few
@@ -1371,8 +1374,8 @@ the extra lines go to the log file and the panel stays as it is.
 - [ ] One-to-one mouse aim, and every key and prompt checked in play
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
-- [ ] In-game status panel (<kbd>F2</kbd>): built, being checked in play
-- [ ] In-game menu (<kbd>F1</kbd>) and extended figures (<kbd>F3</kbd>)
+- [ ] In-game counter (<kbd>F1</kbd>) and full panel (<kbd>F2</kbd>): built, being checked in play
+- [ ] Extended figures (<kbd>F3</kbd>) and the in-game menu (<kbd>F4</kbd>)
 
 ## Measured on the reference laptop
 
