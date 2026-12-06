@@ -11,6 +11,7 @@
 //! name memory are taken over (`card`), and streamed levels are held on
 //! the card under tokens.
 
+mod bands;
 mod card;
 mod game;
 mod loaded;
@@ -395,6 +396,9 @@ pub(crate) fn whole_set_asked() -> bool {
 /// the card levels in, the swap is counted by their own.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     let known = build.and_then(ravana_title::hooks::hooks);
+    if let Some(hooks) = known {
+        bands::install(base, hooks);
+    }
     let watched = if LEVEL_COUNTS.on() {
         watchable(base, known)
     } else {
