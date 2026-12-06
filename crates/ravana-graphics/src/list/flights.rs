@@ -1094,7 +1094,7 @@ mod tests {
         touching_in,
     };
     use crate::host::Host;
-    use crate::list::handoff::{Turn, sweep_turn};
+    use crate::list::handoff::{Turn, settle_due, sweep_turn};
     use crate::list::host::Deferred;
     use crate::list::wait::ValueWait;
     use crate::queue::values::Written;
@@ -1180,6 +1180,19 @@ mod tests {
         assert_eq!(sweep_turn(true, false, 1, false), Turn::Not);
         assert_eq!(sweep_turn(true, false, 3, true), Turn::Landed);
         assert_eq!(sweep_turn(true, false, 3, false), Turn::Not);
+    }
+
+    /// The sweep's waits for the flights are spaced by
+    /// `RAVANA_SWEEP_SETTLE_MS`: unset, or before its first wait, it may
+    /// wait whenever it is due; set, not before that many milliseconds have
+    /// passed since its last.
+    #[test]
+    fn the_sweeps_waits_are_spaced() {
+        assert!(settle_due(10, 5, None));
+        assert!(settle_due(10, 0, Some(5000)));
+        assert!(!settle_due(4000, 1000, Some(5000)));
+        assert!(settle_due(6000, 1000, Some(5000)));
+        assert!(settle_due(1500, 1000, Some(0)));
     }
 
     /// A write of `bytes` bytes of `written` at `address`.
