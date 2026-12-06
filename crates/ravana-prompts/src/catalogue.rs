@@ -225,10 +225,12 @@ mod tests {
         assert_eq!(numbers, expected);
     }
 
-    /// Each situation holds the pictures of the game inputs' actions, each
-    /// from the input's own situation: entering a car shows F and the
-    /// handbrake Space on foot and in menus alike, ducking at the wheel X
-    /// beside the headlights' H on the same button.
+    /// Each situation holds the pictures of the game inputs' actions: of
+    /// the situation's own actions in the world, and of every action's own
+    /// situation in menus and the map. Entering a car shows F on foot and in
+    /// menus alike, the handbrake Space in menus and nothing on foot, where
+    /// its button's key is shown, ducking at the wheel X beside the
+    /// headlights' H on the same button.
     #[test]
     fn holds_the_inputs_actions() {
         let table = Table::build(&Controls::default()).unwrap();
@@ -239,25 +241,31 @@ mod tests {
             let picture = art::Picture::of(30, &[Key::named(name).unwrap()]).unwrap();
             catalogue.number(&picture).unwrap()
         };
-        let first = |stack: Stack, name: &str| {
+        let choice = |stack: Stack, name: &str| {
             let input = hint::position(name_hash(name)).unwrap();
-            let choice = hints[stack.index()][input][0].unwrap();
-            (choice.control, choice.picture, choice.layer)
+            hints[stack.index()][input][0]
+                .map(|choice| (choice.control, choice.picture, choice.layer))
         };
-        for stack in [
+        let first = |stack: Stack, name: &str| choice(stack, name).unwrap();
+        let on_foot = [
             Stack::Base(Layer::OnFoot, None),
             Stack::Base(Layer::OnFoot, Some(Layer::Wheel)),
-            Stack::Exclusive(Layer::Menu),
-            Stack::Exclusive(Layer::Map),
-        ] {
+        ];
+        let menus = [Stack::Exclusive(Layer::Menu), Stack::Exclusive(Layer::Map)];
+        for stack in on_foot.into_iter().chain(menus) {
             assert_eq!(
                 first(stack, "INPUT_ENTER"),
                 (Control::Y, single("F"), Layer::OnFoot)
             );
+        }
+        for stack in menus {
             assert_eq!(
                 first(stack, "INPUT_VEH_HANDBRAKE"),
                 (Control::A, single("Space"), Layer::Driving)
             );
+        }
+        for stack in on_foot {
+            assert_eq!(choice(stack, "INPUT_VEH_HANDBRAKE"), None);
         }
         let driving = Stack::Base(Layer::Driving, None);
         assert_eq!(

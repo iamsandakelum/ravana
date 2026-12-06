@@ -1246,11 +1246,11 @@ natural thing there: <kbd>W</kbd> walks on foot and accelerates in a car,
 <kbd>Enter</kbd> and a left click accept in menus. Every key is placed on the
 game's own actions, from the game's own pad layout, so a key always does
 exactly what the game's button for that action does, short and long presses
-included. Hints follow the same actions: each names the key of the game's
-own action it is for, in that action's situation, as the tables below give
-it (getting into a car shows <kbd>F</kbd>, the handbrake <kbd>Space</kbd>),
-and a hint the game gives no action for names the key of its button where
-you are.
+included. Hints follow the same actions: each names the key the tables
+below give the game's own action it is for (getting into a car shows
+<kbd>F</kbd>, the handbrake <kbd>Space</kbd>), and a hint the game gives no
+action for, or one of an action of another situation than yours, names the
+key of its button where you are.
 
 | | Works today | Still to come |
 |---|---|---|

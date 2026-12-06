@@ -1,11 +1,14 @@
 //! The game's own inputs its prompts name, and the key a prompt for each
 //! shows. A prompt asks the game for the pad's button of one of its
 //! inputs, and the input says which action of which situation the prompt
-//! is for: the prompt shows that action's first key in that situation, as
-//! the defaults or `[controls]` give it, whatever situation the keys
-//! follow. An input not known here, or one whose action the game's layout
-//! places on another button than the one the game draws, shows the key of
-//! the button in the situation in effect, as every prompt did before.
+//! is for. In a situation of the world the prompt shows that action's
+//! first key there, as the defaults or `[controls]` give it, when the
+//! situation has the action; while the keys follow a menu or the map, the
+//! action's first key in its own situation. An input not known here, an
+//! action of another situation than the one the keys follow, or one the
+//! game's layout places on another button than the one the game draws,
+//! shows the key of the button in the situation in effect, as every prompt
+//! did before.
 
 use crate::action::{Control, Kind, Side, Target};
 use crate::bindings::Table;
@@ -247,17 +250,28 @@ fn action_key(table: &Table, layer: Layer, name: &str) -> Option<(Control, Kind,
     Some((control, kind, key))
 }
 
+/// Whether `layer` is a situation of the world, as against a menu, the
+/// map, typing or Ravana's own menu.
+const fn of_the_world(layer: Layer) -> bool {
+    matches!(layer.kind(), crate::layer::Kind::Base)
+}
+
 /// The actions `input` stands for while the keys follow `base`, each as
-/// the situation it is looked up in and the control, press and key of
-/// it there, in the order a prompt prefers them: those of `base`'s own
-/// situation first, looked up in `base` itself, then the rest.
+/// the situation it is looked up in and the control, press and key of it
+/// there, in the order a prompt prefers them: in a situation of the world
+/// only those of `base`'s own situation, looked up in `base` itself, so
+/// the key named presses the prompt's button there; while the keys follow
+/// a menu, the map, typing or Ravana's own menu, every one, as a prompt of
+/// the world drawn then is for the world.
 #[must_use]
 pub fn choices(table: &Table, input: &Input, base: Layer) -> Vec<(Layer, Control, Kind, Key)> {
     let home = family(base);
-    let own = input.places.iter().filter(|(layer, _)| *layer == home);
-    let rest = input.places.iter().filter(|(layer, _)| *layer != home);
-    own.map(|(_, name)| (base, *name))
-        .chain(rest.map(|(layer, name)| (*layer, *name)))
+    let world = of_the_world(home);
+    input
+        .places
+        .iter()
+        .filter(|(layer, _)| !world || *layer == home)
+        .map(|(layer, name)| (if *layer == home { base } else { *layer }, *name))
         .filter_map(|(layer, name)| {
             action_key(table, layer, name).map(|(control, kind, key)| (layer, control, kind, key))
         })

@@ -217,7 +217,9 @@ fn menu_prompts() {
 
 /// A prompt for an input of the world shows its action's key even while
 /// the keys follow a menu or the map: entering a car shows F, not the
-/// menu's Tab or Enter.
+/// menu's Tab or Enter. In a situation of the world, a prompt of an action
+/// of another situation shows nothing here, so the key of its button
+/// there is shown, one that presses it.
 #[test]
 fn prompts_follow_the_input() {
     let table = built("");
@@ -230,7 +232,22 @@ fn prompts_follow_the_input() {
     }
     assert_eq!(
         shown(&table, "INPUT_VEH_EXIT", Control::Y, Layer::OnFoot),
-        Some("F")
+        None
+    );
+    assert_eq!(
+        shown(&table, "INPUT_VEH_HANDBRAKE", Control::A, Layer::OnFoot),
+        None
+    );
+    assert_eq!(
+        shown(&table, "INPUT_JUMP", Control::X, Layer::Driving),
+        None
+    );
+    let on_foot = Stack::Base(Layer::OnFoot, None);
+    assert_eq!(
+        table
+            .keycap(on_foot, Control::A, Some(Kind::Tap))
+            .map(Key::name),
+        Some("LShift")
     );
 }
 
