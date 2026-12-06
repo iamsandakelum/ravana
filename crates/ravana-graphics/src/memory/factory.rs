@@ -175,8 +175,13 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     crate::removal::name(&resource, || {
         format!("Ravana's {kind:?} buffer of {size} bytes")
     });
+    let maker = match (named, kind) {
+        (true, _) => residency::Maker::Named,
+        (false, Kind::Upload) => residency::Maker::Upload,
+        (false, _) => residency::Maker::ForLists,
+    };
     let refused = match resource.cast::<ID3D12Pageable>() {
-        Ok(pageable) => residency::make_resident(device, &pageable)
+        Ok(pageable) => residency::make_resident(device, &pageable, maker)
             .err()
             .map(|error| error.to_string()),
         Err(error) => Some(error.message()),

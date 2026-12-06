@@ -577,9 +577,9 @@ fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
     let created = unsafe { device.CreateHeap(&raw const description, &raw mut heap) };
     let heap = created.ok().and(heap);
     let ready = heap.as_ref().is_some_and(|heap| {
-        heap.cast::<ID3D12Pageable>()
-            .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok())
-            && host.mapped().wait(device).is_ok()
+        heap.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+            residency::make_resident(device, &pageable, residency::Maker::Block).is_ok()
+        }) && host.mapped().wait(device).is_ok()
     });
     if !ready {
         crate::failure::if_lost(|| format!("making a block of {} MiB for textures", size >> 20));

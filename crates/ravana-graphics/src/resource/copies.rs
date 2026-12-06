@@ -1319,9 +1319,9 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         )
     };
     let resident = made.as_ref().is_some_and(|texture| {
-        texture
-            .cast::<ID3D12Pageable>()
-            .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok())
+        texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+            residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
+        })
     }) && host.mapped().wait(device).is_ok();
     let Some(texture) = made.filter(|_| created.is_ok() && resident) else {
         crate::failure::if_lost(|| {
@@ -1643,9 +1643,9 @@ fn make_texture(
             }
         },
     };
-    let resident = texture
-        .cast::<ID3D12Pageable>()
-        .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok());
+    let resident = texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+        residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
+    });
     if !resident || host.mapped().wait(device).is_err() {
         tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, "a host texture could not be made resident");
         return None;
