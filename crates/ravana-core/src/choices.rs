@@ -379,7 +379,7 @@ fn frame_choices() -> [FrameGeneration; 6] {
 }
 
 /// How `setting` reads in a list of settings with `config` against
-/// `context`: what a start cannot honour yet reads [`NOT_YET_BRIEF`] in
+/// `context`: what a start cannot honour yet reads "not yet" in
 /// place of its note, FSR upscaling, FSR's frame generation, DLSS choosing
 /// its frames and a borderless window among it.
 pub fn shown(setting: Setting, config: &Config, context: Context) -> Shown {

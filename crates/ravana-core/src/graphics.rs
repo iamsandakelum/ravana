@@ -35,7 +35,7 @@ pub enum VramLimit {
     /// What Windows reports for the card.
     #[default]
     Auto,
-    /// This many gigabytes, from [`VRAM_LIMIT_LEAST`] to [`VRAM_LIMIT_MOST`],
+    /// This many gigabytes, from `VRAM_LIMIT_LEAST` to `VRAM_LIMIT_MOST`,
     /// or less when Windows grants less.
     Gigabytes(u32),
 }
@@ -616,7 +616,7 @@ pub struct Graphics {
     #[serde(default)]
     pub texture_detail: TextureDetail,
     /// How much of the estimate of indirect light dark areas get, from 0
-    /// (the game's own light alone) to [`DARK_AREAS_MOST`]; `None` keeps
+    /// (the game's own light alone) to `DARK_AREAS_MOST`; `None` keeps
     /// Ravana's default.
     #[serde(default, deserialize_with = "dark_share")]
     pub dark_areas: Option<f32>,
