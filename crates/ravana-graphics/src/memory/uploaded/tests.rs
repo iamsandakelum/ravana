@@ -34,6 +34,7 @@ const fn asked(bind: u16, borrowed: bool, object_ring: bool) -> Creating {
         initial_data: false,
         ring: object_ring,
         object_ring,
+        taken_ring: false,
     }
 }
 

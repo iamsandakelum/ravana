@@ -141,6 +141,9 @@ fn elements(bytes: &[u8], tag: Tag) -> Vec<Element> {
 struct Row {
     /// Its container's digest.
     digest: [u8; 16],
+    /// The digest its container's header carries, which the translator's
+    /// tables of programs go by; zeros for data that is no container.
+    header: [u8; 16],
     /// Its record's name.
     name: String,
     /// Its stage.
@@ -230,6 +233,7 @@ impl Found {
         wanted: &Wanted,
     ) {
         let digest = digest(data);
+        let header = Container::parse(data).map_or([0; 16], |container| container.digest);
         let finished = &translated.finished;
         let (implicit, quads) = counted(program);
         let rung = rung.map_or("none", Rung::name);
@@ -241,6 +245,7 @@ impl Found {
         if listed {
             self.rows.push(Row {
                 digest,
+                header,
                 name: name.to_owned(),
                 stage: program.stage.name(),
                 wave64: program.wave64,
@@ -430,13 +435,14 @@ fn write_programs(folder: &Path, found: &Found) -> Result<()> {
     let mut rows = found.rows.clone();
     rows.sort_by(|a, b| (a.stage, &a.name).cmp(&(b.stage, &b.name)));
     let mut text = String::from(
-        "digest\tname\tstage\twave\tthreads\tvgprs\trung\timplicit level samples\tquad masks\tpast the mesh cap\tinexact\n",
+        "digest\theader digest\tname\tstage\twave\tthreads\tvgprs\trung\timplicit level samples\tquad masks\tpast the mesh cap\tinexact\n",
     );
     for row in &rows {
         let _ = writeln!(
             text,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             hex(&row.digest),
+            hex(&row.header),
             row.name,
             row.stage,
             if row.wave64 { 64 } else { 32 },

@@ -822,7 +822,9 @@ impl HostList {
     /// runs, spec 03 3.13: what one copy is asked for between two title
     /// copies joins into one range, from the lowest address asked to the
     /// highest end. Nothing for the title's graphics heap fed on the card,
-    /// which the title's statements feed.
+    /// which the title's statements feed, nor for a copy only the card's
+    /// bytes fill; a range first asked over a buffer taken as the card's is
+    /// counted, as title memory there is not what the card wrote.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
             if let Some(object) = copy.object().filter(|object| object.lock_open()) {
@@ -838,6 +840,7 @@ impl HostList {
             *to = (*to).max(end);
             return;
         }
+        memory::taken::note_read(memory::taken::Reader::Refresh, address, length);
         self.refreshing.insert(copy.serial(), self.steps.len());
         self.steps.push(Step::Refresh {
             copy: Arc::clone(copy),
@@ -996,11 +999,12 @@ impl HostList {
 
     /// The card address of the piece `length` bytes of title memory at
     /// `from` are filled into: the one filled already, or a new one with
-    /// its fill step.
+    /// its fill step, a fill from a buffer taken as the card's counted.
     fn fill_piece(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
         if let Some(gpu) = self.scratch.filled(from, length) {
             return Some(gpu);
         }
+        memory::taken::note_read(memory::taken::Reader::Fill, from, length);
         let piece = self.scratch.take(host, length)?;
         self.worked = true;
         self.steps.push(Step::Fill {

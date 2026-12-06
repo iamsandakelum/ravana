@@ -55,6 +55,14 @@ static CARD_STEPS: Number = Number::new("RAVANA_CARD_STEPS");
 /// `RAVANA_CARD_STEP_EACH`, only when 1.
 static EACH: Flag = Flag::new("RAVANA_CARD_STEP_EACH", Rule::OnlyIfOne);
 
+/// Whether a title copy at its place in a list is in the way only of steps
+/// on the card standing behind it, and fills behind it that read only what
+/// it writes read its source: `RAVANA_CARD_STEPS_ORDERED`, only when 1.
+static ORDERED: Flag = Flag::new("RAVANA_CARD_STEPS_ORDERED", Rule::OnlyIfOne);
+
+/// Refusals for a title copy at its place in the way so far.
+static CLASHES: AtomicU64 = AtomicU64::new(0);
+
 /// The bytes of the buffer a submission's steps are copied through: the
 /// most one submission does on the card.
 const BETWEEN: u64 = 4 << 20;
@@ -80,9 +88,9 @@ static POOL: Mutex<Vec<Buffer>> = Mutex::new(Vec::new());
 
 /// Since the last line: fills and title copies done on the card, their
 /// bytes, the copies into the buffers, submissions done so, submissions
-/// refused, submissions done so in part, and the steps flights stop those
-/// left to their lists.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// refused, submissions done so in part, the steps flights stop those left
+/// to their lists, and fills moved to read through copies at their place.
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Why submissions were refused since the last line, and how often.
 static REFUSALS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
@@ -110,6 +118,10 @@ thread_local! {
     /// group: none as `RAVANA_CARD_STEP_EACH` says.
     static EACH_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 
+    /// A test's word, for its own thread alone, on copies at their place in
+    /// order: none as `RAVANA_CARD_STEPS_ORDERED` says.
+    static ORDERED_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+
     /// What the calling test's last submission done on the card made: its
     /// buffer, and each slot pointed there with its offset and bytes.
     static LAST: std::cell::RefCell<Option<Pointed>> = const { std::cell::RefCell::new(None) };
@@ -135,6 +147,23 @@ pub fn last() -> Option<Pointed> {
 #[cfg(test)]
 pub fn force_each(each: Option<bool>) {
     EACH_FORCED.set(each);
+}
+
+/// Has the calling test's submissions take copies at their place in order,
+/// or not, whatever `RAVANA_CARD_STEPS_ORDERED` says; none goes back to it.
+#[cfg(test)]
+pub fn force_ordered(ordered: Option<bool>) {
+    ORDERED_FORCED.set(ordered);
+}
+
+/// Whether copies at their place are taken in order:
+/// `RAVANA_CARD_STEPS_ORDERED`, or a test's word.
+fn ordered() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = ORDERED_FORCED.get() {
+        return forced;
+    }
+    ORDERED.on()
 }
 
 /// Whether a submission the plan would refuse whole has its steps taken
@@ -502,7 +531,7 @@ pub fn take(
             (sides, order),
             reach,
             &writers,
-            (stage >= 2, late && each()),
+            (stage >= 2, late && each(), ordered()),
         ),
     };
     match taken {
@@ -590,17 +619,16 @@ fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, V
 }
 
 /// [`take`] for the steps of `sides` run in `order` that `writers` may
-/// stop, title copies among them when `with_copies`, group by group when
-/// `each`.
+/// stop, chosen as [`choose_steps`] says.
 fn take_steps(
     host: &Host,
     (sides, order): (&mut [Side], &[usize]),
     reach: &[(Reached, (u64, u64))],
     writers: &Writers,
-    (with_copies, each): (bool, bool),
+    rules: (bool, bool, bool),
 ) -> Result<Option<Done>, &'static str> {
-    let (items, seen) = items_of(sides, order, writers);
-    let (chosen, left) = plan::choose_by(&items, with_copies, each)?;
+    let (mut items, seen) = items_of(sides, order, writers);
+    let (chosen, left) = choose_steps(&mut items, &seen, writers, rules)?;
     if chosen.is_empty() {
         return Ok(None);
     }
@@ -1130,11 +1158,80 @@ fn point_slots(
     LAST.set(Some((between.clone(), pointed)));
 }
 
+/// The items of `items` that go to the card and the steps flights stop left
+/// to the processor, title copies among them with `with_copies`, group by
+/// group when `each`; with `ordered`, a title copy at its place in the way
+/// only of what stands behind it and the fills behind it that read only
+/// what it writes moved to read its source, `writers` what flights write.
+/// A refusal for a copy at its place in the way is noted now and then with
+/// the item that met it, `seen` telling which steps they are.
+///
+/// # Errors
+///
+/// Why the submission is refused.
+fn choose_steps(
+    items: &mut [Item],
+    seen: &[Seen],
+    writers: &Writers,
+    (with_copies, each, ordered): (bool, bool, bool),
+) -> Result<(plan::Chosen, usize), &'static str> {
+    if ordered {
+        let flights = |(from, to): (u64, u64)| writers.touches(from, to);
+        let moved = plan::read_behind_copies(items, flights);
+        if moved > 0 {
+            COUNTS[8].fetch_add(moved as u64, Ordering::Relaxed);
+            if plan::reads_behind_copy(items, flights) {
+                return Err(
+                    "a step left to the processor reads what a title copy at its place writes, flights writing its bytes",
+                );
+            }
+        }
+    }
+    plan::choose_by(items, (with_copies, ordered), each).map_err(|refused| {
+        if let Some(clash) = refused.clash {
+            note_clash(items, seen, clash);
+        }
+        refused.why
+    })
+}
+
+/// Notes, the first sixteen times and every 256th after, the title copy at
+/// its place in a list and the item going to the card that met it, their
+/// places among `items` in `clash`, `seen` telling which list and step each
+/// is.
+fn note_clash(items: &[Item], seen: &[Seen], (copy, item): (usize, usize)) {
+    let count = CLASHES.fetch_add(1, Ordering::Relaxed);
+    if count >= 16 && !count.is_multiple_of(256) {
+        return;
+    }
+    let (Some(copied), Some(met), Some(at_copy), Some(at_item)) = (
+        items.get(copy),
+        items.get(item),
+        seen.get(copy),
+        seen.get(item),
+    ) else {
+        return;
+    };
+    let span = |range: (u64, u64)| format!("{:#x}..{:#x}", range.0, range.1);
+    tracing::info!(target: "host", count = count + 1, copy_list = at_copy.side, copy_step = at_copy.step, copy_reads = %span(copied.read), copy_writes = %span(copied.write), item = ?met.kind, item_list = at_item.side, item_step = at_item.step, item_reads = %span(met.read), item_writes = %span(met.write), "a title copy at its place in a list in the way of a step on the card");
+}
+
 /// Says each meter second what was done on the card, the submissions done
-/// so in part with the steps they left to their lists, and why submissions
-/// were refused, a frame of `frames`.
+/// so in part with the steps they left to their lists, the fills moved to
+/// read through copies at their place, and why submissions were refused, a
+/// frame of `frames`.
 fn speak(frames: u64, _long: bool) {
-    let [fills, copies, bytes, spans, done, refused, partial, left] = COUNTS
+    let [
+        fills,
+        copies,
+        bytes,
+        spans,
+        done,
+        refused,
+        partial,
+        left,
+        through,
+    ] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let reasons = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1148,7 +1245,7 @@ fn speak(frames: u64, _long: bool) {
         .map(|&(why, count)| format!("{} {why}", per(count)))
         .collect::<Vec<String>>()
         .join("; ");
-    tracing::info!(target: "host", fills = per(fills), title_copies = per(copies), kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), buffer_copies = per(spans), submissions = per(done), in_part = per(partial), left_to_lists = per(left), refused = per(refused), piecewise = per(pieced), reasons, "steps done on the card per frame (RAVANA_CARD_STEPS)");
+    tracing::info!(target: "host", fills = per(fills), title_copies = per(copies), kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), buffer_copies = per(spans), submissions = per(done), in_part = per(partial), left_to_lists = per(left), through_copies = per(through), refused = per(refused), piecewise = per(pieced), reasons, "steps done on the card per frame (RAVANA_CARD_STEPS)");
 }
 
 /// `count` a frame of `frames` frames.

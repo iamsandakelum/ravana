@@ -23,7 +23,7 @@
 //! buffer. A copy or upload memory that cannot be had takes it out too,
 //! so no copy is ever read before its bytes are there. Its release takes
 //! it out of the registry; lists holding its copy keep it.
-//! `RAVANA_BUFFER_OBJECTS=1` turns the class on, and with
+//! The class is on unless `RAVANA_BUFFER_OBJECTS=0`, and with
 //! `RAVANA_BUFFER_OBJECTS_COUNT=1` objects are registered and counted only,
 //! their buffers copied as before. With `RAVANA_BUFFER_OBJECTS_CHECK=1`
 //! each object's bytes are digested at its registration, at every upload
@@ -46,9 +46,9 @@ use super::factory::{self, Kind};
 use super::finals::{Buffer, Lock};
 use crate::host::Host;
 
-/// Whether buffer objects are registered: `RAVANA_BUFFER_OBJECTS`, only
-/// with 1.
-static BUFFER_OBJECTS: Flag = Flag::new("RAVANA_BUFFER_OBJECTS", Rule::OnlyIfOne);
+/// Whether buffer objects are registered: `RAVANA_BUFFER_OBJECTS`, on
+/// unless 0.
+static BUFFER_OBJECTS: Flag = Flag::new("RAVANA_BUFFER_OBJECTS", Rule::OnUnlessZero);
 
 /// Whether objects are registered and counted only, their buffers copied
 /// as before: `RAVANA_BUFFER_OBJECTS_COUNT`, only with 1.
@@ -151,13 +151,16 @@ pub struct Creating {
     pub ring: bool,
     /// Whether that ring is the ring of buffer objects.
     pub object_ring: bool,
+    /// Whether that ring is one whose members the card writes,
+    /// `super::taken`.
+    pub taken_ring: bool,
 }
 
 impl Creating {
     /// The bind flags the class judges it by: a member of the ring of
     /// buffer objects without its copy-destination bit, where unordered
     /// access is not bound.
-    const fn class_bind(self) -> u16 {
+    pub(crate) const fn class_bind(self) -> u16 {
         if self.object_ring && self.bind & 0x80 == 0 {
             self.bind & !0x100
         } else {
@@ -166,7 +169,7 @@ impl Creating {
     }
 
     /// Whether it is a texture.
-    const fn texture(self) -> bool {
+    pub(crate) const fn texture(self) -> bool {
         self.flags & 0x1F80 == 0x980
     }
 }
@@ -183,6 +186,8 @@ struct Making {
     object: Option<Arc<Object>>,
     /// Why it was left out, when it was.
     out: Option<Out>,
+    /// Whether it was taken as the card's, `super::taken`.
+    taken: bool,
 }
 
 thread_local! {
@@ -582,7 +587,7 @@ fn let_go_over(start: usize, length: usize) {
 /// The game starts making a buffer as `asked` says: this thread's making
 /// under way, until [`create_ended`].
 pub fn creating(asked: Creating) {
-    if !wanted() {
+    if !wanted() && !super::taken::wanted() {
         return;
     }
     MAKING.with(|making| {
@@ -591,6 +596,7 @@ pub fn creating(asked: Creating) {
             registered: None,
             object: None,
             out: None,
+            taken: false,
         });
     });
 }
@@ -621,6 +627,13 @@ pub fn registering(start: u64, width: u64) {
             making.out = Some(Out::ReadBackObject);
             return;
         }
+        if super::taken::registering(asked, start, length) {
+            making.taken = true;
+            return;
+        }
+        if !wanted() {
+            return;
+        }
         match decide(asked.class_bind(), asked.flags, (start, length)) {
             Ok(heap) => {
                 making.object = Some(register(start, length, heap, false));
@@ -637,13 +650,16 @@ pub fn registering(start: u64, width: u64) {
 /// elements times their stride, and one on memory handed to it is
 /// registered when nothing holds that memory and the device made no
 /// resource there, its release heard. A making that allocated and made no
-/// object lets go of the objects over its memory. Whether an object holds
-/// the buffer, so nothing else is made of it.
+/// object lets go of the objects over its memory. Whether an object, or a
+/// take as the card's, holds the buffer, so nothing else is made of it.
 pub fn created(made: Buffer) -> bool {
     let Some(making) = MAKING.with(|making| making.borrow_mut().take()) else {
         return false;
     };
-    if made.memory == 0 || made.length == 0 || making.asked.texture() {
+    if making.taken {
+        return true;
+    }
+    if !wanted() || made.memory == 0 || made.length == 0 || making.asked.texture() {
         return false;
     }
     let allocated = made.flags & ALLOCATED != 0;
@@ -1017,40 +1033,33 @@ static SENDS: Mutex<Sends> = Mutex::new(Sends {
 /// Whether uploads wait for a submission.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// The whole of `object` taken from title memory now, unreadable pages as
-/// zeros, and its copy into `copy` queued ahead of the next submission,
-/// counted as `kind`; where it needs upload memory not made yet, the lock
-/// is let go while it is made. Whether it was queued: not without a host
-/// or upload memory.
-fn queue_whole(object: &Object, copy: &Copy, kind: Counted) -> bool {
-    let length = u64::try_from(object.length).unwrap_or(0);
+/// Title memory `[start, start + length)` taken now, unreadable pages as
+/// zeros, into upload memory, and its copy into the start of `copy` queued
+/// ahead of the next submission, `seen` shown the bytes as they were read;
+/// where it needs upload memory not made yet, the lock is let go while it
+/// is made. Whether it was queued: not without a host or upload memory.
+fn queue_read(start: usize, length: usize, copy: &Copy, seen: impl Fn(&[u8])) -> bool {
+    let bytes = u64::try_from(length).unwrap_or(0);
     let to = copy.shader_buffer().resource.clone();
     let mut made: Option<Made> = None;
     loop {
         let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
         match sends
             .arenas
-            .cut_from(length, &mut made, copy_queue::finished())
+            .cut_from(bytes, &mut made, copy_queue::finished())
         {
             Ok(piece) => {
                 let into = std::ptr::with_exposed_provenance_mut::<u8>(piece.cpu());
-                let place = unsafe { std::slice::from_raw_parts_mut(into, object.length) };
-                super::copy::read_title(object.start, place);
-                if checking() {
-                    let digest = crate::resource::copies::digest_of(place).max(1);
-                    object.hash.store(digest, Ordering::Release);
-                }
+                let place = unsafe { std::slice::from_raw_parts_mut(into, length) };
+                super::copy::read_title(start, place);
+                seen(place);
                 sends.waiting.push(Waiting {
                     piece,
                     to,
                     at: 0,
-                    length,
+                    length: bytes,
                 });
                 QUEUED.store(true, Ordering::Release);
-                drop(sends);
-                object.events.fetch_add(1, Ordering::AcqRel);
-                tally(kind, 1);
-                tally(Counted::UploadBytes, length);
                 return true;
             }
             Err(want) => {
@@ -1066,6 +1075,37 @@ fn queue_whole(object: &Object, copy: &Copy, kind: Counted) -> bool {
             }
         }
     }
+}
+
+/// Title memory `[start, start + length)` taken now into upload memory and
+/// queued for the start of `copy` ahead of the next submission, on the
+/// same queue as the objects' uploads, for a buffer taken as the card's,
+/// `super::taken`. Whether it was queued: not without a host or upload
+/// memory.
+pub(crate) fn queue_range(start: usize, length: usize, copy: &Copy) -> bool {
+    queue_read(start, length, copy, |_| {})
+}
+
+/// The whole of `object` taken from title memory now and its copy into
+/// `copy` queued ahead of the next submission, counted as `kind`, its
+/// digest kept with the check. Whether it was queued: not without a host
+/// or upload memory.
+fn queue_whole(object: &Object, copy: &Copy, kind: Counted) -> bool {
+    let queued = queue_read(object.start, object.length, copy, |place| {
+        if checking() {
+            let digest = crate::resource::copies::digest_of(place).max(1);
+            object.hash.store(digest, Ordering::Release);
+        }
+    });
+    if queued {
+        object.events.fetch_add(1, Ordering::AcqRel);
+        tally(kind, 1);
+        tally(
+            Counted::UploadBytes,
+            u64::try_from(object.length).unwrap_or(0),
+        );
+    }
+    queued
 }
 
 /// Ahead of a submission's lists on `host`: the frame's sweep, with the
