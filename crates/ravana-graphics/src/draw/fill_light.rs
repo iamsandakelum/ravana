@@ -501,6 +501,9 @@ pub(crate) fn after_dispatch(
     if FOLLOWED.fetch_add(1, Ordering::Relaxed) < FOLLOWED_TOLD {
         tracing::info!(target: "d3d12", ?program, size = ?targets.size, share, even, image = ?image.place, depth = ?depth.place, depth_size = ?targets.depth_size, depth_format = depth.shape.format, "the fill light follows a program of the title's");
     }
+    if crate::output::card_times::on() {
+        pc.time_work(host, crate::output::card_times::Program::Own("fill light"));
+    }
     follow(pc.list(), passes, program, &targets, (share, even));
     if program == Program::Reflections {
         tally(Outcome::Ran(rays), settings);

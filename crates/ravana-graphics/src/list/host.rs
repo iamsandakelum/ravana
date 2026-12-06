@@ -197,6 +197,8 @@ pub struct HostList {
     /// When left open for the title's next reset: (title calls + 1, epoch
     /// + 1); zeros when not.
     left_open: (u64, u64),
+    /// Its stamps of the card's clock by program, `RAVANA_CARD_TIMES`.
+    card_times: Option<crate::output::card_times::Stamps>,
     /// Whether it is open, recording.
     open: bool,
     /// Buffers its commands read, kept until its next reset.
@@ -426,6 +428,7 @@ impl HostList {
             title_calls: 0,
             title_writes: 0,
             left_open: (0, 0),
+            card_times: None,
             open: true,
             held: Vec::new(),
             states: Vec::new(),
@@ -1233,6 +1236,13 @@ impl HostList {
         self.close()
     }
 
+    /// Before a piece of work of `program` recorded into it on `host`: the
+    /// card's clock stamped when the program changes, with
+    /// `RAVANA_CARD_TIMES=1`.
+    pub fn time_work(&mut self, host: &Host, program: crate::output::card_times::Program) {
+        crate::output::card_times::work(host, &self.list, &mut self.card_times, program);
+    }
+
     /// Closes the list.
     ///
     /// # Errors
@@ -1242,6 +1252,7 @@ impl HostList {
         self.planes_given_back();
         self.left_open = (0, 0);
         self.indirect.close(&self.list);
+        crate::output::card_times::close(&self.list, &mut self.card_times);
         self.open = false;
         check("Close", unsafe { self.list.Close() })
     }
@@ -1258,6 +1269,9 @@ impl HostList {
     #[track_caller]
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
         self.wait_for_card(std::panic::Location::caller());
+        if let Some(stamps) = self.card_times.take() {
+            crate::output::card_times::landed(stamps);
+        }
         self.sent_under = 0;
         let marks = std::mem::take(&mut self.left_open);
         let untouched = marks != (0, 0)
