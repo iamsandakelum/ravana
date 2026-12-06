@@ -186,6 +186,7 @@ pub fn translate_lifted(
                 signatures: &signatures,
                 options,
                 digest: container.digest,
+                key: lift::key(data),
                 accc_only: container.part(Tag::DXIL).is_none(),
                 modes: LowerModes::default(),
             };

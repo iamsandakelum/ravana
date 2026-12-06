@@ -23,7 +23,7 @@ use super::sections_tests::reduction;
 use super::{LowerInput, LowerOutput, lower};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::ConsoleSignatures;
-use crate::emit::ladder::{Ladder, Rung, WHOLE_WAVE};
+use crate::emit::ladder::{Ladder, Rung, WHOLE_WAVE, wide_skip_keys};
 use crate::emit::switches::{LadderSwitches, WaveLocal, WaveWide};
 use crate::emit::translate::{HostProgram, Options};
 use crate::encode::{
@@ -303,6 +303,7 @@ fn laddered_as(
         signatures: &ConsoleSignatures::default(),
         options: &options,
         digest,
+        key: 0,
         accc_only: false,
         modes: LowerModes::default(),
     }
@@ -744,6 +745,35 @@ fn finds_the_first_lane_of_the_starting_mask() {
             assert_eq!(got, [first, 0, 0, 0], "thread {thread}");
         }
     }
+    let refused = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches {
+            start_masks: false,
+            ..LowerSwitches::default()
+        },
+        modes: LowerModes {
+            pairs: true,
+            ..LowerModes::default()
+        },
+    });
+    assert_eq!(
+        refused.outcome.unwrap_err().reason,
+        "a lane mask exchanged after its block, in a group of several console waves"
+    );
+}
+
+/// The short keys `RAVANA_WAVE_WIDE_SKIP` names: sixteen hex digits each,
+/// commas and spaces between, anything else left out.
+#[test]
+fn wide_skip_names_short_keys() {
+    assert_eq!(
+        wide_skip_keys(Some("0123456789abcdef, FEDCBA9876543210,xyz,1234")),
+        [0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210]
+    );
+    assert_eq!(wide_skip_keys(None), [] as [u64; 0]);
 }
 
 /// The words of a branch the lanes below 16 of each console wave take, in

@@ -240,9 +240,11 @@ fn sections_the_run_does_not_follow_lower_as_they_are() {
 }
 
 /// A reduction in a branch every lane takes alike, whose sums within rows
-/// and across them only joins nothing reads take after the branch, is
-/// followed: in the last resort the program lowers with nothing named
-/// inexact, validates, and every lane stores its console wave's or.
+/// and across them only joins nothing reads take after the branch, the
+/// permlane's register written over whole there, is followed: in the last
+/// resort the program lowers with nothing named inexact, validates, and
+/// every lane stores its console wave's or; counting every join, it is not
+/// followed and named inexact.
 #[test]
 fn joins_nothing_reads_take_nothing_out_of_a_section() {
     let section = reduction("v_or_b32", VALUE, 0, 40);
@@ -255,6 +257,7 @@ fn joins_nothing_reads_take_nothing_out_of_a_section() {
         ],
         section,
         vec![
+            vop1("v_mov_b32", ACROSS, int(0)),
             vop1("v_mov_b32", RESULTS, 40),
             vop1("v_mov_b32", RESULTS + 1, int(0)),
             vop1("v_mov_b32", RESULTS + 2, int(0)),
@@ -288,6 +291,26 @@ fn joins_nothing_reads_take_nothing_out_of_a_section() {
             assert_eq!(got, [or, 0, 0, 0], "thread {thread}");
         }
     }
+    let every_join = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches {
+            section_joins: false,
+            ..LowerSwitches::default()
+        },
+        modes: LowerModes {
+            last_resort: true,
+            ..LowerModes::default()
+        },
+    });
+    assert_eq!(
+        every_join.outcome.unwrap().finished.inexact,
+        [
+            "values of a whole-wave section the run does not follow, 0 where a later write keeps them"
+        ]
+    );
 }
 
 /// Spec 11 3.13.2: a reduction in a branch some lanes of each console wave
