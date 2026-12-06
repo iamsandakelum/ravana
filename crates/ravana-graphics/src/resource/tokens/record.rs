@@ -3,6 +3,7 @@
 //! a plain image.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use super::change::Change;
 use super::detile::Image;
@@ -71,6 +72,9 @@ pub(super) struct Name {
     pub(super) first: u32,
 }
 
+/// The hashes of a texture's pieces, by title level and slice.
+pub(super) type Hashes = BTreeMap<(u32, u32), u64>;
+
 /// A token's record.
 #[derive(Debug)]
 pub(super) struct Record {
@@ -86,6 +90,8 @@ pub(super) struct Record {
     pub(super) shown_name: Option<Name>,
     /// Whether the shown texture holds every piece of its levels.
     pub(super) shown_whole: bool,
+    /// With the store's check, the hashes of the shown texture's pieces.
+    pub(super) shown_hashes: Arc<Hashes>,
     /// The first level of the last change opened.
     pub(super) target: u32,
     /// Changes not complete, oldest first.
@@ -108,6 +114,7 @@ impl Record {
             shown: None,
             shown_name: None,
             shown_whole: false,
+            shown_hashes: Arc::default(),
             target: range.first,
             changes: VecDeque::new(),
             next_change: 0,

@@ -7,7 +7,9 @@
 //! copied in windows: from the ask's start rounded down to a 4 MiB line
 //! to its end rounded up to one; a window stood idle long enough, held by
 //! the table alone, goes at the sweep, and its memory is copied again at
-//! its next use. A copy is made only when the PC's memory has room for it
+//! its next use. A window is made by one thread with no lock of the table
+//! held, those asking for it meanwhile waiting for it alone, as making it
+//! may wait for the card. A copy is made only when the PC's memory has room for it
 //! as the room's account says; otherwise it waits and is made at a later
 //! ask. Every change of the buffer table moves a change counter. A range
 //! in the title's graphics heap fed on the card is the heap's one copy,
@@ -17,7 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
 use super::copy::Copy;
 use super::factory::{self, Kind};
@@ -271,7 +273,18 @@ fn window(host: &Host, address: u64, end: u64) -> Option<Arc<Copy>> {
     Some(copy)
 }
 
-/// The window `key` names, made when there is none.
+/// A window being made: the cell the thread making it fills, and the
+/// threads asking for it meanwhile wait on.
+type Making = Arc<OnceLock<Option<Arc<Copy>>>>;
+
+/// The windows being made, by (start, length).
+static MAKING: Mutex<BTreeMap<(u64, u64), Making>> = Mutex::new(BTreeMap::new());
+
+/// The window `key` names, made when there is none: by one thread, with
+/// no lock of the table held, as making its buffer and card side may wait
+/// for the card a long while and every thread looking up a copy would
+/// wait behind it, the threads asking for the same window meanwhile
+/// waiting for that one alone; put in the table once made.
 fn window_copy(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
     if let Some(copy) = WINDOWS
         .read()
@@ -280,20 +293,53 @@ fn window_copy(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
     {
         return Some(Arc::clone(copy));
     }
-    let mut windows = WINDOWS.write().unwrap_or_else(PoisonError::into_inner);
-    if let Some(copy) = windows.get(&key) {
+    let cell = Arc::clone(
+        MAKING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_default(),
+    );
+    let copy = cell.get_or_init(|| new_window(host, key)).clone();
+    let mut making = MAKING.lock().unwrap_or_else(PoisonError::into_inner);
+    if making
+        .get(&key)
+        .is_some_and(|kept| Arc::ptr_eq(kept, &cell))
+    {
+        making.remove(&key);
+    }
+    copy
+}
+
+/// The window `key` names, the one in the table when another thread put
+/// it there since it was looked for, else made and put there: in the
+/// card's mapped memory where it goes there, `super::mapped`, else in the
+/// PC's; none when the PC's memory has no room for it or no buffer can be
+/// made.
+fn new_window(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
+    if let Some(copy) = WINDOWS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
         return Some(Arc::clone(copy));
     }
-    if !room_for(key.1) {
-        return None;
-    }
-    let buffer = factory::make(host, Kind::Shared, key.1)?;
-    crate::removal::name(&buffer.resource, || {
-        format!("window on title memory at {:#x}, {} bytes", key.0, key.1)
-    });
-    let copy = made(host, key.0, key.1, buffer, true);
-    windows.insert(key, Arc::clone(&copy));
-    drop(windows);
+    let copy = if let Some(mapped) = super::mapped::window(host, key) {
+        mapped
+    } else {
+        if !room_for(key.1) {
+            return None;
+        }
+        let buffer = factory::make_for(host, Kind::Shared, key.1, crate::residency::Maker::Window)?;
+        crate::removal::name(&buffer.resource, || {
+            format!("window on title memory at {:#x}, {} bytes", key.0, key.1)
+        });
+        made(host, key.0, key.1, buffer, true)
+    };
+    WINDOWS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, Arc::clone(&copy));
     super::uploaded::window_made(key.0, key.0.saturating_add(key.1));
     Some(copy)
 }
@@ -353,6 +399,7 @@ pub fn sweep_windows(now: u64, frame: u64, idle: u64) -> (u64, u64) {
     };
     let bytes = gone.iter().map(|copy| copy.range().1).sum();
     let count = u64::try_from(gone.len()).unwrap_or(u64::MAX);
+    super::mapped::let_go(&gone);
     crate::resource::release::elsewhere(gone);
     (count, bytes)
 }

@@ -132,18 +132,41 @@ pub(crate) struct Shelf {
     pub(crate) saves: Vec<Save>,
     /// The backups, newest first.
     pub(crate) copies: Vec<Backup>,
+    /// Whether the saves, when read, held files the newest backup lacks:
+    /// a start backs them up first.
+    pub(crate) changed: bool,
 }
 
 impl Shelf {
-    /// The saves and backups at `places`.
+    /// The saves and backups at `places`, and whether the saves changed
+    /// since the newest backup.
     pub(crate) fn read(places: Places) -> Self {
         let mut saves = places.saves().map_or_default(saves_in);
         saves.sort_by(|a, b| b.written.cmp(&a.written).then_with(|| a.name.cmp(&b.name)));
-        Self {
+        let mut shelf = Self {
             copies: backups_in(&places.backups),
             places,
             saves,
-        }
+            changed: false,
+        };
+        shelf.changed = shelf.differs();
+        shelf
+    }
+
+    /// Whether the saves hold any file and differ from the newest
+    /// backup's, by the size and time of every file: what makes a start
+    /// back them up.
+    fn differs(&self) -> bool {
+        let Some(saves) = self.places.saves() else {
+            return false;
+        };
+        let now = fingerprint(saves);
+        !now.is_empty()
+            && self
+                .copies
+                .first()
+                .map(|backup| fingerprint(&backup.folder.join("saves")))
+                != Some(now)
     }
 
     /// Backs the game's saves and storage up into a folder named for now
@@ -243,18 +266,7 @@ impl Shelf {
     ///
     /// Returns an error when the backup cannot be made.
     pub(crate) fn before_start(&self, game_dir: Option<&Path>) -> Result<()> {
-        let Some(saves) = self.places.saves() else {
-            return Ok(());
-        };
-        let now = fingerprint(saves);
-        if now.is_empty() {
-            return Ok(());
-        }
-        let newest = self
-            .copies
-            .first()
-            .map(|backup| fingerprint(&backup.folder.join("saves")));
-        if newest.as_ref() == Some(&now) {
+        if !self.differs() {
             return Ok(());
         }
         self.back_up(AUTOMATIC, game_dir)?;
@@ -652,6 +664,7 @@ mod tests {
     fn backs_up_and_brings_back() {
         let data = tempfile::tempdir().unwrap();
         let shelf = Shelf::read(places(data.path()));
+        assert!(!shelf.changed);
         assert_eq!(shelf.back_up(ASKED, None).unwrap(), None);
         shelf.before_start(None).unwrap();
         assert!(!data.path().join("save-backups").exists());
@@ -666,8 +679,10 @@ mod tests {
         std::fs::write(storage.join("options"), b"first").unwrap();
         let shelf = Shelf::read(places(data.path()));
         assert_eq!(shelf.saves.len(), 2);
+        assert!(shelf.changed);
         shelf.before_start(None).unwrap();
         let shelf = Shelf::read(places(data.path()));
+        assert!(!shelf.changed);
         assert_eq!(shelf.copies.len(), 1);
         assert_eq!(shelf.copies[0].how, AUTOMATIC);
         assert_eq!(shelf.copies[0].saves, 2);
@@ -686,6 +701,7 @@ mod tests {
         save(data.path(), "Story", b"newest!");
         std::fs::write(storage.join("options"), b"second").unwrap();
         let shelf = Shelf::read(places(data.path()));
+        assert!(shelf.changed);
         let story = shelf
             .saves
             .iter()

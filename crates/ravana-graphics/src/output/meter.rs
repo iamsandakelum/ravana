@@ -320,10 +320,10 @@ pub fn speak(second: &Second, window: usize) {
         .unwrap_or_else(PoisonError::into_inner)
         .map_or_else(Figures::default, |source| source(second.presents));
     super::costs::take().fill(&mut figures, second.presents);
-    if super::overlay::showing() {
-        super::overlay::second(&figures);
-    }
     let (fps, milliseconds) = (second.fps(), second.milliseconds());
+    if super::overlay::showing() {
+        super::overlay::second(&figures, milliseconds);
+    }
     let times = &second.times;
     tracing::info!(
         target: "frame_times",
