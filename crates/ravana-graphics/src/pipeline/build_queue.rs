@@ -804,6 +804,7 @@ fn ask_patiently(
 ) -> Option<Arc<HostPipeline>> {
     if record.left_out().is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        super::left_out::asked(record);
         return None;
     }
     if record.note_asked() {

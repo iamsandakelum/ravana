@@ -6,7 +6,7 @@
 //! that found none never sleeps past it.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,11 @@ pub struct Record {
     asked: OnceLock<(Instant, u64)>,
     /// Whether a draw found it without a result long after its first ask.
     late: AtomicBool,
+    /// The draws and dispatches that asked for it while it is left out,
+    /// since they were last taken.
+    left_out_asks: AtomicU64,
+    /// Whether a draw or dispatch asked for it while it is left out.
+    left_out_asked: AtomicBool,
 }
 
 /// The key of `stages` with `state`: each stage's name and short hash in
@@ -128,6 +133,8 @@ impl Record {
             ready: Condvar::new(),
             asked: OnceLock::new(),
             late: AtomicBool::new(false),
+            left_out_asks: AtomicU64::new(0),
+            left_out_asked: AtomicBool::new(false),
         }
     }
 
@@ -162,6 +169,20 @@ impl Record {
     /// ask: whether this is the first time.
     pub fn note_late(&self) -> bool {
         !self.late.swap(true, Ordering::AcqRel)
+    }
+
+    /// Notes that a draw or dispatch asked for it while it is left out:
+    /// whether this is the first time.
+    pub fn note_left_out_ask(&self) -> bool {
+        self.left_out_asks.fetch_add(1, Ordering::Relaxed);
+        !self.left_out_asked.load(Ordering::Relaxed)
+            && !self.left_out_asked.swap(true, Ordering::AcqRel)
+    }
+
+    /// The draws and dispatches that asked for it while it is left out
+    /// since they were last taken.
+    pub fn take_left_out_asks(&self) -> u64 {
+        self.left_out_asks.swap(0, Ordering::Relaxed)
     }
 
     /// Its key.
