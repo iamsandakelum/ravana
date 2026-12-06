@@ -2161,9 +2161,8 @@ mod tests {
     /// RTX 40 off and two; an RTX 30 and any other card off alone, saying
     /// why; a saved six on an RTX 40 reads held to two, is listed at the
     /// end unhonoured, and a step takes it to what the card offers; two on
-    /// an RTX 30 reads off on this card; DLSS's frames without their files
-    /// say so, as upscaling does; and the presets, whose frame generation
-    /// is off, step through on every card.
+    /// an RTX 30 reads off on this card; and DLSS's frames without their
+    /// files say so, as upscaling does.
     #[test]
     fn frames_follow_the_card() {
         let mut config = config(PathBuf::from("home"));
@@ -2259,6 +2258,12 @@ mod tests {
         let changes = step(Setting::FrameGeneration, &mut config, forty, false);
         assert_eq!(changes[0].value, None);
         assert_eq!(config.graphics.frame_generation, FrameGeneration::Off);
+    }
+
+    /// The presets set frame generation off, which every card offers, so
+    /// they step through all four on any card.
+    #[test]
+    fn presets_step_on_every_card() {
         for series in [
             RtxSeries::None,
             RtxSeries::Older,
