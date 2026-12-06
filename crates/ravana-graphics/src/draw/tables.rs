@@ -210,29 +210,42 @@ pub struct FreshKey {
     pub written: u64,
 }
 
+/// What a list readied a table's views at: the stamp of what they rest
+/// on, as [`Readied`] keeps it, and whether a storing stage read them.
+pub type ReadyAt = ([u64; 4], bool);
+
 /// The tables a list made afresh, each with the first of the scratch
-/// slots it took and the title handle it was made from, held until the
-/// list is reset.
+/// slots it took, the title handle it was made from and what its views
+/// were last made readable at, held until the list is reset.
 #[derive(Debug, Default)]
 pub struct FreshTables {
-    /// The first slot and the title handle of each, by key.
-    made: HashMap<FreshKey, (u32, u64)>,
+    /// The first slot, the title handle and the readying of each, by key.
+    made: HashMap<FreshKey, (u32, u64, Option<ReadyAt>)>,
     /// The tables the latest bind took, made or found again: root slot,
     /// first slot and how many.
     latest: Vec<(u8, u32, u32)>,
 }
 
 impl FreshTables {
-    /// The first slot of the table made as `key` says and the title handle
-    /// it was made from, when there is one.
-    pub fn get(&self, key: &FreshKey) -> Option<(u32, u64)> {
+    /// The first slot of the table made as `key` says, the title handle it
+    /// was made from and what its views were last made readable at, when
+    /// there is one.
+    pub fn get(&self, key: &FreshKey) -> Option<(u32, u64, Option<ReadyAt>)> {
         self.made.get(key).copied()
     }
 
     /// Notes the table made as `key` says at slot `first` from the title
-    /// handle `handle`.
+    /// handle `handle`, its views not made readable yet.
     pub fn insert(&mut self, key: FreshKey, (first, handle): (u32, u64)) {
-        self.made.insert(key, (first, handle));
+        self.made.insert(key, (first, handle, None));
+    }
+
+    /// Notes that the views of the table made as `key` says were made
+    /// readable at `ready`.
+    pub fn readied(&mut self, key: &FreshKey, ready: ReadyAt) {
+        if let Some(entry) = self.made.get_mut(key) {
+            entry.2 = Some(ready);
+        }
     }
 
     /// Forgets them all, as the list's slots are given back.
@@ -571,6 +584,7 @@ mod tests {
         let mut tables = FreshTables::default();
         tables.begin_bind();
         tables.insert(key, (640, 0x4000));
+        tables.readied(&key, ([1, 2, 3, 4], true));
         tables.took(2, 640, 9);
         tables.took(0, 700, 3);
         assert_eq!(tables.taken(2), Some((640, 9)));
@@ -578,7 +592,10 @@ mod tests {
         assert_eq!(tables.taken(1), None);
         tables.begin_bind();
         assert_eq!(tables.taken(2), None);
-        assert_eq!(tables.get(&key), Some((640, 0x4000)));
+        assert_eq!(
+            tables.get(&key),
+            Some((640, 0x4000, Some(([1, 2, 3, 4], true))))
+        );
         tables.took(2, 640, 9);
         tables.reset();
         assert_eq!((tables.taken(2), tables.get(&key)), (None, None));

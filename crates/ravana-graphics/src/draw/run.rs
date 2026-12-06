@@ -373,15 +373,8 @@ impl Copies for CardHeaps<'_> {
     }
 
     fn locate(&mut self, address: u64) -> Option<Held> {
-        let copy = self.list.copy_at(self.host, address, 1)?;
-        let gpu = copy.gpu_at(address)?;
-        let (start, bytes) = copy.range();
-        let buffer = copy.shader_buffer();
-        Some(Held {
-            gpu,
-            rest: (start + bytes).checked_sub(address)?,
-            room: (buffer.gpu + buffer.size).checked_sub(gpu)?,
-        })
+        let (gpu, rest, room) = self.list.held_at(self.host, address)?;
+        Some(Held { gpu, rest, room })
     }
 
     fn fill(&mut self, address: u64, length: u64) -> Option<u64> {
@@ -503,7 +496,7 @@ impl Heaps for CardHeaps<'_> {
             if !self.list.readied(key, stores) {
                 readable(self.host, self.list, heap, slot, stores);
             }
-            heap_pass::table_slot(heap, slot, true);
+            table_slot(heap, slot, true, self.list.backlog_batch(heap));
             unsafe { views::slot(self.list.number(), address) };
             return;
         }
@@ -530,23 +523,28 @@ impl Heaps for CardHeaps<'_> {
             hash: unsafe { records_hash_at(start, table.count) },
             written: self.list.scratch.written(),
         };
-        let (first, made, moved) = if let Some((first, from)) = self.list.tables.get(&key) {
-            (first, false, from != table.handle)
-        } else {
-            let first = self
-                .list
-                .take_from(pc, table.count, || heap.made_card_side())?;
-            for number in 0..table.count {
-                self.make_fresh_slot(pc, heap, first_title + number, first + number);
-            }
-            self.list.tables.insert(key, (first, table.handle));
-            (first, true, false)
-        };
+        let (first, made, moved, ready) =
+            if let Some((first, from, ready)) = self.list.tables.get(&key) {
+                (first, false, from != table.handle, ready)
+            } else {
+                let first = self
+                    .list
+                    .take_from(pc, table.count, || heap.made_card_side())?;
+                for number in 0..table.count {
+                    self.make_fresh_slot(pc, heap, first_title + number, first + number);
+                }
+                self.list.tables.insert(key, (first, table.handle));
+                (first, true, false, None)
+            };
         laps.lap(FreshPart::Found as usize);
-        let mut batch = heap_pass::backlog_batch(heap);
         if made || moved {
             for number in (0..table.count).filter(|&number| !table.reads(number)) {
-                table_slot(heap, first_title + number, false, batch.as_mut());
+                table_slot(
+                    heap,
+                    first_title + number,
+                    false,
+                    self.list.backlog_batch(heap),
+                );
             }
         }
         constants::table(made);
@@ -555,27 +553,37 @@ impl Heaps for CardHeaps<'_> {
             .filter(|&number| table.reads(number))
             .map(|number| first_title + number);
         for slot in read.clone() {
-            table_slot(heap, slot, true, batch.as_mut());
+            table_slot(heap, slot, true, self.list.backlog_batch(heap));
         }
         laps.lap(FreshPart::Noted as usize);
         if made || moved {
+            let number = self.list.number();
             for slot in read.clone() {
-                heap_pass::mirror_tabled(self.host, self.list, (pc, heap), slot, batch.as_mut());
+                let batch = self.list.backlog_batch(heap);
+                heap_pass::mirror_tabled(self.host, number, (pc, heap), slot, batch);
             }
         }
         laps.lap(FreshPart::Mirrored as usize);
+        let stamp = self.list.ready_stamp();
+        let readied = stamp.is_some() && ready == stamp.map(|stamp| (stamp, table.stores));
         for slot in read {
             let Some(handle) = heap.handle(slot) else {
                 continue;
             };
-            let key = unsafe { record::read(handle, VIEW_TAG) }
-                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
-            if unsafe { constant_view(handle) }.is_none() && !self.list.readied(key, table.stores) {
-                readable(self.host, self.list, heap, slot, table.stores);
+            if !readied {
+                let record = unsafe { record::read(handle, VIEW_TAG) }
+                    .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+                if unsafe { constant_view(handle) }.is_none()
+                    && !self.list.readied(record, table.stores)
+                {
+                    readable(self.host, self.list, heap, slot, table.stores);
+                }
             }
             unsafe { views::slot(self.list.number(), handle) };
         }
-        drop(batch);
+        if !readied && let Some(stamp) = self.list.ready_stamp() {
+            self.list.tables.readied(&key, (stamp, table.stores));
+        }
         laps.lap(FreshPart::Readied as usize);
         first.checked_mul(DESCRIPTOR_BYTES)
     }
@@ -811,8 +819,7 @@ enum FreshPart {
     /// The texture slots read made in the PC heap for programs picking
     /// them by index.
     Mirrored = 2,
-    /// The views read made readable and noted for kept frames, and the
-    /// backlog changes applied.
+    /// The views read made readable and noted for kept frames.
     Readied = 3,
 }
 
