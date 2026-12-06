@@ -22,6 +22,7 @@ use std::path::PathBuf;
 
 use ravana_core::choices::{self, Context, Handed, Setting, State};
 use ravana_core::config::{Config, ConfigOverrides};
+use ravana_core::graphics::RtxSeries;
 use ravana_core::settings;
 use ravana_graphics::output::overlay::menu::{Applies, Book, Outcome, Page, Row};
 use ravana_title::hooks::{Group, Takes, offered};
@@ -52,6 +53,7 @@ const PAGES: [(&str, &[Setting]); 4] = [
         &[
             Setting::Preset,
             Setting::Upscaling,
+            Setting::DlssModel,
             Setting::Sharpening,
             Setting::FrameGeneration,
             Setting::Textures,
@@ -127,8 +129,8 @@ fn took_line(label: &str, value: &str, took: Option<Takes>) -> String {
 }
 
 /// What the settings' values are read against in the game's process: the
-/// main display and its refresh, the card's memory, whether it is an NVIDIA
-/// RTX card by its name, whether Ravana knows the build, `known`, whether
+/// main display and its refresh, the card's memory, its RTX series by its
+/// name, whether Ravana knows the build, `known`, whether
 /// the game's ray-tracing structures are built and whether DLSS started.
 fn context(known: bool) -> Context {
     let card = ravana_d3d::probe::preferred_card().ok();
@@ -140,9 +142,9 @@ fn context(known: bool) -> Context {
     Context {
         display: output.map(|output| (output.width, output.height)),
         refresh,
-        rtx: card
+        series: card
             .as_ref()
-            .is_some_and(|card| card.name.to_ascii_uppercase().contains("RTX")),
+            .map_or(RtxSeries::None, |card| RtxSeries::of_name(&card.name)),
         card_memory: card.map_or(0, |card| card.memory),
         known,
         structures: ravana_graphics::structures::on(),
@@ -381,7 +383,7 @@ impl Book for Settings {
         let now = live(setting) && read.context.dlss;
         if now {
             let graphics = &read.config.graphics;
-            let strength = graphics.sharpening_runs(read.context.rtx, read.context.dlss);
+            let strength = graphics.sharpening_runs(read.context.series, read.context.dlss);
             ravana_graphics::upscale::sharpen::set(strength);
         }
         let value = titled(&choices::shown(setting, &read.config, read.context).value);
@@ -399,6 +401,7 @@ fn live(setting: Setting) -> bool {
 #[cfg(test)]
 mod tests {
     use ravana_core::choices::Setting;
+    use ravana_core::graphics::RtxSeries;
 
     use ravana_graphics::output::overlay::menu::Applies;
     use ravana_title::hooks::Takes;
@@ -483,10 +486,10 @@ mod tests {
     }
 
     /// The sharpening of DLSS's picture is listed on the Graphics page
-    /// under the upscaling and takes hold at once while DLSS runs, else at
-    /// the next start, every other setting of Ravana's own at the next
-    /// start; left to Ravana it reads 0.5 with DLSS, even one chosen here
-    /// for the next start, and off with the game's own.
+    /// under the upscaling and DLSS's model and takes hold at once while
+    /// DLSS runs, else at the next start, every other setting of Ravana's
+    /// own at the next start; left to Ravana it reads 0.5 with DLSS, even
+    /// one chosen here for the next start, and off with the game's own.
     #[test]
     fn sharpening_takes_hold_at_once() {
         use ravana_core::graphics::{DlssMode, Upscaling};
@@ -495,13 +498,10 @@ mod tests {
             .find(|(title, _)| *title == "Graphics")
             .unwrap()
             .1;
-        let at = graphics
-            .iter()
-            .position(|&setting| setting == Setting::Sharpening);
-        let upscaling = graphics
-            .iter()
-            .position(|&setting| setting == Setting::Upscaling);
-        assert_eq!(at, upscaling.map(|place| place + 1));
+        let place = |wanted: Setting| graphics.iter().position(|&setting| setting == wanted);
+        let under = |setting: Setting| place(setting).map(|at| at + 1);
+        assert_eq!(place(Setting::DlssModel), under(Setting::Upscaling));
+        assert_eq!(place(Setting::Sharpening), under(Setting::DlssModel));
         assert!(live(Setting::Sharpening));
         let lively = Setting::ALL.into_iter().filter(|&setting| live(setting));
         assert_eq!(lively.count(), 1);
@@ -520,7 +520,7 @@ mod tests {
         );
         assert_eq!(row.applies, Applies::NextStart);
         read.context.dlss = true;
-        read.context.rtx = true;
+        read.context.series = RtxSeries::Forty;
         assert_eq!(read.row(Setting::Sharpening).applies, Applies::Now);
         assert_eq!(read.row(Setting::Upscaling).applies, Applies::NextStart);
     }
@@ -549,7 +549,7 @@ mod tests {
                 display: None,
                 refresh: None,
                 card_memory: 0,
-                rtx: false,
+                series: RtxSeries::None,
                 known: true,
                 structures: false,
                 dlss: false,
