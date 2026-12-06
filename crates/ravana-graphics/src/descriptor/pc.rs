@@ -977,9 +977,8 @@ fn make_slot_in(
         .as_ref()
         .and_then(|view| make_view(host, staging, view, for_draw));
     let made = shows.is_some();
-    if !made
-        && !for_draw
-        && let (Some(old), Some(new)) = (before, view.as_ref())
+    if let (Some(old), Some(new)) = (before, view.as_ref())
+        && ((!made && !for_draw) || held_for(shows.as_ref(), old, new, handle))
         && super::kin::keeps(old, new)
     {
         return Slot::Kept;
@@ -997,6 +996,33 @@ fn make_slot_in(
     }
     pc.hold(pc_slot, shows.and_then(|shows| shows.held));
     if made { Slot::Made } else { Slot::Null }
+}
+
+/// Whether a slot at title handle `handle` showing `old`, rewritten with
+/// `new`, whose view now `shows`, keeps showing `old`, as the reference
+/// holds a slot: holds on, both views of placed textures or texture
+/// objects that read as one another, and the copy `new` shows one the
+/// title fills that no upload has filled yet, so the slot is held until it
+/// is, the hold noted. The draw that rewrote the slot still asks the new
+/// copy's upload from its record.
+fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usize) -> bool {
+    let Some(Shows {
+        held: Some(Held::Texture(copy)),
+    }) = shows
+    else {
+        return false;
+    };
+    let filled_by_title =
+        copy.flags() & (copies::RENDER_TARGET | copies::DEPTH_STENCIL | copies::UNORDERED) == 0;
+    if !standin::holds()
+        || !filled_by_title
+        || copies::shown_yet(copy)
+        || !super::kin::keeps(old, new)
+    {
+        return false;
+    }
+    standin::hold(handle, copy);
+    true
 }
 
 /// The title address and bytes of the constant view recorded at the
