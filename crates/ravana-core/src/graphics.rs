@@ -665,6 +665,10 @@ impl Graphics {
                 "RAVANA_FRAME_GENERATION",
                 self.frame_generation.key().to_owned(),
             ),
+            (
+                "RAVANA_TEXTURE_DETAIL",
+                self.texture_detail.key().to_owned(),
+            ),
             ("RAVANA_AMBIENT", self.dark_areas_value()),
         ]);
         variables
@@ -942,6 +946,7 @@ mod tests {
                 ("RAVANA_RAY_TRACING", String::from("hardware")),
                 ("RAVANA_UPSCALING", String::from("dlss-quality")),
                 ("RAVANA_FRAME_GENERATION", String::from("dlss-2x")),
+                ("RAVANA_TEXTURE_DETAIL", String::from("all")),
                 ("RAVANA_AMBIENT", String::from("off")),
             ]
         );
@@ -951,6 +956,7 @@ mod tests {
                 ("RAVANA_RAY_TRACING", String::from("off")),
                 ("RAVANA_UPSCALING", String::from("game")),
                 ("RAVANA_FRAME_GENERATION", String::from("off")),
+                ("RAVANA_TEXTURE_DETAIL", String::from("auto")),
                 ("RAVANA_AMBIENT", String::from("0.8")),
             ]
         );

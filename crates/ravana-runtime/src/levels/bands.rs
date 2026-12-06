@@ -43,13 +43,14 @@ extern "system" fn choose(d2: f32, thresholds: *const f32, n: u32, scale: f32) -
 }
 
 /// Puts [`choose`] in the place of the game's band choice in the image at
-/// `base` by `hooks`, its start checked first, when `RAVANA_TEXTURE_DETAIL`
-/// names a setting other than `all`, which, like the switch unset, leaves
-/// the game its own: whether it went in, said either way.
+/// `base` by `hooks`, its start checked first, unless the texture detail
+/// is `all`, which leaves the game its own: whether it went in, said
+/// either way.
 pub(super) fn install(base: usize, hooks: &Hooks) -> bool {
-    let Some(setting) = detail::asked().filter(|&setting| setting != TextureDetail::All) else {
+    let setting = detail::setting();
+    if setting == TextureDetail::All {
         return false;
-    };
+    }
     let site = hooks.mip_levels.band;
     match unsafe { detour::replace(base + site.offset, site.start, choose as *const () as usize) } {
         Ok(()) => {

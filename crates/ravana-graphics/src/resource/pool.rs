@@ -8,25 +8,26 @@
 //! 16 MiB in the PC's; a copy of more than half a block keeps an
 //! allocation of its own, as does one the card renders, holds depth in or
 //! writes, one of many samples or with a clear value, and one laid out in
-//! a pipe or bank mode. A piece is the tightest free range of the first
-//! block with one for it at its alignment; it comes back when the last
-//! reference to its texture goes, an object the texture holds telling so,
-//! and is used again 2.5 seconds later, when nothing the card was told
-//! before is still running. Each sweep lets go of the empty blocks past
-//! those kept: 64 while the card uses under 85 % of its budget, else 2,
-//! and in the PC's memory at most 8, 1 while the PC is short and none
-//! while its commit is critical; the PC's pool makes 64 blocks at most, a
-//! GiB, and none while the PC is short or upload buffers are refused. A
-//! copy the card has no room for takes free
-//! space in the card's blocks before the PC's memory. With
-//! `RAVANA_TEXTURE_PACK=1` a piece comes from the fullest block with a
-//! place for it rather than the first, so the emptier blocks drain and go,
-//! and the card keeps one empty block, none while it uses its budget. `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of
-//! its own again. Textures placed on 4 KiB are cut from blocks of their
-//! own in the card's memory, as tens of thousands of pieces of a few KiB
-//! taken and given back among pieces of megabytes leave free space in
-//! which no larger texture fits. The meter's longer line tells the blocks
-//! and what lies in them.
+//! a pipe or bank mode. A piece is the tightest free range of the
+//! fullest block with one for it at its alignment, so the emptier blocks
+//! drain as textures go; it comes back when the last reference to its
+//! texture goes, an object the texture holds telling so, and is used
+//! again 2.5 seconds later, when nothing the card was told before is
+//! still running. Each sweep lets go of the empty blocks past those kept:
+//! one, none while the card uses its budget, and in the PC's memory at
+//! most 8, 1 while the PC is short and none while its commit is critical;
+//! the PC's pool makes 64 blocks at most, a GiB, and none while the PC is
+//! short or upload buffers are refused. `RAVANA_TEXTURE_PACK=0` takes the
+//! first block with a place instead and keeps 64 empty blocks while the
+//! card uses under 85 % of its budget, else 2. A copy the card has no
+//! room for takes free space in the card's blocks before the PC's memory.
+//! `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of its own
+//! again. Textures placed on 4 KiB, those of 128 KiB or less unless
+//! `RAVANA_SMALL_TEXTURES=0`, are cut from blocks of their own in the
+//! card's memory, as tens of thousands of pieces of a few KiB taken and
+//! given back among pieces of megabytes leave free space in which no
+//! larger texture fits. The meter's longer line tells the blocks and what
+//! lies in them.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -55,24 +56,24 @@ static POOL: Flag = Flag::new("RAVANA_TEXTURE_POOL", Rule::OnUnlessZero);
 
 /// Whether a piece comes from the fullest block with a place for it and
 /// the card keeps one empty block, none while it uses its budget:
-/// `RAVANA_TEXTURE_PACK`, only when set to 1.
-static PACK: Flag = Flag::new("RAVANA_TEXTURE_PACK", Rule::OnlyIfOne);
+/// `RAVANA_TEXTURE_PACK`, on unless 0.
+static PACK: Flag = Flag::new("RAVANA_TEXTURE_PACK", Rule::OnUnlessZero);
 
-/// The empty blocks the card keeps with `RAVANA_TEXTURE_PACK=1` while it
-/// uses less than its budget.
+/// The empty blocks the card keeps, its blocks packed, while it uses less
+/// than its budget.
 const PACKED_KEPT: usize = 1;
 
 /// Whether a texture of 128 KiB or less at the default 64 KiB placement is
 /// placed on 4 KiB where the host allows it and it then takes less, as the
 /// title streams tens of thousands of textures smaller than 64 KiB, each
 /// taking that at the default, cut in the card's memory from blocks of
-/// such textures alone: `RAVANA_SMALL_TEXTURES`, only when set to 1.
-static SMALL_TEXTURES: Flag = Flag::new("RAVANA_SMALL_TEXTURES", Rule::OnlyIfOne);
+/// such textures alone: `RAVANA_SMALL_TEXTURES`, on unless 0.
+static SMALL_TEXTURES: Flag = Flag::new("RAVANA_SMALL_TEXTURES", Rule::OnUnlessZero);
 
-/// Whether the tests place small textures on 4 KiB whatever the switch
-/// says.
+/// Whether the tests place small textures on the default placement
+/// whatever the switch says.
 #[cfg(test)]
-pub(crate) static SMALL_TESTED: AtomicBool = AtomicBool::new(false);
+pub(crate) static SMALL_OFF_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// The bytes, at the default placement, up to which a texture is placed on
 /// 4 KiB where the host allows it.
@@ -90,11 +91,11 @@ pub fn small_placed() -> u64 {
 }
 
 /// Whether small textures are placed on 4 KiB, as `RAVANA_SMALL_TEXTURES`
-/// says or a test has it.
+/// says, unless a test has them on the default placement.
 fn small_textures() -> bool {
     #[cfg(test)]
-    if SMALL_TESTED.load(Ordering::Relaxed) {
-        return true;
+    if SMALL_OFF_TESTED.load(Ordering::Relaxed) {
+        return false;
     }
     SMALL_TEXTURES.on()
 }

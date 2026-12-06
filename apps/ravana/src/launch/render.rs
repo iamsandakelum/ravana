@@ -1919,17 +1919,18 @@ mod tests {
         (now, if days < 0 { at - shift } else { at + shift })
     }
 
-    /// The screen the design draws: DLSS Balanced set and every download
-    /// here, four saves the newest written yesterday at 23:12 and changed
-    /// since the six backups, the newest made today at 13:50, and the log
-    /// of the last start, today at 14:02, holding two warnings; Ravana's
-    /// home shown where it is on any PC.
+    /// The screen the design draws: DLSS Balanced set and its row chosen,
+    /// every download here, four saves the newest written yesterday at
+    /// 23:12 and changed since the six backups, the newest made today at
+    /// 13:50, and the log of the last start, today at 14:02, holding two
+    /// warnings; Ravana's home shown where it is on any PC.
     fn designed() -> Screen {
         let mut screen = screen();
         let home = PathBuf::from(r"%LOCALAPPDATA%\Ravana");
         screen.config.home = home.clone();
         screen.file = Some(home.join("ravana.toml"));
         screen.config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
+        screen.row = row_of(choices::Setting::Upscaling);
         screen.kept = Extra::ALL.to_vec();
         let (today, newest) = clock_at(-1, 23, 12);
         screen.today = Some(today);
@@ -1985,14 +1986,14 @@ mod tests {
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   preset              balanced · not yet           │ upscaling                          the game's own by default │
+│   preset              balanced · DLSS Balanced     │ upscaling                          the game's own by default │
 │ » upscaling         < DLSS Balanced > · 1484x835   │   the game's own          as the console                     │
 │   frame generation    off                          │   DLAA                    2560x1440 · every pixel            │
 │   ray tracing         off · no rays                │   DLSS Quality            1706x960 · 44% of the pixels       │
 │   frame rate          30 a second · as the console │ ● DLSS Balanced           1484x835 · 34% of the pixels       │
 │   display             fullscreen                   │   DLSS Performance        1280x720 · 25% of the pixels       │
 │   output              auto · 2560x1440             │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
-│   textures            auto · not yet               │ Enter starts the game                                        │
+│   textures            auto · on demand             │ Enter starts the game                                        │
 │   card memory         auto · 8 GB on this card     │ · the 4 saves are backed up first                            │
 │   dark areas          0.8 · Ravana's default       │ · the pipelines are built before play                        │
 │   console             Xbox Series X                │ · DLSS rebuilds 1484x835 to 2560x1440                        │
@@ -2017,14 +2018,14 @@ mod tests {
 │ RAVANA 1.0.0 · ready to play                                        1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
-│   preset              balanced · not yet           │ upscaling    the game's own by default │
+│   preset              balanced · DLSS Balanced     │ upscaling    the game's own by default │
 │ » upscaling         < DLSS Balanced > · 1484x835   │ DLSS draws the scene smaller and       │
 │   frame generation    off                          │ NVIDIA's model rebuilds the detail at  │
 │   ray tracing         off · no rays                │ the output's size; the game's own      │
 │   frame rate          30 a second · as the console │ upscaler is the one the console uses.  │
 │   display             fullscreen                   │   the game's own                       │
 │   output              auto · 2560x1440             │   DLAA                    2560x1440    │
-│   textures            auto · not yet               │   DLSS Quality            1706x960     │
+│   textures            auto · on demand             │   DLSS Quality            1706x960     │
 │   card memory         auto · 8 GB on this card     │ ● DLSS Balanced           1484x835     │
 │   dark areas          0.8 · Ravana's default       │   DLSS Performance        1280x720     │
 │   console             Xbox Series X                │   DLSS Ultra Performance  853x480      │
@@ -2400,7 +2401,10 @@ mod tests {
         settings.row = row_of(choices::Setting::Preset);
         assert_eq!(
             band_of(&render(&settings, 118, 32, &PLAIN)),
-            [choices::Setting::Preset.about(), "Not in this build yet."]
+            [
+                choices::Setting::Preset.about(),
+                "As the console by default."
+            ]
         );
         settings.row = row_of(choices::Setting::Output);
         assert_eq!(
@@ -2681,14 +2685,14 @@ mod tests {
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   preset              balanced · not yet           │ get FSR                                   AMD FSR SDK v2.4.0 │
+│   preset              balanced · DLSS Balanced     │ get FSR                                   AMD FSR SDK v2.4.0 │
 │   upscaling           DLSS Balanced · 1484x835     │ Enter fetches FSR                                            │
 │   frame generation    off                          │ · about 83 MB from AMD's GitHub                              │
 │   ray tracing         off · no rays                │ · every file checked by AMD's signature                      │
 │   frame rate          30 a second · as the console │ · kept in Ravana's data folder                               │
 │   display             fullscreen                   │ · then back here saying what was kept                        │
 │   output              auto · 2560x1440             │ then Enter starts the game                                   │
-│   textures            auto · not yet               │ · the 4 saves are backed up first                            │
+│   textures            auto · on demand             │ · the 4 saves are backed up first                            │
 │   card memory         auto · 8 GB on this card     │ · the pipelines are built before play                        │
 │   dark areas          0.8 · Ravana's default       │ · DLSS rebuilds 1484x835 to 2560x1440                        │
 │   console             Xbox Series X                │ · fullscreen on the 2560x1600 display                        │
