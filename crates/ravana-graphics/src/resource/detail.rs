@@ -9,13 +9,14 @@
 //! levels on the card and read them again from the files to grow them
 //! back. Textures loaded whole keep every level.
 //!
-//! `RAVANA_TEXTURE_DETAIL`: unset, the game's own band choice stays; at
+//! `RAVANA_TEXTURE_DETAIL`, as the settings' Textures row sets it: at
 //! `on-demand` one level is taken off while the card's use stands over the
 //! target the kept textures keep it under, a second while it stands over
 //! its budget a while after the first, each given back once the use, with
 //! what that drop freed, fits under the target with room to spare and the
-//! drop has held a while; `auto` is `all` on a card with 12 GB of memory
-//! of its own or more and `on-demand` below it; `all` takes nothing off.
+//! drop has held a while; `auto`, the default, is `all` on a card with 12
+//! GB of memory of its own or more and `on-demand` below it; `all` leaves
+//! the game its own band choice.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -26,8 +27,7 @@ use ravana_core::switches::Text;
 use super::tokens::Figures;
 use crate::host::Host;
 
-/// `RAVANA_TEXTURE_DETAIL`: `auto`, `all` or `on-demand`; unset, the game's
-/// own band choice.
+/// `RAVANA_TEXTURE_DETAIL`: `auto`, the default, `all` or `on-demand`.
 static DETAIL: Text = Text::new("RAVANA_TEXTURE_DETAIL");
 
 /// The most levels taken off: the bands are four and the coarsest stays.
@@ -172,10 +172,13 @@ const fn slot(below: u32) -> usize {
     }
 }
 
-/// The setting `RAVANA_TEXTURE_DETAIL` names; none when it is unset or
-/// names no setting, the game's own band choice then staying.
-pub fn asked() -> Option<TextureDetail> {
-    DETAIL.get().and_then(|text| text.parse().ok())
+/// The setting `RAVANA_TEXTURE_DETAIL` names: `auto`, the default, when it
+/// is unset or names no setting.
+pub fn setting() -> TextureDetail {
+    DETAIL
+        .get()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_default()
 }
 
 /// Whether levels come on demand with `setting` on a card of `own` bytes
@@ -224,10 +227,7 @@ pub fn look(host: &Host, (used, budget, line): (u64, u64, u64), now: u64) {
     if !PLACED.load(Ordering::Relaxed) {
         return;
     }
-    let Some(setting) = asked() else {
-        return;
-    };
-    if !on_demand(setting, own_memory(host)) {
+    if !on_demand(setting(), own_memory(host)) {
         return;
     }
     let figures = Figures {
