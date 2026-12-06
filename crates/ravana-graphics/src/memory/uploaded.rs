@@ -729,9 +729,16 @@ fn held_elsewhere(start: usize, length: usize) -> Option<Out> {
     (object || resource).then_some(Out::Over)
 }
 
-/// The making under way on this thread is over, made or not.
+/// The making under way on this thread is over, made or not: one still
+/// under way here failed, as a made buffer's return takes it, and gives
+/// back the buffer it took as the card's.
 pub fn create_ended() {
-    MAKING.with(|making| making.borrow_mut().take());
+    let Some(making) = MAKING.with(|making| making.borrow_mut().take()) else {
+        return;
+    };
+    if let (true, Some((start, _))) = (making.taken, making.registered) {
+        super::taken::failed(start);
+    }
 }
 
 /// The game gives back the memory at `memory` it allocated for a buffer:
