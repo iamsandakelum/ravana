@@ -21,6 +21,7 @@ mod crash;
 mod exit;
 mod heap;
 mod image;
+mod levels;
 mod libraries;
 mod lock;
 mod notices;
@@ -357,6 +358,7 @@ fn bootstrap() -> Result<u32, String> {
     ravana_input::install(image.base_address(), BUILD.get());
     ravana_prompts::install(image.base_address(), BUILD.get());
     pager::install(image.base_address(), BUILD.get())?;
+    levels::install(image.base_address(), BUILD.get());
     heap::install(image.base_address(), BUILD.get());
     combined::install(image.base_address(), BUILD.get());
     rays::install(image.base_address(), BUILD.get());

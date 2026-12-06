@@ -230,6 +230,9 @@ pub struct HostList {
     /// The buffer objects it read while a write lock on them was open, once
     /// each, whose bytes go up ahead of its submission.
     open_uses: Vec<Arc<memory::uploaded::Object>>,
+    /// The write locks opened on buffer objects as it last looked for the
+    /// open ones its heaps show.
+    opened_seen: u64,
     /// The value of the submit fence its last submission was given; 0 when
     /// it has gone in none since its last reset.
     sent_under: u64,
@@ -435,6 +438,7 @@ impl HostList {
             declared: Vec::new(),
             declaring: HashSet::new(),
             open_uses: Vec::new(),
+            opened_seen: 0,
             sent_under: 0,
             uploads: Vec::new(),
             kept: Vec::new(),
@@ -480,9 +484,15 @@ impl HostList {
         self.title_writes
     }
 
-    /// Defers a write until the list has run: something that does work.
+    /// Defers a write until the list has run: something that does work. A
+    /// buffer object it lands in leaves its class now, as its copy would
+    /// never see it.
     pub fn defer(&mut self, write: Deferred) {
         self.worked = true;
+        memory::uploaded::destination(
+            u64::try_from(write.address).unwrap_or(0),
+            u64::try_from(write.bytes).unwrap_or(0),
+        );
         self.deferred.push(write);
     }
 
@@ -815,15 +825,8 @@ impl HostList {
     /// which the title's statements feed.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
-            if let Some(object) = copy.object()
-                && object.lock_open()
-                && !self
-                    .open_uses
-                    .iter()
-                    .any(|known| Arc::ptr_eq(known, &object))
-            {
-                memory::uploaded::used_open();
-                self.open_uses.push(object);
+            if let Some(object) = copy.object().filter(|object| object.lock_open()) {
+                self.note_open_use(object);
             }
             return;
         }
@@ -874,6 +877,32 @@ impl HostList {
     /// The buffer objects it read while a write lock on them was open.
     pub fn open_uses(&self) -> &[Arc<memory::uploaded::Object>] {
         &self.open_uses
+    }
+
+    /// Notes that its commands read the buffer object `object` while a
+    /// write lock on it is open, once: its bytes as they are at the
+    /// submission go up ahead of it.
+    pub fn note_open_use(&mut self, object: Arc<memory::uploaded::Object>) {
+        if !self
+            .open_uses
+            .iter()
+            .any(|known| Arc::ptr_eq(known, &object))
+        {
+            memory::uploaded::used_open();
+            self.open_uses.push(object);
+        }
+    }
+
+    /// Whether a write lock opened on a buffer object since it last asked,
+    /// noted as seen: the open objects its heaps show are to be noted
+    /// again.
+    pub fn opened_moved(&mut self) -> bool {
+        let now = memory::uploaded::opened();
+        if now == self.opened_seen {
+            return false;
+        }
+        self.opened_seen = now;
+        true
     }
 
     /// Notes the value of the submit fence the submission it goes in was
@@ -1254,6 +1283,7 @@ impl HostList {
         self.declared.clear();
         self.declaring.clear();
         self.open_uses.clear();
+        self.opened_seen = 0;
         self.uploads.clear();
         self.kept.clear();
         self.alive.clear();

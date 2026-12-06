@@ -432,6 +432,22 @@ impl PcHeap {
         slots
     }
 
+    /// The slots whose views hold a copy of title memory `picked` picks.
+    pub fn holding_memory(
+        &self,
+        picked: impl Fn(&Arc<crate::memory::copy::Copy>) -> bool,
+    ) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for map in &self.held {
+            let map = map.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.extend(map.iter().filter_map(|(&slot, held)| match held {
+                Held::Memory(copy) if picked(copy) => Some(slot),
+                _ => None,
+            }));
+        }
+        slots
+    }
+
     /// Gives back `count` scratch slots from heap slot `first`, as a list
     /// that took them does once it has run, letting go of what they held;
     /// slots before the scratch are left alone.
@@ -823,6 +839,27 @@ pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> b
             return;
         };
         for slot in pc.holding(&picked) {
+            if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
+                built.store(0, Ordering::Release);
+            }
+            rebuild_slot(host, &pc, title, slot, true);
+        }
+    });
+}
+
+/// Makes again from their records, for draws, the PC slots of every
+/// visible title heap whose views hold a copy of title memory `picked`
+/// picks, each slot's record taken as never built: a buffer object's copy
+/// that left its class, whose memory another copy answers for from then on.
+pub fn remake_holding_memory(
+    host: &Host,
+    picked: impl Fn(&Arc<crate::memory::copy::Copy>) -> bool,
+) {
+    super::heap::each_visible(|title| {
+        let Some(pc) = title.card_side() else {
+            return;
+        };
+        for slot in pc.holding_memory(&picked) {
             if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
                 built.store(0, Ordering::Release);
             }
