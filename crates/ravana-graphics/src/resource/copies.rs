@@ -2178,7 +2178,7 @@ impl Unwatched {
 /// can tell whether the copy still holds what memory holds; with
 /// `RAVANA_PASS_LOOKS` at 0 none is noted for an upload the write log
 /// called for, as before. A read that finds the memory not all there is
-/// never staged, as [`left_partly`] says, the copy left as it was and the
+/// never staged, as `left_partly` says, the copy left as it was and the
 /// texture due, and that memory is not read again until all of it is
 /// mapped. A copy holding the levels from its base on reads
 /// and watches only the bytes those levels lie in, spec 07 3.5, as the
