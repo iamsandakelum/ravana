@@ -222,8 +222,10 @@ fn megabytes(bytes: u64) -> f64 {
 
 /// Says once a meter second what looking for shaders' writes took, when
 /// it took anything: on the processor, the bytes snapshotted, compared
-/// and merged; on the card, the pieces compared and those fetched.
-fn speak(_frames: u64, _long: bool) {
+/// and merged; on the card, the pieces compared and those fetched; and
+/// the milliseconds a frame of `frames` the landings' copying back spent
+/// in its parts.
+fn speak(frames: u64, _long: bool) {
     let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
     let (snapshotted, compared, merged) = (take(&SNAPSHOTTED), take(&COMPARED), take(&MERGED));
     if snapshotted + compared > 0 {
@@ -238,6 +240,13 @@ fn speak(_frames: u64, _long: bool) {
     let jobs = take(&LAND_JOBS);
     if pieces > 0 {
         tracing::info!(target: "d3d12", pieces, fetched, fetch_lists = lists, fetched_mb = format_args!("{:.1}", megabytes(bytes)), land_jobs = jobs, "pieces compared on the card");
+    }
+    let [fetching, merging, snapshots] = BACK_PARTS
+        .each_ref()
+        .map(|total| total.swap(0, Ordering::Relaxed));
+    if fetching + merging + snapshots > 0 {
+        let ms = |micros: u64| format!("{:.1}", millis_a_frame(micros, frames));
+        tracing::info!(target: "d3d12", fetching_ms = ms(fetching), merging_ms = ms(merging), snapshots_ms = ms(snapshots), "the copying back of landings, a frame: fetching pieces from the card and waiting for them, merging them, and merging copies without a card side from their snapshots");
     }
     let (own, direct) = ravana_watch::merge::counts();
     let own_pieces = own.saturating_sub(LANDINGS_SEEN[0].swap(own, Ordering::Relaxed));
@@ -254,6 +263,30 @@ pub type Declared = (Arc<Copy>, u64, u64);
 
 /// The most results buffers kept for compares to come.
 const SPARE_RESULTS: usize = 8;
+
+/// Since the line: the microseconds a landing's copying back spent
+/// fetching pieces from the card, waited for, merging what was fetched,
+/// and merging the copies without a card side from their snapshots.
+static BACK_PARTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `micros` microseconds as milliseconds a frame of `frames` frames.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn millis_a_frame(micros: u64, frames: u64) -> f64 {
+    micros as f64 / frames.max(1) as f64 / 1000.0
+}
+
+/// Adds the microseconds since `since` to [`BACK_PARTS`] at `part`.
+fn spent_since(part: usize, since: Instant) {
+    if let Some(total) = BACK_PARTS.get(part) {
+        total.fetch_add(
+            u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
 
 /// The buffers the compares and the fetch use.
 #[derive(Debug, Default)]
@@ -858,6 +891,7 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
     }
     FETCHED.fetch_add(pieces_flagged, Ordering::Relaxed);
     fetch_and_merge(host, &cut, flying.then_some(behind));
+    let snapping = Instant::now();
     if WIDE_BACK.on() {
         let changed = changed_wide(&held);
         if LAND.on() {
@@ -874,6 +908,7 @@ fn land_plans(host: &Host, plans: Vec<Plan>, flying: bool) {
             give_back_snapshot(before);
         }
     }
+    spent_since(2, snapping);
     for declared in &done {
         for (copy, ranges) in declared {
             copy.done(ranges);
@@ -1237,15 +1272,19 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64, u64)], flying: Optio
             }
         }
     };
+    let fetching = Instant::now();
     let aside = flying.is_some() && super::fetch::run(host, record);
     if !aside {
         run_on_card(host, |list| record(list.list()));
     }
+    spent_since(0, fetching);
     for count in &FETCHES {
         count.fetch_add(1, Ordering::Relaxed);
     }
+    let merging = Instant::now();
     if LAND.on() {
         land_in_jobs(flagged, &places, fetch.cpu, flying);
+        spent_since(1, merging);
         return;
     }
     let mut landings = ravana_watch::merge::Landings::default();

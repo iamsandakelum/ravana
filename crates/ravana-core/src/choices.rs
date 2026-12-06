@@ -59,6 +59,8 @@ pub enum Setting {
     Upscaling,
     /// Frames DLSS makes between the game's.
     FrameGeneration,
+    /// How the game's traced light, reflections and shadows are made.
+    RayTracing,
     /// How often the game makes a frame.
     FrameRate,
     /// How the window is shown.
@@ -79,10 +81,11 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting, top to bottom.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Preset,
         Self::Upscaling,
         Self::FrameGeneration,
+        Self::RayTracing,
         Self::FrameRate,
         Self::Display,
         Self::Output,
@@ -99,6 +102,7 @@ impl Setting {
             Self::Preset => "preset",
             Self::Upscaling => "upscaling",
             Self::FrameGeneration => "frame generation",
+            Self::RayTracing => "ray tracing",
             Self::FrameRate => "frame rate",
             Self::Display => "display",
             Self::Output => "output",
@@ -121,6 +125,9 @@ impl Setting {
             }
             Self::FrameGeneration => {
                 "DLSS shows extra frames between the ones the game draws: smoother motion, slightly later response. The window must have focus."
+            }
+            Self::RayTracing => {
+                "The game's traced light, reflections and shadows. Off lights the world without rays; on the shader cores keeps the console's picture, slowly."
             }
             Self::FrameRate => {
                 "How often the game makes a frame; it was made for 30. Faster rates, up to 120 and unlimited, are untested and can change how it plays."
@@ -150,14 +157,16 @@ impl Setting {
     }
 
     /// Whether a start honours the setting: the runtime takes DLSS
-    /// upscaling and DLSS's frame generation with it, but neither the
-    /// presets nor the textures' setting count yet; dark areas get the
-    /// share of the light estimate asked for, and pipelines are built
-    /// before play from the book of those the game made.
+    /// upscaling and DLSS's frame generation with it, and ray tracing off or
+    /// on the shader cores, but neither the presets nor the textures'
+    /// setting count yet; dark areas get the share of the light estimate
+    /// asked for, and pipelines are built before play from the book of
+    /// those the game made.
     pub const fn honoured(self) -> bool {
         match self {
             Self::Preset | Self::Textures => false,
             Self::FrameGeneration
+            | Self::RayTracing
             | Self::Upscaling
             | Self::FrameRate
             | Self::Display
@@ -392,15 +401,18 @@ fn frame_choices() -> [FrameGeneration; 6] {
 /// How `setting` reads in a list of settings with `config` against
 /// `context`: what a start cannot honour yet reads "not yet" in
 /// place of its note, FSR upscaling, FSR's frame generation, DLSS choosing
-/// its frames and a borderless window among it.
+/// its frames, ray tracing on the card's hardware and a borderless window
+/// among it.
 pub fn shown(setting: Setting, config: &Config, context: Context) -> Shown {
     let mut shown = value(setting, config, context);
     let fsr =
         setting == Setting::Upscaling && matches!(config.graphics.upscaling, Upscaling::Fsr(_));
     let frames = setting == Setting::FrameGeneration
         && !frame_choices().contains(&config.graphics.frame_generation);
+    let rays =
+        setting == Setting::RayTracing && !ray_choices().contains(&config.graphics.ray_tracing);
     let borderless = setting == Setting::Display && config.display == DisplayMode::Borderless;
-    if !setting.honoured() || fsr || frames || borderless {
+    if !setting.honoured() || fsr || frames || rays || borderless {
         shown.note = vec![NOT_YET_BRIEF.to_owned()];
         NOT_YET_BRIEF.clone_into(&mut shown.brief);
     } else if !applies(setting, config, context) {
@@ -425,6 +437,7 @@ pub fn applies(setting: Setting, config: &Config, context: Context) -> bool {
         Setting::Preset
         | Setting::Upscaling
         | Setting::FrameGeneration
+        | Setting::RayTracing
         | Setting::FrameRate
         | Setting::Display
         | Setting::Output
@@ -516,6 +529,18 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
                 copy.graphics.frame_generation = value;
             },
         ),
+        Setting::RayTracing => RayTracing::ALL
+            .into_iter()
+            .map(|tracing| {
+                let mut copy = config.clone();
+                copy.graphics.ray_tracing = tracing;
+                Choice {
+                    shown: value(list.setting, &copy, list.context),
+                    current: tracing == graphics.ray_tracing,
+                    honoured: ray_choices().contains(&tracing),
+                }
+            })
+            .collect(),
         Setting::FrameRate => list.of(&FrameRate::ALL, config.frame_rate, |copy, value| {
             copy.frame_rate = value;
         }),
@@ -618,6 +643,12 @@ fn dark_areas_kept(share: f32) -> Option<f32> {
     ((share - DARK_AREAS_UNSET).abs() > f32::EPSILON).then_some(share)
 }
 
+/// The ray tracing this build offers: off, and the game's own rays on the
+/// shader cores; the card's ray-tracing hardware is listed, not offered.
+const fn ray_choices() -> [RayTracing; 2] {
+    [RayTracing::Off, RayTracing::Software]
+}
+
 /// The upscaling this build offers: the game's own and DLSS's modes.
 fn upscaling_choices() -> Vec<Upscaling> {
     Upscaling::ALL
@@ -681,6 +712,15 @@ pub fn value(setting: Setting, config: &Config, context: Context) -> Shown {
         },
         Setting::Upscaling => upscaling_shown(graphics.upscaling, config, context),
         Setting::FrameGeneration => Shown::new(frames_words(graphics.frame_generation), ""),
+        Setting::RayTracing => match graphics.ray_tracing {
+            RayTracing::Off => Shown::parts("off", &["no rays", "dark areas filled in"], ""),
+            RayTracing::Software => Shown::parts(
+                "on the shader cores",
+                &["slow", "the console's picture"],
+                "slow",
+            ),
+            RayTracing::Hardware => Shown::parts("hardware", &[NOT_YET], NOT_YET_BRIEF),
+        },
         Setting::FrameRate => rate_shown(config.frame_rate, context.refresh),
         Setting::Display => match config.display {
             DisplayMode::Fullscreen => Shown::parts("fullscreen", &["straight to the display"], ""),
@@ -864,6 +904,9 @@ pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool)
         Setting::Upscaling => stepped(&upscaling_choices(), graphics.upscaling, back)
             .map(|next| graphics.upscaling = next)
             .is_some(),
+        Setting::RayTracing => stepped(&ray_choices(), graphics.ray_tracing, back)
+            .map(|next| graphics.ray_tracing = next)
+            .is_some(),
         Setting::FrameRate => stepped(&FrameRate::ALL, config.frame_rate, back)
             .map(|next| config.frame_rate = next)
             .is_some(),
@@ -926,6 +969,7 @@ pub fn reset(config: &mut Config) -> Vec<Change> {
                 config.graphics.frame_generation = FrameGeneration::default();
             }
             Setting::Upscaling => config.graphics.upscaling = Upscaling::default(),
+            Setting::RayTracing => config.graphics.ray_tracing = RayTracing::default(),
             Setting::FrameRate => config.frame_rate = FrameRate::default(),
             Setting::Display => config.display = DisplayMode::default(),
             Setting::Output => config.output = Output::default(),
@@ -956,6 +1000,10 @@ pub fn writes(setting: Setting, config: &Config) -> Vec<Change> {
         Setting::FrameGeneration => match graphics.frame_generation {
             FrameGeneration::Off => Change::clear("graphics", "frame_generation"),
             frames => Change::set("graphics", "frame_generation", quoted(frames.key())),
+        },
+        Setting::RayTracing => match graphics.ray_tracing {
+            RayTracing::Off => Change::clear("graphics", "ray_tracing"),
+            tracing => Change::set("graphics", "ray_tracing", quoted(tracing.key())),
         },
         Setting::FrameRate => match config.frame_rate {
             FrameRate::Thirty => Change::clear("game", "frame_rate"),
@@ -1564,13 +1612,14 @@ mod tests {
     }
 
     /// Reset puts back what a start honours, the dark areas' light, frame
-    /// generation and pipelines built before play among them, and keeps the
-    /// rest as the file holds it.
+    /// generation, ray tracing and pipelines built before play among them,
+    /// and keeps the rest as the file holds it.
     #[test]
     fn reset_keeps_what_this_build_lacks() {
         let mut config = config(PathBuf::from("home"));
         config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
         config.graphics.frame_generation = FrameGeneration::Dlss4x;
+        config.graphics.ray_tracing = RayTracing::Software;
         config.graphics.texture_detail = TextureDetail::All;
         config.graphics.dark_areas = Some(1.2);
         config.frame_rate = FrameRate::Sixty;
@@ -1578,10 +1627,11 @@ mod tests {
         config.warm = false;
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 9);
+        assert_eq!(cleared.len(), 10);
         assert_eq!(config.graphics.dark_areas, None);
         assert_eq!(config.graphics.upscaling, Upscaling::Game);
         assert_eq!(config.graphics.frame_generation, FrameGeneration::Off);
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Off);
         assert_eq!(config.frame_rate, FrameRate::Thirty);
         assert_eq!(config.graphics.texture_detail, TextureDetail::All);
         assert_eq!(config.console, Console::SeriesX);
@@ -1606,6 +1656,7 @@ mod tests {
             (Setting::Display, false),
             (Setting::Output, false),
             (Setting::CardMemory, false),
+            (Setting::RayTracing, false),
             (Setting::FrameRate, false),
             (Setting::FrameRate, false),
             (Setting::Warm, false),
@@ -1624,6 +1675,7 @@ mod tests {
         assert_eq!(read.display, DisplayMode::Windowed);
         assert_eq!(read.frame_rate, FrameRate::Sixty);
         assert!(!read.warm);
+        assert_eq!(read.graphics.ray_tracing, RayTracing::Software);
         assert_eq!(read.graphics, config.graphics);
         if std::env::var_os("RAVANA_OUTPUT").is_none() {
             assert_eq!(read.output, Output::P2160);
@@ -1639,6 +1691,7 @@ mod tests {
         assert!(!text.contains("frame_generation"), "{text}");
         assert!(!text.contains("frame_rate"), "{text}");
         assert!(!text.contains("vram_limit"), "{text}");
+        assert!(!text.contains("ray_tracing"), "{text}");
     }
 
     /// A card's memory reads in whole gigabytes, rounded up as cards are
@@ -1661,8 +1714,8 @@ mod tests {
     }
 
     /// The dark areas' light stands in for what the game's rays would bring,
-    /// so it is honoured with ray tracing off and on the shader cores while
-    /// the game's structures are not built, as now by default; with them
+    /// so it is honoured with ray tracing off, as by default, and on the
+    /// shader cores while the game's structures are not built; with them
     /// built, or on the ray-tracing hardware, it reads only with ray
     /// tracing off, offers its values unhonoured, keeps its value against
     /// the arrows, and says why; every other setting stays as it was.
@@ -1670,16 +1723,15 @@ mod tests {
     fn dark_areas_only_with_ray_tracing_off() {
         let mut config = config(PathBuf::from("home"));
         let at = laptop();
-        assert_eq!(config.graphics.ray_tracing, RayTracing::Software);
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Off);
         assert!(honoured(Setting::DarkAreas, &config, at));
         assert_eq!(why_not(Setting::DarkAreas, &config, at), None);
-        config.graphics.ray_tracing = RayTracing::Off;
+        config.graphics.ray_tracing = RayTracing::Software;
         assert!(honoured(Setting::DarkAreas, &config, at));
         let built = Context {
             structures: true,
             ..at
         };
-        config.graphics.ray_tracing = RayTracing::Software;
         assert!(!honoured(Setting::DarkAreas, &config, built));
         config.graphics.ray_tracing = RayTracing::Hardware;
         for context in [at, built] {
@@ -1713,6 +1765,87 @@ mod tests {
                 .filter(|setting| *setting != Setting::DarkAreas)
                 .all(|setting| applies(setting, &config, built))
         );
+    }
+
+    /// Ray tracing reads off by default, with no rays and dark areas filled
+    /// in; lists the shader cores, noted slow, and the card's hardware as
+    /// not in this build yet, which the arrows never reach; steps to the
+    /// shader cores and back, stopping at the ends, writing the key and
+    /// taking it out at off; set to the hardware by hand it reads not yet,
+    /// and a step takes it back to off; and the dark areas follow it.
+    #[test]
+    fn ray_tracing_steps_off_and_on_the_shader_cores() {
+        let mut config = config(PathBuf::from("home"));
+        let at = laptop();
+        let read = shown(Setting::RayTracing, &config, at);
+        assert_eq!(
+            (read.value.as_str(), read.note_text().as_str()),
+            ("off", "no rays · dark areas filled in")
+        );
+        assert!(honoured(Setting::RayTracing, &config, at));
+        assert_eq!(why_not(Setting::RayTracing, &config, at), None);
+        assert_eq!(
+            default_words(Setting::RayTracing, &config, at),
+            "off by default"
+        );
+        let listed = choices(Setting::RayTracing, &config, at);
+        assert_eq!(
+            read_out(&listed),
+            [
+                "*off | no rays · dark areas filled in",
+                "on the shader cores | slow · the console's picture",
+                "hardware | not in this build yet"
+            ]
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .map(|choice| choice.honoured)
+                .collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        assert_eq!(step(Setting::RayTracing, &mut config, at, true), NONE);
+        let changes = step(Setting::RayTracing, &mut config, at, false);
+        assert_eq!(
+            (
+                changes[0].table,
+                changes[0].key,
+                changes[0].value.as_deref()
+            ),
+            ("graphics", "ray_tracing", Some("\"software\""))
+        );
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Software);
+        assert_eq!(
+            shown(Setting::RayTracing, &config, at).note_text(),
+            "slow · the console's picture"
+        );
+        assert_eq!(step(Setting::RayTracing, &mut config, at, false), NONE);
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Software);
+        let changes = step(Setting::RayTracing, &mut config, at, true);
+        assert_eq!(
+            (changes[0].key, changes[0].value.as_deref()),
+            ("ray_tracing", None)
+        );
+        config.graphics.ray_tracing = RayTracing::Hardware;
+        let read = shown(Setting::RayTracing, &config, at);
+        assert_eq!(
+            (
+                read.value.as_str(),
+                read.note_text().as_str(),
+                read.brief.as_str()
+            ),
+            ("hardware", NOT_YET_BRIEF, NOT_YET_BRIEF)
+        );
+        assert!(
+            choices(Setting::RayTracing, &config, at)
+                .iter()
+                .any(|choice| choice.current && !choice.honoured)
+        );
+        assert!(!honoured(Setting::DarkAreas, &config, at));
+        let changes = step(Setting::RayTracing, &mut config, at, false);
+        assert_eq!(changes[0].value, None);
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Off);
+        assert!(honoured(Setting::DarkAreas, &config, at));
     }
 
     /// A setting handed in whose console value is known reads its value

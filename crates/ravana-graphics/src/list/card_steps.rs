@@ -66,6 +66,10 @@ static EACH: Flag = Flag::new("RAVANA_CARD_STEP_EACH", Rule::OnUnlessZero);
 /// it writes read its source: `RAVANA_CARD_STEPS_ORDERED`, on unless 0.
 static ORDERED: Flag = Flag::new("RAVANA_CARD_STEPS_ORDERED", Rule::OnUnlessZero);
 
+/// Whether table fills are planned by the bytes the title's views read:
+/// `RAVANA_FILL_TRUE_SIZE`, only with 1, until a run has shown it.
+static TRUE_SIZE: Flag = Flag::new("RAVANA_FILL_TRUE_SIZE", Rule::OnlyIfOne);
+
 /// Refusals for a title copy at its place in the way so far.
 static CLASHES: AtomicU64 = AtomicU64::new(0);
 
@@ -127,6 +131,10 @@ thread_local! {
     /// A test's word, for its own thread alone, on copies at their place in
     /// order: none as `RAVANA_CARD_STEPS_ORDERED` says.
     static ORDERED_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+
+    /// A test's word, for its own thread alone, on planning fills by the
+    /// bytes their views read: none as `RAVANA_FILL_TRUE_SIZE` says.
+    static TRUE_SIZE_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 
     /// What the calling test's last submission done on the card made: its
     /// buffer, and each slot pointed there with its offset and bytes.
@@ -282,14 +290,17 @@ enum To {
     Slots,
 }
 
-/// A step done on the card: what it is, its bytes, its level, its place
-/// in the buffer and where it puts the bytes.
+/// A step done on the card: what it is, its bytes, the room its place
+/// takes, its level, its place in the buffer and where it puts the bytes.
 #[derive(Debug)]
 struct Op {
     /// The step.
     seen: Seen,
     /// The bytes.
     length: u64,
+    /// The bytes its place takes in the buffer: a fill's whole piece, whose
+    /// slots' views reach past the bytes the title's views read.
+    room: u64,
     /// Its level.
     level: u32,
     /// Its place among the buffer's places.
@@ -563,6 +574,47 @@ pub fn take(
     }
 }
 
+/// Where the buffer's bytes end with the room each of `ops` takes from its
+/// place among `places`, past `end`, the end of the bytes copied in.
+fn room_end(ops: &[Op], places: &[Place], end: u64) -> u64 {
+    ops.iter()
+        .filter_map(|op| places.get(op.place).map(|place| place.at + op.room))
+        .fold(end, u64::max)
+}
+
+/// The bytes the step `seen` of `sides` takes in a buffer: a fill's whole
+/// piece; 0 for any other step, which takes its bytes alone.
+fn room_of(sides: &[Side], seen: Seen) -> u64 {
+    sides
+        .get(seen.side)
+        .and_then(|side| side.host.steps().get(seen.step))
+        .map_or(0, |step| match step {
+            Step::Fill { length, .. } => *length,
+            _ => 0,
+        })
+}
+
+/// Whether table fills are planned by the bytes the title's views read,
+/// with `RAVANA_FILL_TRUE_SIZE=1`: a piece's bytes past those, there for
+/// the PC's 256, are left out of what the plan reads and of the copy into
+/// the steps' buffer, so a fill behind a title copy at its place that
+/// writes all the title's view reads goes to the card from the copy's
+/// source.
+pub fn true_size() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TRUE_SIZE_FORCED.get() {
+        return forced;
+    }
+    TRUE_SIZE.on()
+}
+
+/// Makes this thread's tests plan fills by the bytes their views read or
+/// not as `forced` says; none to follow the switch again.
+#[cfg(test)]
+pub fn force_true_size(forced: Option<bool>) {
+    TRUE_SIZE_FORCED.set(forced);
+}
+
 /// Whether title memory `[from, to)` holds bytes only the card has: a
 /// buffer taken as the card's holds some of it, or it lies in the alias
 /// pool while the pool is the card's; title memory there has none of the
@@ -599,7 +651,8 @@ fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, V
                     } else {
                         plan::Kind::SharedFill
                     };
-                    (kind, (*from, from + length), (0, 0), *into)
+                    let read = held.host.fill_read(*into, *length);
+                    (kind, (*from, from + read), (0, 0), *into)
                 }
                 Step::Expand(expansion) => {
                     let bytes = (expansion.rectangles * 3 * expansion.stride) as u64;
@@ -706,6 +759,7 @@ fn take_steps(
         ops.push(Op {
             seen: seen[index],
             length,
+            room: room_of(sides, seen[index]).max(length),
             level,
             place,
             to,
@@ -716,6 +770,7 @@ fn take_steps(
     }
     let (mut spans, mut end) = lay_out(&mut places, JOIN);
     place_pieced(pieced, &mut ops, &mut places, (&mut spans, &mut end));
+    let end = room_end(&ops, &places, end);
     if end > BETWEEN {
         return Err("more than a submission's buffer holds");
     }

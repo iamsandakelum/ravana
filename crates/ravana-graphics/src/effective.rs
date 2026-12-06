@@ -372,8 +372,8 @@ mod tests {
         assert!(told[1..].iter().all(|line| line.kind == Some("AMD FSR")));
     }
 
-    /// The defaults run as asked for: one line, the game's own upscaler,
-    /// told without a warning.
+    /// The defaults run as asked for: ray tracing off, then the game's own
+    /// upscaler, each told without a warning.
     #[test]
     fn defaults_run_as_asked() {
         let effective = Effective::of(
@@ -383,17 +383,21 @@ mod tests {
             Err(NOT_FETCHED),
             Err(NOT_FETCHED),
         );
+        assert_eq!(effective.ray_tracing.runs, RayTracing::Off);
         assert_eq!(effective.ray_tracing.why, None);
         assert_eq!(effective.upscaling.why, None);
         assert_eq!(effective.frame_generation.why, None);
+        let told = lines(&effective);
+        assert_eq!(told.len(), 2);
+        assert!(!told[0].warns && told[0].message.starts_with("ray tracing: off"));
         assert_eq!(
-            lines(&effective),
-            [Line {
+            told[1],
+            Line {
                 warns: false,
                 message: String::from("upscaling: the game's own upscaler, as the console"),
                 kind: None,
                 reason: None,
-            }]
+            }
         );
     }
 
@@ -488,7 +492,7 @@ mod tests {
         );
         assert_eq!(
             read::<RayTracing>("RAVANA_RAY_TRACING", None),
-            RayTracing::Software
+            RayTracing::Off
         );
         assert_eq!(
             read::<Upscaling>("RAVANA_UPSCALING", Some("sharper")),

@@ -10,6 +10,7 @@
 //! a second. The preparing is told again in its parts, on a line of its
 //! own, so a slow frame names what the submitting thread spent it on.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -69,10 +70,31 @@ pub enum Part {
     /// Waits for flights in the air to land: for what a submission reads,
     /// for stale bytes under their writes, and for the sweep.
     FlightWaits,
+    /// Clearing the way for the lists, its flight waits left out: what the
+    /// submission reaches worked out, and the steps on the card planned
+    /// and recorded.
+    Clearing,
+    /// The plans of what the lists' shaders write, their sends, rehashes
+    /// and snapshots left out, with the read-back objects' copies behind
+    /// the lists.
+    Plans,
+    /// What goes ahead of the lists: the clamps' budgets, the buffer
+    /// objects used under open locks, the registry's and the streamed
+    /// levels' sends and the takes' overlays.
+    Ahead,
+    /// The lists put on the queue with their stamps and compares, and the
+    /// submission sent into the flights' line.
+    Queueing,
 }
 
 /// The parts counted.
-pub const PARTS: usize = 12;
+pub const PARTS: usize = 16;
+
+thread_local! {
+    /// The microseconds of preparing's parts counted on this thread, which
+    /// a part around them leaves out, [`timed_outer`].
+    static PARTED: Cell<u64> = const { Cell::new(0) };
+}
 
 /// Microseconds counted of each kind since the last take.
 static MICROS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -105,10 +127,27 @@ pub fn add(cost: Cost, elapsed: Duration, bytes: u64) {
 
 /// Counts `elapsed` of preparing's `part`.
 pub fn add_part(part: Part, elapsed: Duration) {
-    let spent = micros(elapsed);
+    add_part_micros(part, micros(elapsed));
+}
+
+/// Counts `spent` microseconds of preparing's `part`, on this thread too.
+fn add_part_micros(part: Part, spent: u64) {
     if spent != 0 {
         PART_MICROS[part as usize].fetch_add(spent, Ordering::Relaxed);
+        PARTED.with(|parted| parted.set(parted.get().saturating_add(spent)));
     }
+}
+
+/// Runs `work`, counting as preparing's `part` its time less the parts
+/// counted within it on this thread, so a part around others counts only
+/// its own; its result.
+pub fn timed_outer<T>(part: Part, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let before = PARTED.with(Cell::get);
+    let result = work();
+    let within = PARTED.with(Cell::get).saturating_sub(before);
+    add_part_micros(part, micros(started.elapsed()).saturating_sub(within));
+    result
 }
 
 /// Runs `work`, counting its time as preparing's `part`; its result.

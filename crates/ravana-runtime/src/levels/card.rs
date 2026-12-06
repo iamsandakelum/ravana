@@ -24,8 +24,8 @@ use super::reader::{self, ReaderCalls};
 use super::views::{self, ViewCalls};
 use super::{residency, swap};
 
-/// `RAVANA_CARD_LEVELS`: `1` holds streamed levels on the card.
-static CARD_LEVELS: Flag = Flag::new("RAVANA_CARD_LEVELS", Rule::OnlyIfOne);
+/// `RAVANA_CARD_LEVELS`: on unless `0`, streamed levels held on the card.
+static CARD_LEVELS: Flag = Flag::new("RAVANA_CARD_LEVELS", Rule::OnUnlessZero);
 
 /// What the taken-over functions reach.
 #[derive(Debug)]
