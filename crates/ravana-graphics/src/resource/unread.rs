@@ -1,9 +1,11 @@
 //! Uploads left out because a texture's memory was not all there: those
-//! waiting out the frames before partly readable memory is read again and
-//! those whose read found only zeros. Both are counted each second; the
-//! first 32, then every power of two, are told with the texture's address,
-//! bytes, format and layout and the 64 KiB blocks of its range the reader
-//! could not read, with no book view there or in one.
+//! waiting out the frames before partly readable memory is read again,
+//! those whose read found only zeros, and those whose read found the
+//! memory not all there, which are never staged with zeros for what is
+//! missing. Each is counted each second; the first 32, then every power of
+//! two, are told with the texture's address, bytes, format and layout and
+//! the 64 KiB blocks of its range the reader could not read, with no book
+//! view there or in one.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -16,10 +18,12 @@ pub enum Why {
     Waiting,
     /// A read of its partly readable memory found only zeros.
     Zeros,
+    /// A read of its memory found it not all there.
+    Partial,
 }
 
-/// Uploads left out since the meter last spoke: waiting, then zeros.
-static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Uploads left out since the meter last spoke: waiting, zeros, partial.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Uploads left out since the start.
 static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +50,7 @@ pub fn note(
     let (index, said) = match why {
         Why::Waiting => (0, "waiting"),
         Why::Zeros => (1, "zeros"),
+        Why::Partial => (2, "partial"),
     };
     COUNTS[index].fetch_add(1, Ordering::Relaxed);
     let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -74,10 +79,10 @@ pub fn note(
 
 /// Tells the uploads left out in the last second when there were any.
 fn speak(_frames: u64, _long: bool) {
-    let [waiting, zeros] = COUNTS
+    let [waiting, zeros, partial] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    if waiting + zeros > 0 {
-        tracing::info!(target: "d3d12", waiting, zeros, "texture uploads left out in the last second, their memory not all there");
+    if waiting + zeros + partial > 0 {
+        tracing::info!(target: "d3d12", waiting, zeros, partial, "texture uploads left out in the last second, their memory not all there");
     }
 }

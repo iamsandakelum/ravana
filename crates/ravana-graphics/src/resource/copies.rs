@@ -149,6 +149,10 @@ pub struct PcTexture {
     /// Made in place of a copy with fewer levels, whose slots are made
     /// again once this one is filled.
     grown: AtomicBool,
+    /// The level the next copy of its texture starts at, a read having
+    /// found the memory of only the levels from there on all there before
+    /// any upload filled it; 0 for none.
+    coarser: AtomicU32,
     /// When it was made.
     made: Instant,
     /// Whether it holds a token's levels, which no title memory stands
@@ -328,6 +332,16 @@ impl PcTexture {
         self.made.elapsed() < FRESH
     }
 
+    /// The level the next copy of its texture starts at, a read having
+    /// found the memory of only the levels from there on all there before
+    /// any upload filled it.
+    pub fn coarser(&self) -> Option<u32> {
+        match self.coarser.load(Ordering::Acquire) {
+            0 => None,
+            level => Some(level),
+        }
+    }
+
     /// Whether it lies in the PC's memory.
     pub fn in_pc(&self) -> bool {
         self.in_pc
@@ -470,6 +484,15 @@ pub struct PcSide {
     /// The copy taken out of the slot last for one with more levels, kept
     /// for the views that show it until that one is filled.
     replaced: Mutex<Option<Arc<PcTexture>>>,
+    /// The frame a view above its copy's first level last looked whether
+    /// the slots of the view heaps show the levels below.
+    looked_lower: AtomicU64,
+    /// The base level no copy starts below while the memory of the finer
+    /// levels its views ask is not all there; 0 for none.
+    floor: AtomicU32,
+    /// The frame a view asking levels below the floor last looked whether
+    /// their memory had come.
+    looked_floor: AtomicU64,
 }
 
 impl Default for PcSide {
@@ -484,6 +507,9 @@ impl Default for PcSide {
             fits: AtomicU8::new(0),
             last_base: AtomicU64::new(0),
             replaced: Mutex::new(None),
+            looked_lower: AtomicU64::new(0),
+            floor: AtomicU32::new(0),
+            looked_floor: AtomicU64::new(0),
         }
     }
 }
@@ -639,7 +665,9 @@ pub unsafe fn let_go(resource: usize, copy: Arc<PcTexture>) -> bool {
 /// The copy and twin of the title texture at `resource`, made now when
 /// `ask` is [`Ask::Make`] and there is none and the host has not refused
 /// it before; none for a buffer, an address that is no resource of
-/// Ravana's, a refused texture, or no host.
+/// Ravana's, a refused texture, or no host. A copy no upload filled whose
+/// read found the memory of only coarser levels all there is taken out
+/// first, so the copy made in its place holds those.
 ///
 /// # Safety
 ///
@@ -653,12 +681,15 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
     let state = unsafe { Object::<Resource>::state(object) };
     let side = state.pc_side()?;
     let mut slot = side.slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(gone) = coarsened(&mut slot, side) {
+        super::release::elsewhere(gone);
+    }
     if slot.is_none() {
         if ask == Ask::Peek || side.refused.load(Ordering::Acquire) {
             return None;
         }
         let host = crate::host::host()?;
-        let (base, coarse) = held_base(state, side);
+        let (base, coarse, floored) = held_base(state, side);
         let Some(Made {
             texture,
             format,
@@ -715,6 +746,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             of: OnceLock::new(),
             behind: AtomicU32::new(0),
             grown: AtomicBool::new(side.grown.swap(false, Ordering::AcqRel)),
+            coarser: AtomicU32::new(0),
             made: Instant::now(),
             card_held: false,
         };
@@ -726,7 +758,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         for twin in copy.twin.iter().chain(&copy.plane) {
             let _ = twin.of.set(Arc::downgrade(&copy));
         }
-        note_made(resource, &copy, coarse);
+        note_made(resource, &copy, (coarse, floored));
         *slot = Some((copy, None));
         crate::descriptor::waits::made(resource);
     }
@@ -737,16 +769,51 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
     slot.clone()
 }
 
+/// Takes out of `slot` a copy no upload filled whose read found the memory
+/// of only coarser levels all there, so the next copy of the texture with
+/// `side` starts at the first of them: the texture's floor raised there,
+/// and the next copy taken as grown when this one was, so its views keep
+/// showing the copy that one replaced until the next is filled. The copy
+/// taken out; none otherwise.
+fn coarsened(slot: &mut Option<Copies>, side: &PcSide) -> Option<Copies> {
+    let (level, grown) = {
+        let (copy, _) = slot.as_ref()?;
+        if copy.filled() || copy.is_written() {
+            return None;
+        }
+        (copy.coarser()?, copy.is_grown())
+    };
+    side.floor.fetch_max(level, Ordering::AcqRel);
+    if grown {
+        side.grown.store(true, Ordering::Release);
+    }
+    COARSENED.fetch_add(1, Ordering::Relaxed);
+    slot.take()
+}
+
+/// Copies taken out unfilled for coarser ones since the start.
+static COARSENED: AtomicU64 = AtomicU64::new(0);
+
+/// The copies taken out unfilled since the start, their reads having found
+/// the memory of only coarser levels all there.
+pub fn coarsened_count() -> u64 {
+    COARSENED.load(Ordering::Relaxed)
+}
+
 /// Notes the new `copy` of the title texture at `resource` where its kind
 /// asks: a grown one for the slots of the copy it replaced, a `coarse` one
-/// to grow once the card has room, one in the PC's memory for the way back
-/// to the card, and every one among the live copies for the sweep.
-fn note_made(resource: usize, copy: &Arc<PcTexture>, coarse: bool) {
+/// to grow once the card has room, a `floored` one to grow as the memory of
+/// its finer levels comes, one in the PC's memory for the way back to the
+/// card, and every one among the live copies for the sweep.
+fn note_made(resource: usize, copy: &Arc<PcTexture>, (coarse, floored): (bool, bool)) {
     if copy.is_grown() {
         super::levels::grown(resource, copy);
     }
     if coarse {
         super::levels::note_coarse(resource, copy);
+    }
+    if floored {
+        super::levels::note_floored(resource, copy);
     }
     if copy.in_pc {
         record_pc_copy(resource, copy);
@@ -761,19 +828,50 @@ fn note_made(resource: usize, copy: &Arc<PcTexture>, coarse: bool) {
 /// alias of a texture the card writes, the base level for the lowest first
 /// level its views asked for or the view heaps' placed views of its memory
 /// show, so a copy made before any of its views is made starts there too;
-/// else 0. While the card has no room, a copy this thread does not make
-/// for the PC's memory starts coarser, at the first level of 256 texels a
-/// side or fewer, blurred until it grows once the card has room, rather
-/// than taking room the card lacks or memory the PC lacks: with whether it
-/// does.
-fn held_base(state: &Resource, side: &PcSide) -> (u32, bool) {
+/// else 0. Such a copy starts no finer than the texture's floor, nor than
+/// the first level whose memory, with that of every level after it, the
+/// game has mapped, so it shows the coarser levels that are there rather
+/// than black or other textures' bytes while the finer ones stream in,
+/// unless `RAVANA_PARTIAL_UPLOADS` is set. While the card has no room, a
+/// copy this thread does not make for the PC's memory starts coarser
+/// still, at the first level of 256 texels a side or fewer, blurred until
+/// it grows once the card has room, rather than taking room the card lacks
+/// or memory the PC lacks. With whether it starts coarse for room, and
+/// whether for memory not there.
+fn held_base(state: &Resource, side: &PcSide) -> (u32, bool, bool) {
     let (base, start) = base_and_start(state, side);
     super::levels::note_start(start);
-    if start.may_hold() && !PC_MODE.with(std::cell::Cell::get) && !super::room::has_room() {
-        let coarse = super::levels::coarse_base(state.description(), base);
-        return (coarse, coarse > base);
+    if !start.may_hold() {
+        return (base, false, false);
     }
-    (base, false)
+    let there = if partial_uploads() {
+        base
+    } else {
+        whole_base(state, base.max(side.floor.load(Ordering::Acquire)))
+    };
+    if there > base {
+        side.floor.fetch_max(there, Ordering::AcqRel);
+    }
+    if !PC_MODE.with(std::cell::Cell::get) && !super::room::has_room() {
+        let coarse = super::levels::coarse_base(state.description(), there);
+        return (coarse, coarse > there, there > base);
+    }
+    (there, false, there > base)
+}
+
+/// The first base level from `base` on, as [`super::levels::base_level`]
+/// holds it, of a copy of the texture `state` describes whose memory the
+/// game has mapped whole; `base` when no level's is.
+fn whole_base(state: &Resource, base: u32) -> u32 {
+    let description = state.description();
+    let (Some(texture), Ok(address)) = (layout(description), usize::try_from(state.address()))
+    else {
+        return base;
+    };
+    super::levels::first_there(description, &texture, base, |bytes| {
+        usize::try_from(bytes).is_ok_and(|bytes| crate::memory::copy::whole_there(address, bytes))
+    })
+    .unwrap_or(base)
 }
 
 /// Whether the live title texture at `resource` names `copy` as its copy
@@ -798,43 +896,106 @@ pub unsafe fn names(resource: usize, copy: &Arc<PcTexture>) -> bool {
     })
 }
 
-/// [`held_base`] and why the copy starts there, for the census of held
-/// levels.
+/// [`held_base`] by the views alone and why the copy starts there, for the
+/// census of held levels.
 fn base_and_start(state: &Resource, side: &PcSide) -> (u32, super::levels::Start) {
+    let (base, start, below) = views_base(state, side);
+    if let Some(viewed) = below {
+        super::levels::note_wanted_below(state.address(), state.description(), viewed);
+    }
+    (base, start)
+}
+
+/// The base level the views of the texture `state` with `side` ask for,
+/// why it starts there, and, where a view asked for level 0 of a texture
+/// every slot of the view heaps views from a level above it, that level.
+fn views_base(state: &Resource, side: &PcSide) -> (u32, super::levels::Start, Option<u32>) {
     use super::levels::Start;
     if !state.placed() {
-        return (0, Start::NotPlaced);
+        return (0, Start::NotPlaced, None);
     }
     if !super::levels::on() || super::alias::has_writer(state.address()) {
-        return (0, Start::Off);
+        return (0, Start::Off, None);
     }
     if let Some(unfit) = super::levels::unfit(state.description()) {
-        return (0, unfit);
+        return (0, unfit, None);
     }
     let viewed = crate::draw::heap_pass::first_viewed(state.address()).unwrap_or(u32::MAX);
-    let wanted = side.wanted.load(Ordering::Acquire);
+    let mut wanted = side.wanted.load(Ordering::Acquire);
+    let mut below = None;
     match (wanted, viewed) {
-        (u32::MAX, u32::MAX) => return (0, Start::Unknown),
-        (0, _) => return (0, Start::Wanted),
-        (_, 0) => return (0, Start::Viewed),
+        (u32::MAX, u32::MAX) => return (0, Start::Unknown, None),
+        (0, _) if viewed != u32::MAX && viewed > 0 => {
+            if !BY_VIEWS.on() {
+                return (0, Start::Wanted, Some(viewed));
+            }
+            below = Some(viewed);
+            wanted = viewed;
+        }
+        (0, _) => return (0, Start::Wanted, None),
+        (_, 0) => return (0, Start::Viewed, None),
         _ => {}
     }
     match super::levels::base_level(state.description(), wanted.min(viewed)) {
-        0 => (0, Start::Rounded),
-        base => (base, Start::Held),
+        0 => (0, Start::Rounded, below),
+        base => (base, Start::Held, below),
     }
+}
+
+/// Lifts the floor of the live title texture at `resource`, whose copy
+/// `copy` was made coarse while the memory of the finer levels its views
+/// ask was not all there, once some of it is: to the first base from the
+/// views' own whose memory the game has mapped whole, or away when that is
+/// the views' own. Whether its slots should be made again, so their views
+/// take the copy out for a finer one; false while it waits, the copy not
+/// filled yet or nothing finer there; none when the texture no longer
+/// names the copy or holds no floor, or its views ask nothing finer than
+/// the copy holds, which lifts the floor too.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn floor_lifted(resource: usize, copy: &Arc<PcTexture>) -> Option<bool> {
+    if !unsafe { names(resource, copy) } {
+        return None;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let state = unsafe { Object::<Resource>::state(object) };
+    let side = state.pc_side()?;
+    if side.floor.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    if !copy.filled() {
+        return Some(false);
+    }
+    let (needed, _, _) = views_base(state, side);
+    if needed >= copy.base {
+        side.floor.store(0, Ordering::Release);
+        return None;
+    }
+    let there = whole_base(state, needed);
+    if there >= copy.base {
+        return Some(false);
+    }
+    side.floor
+        .store(if there > needed { there } else { 0 }, Ordering::Release);
+    Some(true)
 }
 
 /// Asks the title texture at `resource` for views from level `first`, spec
 /// 07 3.5's wanting a level, with held levels on and for a placed texture
 /// whose copies may hold only some levels: with no copy yet the lowest
 /// first level asked is kept for its making; a copy starting above the
-/// level views from `first` need is taken out of the texture's slot, so
-/// the next use makes one with the levels asked, and kept beside it for
-/// the views that show it until that one is filled; but never one the
-/// card wrote, as the spec uploads no title memory over the card's writes
-/// once a texture has any, and the copy made in its place would be filled
-/// from title memory. The copy taken out; none otherwise.
+/// level views from `first` need, or above the texture's floor where that
+/// lies above it, the floor lowered as their memory comes, is taken out of
+/// the texture's slot, so the next use makes one with the levels asked,
+/// and kept beside it for the views that show it until that one is
+/// filled, as is one holding levels below every level asked and viewed
+/// with levels by views on; but never one the card wrote, as the spec
+/// uploads no title memory over the card's writes once a texture has any,
+/// and the copy made in its place would be filled from title memory. The
+/// copy taken out; none otherwise.
 ///
 /// # Safety
 ///
@@ -856,16 +1017,86 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
         side.wanted.fetch_min(first, Ordering::AcqRel);
         return None;
     };
-    if copy.base == 0 || copy.base <= side.base_for(state.description(), first) || copy.is_written()
-    {
+    if copy.is_written() {
         return None;
     }
+    let needed = lifted(state, side, copy, side.base_for(state.description(), first));
+    let first = if copy.base > needed {
+        first
+    } else {
+        shrunk(state, side, copy, needed)?
+    };
     let (old, _) = slot.take()?;
     side.wanted.store(first, Ordering::Release);
     side.grown.store(true, Ordering::Release);
     *side.replaced.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&old));
     drop(slot);
     Some(old)
+}
+
+/// Whether copies follow the levels the slots of the view heaps show:
+/// a copy is made from the lowest level they view where a view asked for
+/// level 0 of a texture they all view above it, and a copy holding levels
+/// below every level asked and viewed for a second is made again from
+/// there, as the reference holds exactly the levels its views show:
+/// `RAVANA_LEVELS_BY_VIEWS`, on unless 0.
+static BY_VIEWS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_LEVELS_BY_VIEWS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// The frames between two looks of one texture at whether the slots of
+/// the view heaps show the levels below its copy's first.
+const LOWER_LOOKS: u64 = 64;
+
+/// The frames between two looks of one texture, by views asking levels
+/// below its floor, at whether their memory has come.
+const FLOOR_LOOKS: u64 = 8;
+
+/// The base level views of the texture `state` with `side` asking for the
+/// levels from base `needed` may have of a copy now, its copy `copy`:
+/// `needed`, or the texture's floor where that lies above it, lowered
+/// first to the first base from `needed` whose memory the game has mapped
+/// whole, looked at once every 8 frames a texture while the copy is
+/// filled, the floor going where that is `needed` itself.
+fn lifted(state: &Resource, side: &PcSide, copy: &PcTexture, needed: u32) -> u32 {
+    let floor = side.floor.load(Ordering::Acquire);
+    if needed >= floor {
+        return needed;
+    }
+    let frame = crate::queue::presents();
+    let last = side.looked_floor.load(Ordering::Acquire);
+    if !copy.filled() || (last != 0 && frame < last + FLOOR_LOOKS) {
+        return floor;
+    }
+    side.looked_floor.store(frame.max(1), Ordering::Release);
+    let there = whole_base(state, needed).min(floor);
+    if there < floor {
+        side.floor
+            .store(if there > needed { there } else { 0 }, Ordering::Release);
+    }
+    there
+}
+
+/// The lowest level the copy `copy` of the texture `state` with `side`
+/// should hold from when a view asks for levels from base `needed`, above
+/// the copy's own: that of the lowest level the slots of the view heaps
+/// show, when it too lies above the copy's base, the copy is older than a
+/// second and the texture was not looked at in the last 64 frames; none
+/// otherwise, or with levels by views off.
+fn shrunk(state: &Resource, side: &PcSide, copy: &PcTexture, needed: u32) -> Option<u32> {
+    if !BY_VIEWS.on() || copy.base >= needed || copy.fresh() {
+        return None;
+    }
+    let frame = crate::queue::presents();
+    let last = side.looked_lower.load(Ordering::Acquire);
+    if last != 0 && frame < last + LOWER_LOOKS {
+        return None;
+    }
+    side.looked_lower.store(frame.max(1), Ordering::Release);
+    let viewed = crate::draw::heap_pass::first_viewed(state.address())?;
+    let lowest = viewed.min(super::levels::MOST_FIRST);
+    (side.base_for(state.description(), lowest) > copy.base).then_some(lowest)
 }
 
 /// The copy taken out last of the slot of the live title texture at
@@ -1151,6 +1382,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
         grown: AtomicBool::new(false),
+        coarser: AtomicU32::new(0),
         made: Instant::now(),
         card_held: false,
     }))
@@ -1204,6 +1436,7 @@ pub fn card_levels(
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
         grown: AtomicBool::new(false),
+        coarser: AtomicU32::new(0),
         made: Instant::now(),
         card_held: true,
     }))
@@ -1686,8 +1919,9 @@ pub struct Staged {
 /// recorded in the list's lead-in whatever the staging window has spent,
 /// never carried to a later submission, as the spec records every draw's
 /// uploads in its list's prelude; an upload on its way ahead of the lists
-/// is not waited for. Refused for a buffer, a texture the card renders or
-/// writes, a copy the card wrote, or no copy; whether it was asked.
+/// is waited for there, not here. Refused for a buffer, a texture the card
+/// renders or writes, a copy the card wrote, or no copy; whether it was
+/// asked.
 ///
 /// # Safety
 ///
@@ -2008,12 +2242,10 @@ impl Unwatched {
 /// noted with every upload but a video's taken unread, so that the pass
 /// can tell whether the copy still holds what memory holds; with
 /// `RAVANA_PASS_LOOKS` at 0 none is noted for an upload the write log
-/// called for, as before. Memory found
-/// partly readable is read once every 30 frames, unless asked to go now,
-/// and a read of it
-/// that finds only zeros is not uploaded, the copy left as it was, so a
-/// texture whose memory the title has not filled yet stays due. A copy
-/// holding the levels from its base on reads
+/// called for, as before. A read that finds the memory not all there is
+/// never staged, as [`left_partly`] says, the copy left as it was and the
+/// texture due, and that memory is not read again until all of it is
+/// mapped. A copy holding the levels from its base on reads
 /// and watches only the bytes those levels lie in, spec 07 3.5, as the
 /// rest is other textures' memory. None as well where the upload is given
 /// up for good, for a texture without a console layout (said once), one
@@ -2066,20 +2298,16 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         count_upload(LEFT_OUT);
         return None;
     }
-    let mut title = vec![0_u8; size];
-    let whole = crate::memory::copy::read_whole(from, &mut title);
-    if !whole && let Some(frame) = frame {
-        let last = copy.partly_at.swap(frame + 1, Ordering::AcqRel);
-        if !upload.now && last != 0 && frame + 1 < last + PARTLY_FRAMES {
-            copy.partly_at.store(last, Ordering::Release);
-            count_upload(LEFT_OUT);
-            super::unread::note(Why::Waiting, (from, size), description, base);
-            return None;
-        }
-    }
-    if !whole && title.iter().all(|&byte| byte == 0) {
+    if still_partly(copy, (from, size)) {
         count_upload(LEFT_OUT);
-        super::unread::note(Why::Zeros, (from, size), description, base);
+        super::unread::note(Why::Waiting, (from, size), description, base);
+        return None;
+    }
+    let mut title = vec![0_u8; size];
+    if let Some(gap) = crate::memory::copy::read_gap(from, &mut title)
+        && left_partly(upload, (from, size), frame, (&texture, gap, &title))
+    {
+        count_upload(LEFT_OUT);
         return None;
     }
     let digest = if check == Check::Written && !pass_looks() {
@@ -2101,6 +2329,98 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         digest
     };
     stage(host, upload, &texture, &title, (stamp, digest))
+}
+
+/// Whether partly readable memory is staged with zeros for what is
+/// missing and an upload ahead that stages nothing for a copy never filled
+/// records zeros into it, as before copies held only the levels whose
+/// memory is there: `RAVANA_PARTIAL_UPLOADS`, off unless set to other than
+/// 0.
+static PARTIAL_UPLOADS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_PARTIAL_UPLOADS",
+    ravana_core::switches::Rule::SetNotZero,
+);
+
+/// Whether partly readable memory is staged and unfilled copies take
+/// zeros, as `RAVANA_PARTIAL_UPLOADS` says.
+pub fn partial_uploads() -> bool {
+    PARTIAL_UPLOADS.on()
+}
+
+/// Whether `upload`, whose read of title memory `(from, size)` in frame
+/// `frame` found its bytes, laid out as `texture` and read into `title`,
+/// there only up to `gap` from the start, is left out: always, noted as
+/// partial, and for a copy no upload filled with the coarser level its
+/// next copy starts at, as [`note_coarser`] says, so views show what is
+/// there rather than zeros where pages are missing, or a shine where a
+/// normal map's are. With `RAVANA_PARTIAL_UPLOADS` set, only memory read
+/// partly again within 30 frames of the last such read, unless asked to
+/// go now, and a read that found only zeros are left out, the rest staged
+/// with zeros for what is missing, as before.
+fn left_partly(
+    upload: &Upload,
+    (from, size): (usize, usize),
+    frame: Option<u64>,
+    (texture, gap, title): (&Texture, usize, &[u8]),
+) -> bool {
+    let (copy, description) = (&upload.copy, &upload.description);
+    let base = copy.base();
+    if !partial_uploads() {
+        copy.partly_at
+            .store(frame.map_or(1, |frame| frame + 1), Ordering::Release);
+        super::unread::note(Why::Partial, (from, size), description, base);
+        note_coarser(copy, description, texture, gap);
+        return true;
+    }
+    if let Some(frame) = frame {
+        let last = copy.partly_at.swap(frame + 1, Ordering::AcqRel);
+        if !upload.now && last != 0 && frame + 1 < last + PARTLY_FRAMES {
+            copy.partly_at.store(last, Ordering::Release);
+            super::unread::note(Why::Waiting, (from, size), description, base);
+            return true;
+        }
+    }
+    if title.iter().all(|&byte| byte == 0) {
+        super::unread::note(Why::Zeros, (from, size), description, base);
+        return true;
+    }
+    false
+}
+
+/// Whether the memory `(from, size)` of `copy`, found not all there by a
+/// read before, is still not all mapped, asked without reading it, so it
+/// is not read again; never with `RAVANA_PARTIAL_UPLOADS` set, which waits
+/// out 30 frames between such reads instead.
+fn still_partly(copy: &PcTexture, (from, size): (usize, usize)) -> bool {
+    !partial_uploads()
+        && copy.partly_at.load(Ordering::Acquire) != 0
+        && !crate::memory::copy::whole_there(from, size)
+}
+
+/// Notes on `copy`, of a texture of `description` laid out as `texture`,
+/// whose read found its memory there only up to `gap` bytes from its start
+/// before any upload filled it, the first level above its base from which
+/// every level lies wholly before the gap, as
+/// [`super::levels::base_level`] holds it, so its next asking makes a copy
+/// from there; nothing for a filled copy, which keeps what it holds, one
+/// the card wrote, a shape that holds all its levels, or memory with no
+/// level there.
+fn note_coarser(
+    copy: &PcTexture,
+    description: &ResourceDescription,
+    texture: &Texture,
+    gap: usize,
+) {
+    if copy.filled() || copy.is_written() || !super::levels::shape_fits(description) {
+        return;
+    }
+    let gap = u64::try_from(gap).unwrap_or(u64::MAX);
+    let first = copy.base() + 1;
+    if let Some(level) =
+        super::levels::first_there(description, texture, first, |bytes| bytes <= gap)
+    {
+        copy.coarser.fetch_max(level, Ordering::AcqRel);
+    }
 }
 
 /// The slices a copy of a texture of `description` has: one for a
@@ -2205,7 +2525,7 @@ fn stage(
 /// The bytes from a texture's start that a copy holding the levels of
 /// `texture` from `base` on reads, spec 07 3.5: all of them from level 0,
 /// else to the end of its first plane's levels from `base`.
-fn held_bytes(texture: &Texture, base: u32) -> u64 {
+pub fn held_bytes(texture: &Texture, base: u32) -> u64 {
     let held = match texture.planes.first() {
         Some(plane) if base > 0 => plane.offset + plane.layout.bytes_from(base),
         _ => texture.size,

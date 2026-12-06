@@ -689,11 +689,18 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 }
 
 /// Makes again on `host`, before a submission's lists run, the slots that
-/// waited for textures copied since and those showing stand-ins whose
-/// copies are filled now.
+/// waited for textures copied since, those showing stand-ins whose copies
+/// are filled now and those made on the copies of buffer objects that left
+/// their class.
 pub(super) fn remake_slots(host: &Host) {
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
+    let left = crate::memory::uploaded::take_left();
+    if !left.is_empty() {
+        crate::descriptor::pc::remake_holding_memory(host, |copy| {
+            left.iter().any(|gone| Arc::ptr_eq(gone, copy))
+        });
+    }
 }
 
 /// A submission's lead-ins and lists as [`Run::lead_ins`] makes them.
@@ -915,7 +922,8 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// lists of `sides`, in running order, name, once, for the first list
 /// that names it, as the lists behind it find the copy filled, its asks
 /// joined as [`copies::Upload::join`] joins them, none whose upload is on
-/// its way ahead of the lists; those that may not wait for the staging
+/// its way ahead of the lists but those [`landed_unfilled`] stages; those
+/// that may not wait for the staging
 /// budget staged on the wide helpers together; a first upload that may
 /// wait sent ahead of the lists on the copy queue when it may go, as the
 /// spec sends first uploads, its stand-ins then waiting for it to land,
@@ -950,7 +958,7 @@ fn stage_once(
             if looks {
                 known.join(&upload);
             }
-        } else if !crate::resource::ahead::on_way(&upload.copy) {
+        } else if !crate::resource::ahead::on_way(&upload.copy) || landed_unfilled(&upload) {
             places.insert(key, named.len());
             named.push((index, upload));
         }
@@ -992,6 +1000,20 @@ fn stage_once(
 
 /// A list's place in its submission and an upload for it.
 type ListUpload = (usize, copies::Upload);
+
+/// Whether `upload`, whose copy's first upload is on its way ahead of the
+/// lists, is staged in its own submission all the same: one a draw or a
+/// title copy reads there, or work done once, waits for that upload to
+/// land, a second at most, as its list would otherwise read the copy
+/// unfilled, black or another texture's bytes, and is staged when it
+/// landed without filling the copy; one that may wait never is.
+fn landed_unfilled(upload: &copies::Upload) -> bool {
+    if !upload.kept && !upload.now {
+        return false;
+    }
+    crate::resource::ahead::wait_for(&upload.copy);
+    !crate::resource::ahead::on_way(&upload.copy) && !upload.copy.filled()
+}
 
 /// Whether `upload`, a first upload that may wait, went ahead of the lists
 /// on the copy queue, `crate::resource::ahead`, its stand-ins then waiting

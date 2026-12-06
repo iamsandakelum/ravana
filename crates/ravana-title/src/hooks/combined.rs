@@ -59,14 +59,22 @@ pub struct BufferLayout {
     /// See [`BufferLayout::lock_pointer_at`].
     pub lock_mode_at: usize,
     /// In a buffer: its count of elements (four bytes), their stride (the
-    /// low 12 bits of two), its memory flags (two) and its memory.
+    /// low 12 bits of two), its bind flags (two), its memory flags (two)
+    /// and its memory.
     pub count_at: usize,
+    /// See [`BufferLayout::count_at`].
+    pub bind_at: usize,
     /// See [`BufferLayout::count_at`].
     pub stride_at: usize,
     /// See [`BufferLayout::count_at`].
     pub flags_at: usize,
     /// See [`BufferLayout::count_at`].
     pub memory_at: usize,
+    /// In what a creation is given: its initial data, none for none.
+    pub init_source_at: usize,
+    /// In what a creation is given: the memory it is to use, none for
+    /// memory it allocates.
+    pub initial_memory_at: usize,
     /// In a release's parts: the memory when the buffer owns it, and its
     /// processor kind (a byte).
     pub parts_memory_at: usize,
@@ -110,9 +118,12 @@ pub(crate) const WRITE_COMBINED_1_0_2_1: WriteCombinedWrites = WriteCombinedWrit
         lock_buffer_at: 0x30,
         lock_mode_at: 0x3C,
         count_at: 8,
+        bind_at: 0xE,
         stride_at: 0xC,
         flags_at: 0x10,
         memory_at: 0x18,
+        init_source_at: 0,
+        initial_memory_at: 0x10,
         parts_memory_at: 0x18,
         parts_kind_at: 0x10,
     },

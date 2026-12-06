@@ -93,6 +93,18 @@ static COARSE: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
 /// Copies made coarse so far, and those a sweep grew.
 static COARSE_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Copies made from a coarser level than their views ask, the memory of
+/// the finer levels not all there, with their title textures, to grow as
+/// it comes.
+static FLOORED: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
+
+/// Copies so made since the start, and those a sweep grew.
+static FLOORED_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The copies made so that one sweep looks at, at most, whether the memory
+/// of their finer levels came.
+pub const MOST_LOOKED: usize = 64;
+
 /// The causes [`Start`] tells apart.
 const STARTS: usize = 11;
 
@@ -118,6 +130,24 @@ fn tell() {
 pub fn note_start(start: Start) {
     tell();
     STARTED[start as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Copies made whole as a view asked for level 0 of a texture every slot
+/// of a view heap views from a level above it.
+static WANTED_BELOW_VIEWED: AtomicU64 = AtomicU64::new(0);
+
+/// The first copies so made told one by one.
+const BELOW_TOLD: u64 = 16;
+
+/// Notes a copy of the placed texture at `address` described as
+/// `description` made whole as a view asked for its level 0 while every
+/// slot of a view heap views it from level `viewed`: counted, the first
+/// 16 told.
+pub fn note_wanted_below(address: u64, description: &ResourceDescription, viewed: u32) {
+    let seen = WANTED_BELOW_VIEWED.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= BELOW_TOLD {
+        tracing::info!(target: "d3d12", seen, address = format_args!("{address:#x}"), format = description.format, width = description.width, height = description.height, levels = description.mips, viewed, "a copy made whole as a view asked for level 0 of a texture the heaps view from above it");
+    }
 }
 
 /// Counts a view the title wrote of a placed texture of `levels` levels,
@@ -148,9 +178,13 @@ pub fn view_bucket(dimension: u32, first: u32) -> usize {
 }
 
 /// Tells, on the meter's longer lines, the census of held levels: copies
-/// made by why they start where they do, and the title's views of placed
-/// textures with levels by their first level; nothing before either was
-/// counted.
+/// made by why they start where they do, those made whole while every
+/// slot viewed the texture above level 0, those whose stand-ins were let
+/// show them still unfilled, those made from coarser levels than their
+/// views ask as the finer ones' memory was not there and those of them
+/// grown since, and those taken out unfilled for coarser ones; and the
+/// title's views of placed textures with levels by their first level;
+/// nothing before either was counted.
 fn speak(_frames: u64, long: bool) {
     if !long {
         return;
@@ -172,6 +206,11 @@ fn speak(_frames: u64, long: bool) {
         viewed_first = started[Start::Viewed as usize],
         rounded_down = started[Start::Rounded as usize],
         held = started[Start::Held as usize],
+        wanted_below_viewed = WANTED_BELOW_VIEWED.load(Ordering::Relaxed),
+        stand_ins_released_unfilled = super::ahead::released_unfilled(),
+        coarse_for_memory = FLOORED_COUNTS[0].load(Ordering::Relaxed),
+        coarse_for_memory_grown = FLOORED_COUNTS[1].load(Ordering::Relaxed),
+        taken_out_unfilled = super::copies::coarsened_count(),
         "copies of the title's textures made since the start, by why they start at the level they do"
     );
     tracing::info!(
@@ -359,6 +398,94 @@ pub fn grow_coarse(host: &Host, most: usize) -> usize {
     drop(alive);
     let grown = picked.len();
     COARSE_COUNTS[1].fetch_add(u64::try_from(grown).unwrap_or(u64::MAX), Ordering::Relaxed);
+    grown
+}
+
+/// The first base level from `base` on of a copy of a texture of
+/// `description` laid out as `texture` whose memory `there` finds all
+/// there, asked with the bytes from the texture's start that such a copy
+/// reads, which hold that level and every smaller one: each first level
+/// from `base` to the last tried in turn as [`base_level`] holds it, a base
+/// it steps below `base` passed over; none when no level's memory is all
+/// there.
+pub fn first_there(
+    description: &ResourceDescription,
+    texture: &ravana_formats::Texture,
+    base: u32,
+    there: impl Fn(u64) -> bool,
+) -> Option<u32> {
+    let last = levels(description).saturating_sub(1);
+    let mut tried = u32::MAX;
+    for first in base..=last {
+        let held = base_level(description, first);
+        if held < base || held == tried {
+            continue;
+        }
+        tried = held;
+        if there(super::copies::held_bytes(texture, held)) {
+            return Some(held);
+        }
+    }
+    None
+}
+
+/// Notes `copy` of the title texture at `resource`, made from a coarser
+/// level than its views ask as the memory of the finer levels was not all
+/// there, to grow as it comes; told at the first and each power of two.
+pub fn note_floored(resource: usize, copy: &Arc<PcTexture>) {
+    tell();
+    FLOORED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((resource, Arc::downgrade(copy)));
+    let made = FLOORED_COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if made.is_power_of_two() {
+        tracing::info!(target: "d3d12", made, grown = FLOORED_COUNTS[1].load(Ordering::Relaxed), "copies of the title's textures made from coarser levels as the finer ones' memory was not all there");
+    }
+}
+
+/// Grows the copies made from coarser levels than their views ask whose
+/// finer levels' memory came, looking at up to `most` of them, those not
+/// looked at first next time: each whose texture's floor
+/// [`super::copies::floor_lifted`] lifts has the slots of the visible view
+/// heaps showing it made again for draws, which takes it out for one
+/// holding the levels now there, shown once filled, as a view asking a
+/// level its copy lacks does; those gone, let go or no longer held coarse
+/// are forgotten. The copies grown.
+pub fn grow_floored(host: &Host, most: usize) -> usize {
+    let listed = std::mem::take(&mut *FLOORED.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut unlooked = Vec::new();
+    let mut waiting = Vec::new();
+    let mut alive = Vec::new();
+    for (resource, weak) in listed {
+        let Some(copy) = weak.upgrade() else {
+            continue;
+        };
+        if alive.len() + waiting.len() >= most {
+            unlooked.push((resource, weak));
+            continue;
+        }
+        match unsafe { super::copies::floor_lifted(resource, &copy) } {
+            Some(true) => alive.push(copy),
+            Some(false) => waiting.push((resource, weak)),
+            None => {}
+        }
+    }
+    {
+        let mut floored = FLOORED.lock().unwrap_or_else(PoisonError::into_inner);
+        let newer = std::mem::take(&mut *floored);
+        floored.extend(unlooked);
+        floored.extend(waiting);
+        floored.extend(newer);
+    }
+    if alive.is_empty() {
+        return 0;
+    }
+    let picked: HashSet<usize> = alive.iter().map(|copy| Arc::as_ptr(copy).addr()).collect();
+    crate::descriptor::pc::remake_holding(host, |copy| picked.contains(&Arc::as_ptr(copy).addr()));
+    drop(alive);
+    let grown = picked.len();
+    FLOORED_COUNTS[1].fetch_add(u64::try_from(grown).unwrap_or(u64::MAX), Ordering::Relaxed);
     grown
 }
 

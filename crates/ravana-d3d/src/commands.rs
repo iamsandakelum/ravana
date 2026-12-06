@@ -10,7 +10,9 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use crate::{Buffer, ComputeProgram, DescriptorHeap, GraphicsProgram, SamplerHeap, Timestamps};
+use crate::{
+    Buffer, ComputeProgram, DescriptorHeap, GraphicsProgram, SamplerHeap, Timestamps, TopLevel,
+};
 
 /// A command list being recorded by [`crate::Gpu::run`].
 #[derive(Debug)]
@@ -187,6 +189,15 @@ impl<'list> Commands<'list> {
         unsafe {
             self.list
                 .SetComputeRootShaderResourceView(index, buffer.gpu_address());
+        }
+    }
+
+    /// Binds the top level `top` as the root shader resource view at
+    /// `index`, for ray queries.
+    pub fn root_structure(&mut self, index: u32, top: &TopLevel) {
+        unsafe {
+            self.list
+                .SetComputeRootShaderResourceView(index, top.gpu_address());
         }
     }
 

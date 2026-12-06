@@ -90,7 +90,9 @@ fn copies_take_final_ranges_once_a_generation() {
 /// allocation over it end what is final there.
 #[test]
 fn locks_and_unlocks_make_buffers_final() {
-    use super::{Buffer, Lock, buffer_released, created, locked, released, unlocking};
+    use super::{
+        Buffer, INITIAL_TESTED, Lock, buffer_released, created, locked, released, unlocking,
+    };
     let base = BASE + 0x20_0000;
     ravana_watch::notices::write_combined(base, 0x10_0000);
     let class = Class::WriteCombined;
@@ -136,10 +138,74 @@ fn locks_and_unlocks_make_buffers_final() {
     locked(lock(2, other));
     unlocking(lock(2, other));
     assert!(in_class(class, other.memory));
-    created(other);
+    created(other, false);
+    assert!(!in_class(class, other.memory));
+    created(other, true);
+    assert!(!in_class(class, other.memory));
+    INITIAL_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    created(other, true);
+    assert!(in_class(class, other.memory));
+    locked(lock(2, other));
+    assert!(!in_class(class, other.memory));
+    unlocking(lock(2, other));
+    created(
+        Buffer {
+            flags: 4 | 0x980,
+            ..other
+        },
+        true,
+    );
     assert!(!in_class(class, other.memory));
     locked(lock(2, other));
     unlocking(lock(2, other));
     buffer_released(Buffer { flags: 0, ..other });
     assert!(!in_class(class, other.memory));
+}
+
+/// With the check: a final range's bytes are digested at its first take;
+/// when they change while final, the next time a copy passes over it finds
+/// it, counts it and ends it, and a write lock opened over a range changed
+/// since its first take counts it too.
+#[test]
+fn final_ranges_found_changed_end() {
+    use super::{Buffer, CHANGED, CHECK_TESTED, COUNTS, Lock, locked};
+    use std::sync::atomic::Ordering;
+    CHECK_TESTED.store(true, Ordering::Relaxed);
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement::ANYWHERE;
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    ravana_watch::notices::write_combined(memory, size);
+    assert!(ravana_sys::safe::write(memory, &vec![7; size]));
+    let class = Class::WriteCombined;
+    let whole = |from: usize, to: usize| u64::try_from(to - from).unwrap();
+    make(class, (memory, memory + 0x1000), memory);
+    let held = Held::default();
+    assert!(refresh(&held, (memory, memory + 0x1000), whole).is_some());
+    assert!(in_class(class, memory));
+    assert!(ravana_sys::safe::write(memory + 8, &[9; 8]));
+    let changed = COUNTS[CHANGED].load(Ordering::Relaxed);
+    let _ = refresh(&held, (memory, memory + 0x1000), whole);
+    assert!(!in_class(class, memory));
+    assert!(COUNTS[CHANGED].load(Ordering::Relaxed) > changed);
+    let other = memory + 0x2000;
+    make(class, (other, other + 0x1000), other);
+    let taken = Held::default();
+    assert!(refresh(&taken, (other, other + 0x1000), whole).is_some());
+    assert!(ravana_sys::safe::write(other + 0x10, &[9; 8]));
+    let changed = COUNTS[CHANGED].load(Ordering::Relaxed);
+    locked(Lock {
+        pointer: other,
+        size: 0x1000,
+        mode: 2,
+        buffer: Some(Buffer {
+            flags: 4,
+            memory: other,
+            length: 0x1000,
+        }),
+    });
+    assert!(COUNTS[CHANGED].load(Ordering::Relaxed) > changed);
+    assert!(!in_class(class, other));
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
