@@ -477,8 +477,9 @@ fn read_on_processor(list: &HostList) -> Vec<(super::flights::Reached, (u64, u64
                 out.push((Reached::Placed, (placed.from, placed.from + placed.length)));
             }
             Step::Fill { into, .. } if list.filled_on_card(*into) => {}
-            Step::Fill { from, length, .. } => {
-                out.push((Reached::Fill, (*from, from + length)));
+            Step::Fill { from, into, length } => {
+                let read = list.fill_read(*into, *length);
+                out.push((Reached::Fill, (*from, from + read)));
             }
             Step::Expand(expansion) => {
                 let bytes = expansion.rectangles * 3 * expansion.stride;

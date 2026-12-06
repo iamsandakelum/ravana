@@ -595,16 +595,17 @@ impl Run {
     fn reaches_card_only(&self) -> bool {
         let card_only =
             |at: u64, length: u64| super::card_steps::card_only(at, at.saturating_add(length));
-        self.sides
-            .iter()
-            .flat_map(|side| side.host.steps())
-            .any(|step| match step {
-                Step::Fill { from, length, .. } => card_only(*from, *length),
+        self.sides.iter().any(|side| {
+            side.host.steps().iter().any(|step| match step {
+                Step::Fill { from, into, length } => {
+                    card_only(*from, side.host.fill_read(*into, *length))
+                }
                 Step::Copy { to, from, length } => {
                     card_only(*from, *length) || card_only(*to, *length)
                 }
                 _ => false,
             })
+        })
     }
 
     /// With its read waits left to its lists, `RAVANA_LATE_READ_WAIT`: the
@@ -666,8 +667,9 @@ impl Run {
                         out.push((Reached::Placed, (placed.to, placed.to + placed.length)));
                         out.push((Reached::Placed, (placed.from, placed.from + placed.length)));
                     }
-                    Step::Fill { from, length, .. } => {
-                        out.push((Reached::Fill, (*from, from + length)));
+                    Step::Fill { from, into, length } => {
+                        let read = side.host.fill_read(*into, *length);
+                        out.push((Reached::Fill, (*from, from + read)));
                     }
                     Step::Expand(expansion) => {
                         let bytes = expansion.rectangles * 3 * expansion.stride;
