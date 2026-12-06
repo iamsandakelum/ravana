@@ -4,9 +4,13 @@
 //! smooth, a hairline of gold at a low cover along its edge and a soft
 //! shadow under it, so it floats over the picture; a small dot at its left
 //! tells the frame rate at a glance, gold at 30 or more, ember below and
-//! crimson below 20. The picture keeps each pixel's cover, its colour
+//! crimson below 20. The text is set by its capitals' ink, not its line's
+//! box, so there is as much room above the figures as below them, the dot
+//! on the same middle. The picture keeps each pixel's cover, its colour
 //! premultiplied by it, for the card to lay it over the game's picture.
 //! It is drawn again only when its text changes.
+
+use ravana_sys::font::Run;
 
 use super::paint::Picture;
 use super::panel::{CRIMSON, Colour, EMBER, GOLD, GROUND, Span};
@@ -22,6 +26,50 @@ const SHADOW_COVER: f32 = 0.34;
 
 /// The frame rate the dot is gold from, and ember from.
 const DOT_STEPS: (f64, f64) = (29.5, 19.5);
+
+/// The coverage from which a pixel counts as ink when the capitals are
+/// measured: half.
+const INK: u8 = 128;
+
+/// Whether `text` is set in capitals and figures alone, which stand
+/// between the capitals' top and the baseline: the pieces the text is
+/// centred by, the comma and the brackets left out.
+fn capitals_only(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase() || c == ' ' || c == '-')
+}
+
+/// The rows of `run` the ink of its pieces of capitals and figures takes,
+/// of `pieces`, top and end; the whole run when none has ink.
+pub(super) fn capital_rows(run: &Run, pieces: &[Span]) -> (u32, u32) {
+    let width = usize::try_from(run.width).unwrap_or(0).max(1);
+    let mut columns = vec![false; width];
+    for (index, piece) in pieces.iter().enumerate() {
+        if !capitals_only(&piece.text) {
+            continue;
+        }
+        let start = run.starts.get(index).copied().unwrap_or(run.width);
+        let end = run.starts.get(index + 1).copied().unwrap_or(run.width);
+        for column in start..end.min(run.width) {
+            if let Some(kept) = columns.get_mut(usize::try_from(column).unwrap_or(usize::MAX)) {
+                *kept = true;
+            }
+        }
+    }
+    let inked: Vec<u32> = (0_u32..)
+        .zip(run.coverage.chunks(width))
+        .filter(|(_, row)| {
+            row.iter()
+                .zip(&columns)
+                .any(|(&ink, &kept)| kept && ink >= INK)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    match (inked.first(), inked.last()) {
+        (Some(&first), Some(&last)) => (first, last + 1),
+        _ => (0, run.height),
+    }
+}
 
 /// `value` pixels as a float, a size or place far below 65,536.
 fn float(value: u32) -> f32 {
@@ -57,12 +105,16 @@ pub(super) struct Shape {
 }
 
 impl Shape {
-    /// The shape of a pill of letters a cell `height` pixels high and text
-    /// `text` pixels wide, dotted or not: a quarter of the letters' height
-    /// above and below them, the ends round, the text clear of their curve.
-    pub(super) fn of(height: u32, text: u32, dotted: bool) -> Self {
+    /// The shape of a pill of letters a cell `height` pixels high, whose
+    /// capitals take the rows `caps` of it, and text `text` pixels wide,
+    /// dotted or not: a quarter of the letters' height above and below
+    /// them, the capitals in its middle, the ends round, the text clear of
+    /// their curve.
+    pub(super) fn of(height: u32, caps: (u32, u32), text: u32, dotted: bool) -> Self {
         let pad = (height / 4).max(1);
         let tall = height + 2 * pad;
+        let inked = caps.1.saturating_sub(caps.0);
+        let set = (tall.saturating_sub(inked) / 2).saturating_sub(caps.0);
         let lead = (tall * 2 / 5).max(2);
         let radius = (height * 4 / 25).max(2);
         let gap = (height * 3 / 10).max(2);
@@ -74,7 +126,7 @@ impl Shape {
             size: (lead + dot_room + text + lead, tall),
             fall: float((height / 12).max(1)),
             dot,
-            text: (lead + dot_room, pad),
+            text: (lead + dot_room, set),
         }
     }
 
@@ -144,7 +196,8 @@ pub(super) fn paint(
     let Some(run) = ravana_sys::font::friendly(&texts, height) else {
         return false;
     };
-    let shape = Shape::of(run.height, run.width, dot.is_some());
+    let caps = capital_rows(&run, pieces);
+    let shape = Shape::of(run.height, caps, run.width, dot.is_some());
     let (width, tall) = shape.picture();
     picture.width = width;
     picture.height = tall;
@@ -192,9 +245,10 @@ pub(super) fn paint(
 
 #[cfg(test)]
 mod tests {
-    use super::{Shape, colour_at, distance, dot_for, edge_cover, over, paint};
+    use super::{Shape, capital_rows, colour_at, distance, dot_for, edge_cover, over, paint};
     use crate::output::overlay::paint::Picture;
     use crate::output::overlay::panel::{CRIMSON, EMBER, GOLD, LABEL, SAPPHIRE, span};
+    use ravana_sys::font::Run;
 
     /// The dot is gold at 30 or more, ember below and crimson below 20.
     #[test]
@@ -206,16 +260,16 @@ mod tests {
     }
 
     /// A pill is a quarter of its letters' height above and below them,
-    /// its ends round, the dot and the text inside it, the shadow's room
-    /// round it.
+    /// its ends round, its capitals in its middle, the dot and the text
+    /// inside it, the shadow's room round it.
     #[test]
     fn shapes_the_pill() {
-        let plain = Shape::of(28, 100, false);
+        let plain = Shape::of(28, (7, 22), 100, false);
         assert_eq!(plain.size, (16 + 100 + 16, 28 + 14));
-        assert_eq!(plain.text, (16, 7));
+        assert_eq!(plain.text, (16, 6));
         assert_eq!(plain.picture(), (132 + 14, 42 + 14));
         assert_eq!(plain.dot, None);
-        let dotted = Shape::of(28, 100, true);
+        let dotted = Shape::of(28, (7, 22), 100, true);
         assert_eq!(dotted.text.0, 16 + 2 * 4 + 8);
         assert_eq!(dotted.dot, Some((20.0, 21.0, 4.0)));
     }
@@ -237,6 +291,67 @@ mod tests {
         assert!(edge_cover(2.0).abs() < 1e-6);
         let laid = over([0.0, 0.0, 0.0, 0.5], [255, 0, 0], 0.5);
         assert!((laid[0] - 0.5).abs() < 1e-6 && (laid[3] - 0.75).abs() < 1e-6);
+    }
+
+    /// The capitals are measured from the pieces of capitals and figures
+    /// alone, a comma or a bracket reaching lower or higher not counted.
+    #[test]
+    fn measures_the_capitals() {
+        let (width, height) = (4_u32, 10_u32);
+        let mut coverage = vec![0_u8; 40];
+        for row in 3..8 {
+            coverage[row * 4] = 255;
+        }
+        for row in 1..10 {
+            coverage[row * 4 + 3] = 255;
+        }
+        let run = Run {
+            face: String::from("test"),
+            width,
+            height,
+            baseline: 8,
+            starts: vec![0, 3],
+            coverage,
+        };
+        let pieces = [span("30", GOLD), span("(x2)", LABEL)];
+        assert_eq!(capital_rows(&run, &pieces), (3, 8));
+        let none = [span("(", LABEL), span(")", LABEL)];
+        assert_eq!(capital_rows(&run, &none), (0, 10));
+    }
+
+    /// Drawn, the pill has as much room above its gold figures' ink as
+    /// below it, within a pixel, with frame generation's part and without.
+    #[test]
+    fn centres_the_figures() {
+        for pieces in [
+            vec![span("30", GOLD), span(" FPS", LABEL)],
+            vec![
+                span("30", GOLD),
+                span(" FPS", LABEL),
+                span(", ", LABEL),
+                span("61", SAPPHIRE),
+                span(" FG ", LABEL),
+                span("(x2)", LABEL),
+            ],
+        ] {
+            let mut picture = Picture::default();
+            assert!(paint(&pieces, Some(GOLD), 26, &mut picture));
+            let width = usize::try_from(picture.width).unwrap();
+            let gold = |row: &[[u8; 3]]| {
+                row.iter()
+                    .any(|&[red, green, blue]| red > 200 && green > 140 && blue < 120)
+            };
+            let rows: Vec<&[[u8; 3]]> = picture.pixels.chunks(width).collect();
+            let covers: Vec<&[u8]> = picture.alpha.chunks(width).collect();
+            let inked: Vec<usize> = (0..rows.len()).filter(|&row| gold(rows[row])).collect();
+            let middle = width / 2;
+            let body: Vec<usize> = (0..rows.len())
+                .filter(|&row| covers[row][middle] >= 160)
+                .collect();
+            let above = inked[0] - body[0];
+            let below = body[body.len() - 1] - inked[inked.len() - 1];
+            assert!(above.abs_diff(below) <= 1, "{above} above, {below} below");
+        }
     }
 
     /// The text's colours follow its pieces.
