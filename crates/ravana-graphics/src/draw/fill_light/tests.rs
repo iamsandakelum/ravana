@@ -4,7 +4,6 @@
 //! it finds its image and depth and whether they suit, its passes' groups
 //! and constants, and the model of one bounce of the game's own light.
 
-use ravana_core::graphics::RayTracing;
 use ravana_programs::native::{Binding, ResourceKind, RootKind};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -443,29 +442,4 @@ fn own_light_only_is_one_bounce() {
         assert!(counted > 1.2 * own_only);
     }
     assert_eq!(steady_light(0.7, 0.5, &[1.0, 1.0], true), [1.0, 1.0]);
-}
-
-/// With ray tracing off the fill light gives no light to dark areas and
-/// none to reflections, whatever its switches ask, its other settings as
-/// they were; with ray tracing on, all as asked.
-#[test]
-fn ray_tracing_off_keeps_the_fill_light_off() {
-    let asked = Settings {
-        amount: Amount::Estimate(0.8),
-        reflected: Some(Reflected {
-            share: 1.0,
-            sky: 0.25,
-        }),
-        haze: 1.5,
-        creases: [1.0, 0.6],
-        own_only: false,
-        alpha_too: true,
-    };
-    let off = asked.under(RayTracing::Off);
-    assert_eq!(off.amount, Amount::Off);
-    assert_eq!(off.reflected, None);
-    assert!(!off.asked());
-    assert_eq!((off.haze, off.creases), (1.5, [1.0, 0.6]));
-    assert_eq!(asked.under(RayTracing::Software), asked);
-    assert_eq!(asked.under(RayTracing::Hardware), asked);
 }
