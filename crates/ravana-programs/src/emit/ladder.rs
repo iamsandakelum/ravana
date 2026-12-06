@@ -408,6 +408,13 @@ impl Ladder<'_> {
         let mut found = None;
         if first.stuck() && self.native.stage == Stage::Cs && self.halves() {
             found = self.climb(prepared, &first);
+        } else if self.native.stage == Stage::Cs
+            && self.halves()
+            && self.options.ladder.exact_first
+            && first.usable(self.options.host.widest_wave)
+            && !first.exact()
+        {
+            found = self.exact_instead(prepared);
         }
         let (result, rung) = match found {
             Some((emitted, rung)) => (emitted.outcome, rung),
@@ -466,6 +473,37 @@ impl Ladder<'_> {
                 rung,
             ),
         }
+    }
+
+    /// In the place of a first emission that lowers only with forms that may
+    /// give a lane otherwise than the console, the first of the program's
+    /// forms without its early-outs, without its skips and, where the
+    /// allocation idiom holds, in local waves that lowers exact: a block the
+    /// first emission reads a first lane in where not every lane runs may be
+    /// one every lane runs in another form, where the halves exchange. None
+    /// where none is exact.
+    fn exact_instead(&self, prepared: &Prepared) -> Option<(Emitted, Rung)> {
+        let widest = self.options.host.widest_wave;
+        let exact = |emitted: Emitted, rung: Rung| {
+            (emitted.usable(widest) && emitted.exact()).then_some((emitted, rung))
+        };
+        let early = self.readied(without_early_outs(&prepared.program));
+        let skips = self.readied(without_skips(&prepared.program, false).0);
+        for (form, rung) in [(&early, Rung::EarlyOuts), (&skips, Rung::Skips)] {
+            if let Some(form) = form
+                && let Some(found) = exact(self.emit(form, self.modes), rung)
+            {
+                return Some(found);
+            }
+        }
+        if self.options.ladder.local == WaveLocal::Off || !idiom_holds(prepared) {
+            return None;
+        }
+        let local = LowerModes {
+            local: true,
+            ..self.modes
+        };
+        exact(self.emit(prepared, local), Rung::LocalExact)
     }
 
     /// The rungs of the wave64 part of the ladder over `prepared`, its

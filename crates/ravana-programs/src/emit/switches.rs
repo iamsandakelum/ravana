@@ -139,13 +139,15 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// The ladder's switches as `read` gives each one's text by name:
 /// `RAVANA_WAVE_LOCAL`, `RAVANA_WAVE_WIDE` and `RAVANA_LOOPS_WAVE` as
 /// their settings read; the form without skips with scalars followed
-/// tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`.
+/// tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, and the exact forms in
+/// place of an inexact first emission unless `RAVANA_EXACT_FIRST` is `0`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
         wide: WaveWide::parse(read("RAVANA_WAVE_WIDE").as_deref()),
         deep_skips: read("RAVANA_WAVE_DEEP_SKIPS").as_deref() != Some("0"),
         loops: LoopsWave::parse(read("RAVANA_LOOPS_WAVE").as_deref()),
+        exact_first: read("RAVANA_EXACT_FIRST").as_deref() != Some("0"),
     }
 }
 
@@ -297,6 +299,11 @@ pub struct LadderSwitches {
     pub deep_skips: bool,
     /// Which programs take the loop-wide retry.
     pub loops: LoopsWave,
+    /// Whether a compute program in console waves of 64 on a host of 32
+    /// whose first emission lowers only inexactly takes the first exact of
+    /// its forms without early-outs, without skips and in local waves where
+    /// the allocation idiom holds.
+    pub exact_first: bool,
 }
 
 impl Default for LadderSwitches {
@@ -306,6 +313,7 @@ impl Default for LadderSwitches {
             wide: WaveWide::Scenes,
             deep_skips: true,
             loops: LoopsWave::Halves,
+            exact_first: true,
         }
     }
 }
@@ -459,6 +467,7 @@ mod tests {
             wide: WaveWide::Never,
             deep_skips: false,
             loops: LoopsWave::Compute,
+            exact_first: false,
         };
         assert_eq!(set, expected);
         let other = ladder_switches(|_| Some(String::from("1")));
