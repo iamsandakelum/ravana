@@ -694,20 +694,34 @@ fn free_space_in_blocks_counts_as_room() {
     assert!(account.take_crediting(64 * mib, 300 * mib, 256 * mib));
 }
 
-/// Spec 07 3.14's sweep terms on an 8 GiB card: ten minutes and no cap
-/// well under the line, five seconds down to five steps under it near the
-/// line, a second and a half above it, five seconds and no cap without a
-/// budget.
+/// Spec 07 3.14's sweep terms on an 8 GiB card, as `RAVANA_QUICK_IDLE=1`
+/// keeps them: ten minutes and no cap well under the line, five seconds
+/// down to five steps under it near the line, a second and a half above
+/// it, five seconds and no cap without a budget; by default the same caps
+/// with fifteen seconds near the line, five above it and fifteen without
+/// a budget, and fifteen at most while the PC is short against five.
 #[test]
 fn sweep_terms() {
-    use crate::resource::room::{line, terms};
+    use crate::resource::room::{IDLE, QUICK_IDLE, line, terms};
     let budget = 8_u64 << 30;
     let line = line(budget, None);
     let aim = line - 5 * (budget / 100);
-    assert_eq!(terms(6 << 30, budget, None), (600_000, None));
-    assert_eq!(terms(line, budget, None), (5_000, Some(line - aim)));
-    assert_eq!(terms(budget, budget, None), (1_500, Some(budget - aim)));
-    assert_eq!(terms(budget, 0, None), (5_000, None));
+    let quick = QUICK_IDLE;
+    assert_eq!(terms(6 << 30, budget, None, quick), (600_000, None));
+    assert_eq!(terms(line, budget, None, quick), (5_000, Some(line - aim)));
+    assert_eq!(
+        terms(budget, budget, None, quick),
+        (1_500, Some(budget - aim))
+    );
+    assert_eq!(terms(budget, 0, None, quick), (5_000, None));
+    assert_eq!(terms(6 << 30, budget, None, IDLE), (600_000, None));
+    assert_eq!(terms(line, budget, None, IDLE), (15_000, Some(line - aim)));
+    assert_eq!(
+        terms(budget, budget, None, IDLE),
+        (5_000, Some(budget - aim))
+    );
+    assert_eq!(terms(budget, 0, None, IDLE), (15_000, None));
+    assert_eq!((quick.short, IDLE.short), (5_000, 15_000));
 }
 
 /// On the card, spec 07 3.14: a sweep lets go of the idle copy of a
