@@ -764,3 +764,179 @@ fn copies_follow_the_levels_the_heaps_view() {
     release(views);
     drop(title);
 }
+
+/// The first base whose memory is there: a texture's levels lie from its
+/// start smallest first, so memory there up to the end of the base its
+/// fourth level takes gives that base from level 0, a base asked above it
+/// gives the base asked once all is there, and memory with nothing there
+/// gives none.
+#[test]
+fn first_levels_there() {
+    use crate::resource::copies::held_bytes;
+    use crate::resource::levels::first_there;
+    let description = texture(256, 256, 9, 28, 9, 0);
+    let laid = layout(&description).unwrap();
+    let ends: Vec<u64> = (0..9).map(|level| held_bytes(&laid, level)).collect();
+    assert!(ends.windows(2).all(|pair| pair[0] >= pair[1]));
+    let coarse = base_level(&description, 3);
+    assert!(coarse > 1);
+    let gap = held_bytes(&laid, coarse);
+    let there = |bytes: u64| bytes <= gap;
+    assert_eq!(first_there(&description, &laid, 0, there), Some(coarse));
+    assert_eq!(first_there(&description, &laid, 1, |_| true), Some(1));
+    assert_eq!(first_there(&description, &laid, 0, |_| true), Some(0));
+    assert_eq!(first_there(&description, &laid, 0, |_| false), None);
+}
+
+/// Title memory of `size` bytes reserved, the first `there` of them
+/// committed and written with 9s, and a texture of `description` created
+/// at its start: the memory and the texture's object.
+fn partly_mapped(
+    description: &ResourceDescription,
+    size: usize,
+    there: usize,
+) -> (*mut c_void, *mut c_void) {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+    };
+    let memory = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!memory.is_null());
+    assert!(!unsafe { VirtualAlloc(Some(memory), there, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    unsafe { memory.cast::<u8>().write_bytes(9, there) };
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            memory.addr() as u64,
+            &raw const *description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    (memory, out)
+}
+
+/// On the card, as the console shows a texture's coarser levels while the
+/// finer ones stream in: a texture placed in memory of which only its
+/// smaller levels' pages are mapped, viewed from its first level, gets a
+/// copy from the first level whose memory, with every level after it, is
+/// there, filled whole, never with zeros for the missing pages. Once the
+/// rest is mapped and written the sweep grows it: the slot keeps showing
+/// the coarse copy until the copy with every level is filled, then shows
+/// that one.
+#[test]
+fn copies_hold_the_levels_there() {
+    use crate::resource::copies::held_bytes;
+    use crate::resource::levels::{MOST_LOOKED, grow_floored};
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(256, 256, 9, 28, 9, 0);
+    let laid = layout(&description).unwrap();
+    let size = usize::try_from(laid.size).unwrap();
+    let coarse = base_level(&description, 3);
+    let there = usize::try_from(held_bytes(&laid, coarse))
+        .unwrap()
+        .next_multiple_of(4096);
+    assert!(there < usize::try_from(held_bytes(&laid, coarse - 1)).unwrap());
+    let (memory, out) = partly_mapped(&description, size, there);
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, out, &raw const from_first, state.handle(0).unwrap()) };
+    rebuild_slot(host, &card, heap, 0, true);
+    let (held, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(held.base(), coarse);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    submit(host, list);
+    assert!(held.filled());
+    assert_eq!(grow_floored(host, MOST_LOOKED), 0);
+    assert!(!unsafe { VirtualAlloc(Some(memory), size, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    unsafe { memory.cast::<u8>().write_bytes(7, size) };
+    assert!(grow_floored(host, MOST_LOOKED) >= 1);
+    let (grown, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(grown.base(), 0);
+    assert!(grown.is_grown());
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &held)), [0]);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    submit(host, list);
+    assert!(grown.filled() && !grown.is_grown());
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &grown)), [0]);
+    drop((held, grown, card));
+    release(out);
+    release(views);
+    unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
+}
+
+/// On the card: a copy no upload filled whose read finds the memory of its
+/// finer levels gone is left out, nothing staged with zeros, and its next
+/// asking makes a copy from the first level whose memory is all there;
+/// that copy is filled whole.
+#[test]
+fn unfilled_copies_go_coarse() {
+    use crate::resource::copies::{held_bytes, staged, want_level};
+    use windows::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, VirtualFree};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(256, 256, 9, 28, 9, 0);
+    let laid = layout(&description).unwrap();
+    let size = usize::try_from(laid.size).unwrap();
+    let coarse = base_level(&description, 3);
+    let there = usize::try_from(held_bytes(&laid, coarse))
+        .unwrap()
+        .next_multiple_of(4096);
+    let (memory, out) = partly_mapped(&description, size, size);
+    let resource = out.expose_provenance();
+    assert!(unsafe { want_level(resource, 0) }.is_none());
+    let (whole, _) = unsafe { copy_of(resource, Ask::Make) }.unwrap();
+    assert_eq!(whole.base(), 0);
+    let rest = memory.wrapping_byte_add(there);
+    unsafe { VirtualFree(rest, size - there, MEM_DECOMMIT) }.unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    let upload = list.uploads()[0].clone();
+    drop(list);
+    assert!(staged(host, &upload).is_none());
+    assert!(!whole.filled());
+    assert_eq!(whole.coarser(), Some(coarse));
+    drop(upload);
+    let (held, _) = unsafe { copy_of(resource, Ask::Make) }.unwrap();
+    assert!(!Arc::ptr_eq(&held, &whole));
+    assert_eq!(held.base(), coarse);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    let upload = list.uploads()[0].clone();
+    drop(list);
+    assert!(staged(host, &upload).is_some());
+    drop((upload, held, whole));
+    release(out);
+    unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
+}

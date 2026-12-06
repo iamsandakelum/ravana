@@ -586,23 +586,57 @@ pub fn read_title(source: usize, out: &mut [u8]) {
 /// Reads title memory at `source` into `out` as [`read_title`] does;
 /// whether every byte was read.
 pub fn read_whole(source: usize, out: &mut [u8]) -> bool {
+    read_gap(source, out).is_none()
+}
+
+/// Reads title memory at `source` into `out` as [`read_title`] does; the
+/// offset in `out` of the first byte it could not read, none when it read
+/// every one. A texture's smaller levels lie at the start of its memory,
+/// so the bytes before the gap tell which of its levels are all there.
+pub fn read_gap(source: usize, out: &mut [u8]) -> Option<usize> {
     let mut runs = Vec::new();
     ravana_watch::hooks::book_runs(source, out.len(), &mut runs);
-    let mut whole = true;
+    let mut gap = None;
     let mut done = 0;
     for (start, end) in runs {
         let (from, to) = (start - source, end - source);
-        whole &= read_plain(source + done, &mut out[done..from]);
-        whole &= read_pages(start, &mut out[from..to]);
+        let plain = plain_gap(source + done, &mut out[done..from]).map(|at| done + at);
+        let pages = pages_gap(start, &mut out[from..to]).map(|at| from + at);
+        gap = gap.or(plain).or(pages);
         done = to;
     }
-    whole & read_plain(source + done, &mut out[done..])
+    gap.or(plain_gap(source + done, &mut out[done..]).map(|at| done + at))
+}
+
+/// Whether the game has mapped every byte of title memory `[source,
+/// source + length)`, asked without reading it: what book views show is
+/// mapped, and the rest is asked of Windows, lazily mapped views made real
+/// first, as a read would make them.
+pub fn whole_there(source: usize, length: usize) -> bool {
+    let mut runs = Vec::new();
+    ravana_watch::hooks::book_runs(source, length, &mut runs);
+    let mut done = source;
+    for (start, end) in runs {
+        if start > done && !ravana_watch::hooks::mapped(done, start - done) {
+            return false;
+        }
+        done = done.max(end);
+    }
+    let end = source.saturating_add(length);
+    done >= end || ravana_watch::hooks::mapped(done, end - done)
 }
 
 /// Reads into `out` the bytes at `at` that book views show, from their
 /// pages, view after view; what no view serves is read as [`read_plain`]
 /// reads it. Whether every byte was read.
 fn read_pages(at: usize, out: &mut [u8]) -> bool {
+    pages_gap(at, out).is_none()
+}
+
+/// Reads into `out` the bytes at `at` as [`read_pages`] does; the offset
+/// in `out` of the first byte it could not read, none when it read every
+/// one.
+fn pages_gap(at: usize, out: &mut [u8]) -> Option<usize> {
     let mut done = 0;
     while done < out.len() {
         let read = ravana_watch::hooks::read_books(at + done, &mut out[done..]);
@@ -611,17 +645,24 @@ fn read_pages(at: usize, out: &mut [u8]) -> bool {
         }
         done += read;
     }
-    read_plain(at + done, &mut out[done..])
+    plain_gap(at + done, &mut out[done..]).map(|gap| done + gap)
 }
 
 /// Reads title memory at `source` into `out`, never faulting: whole when
 /// it can be, else 64 KiB at a time, else 4 KiB at a time, with zeros for
 /// what cannot be read; whether every byte was read.
 fn read_plain(source: usize, out: &mut [u8]) -> bool {
+    plain_gap(source, out).is_none()
+}
+
+/// Reads title memory at `source` into `out` as [`read_plain`] does; the
+/// offset in `out` of the first 4 KiB it could not read, none when it read
+/// every byte.
+fn plain_gap(source: usize, out: &mut [u8]) -> Option<usize> {
     if out.is_empty() || ravana_sys::safe::read(source, out) {
-        return true;
+        return None;
     }
-    let mut whole = true;
+    let mut gap = None;
     for (index, piece) in out.chunks_mut(64 << 10).enumerate() {
         let at = source.wrapping_add(index << 16);
         if ravana_sys::safe::read(at, piece) {
@@ -630,11 +671,11 @@ fn read_plain(source: usize, out: &mut [u8]) -> bool {
         for (part, bytes) in piece.chunks_mut(4 << 10).enumerate() {
             if !ravana_sys::safe::read(at.wrapping_add(part << 12), bytes) {
                 bytes.fill(0);
-                whole = false;
+                gap = gap.or(Some((index << 16) + (part << 12)));
             }
         }
     }
-    whole
+    gap
 }
 
 /// The 64 KiB blocks of a range of title memory that a read as
