@@ -269,3 +269,25 @@ fn reads_cut_the_parts_between_final_ranges() {
     assert_eq!(read_parts(&parts, &[]), []);
     assert_eq!(read_parts(&[], &reads), []);
 }
+
+/// A copy's refresh forgets what it holds of ranges no longer final that
+/// start inside the range it brings up, and keeps what it holds of the
+/// ranges still final there and of every range outside.
+#[test]
+fn refreshes_forget_what_ended_inside_them() {
+    let class = Class::WriteCombined;
+    let base = BASE + 0x20_0000;
+    make(class, (base, base + 0x100), base);
+    make(class, (base + 0x200, base + 0x300), base + 0x200);
+    make(class, (base + 0x400, base + 0x500), base + 0x400);
+    let held = Held::new();
+    let nothing = |_: usize, _: usize| 0;
+    assert!(refresh(&held, (base, base + 0x500), nothing).is_some());
+    assert_eq!(held.lock().len(), 3);
+    end(base, base + 0x100, Ended::Released);
+    end(base + 0x400, base + 0x500, Ended::Released);
+    assert!(refresh(&held, (base, base + 0x300), nothing).is_some());
+    let starts: Vec<usize> = held.lock().keys().copied().collect();
+    assert_eq!(starts, [base + 0x200, base + 0x400]);
+    end(base + 0x200, base + 0x300, Ended::Released);
+}

@@ -440,7 +440,9 @@ pub fn read_parts_counted(parts: &[(usize, usize)], reads: &[(u64, u64)]) -> Vec
 /// bytes it took, and noted in `held`; the parts it holds are left alone,
 /// nothing asked. The parts outside final ranges, in order, for the caller
 /// to bring up to date as before, and what `take` gave in all; none where
-/// no final range meets `[from, to)`, nothing done.
+/// no final range meets `[from, to)`, nothing done. What the copy holds
+/// of ranges no longer final, or final at another generation, starting in
+/// `[from, to)` is forgotten, each found by a search among those met.
 pub fn refresh(
     held: &Held,
     (from, to): (usize, usize),
@@ -458,12 +460,19 @@ pub fn refresh(
     let mut left = 0;
     {
         let mut entries = held.lock();
-        entries.retain(|&start, &mut (generation, _)| {
-            !(from <= start && start < to)
-                || met
-                    .iter()
-                    .any(|last| last.start == start && last.generation == generation)
-        });
+        let gone: Vec<usize> = entries
+            .range(from..to)
+            .filter(|&(&start, &(generation, _))| {
+                met.binary_search_by_key(&start, |last| last.start)
+                    .ok()
+                    .and_then(|at| met.get(at))
+                    .is_none_or(|last| last.generation != generation)
+            })
+            .map(|(&start, _)| start)
+            .collect();
+        for start in gone {
+            entries.remove(&start);
+        }
         let mut at = from;
         for last in &met {
             let (low, high) = (last.start.max(from), last.end.min(to));
