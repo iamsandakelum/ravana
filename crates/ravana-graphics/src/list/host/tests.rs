@@ -56,6 +56,47 @@ fn copies_stand_alone_by_default() {
     );
 }
 
+/// On the card: a table slot's fill of a constant view the PC makes on 256
+/// bytes reads, for the plan with fills planned by the bytes their views
+/// read, only what the title's view reads, the most of the slots sharing
+/// the piece; without that, or once something else reads the piece, all
+/// of it.
+#[test]
+fn slot_fills_read_what_their_views_read() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::list::card_steps::force_true_size(Some(true));
+    let mut list = HostList::fresh(host).unwrap();
+    let from = 0x71_0000;
+    let gpu = list.fill_for_slot(host, (from, 768), (0x1000, 768, 560));
+    let into = list
+        .steps()
+        .iter()
+        .find_map(|step| match *step {
+            Step::Fill { from: at, into, .. } if at == from => Some(into),
+            _ => None,
+        })
+        .unwrap();
+    let first = list.fill_read(into, 768);
+    let again = list.fill_for_slot(host, (from, 768), (0x1040, 768, 700));
+    let most = list.fill_read(into, 768);
+    crate::list::card_steps::force_true_size(Some(false));
+    let off = list.fill_read(into, 768);
+    crate::list::card_steps::force_true_size(Some(true));
+    let plain = list.fill(host, from, 768);
+    let shared = list.fill_read(into, 768);
+    crate::list::card_steps::force_true_size(None);
+    list.recycle();
+    assert!(gpu.is_some());
+    assert_eq!(again, gpu);
+    assert_eq!(plain, gpu);
+    assert_eq!((first, most, off, shared), (560, 700, 768, 768));
+}
+
 /// On the card: a list whose submission's value is not on the queue yet
 /// is reset at once, counted as reset ahead of its sending, and one whose
 /// value the card has passed is reset with nothing counted; a list taken
