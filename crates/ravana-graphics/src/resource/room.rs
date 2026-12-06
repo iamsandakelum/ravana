@@ -718,7 +718,9 @@ fn tell(now: u64, short: bool) {
 /// figures read into the accounts; the card's giving the idle time and
 /// the cap, copies are let go as [`sweep_with`] says, idle five seconds at
 /// most while the PC is short of memory; with room on the card, copies
-/// made coarse without room grow, 256 a sweep at most; with room under the
+/// made coarse without room grow, 256 a sweep at most; copies made coarse
+/// while their finer levels' memory was not there grow once it is, 64
+/// looked at a sweep at most; with room under the
 /// line, idle copies in the PC's memory go too, to be made on the card at
 /// their next use, spec 07 3.14 step 7; and windows on title memory idle as long as
 /// the PC's free memory allows go, spec 01 3.18, and the exact copies'
@@ -763,6 +765,10 @@ pub fn sweep(host: &Host) {
         if grown > 0 {
             tracing::debug!(target: "d3d12", grown, "copies made coarse without room grow, the card having room");
         }
+    }
+    let grown = super::levels::grow_floored(host, super::levels::MOST_LOOKED);
+    if grown > 0 {
+        tracing::debug!(target: "d3d12", grown, "copies made coarse while their finer levels' memory was not there grow, the memory there now");
     }
     let room = memory.map_or(0, |memory| {
         back_room(
