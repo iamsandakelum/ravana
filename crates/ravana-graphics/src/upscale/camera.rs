@@ -212,7 +212,7 @@ impl Seen {
         let fov = f64::from(camera.fov_degrees).to_radians();
         let aspect = f64::from(camera.aspect);
         let shaped =
-            near > 0.0 && far > near && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0;
+            near > 0.0 && far > near && (0.01..3.1).contains(&fov) && (0.1..10.0).contains(&aspect);
         if !shaped {
             return Err(Refused::Projection);
         }

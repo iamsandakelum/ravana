@@ -177,20 +177,16 @@ fn motion_takes_points_where_the_earlier_camera_saw_them() {
         let (seen, saw) = (clip_of(&after, point), clip_of(&before, point));
         let there = moved(seen, &to_earlier);
         let back = moved(saw, &from_earlier);
-        for at in 0..4 {
+        for (got, wanted) in there.iter().zip(&saw).chain(back.iter().zip(&seen)) {
             assert!(
-                near_to(there[at], saw[at], 1e-6),
-                "{there:?} against {saw:?}"
-            );
-            assert!(
-                near_to(back[at], seen[at], 1e-6),
-                "{back:?} against {seen:?}"
+                near_to(*got, *wanted, 1e-6),
+                "{there:?} against {saw:?}, {back:?} against {seen:?}"
             );
         }
         let rough = moved(seen, &narrow);
-        for at in 0..2 {
+        for (got, wanted) in rough.iter().zip(&saw).take(2) {
             assert!(
-                (rough[at] / rough[3] - saw[at] / saw[3]).abs() < 1e-5,
+                (got / rough[3] - wanted / saw[3]).abs() < 1e-5,
                 "{rough:?} against {saw:?}"
             );
         }
