@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::{
     Budget, admission, caught_up, forget_heap, frame_bytes, frame_cap, hold_back, nulled,
-    slot_made, span_left, state_of, table_slot,
+    placed_at, placed_span, slot_made, span_left, state_of, table_slot, texture_object,
 };
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
@@ -289,4 +289,22 @@ fn passes_catch_up_on_long_backlogs() {
         assert_eq!(kept, budget);
         assert!(!catching_up);
     }
+}
+
+/// A view of a token's texture is no address: no texture object and no
+/// place stand for it, and a slot the title makes showing one is neither
+/// queued for the texture pass nor noted in the footprints.
+#[test]
+fn token_views_are_no_addresses() {
+    let token = crate::resource::tokens::TOKEN_BIT | 1 << 24 | 7;
+    let view = placed(token);
+    assert_eq!(texture_object(&view), None);
+    assert_eq!(placed_at(&view), None);
+    assert_eq!(placed_span(&view), None);
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    assert_eq!(slot_made(heap, 2, Some(&view), false).len(), 0);
+    assert!(!queued(heap, 2));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }

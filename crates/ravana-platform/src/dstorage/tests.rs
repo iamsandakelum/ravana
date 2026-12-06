@@ -13,6 +13,7 @@ use super::scheduler::{Command, Job, Mark, State};
 use super::{FACTORIES, QueueDescription, STATUS_TABLE, StatusArray, get_factory, tables};
 use crate::com::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_PENDING, S_OK, Shared};
 use crate::testing::{serial, wide};
+use ravana_graphics::resource::tokens::{self, Count, Destination, Kind, Range};
 
 /// The 88-byte BC4 BCPack stream of two blocks, packed for the test
 /// tables.
@@ -572,7 +573,11 @@ fn priority_classes_share_by_weight() {
     let mut out = Vec::new();
     for &lane in &lanes {
         for _ in 0..400 {
-            let added = state.add(lane, Command::Read(job_request(0, 4096, 4096), 0), &mut out);
+            let added = state.add(
+                lane,
+                Command::Read(job_request(0, 4096, 4096), 0, Destination::Title),
+                &mut out,
+            );
             assert!(matches!(added, Ok(true)));
         }
         state.submit(lane, &mut out);
@@ -602,7 +607,11 @@ fn staging_bounds_buffered_reads() {
         job_request(0, 1000, 1000),
     ] {
         state
-            .add(lane, Command::Read(request, 0), &mut out)
+            .add(
+                lane,
+                Command::Read(request, 0, Destination::Title),
+                &mut out,
+            )
             .unwrap();
     }
     state.submit(lane, &mut out);
@@ -617,7 +626,7 @@ fn staging_bounds_buffered_reads() {
     state
         .add(
             lane,
-            Command::Read(job_request(ZLIB, 500, 1000), 0),
+            Command::Read(job_request(ZLIB, 500, 1000), 0, Destination::Title),
             &mut out,
         )
         .unwrap();
@@ -642,7 +651,11 @@ fn reads_write_their_destination_until_done() {
     };
     for request in [job_request(0, 4096, 0x2000), pages] {
         state
-            .add(lane, Command::Read(request, 0), &mut out)
+            .add(
+                lane,
+                Command::Read(request, 0, Destination::Title),
+                &mut out,
+            )
             .unwrap();
     }
     assert!(state.writes(0x2000, 0x1000));
@@ -667,7 +680,7 @@ fn statuses_complete_in_queue_order() {
     status.set(0, E_PENDING);
     status.set(1, E_PENDING);
     let mut out = Vec::new();
-    let read = || Command::Read(job_request(0, 16, 16), 0);
+    let read = || Command::Read(job_request(0, 16, 16), 0, Destination::Title);
     let mark = |index| {
         Command::Mark(Mark::Status {
             array: array.addr(),
@@ -854,4 +867,66 @@ fn reference_chunks() {
         cases_run += 1;
     }
     assert!(cases_run > 0);
+}
+
+/// A read into a buffer of a streamed level's token is held there from its
+/// enqueue; its requests land out of the buffer's order, and every byte of
+/// the buffer has landed, and was taken to be detiled, before the status
+/// entry after them is written.
+#[test]
+fn token_buffers_land_before_their_status() {
+    let _serial = serial();
+    test_tables();
+    let layer = tokens::layer();
+    let mut description = [0_u32; 14];
+    description[0] = 3;
+    description[4] = 64;
+    description[6] = 64;
+    description[7] = 1 | 1 << 16;
+    description[8] = 28;
+    description[9] = 1;
+    let size = 64 * 64 * 4;
+    let token = layer.hand_out(&Range {
+        kind: Kind::Whole,
+        texinfo: 0x2000,
+        class: 1,
+        description,
+        first: 0,
+        size: u64::try_from(size).unwrap(),
+        cpu_read: false,
+        shifted: false,
+        content: None,
+    });
+    let at = layer.read_into(token, 0, u64::try_from(size).unwrap());
+    layer.issued(token);
+    let half = size / 2;
+    assert!(matches!(
+        layer.destination(at + half, half),
+        Destination::Buffer(_)
+    ));
+    let source = pattern(size);
+    let piece = |from: usize| Request {
+        options: MEMORY_SOURCE,
+        destination: std::ptr::with_exposed_provenance_mut(at + from),
+        destination_size: u32::try_from(half).unwrap(),
+        source: source[from..].as_ptr().cast(),
+        source_size: u32::try_from(half).unwrap(),
+        ..request()
+    };
+    let before = layer.count(Count::NoUpload);
+    let game = Game::new();
+    let array = game.statuses(1);
+    let queue = game.queue(16, 0);
+    enqueue(queue, &piece(half));
+    enqueue(queue, &piece(0));
+    enqueue_status(queue, array, 0);
+    submit(queue);
+    assert_eq!(wait(array, 0), S_OK);
+    assert_eq!(layer.gauges().buffers, 0);
+    assert_eq!(layer.count(Count::NoUpload), before + 1);
+    close(queue);
+    for object in [queue, array] {
+        release(object);
+    }
+    layer.release(token);
 }

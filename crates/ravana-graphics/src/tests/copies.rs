@@ -729,11 +729,11 @@ fn first_uploads_go_ahead_of_the_lists() {
 
 /// On the card, the reference's upload ahead recording its staging buffer
 /// whatever it read: a texture of 64 KiB whose memory holds only its first
-/// page, all zero, stages nothing, so its upload ahead records zeros; the
-/// copy reads back zeros, is not taken as filled, and its next asking reads
-/// title memory again.
+/// page, all zero, stages nothing, so its upload ahead records the copy's
+/// blank; the copy reads back mid grey with cover just under a half, is
+/// not taken as filled, and its next asking reads title memory again.
 #[test]
-fn uploads_ahead_that_stage_nothing_record_zeros() {
+fn uploads_ahead_that_stage_nothing_record_the_blank() {
     use ravana_sys::vm::{self, Placement};
     let _turn = super::host::CARD
         .lock()
@@ -793,10 +793,13 @@ fn uploads_ahead_that_stage_nothing_record_zeros() {
     };
     run.run(host);
     let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let texels = unsafe { std::slice::from_raw_parts(read, 1024 * 64) };
     assert!(
-        unsafe { std::slice::from_raw_parts(read, 1024 * 64) }
+        texels
+            .as_chunks::<4>()
+            .0
             .iter()
-            .all(|&byte| byte == 0)
+            .all(|texel| *texel == [0x80, 0x80, 0x80, 0x7F])
     );
     drop(copy);
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };

@@ -257,13 +257,14 @@ fn left_start_screen(buttons: u32) {
     }
 }
 
-/// Hands a press of Ravana's panel key F`number`, 1 to 3, to the panels.
+/// Hands a press of Ravana's panel key F`number`, 1 to 4, to the panels.
 fn panel_key(number: u8) {
     use ravana_graphics::output::overlay::{Key, pressed};
     let key = match number {
-        1 => Key::Menu,
+        1 => Key::Counter,
         2 => Key::Status,
-        _ => Key::Extended,
+        3 => Key::Extended,
+        _ => Key::Menu,
     };
     pressed(key);
 }

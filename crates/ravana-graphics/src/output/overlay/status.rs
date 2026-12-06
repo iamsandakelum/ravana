@@ -1,6 +1,6 @@
-//! The status panel in its two sizes. The counter: the frame rate alone,
-//! large, with the rate frame generation presents at in brackets while it
-//! runs. The full panel, in Ravana's look, framed with the accent along
+//! The status panels. The counter: the frame rate the game draws, alone and
+//! large, with the rate frame generation shows in brackets only while it
+//! makes frames. The full panel, in Ravana's look, framed with the accent along
 //! its top under a title band naming Ravana and the console, its sections
 //! between thin rules, labels quiet at the left and values plain at the
 //! right, colour only where a figure means something: the frames, with a
@@ -203,8 +203,9 @@ fn head(panel: &mut Panel, summary: &Summary, generated: Option<f64>, timed: boo
     panel.push(Kind::Head, pieces);
 }
 
-/// The counter: the frame rate large, with frame generation's in brackets
-/// when `generated` gives the frames it shows for each drawn.
+/// The counter: the frame rate the game draws, large, with frame
+/// generation's in brackets when `generated` gives the frames it showed for
+/// each drawn.
 pub(super) fn counter(summary: &Summary, generated: Option<f64>) -> Panel {
     let columns = if generated.is_some() {
         COUNTER_GENERATED

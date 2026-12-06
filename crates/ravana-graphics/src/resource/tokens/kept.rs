@@ -1,0 +1,255 @@
+//! The store of token textures: every complete one on the card by its name,
+//! with its users, the tokens that show it and the open changes that took
+//! it. One whose users are gone is kept while the card's budget leaves room
+//! for it, least recently kept first to go; a later change of the same name
+//! takes it back with no read, detile, upload or card copy. The title's
+//! pool count never holds a kept texture.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+
+use super::detile::Levels;
+use super::record::Name;
+use super::{Count, Counts, Premise};
+
+/// Frames after a drop during which its bytes count as free space: the
+/// slots that showed the texture may keep it for two frames, and its memory
+/// goes once the submissions running at the drop have finished.
+const GOING_FRAMES: u64 = 3;
+
+/// The least the card keeps free below its budget, and the least room a
+/// trim keeps for the next textures.
+const LEAST_RESERVE: u64 = 256 << 20;
+
+/// The most room a trim keeps for the next textures.
+const MOST_RESERVE: u64 = 1 << 30;
+
+/// A texture of the store.
+#[derive(Debug)]
+struct Stored {
+    /// The texture.
+    levels: Arc<Levels>,
+    /// The description it is of: a name asked for with another is not
+    /// found.
+    key: [u32; 14],
+    /// The tokens showing it and the open changes that took it; none while
+    /// it is kept.
+    users: u32,
+    /// When it was kept, its place in line.
+    since: u64,
+    /// Its bytes while kept.
+    bytes: u64,
+}
+
+/// Bytes dropped that the card may count still.
+#[derive(Debug, Clone, Copy)]
+struct Going {
+    /// The submissions started at the drop.
+    started: u64,
+    /// The frame of the drop.
+    frame: u64,
+    /// The bytes dropped.
+    bytes: u64,
+}
+
+/// What a trim goes by, read where the store is trimmed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Figures {
+    /// What the process uses of the card's own memory.
+    pub used: u64,
+    /// What it may use of it.
+    pub budget: u64,
+    /// The bytes lying free in the blocks textures are cut from.
+    pub free: u64,
+    /// The submissions started so far.
+    pub started: u64,
+    /// The last submission the card finished.
+    pub finished: u64,
+    /// The frame now.
+    pub frame: u64,
+}
+
+impl Figures {
+    /// The use the store keeps the card under: the budget less the larger
+    /// of a sixteenth of it and 256 MiB.
+    pub fn target(&self) -> u64 {
+        self.budget
+            .saturating_sub((self.budget / 16).max(LEAST_RESERVE))
+    }
+
+    /// The room kept for the next textures: a sixteenth of the budget, held
+    /// to 256 MiB to 1 GiB.
+    pub fn reserve(&self) -> u64 {
+        (self.budget / 16).clamp(LEAST_RESERVE, MOST_RESERVE)
+    }
+}
+
+/// Every complete token texture on the card by its name.
+#[derive(Debug, Default)]
+pub(super) struct Store {
+    /// The textures, by name.
+    by_name: HashMap<Name, Stored>,
+    /// The kept ones, least recently kept first: by when, the name.
+    kept: BTreeMap<u64, Name>,
+    /// The last place in line given.
+    tick: u64,
+    /// The bytes kept.
+    kept_bytes: u64,
+    /// Bytes dropped that the card may count still.
+    going: VecDeque<Going>,
+    /// The frame of the last look at the card's memory, plus one; 0 before.
+    looked: u64,
+}
+
+impl Store {
+    /// The texture of `name` for a change of a token of description `key`,
+    /// one more user of it from now on; none when it is not in the store,
+    /// is of another description (said), or the host had no memory for it.
+    pub(super) fn find(
+        &mut self,
+        name: Name,
+        key: &[u32; 14],
+        counts: &Counts,
+    ) -> Option<Arc<Levels>> {
+        let Some(stored) = self.by_name.get_mut(&name) else {
+            counts.add(Count::NotFound, 1);
+            return None;
+        };
+        if stored.key != *key {
+            let other = stored.key;
+            counts.premise(Premise::KeptOtherDescription, || {
+                format!(
+                    "{name:?} asked for with description {key:x?}; the store's is of {other:x?}"
+                )
+            });
+            counts.add(Count::NotFound, 1);
+            return None;
+        }
+        if stored.levels.unmade() {
+            counts.add(Count::NotFound, 1);
+            return None;
+        }
+        if stored.users == 0 {
+            self.kept.remove(&stored.since);
+            self.kept_bytes = self.kept_bytes.saturating_sub(stored.bytes);
+            counts.add(Count::FromKept, 1);
+        } else {
+            counts.add(Count::FromShown, 1);
+        }
+        stored.users += 1;
+        Some(Arc::clone(&stored.levels))
+    }
+
+    /// `levels`, a complete texture of `name` of description `key` a token
+    /// shows from now on, made by a change not found: the store's with that
+    /// token its user, unless a texture of the name has users already, when
+    /// it is shown but not indexed. A kept one of the name gives way to it.
+    /// Whether it is the store's.
+    pub(super) fn enter(
+        &mut self,
+        name: Name,
+        key: [u32; 14],
+        levels: &Arc<Levels>,
+        counts: &Counts,
+    ) -> bool {
+        if let Some(stored) = self.by_name.get(&name) {
+            if stored.users > 0 {
+                counts.add(Count::NotIndexed, 1);
+                return false;
+            }
+            self.kept.remove(&stored.since);
+            self.kept_bytes = self.kept_bytes.saturating_sub(stored.bytes);
+            counts.add(Count::Superseded, 1);
+        }
+        self.by_name.insert(
+            name,
+            Stored {
+                levels: Arc::clone(levels),
+                key,
+                users: 1,
+                since: 0,
+                bytes: 0,
+            },
+        );
+        true
+    }
+
+    /// One user of `name`'s texture `levels` lets it go. With none left it
+    /// is kept, last in line, if the host made it; else it leaves the
+    /// store.
+    pub(super) fn release(&mut self, name: Name, levels: &Arc<Levels>, counts: &Counts) {
+        let Some(stored) = self
+            .by_name
+            .get_mut(&name)
+            .filter(|stored| Arc::ptr_eq(&stored.levels, levels))
+        else {
+            return;
+        };
+        stored.users = stored.users.saturating_sub(1);
+        if stored.users > 0 {
+            return;
+        }
+        let Some(bytes) = stored.levels.bytes() else {
+            self.by_name.remove(&name);
+            return;
+        };
+        self.tick += 1;
+        stored.since = self.tick;
+        stored.bytes = bytes;
+        self.kept.insert(self.tick, name);
+        self.kept_bytes += bytes;
+        counts.add(Count::KeptEntered, 1);
+    }
+
+    /// Drops kept textures, least recently kept first, until the blocks
+    /// textures are cut from have the free space `figures` ask for: the
+    /// use past the target plus the reserve, the bytes dropped whose
+    /// textures may not have gone yet counted as free. Looked at once a
+    /// frame; with no figures, nothing is kept (said).
+    pub(super) fn trim(&mut self, figures: Option<&Figures>, frame: u64, counts: &Counts) {
+        if self.kept.is_empty() || self.looked == frame + 1 {
+            return;
+        }
+        self.looked = frame + 1;
+        let Some(figures) = figures else {
+            counts.premise(Premise::NoBudget, || {
+                String::from("no budget is known for the card's memory: nothing is kept")
+            });
+            while self.drop_oldest((0, frame), counts).is_some() {}
+            return;
+        };
+        self.going
+            .retain(|going| figures.finished < going.started || frame < going.frame + GOING_FRAMES);
+        let going: u64 = self.going.iter().map(|going| going.bytes).sum();
+        let asked = (figures.used + figures.reserve()).saturating_sub(figures.target());
+        let mut free = figures.free + going;
+        while free < asked {
+            let Some(bytes) = self.drop_oldest((figures.started, frame), counts) else {
+                break;
+            };
+            free += bytes;
+        }
+    }
+
+    /// The least recently kept texture leaves the store, its bytes going as
+    /// of the submissions started and frame `at`: those bytes; none with
+    /// nothing kept.
+    fn drop_oldest(&mut self, (started, frame): (u64, u64), counts: &Counts) -> Option<u64> {
+        let (_, name) = self.kept.pop_first()?;
+        let stored = self.by_name.remove(&name)?;
+        self.kept_bytes = self.kept_bytes.saturating_sub(stored.bytes);
+        self.going.push_back(Going {
+            started,
+            frame,
+            bytes: stored.bytes,
+        });
+        counts.add(Count::Dropped, 1);
+        counts.add(Count::DroppedBytes, stored.bytes);
+        Some(stored.bytes)
+    }
+
+    /// The textures kept and their bytes.
+    pub(super) fn kept(&self) -> (usize, u64) {
+        (self.kept.len(), self.kept_bytes)
+    }
+}

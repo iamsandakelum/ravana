@@ -6,7 +6,8 @@
 //! Constant views and views of placed memory are named whole in their
 //! records and add nothing, unless they do not fit: then they become
 //! entries kept for good. `RAVANA_VIEW_INLINE=0` makes every view an
-//! entry.
+//! entry but a view of a token's texture, which is always named whole, as
+//! a token is no address and an entry for each would be kept for good.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -15,6 +16,7 @@ use ravana_core::switches::{Flag, Rule};
 
 use super::record::{self, LOW_30, MOST_PATTERNS, Named};
 use super::view::{TitleView, normalized, placed_address, with_address};
+use crate::resource::tokens;
 
 /// Whether constant and placed views are named whole in their records:
 /// `RAVANA_VIEW_INLINE`, on unless 0.
@@ -124,8 +126,9 @@ impl ViewTable {
 }
 
 /// The words of the record naming `view`: whole for a constant view that
-/// fits and a placed view with a pattern number, else its entry, made
-/// when it has none. Placed views are made alike first.
+/// fits and a placed view with a pattern number, a view of a token's
+/// texture always so, else its entry, made when it has none. Placed views
+/// are made alike first.
 pub fn encode(view: TitleView) -> (u32, u32) {
     let view = match view {
         TitleView::Placed {
@@ -142,6 +145,9 @@ pub fn encode(view: TitleView) -> (u32, u32) {
         }
         other => other,
     };
+    if let Some(words) = token_words(&view) {
+        return words;
+    }
     if VIEW_INLINE.on()
         && let Some(words) = inline(&view)
     {
@@ -180,18 +186,44 @@ fn inline(view: &TitleView) -> Option<(u32, u32)> {
             if address >> 40 != 0 {
                 return None;
             }
-            let pattern = (*unordered, *resource, with_address(*view, 0));
-            let found = shared().numbers.get(&pattern).copied();
-            let number = match found {
-                Some(number) => number,
-                None => alone().number(pattern)?,
-            };
             record::words(Named::Placed {
                 address,
-                pattern: number,
+                pattern: pattern_number((*unordered, *resource, with_address(*view, 0)))?,
             })
         }
         _ => None,
+    }
+}
+
+/// The words naming `view` whole when it is a placed view of a token's
+/// texture: the token's bits a record carries and its pattern's number;
+/// none for any other view, or when no pattern number is left.
+fn token_words(view: &TitleView) -> Option<(u32, u32)> {
+    let TitleView::Placed {
+        unordered,
+        resource,
+        view,
+    } = view
+    else {
+        return None;
+    };
+    let address = placed_address(view);
+    if !tokens::is_token(address) {
+        return None;
+    }
+    record::words(Named::Token {
+        bits: tokens::record_bits(address),
+        pattern: pattern_number((*unordered, *resource, with_address(*view, 0)))?,
+    })
+}
+
+/// The number of `pattern`, given one when it has none and fewer than 2^22
+/// are given.
+fn pattern_number(pattern: Pattern) -> Option<u32> {
+    let found = shared().numbers.get(&pattern).copied();
+    match found {
+        Some(number) => Some(number),
+        None => alone().number(pattern),
     }
 }
 
@@ -215,6 +247,15 @@ pub fn decode(i: u32, g: u32) -> Option<TitleView> {
                 unordered,
                 resource,
                 view: with_address(view, address),
+            })
+        }
+        Named::Token { bits, pattern } => {
+            let table = shared();
+            let (unordered, resource, view) = *table.patterns.get(at(pattern))?;
+            Some(TitleView::Placed {
+                unordered,
+                resource,
+                view: with_address(view, tokens::from_record(bits)),
             })
         }
         Named::Nothing => None,

@@ -45,6 +45,7 @@ use crate::pipeline::host_build::HostPipeline;
 use crate::resource::copies::{self, Ask, DENY_SHADER};
 use crate::resource::objects::{buffer_memory_at, description_at};
 use crate::resource::placed::placed_texture;
+use crate::resource::tokens;
 use ravana_programs::native::{ResourceKind, RootKind};
 
 /// The early pass's budget in milliseconds a frame.
@@ -368,7 +369,8 @@ fn candidate_words(ahead: &Ahead<'_>) -> Vec<u32> {
 
 /// The texture object slot `slot` of the title view heap `heap` shows
 /// through a shader view: a texture object, or the object standing for a
-/// texture placed in title memory; none for anything else.
+/// texture placed in title memory; none for anything else, a token's
+/// texture among them, which no object stands for.
 pub fn texture_in(heap: &DescriptorHeap, slot: u32) -> Option<usize> {
     let handle = heap.handle(slot)?;
     match unsafe { view_at(handle) }? {
@@ -429,11 +431,14 @@ pub unsafe fn bound_targets(state: &DrawState) -> (Vec<usize>, bool) {
 }
 
 /// Brings up the sources `slots` of the title view heap at `view_heap`
-/// for a bake recorded into `list` on `host`: each slot made on the card
-/// for a draw, which makes its texture's copy, and made readable by the
-/// list, its texture asked to be uploaded from title memory in the list's
-/// own lead-in whatever the staging window has spent, and wanted in the
-/// shader-read states. The slots brought up; none for no view heap.
+/// for a bake recorded into `list` on `host`: each slot made again on the
+/// card for a draw, which makes its texture's copy holding exactly the levels
+/// its view asks, a coarser one taken out, never coarse for want of room
+/// or for memory not there yet, as the bake keeps what it makes of its
+/// sources for the run, and made readable by the list, its texture asked
+/// to be uploaded from title memory in the list's own lead-in whatever the
+/// staging window has spent and whatever of it a read finds, and wanted in
+/// the shader-read states. The slots brought up; none for no view heap.
 pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32]) -> usize {
     if view_heap == 0 {
         return 0;
@@ -443,25 +448,42 @@ pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32
     let Some(card) = heap.card_side() else {
         return 0;
     };
-    for &slot in slots {
-        pc::rebuild_slot(host, &card, heap, slot, true);
-        pc::readable(host, list, heap, slot, false);
-        if let Some(texture) = texture_in(heap, slot) {
-            unsafe { copies::ask_upload_now(list, texture) };
+    copies::exact_levels(|| {
+        for &slot in slots {
+            pc::remake_slot(host, &card, heap, slot, true);
+            pc::readable(host, list, heap, slot, false);
+            if let Some(texture) = texture_in(heap, slot) {
+                unsafe { copies::ask_upload_now(list, texture) };
+            }
         }
-    }
+    });
     slots.len()
 }
 
 /// The sources of the bake draw `ahead` drawing into the texture objects
 /// `targets`: the slots of its view heap whose numbers are among its
-/// candidate words and that show a texture it may read.
+/// candidate words and that show a texture it may read, a token's texture
+/// among them, which is never a target.
 fn bake_sources(ahead: &Ahead<'_>, targets: &[usize]) -> Vec<u32> {
     let object = std::ptr::with_exposed_provenance::<c_void>(ahead.view_heap);
     let heap = unsafe { Object::<DescriptorHeap>::state(object) };
     sources(candidate_words(ahead), |word| {
         texture_in(heap, word).is_some_and(|texture| may_source(texture, targets))
+            || token_in(heap, word)
     })
+}
+
+/// Whether slot `slot` of the title view heap `heap` shows a token's
+/// texture through a shader view.
+fn token_in(heap: &DescriptorHeap, slot: u32) -> bool {
+    let Some(handle) = heap.handle(slot) else {
+        return false;
+    };
+    matches!(
+        unsafe { view_at(handle) },
+        Some(TitleView::Placed { unordered: false, resource, view })
+            if resource[0] != 1 && tokens::is_token(u64::from(view[11]) << 32 | u64::from(view[10]))
+    )
 }
 
 /// The milliseconds a pass is given for `micros` left, a part of one

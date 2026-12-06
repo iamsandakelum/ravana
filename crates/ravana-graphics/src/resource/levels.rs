@@ -80,8 +80,9 @@ impl Start {
 }
 
 /// The largest side, in texels, a copy made while the card has no room
-/// starts at: 256.
-const COARSE_SIDE: u64 = 256;
+/// starts at: 1024, as a face or a beard at 256 loses its detail and the
+/// cover of its hair.
+const COARSE_SIDE: u64 = 1024;
 
 /// The copies of a sweep that grow from a coarse start at most.
 pub const MOST_GROWN: usize = 256;
@@ -103,7 +104,13 @@ static FLOORED_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The copies made so that one sweep looks at, at most, whether the memory
 /// of their finer levels came.
-pub const MOST_LOOKED: usize = 64;
+pub const MOST_LOOKED: usize = 256;
+
+/// The frames between two sweeps of those copies after submissions run.
+const FLOORED_FRAMES: u64 = 4;
+
+/// The frame those copies were last swept in after a submission ran.
+static FLOORED_SWEPT: AtomicU64 = AtomicU64::new(0);
 
 /// The causes [`Start`] tells apart.
 const STARTS: usize = 11;
@@ -182,7 +189,9 @@ pub fn view_bucket(dimension: u32, first: u32) -> usize {
 /// slot viewed the texture above level 0, those whose stand-ins were let
 /// show them still unfilled, those made from coarser levels than their
 /// views ask as the finer ones' memory was not there and those of them
-/// grown since, and those taken out unfilled for coarser ones; and the
+/// grown since, those taken out unfilled for coarser ones, those whose
+/// blank a list read before any upload filled them, and those still
+/// unfilled two seconds after their making; and the
 /// title's views of placed textures with levels by their first level;
 /// nothing before either was counted.
 fn speak(_frames: u64, long: bool) {
@@ -211,6 +220,8 @@ fn speak(_frames: u64, long: bool) {
         coarse_for_memory = FLOORED_COUNTS[0].load(Ordering::Relaxed),
         coarse_for_memory_grown = FLOORED_COUNTS[1].load(Ordering::Relaxed),
         taken_out_unfilled = super::copies::coarsened_count(),
+        blanked = super::copies::blanked_count(),
+        stuck_unfilled = super::copies::stuck_count(),
         "copies of the title's textures made since the start, by why they start at the level they do"
     );
     tracing::info!(
@@ -330,7 +341,7 @@ pub fn base_level(description: &ResourceDescription, first: u32) -> u32 {
 /// The level a copy of a texture of `description` that would start at
 /// `base` starts at while the card has no room, blurred rather than left
 /// out until room comes back: the first level from `base` on whose sides
-/// are 256 texels or fewer, as [`base_level`] holds it; `base` for a shape
+/// are 1024 texels or fewer, as [`base_level`] holds it; `base` for a shape
 /// that cannot hold some levels.
 pub fn coarse_base(description: &ResourceDescription, base: u32) -> u32 {
     if !shape_fits(description) {
@@ -489,6 +500,12 @@ pub fn grow_floored(host: &Host, most: usize) -> usize {
     grown
 }
 
+/// The coarsest base level of a copy of a texture of `description`: that
+/// of its last level, as [`base_level`] holds it.
+pub fn coarsest(description: &ResourceDescription) -> u32 {
+    base_level(description, levels(description).saturating_sub(1))
+}
+
 /// `description` cut to start at level `base`: its sides halved that many
 /// times, at least 1, and the levels from `base` on.
 pub fn cut(description: &ResourceDescription, base: u32) -> ResourceDescription {
@@ -545,11 +562,22 @@ pub fn shown(resource: usize, copy: &Arc<PcTexture>) -> Arc<PcTexture> {
     latest(resource).unwrap_or_else(|| Arc::clone(copy))
 }
 
-/// After a submission has run: the slots showing copies that grown copies,
-/// filled now, replaced are made again from their records, the copies
-/// replaced given up by their textures; grown copies of textures let go
-/// or no longer named are forgotten.
+/// After a submission has run: the copies made coarse while their finer
+/// levels' memory was not there grow once it is, looked at every 4 frames
+/// at most; the slots showing copies that grown copies, filled now,
+/// replaced are made again from their records, the copies replaced given
+/// up by their textures; grown copies of textures let go or no longer
+/// named are forgotten.
 pub fn settle(host: &Host) {
+    let frame = crate::queue::presents();
+    let swept = FLOORED_SWEPT.load(Ordering::Relaxed);
+    if frame >= swept + FLOORED_FRAMES
+        && FLOORED_SWEPT
+            .compare_exchange(swept, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        grow_floored(host, MOST_LOOKED);
+    }
     let filled: Vec<(usize, Arc<PcTexture>)> = {
         let mut grown = GROWN.lock().unwrap_or_else(PoisonError::into_inner);
         let mut filled = Vec::new();

@@ -18,6 +18,15 @@
 //! it on; off by default until a slot keeps its old copy while a new one's
 //! upload is on its way, as with it on combined-19 showed 250 to 340 views a
 //! frame as stand-ins, where combined-18 showed under 4.
+//!
+//! The reference's host textures for such views are being brought in
+//! beside this: [`shape`] works out the levels a view's host texture holds
+//! and where their bytes lie, with the card's answer for block-compressed
+//! top levels of no whole block, and [`registry`] keeps the entries by
+//! address with the ranges they meet; [`placing`] takes the game's placed
+//! views as its events in shadow, [`hosted`] describes their host
+//! textures and [`reads`] reads and detiles their bytes on a texture
+//! thread. Nothing serves views from them yet.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +42,14 @@ use crate::descriptor::view::TitleView;
 use crate::host::Host;
 use crate::list::host::HostList;
 
+pub mod hosted;
+pub mod placing;
+pub mod reads;
+pub mod registry;
+pub mod shape;
+
+pub use registry::{Kind, kind_of};
+
 /// Whether placed views are served at their events:
 /// `RAVANA_TEXTURE_EVENTS`, on only when 1.
 static EVENTS: Flag = Flag::new("RAVANA_TEXTURE_EVENTS", Rule::OnlyIfOne);
@@ -42,19 +59,6 @@ const BUFFER: u32 = 1;
 
 /// A 2D view's dimension in a view description's second word.
 const TEXTURE_2D_VIEW: u32 = 4;
-
-/// How an event found the registry at its address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// No event there before.
-    New,
-    /// The same description with another first level.
-    Levels,
-    /// Another description.
-    Other,
-    /// The same description and first level: the texture filled again.
-    Again,
-}
 
 /// A placed view the title wrote, waiting for the next pass.
 #[derive(Debug, Clone, Copy)]
@@ -123,11 +127,14 @@ fn address_of(view: &[u32; 16]) -> u64 {
 }
 
 /// Whether `view` is served at its events: with them on, a shader view of
-/// a texture placed at an address.
+/// a texture placed at an address, not at a token, whose levels the card
+/// alone holds.
 pub fn takes(view: &TitleView) -> bool {
     on() && matches!(
         view,
-        TitleView::Placed { unordered: false, resource, view } if resource[0] != BUFFER && address_of(view) != 0
+        TitleView::Placed { unordered: false, resource, view } if resource[0] != BUFFER
+            && address_of(view) != 0
+            && !super::tokens::is_token(address_of(view))
     )
 }
 
@@ -142,17 +149,6 @@ const fn first_of(view: &[u32; 16]) -> u32 {
         }
     } else {
         0
-    }
-}
-
-/// How an event of description key `key` from level `first` finds an
-/// address whose last event was `last`, its key and first level.
-pub fn kind_of(last: Option<([u32; 14], u32)>, key: &[u32; 14], first: u32) -> Kind {
-    match last {
-        None => Kind::New,
-        Some((had, at)) if had == *key && at == first => Kind::Again,
-        Some((had, _)) if had == *key => Kind::Levels,
-        Some(_) => Kind::Other,
     }
 }
 

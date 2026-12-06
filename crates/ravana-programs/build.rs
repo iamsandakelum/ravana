@@ -1,16 +1,25 @@
-//! Gives the translator a fingerprint of its own sources and the names of
-//! every switch they quote, so a translation kept by one build, or under
+//! Gives the translator a fingerprint of its own code and the names of
+//! every switch it quotes, so a translation kept by one build, or under
 //! other switches, is never taken for another's: `RAVANA_PROGRAMS_SOURCE`,
-//! FNV-1a 64 run as two lanes over every source file, and
+//! FNV-1a 64 run as two lanes over the code of every source file, and
 //! `RAVANA_PROGRAMS_SWITCHES`, the `RAVANA_` names the translator's own
-//! code quotes, sorted and joined by commas. Names only tests quote, in a
-//! tests file or in the test module a source file ends with, are left
-//! out: the launcher sets `RAVANA_GAME_DIR` for the game, which a test
-//! reads, and keying it made the game's translations and those `ravana
-//! shaders` keeps two sets, each moving the other aside.
+//! code quotes, sorted and joined by commas. Files of tests and the test
+//! module a source file ends with are left out of both, and of the code
+//! the comments and the layout (`src/fingerprint/source.rs`), so a build
+//! whose translator changed only in its tests, comments or layout keeps
+//! the translations and the pipeline library kept under the fingerprint.
+//! Names only tests quote are left out of the switches as the launcher
+//! sets `RAVANA_GAME_DIR` for the game, which a test reads, and keying it
+//! made the game's translations and those `ravana shaders` keeps two sets,
+//! each moving the other aside.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+#[path = "src/fingerprint/source.rs"]
+mod source;
+
+use source::{code_of, is_tests_file, outside_tests};
 
 /// The two lanes' FNV-1a offset bases.
 const LANE_BASES: [u64; 2] = [0xCBF2_9CE4_8422_2325, 0x8422_2325_CBF2_9CE4];
@@ -52,23 +61,19 @@ fn main() -> Result<(), String> {
     named.sort();
     let mut lanes = LANE_BASES;
     let mut switches = BTreeSet::new();
-    for (name, file) in &named {
-        let bytes =
-            std::fs::read(file).map_err(|error| format!("reading {}: {error}", file.display()))?;
-        let text: Vec<u8> = bytes.into_iter().filter(|&byte| byte != b'\r').collect();
-        let length = u64::try_from(text.len()).unwrap_or(u64::MAX).to_le_bytes();
-        for byte in name.bytes().chain(length).chain(text.iter().copied()) {
+    for (name, file) in named.iter().filter(|(name, _)| !is_tests_file(name)) {
+        let text = std::fs::read_to_string(file)
+            .map_err(|error| format!("reading {}: {error}", file.display()))?;
+        let outside = outside_tests(&text);
+        let code = code_of(outside);
+        let length = u64::try_from(code.len()).unwrap_or(u64::MAX).to_le_bytes();
+        for byte in name.bytes().chain(length).chain(code.bytes()) {
             for (lane, hash) in (0_u8..).zip(lanes.iter_mut()) {
                 let mixed = byte ^ lane.wrapping_mul(LANE_SALT);
                 *hash = (*hash ^ u64::from(mixed)).wrapping_mul(PRIME);
             }
         }
-        if !is_tests_file(name) {
-            quoted_switches(
-                outside_tests(&String::from_utf8_lossy(&text)),
-                &mut switches,
-            );
-        }
+        quoted_switches(outside, &mut switches);
     }
     let [low, high] = lanes;
     println!("cargo::rustc-env=RAVANA_PROGRAMS_SOURCE={low:016x}{high:016x}");
@@ -78,38 +83,6 @@ fn main() -> Result<(), String> {
         list.join(",")
     );
     Ok(())
-}
-
-/// Whether the source file at `name`, relative to `src`, holds tests
-/// only: a `tests.rs`, or a file under a `tests` folder.
-fn is_tests_file(name: &str) -> bool {
-    name == "tests.rs"
-        || name.ends_with("/tests.rs")
-        || name.starts_with("tests/")
-        || name.contains("/tests/")
-}
-
-/// The part of `text` before its test module: up to a `#[cfg(test)]` line
-/// whose next line opens a module's body, which the crate's sources keep
-/// last in a file; all of it without one.
-fn outside_tests(text: &str) -> &str {
-    let mut offset = 0;
-    let mut lines = text.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[cfg(test)]"
-            && lines.peek().is_some_and(|next| {
-                let item = next.trim();
-                item.ends_with('{')
-                    && (item.starts_with("mod ")
-                        || item.starts_with("pub mod ")
-                        || item.starts_with("pub(crate) mod "))
-            })
-        {
-            return &text[..offset];
-        }
-        offset += line.len();
-    }
-    text
 }
 
 /// Adds to `found` every name `text` quotes that starts with `RAVANA_` and

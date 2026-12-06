@@ -57,6 +57,7 @@ use crate::resource::copies::{
 use crate::resource::formats::footprint;
 use crate::resource::objects::{buffer_memory_at, description_at};
 use crate::resource::placed::{description_of, placed_texture};
+use crate::resource::tokens;
 
 /// Queues textures the card writes too: `RAVANA_QUEUE_HOST_TEXTURES=1`.
 /// The title writes views of its targets and of textures its shaders write
@@ -657,8 +658,8 @@ fn shows_texture(view: Option<&TitleView>) -> bool {
         Some(TitleView::Placed {
             unordered: false,
             resource,
-            ..
-        }) => resource[0] != 1,
+            view,
+        }) => resource[0] != 1 && !tokens::is_token(placed_address_of(view)),
         Some(&TitleView::Resource { resource, .. }) if resource != 0 => {
             if unsafe { buffer_memory_at(resource) }.is_some() {
                 return false;
@@ -721,10 +722,10 @@ fn placed_span(view: &TitleView) -> Option<(u64, u64)> {
     else {
         return None;
     };
-    if resource[0] == 1 {
+    let start = placed_address_of(view);
+    if resource[0] == 1 || tokens::is_token(start) {
         return None;
     }
-    let start = u64::from(view[11]) << 32 | u64::from(view[10]);
     let (bytes, _) = footprint(&description_of(resource))?;
     Some((start, start.checked_add(bytes)?))
 }
@@ -770,26 +771,38 @@ pub fn first_viewed(start: u64) -> Option<u32> {
 }
 
 /// The texture object `view` shows: its resource, or the one standing for
-/// the placed texture it views.
+/// the placed texture it views; none for a view of a token's texture,
+/// which no object stands for.
 fn texture_object(view: &TitleView) -> Option<usize> {
     match view {
         TitleView::Resource { resource, .. } => Some(*resource),
         TitleView::Placed { resource, view, .. } => {
-            placed_texture(u64::from(view[11]) << 32 | u64::from(view[10]), resource)
+            placed_texture(placed_address_of(view), resource)
         }
         _ => None,
     }
 }
 
 /// The title address a placed texture view `view` lies at; none for any
-/// other view.
+/// other view, and for a view of a token's texture, which lies at no
+/// address.
 fn placed_at(view: &TitleView) -> Option<usize> {
     match view {
         TitleView::Placed { resource, view, .. } if resource[0] != 1 => {
-            usize::try_from(u64::from(view[11]) << 32 | u64::from(view[10])).ok()
+            let address = placed_address_of(view);
+            if tokens::is_token(address) {
+                return None;
+            }
+            usize::try_from(address).ok()
         }
         _ => None,
     }
+}
+
+/// The address at words 10 and 11 of the placed view `view`, or the token
+/// standing there.
+fn placed_address_of(view: &[u32; 16]) -> u64 {
+    u64::from(view[11]) << 32 | u64::from(view[10])
 }
 
 /// The bytes the texture object at `resource` takes in title memory; 0

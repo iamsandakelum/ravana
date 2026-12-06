@@ -9,7 +9,8 @@
 //! texture with more than 64 slots waiting, or a small one that only
 //! shaders write, has its copy made at once (`RAVANA_UNORDERED_NOW_KB`,
 //! 1,024 KiB, bounds the small one's texel bytes, a third more when it has
-//! levels).
+//! levels). A slot of a token's texture waits for its token alike, made
+//! again once the token's texture is ahead of every list that reads it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,6 +24,7 @@ use super::write::view_at;
 use crate::resource::copies::{self, Ask, DEPTH_STENCIL, RENDER_TARGET, UNORDERED};
 use crate::resource::formats::element;
 use crate::resource::objects::description_at;
+use crate::resource::tokens;
 
 /// The size in KiB up to which a texture only shaders write has its copy
 /// made at once.
@@ -111,8 +113,20 @@ pub fn note(texture: usize, handle: usize) {
 }
 
 /// The texture object a shader or unordered view names, when it is one of
-/// Ravana's textures.
+/// Ravana's textures, or the token a placed shader view of a token's
+/// texture names, whose slots wait for its texture alike.
 fn texture_of(view: &TitleView) -> Option<usize> {
+    if let TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    } = view
+    {
+        let token = super::view::placed_address(view);
+        return (resource[0] != 1 && tokens::is_token(token))
+            .then(|| usize::try_from(token).ok())
+            .flatten();
+    }
     let (TitleView::Resource { resource, .. } | TitleView::Unordered { resource, .. }) = view
     else {
         return None;

@@ -248,8 +248,7 @@ pub(crate) fn unset(
 fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
     let game = prepare_game(config)?;
     if warm
-        && let Some(crate::warm::Ahead::Failed(reason)) =
-            crate::warm::before_play_in_lines(config, &game)
+        && let crate::warm::Ahead::Failed(reason) = crate::warm::before_play_in_lines(config, &game)
     {
         crate::terminal::note(
             Mark::Warning,
