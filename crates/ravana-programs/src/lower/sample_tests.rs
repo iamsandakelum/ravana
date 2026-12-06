@@ -5,7 +5,8 @@
 //! level 0, at a level operand and at a bias, at the corners where a linear
 //! filter blends four texels, with an offset, at 16-bit coordinates and as
 //! halves; comparisons, gathers at level 0 and at a level by hand, a cube's
-//! faces, samples along gradients, samples through the heap sampler a
+//! faces, samples along gradients, samples at the level a quad of four
+//! lanes gives, with and without a bias, samples through the heap sampler a
 //! branch chose and through the immediate sampler a branch chose; and a
 //! volume sampled at level 0 through a sampler that
 //! filters linearly, by the host and by hand where the switch asks. What
@@ -974,7 +975,9 @@ fn samples_cube_faces() {
 }
 
 /// Samples of a 2D texture along gradients two texels long, at level 1;
-/// the same clamped at level 2; and at a bias of 1 taken as the level.
+/// the same clamped at level 2; and at a bias of 1 over the level its quad
+/// of lanes gives, whose lanes stand on one row a texel apart, so its x and
+/// y gradients are one and two texels long: level 1, and 2 with the bias.
 #[test]
 fn samples_along_gradients_and_biases() {
     let levels = levels();
@@ -1032,9 +1035,63 @@ fn samples_along_gradients_and_biases() {
         |[_, x, y, _]| {
             let mut stored = bits((0..4).map(|channel| texel(1, x / 2, y / 2, channel)));
             stored.extend(bits((0..4).map(|channel| texel(2, x / 4, y / 4, channel))));
-            stored.extend(bits((0..4).map(|channel| texel(1, x / 2, y / 2, channel))));
+            stored.extend(bits((0..4).map(|channel| texel(2, x / 4, y / 4, channel))));
             stored
         },
+    );
+}
+
+/// The lanes of the quad test: the lane, its texel's x and its y. The lanes
+/// of each quad of four stand on a square two texels across, the quad's
+/// first at the quad's place in rows of four.
+fn quad_lanes() -> Vec<[u32; 4]> {
+    (0..32)
+        .map(|lane| {
+            let (quad, place) = (lane / 4, lane % 4);
+            [
+                lane,
+                quad % 4 + 2 * (place & 1),
+                quad / 4 + 2 * (place >> 1),
+                0,
+            ]
+        })
+        .collect()
+}
+
+/// Samples of a 2D texture without a level, at the centre of each lane's
+/// texel: its quad of lanes stands on a square two texels across, so the
+/// console's level is 1, the level of the gradients across the quad, where
+/// level 0 would read each lane's own texel.
+#[test]
+fn samples_at_the_level_a_quad_of_lanes_gives() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, POINT),
+        centre(AT, X, SIDE),
+        centre(AT + 1, Y, SIDE),
+        sample(
+            "image_sample",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    check(
+        &body,
+        (&entries, &views),
+        &[],
+        (&quad_lanes(), &[STORED]),
+        |[_, x, y, _]| bits((0..4).map(|channel| texel(1, x / 2, y / 2, channel))),
     );
 }
 

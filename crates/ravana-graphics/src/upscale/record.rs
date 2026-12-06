@@ -83,6 +83,9 @@ pub struct Request {
     pub pre_exposure: f32,
     /// The frame's time in milliseconds.
     pub frame_ms: f32,
+    /// The game's camera, read as the dispatch was recorded, for frame
+    /// generation.
+    pub camera: Option<super::camera::Camera>,
 }
 
 /// What became of a request.
@@ -188,13 +191,30 @@ pub fn counts_since() -> [u64; 5] {
         .map(|count| count.swap(0, Ordering::Relaxed))
 }
 
-/// Says `why` the game's own upscaling ran, once for each reason.
+/// Says `why` the upscaler Ravana runs left an upscaling to the game's
+/// own, or to a plain scale, once for each reason.
 pub fn refused(why: &'static str) {
     let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
     if !said.contains(&why) {
         said.push(why);
-        tracing::warn!(target: "d3d12", "DLSS left an upscaling to the game's own: {why}");
+        let upscaler = match crate::effective::effective().upscaling.runs {
+            ravana_core::graphics::Upscaling::Fsr(_) => "FSR",
+            _ => "DLSS",
+        };
+        tracing::warn!(target: "d3d12", "{upscaler} left an upscaling to the game's own: {why}");
     }
+}
+
+/// Notes that an upscaler of Ravana's was asked to upscale from `render`
+/// to `output`, for Ravana's panels.
+pub(super) fn note_sizes(render: [u32; 2], output: [u32; 2]) {
+    SIZES.store(packed(render, output), Ordering::Relaxed);
+}
+
+/// Notes that the game let go of the upscaler the panels' sizes were last
+/// asked of.
+pub(super) fn upscaler_let_go() {
+    SIZES.store(0, Ordering::Relaxed);
 }
 
 /// The model `RAVANA_DLSS_PRESET` names, read once: the default for none
@@ -248,7 +268,7 @@ fn wanted(request: &Request, index: usize) -> u32 {
 /// colour, depth, motion vectors and output there, sizes not empty, and
 /// every texture given a copy on the card that can be in the state DLSS is
 /// told.
-fn check(request: &Request) -> Result<(), &'static str> {
+pub(super) fn check(request: &Request) -> Result<(), &'static str> {
     if [COLOUR, DEPTH, MOTION, OUTPUT]
         .into_iter()
         .any(|index| request.textures[index].0 == 0)
@@ -380,7 +400,7 @@ pub fn take(request: &Request) -> Outcome {
 /// keep is told in the common state, a laid one taken to the common layout
 /// until the evaluation is recorded, as Streamline moves it from there and
 /// back.
-fn ready(
+pub(super) fn ready(
     list: &mut HostList,
     request: &Request,
     index: usize,
@@ -503,8 +523,10 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
     if constants.offsets[0] != [0.0, 0.0] {
         JITTERED.fetch_add(1, Ordering::Relaxed);
     }
-    if let (Some((depth, _)), Some((motion, _))) = (&textures[DEPTH], &textures[MOTION])
-        && let Some(number) = super::generation::note(depth, motion, view)
+    if super::generation::running()
+        && let (Some(depth), Some(motion)) = (&textures[DEPTH], &textures[MOTION])
+        && let Some(number) =
+            super::generation::note(inputs(list, depth, motion), view, request.camera)
     {
         list.mark_upscale(number);
     }
@@ -529,6 +551,27 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
         );
     }
     Ok(())
+}
+
+/// Frame generation's depth and motion vectors after an upscaling read
+/// `depth` and `motion`, each with the state it was told: Ravana's copies
+/// of them recorded into `list` now, as the game may write them again
+/// before its present, or the game's own where no copy could be made.
+fn inputs(
+    list: &mut HostList,
+    (depth, depth_told): &(Arc<PcTexture>, u32),
+    (motion, motion_told): &(Arc<PcTexture>, u32),
+) -> [super::generation::Input; 2] {
+    use super::generation::Input;
+    super::kept::copy_inputs(list, [(depth, *depth_told), (motion, *motion_told)]).map_or_else(
+        || {
+            [
+                Input::Live(Arc::clone(depth)),
+                Input::Live(Arc::clone(motion)),
+            ]
+        },
+        |[depth, motion]| [Input::Kept(depth), Input::Kept(motion)],
+    )
 }
 
 /// Sets DLSS's options on `viewport` for `request`: `mode` at its output,

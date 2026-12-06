@@ -9,7 +9,7 @@
 use ravana_core::choices::{self, Setting};
 use ravana_core::display::{DisplayMode, Vrr};
 use ravana_core::graphics::{
-    DARK_AREAS_UNSET, DlssMode, FrameKind, RayTracing, Upscaling, VramLimit,
+    DARK_AREAS_UNSET, DlssMode, DlssModel, FrameKind, FsrMode, RayTracing, Upscaling, VramLimit,
 };
 use ravana_core::panel::Tone;
 use ravana_core::{Console, Output};
@@ -57,7 +57,9 @@ impl Topic {
             return None;
         };
         match setting {
-            Setting::Preset | Setting::Upscaling | Setting::Output => Some(Self::Picture),
+            Setting::Preset | Setting::Upscaling | Setting::DlssModel | Setting::Output => {
+                Some(Self::Picture)
+            }
             Setting::Sharpening => Some(Self::Sharpening),
             Setting::FrameGeneration => Some(Self::Frames),
             Setting::RayTracing => Some(Self::Rays),
@@ -232,16 +234,22 @@ fn output_size(screen: &Screen) -> (u32, u32) {
 
 /// The picture's step: which upscaler makes the output, and from what
 /// size, the upscaling set or Ravana's choice for the card and DLSS's
-/// files; the game's own where DLSS's files are not here or AMD FSR is
-/// asked for, as a start then runs it, until D gets DLSS's files where an
-/// RTX card would use them.
+/// files, DLSS naming the model it runs with unless it is DLSS's own; the
+/// game's own where the files of the DLSS or AMD FSR mode set are not
+/// here, as a start then runs it, until D gets DLSS's files where an RTX
+/// card would use them.
 fn picture(screen: &Screen) -> String {
     let config = &screen.config;
     let output = output_size(screen);
     let size = format!("{}x{}", output.0, output.1);
     let dlss = screen.kept.contains(&Extra::Dlss);
+    let fsr = screen.kept.contains(&Extra::Fsr);
     let rtx = screen.pc.rtx();
-    let upscaling = config.graphics.upscaling_runs(rtx, dlss);
+    let upscaling = config.graphics.upscaling_runs(screen.pc.series(), dlss);
+    let model = match config.graphics.model_runs(screen.pc.series()) {
+        DlssModel::Default => String::new(),
+        model => format!(" with model {}", model.name()),
+    };
     let wants = rtx
         && !dlss
         && !matches!(
@@ -253,17 +261,25 @@ fn picture(screen: &Screen) -> String {
             format!("the game's own upscaler makes {size} until D gets DLSS")
         }
         Upscaling::Game => format!("the game's own upscaler makes {size}"),
-        Upscaling::Fsr(_) => format!("the game's own upscaler makes {size}, not AMD FSR"),
+        Upscaling::Fsr(_) if !fsr => format!("the game's own upscaler makes {size}, not FSR"),
+        Upscaling::Fsr(_) if config.console == Console::SeriesS => {
+            String::from("FSR works at the Series S's own sizes")
+        }
+        Upscaling::Fsr(FsrMode::Native) => format!("FSR smooths all of {size}"),
+        Upscaling::Fsr(_) => match upscaling.render_size(output) {
+            Some((width, height)) => format!("FSR rebuilds {width}x{height} to {size}"),
+            None => format!("FSR rebuilds the picture to {size}"),
+        },
         Upscaling::Dlss(_) if !dlss => {
             format!("the game's own upscaler makes {size}, not DLSS")
         }
         Upscaling::Dlss(_) if config.console == Console::SeriesS => {
             String::from("DLSS works at the Series S's own sizes")
         }
-        Upscaling::Dlss(DlssMode::Dlaa) => format!("DLAA smooths all of {size}"),
+        Upscaling::Dlss(DlssMode::Dlaa) => format!("DLAA smooths all of {size}{model}"),
         Upscaling::Dlss(_) => match upscaling.render_size(output) {
-            Some((width, height)) => format!("DLSS rebuilds {width}x{height} to {size}"),
-            None => format!("DLSS rebuilds the picture to {size}"),
+            Some((width, height)) => format!("DLSS rebuilds {width}x{height} to {size}{model}"),
+            None => format!("DLSS rebuilds the picture to {size}{model}"),
         },
     }
 }
@@ -274,11 +290,11 @@ fn picture(screen: &Screen) -> String {
 fn sharpening(screen: &Screen) -> String {
     let graphics = &screen.config.graphics;
     let dlss = screen.kept.contains(&Extra::Dlss);
-    let rtx = screen.pc.rtx();
-    if !dlss || !matches!(graphics.upscaling_runs(rtx, dlss), Upscaling::Dlss(_)) {
+    let series = screen.pc.series();
+    if !dlss || !matches!(graphics.upscaling_runs(series, dlss), Upscaling::Dlss(_)) {
         return String::from("no sharpening without DLSS");
     }
-    match graphics.sharpening_runs(rtx, dlss) {
+    match graphics.sharpening_runs(series, dlss) {
         strength if strength > 0.0 => format!(
             "NIS sharpens DLSS's picture at {}",
             choices::strength_words(strength)
@@ -335,21 +351,30 @@ fn pace(screen: &Screen) -> String {
     }
 }
 
-/// Frame generation's step: none, DLSS's frames for each drawn, or none
-/// where DLSS's files are not here or this build does not make the
-/// frames asked for.
+/// Frame generation's step: none, DLSS's frames for each drawn, held to
+/// what the card makes, two where DLSS's own choice of them is not in this
+/// build yet; or none where the card makes none, DLSS's files are not here
+/// or AMD FSR's are asked for.
 fn frames(screen: &Screen) -> String {
     let asked = screen.config.graphics.frame_generation;
-    match asked.kind() {
-        None => String::from("no frames generated between the game's"),
-        Some(FrameKind::Fsr) => String::from("no frames generated: AMD FSR is not in yet"),
-        Some(FrameKind::Dlss) if !screen.kept.contains(&Extra::Dlss) => {
+    let runs = screen.config.graphics.frames_runs(screen.pc.series());
+    match (asked.kind(), runs.kind()) {
+        (None, _) => String::from("no frames generated between the game's"),
+        (Some(FrameKind::Fsr), _) => String::from("no frames generated: AMD FSR is not in yet"),
+        (Some(FrameKind::Dlss), None) => {
+            String::from("no frames generated: they need an RTX 40 or 50 card")
+        }
+        _ if !screen.kept.contains(&Extra::Dlss) => {
             String::from("no frames generated without DLSS's files")
         }
-        Some(FrameKind::Dlss) if asked.dynamic() => {
-            String::from("no frames generated: not in this build yet")
+        _ if runs.dynamic() => {
+            String::from("DLSS shows 2 frames for each drawn: its own choice is not in yet")
         }
-        Some(FrameKind::Dlss) => format!("DLSS shows {} frames for each drawn", asked.count()),
+        _ if runs != asked => format!(
+            "DLSS shows {} frames for each drawn, the most this card makes",
+            runs.count()
+        ),
+        _ => format!("DLSS shows {} frames for each drawn", runs.count()),
     }
 }
 
@@ -564,7 +589,10 @@ mod tests {
         assert_eq!(steps[8].text, "no frames generated without DLSS's files");
         chosen.kept = vec![Extra::Dlss];
         let steps = start(&chosen, false).steps;
-        assert_eq!(steps[2].text, "DLSS rebuilds 1484x835 to 2560x1440");
+        assert_eq!(
+            steps[2].text,
+            "DLSS rebuilds 1484x835 to 2560x1440 with model M"
+        );
         assert_eq!(steps[3].text, "NIS sharpens DLSS's picture at 0.5");
         assert_eq!(steps[4].text, "in a window on the 2560x1600 display");
         assert_eq!(steps[5].text, "60 frames a second, each shown 4 times");
@@ -619,7 +647,7 @@ mod tests {
         chosen.kept = vec![Extra::Dlss];
         assert_eq!(
             start(&chosen, false).steps[2].text,
-            "DLSS rebuilds 1484x835 to 2560x1440"
+            "DLSS rebuilds 1484x835 to 2560x1440 with model M"
         );
         chosen.pc.card = Some(String::from("NVIDIA GeForce GTX 1660 SUPER"));
         assert_eq!(

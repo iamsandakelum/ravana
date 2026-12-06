@@ -16,9 +16,12 @@
 //! measure window of a scene's runs as rows of plan 3.4's table;
 //! `ravana-bench join`, the spec build's cached programs beside this
 //! translator's, for gate M1; `ravana-bench count`, both sides' DXIL
-//! instruction counts for gate M1; and `ravana-bench sample` and
-//! `ravana-bench shot`, a game run's memory, card memory, focus and window
-//! seen from outside its processes.
+//! instruction counts for gate M1; `ravana-bench compare <game folder>
+//! [--first <n>] [--only <hashes>] [--named <words>] [--save <folder>]
+//! [<switch>=<value>...]`, every compute program run on the card as today
+//! and with the switches named, what each leaves compared byte for byte;
+//! and `ravana-bench sample` and `ravana-bench shot`, a game run's memory,
+//! card memory, focus and window seen from outside its processes.
 
 #![allow(
     clippy::print_stdout,
@@ -27,6 +30,7 @@
 )]
 
 mod card_memory;
+mod compare;
 mod corpus;
 mod count;
 mod exact;
@@ -64,6 +68,9 @@ fn main() -> ExitCode {
             None,
             Some(std::path::Path::new(&args[3])),
         ),
+        Some("compare") if args.len() >= 2 => {
+            compare::run(std::path::Path::new(&args[1]), &args[2..])
+        }
         Some("lift") if args.len() == 2 => lift::run(std::path::Path::new(&args[1])),
         Some("pack") if args.len() == 2 => pack::run(std::path::Path::new(&args[1])),
         Some("fuzz") if args.len() == 2 => fuzz::run(std::path::Path::new(&args[1])),

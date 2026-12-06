@@ -513,3 +513,40 @@ fn keeps_pictures_copied_back() {
         assert_eq!(frame.pixels, wanted);
     }
 }
+
+/// On WARP and the card, the frame without the interface of a picture
+/// drawn scaled is drawn the same way into a frame the size of the
+/// picture's place: the picture's one colour over the whole of it, opaque,
+/// and the frame left read by pixel shaders.
+#[test]
+fn scales_the_frame_without_the_interface_into_its_place() {
+    use super::scene::{SCENE_REST, Scene};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut adapters = vec![warp()];
+    if let Some(card) = crate::adapter::chosen() {
+        adapters.push(card.adapter);
+    }
+    for adapter in adapters {
+        let host = Host::on(Some(&adapter)).unwrap();
+        let mut composer = Composer::new(host.device(), 28).unwrap();
+        let source = filled(&host, (6, 3), scene_pixel);
+        let scene = Scene::made(host.device(), (8, 4), 28).unwrap();
+        let (_allocator, list) = open_list(&host);
+        let read = (&source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 28);
+        assert!(scene.record(&list, read, (&mut composer, 4)));
+        let presentable =
+            draw::transition(&scene.texture, SCENE_REST, D3D12_RESOURCE_STATE_PRESENT);
+        unsafe { list.ResourceBarrier(&[presentable]) };
+        run(&host, &list);
+        let shown = pixels(&host, &scene.texture);
+        assert_eq!((shown[0].len(), shown.len()), (8, 4));
+        for (row, line) in (0_u32..).zip(&shown) {
+            for (column, &pixel) in (0_u32..).zip(line) {
+                assert!(
+                    near(pixel, scene_pixel(column, row)),
+                    "at {column}, {row}: {pixel:?}"
+                );
+            }
+        }
+    }
+}

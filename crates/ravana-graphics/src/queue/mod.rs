@@ -500,13 +500,16 @@ const CUT_SUBMISSIONS_TOLD: u32 = 8;
 /// nothing, the lists before the first one cut at a wait run at once and
 /// are waited for; the rest go behind what the queue holds, part by part,
 /// each part behind its waits, and the queues release what they hold.
-/// Without a host device nothing runs, said once.
+/// Without a host device nothing runs, said once. While frame generation
+/// runs, a submission may end the simulation of the frame the latency
+/// markers await (`crate::upscale::markers`).
 ///
 /// # Safety
 ///
 /// `this` is a live queue; `lists` is null or `count` pointers, each null
 /// or a live list.
 unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *mut c_void) {
+    crate::upscale::markers::game_submits();
     if lists.is_null() {
         return;
     }
@@ -648,7 +651,9 @@ pub const fn presenting_at(presents: u64, last: u64, now: u64) -> bool {
 /// off, what the queues hold is released first, forced past waits nothing
 /// meets unless `RAVANA_WAIT_FORCE=0`, as waits are not kept across
 /// frames, and the present goes to the output at once, below flights'
-/// stage 3 once they have all landed.
+/// stage 3 once they have all landed. While frame generation runs, the
+/// call ends the frame's render submission for the latency markers and its
+/// return starts the next frame's simulation (`crate::upscale::markers`).
 ///
 /// # Safety
 ///
@@ -670,11 +675,13 @@ unsafe extern "system" fn present_x(
         tracing::info!(target: "d3d12", frame, "the title presents");
     }
     let given = present::read(frame, planes, plane_parameters.addr(), parameters.addr());
+    crate::upscale::markers::game_presents(frame);
     if on_line {
         jobs::present(this.addr(), given);
     } else {
         show(&given);
     }
+    crate::upscale::markers::game_presented(frame);
     S_OK
 }
 

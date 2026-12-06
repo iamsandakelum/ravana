@@ -459,6 +459,7 @@ fn pipeline(host: &Host, read: [bool; 3]) -> HostPipeline {
         vertex_slots: 0,
         inputs: Vec::new(),
         rectangles: false,
+        composite: false,
         name: "bench".to_owned(),
         key: "bench".to_owned(),
         summary: String::new(),

@@ -1,12 +1,19 @@
 //! Samples and gathers: texels a sampler filters from the texture view the
 //! descriptor names. A pixel program's sample without a level takes it
-//! from its quad's derivatives, by its bias and up to its clamp; a program
-//! of another stage has no derivatives, so a sample there takes level 0,
-//! or its bias as the level, unless it names a level or gradients. The address dwords hold, in order, an offset
-//! word, a bias, a comparison's reference, the x and the y gradients, the
-//! coordinates, then a level or a clamp; with 16-bit addresses the
-//! gradients, the coordinates, the level or clamp and the bias are halves.
-//! A cube's coordinates, a face's two and the face, become a direction.
+//! from its quad's derivatives, by its bias and up to its clamp. A compute
+//! program's takes it as the console does, from the quad of four lanes its
+//! lane is in: the coordinates of the quad's first lane, of the one beside
+//! it and of the one below, read across the host wave, whose quads of
+//! lanes are the console's, give its gradients, the same in the quad's four
+//! lanes, which the host samples along, scaled by two to the bias where
+//! there is one, up to its clamp. A program of another stage has no
+//! derivatives, so a sample there takes level 0, or its bias as the level,
+//! unless it names a level or gradients. The address dwords hold, in order,
+//! an offset word, a bias, a comparison's reference, the x and the y
+//! gradients, the coordinates, then a level or a clamp; with 16-bit
+//! addresses the gradients, the coordinates, the level or clamp and the
+//! bias are halves. A cube's coordinates, a face's two and the face, become
+//! a direction.
 
 use super::attempt::Attempt;
 use super::descriptor::Samplers;
@@ -88,6 +95,10 @@ const TWO: u32 = 0x4000_0000;
 /// The bits of the float 3.0.
 const THREE: u32 = 0x4040_0000;
 
+/// The lanes of a quad of lanes, less one: a lane's quad starts at its
+/// index with these bits clear.
+const QUAD_LANES: u32 = 3;
+
 /// What a sampling instruction's name says of it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools, reason = "the parts of a name")]
@@ -121,6 +132,18 @@ enum Level {
     Bias,
 }
 
+/// Where a program's samples without a level take their derivatives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Derivatives {
+    /// A pixel program's: the host's quads of pixels, the console's.
+    Pixels,
+    /// A compute program's: the console's quads of four lanes, whose
+    /// coordinates the lanes read across the host wave.
+    Lanes,
+    /// A program of another stage: none.
+    None,
+}
+
 /// How the host takes a sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sampling {
@@ -130,6 +153,13 @@ enum Sampling {
     /// program's, by the bias where `biased`.
     Derived {
         /// Whether the bias adds to the level.
+        biased: bool,
+    },
+    /// Filtered along the gradients the coordinates of its quad of four
+    /// lanes give, a compute program's, scaled by two to the bias where
+    /// `biased`.
+    LaneDerived {
+        /// Whether the bias scales the gradients.
         biased: bool,
     },
     /// Compared with the reference at level 0.
@@ -170,13 +200,14 @@ impl Form {
         Some(form)
     }
 
-    /// How a program takes the sample, a pixel one where `pixel`; none for
-    /// a form it cannot take, refused by name.
+    /// How a program whose samples take their derivatives from
+    /// `derivatives` takes the sample; none for a form it cannot take,
+    /// refused by name.
     ///
     /// # Errors
     ///
     /// Refuses a gather at the level derivatives would give.
-    fn sampling(self, pixel: bool) -> Result<Option<Sampling>, &'static str> {
+    fn sampling(self, derivatives: Derivatives) -> Result<Option<Sampling>, &'static str> {
         if self.gather {
             return match (self.compare || self.bias, self.level || self.zero) {
                 (true, _) => Ok(None),
@@ -184,7 +215,8 @@ impl Form {
                 (false, false) => Err(IMPLICIT_GATHER),
             };
         }
-        if pixel && !(self.gradients || self.level || self.zero) {
+        let implicit = !(self.gradients || self.level || self.zero);
+        if derivatives == Derivatives::Pixels && implicit {
             return Ok(match self {
                 Self {
                     compare: true,
@@ -194,6 +226,9 @@ impl Form {
                 Self { compare: true, .. } => None,
                 Self { bias, .. } => Some(Sampling::Derived { biased: bias }),
             });
+        }
+        if derivatives == Derivatives::Lanes && implicit && !self.compare {
+            return Ok(Some(Sampling::LaneDerived { biased: self.bias }));
         }
         Ok(match self {
             Self {
@@ -248,7 +283,8 @@ impl Layout {
 }
 
 /// What a sample asks for: its name's form, how the host takes it, the
-/// image's shape, where its operands lie, and its data mask.
+/// image's shape, where its operands lie, its data mask, and the gradients
+/// its quad of lanes gives where it takes them so.
 #[derive(Debug, Clone, Copy)]
 struct Request {
     /// Its name's form.
@@ -261,6 +297,9 @@ struct Request {
     layout: Layout,
     /// Its data mask, 1 for none.
     mask: u8,
+    /// The x and the y gradients of its quad of lanes, undefined past the
+    /// image's axes; none for a sample that does not take them.
+    gradients: Option<[[dxil::Value; 3]; 2]>,
 }
 
 /// What each of the host's sampling operations takes: the texture and the
@@ -292,7 +331,12 @@ impl Attempt<'_> {
     pub(super) fn sample(&mut self, op: &Op, memory: &Memory) -> Result<(), &'static str> {
         let name = op.machine.name();
         let form = Form::of(name).ok_or(name)?;
-        let sampling = form.sampling(self.native.stage == Stage::Ps)?.ok_or(name)?;
+        let derivatives = match self.native.stage {
+            Stage::Ps => Derivatives::Pixels,
+            Stage::Cs => Derivatives::Lanes,
+            _ => Derivatives::None,
+        };
+        let sampling = form.sampling(derivatives)?.ok_or(name)?;
         let shape = Shape::of(memory.dim, true).ok_or(DIMENSION)?;
         let mask = memory.dmask.max(1);
         let compared = matches!(sampling, Sampling::Compared | Sampling::DerivedCompared);
@@ -316,12 +360,15 @@ impl Attempt<'_> {
         let layout = Layout::of(form, shape, memory.flags.a16);
         let coordinates = self.sample_coordinates(op, memory, (shape, layout), texture)?;
         let offsets = self.offsets(op, memory, (shape, layout), form.offset)?;
+        let gradients = matches!(sampling, Sampling::LaneDerived { .. })
+            .then(|| self.lane_gradients(coordinates, usize::from(layout.spatial)));
         let request = Request {
             form,
             sampling,
             shape,
             layout,
             mask,
+            gradients,
         };
         let inputs = |sampler| Inputs {
             handles: [texture, sampler],
@@ -359,6 +406,7 @@ impl Attempt<'_> {
             shape,
             layout,
             mask,
+            gradients,
         } = request;
         let [texture, _] = inputs.handles;
         Ok(match sampling {
@@ -405,6 +453,23 @@ impl Attempt<'_> {
             }
             Sampling::Gradients => {
                 let texel = self.along_gradients(op, memory, (form, shape, layout), inputs)?;
+                self.masked_channels(memory, texel)
+            }
+            Sampling::LaneDerived { biased } => {
+                let undefined = self.out.module.undef(self.out.types.float);
+                let mut gradients = gradients.unwrap_or([[undefined; 3]; 2]);
+                if biased {
+                    let bias = self.float_operand(op, memory, u8::from(form.offset), 0)?;
+                    let scale = self.float_unary(Operation::Exp, bias);
+                    let axes = usize::from(layout.spatial);
+                    for gradient in &mut gradients {
+                        for value in gradient.iter_mut().take(axes) {
+                            *value = self.binary(Binary::FMul, *value, scale);
+                        }
+                    }
+                }
+                let clamp = self.clamp(op, memory, (form, shape, layout))?;
+                let texel = self.sample_gradients(inputs, gradients, clamp);
                 self.masked_channels(memory, texel)
             }
             Sampling::Gather => {
@@ -812,6 +877,37 @@ impl Attempt<'_> {
             return Ok(self.sample_level(inputs, level));
         }
         Ok(self.sample_gradients(inputs, gradients, clamp.unwrap_or(undefined)))
+    }
+
+    /// The x and the y gradients of the first `axes` of `coordinates` across
+    /// the lane's quad of four lanes, in the current block: the coordinates
+    /// of the lane beside the quad's first, and of the lane below it, less
+    /// the first's, each read across the host wave, the same in the quad's
+    /// four lanes; undefined past them. A host wave's lanes are a run of 32
+    /// of the console wave's, so its quads of lanes are the console's.
+    fn lane_gradients(
+        &mut self,
+        coordinates: [dxil::Value; 4],
+        axes: usize,
+    ) -> [[dxil::Value; 3]; 2] {
+        let undefined = self.out.module.undef(self.out.types.float);
+        let mut gradients = [[undefined; 3]; 2];
+        let lane = self.lane_index();
+        let quad = self.masked(lane, !QUAD_LANES);
+        let one = self.int(1);
+        let two = self.int(2);
+        let beside = self.binary(Binary::Or, quad, one);
+        let below = self.binary(Binary::Or, quad, two);
+        for (axis, &coordinate) in coordinates.iter().enumerate().take(axes.min(3)) {
+            let bits = self.bits_of(coordinate);
+            let [first, across, down] = [quad, beside, below].map(|at| {
+                let read = self.read_at(bits, at);
+                self.float_of(read)
+            });
+            gradients[0][axis] = self.binary(Binary::FSub, across, first);
+            gradients[1][axis] = self.binary(Binary::FSub, down, first);
+        }
+        gradients
     }
 
     /// The level a sample of the cube `texture` along the face gradients

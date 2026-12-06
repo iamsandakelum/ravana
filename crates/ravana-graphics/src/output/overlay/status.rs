@@ -273,8 +273,10 @@ const RANKS: [u8; 7] = [1, 2, 3, 4, 5, 6, 7];
 fn limit(panel: &mut Panel, sources: &Sources<'_>) {
     let figures = sources.figures;
     let drawn = match crate::effective::effective().upscaling.runs {
-        Upscaling::Dlss(_) => crate::upscale::record::sizes().map(|(render, _)| render),
-        _ => None,
+        Upscaling::Dlss(_) | Upscaling::Fsr(_) => {
+            crate::upscale::record::sizes().map(|(render, _)| render)
+        }
+        Upscaling::Game => None,
     };
     let inputs = Inputs {
         rate: sources.summary.rate,
@@ -332,12 +334,12 @@ fn upscaler(setting: Upscaling) -> String {
     }
 }
 
-/// The size the scene is drawn at for `setting`: the size DLSS was last
-/// asked to draw from, of `sizes`; a dash for the game's own, whose size
-/// the game chooses.
+/// The size the scene is drawn at for `setting`: the size DLSS or FSR was
+/// last asked to draw from, of `sizes`; a dash for the game's own, whose
+/// size the game chooses.
 fn drawn(setting: Upscaling, sizes: Option<([u32; 2], [u32; 2])>) -> Vec<Span> {
     match (setting, sizes) {
-        (Upscaling::Dlss(_), Some((render, _))) => {
+        (Upscaling::Dlss(_) | Upscaling::Fsr(_), Some((render, _))) => {
             value(&format!("{}X{}", render[0], render[1]), VALUE, "")
         }
         _ => dash(),

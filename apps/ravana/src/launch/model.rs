@@ -27,9 +27,10 @@ pub(crate) enum Row {
 
 impl Row {
     /// Every row, top to bottom: the settings, then the downloads.
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
+        Self::Setting(Setting::DlssModel),
         Self::Setting(Setting::Sharpening),
         Self::Setting(Setting::FrameGeneration),
         Self::Setting(Setting::RayTracing),
@@ -64,7 +65,7 @@ impl Row {
                 "NVIDIA DLSS for any RTX card, frame generation for RTX 40 and 50 cards, from NVIDIA's GitHub and checked by NVIDIA's signature. DLSS upscaling uses it."
             }
             Self::Get(Extra::Fsr) => {
-                "AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's signature. Nothing uses it yet."
+                "AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's signature. FSR upscaling uses it."
             }
             Self::Get(Extra::D3d12) => {
                 "Microsoft's newer Direct3D 12 runtime, from nuget.org and checked by known hashes and Microsoft's signature. Windows 11 has a current one already."
@@ -101,10 +102,11 @@ impl Here<'_> {
             display: self.pc.display,
             refresh: self.pc.refresh,
             card_memory: self.pc.card_memory,
-            rtx: self.pc.rtx(),
+            series: self.pc.series(),
             known: self.known,
             structures: false,
             dlss: self.kept.contains(&Extra::Dlss),
+            fsr: self.kept.contains(&Extra::Fsr),
         }
     }
 }
@@ -332,6 +334,6 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 12);
+        assert_eq!(reset(&mut config).len(), 13);
     }
 }

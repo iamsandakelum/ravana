@@ -243,6 +243,9 @@ pub struct HostList {
     /// The upscaling whose inputs frame generation noted from this list
     /// since it was opened, by its number.
     upscale: Option<u64>,
+    /// The copy of the frame without the game's interface frame generation
+    /// took in this list since it was opened, by its number.
+    hudless: Option<u64>,
     /// The epoch: renewed when something a draw's bring-up depends on
     /// changes.
     epoch: u64,
@@ -573,6 +576,7 @@ impl HostList {
             deferred: Vec::new(),
             worked: false,
             upscale: None,
+            hudless: None,
             epoch: EPOCHS.fetch_add(1, Ordering::Relaxed),
             title_calls: 0,
             title_writes: 0,
@@ -1729,6 +1733,19 @@ impl HostList {
         self.upscale
     }
 
+    /// Notes that frame generation copied the frame without the game's
+    /// interface in this list, copy `number`, for the present after its
+    /// submission.
+    pub fn mark_hudless(&mut self, number: u64) {
+        self.hudless = Some(number);
+    }
+
+    /// The copy of the frame without the interface taken in this list, if
+    /// any.
+    pub fn hudless(&self) -> Option<u64> {
+        self.hudless
+    }
+
     /// Leaves the list open and empty for the title's next reset, or with
     /// `RAVANA_FRESH_OPEN=0` closes it at once for that reset to undo.
     ///
@@ -1855,6 +1872,7 @@ impl HostList {
         self.give_back_slots();
         self.worked = false;
         self.upscale = None;
+        self.hudless = None;
         if untouched {
             self.left_open = (0, 0);
             return Ok(());
