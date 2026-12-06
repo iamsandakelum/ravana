@@ -47,6 +47,22 @@ static MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Registry textures alive on the card now, and their bytes.
 static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether a test has the card refuse registry textures, as a card with no
+/// room left does.
+#[cfg(test)]
+pub(crate) static REFUSE_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// The texture of `desc`, in the copy-destination state, cut from a block
+/// of the card's memory on `host`; none where the card refuses it, or a
+/// test has it refused.
+fn pooled(host: &Host, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+    #[cfg(test)]
+    if REFUSE_TESTED.load(Ordering::Relaxed) {
+        return None;
+    }
+    crate::resource::pool::texture(host, desc, D3D12_RESOURCE_STATE_COPY_DEST)
+}
+
 /// Registry textures alive on the card now, and their bytes, which the
 /// room counts among the copies of textures the game fills.
 pub fn alive() -> (u64, u64) {
@@ -93,11 +109,7 @@ impl Hosted {
     pub fn texture(&self, host: &Host) -> Option<&ID3D12Resource> {
         self.made
             .get_or_init(|| {
-                let made = crate::resource::pool::texture(
-                    host,
-                    &self.desc,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                );
+                let made = pooled(host, &self.desc);
                 let Some(texture) = made else {
                     MADE[2].fetch_add(1, Ordering::Relaxed);
                     return None;

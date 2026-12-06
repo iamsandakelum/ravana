@@ -1,5 +1,6 @@
 //! Settings of the whole process: its priority class, whether Windows may
-//! slow it down, and how fine its timers are; groups of the processes it
+//! slow it down, how fine its timers are, and running it quietly on the
+//! efficiency cores; groups of the processes it
 //! starts, which end with it; what a process has read and written; pipes
 //! handed down to the processes it starts; and a thread's static storage
 //! block of an image.
@@ -23,7 +24,7 @@ use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-    ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+    ProcessPowerThrottling, SetPriorityClass, SetProcessDefaultCpuSets, SetProcessInformation,
 };
 
 use windows::core::PCWSTR;
@@ -122,6 +123,41 @@ pub fn keep_timers(efficiency: bool) -> SysResult<()> {
         )
     }
     .map_err(|source| SysError::new("SetProcessInformation", source))
+}
+
+/// Has Windows run the whole process for efficiency, as work that must
+/// never take a core from the game: at its lowest clocks, and with its
+/// threads, those others make in it among them, on the efficiency cores
+/// where the processor has them.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses either setting or cannot report
+/// the CPU sets.
+pub fn run_quietly() -> SysResult<()> {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    let size = u32::try_from(size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0);
+    let process = unsafe { GetCurrentProcess() };
+    unsafe {
+        SetProcessInformation(
+            process,
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size,
+        )
+    }
+    .map_err(|source| SysError::new("SetProcessInformation", source))?;
+    let sets = crate::cpu::efficiency_sets()?;
+    if sets.is_empty() {
+        return Ok(());
+    }
+    unsafe { SetProcessDefaultCpuSets(process, Some(&sets)) }
+        .ok()
+        .map_err(|source| SysError::new("SetProcessDefaultCpuSets", source))
 }
 
 /// The return addresses of the calling thread's stack, `skip` frames above

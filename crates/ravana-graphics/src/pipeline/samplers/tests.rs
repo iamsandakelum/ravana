@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use super::{Words, line, parse, queue};
+use super::{Words, line, parse, places_in, places_of, queue};
 
 /// A sampler's words with `lod` as its coarsest level, so each test's own.
 fn sampler(lod: f32) -> Words {
@@ -68,4 +68,21 @@ not a sampler
         &made,
     );
     assert!(queued.is_empty() && append.is_empty());
+}
+
+/// Samplers made as the device is made hold their places in the order
+/// made; a pipeline's samplers have places only when every one of them was
+/// made so.
+#[test]
+fn primed_samplers_hold_their_places() {
+    let (first, second, third) = (sampler(1.0), sampler(2.0), sampler(3.0));
+    let primed = places_of(&[first, second]);
+    assert_eq!(primed.get(&first), Some(&0));
+    assert_eq!(primed.get(&second), Some(&1));
+    assert_eq!(
+        places_in(&primed, [second, first].into_iter()),
+        Some(vec![1, 0])
+    );
+    assert_eq!(places_in(&primed, [first, third].into_iter()), None);
+    assert_eq!(places_in(&primed, std::iter::empty()), Some(Vec::new()));
 }

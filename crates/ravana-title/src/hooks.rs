@@ -6,28 +6,54 @@
 use crate::identity;
 
 mod combined;
+mod constants;
 mod game_settings;
 mod heap;
 mod levels;
 mod loaded;
+mod movies;
+mod passes;
 mod phases;
 mod releases;
 mod settings;
+mod slots;
+mod streamed;
 mod structures;
+mod tables;
+mod unbuilt;
+mod video;
+mod waits;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
+pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
 pub use game_settings::{
     Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
 };
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
+pub use movies::{
+    MovieCards, NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_STATE as CARD_STATE,
+    PLAYING as CARD_PLAYING, SLOT_HASH, SLOT_PLAYER, SLOT_TYPE,
+};
+pub use passes::{Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
     BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
 };
+pub use slots::SlotFree;
+pub use streamed::VertexCopyFills;
 pub use structures::StructureMemory;
+pub use tables::{TableFills, TableLayout};
+pub use unbuilt::UnbuiltWork;
+pub use video::{
+    PLANE_BYTES, PLANES, PLAYER_OWN_TEXTURES, PLAYER_PLANES, PLAYER_SET, PLAYER_STATE, PLAYING,
+    SET_BYTES, SETS, VideoPlanes,
+};
+pub use waits::{
+    DEVICE_LOST, FENCE_VALUE_METHOD, ID_VALUE_MASK, REACHED_BIT, RING_ONE_FREE, Waits,
+};
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +194,24 @@ pub struct Hooks {
     pub render_phases: RenderPhases,
     /// The streaming pager's statements that memory is given back.
     pub pager_releases: PagerReleases,
+    /// The fills of vertex copies.
+    pub vertex_copy_fills: VertexCopyFills,
+    /// Where the uploads of constant buffers pass their alignment.
+    pub constant_uploads: ConstantUploads,
+    /// The fills of descriptor tables.
+    pub table_fills: TableFills,
+    /// The functions the game waits in or hands its work over through.
+    pub waits: Waits,
+    /// The ray-tracing work only the game's structures need.
+    pub unbuilt_work: UnbuiltWork,
+    /// The view heap's pool of single views giving a slot back.
+    pub slot_free: SlotFree,
+    /// The video player's write-back of a decoded set of planes.
+    pub video_planes: VideoPlanes,
+    /// The render phases' records as the game runs them.
+    pub passes: Passes,
+    /// The movie slots' update and the timelines' clock.
+    pub movie_cards: MovieCards,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -267,6 +311,15 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     loaded_textures: loaded::LOADED_TEXTURES_1_0_2_1,
     render_phases: phases::RENDER_PHASES_1_0_2_1,
     pager_releases: releases::PAGER_RELEASES_1_0_2_1,
+    vertex_copy_fills: streamed::VERTEX_COPY_FILLS_1_0_2_1,
+    constant_uploads: constants::CONSTANT_UPLOADS_1_0_2_1,
+    table_fills: tables::TABLE_FILLS_1_0_2_1,
+    waits: waits::WAITS_1_0_2_1,
+    unbuilt_work: unbuilt::UNBUILT_WORK_1_0_2_1,
+    slot_free: slots::SLOT_FREE_1_0_2_1,
+    video_planes: video::VIDEO_PLANES_1_0_2_1,
+    passes: passes::PASSES_1_0_2_1,
+    movie_cards: movies::MOVIE_CARDS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -337,6 +390,8 @@ mod tests {
             .into_iter()
             .chain([("write-back", pager.write_back)])
             .chain(HOOKS_1_0_2_1.pager_releases.functions())
+            .chain(HOOKS_1_0_2_1.slot_free.functions())
+            .chain(HOOKS_1_0_2_1.video_planes.functions())
         {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));
@@ -481,6 +536,80 @@ mod tests {
         assert_eq!(
             live.verify(base, |address, _| address != base + last),
             Some(last)
+        );
+    }
+
+    /// The constant uploads' alignments lie in the code, one apart from
+    /// another by more than an instruction, the patched instruction as long
+    /// as the old, and the check names the first that differs.
+    #[test]
+    fn the_constant_uploads_lie_in_the_code() {
+        let uploads = HOOKS_1_0_2_1.constant_uploads;
+        assert_eq!(uploads.sites.len(), 6);
+        for (index, &site) in uploads.sites.iter().enumerate() {
+            assert!(site < CODE_END);
+            for &other in &uploads.sites[index + 1..] {
+                assert!(site.abs_diff(other) >= super::ALIGN_16.len());
+            }
+        }
+        assert_eq!(super::ALIGN_16.len(), super::ALIGN_256.len());
+        let base = 0x1_4000_0000;
+        assert_eq!(uploads.verify(base, &super::ALIGN_16, |_, _| true), None);
+        let third = uploads.sites[2];
+        assert_eq!(
+            uploads.verify(base, &super::ALIGN_16, |address, _| address != base + third),
+            Some(third)
+        );
+    }
+
+    /// The vertex copies' fills lie in the code apart, with starts a jump
+    /// fits in, nothing in them moved, and the check names the first that
+    /// differs.
+    #[test]
+    fn the_vertex_copy_fills_lie_in_the_code() {
+        let fills = HOOKS_1_0_2_1.vertex_copy_fills;
+        let functions = fills.functions();
+        for (index, (_, function)) in functions.iter().enumerate() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+            for (_, other) in &functions[index + 1..] {
+                assert_ne!(function.offset, other.offset);
+            }
+        }
+        assert!(fills.copy_at.is_multiple_of(8) && fills.buffer_at.is_multiple_of(8));
+        let base = 0x1_4000_0000;
+        assert_eq!(fills.verify(base, |_, _| true), None);
+        let last = base + fills.fills[2].offset;
+        assert_eq!(
+            fills.verify(base, |address, _| address != last),
+            Some(fills.fills[2].offset)
+        );
+    }
+
+    /// The descriptor table fills lie in the code with starts a jump fits
+    /// in, nothing in them moved, a layout's fields inside its head before
+    /// its entries, and the check names the first fill that differs.
+    #[test]
+    fn the_table_fills_lie_in_the_code() {
+        let fills = HOOKS_1_0_2_1.table_fills;
+        for (_, function) in fills.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let layout = fills.layout;
+        assert!(layout.count_at + 2 <= layout.resources_at);
+        assert!(layout.resources_at < layout.unordered_at);
+        assert!(layout.unordered_at < layout.constants_at);
+        assert!(layout.constants_at < layout.entries_at);
+        assert!(layout.slot_shift + 10 <= 32);
+        let base = 0x1_4000_0000;
+        assert_eq!(fills.verify(base, |_, _| true), None);
+        let compute = base + fills.compute.offset;
+        assert_eq!(
+            fills.verify(base, |address, _| address != compute),
+            Some(fills.compute.offset)
         );
     }
 
@@ -633,5 +762,30 @@ mod tests {
         let unmap = base + pager.unmap.offset;
         let found = pager.verify(base, |address, _| address != unmap);
         assert_eq!(found, Some(pager.unmap.offset));
+    }
+
+    /// The functions the game waits in lie in the code, each its own, with
+    /// starts a jump fits in and nothing in them moved; the check names
+    /// the first whose start differs.
+    #[test]
+    fn the_waits_lie_in_the_code() {
+        let waits = &HOOKS_1_0_2_1.waits;
+        let functions = waits.functions();
+        for (_, function) in functions {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let mut offsets: Vec<usize> = functions.iter().map(|(_, f)| f.offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        assert_eq!(offsets.len(), functions.len());
+        let base = 0x1_4000_0000;
+        assert_eq!(waits.verify(base, |_, _| true), None);
+        let card = base + waits.card_wait.offset;
+        assert_eq!(
+            waits.verify(base, |address, _| address != card),
+            Some(waits.card_wait.offset)
+        );
     }
 }

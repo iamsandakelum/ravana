@@ -389,6 +389,12 @@ pub fn exact_levels<T>(work: impl FnOnce() -> T) -> T {
     answer
 }
 
+/// Whether this thread makes and asks copies for a bake, inside
+/// [`exact_levels`].
+pub fn baking() -> bool {
+    exact()
+}
+
 /// Whether this thread makes and asks copies for a bake.
 fn exact() -> bool {
     EXACT.with(std::cell::Cell::get)
@@ -868,13 +874,25 @@ fn note_made(resource: usize, copy: &Arc<PcTexture>, (coarse, floored): (bool, b
 /// still, at the first level of 1024 texels a side or fewer, blurred until
 /// it grows once the card has room, rather than taking room the card lacks
 /// or memory the PC lacks. A copy made for a bake starts at the views'
-/// base whatever the room and memory. With whether it starts coarse for
-/// room, and whether for memory not there.
+/// base whatever the room, and with `RAVANA_BAKE_COARSER=1` at the first
+/// level from there whose memory is all there, as [`bake_coarser`] says.
+/// With whether it starts coarse for room, and whether for memory not
+/// there.
 fn held_base(state: &Resource, side: &PcSide) -> (u32, bool, bool) {
     let (base, start) = base_and_start(state, side);
     super::levels::note_start(start);
-    if !start.may_hold() || exact() {
+    if !start.may_hold() {
         return (base, false, false);
+    }
+    if exact() {
+        if !bake_coarser() || partial_uploads() {
+            return (base, false, false);
+        }
+        let there = whole_base(state, base);
+        if there > base {
+            side.floor.fetch_max(there, Ordering::AcqRel);
+        }
+        return (there, false, there > base);
     }
     let there = if partial_uploads() {
         base
@@ -891,6 +909,44 @@ fn held_base(state: &Resource, side: &PcSide) -> (u32, bool, bool) {
     (there, false, there > base)
 }
 
+/// Whether a bake whose source's finer levels' memory is not all there
+/// reads the finest levels whose memory is, from a copy filled already or
+/// one made from there, rather than the levels its view asks staged with
+/// zeros where their memory is missing, which the bake would keep for the
+/// run: `RAVANA_BAKE_COARSER`, only when set to 1.
+static BAKE_COARSER: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_BAKE_COARSER",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether the tests have bakes read coarser levels whatever the switch
+/// says.
+#[cfg(test)]
+pub(crate) static COARSER_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a bake reads the finest levels of a source whose memory is all
+/// there, as `RAVANA_BAKE_COARSER` says or a test has it.
+pub fn bake_coarser() -> bool {
+    #[cfg(test)]
+    if COARSER_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    BAKE_COARSER.on()
+}
+
+/// Whether the memory of the levels from `base` on of the texture `state`
+/// describes is all there.
+fn levels_there(state: &Resource, base: u32) -> bool {
+    let (Some(texture), Ok(address)) = (
+        layout(state.description()),
+        usize::try_from(state.address()),
+    ) else {
+        return false;
+    };
+    usize::try_from(held_bytes(&texture, base))
+        .is_ok_and(|bytes| crate::memory::copy::whole_there(address, bytes))
+}
+
 /// The first base level from `base` on, as [`super::levels::base_level`]
 /// holds it, of a copy of the texture `state` describes whose memory the
 /// game has mapped whole; the coarsest when no level's is, so the copy is
@@ -905,6 +961,24 @@ fn whole_base(state: &Resource, base: u32) -> u32 {
         usize::try_from(bytes).is_ok_and(|bytes| crate::memory::copy::whole_there(address, bytes))
     })
     .unwrap_or_else(|| super::levels::coarsest(description).max(base))
+}
+
+/// The title memory the copy of the live title texture at `resource`
+/// holds, its start and bytes, from its base level on; none without a copy
+/// or a console layout.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn held_span(resource: usize) -> Option<(usize, usize)> {
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }?;
+    let description = unsafe { description_at(resource) }?;
+    let texture = layout(&description)?;
+    let size = usize::try_from(held_bytes(&texture, copy.base())).ok()?;
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let address = usize::try_from(unsafe { Object::<Resource>::state(object) }.address()).ok()?;
+    Some((address, size))
 }
 
 /// Whether the live title texture at `resource` names `copy` as its copy
@@ -1028,7 +1102,10 @@ pub unsafe fn floor_lifted(resource: usize, copy: &Arc<PcTexture>) -> Option<boo
 /// with levels by views on; a copy made coarse for want of room is kept
 /// while the card has none, as the one made in its place would be as
 /// coarse, and a bake's views take out any copy coarser than they ask,
-/// whatever the floor; but never one the card wrote, as the spec
+/// whatever the floor, unless with `RAVANA_BAKE_COARSER=1` that copy is
+/// filled and the memory of the levels they ask is not all there, when the
+/// bake reads its coarser levels rather than zeros; but never one the card
+/// wrote, as the spec
 /// uploads no title memory over the card's writes once a texture has any,
 /// and the copy made in its place would be filled from title memory. The
 /// copy taken out; none otherwise.
@@ -1061,6 +1138,9 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
         return None;
     }
     let needed = if exact() {
+        if bake_coarser() && copy.filled() && copy.base > views && !levels_there(state, views) {
+            return None;
+        }
         views
     } else {
         lifted(state, side, copy, views)
@@ -2388,7 +2468,12 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         return None;
     }
     let mut title = vec![0_u8; size];
-    if let Some(gap) = crate::memory::copy::read_gap(from, &mut title)
+    let gap = if upload.now {
+        crate::memory::copy::read_gap_ahead(from, &mut title)
+    } else {
+        crate::memory::copy::read_gap(from, &mut title)
+    };
+    if let Some(gap) = gap
         && left_partly(upload, (from, size), frame, (&texture, gap, &title))
     {
         count_upload(LEFT_OUT);
@@ -2722,8 +2807,12 @@ pub fn staged_pattern(host: &Host, upload: &Upload, blank: &[u8]) -> Option<Stag
 /// staged nothing for a copy no upload has filled, its memory not there
 /// yet: the list then reads a neutral surface in place of black or another
 /// texture's bytes until the copy is filled. A bake's, asked to go now,
-/// reads what [`bake_blank_of`] gives instead, zeros but for a flat normal,
-/// since a bake keeps what it makes for the run. None otherwise, or with
+/// reads the blank [`super::sources::blank_for`] chooses by the word of the
+/// material's constants that names the source, since a bake keeps what it
+/// makes for the run: the neutral surface for a colour target's base, zeros
+/// for a material or specular target's, the specular colour of skin for a
+/// data map with `RAVANA_BAKE_DATA_GREY`, else what [`bake_blank_of`]
+/// gives, zeros but for a flat normal. None otherwise, or with
 /// `RAVANA_PARTIAL_UPLOADS` set.
 pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
@@ -2735,7 +2824,11 @@ pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
     }
     BLANKED.fetch_add(1, Ordering::Relaxed);
     if upload.now {
-        staged_pattern(host, upload, bake_blank_of(copy.format))
+        staged_pattern(
+            host,
+            upload,
+            super::sources::blank_for(upload.address, copy.format),
+        )
     } else {
         staged_blank(host, upload, true)
     }

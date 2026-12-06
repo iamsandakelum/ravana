@@ -144,9 +144,11 @@ pub(crate) fn arena_placed() -> bool {
 
 /// In the place of the pager's `write_back(map)`, which every placement
 /// ends with: the card reads copies of the memory the processor wrote, so
-/// nothing is written back; with loaded textures on the card, the pages of
-/// this thread's placements in the map's chunks are given up.
+/// nothing is written back; the placement is told to the streamed chunks'
+/// finals first (`crate::streamed`); with loaded textures on the card, the
+/// pages of this thread's placements in the map's chunks are given up.
 extern "system" fn write_back(map: usize) {
+    crate::streamed::placed_map(map);
     if !crate::levels::loaded_pages_given_up() {
         return;
     }
@@ -295,6 +297,10 @@ unsafe extern "system" fn read_back(item: *mut u8) -> u64 {
 /// every function's start checked before the first is written over. The
 /// game keeps its own pager, which is logged, when the switch says so, the
 /// build is unknown, a start differs or the first replacement is refused.
+/// With the write-back in Ravana's hands too, the placements it ends make
+/// their streamed chunks final unless `RAVANA_STREAMED_FINALS=0`, so the
+/// kernel's write watch is not asked about the arena's placed memory at
+/// each submission.
 ///
 /// # Errors
 ///
@@ -370,8 +376,11 @@ pub(crate) fn install(base: usize, build: Option<&str>) -> Result<(), String> {
     }
     let site = sites.write_back;
     let hook = write_back as *const () as usize;
-    if let Err(error) = unsafe { detour::replace(base + site.offset, site.start, hook) } {
-        tracing::warn!(target: "xmem", %error, "the write-back of placed chunks could not be replaced; it writes back their cache lines");
+    match unsafe { detour::replace(base + site.offset, site.start, hook) } {
+        Ok(()) => ravana_graphics::memory::streamed::arena_placed(),
+        Err(error) => {
+            tracing::warn!(target: "xmem", %error, "the write-back of placed chunks could not be replaced; it writes back their cache lines, and no streamed chunk is final");
+        }
     }
     PLACED.store(true, std::sync::atomic::Ordering::Release);
     tracing::info!(target: "xmem", "streamed memory comes from Ravana's arena in the place of the game's streaming pager");

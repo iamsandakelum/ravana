@@ -4,7 +4,11 @@
 //! write is left out, as those hold later bytes, and the rest go as runs
 //! whose copies write no byte another of the run writes, each run a list
 //! and a call of its own, so a byte two runs write is written by the later
-//! run last. The queue's fence is signalled behind each send, and every
+//! run last. Within a run, a copy that goes on where the one before it
+//! ended, in the buffer it writes and in the upload buffer it reads, joins
+//! it as one copy, as the fed heap takes its write-backs' bytes in order
+//! and the game writes many back side by side. The queue's fence is
+//! signalled behind each send, and every
 //! list put on the host's queue afterwards goes behind what was sent
 //! before it, the host's queue waiting on that fence unless it was told to
 //! wait for as much already or the fence has passed it. A send's lists,
@@ -70,9 +74,9 @@ static LISTS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 /// that read them.
 static HELD: Mutex<Vec<(u64, Buffer)>> = Mutex::new(Vec::new());
 
-/// Since the meter last spoke: sends, copies, bytes, calls and waits of
-/// the host's queue.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Since the meter last spoke: sends, copies, bytes, calls, waits of the
+/// host's queue, and copies joined to the one before them.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Whether the line was given to the meter.
 static SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -130,11 +134,21 @@ pub fn send(host: &Host, ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
         let Some((allocator, list)) = fresh_list(host) else {
             crate::failure::fail("no list for the copy queue of bytes sent up");
         };
-        for up in run.iter().filter_map(|&index| ups.get(index)) {
-            unsafe { list.CopyBufferRegion(&up.to, up.at, &up.from, up.offset, up.length) };
+        let taken: Vec<&Up> = run.iter().filter_map(|&index| ups.get(index)).collect();
+        let shapes: Vec<Shape> = taken.iter().map(|up| shape(up)).collect();
+        let joins = joins(&shapes);
+        for &(first, length) in &joins {
+            let Some(up) = taken.get(first) else {
+                continue;
+            };
+            unsafe { list.CopyBufferRegion(&up.to, up.at, &up.from, up.offset, length) };
             COUNTS[1].fetch_add(1, Ordering::Relaxed);
-            COUNTS[2].fetch_add(up.length, Ordering::Relaxed);
+            COUNTS[2].fetch_add(length, Ordering::Relaxed);
         }
+        COUNTS[5].fetch_add(
+            u64::try_from(taken.len() - joins.len()).unwrap_or(0),
+            Ordering::Relaxed,
+        );
         let closed = unsafe { list.Close() };
         let sent = closed.and_then(|()| list.cast::<ID3D12CommandList>());
         match sent {
@@ -305,17 +319,57 @@ pub fn runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     runs
 }
 
+/// What joining needs of a copy: the buffer it writes by its address and
+/// where, the upload buffer it reads by its address and where, and its
+/// bytes.
+pub type Shape = (usize, u64, usize, u64, u64);
+
+/// The shape of `up`.
+fn shape(up: &Up) -> Shape {
+    (
+        up.to.as_raw().addr(),
+        up.at,
+        up.from.as_raw().addr(),
+        up.offset,
+        up.length,
+    )
+}
+
+/// The copies of a run, `copies` in order, joined: each that goes on where
+/// the one before it ended, in the buffer it writes and in the upload
+/// buffer it reads, is part of the same copy. Each joined copy as the
+/// place of its first copy in `copies` and its bytes.
+pub fn joins(copies: &[Shape]) -> Vec<(usize, u64)> {
+    let mut joined: Vec<(usize, u64)> = Vec::new();
+    let mut last: Option<Shape> = None;
+    for (index, &copy) in copies.iter().enumerate() {
+        let (to, at, from, offset, length) = copy;
+        let goes_on = last.is_some_and(|(was_to, was_at, was_from, was_offset, was_length)| {
+            was_to == to
+                && was_from == from
+                && was_at.checked_add(was_length) == Some(at)
+                && was_offset.checked_add(was_length) == Some(offset)
+        });
+        match joined.last_mut() {
+            Some((_, bytes)) if goes_on => *bytes += length,
+            _ => joined.push((index, length)),
+        }
+        last = Some(copy);
+    }
+    joined
+}
+
 /// Tells what the copy queue sent in the last second, when it sent
-/// anything: sends, copies, kibibytes, calls and the waits of the host's
-/// queue behind them.
+/// anything: sends, copies, kibibytes, calls, the waits of the host's
+/// queue behind them, and the copies joined to the one before them.
 fn speak(_frames: u64, _long: bool) {
-    let [sends, copies, bytes, calls, waits] = COUNTS
+    let [sends, copies, bytes, calls, waits, joined] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     if sends == 0 {
         return;
     }
-    tracing::info!(target: "d3d12", sends, copies, kib = bytes >> 10, calls, waits, "bytes sent up on the copy queue in the last second");
+    tracing::info!(target: "d3d12", sends, copies, kib = bytes >> 10, calls, waits, joined, "bytes sent up on the copy queue in the last second");
 }
 
 #[cfg(test)]

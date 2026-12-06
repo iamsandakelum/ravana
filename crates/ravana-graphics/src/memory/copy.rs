@@ -610,6 +610,62 @@ pub fn read_gap(source: usize, out: &mut [u8]) -> Option<usize> {
     gap.or(plain_gap(source + done, &mut out[done..]).map(|at| done + at))
 }
 
+/// The bytes of a pool page that a page mapping shows whole.
+const POOL_PAGE: usize = 1 << 16;
+
+/// The pool memory `at` will show once the page mapping not made yet over
+/// it is made, and the bytes from `at` to the end of its 64 KiB page:
+/// none when none waits, or the pool memory is not there either.
+fn ahead_of(at: usize) -> Option<(usize, usize)> {
+    let pool = crate::queue::pages::pending_source(at as u64)?;
+    let pool = usize::try_from(pool).ok()?;
+    let left = POOL_PAGE - at % POOL_PAGE;
+    whole_there(pool, left).then_some((pool, left))
+}
+
+/// Whether every byte of title memory `[source, source + length)` is there,
+/// as [`whole_there`] says, or for the 64 KiB pages with no view at their
+/// address yet, will be shown from pool memory that is there by a page
+/// mapping not made yet: the pages the game's streaming wrote by number,
+/// whose mapping waits behind its queue's place.
+pub fn whole_there_ahead(source: usize, length: usize) -> bool {
+    let end = source.saturating_add(length);
+    let mut at = source;
+    while at < end {
+        let left = (POOL_PAGE - at % POOL_PAGE).min(end - at);
+        if !whole_there(at, left) && ahead_of(at).is_none() {
+            return false;
+        }
+        at += left;
+    }
+    true
+}
+
+/// Reads title memory at `source` into `out` as [`read_gap`] does, a 64 KiB
+/// page with no view at its address yet read from the pool memory a page
+/// mapping not made yet will show there; the offset in `out` of the first
+/// byte it could read neither way, none when it read every one.
+pub fn read_gap_ahead(source: usize, out: &mut [u8]) -> Option<usize> {
+    let gap = read_gap(source, out)?;
+    let first = source + gap;
+    let mut done = (first - first % POOL_PAGE).saturating_sub(source);
+    while done < out.len() {
+        let at = source + done;
+        let left = (POOL_PAGE - at % POOL_PAGE).min(out.len() - done);
+        let part = &mut out[done..done + left];
+        if let Some(missing) = read_gap(at, part) {
+            let Some((pool, _)) = ahead_of(at) else {
+                return Some(done + missing);
+            };
+            if let Some(short) = read_gap(pool, part) {
+                return Some(done + short);
+            }
+        }
+        done += left;
+    }
+    None
+}
+
 /// Whether the game has mapped every byte of title memory `[source,
 /// source + length)`, asked without reading it: what book views show is
 /// mapped, and the rest is asked of Windows, lazily mapped views made real
@@ -760,6 +816,7 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
         return false;
     };
     super::taken::note_read(super::taken::Reader::TitleCopy, from as u64, length);
+    super::owned::note_read(super::taken::Reader::TitleCopy, from as u64, length);
     let mut held = vec![0_u8; bytes];
     if !read_whole(from, &mut held) {
         left_out(
@@ -1804,8 +1861,11 @@ impl Copy {
     /// title memory, spec 01 3.9: the bytes taken. Ranges shaders of
     /// submissions not done yet may be writing are left alone, and only the
     /// gaps between them brought up; a submission declares its own after its
-    /// refreshes, so these are the flights' alone. Nothing for the fed
-    /// heap, which the title's statements feed.
+    /// refreshes, so these are the flights' alone. Ranges a buffer taken as
+    /// the card's holds, its copy made, are left alone too, as their title
+    /// memory has none of the card's writes and the submission copies them
+    /// in from the take's copy. Nothing for the fed heap, which the title's
+    /// statements feed.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
         self.refresh_with(address, length, false)
     }
@@ -1835,7 +1895,8 @@ impl Copy {
     }
 
     /// [`Copy::refresh_with`] over `[from, to)`, a range of the copy: the
-    /// gaps between the ranges flights may be writing brought up.
+    /// gaps between the ranges flights may be writing and those takes
+    /// hold brought up.
     fn refresh_between(&self, from: u64, to: u64, checked: bool) -> u64 {
         let mut busy: Vec<(u64, u64)> = self
             .pending
@@ -1845,6 +1906,12 @@ impl Copy {
             .map(|writes| (self.start + writes.range.0, self.start + writes.range.1))
             .filter(|&(low, high)| low < to && from < high)
             .collect();
+        busy.extend(
+            super::taken::copies_meeting(from, to - from)
+                .into_iter()
+                .map(|(start, length, _)| (start, start + length))
+                .filter(|&(low, high)| low < to && from < high),
+        );
         if busy.is_empty() {
             return self.refresh_free(from, to, checked);
         }

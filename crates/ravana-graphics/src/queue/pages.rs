@@ -12,8 +12,8 @@
 //! mapped there before.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
@@ -57,6 +57,91 @@ static MOVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Mappings whose pool pages moved since the start.
 static MOVED_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// A copy of a page mapping not made yet: its mapping's number, its
+/// destination's start and end, the pool memory it shows there, 0 for an
+/// unmapping, and when it was asked.
+type Noted = (u64, u64, u64, u64, Instant);
+
+/// The copies of page mappings not made yet.
+static PENDING: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
+
+/// The number the next mapping noted as not made takes.
+static NEXT_PENDING: AtomicU64 = AtomicU64::new(1);
+
+/// The most copies noted as not made; past them none are noted.
+const MOST_PENDING: usize = 16_384;
+
+/// Notes the destinations of `copies` as not mapped yet: their mapping's
+/// number, 0 when too many are noted already.
+fn note_pending(copies: &[(u64, u64, u64)]) -> u64 {
+    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if copies.is_empty() || pending.len() + copies.len() > MOST_PENDING {
+        return 0;
+    }
+    let number = NEXT_PENDING.fetch_add(1, Ordering::Relaxed);
+    let asked = Instant::now();
+    pending.extend(
+        copies
+            .iter()
+            .map(|&(to, from, bytes)| (number, to, to.saturating_add(bytes), from, asked)),
+    );
+    number
+}
+
+/// Notes `copies`, each (destination, pool memory, bytes), as page
+/// mappings not made yet, for a test: their number.
+#[cfg(test)]
+pub(crate) fn pending_for_test(copies: &[(u64, u64, u64)]) -> u64 {
+    note_pending(copies)
+}
+
+/// Takes the copies of the mapping numbered `number` off those not made
+/// yet, for a test.
+#[cfg(test)]
+pub(crate) fn made_for_test(number: u64) {
+    PENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&(noted, ..)| noted != number);
+}
+
+/// How long the oldest page mapping not made yet whose destination meets
+/// title memory `[from, from + len)` has waited since it was asked; none
+/// when none does.
+pub fn pending_over(from: u64, len: u64) -> Option<Duration> {
+    let end = from.saturating_add(len);
+    PENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|&&(_, to, until, _, _)| to < end && from < until)
+        .map(|&(_, _, _, _, asked)| asked.elapsed())
+        .max()
+}
+
+/// The pool memory the newest page mapping not made yet whose destination
+/// holds `at` will show there; none when none does, or when that one
+/// unmaps it.
+pub fn pending_source(at: u64) -> Option<u64> {
+    PENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|&&(_, to, until, _, _)| (to..until).contains(&at))
+        .max_by_key(|&&(number, ..)| number)
+        .and_then(|&(_, to, _, from, _)| (from != 0).then(|| from + (at - to)))
+}
+
+/// The 64 KiB pages of title memory `[from, from + len)` a view of the
+/// platform's shows a pool page at, and the pages there; none before the
+/// platform hands its mappers over.
+pub fn shown_pages(from: u64, len: u64) -> Option<(usize, usize)> {
+    let mappers = MAPPERS.get()?;
+    let mut pages = Vec::new();
+    (mappers.sources)(from, len, &mut pages);
+    Some((pages.iter().filter(|&&page| page != 0).count(), pages.len()))
+}
 
 /// Whether the moved mappings' line was given to the meter.
 static MOVED_SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -162,6 +247,8 @@ pub struct Mapping {
     /// The pool pages its copies took at the call, and when, unless
     /// `RAVANA_MAPPING_SOURCES=0`.
     taken: Option<(Vec<u64>, Instant)>,
+    /// Its number among the mappings noted as not made; 0 when not noted.
+    pending: u64,
 }
 
 impl Mapping {
@@ -191,6 +278,12 @@ impl Mapping {
             [(to, from, bytes)] => (self.mappers.one)(*to, *from, *bytes),
             all => (self.mappers.many)(all),
         };
+        if self.pending != 0 {
+            PENDING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|&(number, ..)| number != self.pending);
+        }
         let failed = !self.whole || !mapped;
         if failed && !WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", pool = format_args!("{:#x}", self.pool), pool_pages = self.pool_pages, whole = self.whole, mapped, "a page mapping the title asked for failed");
@@ -342,6 +435,7 @@ pub unsafe fn copy_on(
     let taken = SOURCES
         .on()
         .then(|| (sources_of(&mappers, &copies), Instant::now()));
+    let pending = note_pending(&copies);
     let mapping = Mapping {
         mappers,
         copies,
@@ -349,6 +443,7 @@ pub unsafe fn copy_on(
         pool_pages,
         whole,
         taken,
+        pending,
     };
     let mapping = if mapping.copies.is_empty() || !IN_ORDER.on() {
         Some(mapping)

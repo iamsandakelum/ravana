@@ -93,7 +93,7 @@ fn the_game_own_settings_are_told_as_held() {
     let told = held(&block, offered);
     assert_eq!(told.len(), offered.len());
     for pair in [
-        "water=high",
+        "water=high (Series X max)",
         "gamma=0 (Series X 15)",
         "motion_blur=off (Series X on)",
         "level_bias=0",

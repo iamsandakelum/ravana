@@ -26,10 +26,12 @@ pub mod history;
 pub mod host_build;
 pub mod left_out;
 pub mod library;
+pub mod pack;
 pub mod record;
 pub mod replace;
 pub mod root;
 pub mod samplers;
+pub mod shipped;
 pub mod state;
 pub mod translation;
 pub mod warm;
@@ -317,7 +319,7 @@ pub struct StreamHead {
 ///
 /// `at` is `bytes` readable bytes, its parts' containers and what they
 /// point to readable.
-unsafe fn walk(at: *const u8, bytes: usize) -> (usize, Vec<Arc<Shader>>, GraphicsState) {
+pub(crate) unsafe fn walk(at: *const u8, bytes: usize) -> (usize, Vec<Arc<Shader>>, GraphicsState) {
     let mut root = 0;
     let mut stages = Vec::new();
     let mut state = GraphicsState::default();

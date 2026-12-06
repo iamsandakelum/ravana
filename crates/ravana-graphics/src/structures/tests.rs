@@ -405,3 +405,77 @@ fn top_levels_bind_on_the_card() {
     assert_eq!(built_after, built_before + 1);
     assert_eq!(empty_after, empty_before + 2);
 }
+
+/// On the card, the title's vertices and indices brought to their copies
+/// first as a submission does: a bottom level's copy holds its count of
+/// geometries, its geometry's first triangle and the total, then its one
+/// triangle's corners in index order; the top level naming it has an instance array of its
+/// count of instances, then for the instance naming it that copy's place
+/// and its transform, and for one naming nothing none; a copy of the bottom
+/// level gets a copy of its triangles with the same corners elsewhere.
+#[test]
+fn triangles_are_copied_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [2_u16, 0, 1, 0];
+    let triangles = triangle(&vertices, &indices);
+    let (bottom, top, copied) = (0x7E10_0000_0000_u64, 0x7E10_0010_0000, 0x7E10_0020_0000);
+    let mut list = HostList::fresh(host).unwrap();
+    let jobs = [
+        job(
+            top,
+            0,
+            0,
+            Inputs::Top(vec![instance(bottom), instance(0x7D00_0000)]),
+        ),
+        job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles])),
+    ];
+    record_jobs(host, &mut list, &jobs, false);
+    record_copy(host, &mut list, copied, bottom);
+    let pieces = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        [bottom, top, copied].map(|address| book.get(&address).unwrap().copy.clone().unwrap())
+    };
+    for (at, bytes) in [
+        (
+            vertices.as_ptr().expose_provenance(),
+            size_of_val(&vertices),
+        ),
+        (indices.as_ptr().expose_provenance(), size_of_val(&indices)),
+    ] {
+        let (address, bytes) = (u64::try_from(at).unwrap(), u64::try_from(bytes).unwrap());
+        let copy = crate::memory::table::find(host, address, bytes).unwrap();
+        assert_eq!(copy.refresh(address, bytes), bytes);
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    list.recycle();
+    let [first, array, second] = pieces
+        .each_ref()
+        .map(|piece| super::positions::read_back(host, piece));
+    let floats =
+        |words: &[u32]| -> Vec<f32> { words.iter().map(|&word| f32::from_bits(word)).collect() };
+    assert_eq!(first[..3], [1, 0, 1]);
+    assert_eq!(
+        floats(&first[3..12]),
+        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    );
+    let identity = [
+        1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+    .map(f32::to_bits);
+    assert_eq!(array[..2], [2, pieces[0].offset()]);
+    assert_eq!(array[2..14], identity);
+    assert_eq!(array[14], super::positions::NONE);
+    assert_eq!(second[..12], first[..12]);
+    assert_ne!(pieces[2].offset(), pieces[0].offset());
+}

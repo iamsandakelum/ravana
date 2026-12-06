@@ -5,14 +5,18 @@
 //! the title writes is made from its record, built in this thread's
 //! staging slot and copied in; scratch slots are taken in runs by the
 //! lists that bind views of their own and given back once those lists
-//! have run.
+//! have run. With `RAVANA_BUFFER_VIEWS_FOR_DRAWS=1` a view of buffer
+//! memory made not for a draw, as the title writes it or a round follows
+//! it, looks nothing up: no copy of title memory is found or made, nor its
+//! window on the card, and the slot shows the null of its kind until a
+//! draw that reads it makes it, as spec 05 3.12 leaves such views.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW,
     D3D12_COMPARISON_FUNC_NEVER, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -76,6 +80,17 @@ const MOST_CONSTANT: u32 = 65_536;
 
 /// Scratch slots `RAVANA_DYNAMIC_SLOTS` asks for.
 static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
+
+/// Whether views of buffer memory are made only for the draws and passes
+/// that read them: `RAVANA_BUFFER_VIEWS_FOR_DRAWS`, only with 1.
+static BUFFER_VIEWS_FOR_DRAWS: Flag = Flag::new("RAVANA_BUFFER_VIEWS_FOR_DRAWS", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread leaves views of buffer memory to the
+    /// draws whatever the switch says.
+    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 thread_local! {
     /// This thread's staging slots: a processor-only heap of one view
@@ -258,8 +273,16 @@ pub struct PcHeap {
     gates: Box<[Mutex<()>]>,
 }
 
-/// The shards a heap's held copies and gates are kept in.
-const HELD_SHARDS: u32 = 64;
+/// The shards a heap's held copies and gates are kept in: a slot's is its
+/// number past the last whole 512, so neighbouring slots, which the list
+/// threads, the round's helpers and the title's copies make together, wait
+/// on none of one another's gates.
+const HELD_SHARDS: u32 = 512;
+
+/// The shard of slot `slot`'s gate and held copy.
+fn shard(slot: u32) -> usize {
+    usize::try_from(slot % HELD_SHARDS).unwrap_or(0)
+}
 
 /// The card memory the PC heaps alive take, their slots by their slots'
 /// bytes.
@@ -404,8 +427,7 @@ impl PcHeap {
     /// of what the slot held before, spec 05 3.12 step 7.6; nothing kept
     /// for none.
     pub fn hold(&self, slot: u32, held: Option<Held>) {
-        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
-        let Some(map) = self.held.get(shard) else {
+        let Some(map) = self.held.get(shard(slot)) else {
             return;
         };
         let before = {
@@ -422,16 +444,14 @@ impl PcHeap {
     /// its view, stride word and held copy are seen whole under it. A holder
     /// makes no slot and makes none null until it lets go.
     pub fn gate(&self, slot: u32) -> Option<MutexGuard<'_, ()>> {
-        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
         self.gates
-            .get(shard)
+            .get(shard(slot))
             .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The texture's copy slot `slot` keeps alive, when it keeps one.
     pub fn held_texture(&self, slot: u32) -> Option<Arc<copies::PcTexture>> {
-        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
-        let map = self.held.get(shard)?;
+        let map = self.held.get(shard(slot))?;
         let map = map.lock().unwrap_or_else(PoisonError::into_inner);
         match map.get(&slot)? {
             Held::Texture(copy) => Some(Arc::clone(copy)),
@@ -441,8 +461,7 @@ impl PcHeap {
 
     /// Whether slot `slot` keeps something alive.
     pub fn holds(&self, slot: u32) -> bool {
-        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
-        self.held.get(shard).is_some_and(|map| {
+        self.held.get(shard(slot)).is_some_and(|map| {
             map.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .contains_key(&slot)
@@ -1008,13 +1027,18 @@ fn make_slot_in(
         .as_ref()
         .and_then(|view| make_view(host, staging, view, for_draw));
     let made = shows.is_some();
-    if let (Some(old), Some(new)) = (before, view.as_ref())
-        && ((!made && !for_draw)
-            || held_for(shows.as_ref(), old, new, handle)
-            || token_waits(shows.as_ref(), new))
-        && super::kin::keeps(old, new)
-    {
-        return Slot::Kept;
+    if let (Some(old), Some(new)) = (before, view.as_ref()) {
+        let kept = if !made && registry_waits_for(new) {
+            registry_keeps(old, new)
+        } else {
+            ((!made && !for_draw)
+                || held_for(shows.as_ref(), old, new, handle)
+                || token_waits(shows.as_ref(), new))
+                && super::kin::keeps(old, new)
+        };
+        if kept {
+            return Slot::Kept;
+        }
     }
     if !made {
         if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
@@ -1298,6 +1322,9 @@ fn read_placed(
         crate::resource::events::placing::hold_for(list, hosted);
         return;
     }
+    if registry_waits(unordered.is_some(), resource, view) {
+        return;
+    }
     let Some(object) = placed_texture(address, resource) else {
         return;
     };
@@ -1532,14 +1559,50 @@ fn unfit(copy: u32, asked: u32, unordered: bool) -> Option<Shows> {
     None
 }
 
+/// Whether views of buffer memory are made only for the draws and passes
+/// that read them: `RAVANA_BUFFER_VIEWS_FOR_DRAWS`, or a test on this thread
+/// that turned it on.
+pub fn buffer_views_for_draws() -> bool {
+    #[cfg(test)]
+    if TESTED.get() {
+        return true;
+    }
+    BUFFER_VIEWS_FOR_DRAWS.on()
+}
+
+/// Whether `view` reads buffer memory through a copy of title memory, spec
+/// 05 3.12 step 7.3: a constant view, a shader or unordered view of a
+/// buffer object or with a buffer's description, and a placed buffer view;
+/// making one finds or makes the copy, and its window on the card.
+fn reads_buffer_memory(view: &TitleView) -> bool {
+    match view {
+        TitleView::Constant { .. } => true,
+        &TitleView::Resource {
+            resource,
+            description,
+        }
+        | &TitleView::Unordered {
+            resource,
+            description,
+            ..
+        } => is_buffer(resource, description),
+        TitleView::Placed { resource, .. } => resource[0] == 1,
+        TitleView::PcSampler(_) | TitleView::ConsoleSampler(_) => false,
+    }
+}
+
 /// Makes the PC descriptor of `view` at `at`: what it shows when it was
-/// made.
+/// made; none, nothing looked up, for a view of buffer memory not for a
+/// draw while such views are left to the draws ([`buffer_views_for_draws`]).
 fn make_view(
     host: &Host,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     view: &TitleView,
     for_draw: bool,
 ) -> Option<Shows> {
+    if !for_draw && buffer_views_for_draws() && reads_buffer_memory(view) {
+        return None;
+    }
     let device = host.device();
     match *view {
         TitleView::Constant { address, size } => make_constant_view(host, at, address, size),
@@ -1659,10 +1722,58 @@ fn placed_texture_view(
     if !unordered && let Some(shows) = registry_view(device, at, resource, view) {
         return Some(shows);
     }
+    if registry_waits(unordered, resource, view) {
+        return None;
+    }
     let object = placed_texture(placed_address(view), resource)?;
     let mut words = [0_u32; 10];
     words.copy_from_slice(&view[..10]);
     texture_view(device, at, object, Some(words), for_draw, unordered)
+}
+
+/// Whether the shader view of `resource` over `view`, `unordered` or not,
+/// is the registry's while it serves slots, its host texture not yet
+/// filled ahead of every list that can read the slot: no copy is made of
+/// title memory for it, as the registry's texture is the only one a slot
+/// of it shows, so the slot keeps what it showed where the two views are
+/// of one texture, else shows nothing, until the drain's copy is ahead of
+/// its readers; a bake's slots, made for the bake's own submission, are
+/// made from title memory as before.
+fn registry_waits(unordered: bool, resource: &[u32; 14], view: &[u32; 16]) -> bool {
+    !unordered && !copies::baking() && crate::resource::events::placing::takes(resource, view)
+}
+
+/// Whether a slot showing the title view `old` keeps showing it while the
+/// registry's texture for `new` waits, as the reference holds a slot: the
+/// same texture at other levels or at another residency, or at the same
+/// levels placed elsewhere or made again since, as
+/// [`crate::resource::events::kept`] says; a slot of another texture is
+/// made at once.
+fn registry_keeps(old: &TitleView, new: &TitleView) -> bool {
+    let (
+        TitleView::Placed {
+            unordered: false,
+            resource: was,
+            view: shown,
+        },
+        TitleView::Placed {
+            unordered: false,
+            resource: now,
+            view: asked,
+        },
+    ) = (old, new)
+    else {
+        return false;
+    };
+    let (_, was) = crate::resource::placed::key_of(0, was);
+    let (_, now) = crate::resource::placed::key_of(0, now);
+    crate::resource::events::kept::keeps(&was, shown, &now, asked)
+}
+
+/// Whether the title view `new`, of which no view could be made, waits for
+/// the registry's texture, as [`registry_waits`] says.
+fn registry_waits_for(new: &TitleView) -> bool {
+    matches!(new, TitleView::Placed { unordered, resource, view } if registry_waits(*unordered, resource, view))
 }
 
 /// A shader view at `at` on `device` of the registry's host texture for the
@@ -2224,7 +2335,7 @@ fn sampler_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, words: &
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use super::{make_heap, null_slot};
+    use super::{make_heap, null_slot, shard};
     use crate::descriptor::VIEWS;
 
     /// A slot found stale or away is made null only while its built key is
@@ -2243,5 +2354,17 @@ mod tests {
         assert_eq!(pc.built_key(1), 7);
         null_slot(host, &pc, 1, None, 7);
         assert_eq!(pc.built_key(1), 0);
+    }
+
+    /// Slots fall in 512 shards by their number past the last whole 512, so
+    /// a thread making a slot waits on none of the gates of the 511 after it,
+    /// where slots 64 apart shared one; slots 512 apart share one.
+    #[test]
+    fn neighbours_wait_on_other_gates() {
+        let shards: std::collections::HashSet<usize> = (0..512).map(shard).collect();
+        assert_eq!(shards.len(), 512);
+        assert_ne!(shard(3), shard(3 + 64));
+        assert_eq!(shard(3), shard(3 + 512));
+        assert_eq!(shard(u32::MAX), 511);
     }
 }

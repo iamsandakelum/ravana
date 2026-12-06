@@ -20,6 +20,7 @@ use ravana_programs::emit::binding::{
     DIRECTORY_SLOT, FAULTS_SLOT, OrderedTable, ROOT_SPACE, STRIDES_SLOT, TABLE_STRIDES_SLOT,
     USER_SPACE,
 };
+use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::samplers::StaticSampler;
 use ravana_programs::emit::translate::HostProgram;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -148,6 +149,9 @@ pub struct StageRoots {
     /// The host top levels the stage's ray queries trace, root SRVs at
     /// their registers, each standing for its structure view.
     pub structures: Vec<RootView>,
+    /// The host's instance arrays and pool of copies of the triangles its
+    /// committed hits' corners are read from, root UAVs at their registers.
+    pub copies: Vec<RootView>,
     /// The parameter of the ordered views' table.
     pub ordered: Option<u32>,
 }
@@ -251,18 +255,7 @@ pub fn layout(
                 });
             }
         }
-        for &register in &finished.structures {
-            stage.structures.push(RootView {
-                slot: register,
-                parameter: next(&parameters),
-                tabled: false,
-            });
-            parameters.push(Parameter::Root {
-                kind: ViewKind::Srv,
-                slot: register,
-                visibility,
-            });
-        }
+        ray_views(finished, visibility, &mut parameters, &mut stage);
         if !finished.ordered.is_empty() {
             stage.ordered = Some(next(&parameters));
             parameters.push(Parameter::Ordered {
@@ -290,6 +283,44 @@ pub fn layout(
         samplers,
         stages: roots,
         graphics,
+    }
+}
+
+/// The root views of the host top levels `finished` traces and of the
+/// host's copies of the triangles it reads, seen by `visibility`: SRVs and
+/// UAVs at their registers, put after `parameters` and kept in `stage`.
+fn ray_views(
+    finished: &Finished,
+    visibility: Visibility,
+    parameters: &mut Vec<Parameter>,
+    stage: &mut StageRoots,
+) {
+    let views = finished
+        .structures
+        .iter()
+        .map(|&register| (ViewKind::Srv, register))
+        .chain(
+            finished
+                .copies
+                .iter()
+                .map(|&register| (ViewKind::Uav, register)),
+        );
+    for (kind, register) in views {
+        let view = RootView {
+            slot: register,
+            parameter: next(parameters),
+            tabled: false,
+        };
+        if kind == ViewKind::Srv {
+            stage.structures.push(view);
+        } else {
+            stage.copies.push(view);
+        }
+        parameters.push(Parameter::Root {
+            kind,
+            slot: register,
+            visibility,
+        });
     }
 }
 
@@ -498,6 +529,7 @@ mod tests {
                 root_srvs: views[1].to_vec(),
                 root_uavs: views[2].to_vec(),
                 structures: Vec::new(),
+                copies: Vec::new(),
                 wave_size: None,
                 inexact: Vec::new(),
                 ordered: Vec::new(),
@@ -609,6 +641,44 @@ mod tests {
         assert_eq!(made.samplers[0].host.filter & 0x55, 0x55);
         let kept = layout(&[(Visibility::All, &compute)], false, true, true);
         assert_eq!(kept.samplers[0].host.filter & 0x55, 0x54);
+        assert!(made.serialize().is_ok());
+    }
+
+    /// The host top levels and the copies of the triangles a stage reads
+    /// stay root views at their registers, SRVs and UAVs, each standing in
+    /// the stage's roots, and the signature serializes.
+    #[test]
+    fn structures_and_copies_are_root_views() {
+        let mut compute = program(0, [&[], &[], &[]], 0);
+        compute.finished.structures = vec![248];
+        compute.finished.copies = vec![240, 244];
+        let made = layout(&[(Visibility::All, &compute)], false, false, false);
+        assert_eq!(
+            made.parameters,
+            [
+                Parameter::Root {
+                    kind: ViewKind::Srv,
+                    slot: 248,
+                    visibility: Visibility::All,
+                },
+                Parameter::Root {
+                    kind: ViewKind::Uav,
+                    slot: 240,
+                    visibility: Visibility::All,
+                },
+                Parameter::Root {
+                    kind: ViewKind::Uav,
+                    slot: 244,
+                    visibility: Visibility::All,
+                },
+            ]
+        );
+        let copies: Vec<(u32, u32, bool)> = made.stages[0]
+            .copies
+            .iter()
+            .map(|view| (view.slot, view.parameter, view.tabled))
+            .collect();
+        assert_eq!(copies, [(240, 1, false), (244, 2, false)]);
         assert!(made.serialize().is_ok());
     }
 

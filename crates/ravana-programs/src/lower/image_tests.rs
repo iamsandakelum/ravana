@@ -680,3 +680,70 @@ fn refuses_images_it_does_not_take() {
         assert_eq!(refusal.reason, reason);
     }
 }
+
+/// A first-lane read, in a branch the lanes below 20 of each console wave
+/// of 64 take, of a texel loaded at coordinates made of constants: every
+/// lane present holds the same texel, so each takes its own and nothing is
+/// named inexact, where it took the host wave's own first lane, named so.
+#[test]
+fn first_lane_of_a_texel_at_alike_coordinates_is_its_own() {
+    use super::halves_tests::{EXEC_LOW, LANE, RESULTS, THREADS, host, words};
+    use super::{LowerInput, lower};
+    use crate::dxil::tests::signed;
+    use crate::emit::console_signature::ConsoleSignatures;
+    use crate::encode::{sopp, vopc};
+    use crate::native::{Dispatch, StageIo};
+    use crate::prepare::prepare;
+    let inside = [
+        vec![
+            vop1("v_mov_b32", AT, int(0)),
+            vop1("v_mov_b32", AT + 1, int(0)),
+        ],
+        image("image_load", [THIRD, AT, 0], [FLAT, 0x1], (false, false)).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0x3F70),
+            vop1("v_readfirstlane_b32", 40, vgpr(THIRD)),
+            vop1("v_mov_b32", RESULTS, 40),
+        ],
+    ]
+    .concat();
+    let skip = i16::try_from(inside.len()).unwrap();
+    let body = [
+        loaded(1),
+        vec![
+            vop1("v_mov_b32", RESULTS, int(0)),
+            vopc("v_cmp_gt_u32", int(20), LANE),
+            sop1("s_and_saveexec_b64", 30, 106),
+            sopp("s_cbranch_execz", skip),
+        ],
+        inside,
+        vec![
+            sop1("s_mov_b64", EXEC_LOW, 30),
+            vop1("v_mov_b32", RESULTS + 1, int(0)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+    ]
+    .concat();
+    let mut native = table_program(&words(&body), &[(ResourceKind::Srv, 0, 0)], false);
+    native.wave64 = true;
+    native.io = StageIo::Compute(Dispatch {
+        rsrc2: 7 << 1,
+        threads: [THREADS, 1, 1],
+    });
+    let prepared = prepare(&native).unwrap();
+    let made = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: super::options::LowerModes::default(),
+    });
+    let output = made.outcome.unwrap();
+    assert_eq!(output.finished.inexact, [] as [&str; 0]);
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+}

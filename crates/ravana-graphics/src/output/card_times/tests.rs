@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use super::{stretches, top};
+use super::{Program, TESTED, TOLD, begun, stretches, top, work};
 
 /// Each stretch between two stamps counts for its program with its calls;
 /// one whose first stamp was never written or whose stamps run backwards
@@ -46,4 +46,44 @@ fn the_longest_programs_come_first() {
         vec![("b", 30, 2), ("c", 30, 5), ("a", 10, 1)]
     );
     assert_eq!(top(&totals, 10).len(), 4);
+}
+
+/// The line tells the forty programs the card spent longest on, of fifty,
+/// longest first.
+#[test]
+fn forty_programs_are_told() {
+    let totals: HashMap<String, (u64, u64)> = (0..50_u64)
+        .map(|number| (format!("program {number:02}"), (number, 1)))
+        .collect();
+    let told = top(&totals, TOLD);
+    assert_eq!(told.len(), 40);
+    assert_eq!((told[0].0, told[39].0), ("program 49", "program 10"));
+}
+
+/// On the card, with the card's clock stamped on the test's thread: a list
+/// opening stamps its start as "list start", the stretch to its first call
+/// counted under that name.
+#[test]
+fn lists_stamp_their_start() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let list = crate::list::host::HostList::fresh(host).unwrap();
+    let mut stamps = None;
+    TESTED.set(true);
+    begun(host, list.list(), &mut stamps);
+    work(host, list.list(), &mut stamps, Program::Own("a pass"));
+    TESTED.set(false);
+    let names: Vec<String> = stamps.as_ref().map_or_default(|stamps| {
+        stamps
+            .stretches
+            .iter()
+            .map(|(program, _)| program.name())
+            .collect()
+    });
+    assert_eq!(names, ["list start", "a pass"]);
+    list.recycle();
 }

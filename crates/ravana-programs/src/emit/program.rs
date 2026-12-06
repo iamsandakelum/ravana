@@ -214,6 +214,10 @@ pub struct Finished {
     /// The root SRV registers of the host top levels its ray queries
     /// trace.
     pub structures: Vec<u32>,
+    /// The root UAV registers of the host's instance arrays and pool of
+    /// copies of the triangles, which its committed hits' corners are read
+    /// from.
+    pub copies: Vec<u32>,
     /// The wave size it needs the host to run it with, if it needs one.
     pub wave_size: Option<u32>,
     /// Why some lane of it may see a value other than the console's, one
@@ -268,6 +272,9 @@ pub struct Program {
     roots: BTreeMap<(Class, u32), Value>,
     /// The host top levels' handles, by root SRV register.
     structures: BTreeMap<u32, Value>,
+    /// The handles of the host's instance arrays and pool of copies of the
+    /// triangles, by root UAV register.
+    copies: BTreeMap<u32, Value>,
     /// The dwords of the memory the thread group shares.
     shared_dwords: u32,
     /// That memory, once made.
@@ -306,6 +313,7 @@ impl Program {
             comparisons: 0,
             roots: BTreeMap::new(),
             structures: BTreeMap::new(),
+            copies: BTreeMap::new(),
             shared_dwords: 0,
             shared: None,
             ordered: Vec::new(),
@@ -423,6 +431,23 @@ impl Program {
             [properties::ACCELERATION_STRUCTURE, 0],
         );
         self.structures.insert(register, handle);
+        handle
+    }
+
+    /// The host's instance array or pool of copies of the triangles bound
+    /// at the root UAV `register` of the root views' space, a raw buffer
+    /// read only, made once.
+    pub fn copies(&mut self, register: u32) -> Value {
+        if let Some(&handle) = self.copies.get(&register) {
+            return handle;
+        }
+        let handle = self.bound(
+            Class::Uav,
+            ROOT_SPACE,
+            register,
+            [properties::RAW_BUFFER | properties::WRITABLE, 0],
+        );
+        self.copies.insert(register, handle);
         handle
     }
 
@@ -772,6 +797,7 @@ impl Program {
             root_srvs: self.slots(Class::Srv),
             root_uavs: self.slots(Class::Uav),
             structures: self.structures.keys().copied().collect(),
+            copies: self.copies.keys().copied().collect(),
             wave_size: self.wave_size,
             inexact: self.inexact.iter().copied().collect(),
             ordered: self.ordered,
@@ -944,6 +970,18 @@ impl Program {
                 srvs.push(record);
             }
         }
+        let uavs = self.uav_records();
+        if cbvs.is_empty() && samplers.is_empty() && srvs.is_empty() && uavs.is_empty() {
+            return None;
+        }
+        Some(self.module.resource_lists(&srvs, &uavs, &cbvs, &samplers))
+    }
+
+    /// The records of the unordered views: the title's root UAVs, the
+    /// host's copies of the triangles and the ordered tables, numbered in
+    /// that order.
+    fn uav_records(&mut self) -> Vec<Metadata> {
+        let int = self.types.int;
         let written = self
             .module
             .structure(Some("struct.RWByteAddressBuffer"), &[int]);
@@ -958,15 +996,22 @@ impl Program {
                 })
             })
             .collect();
+        let copies: Vec<u32> = self.copies.keys().copied().collect();
+        for register in copies {
+            let record = self.module.raw_buffer_uav(Bound {
+                id: list_index(&uavs),
+                ty: written,
+                register,
+                space: ROOT_SPACE,
+            });
+            uavs.push(record);
+        }
         let tables = self.ordered.clone();
         for table in tables {
             let record = self.ordered_record(list_index(&uavs), table);
             uavs.push(record);
         }
-        if cbvs.is_empty() && samplers.is_empty() && srvs.is_empty() && uavs.is_empty() {
-            return None;
-        }
-        Some(self.module.resource_lists(&srvs, &uavs, &cbvs, &samplers))
+        uavs
     }
 
     /// The resources bound by register as the validation data lists them:
@@ -1008,6 +1053,7 @@ impl Program {
         let uavs = self
             .slots(Class::Uav)
             .into_iter()
+            .chain(self.copies.keys().copied())
             .map(|slot| record(RAW_UAV_RECORD, ROOT_SPACE, slot, properties::RAW_BUFFER));
         let ordered = self.ordered.iter().map(|table| BoundResource {
             class: if table.kind == properties::RAW_BUFFER {
@@ -1048,7 +1094,8 @@ impl Program {
             .roots
             .keys()
             .filter(|&&(class, _)| class == Class::Uav)
-            .count();
+            .count()
+            + self.copies.len();
         let needs = [
             (
                 Need::EarlyDepth,

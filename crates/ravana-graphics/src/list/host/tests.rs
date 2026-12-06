@@ -21,10 +21,11 @@ fn copies_go_on_only_end_to_end_and_apart() {
     assert!(!goes_on((u64::MAX - 8, 0, 8), (0, 8, 8)));
 }
 
-/// On the card: a title copy going on from the one recorded just before it
-/// joins it, and one recorded after a fill stands on its own.
+/// On the card: with `RAVANA_JOIN_COPIES` off, as it is by default, a
+/// title copy going on from the one recorded just before it stands on its
+/// own, as every copy does.
 #[test]
-fn copies_that_go_on_are_joined() {
+fn copies_stand_alone_by_default() {
     let _turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -47,7 +48,11 @@ fn copies_that_go_on_are_joined() {
     assert!(list.close().is_ok());
     assert_eq!(
         copies,
-        [(0x10_0000, 0x50_0000, 48), (0x10_0030, 0x50_0030, 16)]
+        [
+            (0x10_0000, 0x50_0000, 16),
+            (0x10_0010, 0x50_0010, 32),
+            (0x10_0030, 0x50_0030, 16)
+        ]
     );
 }
 

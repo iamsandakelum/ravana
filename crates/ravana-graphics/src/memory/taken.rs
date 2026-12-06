@@ -15,8 +15,14 @@
 //! data and at each close of a write lock seen open on it, on the copy
 //! queue ahead of the next submission, the first queued before the copy
 //! can be found. The processor reading its title memory reads bytes the
-//! card never wrote back: a read lock on one, and each of Ravana's own
-//! reads of title memory there, are counted by reader, expected none. A
+//! card never wrote back: a fill or a title copy over a take goes on the
+//! card instead, reading its copy there, `crate::list::card_steps`; a
+//! refresh of another copy over a take, a window or an exact copy of a
+//! view, leaves the take's bytes alone, and a submission whose lists asked
+//! it first copies them into that copy from the take's copy on the card,
+//! `crate::list::handoff`, counted; and a read lock on one, and each of
+//! Ravana's own reads of title memory there still made, are counted by
+//! reader, expected none. A
 //! making over a take whose release was not heard gives the old one back,
 //! counted as stale. Its release gives the range back, as does a making
 //! that took it and then failed, counted as failed; lists holding its copy
@@ -35,7 +41,7 @@ use super::uploaded::Creating;
 use crate::host::Host;
 
 /// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, only
-/// with 1.
+/// with 1, until refreshes of windows over a take read its copy too.
 static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnlyIfOne);
 
 #[cfg(test)]
@@ -86,7 +92,7 @@ pub enum Reader {
 }
 
 /// How many [`Reader`] there are.
-const READERS: usize = 3;
+pub(crate) const READERS: usize = 3;
 
 /// A buffer taken as the card's.
 #[derive(Debug)]
@@ -139,9 +145,13 @@ enum Counted {
     NoMemory = 11,
     /// Takes given back by a making that failed.
     Failed = 12,
+    /// Copies of a take's bytes into another copy refreshed over it.
+    Overlays = 13,
+    /// Their bytes.
+    OverlayBytes = 14,
     /// Buffers not taken, by [`Out`], from here, then reads of taken
     /// title memory, by [`Reader`].
-    Out = 13,
+    Out = 15,
 }
 
 /// Where [`COUNTS`] counts buffers not taken.
@@ -277,6 +287,24 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
     true
 }
 
+/// Lets go of the takes sharing a byte with `[start, start + length)`, a
+/// making of another class over their memory: their copies let go, which
+/// lists keep, counted as stale.
+pub fn let_go_over(start: usize, length: usize) {
+    if length == 0 || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut map = taken_mut();
+    let over: Vec<usize> = meeting(&map, (start, start + length))
+        .map(|known| known.start)
+        .collect();
+    for gone in &over {
+        map.remove(gone);
+    }
+    drop(map);
+    tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
+}
+
 /// Takes the take at `memory` out, its copy let go, which lists keep;
 /// whether one was there.
 fn take_out(memory: usize) -> bool {
@@ -395,6 +423,39 @@ pub fn note_read(reader: Reader, at: u64, length: u64) {
     }
 }
 
+/// The takes sharing a byte with `[at, at + length)` whose copies are
+/// made: each take's start and bytes, with its copy, which holds what the
+/// card wrote there.
+pub fn copies_meeting(at: u64, length: u64) -> Vec<(u64, u64, Arc<Copy>)> {
+    if !ANY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let (Ok(at), Ok(length)) = (usize::try_from(at), usize::try_from(length)) else {
+        return Vec::new();
+    };
+    meeting(&taken(), (at, at.saturating_add(length.max(1))))
+        .filter_map(|take| {
+            let copy = take
+                .copy
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()?;
+            Some((
+                u64::try_from(take.start).ok()?,
+                u64::try_from(take.length).ok()?,
+                copy,
+            ))
+        })
+        .collect()
+}
+
+/// Counts `count` copies of takes' bytes into other copies refreshed over
+/// them, of `bytes` bytes in all.
+pub fn overlaid(count: u64, bytes: u64) {
+    tally(Counted::Overlays, count);
+    tally(Counted::OverlayBytes, bytes);
+}
+
 /// The copy of the take holding all of `[at, at + length)`, when made.
 pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
     if !ANY.load(Ordering::Acquire) {
@@ -501,6 +562,8 @@ fn speak(_frames: u64, _long: bool) {
         out_read_back = counts[OUT + 4],
         out_elsewhere = counts[OUT + 5],
         out_ring = counts[OUT + 6],
+        overlays = at(Counted::Overlays),
+        overlay_kib = at(Counted::OverlayBytes) >> 10,
         read_by_fills = counts[READ],
         read_by_title_copies = counts[READ + 1],
         read_by_refreshes = counts[READ + 2],

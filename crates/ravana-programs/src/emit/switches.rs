@@ -130,6 +130,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
+        start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
+        section_joins: read("RAVANA_SECTION_JOINS").as_deref() != Some("0"),
         ..LowerSwitches::default()
     }
 }
@@ -137,13 +139,15 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// The ladder's switches as `read` gives each one's text by name:
 /// `RAVANA_WAVE_LOCAL`, `RAVANA_WAVE_WIDE` and `RAVANA_LOOPS_WAVE` as
 /// their settings read; the form without skips with scalars followed
-/// tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`.
+/// tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, and the exact forms in
+/// place of an inexact first emission unless `RAVANA_EXACT_FIRST` is `0`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
         wide: WaveWide::parse(read("RAVANA_WAVE_WIDE").as_deref()),
         deep_skips: read("RAVANA_WAVE_DEEP_SKIPS").as_deref() != Some("0"),
         loops: LoopsWave::parse(read("RAVANA_LOOPS_WAVE").as_deref()),
+        exact_first: read("RAVANA_EXACT_FIRST").as_deref() != Some("0"),
     }
 }
 
@@ -230,9 +234,15 @@ pub enum WaveWide {
     /// otherwise.
     Every,
     /// The scene kernels, the compiler's wave loops of programs it made
-    /// natively, and programs reading a lane mask as data: the others in
-    /// local waves.
+    /// natively, programs reading a lane mask as data, and programs left
+    /// only with forms that may give a lane otherwise than the console,
+    /// where widening them is exact: the others in local waves.
     Scenes,
+    /// As [`WaveWide::Scenes`], but programs left only with forms that may
+    /// give a lane otherwise than the console are not widened, however
+    /// exact: the scene kernels, the whole-wave table and the programs
+    /// reading a lane mask as data alone.
+    Kernels,
     /// None.
     Never,
     /// Only programs reading a lane mask as data.
@@ -240,13 +250,15 @@ pub enum WaveWide {
 }
 
 impl WaveWide {
-    /// The setting `text` makes: unset or `scenes` the scene kernels, `1`
-    /// every program, `0` none, and anything else only programs reading a
-    /// lane mask as data.
+    /// The setting `text` makes: unset or `scenes` the scene kernels and
+    /// the exact widenings, `kernels` the scene kernels alone, `1` every
+    /// program, `0` none, and anything else only programs reading a lane
+    /// mask as data.
     pub fn parse(text: Option<&str>) -> Self {
         match text {
             Some("1") => Self::Every,
             None | Some("scenes") => Self::Scenes,
+            Some("kernels") => Self::Kernels,
             Some("0") => Self::Never,
             Some(_) => Self::MaskOnly,
         }
@@ -287,6 +299,11 @@ pub struct LadderSwitches {
     pub deep_skips: bool,
     /// Which programs take the loop-wide retry.
     pub loops: LoopsWave,
+    /// Whether a compute program in console waves of 64 on a host of 32
+    /// whose first emission lowers only inexactly takes the first exact of
+    /// its forms without early-outs, without skips and in local waves where
+    /// the allocation idiom holds.
+    pub exact_first: bool,
 }
 
 impl Default for LadderSwitches {
@@ -296,6 +313,7 @@ impl Default for LadderSwitches {
             wide: WaveWide::Scenes,
             deep_skips: true,
             loops: LoopsWave::Halves,
+            exact_first: true,
         }
     }
 }
@@ -449,6 +467,7 @@ mod tests {
             wide: WaveWide::Never,
             deep_skips: false,
             loops: LoopsWave::Compute,
+            exact_first: false,
         };
         assert_eq!(set, expected);
         let other = ladder_switches(|_| Some(String::from("1")));
@@ -501,6 +520,7 @@ mod tests {
         assert_eq!(WaveWide::parse(None), WaveWide::Scenes);
         assert_eq!(WaveWide::parse(Some("1")), WaveWide::Every);
         assert_eq!(WaveWide::parse(Some("scenes")), WaveWide::Scenes);
+        assert_eq!(WaveWide::parse(Some("kernels")), WaveWide::Kernels);
         assert_eq!(WaveWide::parse(Some("0")), WaveWide::Never);
         assert_eq!(WaveWide::parse(Some("yes")), WaveWide::MaskOnly);
         assert_eq!(LoopsWave::parse(None), LoopsWave::Halves);

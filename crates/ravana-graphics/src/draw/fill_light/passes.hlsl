@@ -1,5 +1,5 @@
 // The fill light's passes. Each is compiled alone, with the define that
-// names it, and all of them share one root signature: twelve constants,
+// names it, and all of them share one root signature: thirteen constants,
 // the tiles and the grid as root views, the image the followed program
 // wrote and the picture's depth as tables of one view.
 //
@@ -26,7 +26,7 @@
 #define FAR_AWAY 1000.0
 #define CREASE_POINTS 12
 
-#define SIGNATURE "RootConstants(num32BitConstants = 12, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
+#define SIGNATURE "RootConstants(num32BitConstants = 13, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
 cbuffer Fill : register(b0)
 {
@@ -41,6 +41,7 @@ cbuffer Fill : register(b0)
     float ceiling;
     float haze_ceiling;
     float own_only;
+    float floor_level;
 };
 
 Texture2D<float> depth : register(t0);
@@ -375,6 +376,9 @@ void mark_own(int2 texel, float3 left, float3 now)
 // shaded in creases; else `share` of the light around along the normal,
 // shaded, which what the program left may pass only up to `ceiling` times,
 // so the sky's light stays outdoors and blocks of stale memory do not.
+// Either way `floor_level` of the same warm white, shaded in the same
+// creases, is added under it, so no place is left black; with no share
+// the floor alone lifts what the program left, and nothing is held.
 [RootSignature(SIGNATURE)]
 [numthreads(8, 8, 1)]
 void lift_diffuse(uint3 texel : SV_DispatchThreadID)
@@ -388,22 +392,27 @@ void lift_diffuse(uint3 texel : SV_DispatchThreadID)
     float3 normal = facing_normal(at, centre);
     float noise = frac(52.9829189 * frac(dot(float2(at), float2(0.06711056, 0.00583715))));
     float open = openness(at, centre, normal, noise);
+    float3 below = float3(1.0, 0.98, 0.94) * floor_level * open;
     if (even_level > 0.0)
     {
-        diffuse[at] = encode_shared(float3(1.0, 0.98, 0.94) * even_level * open);
+        diffuse[at] = encode_shared(float3(1.0, 0.98, 0.94) * even_level * open + below);
         return;
     }
-    float2 picture = float2(depth_size);
-    Around sum = around((float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5 + (noise - 0.5) * 0.5, centre.z);
-    float3 found = towards(sum, normal, 1.2, 0.2, 2.5) * share * open;
-    if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0))
-    {
-        found = 0.0;
-    }
     float3 left = trusted(decode_shared(diffuse[at]));
-    float top = max(dot(found, LUMINANCE) * ceiling, 1e-6);
-    left *= min(1.0, top / max(dot(left, LUMINANCE), 1e-6));
-    float3 now = max(left, found);
+    float3 found = 0.0;
+    if (share > 0.0)
+    {
+        float2 picture = float2(depth_size);
+        Around sum = around((float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5 + (noise - 0.5) * 0.5, centre.z);
+        found = towards(sum, normal, 1.2, 0.2, 2.5) * share * open;
+        if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0))
+        {
+            found = 0.0;
+        }
+        float top = max(dot(found, LUMINANCE) * ceiling, 1e-6);
+        left *= min(1.0, top / max(dot(left, LUMINANCE), 1e-6));
+    }
+    float3 now = max(left, found + below);
     diffuse[at] = encode_shared(now);
     if (own_only > 0.0)
     {

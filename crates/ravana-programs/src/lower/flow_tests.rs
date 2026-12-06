@@ -196,6 +196,7 @@ fn widens_the_skip_before_a_join_of_some_lane() {
                 signatures: &ConsoleSignatures::default(),
                 options: &options,
                 digest: [0; 16],
+                key: 0,
                 accc_only: false,
                 modes: LowerModes::default(),
             }

@@ -80,7 +80,9 @@ pub struct Record {
     /// Woken when the result is published.
     ready: Condvar,
     /// When a draw or dispatch first asked for it.
-    asked: OnceLock<Instant>,
+    asked: OnceLock<(Instant, u64)>,
+    /// Whether a draw found it without a result long after its first ask.
+    late: AtomicBool,
 }
 
 /// The key of `stages` with `state`: each stage's name and short hash in
@@ -125,18 +127,41 @@ impl Record {
             done: Mutex::new(()),
             ready: Condvar::new(),
             asked: OnceLock::new(),
+            late: AtomicBool::new(false),
         }
     }
 
     /// When a draw or dispatch first asked for it, now at the first ask.
     pub fn first_asked(&self) -> Instant {
-        *self.asked.get_or_init(Instant::now)
+        self.first_ask().0
+    }
+
+    /// The frame a draw or dispatch first asked for it in, the frame begun
+    /// now at the first ask.
+    pub fn first_frame(&self) -> u64 {
+        self.first_ask().1
+    }
+
+    /// When and in which frame a draw or dispatch first asked for it, now
+    /// at the first ask.
+    fn first_ask(&self) -> (Instant, u64) {
+        *self
+            .asked
+            .get_or_init(|| (Instant::now(), crate::frames_begun()))
     }
 
     /// Notes that a draw or dispatch asks for it: whether this is the
     /// first ask.
     pub fn note_asked(&self) -> bool {
-        self.asked.set(Instant::now()).is_ok()
+        self.asked
+            .set((Instant::now(), crate::frames_begun()))
+            .is_ok()
+    }
+
+    /// Notes that a draw found it without a result long after its first
+    /// ask: whether this is the first time.
+    pub fn note_late(&self) -> bool {
+        !self.late.swap(true, Ordering::AcqRel)
     }
 
     /// Its key.

@@ -50,7 +50,7 @@ use crate::trace::View;
 const MAGIC: [u8; 4] = *b"RVPG";
 
 /// The layout version of the files.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// The folder of the kept translations, under the cache.
 pub const FOLDER: &str = "shaders";
@@ -404,6 +404,7 @@ pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
                     out.list(why.as_bytes());
                 }
             }
+            out.words(&finished.copies);
         }
     }
     out.0
@@ -562,6 +563,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         })
         .collect::<Option<Vec<_>>>()?;
     let (structures, traced, lift) = traced_structures(reader)?;
+    let copies = reader.words()?;
     let static_samplers = (0_u32..)
         .zip(&sampler_words)
         .map(|(slot, &words)| {
@@ -582,6 +584,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
             root_srvs,
             root_uavs,
             structures,
+            copies,
             wave_size,
             inexact,
             ordered,
@@ -622,6 +625,7 @@ mod tests {
                 root_srvs: vec![3],
                 root_uavs: vec![4, 253],
                 structures: vec![248, 249],
+                copies: vec![240, 244],
                 wave_size: Some(32),
                 inexact: INEXACT.to_vec(),
                 ordered: vec![OrderedTable {

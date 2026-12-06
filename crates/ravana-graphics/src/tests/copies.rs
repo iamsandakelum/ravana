@@ -1690,3 +1690,338 @@ fn rereads_are_taken_only_while_memory_holds_them() {
     drop(copy);
     assert_eq!(super::copy_slots::release(texture), 0);
 }
+
+/// On the card, with small textures placed on 4 KiB: a copy of 16 KiB cut
+/// from a block is placed on 4 KiB where the card allows it, in a block of
+/// such textures alone, and with the switch off on the default placement
+/// in a block of the others.
+#[test]
+fn small_textures_take_four_kib() {
+    use crate::resource::pool::{SMALL_TESTED, small_figures, small_placed, texture};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let shape = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        ..D3D12_RESOURCE_DESC::default()
+    };
+    let small = D3D12_RESOURCE_DESC {
+        Alignment: 4 << 10,
+        ..shape
+    };
+    let allowed =
+        unsafe { host.device().GetResourceAllocationInfo(0, &[small]) }.Alignment == 4 << 10;
+    let held = small_figures().2;
+    let plain = texture(host, &shape, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+    assert_ne!(unsafe { plain.GetDesc() }.Alignment, 4 << 10);
+    assert_eq!(small_figures().2, held);
+    SMALL_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let before = small_placed();
+    let placed = texture(host, &shape, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+    SMALL_TESTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    if allowed {
+        assert_eq!(unsafe { placed.GetDesc() }.Alignment, 4 << 10);
+        assert!(small_placed() > before);
+        assert!(small_figures().2 > held);
+    }
+    drop((plain, placed));
+}
+
+/// The object's `Map(0, null, out)` and `Unmap` through its table.
+fn map_and_unmap_lock(object: *mut c_void) {
+    let map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32 =
+        unsafe { method(object, 8 * 8) };
+    let unmap: unsafe extern "system" fn(*mut c_void) = unsafe { method(object, 9 * 8) };
+    let mut out = std::ptr::null_mut();
+    assert_eq!(unsafe { map(object, 0, std::ptr::null(), &raw mut out) }, 0);
+    assert!(!out.is_null());
+    unsafe { unmap(object) };
+}
+
+/// On the card, while the registry serves slots: a lock that only reads
+/// leaves a filled copy as it is; the last Unmap after a lock that writes
+/// takes it as never uploaded, so its next upload reads the memory whole;
+/// without serving, Map and Unmap do nothing.
+#[test]
+fn write_locks_fill_copies_again() {
+    use super::copy_slots::{pattern, release, title_texture};
+    use crate::resource::copies::{Ask, copy_of};
+    use crate::resource::events::placing::TESTED;
+    use crate::resource::locks::{filled, unlocking};
+    use std::sync::atomic::Ordering;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = title_texture(&pattern(61));
+    let resource = texture.expose_provenance();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(copy.filled());
+    unlocking(Some(2));
+    map_and_unmap_lock(texture);
+    assert!(copy.filled());
+    TESTED.store(2, Ordering::Relaxed);
+    let before = filled();
+    unlocking(Some(1));
+    map_and_unmap_lock(texture);
+    assert!(copy.filled());
+    unlocking(Some(2));
+    map_and_unmap_lock(texture);
+    unlocking(None);
+    assert!(!copy.filled());
+    assert_eq!(filled(), before + 1);
+    TESTED.store(0, Ordering::Relaxed);
+    drop(copy);
+    assert_eq!(release(texture), 0);
+    drop(memory);
+}
+
+/// On the card, while the registry serves slots: the video player's
+/// write-back of a plane takes the copy of the texture object the title
+/// fills at the plane's address as never uploaded, so its next upload reads
+/// the memory whole; without serving it does nothing.
+#[test]
+fn video_write_backs_fill_planes_again() {
+    use super::copy_slots::{pattern, release, title_texture};
+    use crate::resource::events::placing::TESTED;
+    use crate::resource::locks::{video, video_written};
+    use crate::resource::objects::Resource;
+    use std::sync::atomic::Ordering;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = title_texture(&pattern(71));
+    let resource = texture.expose_provenance();
+    let address = unsafe { crate::object::Object::<Resource>::state(texture) }.address();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(copy.filled());
+    video_written(address);
+    assert!(copy.filled());
+    TESTED.store(2, Ordering::Relaxed);
+    let before = video();
+    video_written(address);
+    assert!(!copy.filled());
+    assert_eq!(video(), before + 1);
+    TESTED.store(0, Ordering::Relaxed);
+    drop(copy);
+    assert_eq!(release(texture), 0);
+    drop(memory);
+}
+
+/// The object of a texture of `description` the title makes at `address`
+/// through its device.
+fn made_by_title(address: u64, description: &ResourceDescription) -> *mut c_void {
+    let device = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            device,
+            address,
+            &raw const *description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// The 14 words of `description` as the title writes them in a placed
+/// view.
+fn words_of(description: &ResourceDescription) -> [u32; 14] {
+    let low = |word: u64| u32::try_from(word & 0xFFFF_FFFF).unwrap();
+    let high = |word: u64| u32::try_from(word >> 32).unwrap();
+    let mut words = [0_u32; 14];
+    words[..13].copy_from_slice(&[
+        description.dimension,
+        0,
+        low(description.alignment),
+        high(description.alignment),
+        low(description.width),
+        high(description.width),
+        description.height,
+        u32::from(description.depth_or_array) | u32::from(description.mips) << 16,
+        description.format,
+        description.samples,
+        description.quality,
+        description.layout,
+        description.flags,
+    ]);
+    words
+}
+
+/// A placed shader view of every level of the texture of `description` at
+/// `address`.
+fn placed_view(
+    address: u64,
+    description: &ResourceDescription,
+) -> crate::descriptor::view::TitleView {
+    let mut view = [0_u32; 16];
+    view[..6].copy_from_slice(&[description.format, 4, 0x1688, 0, 0, u32::MAX]);
+    view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(address >> 32).unwrap();
+    crate::descriptor::view::TitleView::Placed {
+        unordered: false,
+        resource: words_of(description),
+        view,
+    }
+}
+
+/// The registry leaves a placed view of memory where a texture object the
+/// title made through its device lies, or a texture the card writes, and
+/// takes no event of it, until the object is let go; a texture object made
+/// with no device, as those standing for placed views are, leaves the view
+/// to the registry.
+#[test]
+fn registry_leaves_views_of_objects() {
+    use super::copy_slots::{pattern, release, title_image, title_texture_at};
+    use crate::resource::events::placing::{TESTED, event};
+    use crate::resource::locks::{ObjectAt, object_at};
+    use std::sync::atomic::Ordering;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (description, image) = title_image(&pattern(91));
+    let room = image.len().next_multiple_of(64 << 10);
+    let memory = vec![0_u8; 2 * room + (64 << 10)];
+    let base = memory
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let (made_at, written_at) = (base as u64, (base + room) as u64);
+    let standing = title_texture_at(base, &description);
+    assert!(object_at(made_at).is_none());
+    let own = made_by_title(made_at, &description);
+    assert_eq!(object_at(made_at), Some(ObjectAt::Made));
+    let target = ResourceDescription {
+        flags: RENDER_TARGET,
+        ..description
+    };
+    let written = title_texture_at(base + room, &target);
+    assert_eq!(object_at(written_at), Some(ObjectAt::Written));
+    TESTED.store(1, Ordering::Relaxed);
+    assert!(!event(&placed_view(made_at, &description)));
+    assert!(!event(&placed_view(written_at, &target)));
+    TESTED.store(0, Ordering::Relaxed);
+    assert_eq!(release(own), 0);
+    assert_eq!(release(written), 0);
+    assert!(object_at(made_at).is_none());
+    assert!(object_at(written_at).is_none());
+    assert_eq!(release(standing), 0);
+    drop(memory);
+}
+
+/// On the card, while the registry serves slots: the last Unmap after a
+/// lock that writes of a texture object the title made at an address
+/// through its device takes as never uploaded the copy of every texture
+/// the title fills there, the texture standing for placed views of that
+/// memory with its own.
+#[test]
+fn object_unmaps_fill_placed_textures_again() {
+    use super::copy_slots::{pattern, release, title_image};
+    use crate::resource::events::placing::TESTED;
+    use crate::resource::locks::{filled, unlocking};
+    use crate::resource::placed::{placed_texture, take};
+    use std::sync::atomic::Ordering;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (description, image) = title_image(&pattern(93));
+    let mut memory = vec![0_u8; image.len() + (64 << 10)];
+    let base = memory
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let skip = base - memory.as_ptr().expose_provenance();
+    memory[skip..skip + image.len()].copy_from_slice(&image);
+    let address = base as u64;
+    let own = made_by_title(address, &description);
+    let words = words_of(&description);
+    let standing = placed_texture(address, &words).unwrap();
+    let objects = [own.expose_provenance(), standing];
+    let mut list = HostList::fresh(host).unwrap();
+    for object in objects {
+        assert!(unsafe { ask_upload(&mut list, object) });
+    }
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let copies: Vec<Arc<PcTexture>> = objects
+        .iter()
+        .map(|&object| unsafe { copy_of(object, Ask::Peek) }.unwrap().0)
+        .collect();
+    assert!(copies.iter().all(|copy| copy.filled()));
+    TESTED.store(2, Ordering::Relaxed);
+    let before = filled();
+    unlocking(Some(2));
+    map_and_unmap_lock(own);
+    unlocking(None);
+    TESTED.store(0, Ordering::Relaxed);
+    assert!(copies.iter().all(|copy| !copy.filled()));
+    assert!(filled() >= before + 2);
+    drop(copies);
+    assert_eq!(take(address, &words), Some(standing));
+    assert_eq!(release(std::ptr::with_exposed_provenance_mut(standing)), 0);
+    assert_eq!(release(own), 0);
+    drop(memory);
+}
