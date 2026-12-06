@@ -1,0 +1,333 @@
+//! What holds the frame rate down, for the full panel: the work that takes
+//! the frame's time, and in it the one thing that takes the most. At 30
+//! frames a second or more nothing does. Below that the PC's memory does
+//! when it is short, the card's memory when its use is over its budget, and
+//! otherwise the longest of the card's busy time, the submitting thread's
+//! preparing and the list threads' applying, a frame each; the card's taken
+//! where the submitting thread spent most of its preparing waiting for it.
+
+use ravana_sys::memory::MemoryStatus;
+
+use super::extended::{PART_NAMES, Second};
+use super::figures::{Lists, Pool};
+use crate::video::VideoMemory;
+
+/// The frame rate at and above which nothing holds it down.
+const HELD_RATE: f64 = 29.5;
+
+/// The PC's free memory under this share of it is short.
+const PC_SHORT: f64 = 0.05;
+
+/// Commit left under this many bytes is short.
+const COMMIT_SHORT: u64 = 1 << 30;
+
+/// The parts of preparing that are waits for the card, by their place in
+/// the meter's order: flight waits.
+const WAITS: [&str; 1] = ["FLIGHTS"];
+
+/// What holds the frame rate down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Limit {
+    /// Nothing: 30 frames a second or more.
+    Held,
+    /// The PC's memory, short.
+    PcMemory,
+    /// The card's memory, its use over its budget.
+    CardMemory,
+    /// The card's work.
+    Card,
+    /// The submitting thread's preparing.
+    Submitting,
+    /// The list threads' applying of the game's calls.
+    Lists,
+}
+
+impl Limit {
+    /// Its name on the panel.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Held => "NONE",
+            Self::PcMemory => "PC MEMORY",
+            Self::CardMemory => "CARD MEMORY",
+            Self::Card => "GPU",
+            Self::Submitting => "SUBMITTING THREAD",
+            Self::Lists => "LIST THREADS",
+        }
+    }
+}
+
+/// What the limit is judged from.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Inputs<'a> {
+    /// Frames a second and the mean frame time in milliseconds.
+    pub rate: Option<(f64, f64)>,
+    /// How busy the card's 3D engine was, in percent.
+    pub busy: Option<f64>,
+    /// The meter's last whole second.
+    pub second: Option<&'a Second>,
+    /// The list threads' last second.
+    pub lists: Option<Lists>,
+    /// The card's memory as Windows budgets it.
+    pub video: Option<VideoMemory>,
+    /// The PC's memory.
+    pub pc: Option<MemoryStatus>,
+    /// The bytes each of the card's pools holds.
+    pub pools: &'a [(Pool, u64)],
+    /// The process's private bytes.
+    pub ram: u64,
+    /// The size the scene is drawn at, when an upscaler says.
+    pub drawn: Option<[u32; 2]>,
+}
+
+/// What to cut first: a name and a figure with its unit.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Cut {
+    /// What it is.
+    pub name: String,
+    /// Its figure.
+    pub figure: String,
+    /// The figure's unit, empty for none.
+    pub unit: &'static str,
+}
+
+/// `bytes` in gibibytes to a tenth.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "memory sizes are far below 2^52 bytes"
+)]
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / f64::from(1_u32 << 30))
+}
+
+/// A pool's name on the panel.
+const fn pool_name(pool: Pool) -> &'static str {
+    match pool {
+        Pool::BlocksFree => "ROOM IN BLOCKS",
+        Pool::Textures => "TEXTURES",
+        Pool::TitleCopies => "TITLE COPIES",
+        Pool::FedHeap => "FED HEAP",
+        Pool::RayTracing => "RAY TRACING",
+        Pool::FrameGeneration => "FRAME GENERATION",
+        Pool::DescriptorHeaps => "DESCRIPTOR HEAPS",
+        Pool::Unnamed => "UNNAMED",
+    }
+}
+
+/// Whether `pc` is short of memory.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "memory sizes are far below 2^52 bytes"
+)]
+fn short(pc: &MemoryStatus) -> bool {
+    let free = if pc.total_physical == 0 {
+        1.0
+    } else {
+        pc.available_physical as f64 / pc.total_physical as f64
+    };
+    free < PC_SHORT || pc.commit_available < COMMIT_SHORT
+}
+
+/// The longest part of `second`'s preparing, with its name in short and in
+/// full and its milliseconds.
+fn longest_part(second: &Second) -> Option<(&'static str, &'static str, f64)> {
+    PART_NAMES
+        .iter()
+        .zip(second.parts)
+        .filter(|&(_, ms)| ms > 0.0)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(&(short, title, _), ms)| (short, title, ms))
+}
+
+/// A cut of `ms` milliseconds named `name`.
+fn milliseconds(name: &str, ms: f64) -> Cut {
+    Cut {
+        name: name.to_owned(),
+        figure: format!("{ms:.1}"),
+        unit: " MS",
+    }
+}
+
+/// What holds the frame rate down by `inputs`, and what to cut first in
+/// it; none before a frame.
+pub(super) fn judge(inputs: &Inputs<'_>) -> Option<(Limit, Option<Cut>)> {
+    let (rate, frame) = inputs.rate?;
+    if rate >= HELD_RATE {
+        return Some((Limit::Held, None));
+    }
+    if inputs.pc.as_ref().is_some_and(short) {
+        let cut = Cut {
+            name: String::from("GAME RAM"),
+            figure: gigabytes(inputs.ram),
+            unit: " GB",
+        };
+        return Some((Limit::PcMemory, Some(cut)));
+    }
+    if inputs.video.is_some_and(|video| video.used > video.budget) {
+        let cut = inputs
+            .pools
+            .iter()
+            .filter(|&&(pool, _)| pool != Pool::Unnamed)
+            .max_by_key(|&&(_, bytes)| bytes)
+            .map(|&(pool, bytes)| Cut {
+                name: pool_name(pool).to_owned(),
+                figure: gigabytes(bytes),
+                unit: " GB",
+            });
+        return Some((Limit::CardMemory, cut));
+    }
+    let card = inputs.busy.map_or(0.0, |busy| busy / 100.0 * frame);
+    let longest = inputs.second.and_then(longest_part);
+    let preparing = inputs.second.map_or(0.0, |second| second.preparing);
+    let waiting = longest.is_some_and(|(short, _, _)| WAITS.contains(&short));
+    let applying = inputs.lists.map_or(0.0, |lists| lists.applying);
+    let card_cut = || {
+        let drawn = inputs
+            .drawn
+            .map(|[width, height]| format!("{width}X{height}"));
+        Cut {
+            name: String::from("RESOLUTION DRAWN"),
+            figure: drawn.unwrap_or_else(|| format!("{card:.1}")),
+            unit: if inputs.drawn.is_some() { "" } else { " MS" },
+        }
+    };
+    if waiting || (card >= preparing && card >= applying) {
+        return Some((Limit::Card, Some(card_cut())));
+    }
+    if applying > preparing {
+        let cut = inputs
+            .lists
+            .and_then(|lists| lists.per_call())
+            .map(|ms| Cut {
+                name: String::from("A CALL"),
+                figure: format!("{ms:.2}"),
+                unit: " MS",
+            });
+        return Some((Limit::Lists, cut));
+    }
+    let cut = longest.map(|(_, title, ms)| milliseconds(title, ms));
+    Some((Limit::Submitting, cut))
+}
+
+#[cfg(test)]
+mod tests {
+    use ravana_sys::memory::MemoryStatus;
+
+    use super::{Inputs, Limit, judge};
+    use crate::output::overlay::extended::{PART_NAMES, Second};
+    use crate::output::overlay::figures::{Lists, Pool};
+    use crate::video::VideoMemory;
+
+    /// A second of a 50 ms frame whose preparing takes 30 ms, `part` the
+    /// longest of its parts at 20 ms.
+    fn second(part: &str) -> Second {
+        let mut parts = [0.0; PART_NAMES.len()];
+        for (slot, &(short, _, _)) in parts.iter_mut().zip(&PART_NAMES) {
+            *slot = if short == part { 20.0 } else { 1.0 };
+        }
+        Second {
+            frame: 50.0,
+            preparing: 30.0,
+            parts,
+            ..Second::default()
+        }
+    }
+
+    /// The PC's memory with `free` of 32 GiB free and plenty to commit.
+    fn pc(free: u64) -> MemoryStatus {
+        MemoryStatus {
+            total_physical: 32 << 30,
+            available_physical: free,
+            commit_limit: 64 << 30,
+            commit_available: 16 << 30,
+        }
+    }
+
+    /// At 30 frames a second nothing holds it down; below, the PC's memory
+    /// when short, the card's memory over its budget with its largest pool,
+    /// the card when busiest or waited for, the list threads when they take
+    /// longest, with a call's cost, and else the submitting thread with its
+    /// longest part.
+    #[test]
+    fn names_the_limit() {
+        let sends = second("SENDS");
+        let pools = [(Pool::Textures, 2 << 30), (Pool::TitleCopies, 1 << 30)];
+        let base = Inputs {
+            rate: Some((20.0, 50.0)),
+            busy: Some(40.0),
+            second: Some(&sends),
+            lists: Some(Lists {
+                applied: 70.0,
+                applying: 10.0,
+            }),
+            video: Some(VideoMemory {
+                budget: 7 << 30,
+                used: 6 << 30,
+                shared_budget: 0,
+                shared_used: 0,
+            }),
+            pc: Some(pc(10 << 30)),
+            pools: &pools,
+            ram: 12 << 30,
+            drawn: Some([1706, 960]),
+        };
+        let held = Inputs {
+            rate: Some((30.0, 33.3)),
+            ..base
+        };
+        assert_eq!(judge(&held), Some((Limit::Held, None)));
+        assert_eq!(judge(&Inputs { rate: None, ..base }), None);
+        let (limit, cut) = judge(&base).unwrap();
+        assert_eq!(limit, Limit::Submitting);
+        assert_eq!(cut.unwrap().name, "SENDS");
+        let short = Inputs {
+            pc: Some(pc(1 << 30)),
+            ..base
+        };
+        let (limit, cut) = judge(&short).unwrap();
+        assert_eq!(
+            (limit, cut.unwrap().figure),
+            (Limit::PcMemory, String::from("12.0"))
+        );
+        let over = Inputs {
+            video: Some(VideoMemory {
+                budget: 7 << 30,
+                used: 8 << 30,
+                shared_budget: 0,
+                shared_used: 0,
+            }),
+            ..base
+        };
+        let (limit, cut) = judge(&over).unwrap();
+        assert_eq!(
+            (limit, cut.unwrap().name),
+            (Limit::CardMemory, String::from("TEXTURES"))
+        );
+        let busy = Inputs {
+            busy: Some(90.0),
+            ..base
+        };
+        let (limit, cut) = judge(&busy).unwrap();
+        assert_eq!(
+            (limit, cut.unwrap().figure),
+            (Limit::Card, String::from("1706X960"))
+        );
+        let waits = second("FLIGHTS");
+        let waited = Inputs {
+            second: Some(&waits),
+            ..base
+        };
+        assert_eq!(judge(&waited).unwrap().0, Limit::Card);
+        let lists = Inputs {
+            lists: Some(Lists {
+                applied: 70.0,
+                applying: 35.0,
+            }),
+            ..base
+        };
+        let (limit, cut) = judge(&lists).unwrap();
+        assert_eq!(
+            (limit, cut.unwrap().figure),
+            (Limit::Lists, String::from("0.50"))
+        );
+    }
+}

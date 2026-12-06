@@ -167,13 +167,21 @@ pub(super) enum Line {
 }
 
 /// A panel: its lines top down, at least `columns` letters wide, every
-/// line's letters as large as the rows'.
+/// line's letters as large as the rows'; in groups each ranked by how
+/// readily it goes when the panel must be shorter, and in one column or
+/// two.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Panel {
     /// Its least width, in letters.
     pub columns: u16,
     /// Its lines, top down.
     pub lines: Vec<Line>,
+    /// Where each group of lines starts and its rank: a group of a higher
+    /// rank goes before one of a lower when the panel must be shorter, and
+    /// one of rank 0, as the lines before the first group, never does.
+    pub ranks: Vec<(usize, u8)>,
+    /// The line its second column starts at; 0 for one column.
+    pub fold: usize,
 }
 
 impl Panel {
@@ -182,7 +190,70 @@ impl Panel {
         Self {
             columns,
             lines: Vec::new(),
+            ranks: Vec::new(),
+            fold: 0,
         }
+    }
+
+    /// Starts a group of lines of rank `rank`, from the next line on.
+    pub(super) fn rank(&mut self, rank: u8) {
+        self.ranks.push((self.lines.len(), rank));
+    }
+
+    /// The rank of the line at `index`.
+    pub(super) fn rank_of(&self, index: usize) -> u8 {
+        self.ranks
+            .iter()
+            .rev()
+            .find(|&&(from, _)| from <= index)
+            .map_or(0, |&(_, rank)| rank)
+    }
+
+    /// The highest rank of its lines; 0 when none can go.
+    pub(super) fn least_useful(&self) -> u8 {
+        (0..self.lines.len())
+            .map(|index| self.rank_of(index))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// It without its lines of rank `rank` and above, in one column; as it
+    /// is for rank 0.
+    pub(super) fn without(&self, rank: u8) -> Self {
+        if rank == 0 {
+            return self.clone();
+        }
+        let mut kept = Self::new(self.columns);
+        let mut last = None;
+        for (index, line) in self.lines.iter().enumerate() {
+            let own = self.rank_of(index);
+            if own >= rank {
+                continue;
+            }
+            if last != Some(own) {
+                kept.ranks.push((kept.lines.len(), own));
+                last = Some(own);
+            }
+            kept.lines.push(line.clone());
+        }
+        kept
+    }
+
+    /// Where its groups and sections start: each group's first line and
+    /// each title's, the first line left out.
+    pub(super) fn starts(&self) -> Vec<usize> {
+        let mut starts: Vec<usize> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches!(line, Line::Heading(_)))
+            .map(|(index, _)| index)
+            .chain(self.ranks.iter().map(|&(from, _)| from))
+            .filter(|&index| index > 0 && index < self.lines.len())
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        starts
     }
 
     /// Adds a row of `label` in the labels' colour at the left and `value`

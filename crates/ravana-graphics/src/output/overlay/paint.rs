@@ -174,18 +174,57 @@ impl Look {
 
     /// The width and height of `panel`, in pixels.
     pub(super) fn size(&self, panel: &Panel) -> (u32, u32) {
+        let inner = self.inner(panel);
+        let (first, second) = self.columns_of(panel);
+        let below = self.margin.saturating_sub(self.gap);
+        let across = if panel.fold == 0 {
+            inner
+        } else {
+            2 * inner + self.margin
+        };
+        (
+            2 * self.margin + across,
+            self.edge + self.margin + first.max(second) + below,
+        )
+    }
+
+    /// The width of `panel`'s column of lines: its least width or the
+    /// widest line's need.
+    fn inner(&self, panel: &Panel) -> u32 {
         let least = u32::from(panel.columns) * self.cell.0;
-        let inner = panel
+        panel
             .lines
             .iter()
             .map(|line| self.needs(line))
-            .fold(least, u32::max);
-        let lines: u32 = panel.lines.iter().map(|line| self.height(line)).sum();
-        let below = self.margin.saturating_sub(self.gap);
-        (
-            2 * self.margin + inner,
-            self.edge + self.margin + lines + below,
-        )
+            .fold(least, u32::max)
+    }
+
+    /// The heights of `panel`'s first column of lines and its second, the
+    /// second 0 in one column.
+    fn columns_of(&self, panel: &Panel) -> (u32, u32) {
+        let fold = if panel.fold == 0 {
+            panel.lines.len()
+        } else {
+            panel.fold.min(panel.lines.len())
+        };
+        let (first, second) = panel.lines.split_at(fold);
+        let sum = |lines: &[Line]| lines.iter().map(|line| self.height(line)).sum::<u32>();
+        (sum(first), sum(second))
+    }
+
+    /// `panel` in two columns, the second starting at the group or section
+    /// that leaves the taller of the two lowest; as it is in one column
+    /// when it has neither.
+    pub(super) fn folded(&self, panel: &Panel) -> Panel {
+        let best = panel.starts().into_iter().min_by_key(|&start| {
+            let mut tried = panel.clone();
+            tried.fold = start;
+            let (first, second) = self.columns_of(&tried);
+            first.max(second)
+        });
+        let mut folded = panel.clone();
+        folded.fold = best.unwrap_or(0);
+        folded
     }
 }
 
@@ -329,9 +368,14 @@ fn lightness(colour: Colour) -> u32 {
 /// Draws `panel` with `letters` spaced as `look` says into `picture`.
 pub(super) fn paint(panel: &Panel, letters: &Letters, look: &Look, picture: &mut Picture) {
     picture.reset(look.size(panel));
-    let sides = (look.margin, picture.width.saturating_sub(look.margin));
+    let inner = look.inner(panel);
+    let mut sides = (look.margin, look.margin + inner);
     let mut top = look.edge + look.margin;
-    for line in &panel.lines {
+    for (index, line) in panel.lines.iter().enumerate() {
+        if panel.fold != 0 && index == panel.fold {
+            sides = (sides.1 + look.margin, sides.1 + look.margin + inner);
+            top = look.edge + look.margin;
+        }
         match line {
             Line::Text { left, right } => {
                 let set = top + look.centring();
