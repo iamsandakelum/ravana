@@ -1,5 +1,6 @@
 //! What the game's streaming says of its resources' physical chunks, told
-//! to their finals, behind `RAVANA_STREAMED_FINALS=1`
+//! to their finals, behind `RAVANA_STREAMED_FINALS=1`, or with Ravana's
+//! arena in the pager's place unless it is 0
 //! (`ravana_graphics::memory::streamed`). Every placement ends in the
 //! pager's write-back with the resource's map: its physical chunks are
 //! final from then on, at the addresses the card is given for them in the

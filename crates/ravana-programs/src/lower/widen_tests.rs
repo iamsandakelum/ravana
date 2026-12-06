@@ -86,6 +86,9 @@ const KEPT: u32 = 28;
 /// The SGPR a count of a mask's lanes is made in.
 const COUNTED: u32 = 34;
 
+/// The SGPR the first lane of the starting mask is found in.
+const FIRST_LANE: u32 = 36;
+
 /// The `op_sel` bits of a permlane fetching inactive lanes, the
 /// destination's half select set too, as the console's code sets it.
 const FETCH_INACTIVE: u32 = 0b1001 << 11;
@@ -690,6 +693,55 @@ fn counts_a_mask_set_in_an_earlier_block() {
         let dwords = ran(&mut gpu, &output, &[0; 8], &vec![0; 4 * THREADS as usize]);
         for (thread, got) in (0..THREADS).zip(dwords.chunks(4)) {
             assert_eq!(got, [20, 0, 0, 0], "thread {thread}");
+        }
+    }
+}
+
+/// The words of a program whose first instruction finds the first lane its
+/// console wave runs in the mask it starts with, and every lane stores 1
+/// where it is that lane, else 0.
+fn first_of_start() -> Vec<u32> {
+    vec![
+        sop1("s_ff1_i32_b64", FIRST_LANE, EXEC_LOW),
+        vopc("v_cmp_eq_u32", FIRST_LANE, LANE),
+        vop1("v_mov_b32", RESULTS + 1, int(1)),
+        vop2("v_cndmask_b32", RESULTS, int(0), RESULTS + 1),
+        vop1("v_mov_b32", RESULTS + 1, int(0)),
+        vop1("v_mov_b32", RESULTS + 2, int(0)),
+        vop1("v_mov_b32", RESULTS + 3, int(0)),
+    ]
+}
+
+/// The first lane of the mask a console wave starts with, found in the
+/// program's first block, in a group of two console waves whose halves meet
+/// on their own: the mask, an input, is exchanged where it is read, so the
+/// program lowers, validates, and the first lane of each console wave alone
+/// stores 1.
+#[test]
+fn finds_the_first_lane_of_the_starting_mask() {
+    let native = program(&words(&first_of_start()), THREADS, 0);
+    let prepared = prepare(&native).unwrap();
+    let made = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: LowerModes {
+            pairs: true,
+            ..LowerModes::default()
+        },
+    });
+    let output = made.outcome.unwrap();
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+    for mut gpu in gpus_of_wave(32) {
+        let dwords = ran(&mut gpu, &output, &[0; 8], &vec![0; 4 * THREADS as usize]);
+        for (thread, got) in (0..THREADS).zip(dwords.chunks(4)) {
+            let first = u32::from(thread % WAVE == 0);
+            assert_eq!(got, [first, 0, 0, 0], "thread {thread}");
         }
     }
 }

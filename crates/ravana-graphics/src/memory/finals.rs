@@ -198,6 +198,20 @@ pub fn in_class(class: Class, at: usize) -> bool {
             .any(|last| last.class == class)
 }
 
+/// The parts of `[from, to)` no final range holds, in order and apart, none
+/// where final ranges hold all of it; no answer where no final range meets
+/// it, the whole range then being plain.
+pub fn outside(from: usize, to: usize) -> Option<Vec<(usize, usize)>> {
+    if !touches(from, to) {
+        return None;
+    }
+    let held: Vec<(usize, usize)> = overlapping(&finals(), from, to)
+        .iter()
+        .map(|last| (last.start, last.end))
+        .collect();
+    (!held.is_empty()).then(|| missing(&held, from, to))
+}
+
 /// Takes the final ranges of `map` sharing a byte with `[from, to)` out,
 /// counted under `why`.
 fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: Ended) {

@@ -83,15 +83,20 @@ impl Drained {
     }
 }
 
-/// What the store is trimmed by on `host`: the card's memory in use and
-/// its budget, the room in the blocks textures are cut from, the
-/// submissions put on the queue and finished, and the frame; none when
-/// Windows gives no figures for the card's memory.
+/// What the store is trimmed by on `host`: the card's memory in use, its
+/// budget and the line copies are kept under, the room in the blocks
+/// textures are cut from, the submissions put on the queue and finished,
+/// and the frame; none when Windows gives no figures for the card's memory.
 fn figures(host: &Host) -> Option<Figures> {
     let memory = host.adapter().and_then(crate::video::video_memory)?;
     Some(Figures {
         used: memory.used,
         budget: memory.budget,
+        line: if memory.budget == 0 {
+            0
+        } else {
+            crate::resource::room::card_line(memory.budget)
+        },
         free: pool::card_room(),
         started: crate::host::signalled(),
         finished: host.finished(),

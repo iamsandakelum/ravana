@@ -269,6 +269,8 @@ pub(super) struct Attempt<'a> {
     /// block writes and instructions of other blocks read as numbers, by
     /// block, made once asked for.
     pub(super) read_later: OnceCell<Vec<Vec<Value>>>,
+    /// The values of the joins something reads, made once asked for.
+    pub(super) joins_read: OnceCell<FastSet<Value>>,
     /// Whether every thread of the group runs each block alike, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) group_alike: OnceCell<Option<Vec<bool>>>,
@@ -420,6 +422,7 @@ impl<'a> Attempt<'a> {
             order: laid.order,
             regions: OnceCell::new(),
             read_later: OnceCell::new(),
+            joins_read: OnceCell::new(),
             group_alike: OnceCell::new(),
             section_reads: FastMap::default(),
             minima: FastMap::default(),
