@@ -6,12 +6,13 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
-    GetWriteWatch, MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_0,
-    MEM_EXTENDED_PARAMETER_1, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_UNMAP_WITH_TRANSIENT_BOOST, MEMORY_BASIC_INFORMATION,
-    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
-    UnmapViewOfFile2, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree,
-    VirtualProtect, VirtualQuery,
+    DiscardVirtualMemory, GetWriteWatch, MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER,
+    MEM_EXTENDED_PARAMETER_0, MEM_EXTENDED_PARAMETER_1, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET,
+    MEM_UNMAP_WITH_TRANSIENT_BOOST, MEMORY_BASIC_INFORMATION, MapViewOfFile3,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+    UnmapViewOfFile2, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2,
+    VirtualFree, VirtualProtect, VirtualQuery,
 };
 use windows::Win32::System::ProcessStatus::GetMappedFileNameW;
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -373,6 +374,36 @@ pub fn reserve_placeholder(size: usize, placement: Placement) -> SysResult<usize
     )
 }
 
+/// Gives up the contents of the pages of `[address, address + size)`,
+/// which stay committed: the system may drop them and give zeros back on
+/// the next touch. Whether it took them.
+///
+/// # Safety
+///
+/// The range is committed memory of the process, page aligned, whose
+/// contents nothing reads again before writing them.
+pub unsafe fn discard(address: usize, size: usize) -> bool {
+    if size == 0 {
+        return true;
+    }
+    let start = std::ptr::with_exposed_provenance_mut::<u8>(address);
+    let range = unsafe { std::slice::from_raw_parts_mut(start, size) };
+    let refused = unsafe { DiscardVirtualMemory(range) };
+    refused == 0
+}
+
+/// Marks the pages of `[address, address + size)` as holding nothing the
+/// process needs: the system drops them rather than writing them out.
+/// Whether it took them.
+///
+/// # Safety
+///
+/// As [`discard`].
+pub unsafe fn reset(address: usize, size: usize) -> bool {
+    let start = std::ptr::with_exposed_provenance::<c_void>(address);
+    !unsafe { VirtualAlloc(Some(start), size, MEM_RESET, PAGE_READWRITE) }.is_null()
+}
+
 /// The region that contains `address`.
 ///
 /// # Errors
@@ -468,7 +499,7 @@ pub fn map_view(section: HANDLE, address: usize, offset: u64, size: usize) -> Sy
             offset,
             size,
             MEM_REPLACE_PLACEHOLDER,
-            windows::Win32::System::Memory::PAGE_READWRITE.0,
+            PAGE_READWRITE.0,
             None,
         )
     };
@@ -504,7 +535,7 @@ pub(crate) fn map_read_write(
             offset,
             size,
             VIRTUAL_ALLOCATION_TYPE(0),
-            windows::Win32::System::Memory::PAGE_READWRITE.0,
+            PAGE_READWRITE.0,
             Some(&mut parameters),
         )
     };

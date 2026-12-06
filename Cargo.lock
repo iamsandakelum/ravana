@@ -549,6 +549,7 @@ dependencies = [
 name = "ravana-programs"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "memchr",
  "ravana-d3d",
  "thiserror",

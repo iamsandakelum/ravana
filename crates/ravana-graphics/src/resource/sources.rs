@@ -43,6 +43,40 @@ const MOST_WAITED_OUT: usize = 4_096;
 /// The sources whose waits are told by address.
 const MOST_TOLD: u64 = 32;
 
+/// The milliseconds a test has a source wait whatever the switch says; 0
+/// for the switch's.
+#[cfg(test)]
+pub(crate) static TEST_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Sources that started waiting for their memory, since the start, for a
+/// test to map memory only once a wait is under way.
+#[cfg(test)]
+pub(crate) static STARTED_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// Forgets the sources that waited out their time and what the frame's
+/// sources waited, so a test's source waits whatever earlier tests did.
+#[cfg(test)]
+pub(crate) fn forget_waits() {
+    WAITED_OUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    *FRAME_WAITED.lock().unwrap_or_else(PoisonError::into_inner) = (u64::MAX, 0);
+}
+
+/// The milliseconds one source waits, as `RAVANA_BAKE_SOURCE_WAIT_MS` says
+/// or a test has it.
+fn source_wait_ms() -> u64 {
+    #[cfg(test)]
+    {
+        let tested = TEST_WAIT_MS.load(Ordering::Relaxed);
+        if tested != 0 {
+            return tested;
+        }
+    }
+    u64::try_from(SOURCE_WAIT.or(SOURCE_WAIT_MS)).unwrap_or(0)
+}
+
 /// The frame whose sources' waits are being added up, and the
 /// milliseconds they waited.
 static FRAME_WAITED: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
@@ -109,7 +143,7 @@ pub fn ready(upload: &Upload, (from, size): (usize, usize), frame: Option<u64>) 
 /// `frame`'s, whichever is less; memory that waited out its time once is
 /// not waited for again. Whether it came.
 fn wait((from, size): (usize, usize), frame: Option<u64>) -> bool {
-    let each = u64::try_from(SOURCE_WAIT.or(SOURCE_WAIT_MS)).unwrap_or(0);
+    let each = source_wait_ms();
     let waited_out = || WAITED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
     if each == 0 || waited_out().contains(&from) {
         return false;
@@ -117,6 +151,10 @@ fn wait((from, size): (usize, usize), frame: Option<u64>) -> bool {
     let most = Duration::from_millis(each.min(room(frame.unwrap_or(0), each)));
     if most.is_zero() {
         return false;
+    }
+    #[cfg(test)]
+    {
+        STARTED_WAITING.fetch_add(1, Ordering::Relaxed);
     }
     let started = Instant::now();
     let mut there = false;

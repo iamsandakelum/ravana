@@ -17,18 +17,23 @@ game's own code on your PC.
 <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-A42E2B?style=flat-square">
 
 <sub><b>WORKS TODAY</b></sub><br>
+<img alt="The story loads and plays" src="https://img.shields.io/badge/the%20story-loads%20and%20plays-2EA043?style=flat-square">
+<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
 <img alt="Keyboard and mouse in menus" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus-2EA043?style=flat-square">
+<img alt="In-game counter and panels on F1, F2 and F3" src="https://img.shields.io/badge/in--game%20panels-F1%20%C2%B7%20F2%20%C2%B7%20F3-2EA043?style=flat-square">
+<img alt="A launch screen with Ravana's settings and the game's own" src="https://img.shields.io/badge/launch%20screen-Ravana%27s%20%2B%20the%20game%27s%20settings-2EA043?style=flat-square">
 <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-2EA043?style=flat-square">
 <img alt="G-SYNC, FreeSync and VRR" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
 <img alt="Hybrid processors, performance and efficiency cores" src="https://img.shields.io/badge/hybrid%20CPUs-P%20%2B%20E%20cores-2EA043?style=flat-square">
 
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
+<img alt="Hardware ray tracing, in progress" src="https://img.shields.io/badge/hardware%20ray%20tracing-in%20progress-D29922?style=flat-square">
+<img alt="The in-game menu on F4, in progress" src="https://img.shields.io/badge/in--game%20menu%20%28F4%29-in%20progress-D29922?style=flat-square">
 <img alt="Key prompts that show your keys, in progress" src="https://img.shields.io/badge/key%20prompts-in%20progress-D29922?style=flat-square">
-<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA, in progress" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-D29922?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="DLSS Frame Generation 2x to 6x or dynamic, 3x and up on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97%20%C2%B7%20dynamic-6E7681?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="DLSS Frame Generation 2x to 6x, 3x and up on RTX 50, being checked in play" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-D29922?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="AMD FSR upscaling and frame generation, planned" src="https://img.shields.io/badge/AMD%20FSR-planned-6E7681?style=flat-square&logo=amd&logoColor=white">
 
@@ -335,8 +340,8 @@ chosen for your PC the first time; Esc closes, G opens the game's own settings,
 S the saves page and L the log page. Each change is saved to `ravana.toml` as
 you make it. The game settings page lists every one of the game's own settings
 Ravana can set, under the groups of [the tables below](#settings), each with
-its value and `console` beside the one the game uses on a Series X where that
-is known; on the right are what the setting changes, when a change takes
+its value and `console` beside the one the game uses on a Series X; on the
+right are what the setting changes, when a change takes
 effect, and every value it takes. A change there goes to `[game]`, and R gives
 the game back all its own values. Under the
 settings, the rows get DLSS, get FSR and get D3D12 say whether each
@@ -541,21 +546,21 @@ size = "medium"                   # or "small", "large": the in-game panels' tex
 Beside its own keys, `[game]` takes every one of the game's own settings in
 the tables below, each set to one of its values, written as text or as a
 number. A setting left out keeps the game's own value, which on a Series X is
-the console's, given in the last column where it is known.
+the console's, given in the last column.
 
 **Shadows**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `sun_shadows` | Detail and reach of the shadows the sun casts | `low`, `medium`, `high`, `ultra` | not known yet |
-| `local_shadows` | Detail of the shadows lamps, headlights and other near lights cast | `low`, `medium`, `high`, `ultra` | not known yet |
+| `sun_shadows` | Detail and reach of the shadows the sun casts | `low`, `medium`, `high`, `ultra` | `high` |
+| `local_shadows` | Detail of the shadows lamps, headlights and other near lights cast | `low`, `medium`, `high`, `ultra` | `high` |
 | `screen_sun_shadows` | Fine contact shadows of the sun, worked out from the picture itself | `0`, `1`, `2`, `3` | `0` |
-| `see_through_shadows` | Shadows cast through glass, fences, leaves and other surfaces with gaps | `low`, `medium`, `high`, `ultra` | not known yet |
+| `see_through_shadows` | Shadows cast through glass, fences, leaves and other surfaces with gaps | `low`, `medium`, `high`, `ultra` | `medium` |
 | `tinted_shadows` | Coloured shadows behind tinted glass and other see-through surfaces | `off`, `on` | `on` |
-| `grass_shadows` | Shadows grass casts on the ground and on itself | `low`, `medium`, `high`, `ultra` | not known yet |
+| `grass_shadows` | Shadows grass casts on the ground and on itself | `low`, `medium`, `high`, `ultra` | `medium` |
 | `long_shadows` | Shadows that stretch further when the sun is low | `off`, `on` | `off` |
 | `particle_shadows` | Shadows of smoke, dust and other particles | `off`, `on` | `on` |
-| `soft_shadows` | How softly shadow edges fade away from what casts them | `low`, `medium`, `high`, `ultra` | not known yet |
+| `soft_shadows` | How softly shadow edges fade away from what casts them | `low`, `medium`, `high`, `ultra` | `high` |
 | `height_shadows` | Shadows hills and buildings cast far away, from the world's height map | `0`, `1`, `2`, `3` | `0` |
 
 **Lighting**
@@ -563,32 +568,32 @@ the console's, given in the last column where it is known.
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
 | `gamma` | Brightness of the picture's middle tones; 15 is the game's own 2.4 | `0` to `30` | `15` |
-| `lighting` | Quality of the world's lighting | `low`, `medium`, `high`, `ultra` | not known yet |
-| `volumetrics` | Quality of fog, haze and the shafts of light through them | `low`, `medium`, `high`, `ultra` | not known yet |
-| `thin_surfaces` | Light that shines through leaves, cloth and other thin surfaces | `low`, `medium`, `high`, `ultra` | not known yet |
-| `volumetric_lighting` | How finely lights colour fog and haze | `low`, `medium`, `high`, `ultra` | not known yet |
+| `lighting` | Quality of the world's lighting | `low`, `medium`, `high`, `ultra` | `medium` |
+| `volumetrics` | Quality of fog, haze and the shafts of light through them; max, one past ultra, is the game's own | `low`, `medium`, `high`, `ultra`, `max` | `max` |
+| `thin_surfaces` | Light that shines through leaves, cloth and other thin surfaces | `low`, `medium`, `high`, `ultra` | `high` |
+| `volumetric_lighting` | How finely lights colour fog and haze | `low`, `medium`, `high`, `ultra` | `medium` |
 | `volumetric_full` | Fog and light shafts worked out at full resolution instead of a capped one | `off`, `on` | `off` |
-| `time_of_day` | Quality of the sky, the sun and the light that changes through the day | `low`, `medium`, `high`, `ultra` | not known yet |
+| `time_of_day` | Quality of the sky, the sun and the light that changes through the day | `low`, `medium`, `high`, `ultra` | `medium` |
 
 **Reflections**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `mirrors` | Detail of what mirrors show | `low`, `medium`, `high`, `ultra` | not known yet |
+| `mirrors` | Detail of what mirrors show | `low`, `medium`, `high`, `ultra` | `high` |
 | `screen_samples` | Rays a pixel for the reflections and shading worked out from the picture | `1`, `2`, `4`, `8` | `2` |
 
 **Water**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `water` | Quality of the water's surface | `low`, `medium`, `high`, `ultra` | not known yet |
-| `water_lighting` | How finely light falls on and under water | `low`, `medium`, `high`, `ultra` | not known yet |
+| `water` | Quality of the water's surface; max, one past ultra, is the game's own | `low`, `medium`, `high`, `ultra`, `max` | `max` |
+| `water_lighting` | How finely light falls on and under water | `low`, `medium`, `high`, `ultra` | `high` |
 | `water_reflection_width` | Width of the picture water reflects | `256`, `512`, `1024`, `2048` | `512` |
 | `water_reflection_height` | Height of the picture water reflects | `128`, `256`, `512`, `1024` | `256` |
 | `water_screen_reflection` | Sharper reflections in water of what the picture shows | `off`, `on` | `on` |
-| `water_simulation` | Detail of the waves and wakes the water works out | `low`, `medium`, `high`, `ultra` | not known yet |
-| `water_waves` | Detail of the small waves on the water's surface | `low`, `medium`, `high`, `ultra` | not known yet |
-| `water_tessellation` | How finely the water's surface near the camera is shaped | `low`, `medium`, `high`, `ultra` | not known yet |
+| `water_simulation` | Detail of the waves and wakes the water works out | `low`, `medium`, `high`, `ultra` | `high` |
+| `water_waves` | Detail of the small waves on the water's surface | `low`, `medium`, `high`, `ultra` | `high` |
+| `water_tessellation` | How finely the water's surface near the camera is shaped | `low`, `medium`, `high`, `ultra` | `low` |
 
 **Textures**
 
@@ -596,9 +601,9 @@ the console's, given in the last column where it is known.
 |---|---|---|---|
 | `decoration_shift` | Halvings of the size of decoration textures; 0 is full size | `0`, `1`, `2`, `3` | `0` |
 | `texture_upgrades` | Textures that may sharpen in one frame; more brings detail in sooner | `1`, `2`, `5`, `10`, `20`, `40` | `5` |
-| `texture_streaming` | How eagerly detailed textures are loaded as the camera moves | `low`, `medium`, `high`, `ultra` | not known yet |
-| `vehicle_textures` | Highest texture quality of vehicles | `low`, `medium`, `high`, `ultra` | not known yet |
-| `weapon_textures` | Highest texture quality of weapons | `low`, `medium`, `high`, `ultra` | not known yet |
+| `texture_streaming` | How eagerly detailed textures are loaded as the camera moves | `low`, `medium`, `high`, `ultra` | `medium` |
+| `vehicle_textures` | Highest texture quality of vehicles | `low`, `medium`, `high`, `ultra` | `ultra` |
+| `weapon_textures` | Highest texture quality of weapons | `low`, `medium`, `high`, `ultra` | `medium` |
 | `level_bias` | Below 0 textures look sharper, above 0 softer | `-2`, `-1`, `-0.5`, `0`, `0.5`, `1` | `0` |
 
 **Detail distances**
@@ -621,9 +626,9 @@ the console's, given in the last column where it is known.
 | `texture_distance_far3` | How far away the third level of far scenery keeps its texture detail | `4`, `8`, `12`, `16`, `24`, `32`, `64` | `16` |
 | `texture_distance_far4` | How far away the farthest scenery keeps its texture detail | `8`, `16`, `24`, `32`, `48`, `64`, `128` | `32` |
 | `small_cull` | Size below which small distant objects are not drawn | `0`, `0.5`, `1`, `2`, `4` | `1` |
-| `trees` | Quality of trees and bushes | `low`, `medium`, `high`, `ultra` | not known yet |
+| `trees` | Quality of trees and bushes | `low`, `medium`, `high`, `ultra` | `medium` |
 | `tree_tessellation` | Finer shapes of trees near the camera | `off`, `on` | `off` |
-| `stand_ins` | Quality of the flat stand-ins drawn for far objects | `low`, `medium`, `high`, `ultra` | not known yet |
+| `stand_ins` | Quality of the flat stand-ins drawn for far objects | `low`, `medium`, `high`, `ultra` | `medium` |
 | `vehicle_bias` | Below 0 vehicles keep detailed models further away, above 0 they lose them sooner | `-1`, `-0.5`, `0`, `0.5`, `1` | `0` |
 | `detailed_vehicles` | Vehicles shown in full detail at once | `0`, `1`, `2`, `3`, `4`, `6`, `8` | `2` |
 
@@ -631,41 +636,41 @@ the console's, given in the last column where it is known.
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `particles` | Quality of smoke, sparks, dust and other particles | `low`, `medium`, `high`, `ultra` | not known yet |
-| `tessellation` | How finely surfaces near the camera are shaped | `low`, `medium`, `high`, `ultra` | not known yet |
+| `particles` | Quality of smoke, sparks, dust and other particles | `low`, `medium`, `high`, `ultra` | `medium` |
+| `tessellation` | How finely surfaces near the camera are shaped | `low`, `medium`, `high`, `ultra` | `high` |
 | `damage_models` | Dents and breakage on vehicles and objects | `off`, `on` | `on` |
-| `decals` | Quality of marks, dirt and damage drawn onto surfaces | `low`, `medium`, `high`, `ultra` | not known yet |
-| `deep_surfaces` | Detail of snow, mud and sand that wheels and feet press into | `low`, `medium`, `high`, `ultra` | not known yet |
+| `decals` | Quality of marks, dirt and damage drawn onto surfaces | `low`, `medium`, `high`, `ultra` | `high` |
+| `deep_surfaces` | Detail of snow, mud and sand that wheels and feet press into | `low`, `medium`, `high`, `ultra` | `high` |
 | `lens_flare_shift` | Halvings of the screen lens flares are drawn at; more is softer | `0` to `4` | `2` |
 | `motion_blur` | Blur of what moves fast across the picture | `off`, `on` | `on` |
 | `motion_blur_limit` | Longest streak motion blur draws | `4`, `8`, `12`, `16`, `24`, `32` | `16` |
 | `motion_blur_scale` | Strength of motion blur; 1 is the game's own | `0.25`, `0.5`, `0.75`, `1`, `1.5`, `2` | `1` |
-| `parallax` | Depth of bumpy surfaces such as brick and cobbles | `low`, `medium`, `high`, `ultra` | not known yet |
+| `parallax` | Depth of bumpy surfaces such as brick and cobbles | `low`, `medium`, `high`, `ultra` | `medium` |
 | `variable_rate` | Shades parts of the picture at lower rates where detail goes unseen | `off`, `on` | `off` |
 
 **Hair and fur**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `fur` | Quality of animals' fur | `low`, `medium`, `high`, `ultra` | not known yet |
-| `hair_memory` | Card memory hair may take; more keeps more hair in full detail | `low`, `medium`, `high`, `ultra` | not known yet |
-| `hair_simulation` | How finely hair moves and settles | `low`, `medium`, `high`, `ultra` | not known yet |
+| `fur` | Quality of animals' fur | `low`, `medium`, `high`, `ultra` | `medium` |
+| `hair_memory` | Card memory hair may take; more keeps more hair in full detail | `low`, `medium`, `high`, `ultra` | `high` |
+| `hair_simulation` | How finely hair moves and settles | `low`, `medium`, `high`, `ultra` | `high` |
 
 **People**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `subsurface` | How light spreads under skin and other soft surfaces | `low`, `medium`, `high`, `ultra` | not known yet |
-| `people_textures` | Highest texture quality of people | `low`, `medium`, `high`, `ultra` | not known yet |
-| `prop_textures` | Highest texture quality of the hats, glasses and other props people wear | `low`, `medium`, `high`, `ultra` | not known yet |
+| `subsurface` | How light spreads under skin and other soft surfaces | `low`, `medium`, `high`, `ultra` | `medium` |
+| `people_textures` | Highest texture quality of people | `low`, `medium`, `high`, `ultra` | `ultra` |
+| `prop_textures` | Highest texture quality of the hats, glasses and other props people wear | `low`, `medium`, `high`, `ultra` | `ultra` |
 
 **Other**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `temporal_aa` | Smoothing of edges over frames; 0 turns it off | `0`, `1`, `2` | not known yet |
+| `temporal_aa` | Smoothing of edges over frames; 0 turns it off | `0`, `1`, `2` | `2` |
 | `async_compute` | Lets the game run work on the card's second queue beside its drawing | `off`, `on` | `on` |
-| `render_scale` | Part of the output size the game draws its scene at before scaling it up | `1/1`, `1/2`, `2/3`, `3/4`, `4/5`, `5/6`, `7/8`, `9/10`, `11/12`, `14/15`, `29/30` | not known yet |
+| `render_scale` | Part of the output size the game draws its scene at before scaling it up | `1/1`, `1/2`, `2/3`, `3/4`, `4/5`, `5/6`, `7/8`, `9/10`, `11/12`, `14/15`, `29/30` | `1/1` |
 | `transfer_queues` | Lets the game move data on the card's copy queues | `off`, `on` | `on` |
 | `map_multisampling` | Smoothed edges on the map | `off`, `on` | `off` |
 
@@ -674,7 +679,7 @@ the console's, given in the last column where it is known.
 | Graphics setting | What it does |
 |---|---|
 | `vram_limit` | How much of the card's memory Ravana plans for. `auto` takes what Windows reports for your card. Set it lower if other programs need the card too |
-| `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors |
+| `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors. Not used with `ray_tracing = "hardware"`: Ravana builds the structures then, and the game's own traced light reaches those places |
 
 `texture_detail` is still read, so files that set it keep working, but this
 build does not use it yet; the launch screen shows it as not in this build yet.
@@ -746,7 +751,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_WINDOWED` | `1` | off: full screen | Starts the game in a window fitted to the screen at the game's shape; <kbd>Alt</kbd>+<kbd>Enter</kbd> still switches. The launcher sets it for `display = "windowed"` in `[game]` |
 | `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. With `frame_rate = "unlimited"` frames take the variable refresh where the display has one in use, and otherwise go out at once and tear, so nothing holds them to the refresh; `off` still waits for each refresh. The launcher sets it from the file |
 | `RAVANA_VRR_DRIVER` | `0` | on | `0` leaves the driver unasked whether variable refresh is on for a display, NVIDIA's through its driver interface, so that the measure of the display's refreshes alone judges it |
-| `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: `off` sets the game's own settings to leave its traced shadows off and its structures, global illumination and reflections at their lowest quality in every block it applies, its structures not built, while the fill light lights the rooms and reflections the game's traced passes then leave dark; `software` runs the game's own tracing wholly on the shader cores, node tests too; `hardware` will run the same rays on the card's ray-tracing hardware through DXR 1.1 and runs as `software` until then. With a known build, a line each second tells the game's probe lighting gate, its startup state and the structure builder's dispatches and drops in the second |
+| `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: `off` sets the game's own settings to leave its traced shadows off and its structures, global illumination and reflections at their lowest quality in every block it applies, its structures not built, while the fill light lights the rooms and reflections the game's traced passes then leave dark; `software` runs the game's own tracing wholly on the shader cores, node tests too; `hardware` builds the game's structures on the host with DXR 1.1 (as `RAVANA_HOST_STRUCTURES=1` does) and runs the walks of the listed trace programs as ray queries on the card's ray-tracing hardware against them, the fill light off, the programs that resolve traced hits kept; the game's own ray-tracing settings stay as it sets them, and a listed program whose walks fail a check keeps them, told in the log. With a known build, a line each second tells the game's probe lighting gate, its startup state and the structure builder's dispatches and drops in the second |
 | `RAVANA_RAY_TRACING_OFF_DEEP` | `0` | on | With ray tracing off, the game's ray-tracing structures', global illumination's and reflections' quality go to its lowest level beside its traced shadows going off; `0` turns off the shadows alone, which leaves its global illumination and reflections on their traced paths, finding nothing |
 | `RAVANA_GAME_SETTINGS` | `key=value` pairs, apart by commas | the game's settings `[game]` holds, else none | Writes the game's own settings, by the keys and values of the tables under [Settings](#settings), into every block of settings it applies, before anything reads them; at the first block the log gives every setting as the game holds it, then each value put in beside the game's own. The launcher sets it from `[game]`. Ray tracing, the output size and the frame rate keep their own switches. A save of the game's settings made meanwhile may keep what was put in: name the game's own value to put it back |
 | `RAVANA_LIVE_SETTINGS` | `1` | off | The game's own settings change while it runs: a change made in the in-game menu is handed to the game's settings manager the way its own menu pages hand one over, on the game's own thread, as a copy of the settings in force with the change written in. A setting the game reads at once takes effect in the same frame; one it rebuilds its renderer for waits for the frame reset the game then asks for itself. The log says what was handed over and whether the game took it. Off, or with a build whose settings code differs from the known one, changes wait for the next start. Off until runs show it right |
@@ -853,9 +858,10 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_LIBRARY_SAVE_BUSY_S` | seconds | 180 | How often the pipeline library is saved while pipelines are still waiting to be built. It is also saved when they are all built, at most every 20 s, and when the game ends. A save holds up the pipelines being kept while it writes |
 | `RAVANA_SAMPLER_ORDER` | `0` | on | Every process makes static samplers in the order kept in `static-samplers.txt`, so the driver's cache finds the pipelines `ravana warm` built. `0` turns this off; `ravana warm` reads it too |
 | `RAVANA_LEAVE_OUT` | short hashes of programs, 16 hex digits each, comma-separated; empty or `none` for none | `02384a60fda6f2d0,731a39171b568298` | Pipelines with a program the list names are never built, and their draws and dispatches are dropped, in place of the default two: a heap-compaction pass that costs 11.85 ms of the card's time a frame, and a heat-haze pass that reads distances the glass pass spoils. List the defaults too to keep them out |
-| `RAVANA_RT_RESOLVE` | anything but `0` | off | Keeps the programs that resolve the hits of traced rays, left out while the ray-tracing structure builder is off |
+| `RAVANA_RT_RESOLVE` | anything but `0` | off | Keeps the programs that resolve the hits of traced rays, left out while no structures are built, neither by the game's structure builder nor on the host |
 | `RAVANA_BVH_BUILDER` | `1` | off | Lets the game's ray-tracing structure builder run, all or none: its programs run only once every one of them has a PC pipeline, all made at its first dispatch, and a dispatch of it that cannot be bound rests it for that frame and the next. Off, its draws and dispatches are dropped, and the programs that resolve traced rays' hits are left out unless `RAVANA_RT_RESOLVE` keeps them |
-| `RAVANA_HOST_STRUCTURES` | `1` | off | Builds the game's ray-tracing structures with DXR 1.1 in Ravana's own card memory as the game records them: bottom levels from its triangles, the console's packed indices and quantised positions unpacked on the card first, top levels from its instances, updates in place, rehydrates and copies, each ending when the game gives its memory back. Nothing traces against them yet. Nothing is built on a card below DXR 1.1 or with ray tracing off; the log tells builds and refusals |
+| `RAVANA_HOST_STRUCTURES` | `1` | off | Builds the game's ray-tracing structures with DXR 1.1 in Ravana's own card memory as the game records them: bottom levels from its triangles, the console's packed indices and quantised positions unpacked on the card first, top levels from its instances, updates in place, rehydrates and copies, each ending when the game gives its memory back. Ray tracing `hardware` builds them without this switch and traces against them; a lifted program's structure view binds the top level built at its address, or an empty one. Nothing is built on a card below DXR 1.1 or with ray tracing off; the log tells builds, binds and refusals |
+| `RAVANA_RAY_LIFT` | `0` | on | With ray tracing `hardware`, keeps every listed trace program's walks of the game's structures, the host structures still built and bound, to tell a fault in the builds from one in the queries |
 | `RAVANA_ACTIVATE_RAYS` | `0` | on | `0` leaves out the pass that activates the screen probes' rays, its dispatches dropped |
 | `RAVANA_WARM_LIBRARY` | `1` | off | A `ravana warm` process keeps the pipelines it builds in the pipeline library and saves it when it ends, so a start loads them from there. For the one process that fills the library |
 | `RAVANA_RECORD_BOOK` | `1` | off | The game records the book of pipelines and closes itself, once the book has taken nothing new for 20 s after the first frame or after 4 minutes. `ravana warm` sets it when the book is empty, so a warm on a cleared cache needs no play first |
@@ -870,10 +876,10 @@ Ravana works out from the light the visible surfaces send out.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `RAVANA_AMBIENT` | a share above 0; `0` or `off`; `constant:` and a level | `[graphics] dark_areas`, else 0.8; off when nothing sets it | The share of the estimate places get where the game's traced light found nothing, raised after the game resolves it, or an even light of that level shaded in creases; `off` leaves the game's own light. Off whatever it says while ray tracing is off. The launcher sets it from the file |
+| `RAVANA_AMBIENT` | a share above 0; `0` or `off`; `constant:` and a level | `[graphics] dark_areas`, else 0.8; off when nothing sets it | The share of the estimate places get where the game's traced light found nothing, raised after the game resolves it, or an even light of that level shaded in creases; `off` leaves the game's own light. Off whatever it says where Ravana builds the game's structures (ray tracing `hardware`, or `software` with `RAVANA_HOST_STRUCTURES=1`, on a card with DXR 1.1), as the game's own traced light then reaches those places. The launcher sets it from the file |
 | `RAVANA_AMBIENT_FLOOR` | a level above 0, up to 2 | off | A floor of light every place gets after the game resolves its diffuse light: an even, slightly warm light of that level, shaded in creases as the estimate is, which the estimate then adds to, so a room nothing on screen lights, at night, is still seen in its shapes and corners. Only while the game's structures are not built on the host, as with ray tracing off. Off until runs show it right |
-| `RAVANA_AMBIENT_AIR` | a multiple above 0 | 1.5 from the launcher; off when nothing sets it | Holds the light the air scatters under that multiple of the light around, as without traced rays the air of a room takes the sky's light |
-| `RAVANA_AMBIENT_SPECULAR` | `<share>` or `<share>,<sky>`, the sky 0 to 1 | 1 from the launcher; off when nothing sets it | Reflections whose rays found nothing take that share of the estimate along the reflected direction in place of the sky; `<sky>` keeps that much of the sky's light, made no brighter than the estimate. Off whatever it says while ray tracing is off |
+| `RAVANA_AMBIENT_AIR` | a multiple above 0 | 1.5 from the launcher; off when nothing sets it | Holds the light the air scatters under that multiple of the light around, as without traced rays the air of a room takes the sky's light. Off where Ravana builds the game's structures |
+| `RAVANA_AMBIENT_SPECULAR` | `<share>` or `<share>,<sky>`, the sky 0 to 1 | 1 from the launcher; off when nothing sets it | Reflections whose rays found nothing take that share of the estimate along the reflected direction in place of the sky; `<sky>` keeps that much of the sky's light, made no brighter than the estimate. Off whatever it says where Ravana builds the game's structures |
 | `RAVANA_AMBIENT_SPECULAR_ALPHA` | `0` | on | `0` leaves the reflections of see-through surfaces as the game made them |
 | `RAVANA_AMBIENT_SHADE` | `<strength>,<metres>` | `1,0.6` | How dark the estimate makes creases and how far around a point it looks for them; a strength of 0 leaves creases out |
 | `RAVANA_AMBIENT_ONCE` | `1` | off | The estimate counts only the game's own light, not the estimate's own light that lit surfaces send back, which brightens pale rooms |
@@ -951,6 +957,8 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_LEVEL_COUNTS` | `1` | off | Watches the game's mip streaming without changing it: a line each second tells the swaps that load, drop or keep levels, reversals within 120 frames, job entries added or refused, eligibility answers, cap lowerings with what they saved, records, handles and bands, and the pool's use against its budget |
 | `RAVANA_STREAM_ARENA` | `1` | off | The game's streaming pager is replaced by one arena of plain memory that both of its windows name: memory for streamed resources is committed where the pager would map pool pages and given back where it would unmap them, never more than the pool the game asked for, with no page mapping at all, and a line each second tells what was handed out and given back. Off until a run with it stays up |
 | `RAVANA_CARD_LEVELS` | `1` | off | The game's streamed texture levels live on the card instead of in its memory: the parts of its mip streaming that put levels into memory, give memory back, read it or point views at it are taken over together, each checked against the known build first, or none at all. Levels read from disk land in buffers of their own, are laid out for the card there and copied into textures of their own ahead of the next submission, the levels a change keeps copied on the card. A line each second tells what moved: level sets handed out, grown, shrunk and given back, reads and their megabytes, card copies, views and textures exchanged. Run it with `RAVANA_STREAM_ARENA=1` |
+| `RAVANA_LOADED_ON_CARD` | `1` | off | With `RAVANA_CARD_LEVELS=1`, the textures the game places from a streamed resource's memory go to the card at their placement and live there alone: the game's readers of such textures on the processor are taken over together, or none at all, and read plain images of their levels instead. A line each second tells the textures taken, refused and let go, the levels read back, and the pages given up |
+| `RAVANA_LOADED_PAGES` | `0` | on | With loaded textures on the card and `RAVANA_STREAM_ARENA=1`, the pages they were placed in are given up at the end of each placement, the system dropping their contents; `0` keeps them |
 | `RAVANA_KEPT_LEVELS` | `0` | on | With `RAVANA_CARD_LEVELS=1`, streamed levels no texture shows any more stay on the card while its budget leaves room, the least recently kept going first, and a texture streamed again takes them with no read. A line each second tells what was answered, kept and dropped, beside the card's use against the line it is kept under. `0` lets them go at once |
 | `RAVANA_KEPT_CHECK` | `1` | off | With kept levels, the levels a kept texture answers are still read, laid out and compared with it piece by piece, the kept line telling the pieces that matched and those that differed. For finding faults; it costs the reads kept levels save |
 | `RAVANA_PORT_CONSTANTS` | `1` | off | Gives out the pages of the game's 32-bit heap in address order, so the reservation becomes one stretch of its section. Only fresh pages move |
@@ -1042,11 +1050,13 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_WC_NO_BACK_MIN_KB` | KiB | 1024 | The least size of a copy of write-combined memory whose shaders' writes stay on the card |
 | `RAVANA_EXACT_POOL_MB` | MiB, `0` for none | 320, or 256 with limited RAM | The most memory kept for reuse by the pool of exact copies of buffer views; the sweep trims it, and drains it while the PC is short of memory. `0` keeps no pool |
 | `RAVANA_UPLOAD_AHEAD` | `0` | on | While unfilled textures show grey, the first upload of a texture that shaders pick by index is read, detiled and copied by two threads of their own on a copy queue of their own instead of with the frame that asked for it, at most 96 MiB at a time, and the texture shows once it is there. `0` uploads it in the asking frame's lists, within the staging budget, as before |
+| `RAVANA_REUPLOAD_AHEAD` | `1` | off | A texture the texture pass finds changed in memory after its upload is read and detiled by a thread of its own while the frame is still being recorded, and the frame's submission takes those bytes rather than read the texture again, as long as its memory still holds them; the copy itself is still made by the submission, so nothing shows an older picture. Off, it is read in the submission |
 | `RAVANA_LEVELS_BY_VIEWS` | `0` | on | A copy of a placed texture holds only the levels the game's views in its descriptor heaps show: made from their lowest level where another view asked for the whole texture, and made again from there when it holds levels below every level viewed, so levels whose memory the game never streamed are not uploaded as black. `0` keeps a copy whole once any view asked for level 0 |
 | `RAVANA_PARTIAL_UPLOADS` | `1` | off | A texture whose memory the game has not mapped all of yet is never uploaded with black where pages are missing: its copy holds the coarser levels whose memory is all there, shown blurred rather than black or patched, and grows to the finer levels within a few frames of their memory coming; a texture none of whose memory is there yet, as at a cut, reads a neutral grey (a flat normal for normal maps, a middling roughness, cover just under a half so hair and leaves stay unseen rather than grey sheets) until its smallest levels come. `1` uploads what can be read with black for the rest, fills an unfilled copy with black, and lets grey textures show whatever their copies hold once their wait is over, as before |
 | `RAVANA_TEXTURE_HOLDS` | `0` | on | A texture slot the game rewrites with the same texture, at the same address with the same description, keeps showing its old picture until the texture's new copy is filled, as after the game streams a texture out and back, for 120 frames at most; a slot rewritten with any other texture shows the new one at once. `0` shows the new copy at once, grey or blank until it fills |
 | `RAVANA_TEXTURE_REGISTRY` | `1`, `2` | off | Placed textures taken at the game's own view writes, as the game says their levels are complete: at `1` in shadow, their levels read and detiled on a texture thread of their own and let go, counted on a line each second, nothing shown; at `2` their host textures are filled by one copy list ahead of each frame's lists and shown by their slots once no earlier frame can read them unfilled, with no uploads asked of the frame's lists, and bakes read them as filled. Entries leave when the game gives their memory back, heard at its streaming pager's releases or the arena's, or after a while unseen |
 | `RAVANA_UPLOAD_STAGE_MS` | milliseconds, 1 or more | 8 | How long staging texture uploads may take in one window |
+| `RAVANA_STAGING_CAP_MB` | MiB, 1 or more | off | The most texture data staged for upload that submissions still on the card may hold. Past it, a submission that must upload a texture first waits until enough of them have come back, and uploads that may wait go with a later submission; a submission over it alone still goes. A line a second tells what was staged, what was held then and at most, and the waits with the longest |
 
 **Draws, lists and queues**
 
@@ -1103,7 +1113,8 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_TRAIL` | `0` | on | Keeps the last 96 things done to the card's objects, for the crash report when the card fails. `0` saves a little time a call |
 | `RAVANA_LOG_CREATES` | `1` | off | Logs every graphics object the game creates and every one freed at its last release, with where the game called from. For a crash on a freed object |
 | `RAVANA_KEEP_FREED` | `1` | off | Keeps graphics objects whole after their last release, so a run shows whether the game used one after letting it go. Memory grows |
-| `RAVANA_SHADER_SAVE` | a folder | none | Writes each shader the game uses there as `<hash>.<stage>.cdxil`, and its translation as `<hash>.<stage>.dxil`, for reporting one that draws wrongly |
+| `RAVANA_SHADER_SAVE` | a folder | none | Writes each shader the game uses there as `<hash>.<stage>.cdxil`, its translation as `<hash>.<stage>.dxil` and what that binds as `<hash>.<stage>.txt`, for reporting one that draws wrongly or writing its replacement |
+| `RAVANA_SHADER_REPLACE` | a folder | none | Takes each `<hash>.<stage>.dxil` there, a compiled program binding only what that shader's translation binds, in place of the translation's code, before the replacements built into Ravana; the log says each one taken or refused, with what the translation binds |
 | `RAVANA_IMAGE_WATCH` | `<name>=<offset>[:<bytes>]`, comma-separated, offsets in hex | none | Reads those words of the game's program image once a second and logs each change, to compare two runs' counters |
 
 </details>
@@ -1142,7 +1153,9 @@ The tools that check the programs Ravana writes:
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_DXIL` | the path of a `dxil.dll` | the newest Windows SDK's, then the one Windows finds | The DXIL validator that checks and signs the programs Ravana writes, for `ravana shaders --check`, tests and tools |
-| `RAVANA_PC_DXC` | the path of a `dxc.exe` | the newest Windows SDK's | The PC shader compiler that tests and `ravana-bench` compile HLSL with |
+| `RAVANA_PC_DXC` | the path of a `dxc.exe` | the newest Windows SDK's | The PC shader compiler that tests and `ravana-bench` compile HLSL with, and the build compiles Ravana's replacement programs with |
+| `RAVANA_BENCH_LIST` | a folder | none | `ravana-bench lift` writes there the console listing of each program it translates, and of each `RAVANA_BENCH_KEYS` names, as `<key>.txt` |
+| `RAVANA_BENCH_KEYS` | program keys, 16 hex digits each, comma-separated | none | Programs whose console listings `ravana-bench lift` writes as well, untranslated, to the folder `RAVANA_BENCH_LIST` names |
 
 </details>
 
@@ -1510,9 +1523,11 @@ tests worked out on the shader cores too, the console's picture but slow;
 `hardware`, the same rays through DirectX Raytracing 1.1 on the card's
 ray-tracing hardware, for cards with DXR 1.1, which every GeForce RTX card
 has; or `off`, the game told through its own settings to leave its traced
-shadows off, so it lights the world its other ways, with Ravana's estimate
-of the light that reaches shaded places on top if you ask for it
-(`dark_areas` sets how much).
+shadows off, so it lights the world its other ways. Where Ravana builds no
+structures for the game's rays to find, with `off` and with `software`
+today, Ravana's estimate of the light that reaches shaded places stands in
+for its traced light (`dark_areas` sets how much); with `hardware` the
+game's own traced light does.
 </details>
 
 <details>
@@ -1568,7 +1583,8 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Controllers, and the keyboard and mouse in menus and the first screens, every key changeable in `ravana.toml`
 - [x] Full screen on the NVIDIA card at the display's own resolution, with frames straight to the display
 - [x] Saves, kept safe in Ravana's data folder
-- [ ] **The story** ← loading into it is what is being fixed now
+- [x] The story, loaded and drawn on the graphics card, upscaled by DLSS
+- [ ] **The story's picture and speed** ← faces, dark interiors, the last flickering blocks and the frame rate are what is being fixed now
 
 <details>
 <summary><b>In detail</b></summary>
@@ -1590,7 +1606,7 @@ the extra lines go to the log file and the panel stays as it is.
   - [x] Every translated program passes Microsoft's validator, except 71 mesh programs whose output is larger than the validator's 32 KiB limit for mesh programs
   - [ ] The last 12 programs (in progress)
 
-**Graphics** ← it draws the game's menus and the intro video, and the story's load is next
+**Graphics** ← it draws the story; its picture and frame rate are being fixed
 - [x] Device, queues, fences and command lists
 - [x] The game's memory copied for the card, refreshed with only what the game wrote since
 - [x] Descriptor heaps on the card, with render-target, depth and buffer views
@@ -1598,7 +1614,9 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Pipelines built by background workers, and ahead of play by `ravana warm` from the book of those the game made
 - [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
 - [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
-- [ ] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline: built, checked on the card, not yet seen in play
+- [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline
+- [ ] DLSS Frame Generation, two to six frames shown for each drawn: built, being checked in play
+- [ ] Hardware ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card and its traced light run as ray queries (in progress)
 - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
 
 </details>
@@ -1615,16 +1633,15 @@ the extra lines go to the log file and the panel stays as it is.
   - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get`, `ravana census`, `ravana shaders` and the error screens
   - [x] The warm-up panel, and the run's log view: nothing above the panel, <kbd>L</kbd> switches to every line above a compact panel and back, and a line that repeats shows once with its count
   - [ ] The help (in progress)
-- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the optional downloads, your saves and your logs
+- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the game's own with the console's values, the optional downloads, your saves and your logs
+- [x] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>)
 
 **What comes after**
 - [ ] The start screen in full
-- [ ] The story loaded and drawn
 - [ ] The story at a steady 30 fps on the reference laptop
 - [ ] One-to-one mouse aim, and every key and prompt checked in play
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
-- [ ] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>): built, being checked in play
 - [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, the game's own (taking hold while you play with `RAVANA_LIVE_SETTINGS=1`), Stats and About; checking in play next
 
 ## Measured on the reference laptop

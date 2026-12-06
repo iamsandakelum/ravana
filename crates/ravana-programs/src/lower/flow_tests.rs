@@ -211,6 +211,7 @@ fn widens_the_skip_before_a_join_of_some_lane() {
             finished: made.finished.clone(),
             user_data: made.user_words.clone(),
             samplers: made.sampler_words.clone(),
+            structures: made.structures.clone(),
         };
         let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [0, lane, 0, 0]).collect();
         for ([first, second, third], expected) in shape.runs() {

@@ -83,7 +83,7 @@ const CONSTANT: Test = Test {
 /// The boolean store: the node table with its unique and if-then-else
 /// tables, and the atoms with the reverse-postorder index of the block
 /// each was born in.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Store {
     /// The nodes; 0 and 1 are the constants.
     nodes: Vec<Test>,
@@ -290,6 +290,59 @@ impl Store {
         };
         memo.insert(f, node);
         node
+    }
+
+    /// What may still hold of `f` once every atom born in a block whose
+    /// reverse-postorder place `gone` holds for is made again: `f` with
+    /// those atoms quantified away.
+    pub(crate) fn forget_where(&mut self, f: Node, gone: &dyn Fn(usize) -> bool) -> Node {
+        let mut memo = FastMap::default();
+        self.forget_where_in(f, gone, &mut memo)
+    }
+
+    /// [`Self::forget_where`] with the results of this call so far.
+    fn forget_where_in(
+        &mut self,
+        f: Node,
+        gone: &dyn Fn(usize) -> bool,
+        memo: &mut FastMap<Node, Node>,
+    ) -> Node {
+        if f.is_constant() {
+            return f;
+        }
+        if let Some(&node) = memo.get(&f) {
+            return node;
+        }
+        let test = self.test(f);
+        let low = self.forget_where_in(test.low, gone, memo);
+        let high = self.forget_where_in(test.high, gone, memo);
+        let born = self.atom_of(test.variable).map_or(0, |(_, born)| born);
+        let node = if gone(born) {
+            self.or(low, high)
+        } else {
+            self.make(test.variable, low, high)
+        };
+        memo.insert(f, node);
+        node
+    }
+
+    /// The function true where `atom` holds, when the store already has
+    /// its variable; none otherwise, and none is made.
+    pub(crate) fn existing(&mut self, atom: Atom) -> Option<Node> {
+        let variable = *self.variables.get(&atom)?;
+        Some(self.make(variable, Node::FALSE, Node::TRUE))
+    }
+
+    /// `f` with the variable `atom` tests, an atom's function, replaced by
+    /// the function `by`.
+    pub(crate) fn compose(&mut self, f: Node, atom: Node, by: Node) -> Node {
+        if atom.is_constant() {
+            return f;
+        }
+        let variable = self.variable(atom);
+        let high = self.restrict(f, variable, true);
+        let low = self.restrict(f, variable, false);
+        self.ite(by, high, low)
     }
 
     /// `f` with `variable` set to `value`.

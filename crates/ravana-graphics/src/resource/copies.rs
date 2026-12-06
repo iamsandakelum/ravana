@@ -1962,6 +1962,19 @@ pub struct Staged {
     digest: u64,
 }
 
+impl Staged {
+    /// The write log's stamp of the bytes staged.
+    pub const fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    /// The fingerprint of the bytes staged; 0 for a video's bytes
+    /// uploaded unread.
+    pub const fn digest(&self) -> u64 {
+        self.digest
+    }
+}
+
 /// Asks `list` for an upload of the title texture at `resource` into its
 /// copy, made now if it has none, before the list runs, spec 07 3.8's
 /// request at its plainest, for a draw or a title copy that reads it:
@@ -2053,6 +2066,9 @@ unsafe fn ask(
                 Some(changed) => upload.changed = changed,
                 None => return false,
             }
+            if upload.changed {
+                super::ahead::reread(&upload);
+            }
         }
     }
     list.ask_upload(upload);
@@ -2065,14 +2081,14 @@ unsafe fn ask(
 /// copy holds what memory holds before it stages an upload: none, the
 /// upload not asked, where the write log saw no write to its memory since
 /// the last upload and it is neither the texture's turn nor hot, or where
-/// the digest of its memory taken in place is the one its copy was filled
-/// with, counted as left out, the copy then noted as holding the memory
-/// as the log's stamp has it; else whether the digest found a change,
+/// the fingerprint of its memory taken where it lies, as
+/// [`super::prints`] takes it, is the one its copy was filled with,
+/// counted as left out, the copy then noted as holding the memory as the
+/// log's stamp has it; else whether the fingerprint found a change,
 /// which keeps guarded memory hot and has the submission stage the bytes
-/// unread. A copy never filled or filled without a digest, memory the
-/// write log cannot answer for, a texture without a console layout and
-/// memory not digested in place are asked as before, decided at
-/// submission.
+/// unread. A copy never filled or filled without a fingerprint, memory the
+/// write log cannot answer for and a texture without a console layout are
+/// asked as before, decided at submission.
 fn looked_in_pass(upload: &Upload) -> Option<bool> {
     let copy = &upload.copy;
     let held = copy.digest.load(Ordering::Acquire);
@@ -2089,7 +2105,7 @@ fn looked_in_pass(upload: &Upload) -> Option<bool> {
     if check == Check::Unwatched {
         return Some(false);
     }
-    let Some(digest) = digest_in_place(from, to - from) else {
+    let Some(digest) = super::prints::in_place(from, to - from) else {
         return Some(false);
     };
     if changed_found(copy, (check, frame), digest) {
@@ -2283,14 +2299,18 @@ impl Unwatched {
 /// faulting and every subresource of the copy detiled into a staging
 /// buffer at the host's footprints: due the first time, then when the
 /// write log says pages of the texture were written since the last
-/// upload; guarded pages the log saw no write to are digested all the
+/// upload; guarded pages the log saw no write to are looked at all the
 /// same on the texture's turn and while it is hot, as `due` says, and
-/// where the log cannot answer the bytes are digested at every asking, a
-/// video's uploaded unread, as [`Unwatched`] says; a digest that differs
-/// from the last upload's makes it due. One the pass found changed is
-/// due unread, its digest taken then. The digest of the bytes staged is
-/// noted with every upload but a video's taken unread, so that the pass
-/// can tell whether the copy still holds what memory holds; with
+/// where the log cannot answer the bytes are looked at every asking, a
+/// video's uploaded unread, as [`Unwatched`] says; a look takes the
+/// fingerprint of the memory, at most 48 KiB of it, as
+/// [`super::prints`] says, and one that differs from the last upload's
+/// makes it due. One the pass found changed is due unread, its
+/// fingerprint taken then, or taken as the reading ahead staged it while
+/// its memory holds what was read, as [`super::ahead`] says. The
+/// fingerprint of the bytes staged is noted
+/// with every upload but a video's taken unread, so that the pass can
+/// tell whether the copy still holds what memory holds; with
 /// `RAVANA_PASS_LOOKS` at 0 none is noted for an upload the write log
 /// called for, as before. A read that finds the memory not all there is
 /// never staged, as `left_partly` says, the copy left as it was and the
@@ -2338,6 +2358,11 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         count_upload(LEFT_OUT);
         return None;
     }
+    if upload.changed
+        && let Some(read) = super::ahead::take_reread(upload, (from, size))
+    {
+        return Some(read);
+    }
     let unwatched = || {
         copy.unwatched
             .lock()
@@ -2349,7 +2374,9 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     };
     let taken = copy.taken.load(Ordering::Acquire);
     let looked = check != Check::Written && look != Look::Changing && !upload.changed;
-    let in_place = looked.then(|| digest_in_place(from, size)).flatten();
+    let in_place = looked
+        .then(|| super::prints::in_place(from, size))
+        .flatten();
     if in_place.is_some_and(|digest| !changed_found(copy, (check, frame), digest)) {
         count_upload(LEFT_OUT);
         return None;
@@ -2374,7 +2401,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         count_upload(UNREAD);
         0
     } else {
-        let digest = digest_of(&title);
+        let digest = super::prints::of(&title);
         let changed = !looked
             || match in_place {
                 Some(_) => taken == 0 || copy.digest.load(Ordering::Acquire) != digest,
@@ -2842,9 +2869,10 @@ impl Before {
 /// copy cut from a block of the card's memory after the aliasing barrier
 /// its piece takes, as the reference records one; the copy moved from its
 /// tracked state to copy-dest, which it is then, every subresource copied
-/// from the staging buffer, which the list holds, and what the copy holds
-/// noted. What it held and how it stood before, to put back should the
-/// list never go to the queue.
+/// from the staging buffer, which the list holds, counted among the bytes
+/// lead-ins hold on the card, `crate::list::staging`, and what the copy
+/// holds noted. What it held and how it stood before, to put back should
+/// the list never go to the queue.
 pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged) -> Before {
     let before = Before::of(copy);
     if copy.taken.load(Ordering::Acquire) == 0 && super::pool::in_card_block(copy.texture()) {
@@ -2865,7 +2893,7 @@ pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged)
     }
     copy.digest.store(staged.digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
-    list.hold_pooled(staged.buffer);
+    crate::list::staging::hold(list, staged.buffer);
     before
 }
 
