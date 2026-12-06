@@ -849,6 +849,7 @@ setting in `ravana.toml` that does the same thing.
 |---|---|---|---|
 | `RAVANA_PIPELINE_BOOK` | `0` | on for every game the launcher starts | Records every pipeline the game creates in `known-shaders.bin` and `known-pipelines.bin` beside the pipeline library, for `ravana warm` to build ahead. `0` stops the recording |
 | `RAVANA_PIPELINE_WAIT_MS` | milliseconds | 500 | How long a frame waits in all for graphics pipelines still building, passes over the whole screen aside; a draw whose pipeline is not ready by then is left out of that frame. Lower it for less stutter, at the cost of missing draws |
+| `RAVANA_PIPELINE_WAIT_FIRST` | `1` | off | A draw waits for a pipeline still building only in the frame the pipeline was first asked for in, within that frame's waits (`RAVANA_PIPELINE_WAIT_MS`, `RAVANA_SCREEN_WAIT_MS`); in every later frame such a draw is left out at once, rather than holding the threads that apply the game's list calls frame after frame |
 | `RAVANA_PIPELINE_WAIT_SHARED` | `0` | on | One pipeline wait takes all that is left of the frame's wait, so other threads of the frame do not wait too. `0` counts only the time each wait took |
 | `RAVANA_PIPELINE_LOWEST` | `0` | on | Pipeline workers run at the lowest priority. `0` runs them below normal, building faster at the game's cost |
 | `RAVANA_PIPELINE_SLOW` | `0` | on | Pipelines an earlier run took a second or more to build are built by at most a quarter of the workers at once. `0` lifts the limit |
