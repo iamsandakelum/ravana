@@ -414,7 +414,7 @@ impl Attempt<'_> {
     /// written in the block being lowered; for an input read in the
     /// program's first block while every lane runs it, the current block,
     /// as an input is the same wherever it is read and what that block
-    /// makes reaches every later one.
+    /// makes reaches every later one, unless `RAVANA_START_MASKS=0`.
     ///
     /// # Errors
     ///
@@ -423,7 +423,9 @@ impl Attempt<'_> {
     fn meeting_block(&self, written: Option<usize>, block: Block) -> Result<Block, &'static str> {
         match written {
             Some(written) if written == self.site.block => Ok(block),
-            None if self.site.block == 0 && self.every_lane(0) => Ok(self.current),
+            None if self.switches.start_masks && self.site.block == 0 && self.every_lane(0) => {
+                Ok(self.current)
+            }
             _ => Err(AFTER_BLOCK),
         }
     }
@@ -490,7 +492,7 @@ impl Attempt<'_> {
                         let written = match self.defs.get(value.0 as usize) {
                             Some(&Def::Op { site, .. }) => site.block,
                             Some(&Def::Phi { block: joined, .. }) => joined,
-                            Some(Def::Input(_)) => 0,
+                            Some(Def::Input(_)) if self.switches.start_masks => 0,
                             _ => continue,
                         };
                         if counted

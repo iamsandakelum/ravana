@@ -67,6 +67,36 @@ const TWIN_WRITES: u32 = UNORDERED_ACCESS | COPY_DEST;
 /// depends on changes.
 static EPOCHS: AtomicU64 = AtomicU64::new(1);
 
+/// A hasher for the keys a list looks its copies up by, their addresses
+/// and serials: one multiplication and a shift spread them, where the
+/// standard hasher's rounds would cost more than the look they serve,
+/// asked for each texture of each call.
+#[derive(Debug, Default, Clone, Copy)]
+struct Spread(u64);
+
+impl std::hash::Hasher for Spread {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(u64::try_from(value).unwrap_or(u64::MAX));
+    }
+}
+
+/// Places in a list's own records by key, through [`Spread`].
+type Places<K> = HashMap<K, usize, std::hash::BuildHasherDefault<Spread>>;
+
 /// Lists made so far, which number them in the device's removal records.
 static LISTS_MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -207,6 +237,8 @@ pub struct HostList {
     /// The title textures' copies it moves, each with the state it takes
     /// the copy in and the one it leaves it in.
     states: Vec<Noted>,
+    /// The place of each copy among `states`, by the copy's address.
+    state_places: Places<usize>,
     /// Scratch descriptor slots its commands read, as (heap, first slot,
     /// count), given back once it has run.
     slots: Vec<(Arc<PcHeap>, u32, u32)>,
@@ -245,6 +277,8 @@ pub struct HostList {
     /// The title textures it reads whose uploads are decided at
     /// submission, one for each copy.
     uploads: Vec<Upload>,
+    /// The place of each upload among `uploads`, by its copy's serial.
+    upload_places: Places<u64>,
     /// The PC descriptor heaps its commands bind, kept while it may run.
     kept: Vec<Arc<PcHeap>>,
     /// What else its commands read or write, kept while it may run: the
@@ -436,6 +470,7 @@ impl HostList {
             open: true,
             held: Vec::new(),
             states: Vec::new(),
+            state_places: Places::default(),
             slots: Vec::new(),
             indirect: crate::draw::clamp::ListIndirect::default(),
             scratch: crate::draw::scratch::Scratch::default(),
@@ -449,6 +484,7 @@ impl HostList {
             opened_seen: 0,
             sent_under: 0,
             uploads: Vec::new(),
+            upload_places: Places::default(),
             kept: Vec::new(),
             alive: Vec::new(),
             pooled: Vec::new(),
@@ -769,10 +805,11 @@ impl HostList {
     /// Moves `copy` to `wanted` as [`HostList::want`] says, its twin left
     /// as it is.
     fn want_plain(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        let key = Arc::as_ptr(copy).addr();
         if let Some(noted) = self
-            .states
-            .iter_mut()
-            .find(|noted| Arc::ptr_eq(&noted.copy, copy))
+            .state_places
+            .get(&key)
+            .and_then(|&place| self.states.get_mut(place))
         {
             if noted.end != wanted {
                 transition(&self.list, copy.texture(), noted.end, wanted);
@@ -781,6 +818,7 @@ impl HostList {
             return;
         }
         self.worked = true;
+        self.state_places.insert(key, self.states.len());
         self.states.push(Noted {
             copy: Arc::clone(copy),
             start: wanted,
@@ -796,9 +834,9 @@ impl HostList {
     /// The state this list leaves `copy` in so far; none when it does not
     /// move it.
     pub fn state_of(&self, copy: &Arc<PcTexture>) -> Option<u32> {
-        self.states
-            .iter()
-            .find(|noted| Arc::ptr_eq(&noted.copy, copy))
+        self.state_places
+            .get(&Arc::as_ptr(copy).addr())
+            .and_then(|&place| self.states.get(place))
             .map(|noted| noted.end)
     }
 
@@ -831,8 +869,10 @@ impl HostList {
     /// copies joins into one range, from the lowest address asked to the
     /// highest end. Nothing for the title's graphics heap fed on the card,
     /// which the title's statements feed, nor for a copy only the card's
-    /// bytes fill; a range first asked over a buffer taken as the card's is
-    /// counted, as title memory there is not what the card wrote.
+    /// bytes fill; a range first asked over the alias pool is counted, as
+    /// title memory there is not what the card wrote. One over a buffer
+    /// taken as the card's is not: the refresh leaves the take's bytes alone
+    /// and the submission copies them in from the take's copy.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
         if copy.is_fed() {
             if let Some(object) = copy.object().filter(|object| object.lock_open()) {
@@ -848,7 +888,6 @@ impl HostList {
             *to = (*to).max(end);
             return;
         }
-        memory::taken::note_read(memory::taken::Reader::Refresh, address, length);
         memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
         self.refreshing.insert(copy.serial(), self.steps.len());
         self.steps.push(Step::Refresh {
@@ -1118,14 +1157,16 @@ impl HostList {
     /// as [`Upload::join`] joins them.
     pub fn ask_upload(&mut self, upload: Upload) {
         let serial = upload.copy.serial();
-        match self
-            .uploads
-            .iter_mut()
-            .find(|known| known.copy.serial() == serial)
+        if let Some(known) = self
+            .upload_places
+            .get(&serial)
+            .and_then(|&place| self.uploads.get_mut(place))
         {
-            Some(known) => known.join(&upload),
-            None => self.uploads.push(upload),
+            known.join(&upload);
+            return;
         }
+        self.upload_places.insert(serial, self.uploads.len());
+        self.uploads.push(upload);
     }
 
     /// The uploads it asked for.
@@ -1312,6 +1353,7 @@ impl HostList {
         self.scratch.reset();
         self.tables.reset();
         self.states.clear();
+        self.state_places.clear();
         self.steps.clear();
         self.refreshing.clear();
         self.declared.clear();
@@ -1320,6 +1362,7 @@ impl HostList {
         self.open_uses.clear();
         self.opened_seen = 0;
         self.uploads.clear();
+        self.upload_places.clear();
         self.kept.clear();
         self.alive.clear();
         self.fills = FillUses::default();
