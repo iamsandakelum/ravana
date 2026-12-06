@@ -51,7 +51,7 @@ const STREAMLINE_FILES: [&str; 8] = [
 const FIDELITYFX_TAG: &str = "v2.4.0";
 
 /// FidelityFX files and the SHA-256 of the copies Ravana knows, or `None`
-/// where only AMD's signature vouches for the file.
+/// where only AMD's signature vouches for the file; every one is known.
 const FIDELITYFX_FILES: [(&str, Option<&str>); 3] = [
     (
         "amd_fidelityfx_loader_dx12.dll",
@@ -61,7 +61,10 @@ const FIDELITYFX_FILES: [(&str, Option<&str>); 3] = [
         "amd_fidelityfx_framegeneration_dx12.dll",
         Some("E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6"),
     ),
-    ("amd_fidelityfx_upscaler_dx12.dll", None),
+    (
+        "amd_fidelityfx_upscaler_dx12.dll",
+        Some("AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"),
+    ),
 ];
 
 /// The Direct3D 12 Agility runtime version.
@@ -820,7 +823,7 @@ fn streamline(panel: &mut Panel, target: &Path) -> Result<()> {
 fn fidelityfx_source() -> Source {
     Source {
         words: "get fsr",
-        context: String::from("AMD FSR 3.1"),
+        context: String::from("AMD FSR 3.1 and 4"),
         from: vec![
             plain(Extra::Fsr.origin()),
             dot(),
@@ -1161,10 +1164,10 @@ pub(crate) mod tests {
     }
 
     /// A download reads as here once every file it needs is in its folder
-    /// under the extras: all eight of Streamline's, the two FidelityFX files
-    /// whose hashes Ravana knows, without the upscaler the release may
-    /// lack, and the Agility runtime without its package; one file gone
-    /// and it is not. Each names its release and about what it fetches.
+    /// under the extras: all eight of Streamline's, the three FidelityFX
+    /// files, whose hashes Ravana knows, and the Agility runtime without
+    /// its package; one file gone and it is not. Each names its release and
+    /// about what it fetches.
     #[test]
     fn reads_what_is_here() {
         let home = tempfile::tempdir().unwrap();
@@ -1174,7 +1177,7 @@ pub(crate) mod tests {
         assert_eq!(kept(&config), [Extra::Fsr]);
         let fsr = extras(&config).join("amd-fidelityfx-v2.4.0");
         assert!(fsr.join("amd_fidelityfx_loader_dx12.dll").is_file());
-        assert!(!fsr.join("amd_fidelityfx_upscaler_dx12.dll").exists());
+        assert!(fsr.join("amd_fidelityfx_upscaler_dx12.dll").is_file());
         place(&config, Extra::D3d12).unwrap();
         place(&config, Extra::Dlss).unwrap();
         assert_eq!(kept(&config), Extra::ALL);
@@ -1248,19 +1251,19 @@ pub(crate) mod tests {
 
     /// The frame `ravana get fsr` leaves, as the mockup draws it.
     const FSR: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 1.0.0 · get fsr                                           AMD FSR 3.1 │
+│ RAVANA 1.0.0 · get fsr                                     AMD FSR 3.1 and 4 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      AMD's GitHub · AMD FSR SDK v2.4.0                                  │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\amd-fidelityfx-v2.4.0            │
 │ checks    known SHA-256 hashes and AMD's signature                           │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ download    ══════════════════════ 6.6 MiB in 4.1 s                        │
+│ √ download    ══════════════════════ 83.3 MiB in 9.4 s                       │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ amd_fidelityfx_loader_dx12.dll                     1.2 MiB · signed by AMD │
-│ √ amd_fidelityfx_framegeneration_dx12.dll            5.4 MiB · signed by AMD │
-│ » amd_fidelityfx_upscaler_dx12.dll                       not in this release │
+│ √ amd_fidelityfx_loader_dx12.dll                    38.3 KiB · signed by AMD │
+│ √ amd_fidelityfx_framegeneration_dx12.dll           28.3 MiB · signed by AMD │
+│ √ amd_fidelityfx_upscaler_dx12.dll                  55.0 MiB · signed by AMD │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 2 files kept · 1 not in this release      AMD's licence is saved beside them │
+│ 3 files kept · 9.4 s                      AMD's licence is saved beside them │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 └──────────────────────────────────────────────────────────────────────────────┘";
@@ -1567,13 +1570,13 @@ pub(crate) mod tests {
         let fsr = frame(
             &fidelityfx,
             &into(&fidelityfx.folder),
-            "6.6 MiB in 4.1 s",
+            "83.3 MiB in 9.4 s",
             vec![
-                amd(&fidelityfx.files[0], mib(12)),
-                amd(&fidelityfx.files[1], mib(54)),
-                missing(&fidelityfx.files[2]),
+                amd(&fidelityfx.files[0], kib(383)),
+                amd(&fidelityfx.files[1], mib(283)),
+                amd(&fidelityfx.files[2], mib(550)),
             ],
-            footer(2, 1, Duration::from_millis(4_100)),
+            footer(3, 0, Duration::from_millis(9_400)),
         );
         assert_eq!(square(&fsr), FSR);
         let agility = agility_source();

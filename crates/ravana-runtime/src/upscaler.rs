@@ -1,9 +1,9 @@
-//! The game's path through its upscaler, for DLSS, spec 15 3.6.2: on a
-//! Series X running DLSS, the known build's changes that make it draw its
-//! scene at the mode's share of the output through its FidelityFX path are
-//! written over its mapped image after the output's, once every place has
-//! been checked to hold what that build has there. A Series S takes that
-//! path already, at its own sizes.
+//! The game's path through its upscaler, for DLSS and AMD FSR, spec 15
+//! 3.6.2: on a Series X running either, the known build's changes that
+//! make it draw its scene at the mode's share of the output through its
+//! FidelityFX path are written over its mapped image after the output's,
+//! once every place has been checked to hold what that build has there. A
+//! Series S takes that path already, at its own sizes.
 
 use ravana_core::Console;
 use ravana_core::graphics::Upscaling;
@@ -15,15 +15,17 @@ use crate::image::LoadedImage;
 /// The build the launcher found, by its BLAKE3 hash.
 static BUILD: Text = Text::new("RAVANA_BUILD");
 
-/// Changes the game in `image` to upscale through DLSS where DLSS runs,
-/// on `console`, and logs what it made of it.
+/// Changes the game in `image` to upscale through DLSS or FSR where one
+/// runs, on `console`, and logs what it made of it.
 pub(crate) fn apply(image: LoadedImage, console: Console) {
     let upscaling = ravana_graphics::effective::effective().upscaling.runs;
-    let Upscaling::Dlss(mode) = upscaling else {
-        return;
+    let mode = match upscaling {
+        Upscaling::Dlss(mode) => format!("DLSS {}", mode.name()),
+        Upscaling::Fsr(mode) => format!("FSR {}", mode.name()),
+        Upscaling::Game => return,
     };
     if console != Console::SeriesX {
-        tracing::info!(target: "display", "the Series S upscales through its own path, which DLSS takes as it is");
+        tracing::info!(target: "display", "the Series S upscales through its own path, which Ravana's upscaler takes as it is");
         return;
     }
     let known = BUILD
@@ -46,9 +48,9 @@ pub(crate) fn apply(image: LoadedImage, console: Console) {
     }
     for write in &writes {
         if let Err(error) = crate::output::write_bytes(image, write.rva, &write.bytes) {
-            tracing::error!(target: "display", rva = format_args!("{:#x}", write.rva), %error, "a change for DLSS could not be written");
+            tracing::error!(target: "display", rva = format_args!("{:#x}", write.rva), %error, "a change for Ravana's upscaler could not be written");
             return;
         }
     }
-    tracing::info!(target: "display", mode = mode.name(), scale, "the game draws its scene for DLSS at this share of the output");
+    tracing::info!(target: "display", mode, scale, "the game draws its scene for Ravana's upscaler at this share of the output");
 }

@@ -13,7 +13,7 @@
 
 use crate::display::{DisplayMode, FrameRate};
 use crate::graphics::{
-    DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, FrameGeneration, FrameKind, RayTracing,
+    DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, FrameGeneration, FrameKind, FsrMode, RayTracing,
     SHARPENING_AUTO, Sharpening, TextureDetail, Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST,
     VramLimit, auto_upscaling,
 };
@@ -292,7 +292,8 @@ impl Preset {
 
 /// What the settings' values are read against: the PC's main display and
 /// card, whether the card is an NVIDIA RTX card, the game's build, whether
-/// its ray-tracing structures are built and whether DLSS's files are here.
+/// its ray-tracing structures are built and whether DLSS's and AMD FSR's
+/// files are here.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -314,6 +315,8 @@ pub struct Context {
     pub structures: bool,
     /// Whether DLSS's files are here, so DLSS can run.
     pub dlss: bool,
+    /// Whether AMD FSR's files are here, so FSR can run.
+    pub fsr: bool,
 }
 
 impl Context {
@@ -430,19 +433,16 @@ fn frame_choices() -> [FrameGeneration; 6] {
 
 /// How `setting` reads in a list of settings with `config` against
 /// `context`: what a start cannot honour yet reads "not yet" in
-/// place of its note, FSR upscaling, FSR's frame generation, DLSS choosing
-/// its frames, ray tracing on the card's hardware and a borderless window
-/// among it.
+/// place of its note, FSR's frame generation, DLSS choosing its frames,
+/// ray tracing on the card's hardware and a borderless window among it.
 pub fn shown(setting: Setting, config: &Config, context: Context) -> Shown {
     let mut shown = value(setting, config, context);
-    let fsr = setting == Setting::Upscaling
-        && matches!(config.graphics.upscaling, Some(Upscaling::Fsr(_)));
     let frames = setting == Setting::FrameGeneration
         && !frame_choices().contains(&config.graphics.frame_generation);
     let rays =
         setting == Setting::RayTracing && !ray_choices().contains(&config.graphics.ray_tracing);
     let borderless = setting == Setting::Display && config.display == DisplayMode::Borderless;
-    if !setting.honoured() || fsr || frames || rays || borderless {
+    if !setting.honoured() || frames || rays || borderless {
         shown.note = vec![NOT_YET_BRIEF.to_owned()];
         NOT_YET_BRIEF.clone_into(&mut shown.brief);
     } else if !applies(setting, config, context) {
@@ -724,7 +724,13 @@ fn sharpening_shown(config: &Config, context: Context) -> Shown {
         Sharpening::Auto if dlss => {
             Shown::parts("auto", &[&format!("{auto} with DLSS")], auto.as_str())
         }
-        Sharpening::Auto => Shown::parts("auto", &["off with the game's own"], "off without DLSS"),
+        Sharpening::Auto => {
+            let other = match config.graphics.upscaling_runs(context.rtx, context.dlss) {
+                Upscaling::Fsr(_) => "off with FSR",
+                Upscaling::Game | Upscaling::Dlss(_) => "off with the game's own",
+            };
+            Shown::parts("auto", &[other], "off without DLSS")
+        }
         Sharpening::Strength(strength) if strength <= 0.0 || dlss => {
             Shown::new(strength_words(strength), "")
         }
@@ -762,16 +768,11 @@ const fn ray_choices() -> [RayTracing; 2] {
     [RayTracing::Off, RayTracing::Software]
 }
 
-/// The upscaling this build offers: Ravana's choice, the game's own and
-/// DLSS's modes.
+/// The upscaling this build offers: Ravana's choice, the game's own,
+/// DLSS's modes and AMD FSR's.
 fn upscaling_choices() -> Vec<Option<Upscaling>> {
     std::iter::once(None)
-        .chain(
-            Upscaling::ALL
-                .into_iter()
-                .filter(|upscaling| !matches!(upscaling, Upscaling::Fsr(_)))
-                .map(Some),
-        )
+        .chain(Upscaling::ALL.into_iter().map(Some))
         .collect()
 }
 
@@ -806,19 +807,18 @@ fn auto_shown(config: &Config, context: Context) -> Shown {
 }
 
 /// How `upscaling` reads with `config` against `context`: the game's own as
-/// the console; DLSS's mode with the size the game then draws its scene at
-/// for the output and that size's share of the output's pixels, or that
-/// its files are not here yet; AMD FSR as not in this build yet.
+/// the console; DLSS's or AMD FSR's mode with the size the game then draws
+/// its scene at for the output and that size's share of the output's
+/// pixels, or that its files are not here yet.
 fn upscaling_shown(upscaling: Upscaling, config: &Config, context: Context) -> Shown {
     let words = upscaling_words(upscaling);
-    let Upscaling::Dlss(mode) = upscaling else {
-        return match upscaling {
-            Upscaling::Fsr(_) => Shown::parts(words, &[NOT_YET], NOT_YET_BRIEF),
-            Upscaling::Game | Upscaling::Dlss(_) => Shown::parts(words, &["as the console"], ""),
-        };
+    let (here, get) = match upscaling {
+        Upscaling::Game => return Shown::parts(words, &["as the console"], ""),
+        Upscaling::Dlss(_) => (context.dlss, "get DLSS below"),
+        Upscaling::Fsr(_) => (context.fsr, "get FSR below"),
     };
-    if !context.dlss {
-        return Shown::parts(words, &["needs its files", "get DLSS below"], "no files");
+    if !here {
+        return Shown::parts(words, &["needs its files", get], "no files");
     }
     if config.console == Console::SeriesS {
         return Shown::parts(words, &["at the Series S's own sizes"], "");
@@ -830,7 +830,10 @@ fn upscaling_shown(upscaling: Upscaling, config: &Config, context: Context) -> S
         return Shown::new(words, "");
     };
     let size = format!("{}x{}", render.0, render.1);
-    if mode == DlssMode::Dlaa {
+    if matches!(
+        upscaling,
+        Upscaling::Dlss(DlssMode::Dlaa) | Upscaling::Fsr(FsrMode::Native)
+    ) {
         return Shown::parts(words, &[&size, "every pixel"], size.as_str());
     }
     let share = format!("{}% of the pixels", pixel_share(render, output));
@@ -1369,9 +1372,9 @@ mod tests {
     use crate::{Config, ConfigOverrides, Console, Output};
 
     use super::{
-        CONSOLE, Choice, Context, GAME_OWN, Handed, NOT_KNOWN, NOT_YET, NOT_YET_BRIEF, Preset,
-        RAYS_ONLY, Setting, State, applies, card_gigabytes, choices, default_words, honoured,
-        reset, shown, step, strength_words, value, why_not, writes,
+        CONSOLE, Choice, Context, GAME_OWN, Handed, NOT_KNOWN, NOT_YET_BRIEF, Preset, RAYS_ONLY,
+        Setting, State, applies, card_gigabytes, choices, default_words, honoured, reset, shown,
+        step, strength_words, value, why_not, writes,
     };
 
     /// No change to write.
@@ -1405,6 +1408,7 @@ mod tests {
             known: true,
             structures: false,
             dlss: false,
+            fsr: false,
         }
     }
 
@@ -1428,9 +1432,10 @@ mod tests {
     /// laptop's 1440p output: Ravana's choice first, DLSS Balanced there;
     /// the size DLSS draws and its share of the output's pixels, DLAA every
     /// pixel, the game's own as the console; the value set is marked;
-    /// without DLSS's files each DLSS mode says it needs them; an AMD FSR
-    /// mode set by hand is listed at the end, not honoured, as not in this
-    /// build yet.
+    /// without DLSS's files each DLSS mode says it needs them; AMD FSR's
+    /// modes follow, each with the size it draws and its share, native AA
+    /// every pixel, once FSR's files are here, and saying they need them
+    /// while they are not.
     #[test]
     fn upscaling_choices_read_for_this_pc() {
         let mut config = config(PathBuf::from("home"));
@@ -1441,7 +1446,7 @@ mod tests {
         };
         let listed = choices(Setting::Upscaling, &config, fetched);
         assert_eq!(
-            read_out(&listed),
+            read_out(&listed)[..7],
             [
                 "auto | DLSS Balanced · 1484x835 · 34% of the pixels",
                 "the game's own | as the console",
@@ -1452,6 +1457,7 @@ mod tests {
                 "DLSS Ultra Performance | 853x480 · 11% of the pixels",
             ]
         );
+        assert_eq!(listed.len(), 12);
         assert!(listed.iter().all(|choice| choice.honoured));
         assert_eq!(listed[4].shown.brief, "1484x835");
         let missing = choices(Setting::Upscaling, &config, laptop());
@@ -1461,13 +1467,29 @@ mod tests {
         );
         assert_eq!(missing[3].shown.brief, "no files");
         config.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
-        let hand = choices(Setting::Upscaling, &config, fetched);
-        assert_eq!(hand.len(), 8);
-        let last = &hand[7];
-        assert!(last.current && !last.honoured);
+        let amd = Context {
+            fsr: true,
+            ..fetched
+        };
+        let listed = choices(Setting::Upscaling, &config, amd);
         assert_eq!(
-            (last.shown.note_text().as_str(), last.shown.brief.as_str()),
-            (NOT_YET, NOT_YET_BRIEF)
+            read_out(&listed)[7..],
+            [
+                "AMD FSR Native AA | 2560x1440 · every pixel",
+                "*AMD FSR Quality | 1706x960 · 44% of the pixels",
+                "AMD FSR Balanced | 1505x847 · 35% of the pixels",
+                "AMD FSR Performance | 1280x720 · 25% of the pixels",
+                "AMD FSR Ultra Performance | 853x480 · 11% of the pixels",
+            ]
+        );
+        assert!(listed.iter().all(|choice| choice.honoured));
+        let unfetched = choices(Setting::Upscaling, &config, fetched);
+        assert_eq!(
+            (
+                unfetched[8].shown.note_text().as_str(),
+                unfetched[8].shown.brief.as_str()
+            ),
+            ("needs its files · get FSR below", "no files")
         );
     }
 
@@ -1707,10 +1729,10 @@ mod tests {
     }
 
     /// What the runtime does not take yet reads so and never changes:
-    /// frame generation and textures; DLSS upscaling, the frame rate, the
-    /// dark areas' light and pipelines built before play are honoured, DLSS
-    /// saying when its files are not here, and a borderless window, which
-    /// this build's fullscreen already is, is shown as stored but not
+    /// FSR's frame generation; DLSS and FSR upscaling, the frame rate, the
+    /// dark areas' light and pipelines built before play are honoured, each
+    /// upscaler saying when its files are not here, and a borderless window,
+    /// which this build's fullscreen already is, is shown as stored but not
     /// offered.
     #[test]
     fn honours_what_the_runtime_takes() {
@@ -1733,7 +1755,7 @@ mod tests {
         fsr.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
         assert_eq!(
             shown(Setting::Upscaling, &fsr, at).note_text(),
-            NOT_YET_BRIEF
+            "needs its files · get FSR below"
         );
         let frames = shown(Setting::FrameGeneration, &config, at);
         assert_eq!(frames.value, "DLSS 4x");

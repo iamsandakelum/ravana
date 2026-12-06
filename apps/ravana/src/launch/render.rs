@@ -1988,22 +1988,22 @@ mod tests {
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ upscaling                                    auto by default │
-│ » upscaling         < auto > · DLSS Balanced       │ ● auto                    DLSS Balanced · 1484x835           │
-│   sharpening          auto · 0.5 with DLSS         │   the game's own          as the console                     │
-│   frame generation    off                          │   DLAA                    2560x1440 · every pixel            │
-│   ray tracing         off · no rays                │   DLSS Quality            1706x960 · 44% of the pixels       │
-│   frame rate          30 a second · as the console │   DLSS Balanced           1484x835 · 34% of the pixels       │
-│   display             fullscreen                   │   DLSS Performance        1280x720 · 25% of the pixels       │
-│   output              auto · 2560x1440             │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
-│   textures            auto · on demand             │ Enter starts the game                                        │
-│   card memory         auto · 8 GB on this card     │ · the 4 saves are backed up first                            │
-│   dark areas          0.8 · Ravana's default       │ · the pipelines are built before play                        │
-│   console             Xbox Series X                │ · DLSS rebuilds 1484x835 to 2560x1440                        │
-│   pipelines           built before play            │ · NIS sharpens DLSS's picture at 0.5                         │
-├────────────────────────────────────────────────────┤ · fullscreen on the 2560x1600 display                        │
-│   get DLSS            ready · Streamline v2.14.16  │ · 30 frames a second, each shown 8 times                     │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · 13.5 GiB of memory, as on a Series X                       │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · this window becomes the game's panel                       │
+│ » upscaling         < auto > · DLSS Balanced       │ ● auto                       DLSS Balanced · 1484x835        │
+│   sharpening          auto · 0.5 with DLSS         │   the game's own             as the console                  │
+│   frame generation    off                          │   DLAA                       2560x1440 · every pixel         │
+│   ray tracing         off · no rays                │   DLSS Quality               1706x960 · 44% of the pixels    │
+│   frame rate          30 a second · as the console │   DLSS Balanced              1484x835 · 34% of the pixels    │
+│   display             fullscreen                   │   DLSS Performance           1280x720 · 25% of the pixels    │
+│   output              auto · 2560x1440             │   DLSS Ultra Performance     853x480 · 11% of the pixels     │
+│   textures            auto · on demand             │   AMD FSR Native AA          2560x1440 · every pixel         │
+│   card memory         auto · 8 GB on this card     │   AMD FSR Quality            1706x960 · 44% of the pixels    │
+│   dark areas          0.8 · Ravana's default       │   AMD FSR Balanced           1505x847 · 35% of the pixels    │
+│   console             Xbox Series X                │   AMD FSR Performance        1280x720 · 25% of the pixels    │
+│   pipelines           built before play            │   AMD FSR Ultra Performance  853x480 · 11% of the pixels     │
+├────────────────────────────────────────────────────┤ Enter starts the game                                        │
+│   get DLSS            ready · Streamline v2.14.16  │ · the 4 saves are backed up first                            │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play                        │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440                        │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
 │ is the one the console uses.                                                                                      │
@@ -2026,16 +2026,16 @@ mod tests {
 │   ray tracing         off · no rays                │ upscaler is the one the console uses.  │
 │   frame rate          30 a second · as the console │ ● auto                                 │
 │   display             fullscreen                   │   the game's own                       │
-│   output              auto · 2560x1440             │   DLAA                    2560x1440    │
-│   textures            auto · on demand             │   DLSS Quality            1706x960     │
-│   card memory         auto · 8 GB on this card     │   DLSS Balanced           1484x835     │
-│   dark areas          0.8 · Ravana's default       │   DLSS Performance        1280x720     │
-│   console             Xbox Series X                │   DLSS Ultra Performance  853x480      │
-│   pipelines           built before play            │ Enter starts the game                  │
-├────────────────────────────────────────────────────┤ · the 4 saves are backed up first      │
-│   get DLSS            ready · Streamline v2.14.16  │ · the pipelines are built before play  │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · DLSS rebuilds 1484x835 to 2560x1440  │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · NIS sharpens DLSS's picture at 0.5   │
+│   output              auto · 2560x1440             │   DLAA                       2560x1440 │
+│   textures            auto · on demand             │   DLSS Quality               1706x960  │
+│   card memory         auto · 8 GB on this card     │   DLSS Balanced              1484x835  │
+│   dark areas          0.8 · Ravana's default       │   DLSS Performance           1280x720  │
+│   console             Xbox Series X                │   DLSS Ultra Performance     853x480   │
+│   pipelines           built before play            │   AMD FSR Native AA          2560x1440 │
+├────────────────────────────────────────────────────┤   AMD FSR Quality            1706x960  │
+│   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Balanced           1505x847  │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │   AMD FSR Performance        1280x720  │
+│   get D3D12           ready · Agility SDK 1.614.1  │   AMD FSR Ultra Performance  853x480   │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2180,11 +2180,11 @@ mod tests {
         let (row, rays) = (at("dark areas"), at("ray tracing"));
         assert_eq!(
             lines[row],
-            "│   dark areas          0.8 · not with ray tracing   │ · the pipelines are built before play                        │"
+            "│   dark areas          0.8 · not with ray tracing   │   AMD FSR Balanced           1505x847 · 35% of the pixels    │"
         );
         assert_eq!(
             lines[rays],
-            "│   ray tracing         hardware · not yet           │   DLSS Quality            1706x960 · 44% of the pixels       │"
+            "│   ray tracing         hardware · not yet           │   DLSS Quality               1706x960 · 44% of the pixels    │"
         );
         for (index, line) in lines
             .iter()
@@ -2702,7 +2702,7 @@ mod tests {
 │   get D3D12           not here · about 3 MB        │ · Ravana plans for the card's 8 GB                           │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
-│ signature. Nothing uses it yet.                                                                                   │
+│ signature. FSR upscaling uses it.                                                                                 │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter fetch · Esc quit · G game · S saves · L log · R reset                                         arrows choose │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤

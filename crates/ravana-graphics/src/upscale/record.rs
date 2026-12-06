@@ -188,13 +188,30 @@ pub fn counts_since() -> [u64; 5] {
         .map(|count| count.swap(0, Ordering::Relaxed))
 }
 
-/// Says `why` the game's own upscaling ran, once for each reason.
+/// Says `why` the upscaler Ravana runs left an upscaling to the game's
+/// own, or to a plain scale, once for each reason.
 pub fn refused(why: &'static str) {
     let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
     if !said.contains(&why) {
         said.push(why);
-        tracing::warn!(target: "d3d12", "DLSS left an upscaling to the game's own: {why}");
+        let upscaler = match crate::effective::effective().upscaling.runs {
+            ravana_core::graphics::Upscaling::Fsr(_) => "FSR",
+            _ => "DLSS",
+        };
+        tracing::warn!(target: "d3d12", "{upscaler} left an upscaling to the game's own: {why}");
     }
+}
+
+/// Notes that an upscaler of Ravana's was asked to upscale from `render`
+/// to `output`, for Ravana's panels.
+pub(super) fn note_sizes(render: [u32; 2], output: [u32; 2]) {
+    SIZES.store(packed(render, output), Ordering::Relaxed);
+}
+
+/// Notes that the game let go of the upscaler the panels' sizes were last
+/// asked of.
+pub(super) fn upscaler_let_go() {
+    SIZES.store(0, Ordering::Relaxed);
 }
 
 /// The model `RAVANA_DLSS_PRESET` names, read once: the default for none
@@ -248,7 +265,7 @@ fn wanted(request: &Request, index: usize) -> u32 {
 /// colour, depth, motion vectors and output there, sizes not empty, and
 /// every texture given a copy on the card that can be in the state DLSS is
 /// told.
-fn check(request: &Request) -> Result<(), &'static str> {
+pub(super) fn check(request: &Request) -> Result<(), &'static str> {
     if [COLOUR, DEPTH, MOTION, OUTPUT]
         .into_iter()
         .any(|index| request.textures[index].0 == 0)
@@ -380,7 +397,7 @@ pub fn take(request: &Request) -> Outcome {
 /// keep is told in the common state, a laid one taken to the common layout
 /// until the evaluation is recorded, as Streamline moves it from there and
 /// back.
-fn ready(
+pub(super) fn ready(
     list: &mut HostList,
     request: &Request,
     index: usize,
