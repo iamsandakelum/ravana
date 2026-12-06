@@ -2,14 +2,15 @@
 //! the ground inside a thin edge, the strip from pink to blue along its
 //! top, each line's text laid over the ground by the letters' coverage and
 //! in capitals only, the rules between sections, the history strips'
-//! filled areas beside their underlined labels, and the stacked bars with
-//! their parts' names inside. The spacing follows the rows' letters, so a
-//! panel drawn for a larger output is larger in the same proportions.
+//! filled areas across the panel with their underlined labels over their
+//! left ends, and the stacked bars with their parts' names inside. The
+//! spacing follows the rows' letters, so a panel drawn for a larger output
+//! is larger in the same proportions.
 
 use ravana_sys::font::Letters;
 
 use super::panel::{
-    Colour, EDGE, GROUND, LABEL, Line, Panel, Part, STRIP, Size, Span, TRACK, VALUE,
+    Colour, EDGE, GOLD, GROUND, LABEL, Line, Padding, Panel, Part, STRIP, Size, Span, TRACK, VALUE,
 };
 
 /// The letters a panel is drawn with, at each size.
@@ -34,9 +35,6 @@ impl Type {
     }
 }
 
-/// The small letters a history strip's label takes, with the room after it.
-const LABEL_COLUMNS: u32 = 7;
-
 /// The pixels a history strip gives each value.
 const SLOT: u32 = 2;
 
@@ -53,6 +51,8 @@ pub(super) struct Look {
     cells: [(u32, u32); 3],
     /// Between the panel's edges and what it holds.
     margin: u32,
+    /// Round the line of a slim panel: a quarter of its letters' height.
+    slim: u32,
     /// Below each line.
     gap: u32,
     /// The height of the strip along the top.
@@ -70,9 +70,10 @@ impl Look {
         Self {
             cells: [letters.large.cell, letters.plain.cell, letters.small.cell],
             margin: (height * 9 / 10).max(3),
-            gap: (height * 3 / 10).max(1),
+            slim: (letters.large.cell.1 / 4).max(2),
+            gap: (height / 5).max(1),
             edge: (height / 6).max(2),
-            strip: (height * 8 / 5).max(4),
+            strip: (height * 6 / 5).max(4),
             pad: (letters.small.cell.1 / 6).max(1),
         }
     }
@@ -90,7 +91,7 @@ impl Look {
     fn height(&self, line: &Line) -> u32 {
         match line {
             Line::Text { size, .. } => self.cell(*size).1 + self.gap,
-            Line::Rule => 1 + self.gap,
+            Line::Heading(_) => self.cell(Size::Small).1 + self.gap,
             Line::Strip { .. } => self.strip + self.gap,
             Line::Bar(_) => self.cell(Size::Small).1 + 2 * self.pad + self.gap,
         }
@@ -104,12 +105,22 @@ impl Look {
                 let between = u32::from(!left.is_empty() && !right.is_empty());
                 (letters_in(left) + letters_in(right) + between) * self.cell(*size).0
             }
-            Line::Strip { label, .. } => {
+            Line::Strip { label, .. } | Line::Heading(label) => {
                 let label = u32::try_from(label.chars().count()).unwrap_or(u32::MAX);
-                (label.max(LABEL_COLUMNS) + 1) * self.cell(Size::Small).0
+                (label + 2) * self.cell(Size::Small).0
             }
-            Line::Rule | Line::Bar(_) => 0,
+            Line::Bar(_) => 0,
         }
+    }
+
+    /// The room inside `panel`'s edge: at its sides, above its first line
+    /// under the strip along its top, and below its last line's gap.
+    fn padding(&self, panel: &Panel) -> (u32, u32, u32) {
+        let room = match panel.padding {
+            Padding::Roomy => self.margin,
+            Padding::Slim => self.slim,
+        };
+        (room, room, room.saturating_sub(self.gap))
     }
 
     /// The width and height of `panel`, in pixels.
@@ -121,11 +132,8 @@ impl Look {
             .map(|line| self.needs(line))
             .fold(least, u32::max);
         let lines: u32 = panel.lines.iter().map(|line| self.height(line)).sum();
-        let bottom = self.margin.saturating_sub(self.gap);
-        (
-            2 * self.margin + inner,
-            self.edge + self.margin + lines + bottom,
-        )
+        let (sides, above, below) = self.padding(panel);
+        (2 * sides + inner, self.edge + above + lines + below)
     }
 }
 
@@ -241,14 +249,15 @@ fn lightness(colour: Colour) -> u32 {
 /// Draws `panel` with `letters` spaced as `look` says into `picture`.
 pub(super) fn paint(panel: &Panel, letters: &Type, look: &Look, picture: &mut Picture) {
     picture.reset(look.size(panel));
-    let sides = (look.margin, picture.width.saturating_sub(look.margin));
-    let mut top = look.edge + look.margin;
+    let (room, above, _) = look.padding(panel);
+    let sides = (room, picture.width.saturating_sub(room));
+    let mut top = look.edge + above;
     for line in &panel.lines {
         match line {
             Line::Text { size, left, right } => {
                 text(picture, letters.at(*size), sides, top, (left, right));
             }
-            Line::Rule => picture.fill((sides.0, top), (sides.1, top + 1), EDGE),
+            Line::Heading(title) => heading(picture, &letters.small, sides, top, title),
             Line::Strip {
                 label,
                 values,
@@ -273,8 +282,8 @@ pub(super) fn paint(panel: &Panel, letters: &Type, look: &Look, picture: &mut Pi
     frame(picture, look.edge);
 }
 
-/// Draws the thin edge round `picture` and the strip from pink to blue
-/// `edge` pixels high along its top.
+/// Draws the thin edge round `picture` and the strip `edge` pixels high
+/// along its top, running through [`STRIP`]'s colours left to right.
 fn frame(picture: &mut Picture, edge: u32) {
     let (width, height) = (picture.width, picture.height);
     picture.fill((0, height.saturating_sub(1)), (width, height), EDGE);
@@ -282,9 +291,35 @@ fn frame(picture: &mut Picture, edge: u32) {
     picture.fill((width.saturating_sub(1), 0), (width, height), EDGE);
     let last = width.saturating_sub(1).max(1);
     for x in 0..width {
-        let along = u8::try_from(x * 255 / last).unwrap_or(u8::MAX);
-        picture.fill((x, 0), (x + 1, edge), blend(STRIP[0], STRIP[1], along));
+        let along = x * 510 / last;
+        let (from, to, by) = if along < 255 {
+            (STRIP[0], STRIP[1], along)
+        } else {
+            (STRIP[1], STRIP[2], along - 255)
+        };
+        let by = u8::try_from(by).unwrap_or(u8::MAX);
+        picture.fill((x, 0), (x + 1, edge), blend(from, to, by));
     }
+}
+
+/// Draws a section's `title` with `letters` in gold at `top` from `sides`'
+/// left, and a thin rule running on from it to the right, level with the
+/// middle of its letters.
+fn heading(
+    picture: &mut Picture,
+    letters: &Letters,
+    (left, right): (u32, u32),
+    top: u32,
+    title: &str,
+) {
+    let text = Span {
+        text: title.to_owned(),
+        colour: GOLD,
+    };
+    let ended = write(picture, letters, (left, top), right, &text);
+    let (cell_width, cell_height) = letters.cell;
+    let level = top + letters.baseline.saturating_sub(cell_height / 4);
+    picture.fill((ended + cell_width / 2, level), (right, level + 1), EDGE);
 }
 
 /// Writes `span` with `letters` from `x`, `top`, a letter each cell, in
@@ -337,12 +372,12 @@ fn text(
     }
 }
 
-/// Draws a history strip across `sides` from `top` to `bottom`: its label
-/// with `letters` at the left, centred in its height and underlined in its
-/// colour, then its values as an area filled in that colour over the
-/// track, the newest against the right, [`SLOT`] pixels each, as many as
-/// fit, the area's top a line of the colour itself, joined from one value
-/// to the next.
+/// Draws a history strip across `sides` from `top` to `bottom`: its values
+/// as an area filled in its colour over the track, the newest against the
+/// right, [`SLOT`] pixels each, as many as fit, the area's top a line of
+/// the colour itself, joined from one value to the next; then its label
+/// with `letters` over the area's left end, on a patch of the ground and
+/// underlined in the colour.
 fn strip(
     picture: &mut Picture,
     letters: &Letters,
@@ -350,25 +385,9 @@ fn strip(
     (top, bottom): (u32, u32),
     (label, values, colour): (&str, &[u8], Colour),
 ) {
-    let (cell_width, cell_height) = letters.cell;
-    let label_top = top + (bottom - top).saturating_sub(cell_height) / 2;
-    let ended = write(
-        picture,
-        letters,
-        (left, label_top),
-        right,
-        &Span {
-            text: label.to_owned(),
-            colour: LABEL,
-        },
-    );
-    let thick = (cell_height / 12).max(1);
-    let under = (label_top + letters.baseline + thick).min(bottom.saturating_sub(thick));
-    picture.fill((left, under), (ended, under + thick), colour);
-    let start = (left + LABEL_COLUMNS * cell_width).min(right);
-    picture.fill((start, top), (right, bottom), TRACK);
+    picture.fill((left, top), (right, bottom), TRACK);
     let room = bottom - top;
-    let fit = index((right - start) / SLOT);
+    let fit = index((right - left) / SLOT);
     let shown = &values[values.len().saturating_sub(fit)..];
     let filled = blend(TRACK, colour, AREA);
     let mut x = right - u32::try_from(shown.len()).unwrap_or(0) * SLOT;
@@ -383,6 +402,20 @@ fn strip(
         before = Some(peak);
         x += SLOT;
     }
+    let (cell_width, cell_height) = letters.cell;
+    let thick = (cell_height / 12).max(1);
+    let indent = left + cell_width / 2;
+    let label_top = top + thick;
+    let letters_wide = u32::try_from(label.chars().count()).unwrap_or(0);
+    let patch = (indent + (letters_wide * cell_width) + cell_width / 2).min(right);
+    let under = (label_top + letters.baseline + thick).min(bottom.saturating_sub(2 * thick));
+    picture.fill((left, top), (patch, under + 2 * thick), GROUND);
+    let text = Span {
+        text: label.to_owned(),
+        colour: LABEL,
+    };
+    let ended = write(picture, letters, (indent, label_top), right, &text);
+    picture.fill((indent, under), (ended, under + thick), colour);
 }
 
 /// The place `share` of 65,535 along from `left` to `right`.
@@ -447,7 +480,7 @@ mod tests {
 
     use super::{Look, Picture, Type, blend, fuller, paint};
     use crate::output::overlay::panel::{
-        CYAN, EDGE, GROUND, LABEL, Panel, Part, RED, STRIP, Size, TRACK, VALUE, span, value,
+        CRIMSON, EDGE, GOLD, GROUND, LABEL, Panel, Part, STRIP, Size, TRACK, VALUE, span, value,
     };
 
     /// Letters of a `cell` whose every character is a solid block,
@@ -500,11 +533,11 @@ mod tests {
     fn lays_out_rows_rules_and_the_frame() {
         let type_ = letters();
         let look = Look::of(&type_);
-        let (margin, gap, edge) = (18, 6, 3);
+        let (margin, gap, edge) = (18, 5, 3);
         assert_eq!((look.margin, look.gap, look.edge), (margin, gap, edge));
         let mut panel = Panel::new(10, Size::Plain);
-        panel.row("ab", value("12", RED, "%"));
-        panel.rule();
+        panel.row("ab", value("12", CRIMSON, "%"));
+        panel.heading("x");
         panel.note(Size::Small, "x", LABEL);
         let height = edge + margin + (20 + gap) + (1 + gap) + (16 + gap) + (margin - gap);
         assert_eq!(look.size(&panel), (2 * margin + 100, height));
@@ -524,8 +557,8 @@ mod tests {
             crate::output::overlay::panel::DIM,
             "the units"
         );
-        assert_eq!(at(&picture, width - margin - 11, row), RED, "the value");
-        assert_eq!(at(&picture, width - margin - 30, row), RED);
+        assert_eq!(at(&picture, width - margin - 11, row), CRIMSON, "the value");
+        assert_eq!(at(&picture, width - margin - 30, row), CRIMSON);
         assert_eq!(at(&picture, width - margin - 31, row), GROUND);
         assert_eq!(at(&picture, width - margin, row), GROUND, "the margin");
         let rule = row + 20 + gap;
@@ -533,21 +566,22 @@ mod tests {
         assert_eq!(at(&picture, margin - 1, rule), GROUND);
         assert_eq!(at(&picture, width - margin - 1, rule), EDGE);
         let mut wide = Panel::new(2, Size::Plain);
-        wide.row("label", vec![span("1234567890", CYAN)]);
+        wide.row("label", vec![span("1234567890", GOLD)]);
         assert_eq!(look.size(&wide).0, 2 * margin + 160);
     }
 
-    /// A history strip underlines its label in its colour and fills its
-    /// values against the right, the newest last, its top in the colour
-    /// itself over a fainter area; a stacked bar fills each part's share
-    /// with a pixel of ground between two and names a part wide enough,
-    /// dark on a light part, white on a dark one.
+    /// A history strip fills its values across the panel against the
+    /// right, the newest last, its top in the colour itself over a fainter
+    /// area, and lays its label over the left end on a patch of ground,
+    /// underlined in its colour; a stacked bar fills each part's share with
+    /// a pixel of ground between two and names a part wide enough, dark on
+    /// a light part, white on a dark one.
     #[test]
     fn draws_strips_and_bars() {
         let type_ = letters();
         let look = Look::of(&type_);
         let mut panel = Panel::new(20, Size::Plain);
-        panel.strip("FPS", vec![0, 255], CYAN);
+        panel.strip("FPS", vec![0, 255], GOLD);
         let half = u16::MAX / 2;
         panel.bar(vec![
             Part {
@@ -563,25 +597,27 @@ mod tests {
         ]);
         let mut picture = Picture::default();
         paint(&panel, &type_, &look, &mut picture);
-        let (margin, gap) = (18, 6);
+        let (margin, gap, tall) = (18, 5, 28);
         let top = 3 + margin;
         let right = picture.width - margin;
-        let label_top = top + (32 - 16) / 2;
-        assert_eq!(at(&picture, margin, label_top), LABEL, "the strip's label");
+        let (indent, label_top) = (margin + 4, top + 1);
+        assert_eq!(at(&picture, indent, label_top), LABEL, "the strip's label");
         let under = label_top + 12 + 1;
-        assert_eq!(at(&picture, margin + 4, under), CYAN, "underlined");
-        assert_eq!(at(&picture, right - 1, top), CYAN, "the newest's peak");
+        assert_eq!(at(&picture, indent + 4, under), GOLD, "underlined");
+        assert_eq!(at(&picture, margin, top), GROUND, "on a patch of ground");
+        assert_eq!(at(&picture, indent + 3 * 8 + 3, top), GROUND);
+        assert_eq!(at(&picture, indent + 3 * 8 + 4, top), TRACK, "the track");
+        assert_eq!(at(&picture, right - 1, top), GOLD, "the newest's peak");
         let below = at(&picture, right - 1, top + 10);
-        assert!(below != CYAN && below != TRACK, "the area");
+        assert!(below != GOLD && below != TRACK, "the area");
         assert_eq!(
-            at(&picture, right - 3, top + 31),
-            CYAN,
+            at(&picture, right - 3, top + tall - 1),
+            GOLD,
             "the oldest at the bottom"
         );
-        assert_eq!(at(&picture, right - 2, top + 10), CYAN, "the rise joined");
+        assert_eq!(at(&picture, right - 2, top + 10), GOLD, "the rise joined");
         assert_eq!(at(&picture, right - 3, top + 10), TRACK, "above the oldest");
-        assert_eq!(at(&picture, margin + 7 * 8, top), TRACK, "the track");
-        let bar = top + 32 + gap;
+        let bar = top + tall + gap;
         let split = margin + (right - margin) * u32::from(half) / u32::from(u16::MAX);
         assert_eq!(at(&picture, margin, bar), VALUE, "the first part");
         assert_eq!(at(&picture, split - 2, bar), VALUE);

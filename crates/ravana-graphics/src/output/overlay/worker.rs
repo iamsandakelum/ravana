@@ -42,7 +42,7 @@ const TELL_EVERY: Duration = Duration::from_secs(1);
 
 /// The rows' letters' cell height on an output this many rows high, in
 /// pixels: the first on the second.
-const LETTER_HEIGHT: (u32, u32) = (18, 1_600);
+const LETTER_HEIGHT: (u32, u32) = (20, 1_600);
 
 /// The panels' distance from the output's corner on such an output.
 const INSET: u32 = 16;
@@ -231,13 +231,15 @@ impl Worker {
     fn panels(&mut self, host: &Host, showing: u32, output: Output) -> [Option<Panel>; 2] {
         let summary = self.frames.summary();
         let generated = crate::upscale::generation::shown_per_frame();
-        let counter = (showing & COUNTER != 0).then(|| status::counter(&summary, generated));
+        let counter = (showing & COUNTER != 0).then(|| {
+            let setting = crate::effective::effective().frame_generation.runs;
+            status::counter(&summary, generated, setting)
+        });
         let full = (showing & STATUS != 0).then(|| {
             self.history.add(&summary, &self.figures.0);
             let card = self.card.get_or_insert_with(|| Card::of(host));
             status::full(Sources {
                 summary: &summary,
-                generated,
                 figures: &self.figures.0,
                 machine: &card.machine,
                 history: &self.history,
@@ -437,15 +439,15 @@ mod tests {
         assert_eq!(stack([None, None], 12), ([None, None], (0, 0)));
     }
 
-    /// Letters and the inset grow with the output's height, 18 and 16
+    /// Letters and the inset grow with the output's height, 20 and 16
     /// pixels on 1,600 rows; a panel too large for its room is drawn
     /// smaller in proportion, always smaller than before and never below
     /// the least height.
     #[test]
     fn sizes_letters_to_fit() {
-        assert_eq!((letter_height(1_600), inset(1_600)), (18, 16));
-        assert_eq!((letter_height(1_080), inset(1_080)), (12, 11));
-        assert_eq!((letter_height(2_160), inset(2_160)), (24, 22));
+        assert_eq!((letter_height(1_600), inset(1_600)), (20, 16));
+        assert_eq!((letter_height(1_080), inset(1_080)), (14, 11));
+        assert_eq!((letter_height(2_160), inset(2_160)), (27, 22));
         assert_eq!(letter_height(300), LEAST_HEIGHT);
         assert_eq!(fitted(13, (400, 800), (1_000, 600)), 9);
         assert_eq!(fitted(13, (400, 800), (1_000, 790)), 12);

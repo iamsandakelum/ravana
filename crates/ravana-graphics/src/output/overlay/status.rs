@@ -1,13 +1,15 @@
 //! What the panels show, in the look the panel module describes. The
-//! counter: the frame rate the game draws, to a tenth, in cyan, and under
-//! it the rate frame generation shows, in green, only while it makes
-//! frames. The full panel: the frames; the console and the game's build;
-//! how the picture is made; the card's work; the game's and the card's
-//! memory; the processors, the PC's memory and the pipelines left to make;
-//! the machine in small dim lines; history strips of the frame rate, the
-//! processors and both memories; two stacked bars, of where a frame's time
-//! goes and of what fills the card's memory; and Ravana's name at its
-//! foot.
+//! counter: one slim line, "30 FPS", the frame rate the game draws in gold,
+//! and only while frame generation makes frames ", 61 FG (X2)", the rate it
+//! shows in sapphire and the frames it shows for each drawn as set. The
+//! full panel: a row for each fact, its title in full at the left and one
+//! value at the right, in sections under gold titles: the frames; the
+//! console and the game's build; how the picture is made; the card's work;
+//! the game's and the card's memory; the processors, the PC's memory and
+//! the pipelines left to make; the machine in small dim lines; history
+//! strips of the frame rate, the processors and both memories across the
+//! panel; two stacked bars, of where a frame's time goes and of what fills
+//! the card's memory; and Ravana's name at its foot.
 
 use std::collections::VecDeque;
 
@@ -16,15 +18,17 @@ use ravana_core::graphics::{DlssMode, FrameGeneration, RayTracing, Upscaling};
 use super::figures::{Figures, Machine, Pool};
 use super::frames::Summary;
 use super::panel::{
-    AMBER, CYAN, Colour, DIM, GREEN, Line, PINK, Panel, Part, RED, Size, Span, VALUE, span, value,
+    CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, MAROON, Panel, Part, SAND, SAPPHIRE, Size, Span,
+    VALUE, span, value,
 };
 use super::sheets::Output;
 
-/// The counter's least width, in its letters: room for "FPS: 999.9".
-pub(super) const COUNTER: u16 = 10;
+/// The counter's least width, in its letters: room for "999 FPS".
+pub(super) const COUNTER: u16 = 7;
 
-/// The full panel's least width, in the rows' letters.
-pub(super) const FULL: u16 = 26;
+/// The full panel's least width, in the rows' letters: about half as wide
+/// as it is tall.
+pub(super) const FULL: u16 = 44;
 
 /// The values a history strip keeps.
 pub(super) const HISTORY: usize = 120;
@@ -51,27 +55,33 @@ const NEAR_BUDGET: f64 = 0.9;
 /// flights to land, refreshing copies, the rest of preparing, and the
 /// card's work.
 const FRAME_PARTS: [(&str, Colour); 6] = [
-    ("WATCH", [0xFF, 0x9F, 0x5A]),
-    ("LEAD-INS", PINK),
-    ("FLIGHTS", AMBER),
-    ("REFRESH", GREEN),
-    ("OTHER", [0x6E, 0x6E, 0x86]),
-    ("GPU", CYAN),
+    ("WATCH", GOLD),
+    ("LEAD-INS", EMBER),
+    ("FLIGHTS", MAROON),
+    ("REFRESH", SAND),
+    ("OTHER", DIM),
+    ("GPU", SAPPHIRE),
 ];
+
+/// A deeper sapphire, for the card memory split's descriptor heaps.
+const DEEP_SAPPHIRE: Colour = [0x4A, 0x6A, 0xB8];
+
+/// The card memory split's budget left: a little lighter than the track.
+const LEFT: Colour = [0x33, 0x29, 0x20];
 
 /// The card memory split's parts: textures with the free room in their
 /// blocks, copies of title memory, the fed graphics heap, ray tracing,
 /// frame generation, descriptor heaps, what no pool names, and the budget
 /// left.
 const MEMORY_PARTS: [(&str, Colour); 8] = [
-    ("TEX", [0xFF, 0x9F, 0x5A]),
-    ("COPIES", GREEN),
-    ("HEAP", [0xFF, 0xD1, 0x66]),
-    ("RT", PINK),
-    ("FG", [0xB4, 0x8C, 0xFF]),
-    ("DESC", [0x5F, 0x9B, 0xFF]),
-    ("OTHER", [0x6E, 0x6E, 0x86]),
-    ("FREE", [0x34, 0x34, 0x48]),
+    ("TEX", GOLD),
+    ("COPIES", EMBER),
+    ("HEAP", SAND),
+    ("RT", MAROON),
+    ("FG", SAPPHIRE),
+    ("DESC", DEEP_SAPPHIRE),
+    ("OTHER", DIM),
+    ("FREE", LEFT),
 ];
 
 /// What the history strips hold, oldest first: a value each drawing of the
@@ -223,35 +233,60 @@ fn of_gb(used: u64, of: u64, colour: Colour) -> Vec<Span> {
     )
 }
 
-/// The counter: the frame rate the game draws, to a tenth, in cyan, and
-/// under it the rate frame generation shows in green while `generated`
-/// gives the frames it showed for each the game drew; a dash before any
-/// frame.
-pub(super) fn counter(summary: &Summary, generated: Option<f64>) -> Panel {
-    let mut panel = Panel::new(COUNTER, Size::Large);
+/// The frames frame generation shows for each the game draws as `setting`
+/// sets it, as the counter gives it: "(X2)" to "(X6)", or "(AUTO)" where
+/// DLSS chooses.
+fn frames_set(setting: FrameGeneration) -> String {
+    if setting.dynamic() {
+        String::from("(AUTO)")
+    } else {
+        format!("(X{})", setting.count())
+    }
+}
+
+/// The counter: one line, the frame rate the game draws rounded and in
+/// gold, "30 FPS", and while `generated` gives the frames frame generation
+/// showed for each the game drew, ", 61 FG (X2)", the rate it shows in
+/// sapphire and the frames for each drawn as `setting` sets them; a dash
+/// before any frame.
+pub(super) fn counter(
+    summary: &Summary,
+    generated: Option<f64>,
+    setting: FrameGeneration,
+) -> Panel {
+    let mut panel = Panel::slim(COUNTER, Size::Large);
     let Some((rate, _)) = summary.rate else {
-        panel.note(Size::Large, "FPS: -", CYAN);
+        panel.line(Size::Large, vec![span("-", GOLD), span(" FPS", LABEL)]);
         return panel;
     };
-    panel.note(Size::Large, &format!("FPS: {rate:.1}"), CYAN);
+    let mut spans = vec![span(&format!("{rate:.0}"), GOLD), span(" FPS", LABEL)];
     if let Some(per_frame) = generated {
-        panel.note(Size::Large, &format!("FG: {:.1}", rate * per_frame), GREEN);
+        spans.extend([
+            span(", ", LABEL),
+            span(&format!("{:.0}", rate * per_frame), SAPPHIRE),
+            span(" FG ", LABEL),
+            span(&frames_set(setting), DIM),
+        ]);
     }
+    panel.line(Size::Large, spans);
     panel
 }
 
-/// Adds the frames: the rate in cyan, the mean frame time and the
+/// Adds the frames: the rate in gold, the mean frame time and the
 /// longest frame of the last second.
 fn frames(panel: &mut Panel, summary: &Summary) {
     let rate = summary
         .rate
-        .map_or_else(dash, |(rate, _)| value(&format!("{rate:.1}"), CYAN, ""));
+        .map_or_else(dash, |(rate, _)| value(&format!("{rate:.1}"), GOLD, ""));
     panel.row("FPS", rate);
-    panel.row("FRAME", milliseconds(summary.rate.map(|(_, mean)| mean)));
+    panel.row(
+        "FRAME TIME",
+        milliseconds(summary.rate.map(|(_, mean)| mean)),
+    );
     let longest = summary
         .longest
         .map_or_else(dash, |ms| value(&format!("{ms:.0}"), VALUE, " MS"));
-    panel.row("LONGEST", longest);
+    panel.row("LONGEST FRAME", longest);
 }
 
 /// The console's name as the panel gives it: without the family's name.
@@ -276,22 +311,30 @@ const fn mode_name(mode: DlssMode) -> &'static str {
         DlssMode::Quality => "QUALITY",
         DlssMode::Balanced => "BALANCED",
         DlssMode::Performance => "PERFORMANCE",
-        DlssMode::UltraPerformance => "ULTRA PERF",
+        DlssMode::UltraPerformance => "ULTRA PERFORMANCE",
     }
 }
 
-/// The DLSS row's value for `setting`: its mode and the size DLSS was last
-/// asked to draw from, of `sizes`; off, the game's own upscaling.
-fn upscaling(setting: Upscaling, sizes: Option<([u32; 2], [u32; 2])>) -> Vec<Span> {
+/// The upscaler that runs for `setting`: the game's own, DLAA, or DLSS or
+/// FSR in a mode.
+fn upscaler(setting: Upscaling) -> String {
     match setting {
-        Upscaling::Game => value("OFF", VALUE, " · GAME'S OWN"),
-        Upscaling::Dlss(mode) => {
-            let size = sizes.map_or_else(String::new, |(render, _)| {
-                format!(" {}X{}", render[0], render[1])
-            });
-            value(mode_name(mode), VALUE, &size)
+        Upscaling::Game => String::from("GAME'S OWN"),
+        Upscaling::Dlss(DlssMode::Dlaa) => String::from("DLAA"),
+        Upscaling::Dlss(mode) => format!("DLSS {}", mode_name(mode)),
+        Upscaling::Fsr(mode) => format!("FSR {}", mode.name().to_uppercase()),
+    }
+}
+
+/// The size the scene is drawn at for `setting`: the size DLSS was last
+/// asked to draw from, of `sizes`; a dash for the game's own, whose size
+/// the game chooses.
+fn drawn(setting: Upscaling, sizes: Option<([u32; 2], [u32; 2])>) -> Vec<Span> {
+    match (setting, sizes) {
+        (Upscaling::Dlss(_), Some((render, _))) => {
+            value(&format!("{}X{}", render[0], render[1]), VALUE, "")
         }
-        Upscaling::Fsr(mode) => value("FSR", VALUE, &format!(" {}", mode.name().to_uppercase())),
+        _ => dash(),
     }
 }
 
@@ -316,23 +359,23 @@ const fn tracing_name(setting: RayTracing) -> &'static str {
     }
 }
 
-/// Adds how the picture is made: the output, DLSS and the size it draws
-/// from, frame generation with the rate it shows while it makes frames,
-/// of `shown`, and ray tracing.
-fn picture(panel: &mut Panel, output: Option<Output>, shown: Option<f64>) {
+/// Adds how the picture is made: the output, the upscaler that runs and
+/// the size it draws the scene at, frame generation and ray tracing.
+fn picture(panel: &mut Panel, output: Option<Output>) {
     let effective = crate::effective::effective();
     let size = output.map_or_else(dash, |output| {
         value(&format!("{}X{}", output.width, output.height), VALUE, "")
     });
     panel.row("OUTPUT", size);
+    let upscaling = effective.upscaling.runs;
+    panel.row("UPSCALER", value(&upscaler(upscaling), VALUE, ""));
     panel.row(
-        "DLSS",
-        upscaling(effective.upscaling.runs, crate::upscale::record::sizes()),
+        "RESOLUTION DRAWN",
+        drawn(upscaling, crate::upscale::record::sizes()),
     );
-    let rate = shown.map_or_else(String::new, |shown| format!(" {shown:.0} FPS"));
     panel.row(
-        "FRAME GEN",
-        value(&generation(effective.frame_generation.runs), VALUE, &rate),
+        "FRAME GENERATION",
+        value(&generation(effective.frame_generation.runs), VALUE, ""),
     );
     panel.row(
         "RAY TRACING",
@@ -347,23 +390,19 @@ fn card_busy(figures: &Figures, summary: &Summary) -> Option<f64> {
     Some(busy / 100.0 * mean)
 }
 
-/// Adds the card's work: the milliseconds a frame its 3D engine was busy,
-/// with that share of the time after them, and the submitting thread
-/// waited for it, the draws a frame and those dropped, green with none and
-/// amber with any.
+/// Adds the card's work: the milliseconds a frame its 3D engine was busy
+/// and that share of the time, the milliseconds the submitting thread
+/// waited for it, and the draws a frame and those dropped, ember with
+/// any.
 fn card(panel: &mut Panel, figures: &Figures, summary: &Summary) {
-    let busy = card_busy(figures, summary)
-        .zip(figures.busy)
-        .map_or_else(dash, |(ms, share)| {
-            value(&format!("{ms:.1}"), VALUE, &format!(" MS · {share:.0}%"))
-        });
-    panel.row("GPU BUSY", busy);
+    panel.row("GPU BUSY", milliseconds(card_busy(figures, summary)));
+    panel.row("GPU LOAD", percent(figures.busy));
     let waits = figures.preparing.map(|preparing| preparing.flights);
     panel.row("WAITS FOR GPU", milliseconds(waits));
     let (draws, dropped) = match figures.draws {
         Some((draws, dropped)) => {
             let dropped = whole(dropped);
-            let colour = if dropped == 0 { GREEN } else { AMBER };
+            let colour = if dropped == 0 { VALUE } else { EMBER };
             (
                 value(&thousands(whole(draws)), VALUE, ""),
                 value(&thousands(dropped), colour, ""),
@@ -371,12 +410,12 @@ fn card(panel: &mut Panel, figures: &Figures, summary: &Summary) {
         }
         None => (dash(), dash()),
     };
-    panel.row("DRAWS", draws);
-    panel.row("DROPPED", dropped);
+    panel.row("DRAWS A FRAME", draws);
+    panel.row("DROPPED A FRAME", dropped);
 }
 
-/// Adds the game's memory and the card's: its use of its budget, red near
-/// or over it, and of the PC's memory it reaches, red over it.
+/// Adds the game's memory and the card's: its use of its budget, crimson
+/// near or over it, and of the PC's memory it reaches, crimson over it.
 fn memory(panel: &mut Panel, figures: &Figures) {
     panel.row(
         "GAME RAM",
@@ -384,60 +423,59 @@ fn memory(panel: &mut Panel, figures: &Figures) {
     );
     let Some(video) = figures.video else {
         panel.row("VRAM", dash());
-        panel.row("SHARED", dash());
+        panel.row("SHARED GPU MEMORY", dash());
         return;
     };
     let near = bytes_share(video.used, video.budget) > NEAR_BUDGET;
-    let colour = if near { RED } else { VALUE };
+    let colour = if near { CRIMSON } else { VALUE };
     panel.row("VRAM", of_gb(video.used, video.budget, colour));
     let over = video.shared_used > video.shared_budget;
-    let colour = if over { RED } else { VALUE };
+    let colour = if over { CRIMSON } else { VALUE };
     panel.row(
-        "SHARED",
+        "SHARED GPU MEMORY",
         of_gb(video.shared_used, video.shared_budget, colour),
     );
 }
 
 /// Adds the processors and the PC's memory: the game's and the PC's share
-/// of the processors, the memory free, amber under a tenth, the memory and
-/// page file left, smaller and dim, amber under 4 GiB and red under one,
-/// and the pipelines: ready, or how many are left to make.
+/// of the processors, the memory free, ember under a tenth, the memory and
+/// page file left to commit, ember under 4 GiB and crimson under one, and
+/// the pipelines: ready, or how many are left to make.
 fn pc(panel: &mut Panel, figures: &Figures) {
     let (game, busy) = figures
         .processors
         .map_or((None, None), |(game, busy)| (Some(game), Some(busy)));
     panel.row("CPU GAME", percent(game));
     panel.row("CPU PC", percent(busy));
-    match figures.pc {
-        Some(pc) => {
-            let low = bytes_share(pc.available_physical, pc.total_physical) < FREE_LOW;
-            let colour = if low { AMBER } else { VALUE };
-            panel.row(
-                "FREE RAM",
-                of_gb(pc.available_physical, pc.total_physical, colour),
-            );
-            let left = pc.commit_available;
-            let colour = if left < COMMIT_LOW.1 {
-                RED
-            } else if left < COMMIT_LOW.0 {
-                AMBER
-            } else {
-                DIM
-            };
-            panel.lines.push(Line::Text {
-                size: Size::Small,
-                left: vec![span("RAM + PAGE FILE LEFT", DIM)],
-                right: value(&format!("{:.1}", gib(left)), colour, " GB"),
-            });
-        }
-        None => panel.row("FREE RAM", dash()),
+    if let Some(pc) = figures.pc {
+        let low = bytes_share(pc.available_physical, pc.total_physical) < FREE_LOW;
+        let colour = if low { EMBER } else { VALUE };
+        panel.row(
+            "PC RAM FREE",
+            of_gb(pc.available_physical, pc.total_physical, colour),
+        );
+        let left = pc.commit_available;
+        let colour = if left < COMMIT_LOW.1 {
+            CRIMSON
+        } else if left < COMMIT_LOW.0 {
+            EMBER
+        } else {
+            VALUE
+        };
+        panel.row(
+            "COMMIT LEFT",
+            value(&format!("{:.1}", gib(left)), colour, " GB"),
+        );
+    } else {
+        panel.row("PC RAM FREE", dash());
+        panel.row("COMMIT LEFT", dash());
     }
     let shaders = if figures.left == 0 {
         value("READY", VALUE, "")
     } else {
         vec![
             span("BUILDING ", DIM),
-            span(&thousands(figures.left), AMBER),
+            span(&thousands(figures.left), EMBER),
         ]
     };
     panel.row("SHADERS", shaders);
@@ -498,11 +536,11 @@ fn machine(panel: &mut Panel, machine: &Machine) {
 /// processors, its memory and the card's.
 fn strips(panel: &mut Panel, history: &History) {
     let (top, rates) = history.rate_levels();
-    panel.strip(&format!("FPS/{top:.0}"), rates, CYAN);
+    panel.strip(&format!("FPS/{top:.0}"), rates, GOLD);
     let kept = |values: &VecDeque<u8>| values.iter().copied().collect();
-    panel.strip("CPU", kept(&history.processors), PINK);
-    panel.strip("RAM/PC", kept(&history.memory), AMBER);
-    panel.strip("VRAM", kept(&history.video), GREEN);
+    panel.strip("CPU", kept(&history.processors), EMBER);
+    panel.strip("RAM/PC", kept(&history.memory), SAND);
+    panel.strip("VRAM", kept(&history.video), SAPPHIRE);
 }
 
 /// The parts of `lengths` named by `names`, each a share of `scale`, the
@@ -575,8 +613,6 @@ fn memory_split(figures: &Figures) -> Vec<Part> {
 pub(super) struct Sources<'a> {
     /// The frames.
     pub summary: &'a Summary,
-    /// The frames shown for each drawn while frame generation makes them.
-    pub generated: Option<f64>,
     /// The figures last gathered.
     pub figures: &'a Figures,
     /// The machine.
@@ -592,25 +628,21 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     let mut panel = Panel::new(FULL, Size::Plain);
     let summary = sources.summary;
     frames(&mut panel, summary);
-    panel.rule();
+    panel.heading("GAME");
     console(&mut panel, sources.machine);
-    panel.rule();
-    let shown = summary
-        .rate
-        .zip(sources.generated)
-        .map(|((rate, _), per_frame)| rate * per_frame);
-    picture(&mut panel, sources.output, shown);
-    panel.rule();
+    panel.heading("PICTURE");
+    picture(&mut panel, sources.output);
+    panel.heading("GPU");
     card(&mut panel, sources.figures, summary);
-    panel.rule();
+    panel.heading("MEMORY");
     memory(&mut panel, sources.figures);
-    panel.rule();
+    panel.heading("SYSTEM");
     pc(&mut panel, sources.figures);
-    panel.rule();
+    panel.heading("MACHINE");
     machine(&mut panel, sources.machine);
-    panel.rule();
+    panel.heading("HISTORY");
     strips(&mut panel, sources.history);
-    panel.rule();
+    panel.heading("WHERE IT GOES");
     panel.bar(frame_split(sources.figures, summary));
     panel.bar(memory_split(sources.figures));
     panel.note(Size::Small, ravana_core::panel::BRAND, DIM);
@@ -619,21 +651,22 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
 
 #[cfg(test)]
 mod tests {
+    use ravana_core::graphics::{DlssMode, FrameGeneration, Upscaling};
     use ravana_sys::machine::Modules;
     use ravana_sys::memory::MemoryStatus;
 
     use super::{
-        COUNTER, FULL, History, Sources, counter, full, generation, memory_line, thousands,
-        upscaling,
+        COUNTER, FULL, History, Sources, counter, drawn, full, generation, memory_line, thousands,
+        upscaler,
     };
     use crate::output::overlay::figures::{Figures, Machine, Pool, Preparing};
     use crate::output::overlay::frames::Summary;
     use crate::output::overlay::panel::{
-        AMBER, CYAN, DIM, GREEN, LABEL, Line, PINK, Panel, RED, Size, Span, VALUE,
+        CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Padding, Panel, SAND, SAPPHIRE, STRIP,
+        Size, Span, VALUE,
     };
     use crate::output::overlay::sheets::Output;
     use crate::video::VideoMemory;
-    use ravana_core::graphics::{DlssMode, FrameGeneration, Upscaling};
 
     /// The text of `spans`, joined.
     fn joined(spans: &[Span]) -> String {
@@ -650,12 +683,12 @@ mod tests {
                 Line::Text { size, left, right } => {
                     Some((*size, format!("{}|{}", joined(left), joined(right))))
                 }
-                Line::Rule | Line::Strip { .. } | Line::Bar(_) => None,
+                Line::Heading(_) | Line::Strip { .. } | Line::Bar(_) => None,
             })
             .collect()
     }
 
-    /// The right side of `panel`'s row labelled `label`.
+    /// The right side of `panel`'s row titled `label`.
     fn right_of<'a>(panel: &'a Panel, label: &str) -> &'a [Span] {
         panel
             .lines
@@ -665,6 +698,22 @@ mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    /// Every colour `panel` draws its text, strips and bars in.
+    fn colours(panel: &Panel) -> Vec<Colour> {
+        panel
+            .lines
+            .iter()
+            .flat_map(|line| match line {
+                Line::Text { left, right, .. } => {
+                    left.iter().chain(right).map(|span| span.colour).collect()
+                }
+                Line::Strip { colour, .. } => vec![*colour],
+                Line::Bar(parts) => parts.iter().map(|part| part.colour).collect(),
+                Line::Heading(_) => Vec::new(),
+            })
+            .collect()
     }
 
     /// Some thirty frames a second.
@@ -683,39 +732,37 @@ mod tests {
         assert_eq!(thousands(12), "12");
     }
 
-    /// The counter is the rate to a tenth in large cyan capitals, and the
-    /// generated rate under it in green only while frame generation makes
-    /// frames; a dash before any frame.
+    /// The counter is one slim line in large capitals: the rate rounded in
+    /// gold and "FPS", and while frame generation makes frames, after a
+    /// comma, the rate it shows rounded in sapphire, "FG" and the frames it
+    /// shows for each drawn as set, or AUTO where DLSS chooses; a dash
+    /// before any frame.
     #[test]
     fn counts_frames() {
-        let plain = counter(&summary(), None);
-        assert_eq!((plain.columns, plain.size), (COUNTER, Size::Large));
+        let plain = counter(&summary(), None, FrameGeneration::Off);
         assert_eq!(
-            plain.lines,
-            [Line::Text {
-                size: Size::Large,
-                left: vec![Span {
-                    text: String::from("FPS: 31.6"),
-                    colour: CYAN
-                }],
-                right: Vec::new(),
-            }]
+            (plain.columns, plain.size, plain.padding),
+            (COUNTER, Size::Large, Padding::Slim)
         );
-        let generated = counter(&summary(), Some(2.0));
+        assert_eq!(texts(&plain), [(Size::Large, String::from("32 FPS|"))]);
+        let generated = counter(&summary(), Some(1.93), FrameGeneration::Dlss2x);
         assert_eq!(
             texts(&generated),
-            [
-                (Size::Large, String::from("FPS: 31.6|")),
-                (Size::Large, String::from("FG: 63.2|"))
-            ]
+            [(Size::Large, String::from("32 FPS, 61 FG (X2)|"))]
         );
-        let Line::Text { left, .. } = &generated.lines[1] else {
+        let Line::Text { left, .. } = &generated.lines[0] else {
             panic!("a line of text");
         };
-        assert_eq!(left[0].colour, GREEN);
+        let tones: Vec<Colour> = left.iter().map(|span| span.colour).collect();
+        assert_eq!(tones, [GOLD, LABEL, LABEL, SAPPHIRE, LABEL, DIM]);
+        let chosen = counter(&summary(), Some(3.0), FrameGeneration::DlssDynamic);
         assert_eq!(
-            texts(&counter(&Summary::default(), None)),
-            [(Size::Large, String::from("FPS: -|"))]
+            texts(&chosen),
+            [(Size::Large, String::from("32 FPS, 95 FG (AUTO)|"))]
+        );
+        assert_eq!(
+            texts(&counter(&Summary::default(), None, FrameGeneration::Off)),
+            [(Size::Large, String::from("- FPS|"))]
         );
     }
 
@@ -789,7 +836,6 @@ mod tests {
         history.add(&summary(), &figures);
         full(Sources {
             summary: &summary(),
-            generated: None,
             figures: &figures,
             machine: &machine,
             history: &history,
@@ -801,17 +847,22 @@ mod tests {
         })
     }
 
-    /// The full panel's rows in the reference's order, labels at the left
-    /// and values at the right: the frame rate cyan, the console and the
-    /// build, the output, the card's busy time worked from its engines'
-    /// share of the frame, the submitting thread's waits for it, the draws
-    /// with none dropped green, the card's memory red over its budget, the
-    /// memory and page file left small and amber, and the pipelines ready;
-    /// then the machine in small dim lines and Ravana's name at the foot.
+    /// The full panel is a row for each fact, its title in full at the left
+    /// and one value at the right, never two facts in one: the frame rate
+    /// in gold, the console and the build, the output, the upscaler and the
+    /// size it draws at apart, the card's busy time worked from its 3D
+    /// engine's share of the frame and that share apart, the waits for it,
+    /// the draws with none dropped plain, the card's memory crimson over its
+    /// budget, the memory and page file left ember, the pipelines ready; the
+    /// sections under gold titles; the machine in small dim lines and
+    /// Ravana's name at the foot.
     #[test]
     fn lays_out_the_full_panel() {
         let panel = panel();
-        assert_eq!((panel.columns, panel.size), (FULL, Size::Plain));
+        assert_eq!(
+            (panel.columns, panel.size, panel.padding),
+            (FULL, Size::Plain, Padding::Roomy)
+        );
         let rows: Vec<String> = texts(&panel)
             .into_iter()
             .filter(|(size, _)| *size == Size::Plain)
@@ -825,50 +876,85 @@ mod tests {
             labels,
             [
                 "FPS",
-                "FRAME",
-                "LONGEST",
+                "FRAME TIME",
+                "LONGEST FRAME",
                 "CONSOLE",
                 "BUILD",
                 "OUTPUT",
-                "DLSS",
-                "FRAME GEN",
+                "UPSCALER",
+                "RESOLUTION DRAWN",
+                "FRAME GENERATION",
                 "RAY TRACING",
                 "GPU BUSY",
+                "GPU LOAD",
                 "WAITS FOR GPU",
-                "DRAWS",
-                "DROPPED",
+                "DRAWS A FRAME",
+                "DROPPED A FRAME",
                 "GAME RAM",
                 "VRAM",
-                "SHARED",
+                "SHARED GPU MEMORY",
                 "CPU GAME",
                 "CPU PC",
-                "FREE RAM",
+                "PC RAM FREE",
+                "COMMIT LEFT",
                 "SHADERS",
             ]
         );
+        assert!(rows.iter().all(|row| !row.contains('·')), "{rows:#?}");
+        let headings: Vec<&str> = panel
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Heading(title) => Some(title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                "GAME",
+                "PICTURE",
+                "GPU",
+                "MEMORY",
+                "SYSTEM",
+                "MACHINE",
+                "HISTORY",
+                "WHERE IT GOES"
+            ]
+        );
         let row = |label: &str| joined(right_of(&panel, label));
-        assert_eq!(row("FPS"), "31.6");
-        assert_eq!(right_of(&panel, "FPS")[0].colour, CYAN);
-        assert_eq!(row("FRAME"), "31.6 MS");
-        assert_eq!(right_of(&panel, "FRAME")[1].colour, DIM);
-        assert_eq!(row("LONGEST"), "96 MS");
+        let tone = |label: &str| right_of(&panel, label)[0].colour;
+        assert_eq!((row("FPS"), tone("FPS")), (String::from("31.6"), GOLD));
+        assert_eq!(row("FRAME TIME"), "31.6 MS");
+        assert_eq!(right_of(&panel, "FRAME TIME")[1].colour, DIM);
+        assert_eq!(row("LONGEST FRAME"), "96 MS");
         assert_eq!(row("CONSOLE"), "SERIES X");
         assert_eq!(row("BUILD"), "1.0.2.1");
         assert_eq!(row("OUTPUT"), "2560X1600");
-        assert_eq!(row("GPU BUSY"), "30.7 MS · 97%");
+        assert_eq!(row("GPU BUSY"), "30.7 MS");
+        assert_eq!(row("GPU LOAD"), "97%");
         assert_eq!(row("WAITS FOR GPU"), "4.1 MS");
-        assert_eq!(row("DRAWS"), "3,412");
-        assert_eq!(right_of(&panel, "DROPPED")[0].colour, GREEN);
+        assert_eq!(row("DRAWS A FRAME"), "3,412");
+        assert_eq!(
+            (row("DROPPED A FRAME"), tone("DROPPED A FRAME")),
+            (String::from("0"), VALUE)
+        );
         assert_eq!(row("GAME RAM"), "11.4 GB");
-        assert_eq!(row("VRAM"), "10.0/9.0 GB");
-        assert_eq!(right_of(&panel, "VRAM")[0].colour, RED);
-        assert_eq!(row("SHARED"), "1.0/30.0 GB");
+        assert_eq!(
+            (row("VRAM"), tone("VRAM")),
+            (String::from("10.0/9.0 GB"), CRIMSON)
+        );
+        assert_eq!(row("SHARED GPU MEMORY"), "1.0/30.0 GB");
         assert_eq!(row("CPU GAME"), "22%");
         assert_eq!(row("CPU PC"), "51%");
-        assert_eq!(row("FREE RAM"), "13.0/32.0 GB");
-        assert_eq!(right_of(&panel, "FREE RAM")[0].colour, VALUE);
-        assert_eq!(row("RAM + PAGE FILE LEFT"), "3.0 GB");
-        assert_eq!(right_of(&panel, "RAM + PAGE FILE LEFT")[0].colour, AMBER);
+        assert_eq!(
+            (row("PC RAM FREE"), tone("PC RAM FREE")),
+            (String::from("13.0/32.0 GB"), VALUE)
+        );
+        assert_eq!(
+            (row("COMMIT LEFT"), tone("COMMIT LEFT")),
+            (String::from("3.0 GB"), EMBER)
+        );
         assert_eq!(row("SHADERS"), "READY");
         let Line::Text { left, .. } = &panel.lines[0] else {
             panic!("a row");
@@ -882,7 +968,6 @@ mod tests {
         assert_eq!(
             small,
             [
-                "RAM + PAGE FILE LEFT|3.0 GB",
                 "CORE I9-14900HX · 24 CORES|",
                 "2.2 GHZ · 32 THREADS|",
                 "32 GB · 5600 MT/S · 2 STICKS|",
@@ -900,7 +985,7 @@ mod tests {
     #[test]
     fn lays_out_strips_and_splits() {
         let panel = panel();
-        let strips: Vec<(String, usize, [u8; 3])> = panel
+        let strips: Vec<(String, usize, Colour)> = panel
             .lines
             .iter()
             .filter_map(|line| match line {
@@ -915,10 +1000,10 @@ mod tests {
         assert_eq!(
             strips,
             [
-                (String::from("FPS/30"), 2, CYAN),
-                (String::from("CPU"), 2, PINK),
-                (String::from("RAM/PC"), 2, AMBER),
-                (String::from("VRAM"), 2, GREEN),
+                (String::from("FPS/30"), 2, GOLD),
+                (String::from("CPU"), 2, EMBER),
+                (String::from("RAM/PC"), 2, SAND),
+                (String::from("VRAM"), 2, SAPPHIRE),
             ]
         );
         let bars: Vec<Vec<(&'static str, u16)>> = panel
@@ -947,6 +1032,32 @@ mod tests {
         assert!((21_150..21_250).contains(&tex), "{tex}");
     }
 
+    /// No colour of the references' is drawn: not their cyan, green, pink,
+    /// red, amber, blue or ground, in the counter, the full panel or the
+    /// strip along the top.
+    #[test]
+    fn keeps_to_ravanas_own_colours() {
+        let theirs: [Colour; 8] = [
+            [0x4F, 0xD6, 0xE8],
+            [0x3D, 0xDC, 0x97],
+            [0xE8, 0x60, 0x9F],
+            [0x5F, 0x9B, 0xFF],
+            [0xFF, 0x6F, 0xB1],
+            [0xFF, 0x5C, 0x6C],
+            [0xFF, 0xB3, 0x47],
+            [0x15, 0x15, 0x1F],
+        ];
+        let counted = counter(&summary(), Some(2.0), FrameGeneration::Dlss2x);
+        let drawn: Vec<Colour> = colours(&panel())
+            .into_iter()
+            .chain(colours(&counted))
+            .chain(STRIP)
+            .collect();
+        for colour in drawn {
+            assert!(!theirs.contains(&colour), "{colour:02X?}");
+        }
+    }
+
     /// The frame-rate strip's top is the console's 30 until a rate more
     /// than 10 past it is kept, a game at 30 with the odd quick second
     /// staying on it, then the step of 30 the highest rate reaches less 10.
@@ -968,23 +1079,23 @@ mod tests {
         assert_eq!(history.rate_levels().0, 210.0);
     }
 
-    /// The picture's names: DLSS's mode with the size it draws from, off
-    /// with the game's own, and frame generation's kind and count.
+    /// The picture's names: the upscaler apart from the size it draws at,
+    /// the size known only for DLSS, and frame generation's kind and count.
     #[test]
     fn names_the_picture() {
-        let named = |spans: Vec<Span>| joined(&spans);
+        assert_eq!(upscaler(Upscaling::Game), "GAME'S OWN");
         assert_eq!(
-            named(upscaling(
-                Upscaling::Dlss(DlssMode::Balanced),
-                Some(([1484, 835], [2560, 1440]))
-            )),
-            "BALANCED 1484X835"
+            upscaler(Upscaling::Dlss(DlssMode::Balanced)),
+            "DLSS BALANCED"
         );
+        assert_eq!(upscaler(Upscaling::Dlss(DlssMode::Dlaa)), "DLAA");
+        let sizes = Some(([1484, 835], [2560, 1440]));
         assert_eq!(
-            named(upscaling(Upscaling::Dlss(DlssMode::UltraPerformance), None)),
-            "ULTRA PERF"
+            joined(&drawn(Upscaling::Dlss(DlssMode::Balanced), sizes)),
+            "1484X835"
         );
-        assert_eq!(named(upscaling(Upscaling::Game, None)), "OFF · GAME'S OWN");
+        assert_eq!(joined(&drawn(Upscaling::Game, sizes)), "-");
+        assert_eq!(drawn(Upscaling::Game, sizes)[0].colour, DIM);
         assert_eq!(generation(FrameGeneration::Dlss4x), "DLSS 4X");
         assert_eq!(generation(FrameGeneration::Off), "OFF");
     }
