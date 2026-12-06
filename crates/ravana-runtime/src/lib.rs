@@ -38,6 +38,7 @@ mod records;
 mod releases;
 mod settings;
 mod slots;
+mod split;
 mod stacks;
 mod streamed;
 mod structures;
