@@ -1534,11 +1534,7 @@ fn as_made(
     let offset = source
         .checked_sub(buffer.gpu)
         .filter(|offset| offset.is_multiple_of(4))?;
-    let writes = if super::batch::ON_CALLS.on() {
-        pc.title_calls()
-    } else {
-        pc.title_writes()
-    };
+    let writes = super::clamp::epoch(pc);
     pc.indirect.made(host, recording, (kind, writes))?;
     Some(Reading {
         arguments: buffer.resource,
