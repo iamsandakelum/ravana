@@ -1954,10 +1954,10 @@ mod tests {
     }
 
     /// The README shows the launch screen exactly as the design draws it,
-    /// 118 columns by 32 rows, without colour.
+    /// 96 columns by 26 rows, without colour, so it fits a page.
     #[test]
     fn readme_shows_the_launch_screen() {
-        let block = render(&designed(), 118, 32, &PLAIN).join("\n");
+        let block = render(&designed(), 96, 26, &PLAIN).join("\n");
         let readme = include_str!("../../../../README.md").replace("\r\n", "\n");
         assert!(
             readme.contains(&block),
