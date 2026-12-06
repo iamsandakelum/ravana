@@ -7,6 +7,7 @@ use crate::identity;
 
 mod combined;
 mod constants;
+mod copy_back;
 mod game_settings;
 mod heap;
 mod levels;
@@ -20,6 +21,7 @@ mod tables;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
+pub use copy_back::{CallSite, CopyBack, CopyBackCalls, CopyBackGlobals};
 pub use game_settings::{
     Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
 };
@@ -180,6 +182,8 @@ pub struct Hooks {
     pub constant_uploads: ConstantUploads,
     /// The fills of descriptor tables.
     pub table_fills: TableFills,
+    /// The processor's views of textures the card writes.
+    pub copy_back: CopyBack,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -282,6 +286,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     vertex_copy_fills: streamed::VERTEX_COPY_FILLS_1_0_2_1,
     constant_uploads: constants::CONSTANT_UPLOADS_1_0_2_1,
     table_fills: tables::TABLE_FILLS_1_0_2_1,
+    copy_back: copy_back::COPY_BACK_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -570,6 +575,62 @@ mod tests {
         assert_eq!(
             fills.verify(base, |address, _| address != compute),
             Some(fills.compute.offset)
+        );
+    }
+
+    /// The copies back's functions lie in the code with starts a jump fits
+    /// in, their moved displacements inside them, the call site and the
+    /// functions they call in the code and their globals in the data; the
+    /// check names the first function that differs, and the call site when
+    /// only it does.
+    #[test]
+    fn the_copies_back_lie_where_they_belong() {
+        let back = HOOKS_1_0_2_1.copy_back;
+        for (_, function) in back.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert!(
+                function
+                    .moved
+                    .iter()
+                    .all(|&at| at + 4 <= function.start.len())
+            );
+        }
+        let calls = back.calls;
+        assert!(
+            [
+                calls.bits,
+                calls.thread_id,
+                calls.target_create,
+                calls.square_target_create,
+                calls.item_buffer,
+                back.query_read.offset,
+            ]
+            .into_iter()
+            .chain(calls.view_fills)
+            .all(|offset| offset < CODE_END)
+        );
+        assert_eq!(back.query_read.bytes[0], 0xE8);
+        let globals = back.globals;
+        assert!(
+            [
+                globals.region_layout,
+                globals.query_sampler,
+                globals.query_scale,
+                globals.thread_index,
+            ]
+            .into_iter()
+            .chain(globals.views)
+            .all(|offset| offset >= DATA_START)
+        );
+        let base = 0x1_4000_0000;
+        assert_eq!(back.verify(base, |_, _| true), None);
+        let first = back.functions()[0].1.offset;
+        assert_eq!(back.verify(base, |_, _| false), Some(first));
+        let site = base + back.query_read.offset;
+        assert_eq!(
+            back.verify(base, |address, _| address != site),
+            Some(back.query_read.offset)
         );
     }
 
