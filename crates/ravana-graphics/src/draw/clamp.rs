@@ -29,15 +29,16 @@
 //! places, which go back to common at the list's close as the scratch
 //! does. With `RAVANA_CLAMP_MADE=1` such executions run from the record
 //! where it lies instead, unclamped, where the host takes enhanced
-//! barriers: one barrier orders them after what may have written their
-//! records until what closes a pass comes. How each execution was clamped
+//! barriers, and with `dispatches` only the dispatches among them: one
+//! barrier orders them after what may have written their records until
+//! what closes a pass comes. How each execution was clamped
 //! is counted for a line a second, `draw::clamped`.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use ravana_core::switches::{Flag, Rule, Text};
+use ravana_core::switches::Text;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -65,15 +66,26 @@ const SOURCE: &str = include_str!("clamp.hlsl");
 /// groups, unless `0`.
 static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
 
-/// Whether executions of one record with no count run from the record as
+/// Which executions of one record with no count run from the record as
 /// made, unclamped, where the host takes enhanced barriers:
-/// `RAVANA_CLAMP_MADE`, only with 1.
-static MADE: Flag = Flag::new("RAVANA_CLAMP_MADE", Rule::OnlyIfOne);
+/// `RAVANA_CLAMP_MADE`, 1 for every kind, `dispatches` for dispatches
+/// alone; none otherwise.
+static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
 
-/// Whether executions of one record with no count run from the record as
-/// made: `RAVANA_CLAMP_MADE`.
-pub fn made_on() -> bool {
-    MADE.on()
+/// Whether an execution of one record of `kind` with no count runs from
+/// the record as made, as `RAVANA_CLAMP_MADE` says.
+pub fn made_for(kind: u32) -> bool {
+    made_by(MADE.get(), kind)
+}
+
+/// Whether the text `switch` of `RAVANA_CLAMP_MADE`, `None` when unset,
+/// runs an execution of `kind` from the record as made.
+fn made_by(switch: Option<&str>, kind: u32) -> bool {
+    match switch {
+        Some("1") => true,
+        Some("dispatches") => kind == indirect::DISPATCH,
+        _ => false,
+    }
 }
 
 /// AMD's PCI vendor id.

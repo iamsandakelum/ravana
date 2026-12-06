@@ -1128,8 +1128,8 @@ fn stamp(
 /// `source` in its copy, with the card address `counted` of its count when
 /// it has one and the place of a folded dispatch's word where its program
 /// takes one, reads its records on `recording`: from the record as made
-/// where it runs one record with no count and `RAVANA_CLAMP_MADE=1` lets
-/// it, as [`as_made`] says; else clamped by the list's pass of many when it
+/// where it runs one record with no count and `RAVANA_CLAMP_MADE` lets
+/// it for its kind, as [`as_made`] says; else clamped by the list's pass of many when it
 /// runs one record with no count, else alone, the card's clock stamped for
 /// the clamp first. None, recording nothing more, when neither can clamp
 /// them.
@@ -1143,7 +1143,7 @@ fn clamped_reading(
     if most == 1
         && counted.is_none()
         && place.is_none()
-        && super::clamp::made_on()
+        && super::clamp::made_for(kind)
         && let Some(reading) = as_made(host, pc, recording, (arguments, source, kind))
     {
         return Some(reading);
@@ -1171,7 +1171,7 @@ fn clamped_reading(
 
 /// Where the execution of the one record of `kind` at title `arguments`,
 /// at card address `source` in its copy, reads it as the title made it,
-/// with `RAVANA_CLAMP_MADE=1`: in the copy itself, the list ordered after
+/// as `RAVANA_CLAMP_MADE` lets it: in the copy itself, the list ordered after
 /// what may have written the record (`ListIndirect::made`); none, the
 /// record then clamped as before, where the copy's buffer cannot be had,
 /// the record lies off four bytes, which an execution cannot read, or

@@ -5,8 +5,9 @@
 //! execution that reads the scratch alone, the count the clamp wrote there
 //! bounded by the most records; the trail a clamp tells what it let run
 //! in; on a card that runs wide dispatches, an indirect dispatch of
-//! 100,000 groups run whole, as asked and through the clamp; and records
-//! a dispatch wrote run where they lie, as made, after one barrier.
+//! 100,000 groups run whole, as asked and through the clamp; records a
+//! dispatch wrote run where they lie, as made, after one barrier; and
+//! which kinds the switch runs as made.
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -18,9 +19,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
 
-use super::{Clamp, ListIndirect, Records, count_place, record, widest};
+use super::{Clamp, ListIndirect, Records, count_place, made_by, record, widest};
 use crate::draw::batch::PLACE_BYTES;
-use crate::draw::indirect::{DISPATCH, DRAW, INDEXED};
+use crate::draw::indirect::{DISPATCH, DRAW, INDEXED, MESH};
 use crate::draw::scratch::Scratch;
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -607,5 +608,18 @@ fn runs_records_as_made() {
             ),
             "host {index}, {kind:?}: {ran_on:?}"
         );
+    }
+}
+
+/// `RAVANA_CLAMP_MADE` runs every kind as made with 1, only dispatches
+/// with `dispatches`, and none unset or with any other text.
+#[test]
+fn reads_which_kinds_run_as_made() {
+    let kinds = [DRAW, INDEXED, DISPATCH, MESH];
+    let made = |switch: Option<&str>| kinds.map(|kind| made_by(switch, kind));
+    assert_eq!(made(Some("1")), [true; 4]);
+    assert_eq!(made(Some("dispatches")), [false, false, true, false]);
+    for switch in [None, Some("0"), Some(""), Some("2"), Some("Dispatches")] {
+        assert_eq!(made(switch), [false; 4], "{switch:?}");
     }
 }
