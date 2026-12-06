@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use ravana_sys::vm::{self, Placement};
 
-use super::{TESTED, changed, defer_in, keep, kept};
+use std::sync::atomic::Ordering;
+
+use super::{HOT, LEFT, LEFT_FIRSTS, TESTED, changed, defer_in, hot_place, keep, kept, watch_left};
 use crate::memory::census::Class;
 
 /// A page.
@@ -79,6 +81,7 @@ fn landings_wait_for_the_first_touch() {
     let mut held = [0x55_u8; 64];
     let mut fetched = [0x55_u8; 64];
     fetched[8..16].fill(0xC3);
+    cool(title);
     assert!(defer_in(
         Class::Heap,
         title,
@@ -108,6 +111,7 @@ fn landings_wait_for_the_first_touch() {
     ));
     let apart = vm::allocate(None, PAGE, RESERVE_COMMIT, READ_WRITE, Placement::ANYWHERE).unwrap();
     let mut held_apart = [0_u8; 8];
+    cool(apart);
     assert!(defer_in(
         Class::Heap,
         apart + 8,
@@ -118,6 +122,70 @@ fn landings_wait_for_the_first_touch() {
     ravana_watch::notices::freed(apart, 0);
     assert!(kept().range(apart..apart + PAGE).next().is_none());
     let _ = unsafe { vm::free(apart, 0, RELEASE) };
+    let _ = unsafe { vm::free(base, 0, RELEASE) };
+    TESTED.set(false);
+}
+
+/// The touches told of ranges left on the card whose run starts at `at`:
+/// whether each was Ravana's own, and whether a write.
+fn left_touches(at: usize) -> Vec<(bool, bool)> {
+    LEFT_FIRSTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&(start, _)| start == at)
+        .map(|&(_, touch)| (touch.ours, touch.write))
+        .collect()
+}
+
+/// The address `at` as a `u64`.
+fn wide(at: usize) -> u64 {
+    u64::try_from(at).unwrap()
+}
+
+/// Forgets any touch of the block holding `at`, as memory another test
+/// touched and freed may come back at the same address.
+fn cool(at: usize) {
+    HOT[hot_place(at)].1.store(0, Ordering::Relaxed);
+}
+
+/// A range left on the card is held with nothing kept: the game's read of
+/// it runs on over title memory as it did, is told as a read and lets the
+/// range go, and its block, touched just now, is not held again; one of
+/// Ravana's own routines touching another is told apart.
+#[test]
+fn touches_of_ranges_left_on_the_card_are_counted() {
+    TESTED.set(true);
+    assert!(ravana_watch::fault::install());
+    let base = vm::allocate(None, PAGE, RESERVE_COMMIT, READ_WRITE, Placement::ANYWHERE).unwrap();
+    assert!(ravana_sys::safe::write(base, &[0x3C; 32]));
+    cool(base);
+    watch_left(wide(base + 4), wide(base + 20));
+    assert!(!vm::readable(base, 1));
+    let read =
+        unsafe { std::ptr::read_volatile(std::ptr::with_exposed_provenance::<u8>(base + 8)) };
+    assert_eq!(read, 0x3C);
+    assert!(vm::readable(base, 1));
+    assert_eq!(left_touches(base), [(false, false)]);
+    assert!(
+        LEFT.lock()
+            .unwrap()
+            .range(base..base + PAGE)
+            .next()
+            .is_none()
+    );
+    watch_left(wide(base + 4), wide(base + 20));
+    assert!(vm::readable(base, 1));
+    let other = vm::allocate(None, PAGE, RESERVE_COMMIT, READ_WRITE, Placement::ANYWHERE).unwrap();
+    cool(other);
+    watch_left(wide(other), wide(other + 16));
+    assert!(!vm::readable(other, 1));
+    assert!(ravana_sys::safe::write(other, &[0x7E; 16]));
+    assert_eq!(left_touches(other), [(true, true)]);
+    let mut out = [0_u8; 16];
+    assert!(ravana_sys::safe::read(other, &mut out));
+    assert_eq!(out, [0x7E; 16]);
+    let _ = unsafe { vm::free(other, 0, RELEASE) };
     let _ = unsafe { vm::free(base, 0, RELEASE) };
     TESTED.set(false);
 }

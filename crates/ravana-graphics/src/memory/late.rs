@@ -15,10 +15,20 @@
 //! - windows, whose bytes the card reads where they lie;
 //! - whatever the watch will not hold.
 //!
+//! What shaders write into write-combined copies that keep it on the card
+//! (`RAVANA_WC_NO_BACK`) is never landed, on the premise that the game's
+//! processor does not read such memory: the ranges they declare are held
+//! too, with nothing kept for them, so a touch there is counted, the
+//! game's by reads and writes and Ravana's own apart, and the premise
+//! becomes a count; the touch runs on as it did, over the bytes title
+//! memory holds ([`watch_left`]).
+//!
 //! A line a second counts the runs held, the touches that landed one, by
-//! the game and by Ravana, those asked for, the bytes landed late, and the
-//! landings that went in at once and why. The first touches are told with
-//! their addresses once, so a reader can be named from the image.
+//! the game and by Ravana, those asked for, the bytes landed late, the
+//! landings that went in at once and why, and the touches of ranges left
+//! on the card. The first touches are told with their addresses once, so
+//! a reader can be named from the image, and the first touches of ranges
+//! left on the card are warned of.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,6 +83,17 @@ static FIRSTS: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
 /// Whether the first touches were told.
 static FIRSTS_TOLD: AtomicBool = AtomicBool::new(false);
 
+/// The ranges left on the card held only to count their touches: first
+/// byte and end, as declared; two may overlap.
+static LEFT: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// The first touches of ranges left on the card: the run's first byte and
+/// the touch.
+static LEFT_FIRSTS: Mutex<Vec<(usize, ravana_watch::held::Touch)>> = Mutex::new(Vec::new());
+
+/// Whether the first touches of ranges left on the card were told.
+static LEFT_TOLD: AtomicBool = AtomicBool::new(false);
+
 /// What [`COUNTS`] counts, in order.
 #[derive(Debug, Clone, Copy)]
 enum Counted {
@@ -92,10 +113,19 @@ enum Counted {
     Window = 6,
     /// Landings the watch would not hold.
     Refused = 7,
+    /// Ranges left on the card held to count their touches.
+    LeftHeld = 8,
+    /// The game's reads of ranges left on the card.
+    LeftReads = 9,
+    /// The game's writes of ranges left on the card.
+    LeftWrites = 10,
+    /// Touches of ranges left on the card by Ravana's own routines, or
+    /// asked for by a reader that cannot fault.
+    LeftOwn = 11,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 8;
+const COUNTED: usize = 12;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -277,24 +307,99 @@ fn install() {
 }
 
 /// The watch's forgetter: lets go of the kept bytes of a run the game
-/// freed, so memory made anew there never takes them. Under the watch's
-/// lock: it locks one mutex and calls nothing.
+/// freed, so memory made anew there never takes them, and of its ranges
+/// left on the card. Under the watch's lock: it locks its own mutexes and
+/// calls nothing.
 fn forget(start: usize, end: usize) {
     let _ = take_kept(start, end);
+    let _ = take_left(start, end);
+}
+
+/// The ranges left on the card.
+fn left() -> MutexGuard<'static, BTreeMap<usize, usize>> {
+    LEFT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The ranges left on the card that meet `[start, end)`, taken out: how
+/// many.
+fn take_left(start: usize, end: usize) -> usize {
+    let mut left = left();
+    let met: Vec<usize> = left
+        .range(..end)
+        .filter(|&(_, &range_end)| range_end > start)
+        .map(|(&at, _)| at)
+        .collect();
+    for at in &met {
+        left.remove(at);
+    }
+    met.len()
+}
+
+/// Holds `[start, end)` of title memory, a write-combined copy's range
+/// whose shaders' writes stay on the card, to count the touches of it:
+/// nothing is kept for it, and a touch runs on over title memory as it
+/// did. A range with a block touched in the last [`HOT_FRAMES`] frames is
+/// left alone, so a range in use costs one touch in that many frames.
+/// Nothing with the switch off.
+pub fn watch_left(start: u64, end: u64) {
+    let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+        return;
+    };
+    if !wanted() || end <= start || touched_lately(start, end) {
+        return;
+    }
+    install();
+    let before = left().insert(start, end);
+    if ravana_watch::held::hold(start, end).is_some() {
+        tally(Counted::LeftHeld, 1);
+        return;
+    }
+    let mut left = left();
+    if let Some(old_end) = before {
+        left.insert(start, old_end);
+    } else {
+        left.remove(&start);
+    }
+}
+
+/// Counts a touch of a range left on the card that landed the run at
+/// `start`: the game's as a read or a write, Ravana's own apart, the first
+/// few kept to be told.
+fn count_left(start: usize, touch: ravana_watch::held::Touch) {
+    let what = match (touch.ours, touch.write) {
+        (true, _) => Counted::LeftOwn,
+        (false, true) => Counted::LeftWrites,
+        (false, false) => Counted::LeftReads,
+    };
+    tally(what, 1);
+    let mut firsts = LEFT_FIRSTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if firsts.len() < FIRST_TOUCHES {
+        firsts.push((start, touch));
+    }
 }
 
 /// The watch's lander: puts every kept run in `[start, end)` into title
 /// memory, whose pages hold their protection again, notes the block
 /// touched and the run's notices to give, and counts it, by whose touch.
+/// A run held only for ranges left on the card puts nothing in and gives
+/// no notices: its touch is counted by [`count_left`].
 fn land(start: usize, end: usize, touch: ravana_watch::held::Touch) {
     let ours = touch.ours;
+    let left = take_left(start, end) > 0;
+    if left {
+        count_left(start, touch);
+    }
+    let kept = take_kept(start, end);
+    note_touched(start);
+    if left && kept.is_empty() {
+        return;
+    }
     let mut bytes = 0;
-    for (at, run) in take_kept(start, end) {
+    for (at, run) in kept {
         let target = std::ptr::with_exposed_provenance_mut::<u8>(at);
         unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), target, run.len()) };
         bytes += run.len();
     }
-    note_touched(start);
     TO_TELL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -365,8 +470,13 @@ fn speak(frames: u64, _long: bool) {
         window = counts[Counted::Window as usize],
         refused = counts[Counted::Refused as usize] + watch[ravana_watch::held::Counted::Refused as usize],
         forgotten = watch[ravana_watch::held::Counted::Forgotten as usize],
+        left_held = counts[Counted::LeftHeld as usize],
+        left_reads = counts[Counted::LeftReads as usize],
+        left_writes = counts[Counted::LeftWrites as usize],
+        left_own = counts[Counted::LeftOwn as usize],
         "shader writes landed at their first touch, per frame (RAVANA_LAND_LATE)"
     );
+    tell_left_firsts();
     let firsts = FIRSTS.lock().unwrap_or_else(PoisonError::into_inner);
     if firsts.len() == FIRST_TOUCHES && !FIRSTS_TOLD.swap(true, Ordering::Relaxed) {
         let told: Vec<String> = firsts
@@ -377,6 +487,27 @@ fn speak(frames: u64, _long: bool) {
             .collect();
         tracing::info!(target: "d3d12", touches = %told.join(", "), "the first touches of shader writes held back, by the game unless ours");
     }
+}
+
+/// Warns once of the first touches of ranges left on the card, as soon as
+/// there is one: the premise that leaves them there says none come.
+fn tell_left_firsts() {
+    let firsts = LEFT_FIRSTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if firsts.is_empty() || LEFT_TOLD.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let told: Vec<String> = firsts
+        .iter()
+        .map(|&(at, touch)| {
+            let kind = match (touch.ours, touch.write) {
+                (true, _) => "ours",
+                (false, true) => "write",
+                (false, false) => "read",
+            };
+            format!("{at:#x} {kind}")
+        })
+        .collect();
+    tracing::warn!(target: "d3d12", touches = %told.join(", "), "shader writes left on the card in write-combined memory were touched on the processor, which reads what the game's memory holds there (RAVANA_WC_NO_BACK)");
 }
 
 #[cfg(test)]
