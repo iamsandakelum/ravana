@@ -18,8 +18,9 @@ game's own code on your PC.
 
 <sub><b>WORKS TODAY</b></sub><br>
 <img alt="The story loads and plays" src="https://img.shields.io/badge/the%20story-loads%20and%20plays-2EA043?style=flat-square">
-<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA, model M by default on RTX 40 and 50" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA%20%C2%B7%20model%20M-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DLSS Frame Generation, 2x on RTX 40 and up to 6x on RTX 50" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="NVIDIA Image Scaling sharpening of DLSS's picture" src="https://img.shields.io/badge/NVIDIA%20Image%20Scaling-sharpening%20with%20DLSS-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
 <img alt="Keyboard and mouse in menus and in play" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus%20%C2%B7%20play-2EA043?style=flat-square">
@@ -30,10 +31,11 @@ game's own code on your PC.
 <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-2EA043?style=flat-square">
 <img alt="G-SYNC, FreeSync and VRR" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
 <img alt="Hybrid processors, performance and efficiency cores" src="https://img.shields.io/badge/hybrid%20CPUs-P%20%2B%20E%20cores-2EA043?style=flat-square">
+<img alt="NVIDIA Aftermath crash dumps of a lost graphics card, when asked for" src="https://img.shields.io/badge/NVIDIA%20Aftermath-crash%20dumps-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
-<img alt="Hardware ray tracing, in progress" src="https://img.shields.io/badge/hardware%20ray%20tracing-in%20progress-D29922?style=flat-square">
+<img alt="DXR hardware-accelerated ray tracing on the RT cores, being checked in play" src="https://img.shields.io/badge/DXR%20hardware%20ray%20tracing-RT%20cores%20%C2%B7%20checking%20in%20play-D29922?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="AMD FSR upscaling, being checked in play; FSR frame generation in progress" src="https://img.shields.io/badge/AMD%20FSR%20upscaling-checking%20in%20play-D29922?style=flat-square&logo=amd&logoColor=white">
 
@@ -127,8 +129,8 @@ being comfortably playable:
 | **Going online** | Varies | **Never.** Ravana downloads something only when you ask, and only from the maker of the file |
 
 > [!NOTE]
-> Ravana's column describes how Ravana is built. The game does not load into the
-> story on Ravana yet, so the frame rate in play is still a goal. Each goal rests
+> Ravana's column describes how Ravana is built. The story loads and plays on
+> Ravana, but its frame rate is still short of 30, so that row is still a goal. Each goal rests
 > on the [measurements](#measured-on-the-reference-laptop) taken so far, and the
 > [status list](#status) shows what is done.
 
@@ -1763,13 +1765,13 @@ newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 - [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
 - [x] Ray tracing off, the default, or the game's own rays on the shader cores, chosen on the launch screen and in the in-game menu (`[graphics] ray_tracing`)
 - [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
-- [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline
-- [ ] NVIDIA Image Scaling's sharpening of DLSS's picture, 0.5 with DLSS unless set (`[graphics] sharpening`): built, being checked in play
+- [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline, with model M by default on RTX 40 and 50 (`[graphics] dlss_preset`)
+- [x] NVIDIA Image Scaling's sharpening of DLSS's picture, 0.5 with DLSS unless set (`[graphics] sharpening`)
 - [x] DLSS Frame Generation: 2x on RTX 40, up to 6x on RTX 50, every generated frame taken by DLSS
 - [ ] Frame generation given the game's picture without its interface and the game's own camera, so the interface stays clean and turns warp less (in progress)
 - [ ] AMD FSR upscaling in place of the game's own, through AMD's FidelityFX (`[graphics] upscaling = "fsr-quality"` and the other FSR modes): built, being checked in play
 - [ ] AMD FSR frame generation, for cards without DLSS Frame Generation (in progress)
-- [ ] Hardware ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card and its traced light run as ray queries (in progress)
+- [ ] DXR hardware-accelerated ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card with DXR 1.1 and compacted, and the walks of every traced program (global illumination, reflections, shadows) run as ray queries on the RT cores; being checked in play
 - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
 
 </details>
@@ -1788,6 +1790,7 @@ newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
   - [x] The help: `ravana --help`, `ravana COMMAND --help` and `ravana help COMMAND`, built from the command line's own definition
 - [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the game's own with the console's values, the optional downloads, your saves and your logs
 - [x] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>)
+- [x] NVIDIA Aftermath crash dumps of a lost graphics card, for bug reports (`RAVANA_AFTERMATH`, `ravana get aftermath`)
 - [x] In-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller, with Ravana's own settings, the game's own (taking hold while you play), Stats and About
 
 **What comes after**
