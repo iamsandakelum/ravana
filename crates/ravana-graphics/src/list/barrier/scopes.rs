@@ -36,12 +36,11 @@ pub const SCOPES: u8 = 1;
 /// The level that passes their textures' layouts too, [`super::layouts`].
 pub const LAYOUTS: u8 = 2;
 
+/// The level a test holding the card passes the title's barriers at
+/// whatever the switch says, on every thread, the list threads among them;
+/// 0 to leave it to the switch.
 #[cfg(test)]
-thread_local! {
-    /// The level a test on this thread passes the title's barriers at
-    /// whatever the switch says; 0 to leave it to the switch.
-    pub(crate) static TESTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-}
+pub(crate) static TESTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// A sync naming every stage, alone.
 pub const SYNC_ALL: u32 = 0x1;
@@ -271,6 +270,34 @@ impl Read {
 /// `groups` is null or `count` groups of the title's, each holding its
 /// records.
 pub unsafe fn read(count: u32, groups: *const TitleGroup) -> Read {
+    unsafe { read_into(count, groups, None) }
+}
+
+/// What the call `(count, groups)` of the title's comes to with its texture
+/// entries passed whole, `RAVANA_TITLE_BARRIERS=2`: the scopes of its
+/// buffer entries, and full barriers, as [`read`] has them, and its texture
+/// entries as the title gave them, in its order.
+///
+/// # Safety
+///
+/// As [`read`].
+pub unsafe fn read_whole(count: u32, groups: *const TitleGroup) -> (Read, Vec<TitleTexture>) {
+    let mut entries = Vec::new();
+    let read = unsafe { read_into(count, groups, Some(&mut entries)) };
+    (read, entries)
+}
+
+/// What the call `(count, groups)` of the title's comes to, its texture
+/// entries kept whole in `whole` when given, else taken as scopes.
+///
+/// # Safety
+///
+/// As [`read`].
+unsafe fn read_into(
+    count: u32,
+    groups: *const TitleGroup,
+    mut whole: Option<&mut Vec<TitleTexture>>,
+) -> Read {
     let mut read = Read::default();
     if groups.is_null() || count > MOST_GROUPS {
         read.full += 1;
@@ -300,10 +327,13 @@ pub unsafe fn read(count: u32, groups: *const TitleGroup) -> Read {
                 let at = std::ptr::with_exposed_provenance::<TitleTexture>(group.records);
                 for record in unsafe { std::slice::from_raw_parts(at, records) } {
                     read.textures += 1;
-                    read.take(Scope {
-                        sync: record.sync,
-                        access: record.access,
-                    });
+                    match whole.as_deref_mut() {
+                        Some(entries) => entries.push(*record),
+                        None => read.take(Scope {
+                            sync: record.sync,
+                            access: record.access,
+                        }),
+                    }
                 }
             }
             _ => {
@@ -319,8 +349,9 @@ pub unsafe fn read(count: u32, groups: *const TitleGroup) -> Read {
 /// for neither: as `RAVANA_TITLE_BARRIERS` asks, or a test on this thread.
 pub fn level() -> u8 {
     #[cfg(test)]
-    if TESTED.get() != 0 {
-        return TESTED.get();
+    match TESTED.load(Ordering::Relaxed) {
+        0 => {}
+        tested => return tested,
     }
     match TITLE_BARRIERS.get() {
         Some(1) => SCOPES,

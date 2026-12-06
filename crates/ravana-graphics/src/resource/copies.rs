@@ -27,17 +27,18 @@ use std::time::{Duration, Instant};
 
 use ravana_formats::{Error as LayoutError, Texture};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CLEAR_VALUE, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_DEPTH_STENCIL_VALUE,
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_BARRIER_LAYOUT, D3D12_CLEAR_VALUE, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+    D3D12_DEPTH_STENCIL_VALUE, D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
     D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_MEMORY_POOL_L0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
+    D3D12_MEMORY_POOL_L0, D3D12_MIP_REGION, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device,
+    ID3D12Device10, ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -46,6 +47,8 @@ use super::formats::{ResourceDescription, family, layout, pc_format};
 use super::objects::{Resource, description_at, is_resource};
 use super::unread::Why;
 use crate::host::Host;
+use crate::list::barrier::laid::{self, ACCESS_COPY_DEST, bracket};
+use crate::list::barrier::layouts::{self, Kept};
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer};
 use crate::object::Object;
@@ -165,6 +168,27 @@ pub struct PcTexture {
     /// Whether it holds a token's levels, which no title memory stands
     /// behind: never asked, digested, uploaded from title memory or swept.
     card_held: bool,
+    /// How its state or layout is kept as lists use it.
+    moves: Moves,
+}
+
+/// How a copy's state or layout is kept as lists use it.
+#[derive(Debug)]
+pub enum Moves {
+    /// By Ravana's uses, each list moving it to the state a use asks from
+    /// the one the lists before it left it in: every copy unless the
+    /// title's barriers are passed with their layouts, and Ravana's own
+    /// textures then.
+    ByUses,
+    /// By the title's barriers, in the layouts they state, with
+    /// `RAVANA_TITLE_BARRIERS=2`: a copy of a texture the title writes, as
+    /// a target, a depth target or through unordered views, each
+    /// subresource in the layout the lists submitted so far leave it in.
+    ByTitle(Mutex<Kept>),
+    /// Never, with `RAVANA_TITLE_BARRIERS=2`: a copy of a texture the
+    /// title fills, made in the common layout, which holds every use it
+    /// has, shaders' reads, copies from it and copies into it.
+    Never,
 }
 
 /// How long a copy counts as made a moment ago, for the stand-ins of the
@@ -201,6 +225,21 @@ impl PcTexture {
     /// Puts `state` in as its state, giving the one before.
     pub fn swap_state(&self, state: u32) -> u32 {
         self.state.swap(state, Ordering::AcqRel)
+    }
+
+    /// The layouts of its subresources after the lists submitted so far,
+    /// for a copy the title's barriers move; none for any other.
+    pub fn laid(&self) -> Option<&Mutex<Kept>> {
+        match &self.moves {
+            Moves::ByTitle(kept) => Some(kept),
+            Moves::ByUses | Moves::Never => None,
+        }
+    }
+
+    /// Whether the title's barriers keep it, laid out by them or common
+    /// throughout, so no use of Ravana's moves it.
+    pub fn by_title(&self) -> bool {
+        !matches!(self.moves, Moves::ByUses)
     }
 
     /// The title level that is the copy's level 0.
@@ -724,6 +763,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         }
         let host = crate::host::host()?;
         let (base, coarse, floored) = held_base(state, side);
+        let start = start_of(state, base);
         let Some(Made {
             texture,
             format,
@@ -733,7 +773,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         }) = make_texture(
             host,
             &super::levels::cut(state.description(), base),
-            state.creation_state(),
+            start,
             state.clear_value(),
         )
         else {
@@ -786,6 +826,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             coarse_for_room: coarse,
             made: Instant::now(),
             card_held: false,
+            moves: moves_of(start, state.description(), format),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -1512,6 +1553,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         coarse_for_room: false,
         made: Instant::now(),
         card_held: false,
+        moves: Moves::ByUses,
     }))
 }
 
@@ -1531,7 +1573,7 @@ pub fn card_levels(
         initial,
         bytes,
         in_pc,
-    } = make_texture(host, description, COPY_DEST, [0; 5])?;
+    } = make_texture(host, description, Start::State(COPY_DEST), [0; 5])?;
     crate::removal::name(&texture, || {
         format!(
             "streamed levels from level {base}, {}x{}x{} in format {}",
@@ -1569,6 +1611,7 @@ pub fn card_levels(
         stuck_told: AtomicBool::new(true),
         coarse_for_room: false,
         card_held: true,
+        moves: Moves::ByUses,
     }))
 }
 
@@ -1729,6 +1772,17 @@ struct Made {
     in_pc: bool,
 }
 
+/// How a host texture is first laid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// In a legacy state, which Ravana's uses move it from.
+    State(u32),
+    /// In the common layout, kept throughout.
+    Common,
+    /// In a barrier layout, which the title's barriers move it from.
+    Laid(u32),
+}
+
 /// The heap a copy is made in: the card's own memory, or with `in_pc` the
 /// PC's, which the card reads over the bus and no processor maps, spec 07
 /// 3.4 step 9.
@@ -1761,7 +1815,7 @@ fn heap_for(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
 fn make_texture(
     host: &Host,
     description: &ResourceDescription,
-    state: u32,
+    start: Start,
     clear: [u32; 5],
 ) -> Option<Made> {
     let refused = refusals(host);
@@ -1773,7 +1827,11 @@ fn make_texture(
     };
     let flags = host_flags(description.flags);
     let format = host_format(description.format, description.flags, stands_in);
-    let initial = initial_state(state, flags);
+    let (initial, laid) = match start {
+        Start::State(state) => (initial_state(state, flags), None),
+        Start::Common => (COMMON, None),
+        Start::Laid(layout) => (COMMON, Some(layout)),
+    };
     let shape = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(description.dimension.cast_signed()),
         Alignment: 0,
@@ -1795,25 +1853,19 @@ fn make_texture(
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
     let in_pc = bytes != u64::MAX && place(description, clear, bytes);
-    if poolable(description, flags, clear_value.is_some())
+    if laid.is_none()
+        && poolable(description, flags, clear_value.is_some())
         && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc)
     {
         return Some(made);
     }
     let committed = |in_pc: bool| {
-        let properties = heap_for(in_pc);
-        let mut made: Option<ID3D12Resource> = None;
-        let created = unsafe {
-            device.CreateCommittedResource(
-                &raw const properties,
-                residency::heap_flags(D3D12_HEAP_FLAG_NONE),
-                &raw const shape,
-                D3D12_RESOURCE_STATES(initial.cast_signed()),
-                clear_value.as_ref().map(std::ptr::from_ref),
-                &raw mut made,
-            )
-        };
-        created.and_then(|()| made.ok_or_else(windows::core::Error::empty))
+        committed_texture(
+            device,
+            (&shape, in_pc),
+            (initial, laid),
+            clear_value.as_ref(),
+        )
     };
     let in_pc = in_pc && !super::pool::pc_capped();
     let (texture, in_pc) = match in_pc.then(|| committed(true)) {
@@ -1852,6 +1904,115 @@ fn make_texture(
         bytes,
         in_pc,
     })
+}
+
+/// Makes on `device` a committed texture of `shape` in the card's memory,
+/// or the PC's with `in_pc`, with `clear` as its clear value: first in the
+/// barrier layout `laid` when given, else in the legacy state `initial`.
+fn committed_texture(
+    device: &ID3D12Device,
+    (shape, in_pc): (&D3D12_RESOURCE_DESC, bool),
+    (initial, laid): (u32, Option<u32>),
+    clear: Option<&D3D12_CLEAR_VALUE>,
+) -> windows::core::Result<ID3D12Resource> {
+    let properties = heap_for(in_pc);
+    let mut made: Option<ID3D12Resource> = None;
+    let created = match laid {
+        Some(layout) => laid_committed(device, (&properties, shape), layout, clear, &mut made),
+        None => unsafe {
+            device.CreateCommittedResource(
+                &raw const properties,
+                residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+                std::ptr::from_ref(shape),
+                D3D12_RESOURCE_STATES(initial.cast_signed()),
+                clear.map(std::ptr::from_ref),
+                &raw mut made,
+            )
+        },
+    };
+    created.and_then(|()| made.ok_or_else(windows::core::Error::empty))
+}
+
+/// Makes on `device` a committed texture of `shape` in a heap of
+/// `properties`, first in the barrier layout `layout`, with `clear` as its
+/// clear value, into `made`, as the title's barriers then move it.
+fn laid_committed(
+    device: &ID3D12Device,
+    (properties, shape): (&D3D12_HEAP_PROPERTIES, &D3D12_RESOURCE_DESC),
+    layout: u32,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+    made: &mut Option<ID3D12Resource>,
+) -> windows::core::Result<()> {
+    let device = device.cast::<ID3D12Device10>()?;
+    let shape = D3D12_RESOURCE_DESC1 {
+        Dimension: shape.Dimension,
+        Alignment: shape.Alignment,
+        Width: shape.Width,
+        Height: shape.Height,
+        DepthOrArraySize: shape.DepthOrArraySize,
+        MipLevels: shape.MipLevels,
+        Format: shape.Format,
+        SampleDesc: shape.SampleDesc,
+        Layout: shape.Layout,
+        Flags: shape.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    unsafe {
+        device.CreateCommittedResource3(
+            std::ptr::from_ref(properties),
+            residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+            &raw const shape,
+            D3D12_BARRIER_LAYOUT(layout.cast_signed()),
+            clear.map(std::ptr::from_ref),
+            None,
+            None,
+            made,
+        )
+    }
+}
+
+/// How a copy of the title texture `state` starting at level `base` is
+/// first laid: with the title's barriers passed with their layouts, a
+/// whole copy of a texture the title writes, as a target, a depth target
+/// or through unordered views, in the layout its creation layout comes to
+/// on the copy's flags, and any other copy in the common layout; else in
+/// the state the texture was made in.
+fn start_of(state: &Resource, base: u32) -> Start {
+    if !crate::list::barrier::with_layouts() {
+        return Start::State(state.creation_state());
+    }
+    let description = state.description();
+    let written = description.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0;
+    if !written || base != 0 {
+        return Start::Common;
+    }
+    let flags = host_flags(description.flags);
+    Start::Laid(layouts::made_in(state.creation_layout(), flags))
+}
+
+/// How a copy first laid as `start`, of a texture of `description` in its
+/// host `format`, is kept: by the title's barriers from its layout, every
+/// level, slice and plane of the copy in it; never, in the common layout;
+/// or by Ravana's uses.
+fn moves_of(start: Start, description: &ResourceDescription, format: u32) -> Moves {
+    match start {
+        Start::State(_) => Moves::ByUses,
+        Start::Common => Moves::Never,
+        Start::Laid(layout) => {
+            let slices = if description.dimension == 4 {
+                1
+            } else {
+                u32::from(description.depth_or_array.max(1))
+            };
+            let planes = if WITH_STENCIL.contains(&family(format)) {
+                2
+            } else {
+                1
+            };
+            let shape = [super::formats::levels(description), slices, planes];
+            Moves::ByTitle(Mutex::new(Kept::new(layout, shape)))
+        }
+    }
 }
 
 /// Whether the copy of a texture of `description` with host `flags` may be
@@ -1972,6 +2133,9 @@ pub fn detile_into(
 
 /// The host state of a texture its copies write.
 const COPY_DEST: u32 = 0x400;
+
+/// The common state, as a copy the title's barriers never move rests in.
+const COMMON: u32 = 0;
 
 /// The host state of a texture shaders write through unordered views, the
 /// state a depth texture's colour twin is made and kept in.
@@ -2971,9 +3135,14 @@ pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged)
     if copy.taken.load(Ordering::Acquire) == 0 && super::pool::in_card_block(copy.texture()) {
         super::pool::begin_use(list.list(), copy.texture());
     }
-    let real = copy.swap_state(COPY_DEST);
-    if real != COPY_DEST {
-        transition(list.list(), copy.texture(), real, COPY_DEST);
+    let brackets = copy.laid().map(|_| bracket(copy, ACCESS_COPY_DEST));
+    if let Some((there, _)) = &brackets {
+        laid::record_textures(list.list(), there);
+    } else if !copy.by_title() {
+        let real = copy.swap_state(COPY_DEST);
+        if real != COPY_DEST {
+            transition(list.list(), copy.texture(), real, COPY_DEST);
+        }
     }
     record_upload(
         list.list(),
@@ -2981,6 +3150,9 @@ pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged)
         &staged.buffer.resource,
         &staged.placed,
     );
+    if let Some((_, back)) = &brackets {
+        laid::record_textures(list.list(), back);
+    }
     if copy.taken.swap(staged.stamp, Ordering::AcqRel) != 0 {
         count_upload(AGAIN);
     }

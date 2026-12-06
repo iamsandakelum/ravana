@@ -1550,17 +1550,23 @@ fn lead_in(
     let moving = noted.iter().any(|noted| noted.copy.state() != noted.start);
     if staged.is_empty() && brought.is_empty() && !moving {
         settle(noted);
+        side.lay_submitted();
         return Lead::Unneeded;
     }
     let mut uploaded: Vec<copies::Before> = Vec::new();
     let mut moved: Vec<(Arc<PcTexture>, u32)> = Vec::new();
     let mut first = Vec::new();
     let made = HostList::fresh(host).ok().and_then(|mut lead| {
+        let mut common = false;
         for (upload, staged) in staged {
             if !upload.copy.filled() {
                 first.push(Arc::clone(&upload.copy));
             }
+            common |= upload.copy.by_title() && upload.copy.laid().is_none();
             uploaded.push(copies::record_staged(&mut lead, &upload.copy, staged));
+        }
+        if common {
+            crate::list::barrier::laid::copies_seen(lead.list());
         }
         for (depth, into_twins) in &brought {
             moved.extend(lead.bring_twins(depth, *into_twins));
@@ -1571,6 +1577,7 @@ fn lead_in(
     if let Some(lead) = made {
         firsts.extend(first);
         settle(noted);
+        side.lay_submitted();
         return Lead::Made(Box::new(lead));
     }
     for (texture, state) in moved.into_iter().rev() {
@@ -1590,6 +1597,7 @@ fn lead_in(
         tracing::warn!(target: "d3d12", "a lead-in list could not be made: its uploads and twins are left for a later submission");
     }
     settle(noted);
+    side.lay_submitted();
     Lead::Unneeded
 }
 

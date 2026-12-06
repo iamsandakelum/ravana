@@ -15,6 +15,7 @@
 //! run as made, where the device takes enhanced barriers, are ordered
 //! after earlier work by one global barrier to the argument fetch.
 
+pub mod laid;
 pub mod layouts;
 pub mod scopes;
 
@@ -297,18 +298,21 @@ pub unsafe extern "system" fn resource_barrier(
     }
     let length = usize::try_from(count).unwrap_or(0);
     let given = unsafe { std::slice::from_raw_parts(barriers, length) };
-    let placed = |this, given: &[TitleBarrier]| unsafe { barriers_now(this, given) };
+    let laid = with_layouts();
+    let placed = move |this, given: &[TitleBarrier]| unsafe { barriers_now(this, given, laid) };
     unsafe { super::thin::write_copied(this, given, placed) };
     0
 }
 
 /// [`resource_barrier`] applied on the list at `this` with the barriers it
-/// was given, copied at the call.
+/// was given, copied at the call: with the title's barriers passed with
+/// their layouts when `laid`, its transitions of textures as
+/// [`laid::transitions`] has them.
 ///
 /// # Safety
 ///
 /// `this` is a live list; every resource `given` names is 0 or live.
-unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier]) {
+unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier], laid: bool) {
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     let Some(host) = fields.host.as_mut() else {
@@ -318,7 +322,12 @@ unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier]) {
     host.indirect.waited();
     host.targets.waited();
     let mut plan = plan(given, |resource| unsafe { named(resource) });
-    if plan.texture && unsafe { move_copies(host, given) } {
+    if plan.texture && laid {
+        unsafe { laid::transitions(host, given) };
+        plan.every_access |= given.iter().any(|barrier| {
+            barrier.kind == UNORDERED && unsafe { named(barrier.resource) } == Named::Texture
+        });
+    } else if plan.texture && unsafe { move_copies(host, given) } {
         plan.every_access = true;
     }
     record(host, plan);
@@ -443,10 +452,38 @@ pub unsafe extern "system" fn barrier_groups(
         unsafe { wait_for_every_access(this) };
         return;
     }
+    if with_layouts() {
+        let (read, entries) = unsafe { scopes::read_whole(count, groups) };
+        scopes::counted(&read);
+        let kept = read.kept;
+        let passed = move |this| unsafe { laid_now(this, &kept, &entries) };
+        unsafe { super::thin::write(this, passed) };
+        return;
+    }
     let read = unsafe { scopes::read(count, groups) };
     scopes::counted(&read);
     let passed = |this, kept: &[scopes::Scope]| unsafe { scopes_now(this, kept) };
     unsafe { super::thin::write_copied(this, &read.kept, passed) };
+}
+
+/// A call of the title's, the scopes `kept` of its buffer entries and its
+/// texture entries `entries`, recorded on the PC list of the list at
+/// `this` as [`laid::record`] has it, the title's wait noted by the clamp
+/// and the targets as any of its barriers is.
+///
+/// # Safety
+///
+/// `this` is a live list; every resource `entries` names is 0 or live.
+unsafe fn laid_now(this: *mut c_void, kept: &[scopes::Scope], entries: &[scopes::TitleTexture]) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let Some(host) = fields.host.as_mut() else {
+        return;
+    };
+    host.title_call();
+    host.indirect.waited();
+    host.targets.waited();
+    unsafe { laid::record(host, kept, entries) };
 }
 
 /// The scopes `kept` of the title's barriers recorded on the PC list of the

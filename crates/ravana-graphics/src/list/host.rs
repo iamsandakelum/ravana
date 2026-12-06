@@ -330,6 +330,27 @@ pub struct HostList {
     /// The targets it bound last, which its draws take back to the states
     /// they render in.
     pub targets: crate::draw::targets::TargetStates,
+    /// The layouts the title's barriers leave laid copies in, in the order
+    /// they were recorded, for its submission, `RAVANA_TITLE_BARRIERS=2`.
+    laid: Vec<Lay>,
+    /// A pass drew a depth plane from its twin at a barrier of the title's:
+    /// the list holds the pass's state until a draw or dispatch sets the
+    /// title's again.
+    pass_left: bool,
+}
+
+/// A layout the title's barriers in a list leave subresources of a laid
+/// copy in, as the PC has it, with the one they found them in.
+#[derive(Debug)]
+pub struct Lay {
+    /// The copy.
+    pub copy: Arc<PcTexture>,
+    /// The subresources, a barrier's range.
+    pub range: [u32; 6],
+    /// The layout before and after.
+    pub layout: [u32; 2],
+    /// Whether the title writes the copy in the layout after.
+    pub written: bool,
 }
 
 /// What a list does with a depth copy that has twins, spec 03 3.6 and
@@ -530,6 +551,8 @@ impl HostList {
             twins: Vec::new(),
             one_views: HashMap::new(),
             targets: crate::draw::targets::TargetStates::default(),
+            laid: Vec::new(),
+            pass_left: false,
         })
     }
 
@@ -611,10 +634,15 @@ impl HostList {
     /// the list takes it in, which the lead-in list brings it to at
     /// submission, and records nothing; a later one records the move from
     /// the state the list left it in, when that differs. A copy wanted to
-    /// be written in a frame kept with its textures is noted for that.
+    /// be written in a frame kept with its textures is noted for that. A
+    /// copy the title's barriers keep, `RAVANA_TITLE_BARRIERS=2`, is not
+    /// moved: the layout the title states holds its use.
     pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
         crate::output::capture::targets::note(copy, wanted, self.number);
         crate::output::capture::at::seen(copy);
+        if copy.by_title() {
+            return;
+        }
         let wanted = copy.legal(wanted);
         self.keep_in_step(copy, wanted);
         self.want_plain(copy, wanted);
@@ -633,6 +661,9 @@ impl HostList {
     /// which no copy moves, is drawn into the plane before the list's next
     /// draw or dispatch, [`HostList::give_twins_back`], or at its close.
     fn keep_in_step(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        if crate::list::barrier::with_layouts() {
+            return;
+        }
         let (depth, side, write) = if copy.twin().is_some() {
             (Arc::clone(copy), 0, wanted & DEPTH_WRITES != 0)
         } else if let Some(depth) = copy.depth_of() {
@@ -818,11 +849,14 @@ impl HostList {
 
     /// Whether a depth copy waits for this list to give its twins back:
     /// its twins written by the list since, or its 24-bit plane's pass
-    /// still to come.
+    /// still to come; or a pass at a barrier of the title's left the list
+    /// its own state.
     pub fn twins_pending(&self) -> bool {
-        self.twins
-            .iter()
-            .any(|used| used.behind[0] == Some(true) || used.late)
+        self.pass_left
+            || self
+                .twins
+                .iter()
+                .any(|used| used.behind[0] == Some(true) || used.late)
     }
 
     /// Before a draw or dispatch, spec 03 3.6 as the console sees it, where
@@ -835,7 +869,97 @@ impl HostList {
     /// signature, pipeline, depth target, viewport, scissor and topology,
     /// which the caller sets again for the title.
     pub fn give_twins_back(&mut self) -> bool {
-        self.given_back(false).1
+        let left = std::mem::take(&mut self.pass_left);
+        self.given_back(false).1 || left
+    }
+
+    /// With the title's barriers passed with their layouts: the copy of one
+    /// side of the depth copy `depth` into the other at a barrier of the
+    /// title's taking the texture into unordered access, the twins given the
+    /// depth side's texels when `into_twins`, or out of it, the depth side
+    /// the twins'. The depth copy is in the common layout there, which holds
+    /// both copies; each twin is moved to its copy state and back to
+    /// unordered access, where the title's shaders find it. A 24-bit depth
+    /// plane, which no copy reaches, is drawn from its twin, the depth copy
+    /// taken to the depth-write layout for the pass and back, which leaves
+    /// the list the pass's state for the next draw or dispatch to replace.
+    pub fn twins_at_entry(&mut self, depth: &Arc<PcTexture>, into_twins: bool) {
+        let (from, to) = sides(depth, into_twins);
+        for texture in from.iter().filter(|texture| !texture.by_title()) {
+            self.want_plain(texture, COPY_SOURCE);
+        }
+        for texture in to.iter().filter(|texture| !texture.by_title()) {
+            self.want_plain(texture, COPY_DEST);
+        }
+        let pass = record_copies(&self.list, depth, into_twins);
+        for texture in from.iter().chain(&to).filter(|texture| !texture.by_title()) {
+            self.want_plain(texture, UNORDERED_ACCESS);
+        }
+        self.worked = true;
+        let Some(plane) = depth.plane().cloned().filter(|_| pass) else {
+            return;
+        };
+        let Some(host) = crate::host::made() else {
+            return;
+        };
+        let [write, back] = crate::list::barrier::laid::depth_written(depth);
+        crate::list::barrier::laid::record_textures(&self.list, &[write]);
+        self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
+        let drawn =
+            super::twins::draw_plane(host.device(), &self.list, depth.texture(), plane.texture());
+        self.want_plain(&plane, UNORDERED_ACCESS);
+        crate::list::barrier::laid::record_textures(&self.list, &[back]);
+        if drawn {
+            super::twins::count(super::twins::Counted::DrawnBeforeCall);
+            self.pass_left = true;
+        }
+    }
+
+    /// Notes that a barrier of the title's just recorded leaves the
+    /// subresources `range` of the laid copy `copy` in `layout[1]`, from
+    /// `layout[0]`, for the list's submission; the copy is marked written by
+    /// the card where the title writes it in that layout.
+    pub fn lay(&mut self, copy: Arc<PcTexture>, range: [u32; 6], layout: [u32; 2], written: bool) {
+        if written {
+            copy.mark_written();
+        }
+        self.worked = true;
+        self.laid.push(Lay {
+            copy,
+            range,
+            layout,
+            written,
+        });
+    }
+
+    /// The layouts the title's barriers in the list leave laid copies in,
+    /// in the order they were recorded.
+    pub fn laid(&self) -> &[Lay] {
+        &self.laid
+    }
+
+    /// The list goes to the queue in the title's order: each laid copy's
+    /// subresources take the layouts its barriers leave them in, an entry
+    /// whose layout before is not the one its subresources were in counted.
+    pub fn lay_submitted(&self) {
+        let mut disagreed = 0;
+        for lay in &self.laid {
+            let Some(kept) = lay.copy.laid() else {
+                continue;
+            };
+            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = lay.layout[0];
+            if before != crate::list::barrier::layouts::UNDEFINED
+                && kept.layout_of(lay.range).is_some_and(|was| was != before)
+            {
+                disagreed += 1;
+            }
+            kept.stated(lay.range, lay.layout[1]);
+        }
+        crate::list::barrier::laid::tally(
+            crate::list::barrier::laid::Counted::Disagreed,
+            disagreed,
+        );
     }
 
     /// Gives back each depth copy whose twins this list wrote or whose
@@ -1528,6 +1652,8 @@ impl HostList {
         self.twins.clear();
         self.one_views.clear();
         self.targets = crate::draw::targets::TargetStates::default();
+        self.laid.clear();
+        self.pass_left = false;
         self.give_back_pooled();
         self.give_back_slots();
         self.worked = false;
