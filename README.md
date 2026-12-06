@@ -31,6 +31,7 @@ game's own code on your PC.
 <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-2EA043?style=flat-square">
 <img alt="G-SYNC, FreeSync and VRR" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
 <img alt="Hybrid processors, performance and efficiency cores" src="https://img.shields.io/badge/hybrid%20CPUs-P%20%2B%20E%20cores-2EA043?style=flat-square">
+<img alt="The opening's movie cards play to their end at any frame rate" src="https://img.shields.io/badge/opening%20movies-play%20to%20the%20end-2EA043?style=flat-square">
 <img alt="NVIDIA Aftermath crash dumps of a lost graphics card, when asked for" src="https://img.shields.io/badge/NVIDIA%20Aftermath-crash%20dumps-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 
 <sub><b>ON THE WAY</b></sub><br>
@@ -1737,10 +1738,11 @@ newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 - [x] Controllers, and the keyboard and mouse in menus and the first screens, every key changeable in `ravana.toml`
 - [x] Full screen on the NVIDIA card at the display's own resolution, with frames straight to the display
 - [x] Saves, kept safe in Ravana's data folder
+- [x] The opening's movie cards, the game's name card among them, play to their end at any frame rate (`RAVANA_TITLE_SYNC`)
 - [x] The keyboard and mouse in play, with prompts that show your keys in the game's own icon style
 - [x] The in-game menu (<kbd>F4</kbd>): Ravana's settings and the game's own, taking hold while you play, with search, Stats and About
 - [x] The story, loaded and drawn on the graphics card, upscaled by DLSS
-- [ ] **The story's picture and speed** ← the frame rate, still short of 30, surfaces missing for a moment at camera cuts, and bright window and door frames flickering under DLSS are what is being fixed now
+- [ ] **The story's picture and speed** ← the frame rate, still short of 30, is what is being fixed now; bright window, door and hair edges flickering under DLSS have their fixes in this release (the scene drawn on 16-pixel lines, NIS kept within its neighbours), being checked in play
 
 <details>
 <summary><b>In detail</b></summary>
@@ -1778,7 +1780,7 @@ newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 - [ ] Frame generation given the game's picture without its interface and the game's own camera, so the interface stays clean and turns warp less (in progress)
 - [ ] AMD FSR upscaling in place of the game's own, through AMD's FidelityFX (`[graphics] upscaling = "fsr-quality"` and the other FSR modes): built, being checked in play
 - [ ] AMD FSR frame generation, for cards without DLSS Frame Generation (in progress)
-- [ ] DXR hardware-accelerated ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card with DXR 1.1 and compacted, and the walks of every traced program (global illumination, reflections, shadows) run as ray queries on the RT cores; being checked in play
+- [ ] DXR hardware-accelerated ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card with DXR 1.1 and compacted, and the walks of every traced program (global illumination, reflections, shadows) run as ray queries on the RT cores; being checked in play; structures are built from checked copies of the game's triangles, so a triangle past its vertex count no longer stops the card
 - [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
 
 </details>
