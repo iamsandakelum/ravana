@@ -284,6 +284,36 @@ fn laddered(
     laddered_as(native, ladder, [0; 16])
 }
 
+/// The short key of the light clusters, a program the default order widens
+/// first.
+const CLUSTERS: u64 = 0xD3E5_B737_EA7C_C150;
+
+/// The ladder's result for `native`, whose container's short key is `key`,
+/// with the ladder's switches `ladder`, on a host whose waves have 32
+/// lanes.
+fn laddered_keyed(
+    native: &native::Program,
+    ladder: LadderSwitches,
+    key: u64,
+) -> (Result<HostProgram, Refusal>, Rung) {
+    let options = Options {
+        host: host(),
+        switches: LowerSwitches::default(),
+        ladder,
+    };
+    let prepared = prepare(native).unwrap();
+    Ladder {
+        native,
+        signatures: &ConsoleSignatures::default(),
+        options: &options,
+        digest: [0; 16],
+        key,
+        accc_only: false,
+        modes: LowerModes::default(),
+    }
+    .run(&prepared)
+}
+
 /// The ladder's result for `native`, whose container's digest is `digest`,
 /// with the ladder's switches `ladder`, on a host whose waves have 32
 /// lanes.
@@ -998,32 +1028,44 @@ fn widens_an_scc_set_in_a_branch() {
     }
 }
 
-/// A program whose console wave is its unit of work, by its digest, is
-/// widened as it was built before any other rung with the ladder's
-/// switches as they are by default, so the wave OR in a branch of each of
-/// a group's two console waves takes every lane of its console wave, as on
-/// the console; the same program by another digest is widened as built
-/// too, before the forms of local waves that would leave each half on its
-/// own; and with the switch at `never` it is not widened either.
+/// A program whose console wave is its unit of work is widened as it was
+/// built before any other rung: in the default order where its short key
+/// is ruled so, and in the earlier order, `scenes`, where its digest is in
+/// the whole-wave table, so the wave OR in a branch of each of a group's
+/// two console waves takes every lane of its console wave, as on the
+/// console. In the earlier order the same program by another digest is
+/// widened as built too, before the forms of local waves that would leave
+/// each half on its own; in the default order, ruled by nothing, it takes
+/// those forms before any widening; and with the switch at `never` it is
+/// not widened either.
 #[test]
 fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
     let native = program(&words(&ored_below(true)), THREADS, 0);
-    let (made, rung) = laddered_as(&native, LadderSwitches::default(), WHOLE_WAVE[0]);
+    let scenes = LadderSwitches {
+        wide: WaveWide::Scenes,
+        ..LadderSwitches::default()
+    };
+    let (ruled, by_key) = laddered_keyed(&native, LadderSwitches::default(), CLUSTERS);
+    assert_eq!(by_key, Rung::Widened);
+    let (made, rung) = laddered_as(&native, scenes, WHOLE_WAVE[0]);
     assert_eq!(rung, Rung::Widened);
-    let made = made.unwrap();
-    assert_eq!(made.finished.inexact, [] as [&str; 0]);
-    for below in [1, 10, 33, 40, 64] {
-        for found in stored_by(&made, THREADS, below) {
-            for (thread, got) in (0..THREADS).zip(found) {
-                let lane = thread % WAVE;
-                let expected = if lane < below { ored(below) } else { 0 };
-                assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+    for made in [made.unwrap(), ruled.unwrap()] {
+        assert_eq!(made.finished.inexact, [] as [&str; 0]);
+        for below in [1, 10, 33, 40, 64] {
+            for found in stored_by(&made, THREADS, below) {
+                for (thread, got) in (0..THREADS).zip(found) {
+                    let lane = thread % WAVE;
+                    let expected = if lane < below { ored(below) } else { 0 };
+                    assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+                }
             }
         }
     }
-    let (elsewhere, other) = laddered(&native, LadderSwitches::default());
+    let (elsewhere, other) = laddered(&native, scenes);
     assert_eq!(other, Rung::Widened);
     assert_eq!(elsewhere.unwrap().finished.inexact, [] as [&str; 0]);
+    let (_, unruled) = laddered(&native, LadderSwitches::default());
+    assert_ne!(unruled, Rung::Widened);
     let never = LadderSwitches {
         wide: WaveWide::Never,
         ..LadderSwitches::default()
