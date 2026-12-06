@@ -25,11 +25,16 @@
 //! it out of the registry; lists holding its copy keep it.
 //! `RAVANA_BUFFER_OBJECTS=1` turns the class on, and with
 //! `RAVANA_BUFFER_OBJECTS_COUNT=1` objects are registered and counted only,
-//! their buffers copied as before.
+//! their buffers copied as before. With `RAVANA_BUFFER_OBJECTS_CHECK=1`
+//! each object's bytes are digested at its registration, at every upload
+//! and at a close before its first use, and a sweep digests up to 16 MiB of
+//! objects with no lock open each frame: one whose bytes changed with no
+//! event between is a write of the title's outside its locks, counted and
+//! told.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use ravana_core::switches::{Flag, Rule};
@@ -52,6 +57,23 @@ static COUNT_ONLY: Flag = Flag::new("RAVANA_BUFFER_OBJECTS_COUNT", Rule::OnlyIfO
 /// Whether the tests register objects whatever the switch says.
 #[cfg(test)]
 pub(crate) static TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether objects are swept for writes with no event:
+/// `RAVANA_BUFFER_OBJECTS_CHECK`, only with 1.
+static CHECK: Flag = Flag::new("RAVANA_BUFFER_OBJECTS_CHECK", Rule::OnlyIfOne);
+
+/// Whether the tests sweep objects whatever the switch says.
+#[cfg(test)]
+pub(crate) static CHECK_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// The bytes of objects the sweep digests in a frame, at most.
+const SWEEP_BYTES: usize = 16 << 20;
+
+/// One past the frame the sweep last ran in.
+static SWEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Where the sweep goes on from: past the last object it digested.
+static CURSOR: AtomicUsize = AtomicUsize::new(0);
 
 /// The XMem flags and protection of the game's write-combined heap.
 const WRITE_COMBINED_HEAP: (u64, u32) = (0x283, 0x2404);
@@ -185,6 +207,9 @@ pub struct Object {
     open: AtomicU32,
     /// Its opens, closes and uploads so far.
     events: AtomicU64,
+    /// With the check, the digest of the bytes its copy holds, or of its
+    /// title memory before its first use; 0 when not known.
+    hash: AtomicU64,
     /// Its copy, once made.
     copy: Mutex<Option<Arc<Copy>>>,
 }
@@ -297,10 +322,16 @@ enum Counted {
     SubmittedOpen = 17,
     /// Copies of title memory made over the two heaps by the windows.
     Windows = 18,
+    /// Objects the sweep digested.
+    Swept = 19,
+    /// Their bytes.
+    SweptBytes = 20,
+    /// Objects the sweep found changed with no event.
+    ChangedUnseen = 21,
     /// Objects left, by [`Leave`], from here.
-    Left = 19,
+    Left = 22,
     /// Buffers left out, by [`Out`], from here.
-    Out = 24,
+    Out = 27,
 }
 
 /// Where [`COUNTS`] counts objects left, by [`Leave`].
@@ -353,6 +384,86 @@ pub fn wanted() -> bool {
 /// they are counted only.
 fn copies_on() -> bool {
     wanted() && !COUNT_ONLY.on()
+}
+
+/// Whether objects are swept for writes with no event:
+/// `RAVANA_BUFFER_OBJECTS_CHECK`, or a test that turned the sweep on.
+fn checking() -> bool {
+    #[cfg(test)]
+    if CHECK_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    CHECK.on()
+}
+
+/// The digest of title memory `[start, start + length)` now, never 0; 0
+/// where it cannot be read in place.
+fn digest_now(start: usize, length: usize) -> u64 {
+    crate::resource::copies::digest_in_place(start, length).map_or(0, |digest| digest.max(1))
+}
+
+/// Once a frame, with the check: up to 16 MiB of objects of the class
+/// with no lock open digested, in address order from where the last sweep
+/// stopped.
+fn sweep() {
+    if !checking() || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let frame = crate::queue::presents();
+    if SWEPT.swap(frame + 1, Ordering::AcqRel) == frame + 1 {
+        return;
+    }
+    let next = sweep_from(CURSOR.load(Ordering::Relaxed));
+    CURSOR.store(next, Ordering::Relaxed);
+}
+
+/// Digests up to 16 MiB of objects of the class with no lock open, in
+/// address order from `cursor` and round from the lowest: one whose bytes
+/// differ from those it was last known to hold, with no event since, is a
+/// write of the title's outside its locks, counted, told the first 16
+/// times and then at powers of two, and known to hold them from then on;
+/// one an event or a lock met while it was digested is left for the next
+/// sweep. Where the next sweep goes on from.
+fn sweep_from(cursor: usize) -> usize {
+    let picked: Vec<Arc<Object>> = {
+        let map = objects();
+        let mut bytes = 0;
+        let mut picked = Vec::new();
+        for (_, object) in map.range(cursor..).chain(map.range(..cursor)) {
+            if bytes >= SWEEP_BYTES {
+                break;
+            }
+            if object.in_class() && !object.lock_open() {
+                bytes += object.length;
+                picked.push(Arc::clone(object));
+            }
+        }
+        picked
+    };
+    let mut next = cursor;
+    for object in &picked {
+        next = object.start + object.length;
+        let events = object.events();
+        let now = digest_now(object.start, object.length);
+        if now == 0 || object.events() != events || object.lock_open() {
+            continue;
+        }
+        tally(Counted::Swept, 1);
+        tally(
+            Counted::SweptBytes,
+            u64::try_from(object.length).unwrap_or(0),
+        );
+        let before = object.hash.swap(now, Ordering::AcqRel);
+        if before != 0 && before != now {
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            tally(Counted::ChangedUnseen, 1);
+            let told = TOLD.fetch_add(1, Ordering::Relaxed) + 1;
+            if told <= 16 || told.is_power_of_two() {
+                tracing::warn!(target: "d3d12", told, start = format_args!("{:#x}", object.start), bytes = object.length, heap = ?object.heap, used = object.copy().is_some(), "a buffer object's bytes changed with no lock or upload between: the title wrote it outside its locks");
+            }
+        }
+    }
+    next
 }
 
 /// The release of buffers on memory handed to them is heard from now on,
@@ -414,6 +525,11 @@ fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Obje
         left: AtomicU8::new(0),
         open: AtomicU32::new(0),
         events: AtomicU64::new(0),
+        hash: AtomicU64::new(if checking() {
+            digest_now(start, length)
+        } else {
+            0
+        }),
         copy: Mutex::new(None),
     });
     let stale = {
@@ -700,14 +816,18 @@ pub fn unlocking(lock: &Lock) -> bool {
     }
     object.events.fetch_add(1, Ordering::AcqRel);
     let held = object.copy.lock().unwrap_or_else(PoisonError::into_inner);
-    match held.as_ref() {
-        Some(copy) => {
-            if !queue_whole(&object, copy, Counted::CloseUploads) {
-                drop(held);
-                object.leave(Leave::NoMemory);
-            }
+    if let Some(copy) = held.as_ref() {
+        if !queue_whole(&object, copy, Counted::CloseUploads) {
+            drop(held);
+            object.leave(Leave::NoMemory);
         }
-        None => tally(Counted::ClosesBeforeUse, 1),
+        return true;
+    }
+    tally(Counted::ClosesBeforeUse, 1);
+    if checking() {
+        object
+            .hash
+            .store(digest_now(object.start, object.length), Ordering::Release);
     }
     true
 }
@@ -916,6 +1036,10 @@ fn queue_whole(object: &Object, copy: &Copy, kind: Counted) -> bool {
                 let into = std::ptr::with_exposed_provenance_mut::<u8>(piece.cpu());
                 let place = unsafe { std::slice::from_raw_parts_mut(into, object.length) };
                 super::copy::read_title(object.start, place);
+                if checking() {
+                    let digest = crate::resource::copies::digest_of(place).max(1);
+                    object.hash.store(digest, Ordering::Release);
+                }
                 sends.waiting.push(Waiting {
                     piece,
                     to,
@@ -944,11 +1068,12 @@ fn queue_whole(object: &Object, copy: &Copy, kind: Counted) -> bool {
     }
 }
 
-/// Ahead of a submission's lists on `host`: every upload waiting goes to
-/// the copy queue in the order taken, the host's queue behind them, the
-/// pieces of arenas noted taken by that send and buffers of their own
-/// kept until it has run.
+/// Ahead of a submission's lists on `host`: the frame's sweep, with the
+/// check; then every upload waiting goes to the copy queue in the order
+/// taken, the host's queue behind them, the pieces of arenas noted taken
+/// by that send and buffers of their own kept until it has run.
 pub fn send(host: &Host) {
+    sweep();
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -1029,6 +1154,9 @@ fn speak(_frames: u64, _long: bool) {
         open_uses = at(Counted::OpenUses),
         submitted_open = at(Counted::SubmittedOpen),
         windows = at(Counted::Windows),
+        swept = at(Counted::Swept),
+        swept_kib = at(Counted::SweptBytes) >> 10,
+        changed_unseen = at(Counted::ChangedUnseen),
         left_read_lock = counts[LEFT],
         left_shader_writes = counts[LEFT + 1],
         left_copy_destination = counts[LEFT + 2],
