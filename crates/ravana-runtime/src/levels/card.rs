@@ -53,16 +53,6 @@ fn card() -> Option<&'static Card> {
     CARD.get()
 }
 
-/// The one readback's calls, once the card levels are placed.
-pub(super) fn reader_calls() -> Option<&'static ReaderCalls> {
-    card().map(|card| &card.reader)
-}
-
-/// The card levels' view of the game's streaming, once placed.
-pub(super) fn game() -> Option<&'static Game> {
-    card().map(|card| &card.game)
-}
-
 /// The game function at `offset` from `base` as `F`, a function pointer
 /// type whose calls are unsafe, every call of it in an unsafe block of its
 /// own.

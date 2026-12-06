@@ -63,9 +63,9 @@ pub(super) fn reading() -> bool {
 /// token, saying meanwhile that this thread is reading back: its result.
 pub(super) fn reading_back<T>(make: impl FnOnce() -> T) -> T {
     READING.set(true);
-    let made = make();
+    let item = make();
     READING.set(false);
-    made
+    item
 }
 
 /// The calling thread's static storage made, as the game makes it before
@@ -119,7 +119,11 @@ pub(super) fn plain_layout(
 
 /// `image` laid out at the item's `pitch` of rows and `slice` of slices,
 /// `rows` rows of `row` bytes, `depth` slices.
-pub(super) fn laid_out(image: &Image, (row, rows, pitch, slice): (u32, u32, u64, u64), depth: u32) -> Vec<u8> {
+pub(super) fn laid_out(
+    image: &Image,
+    (row, rows, pitch, slice): (u32, u32, u64, u64),
+    depth: u32,
+) -> Vec<u8> {
     let copied = usize::try_from(image.row_bytes.min(row)).unwrap_or(0);
     let pitch = usize::try_from(pitch).unwrap_or(0);
     let slice = usize::try_from(slice).unwrap_or(0);

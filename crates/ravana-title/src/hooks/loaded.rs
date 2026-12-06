@@ -82,6 +82,9 @@ pub struct LoadedCalls {
     pub alloc: usize,
     /// `free(memory)`: the thread allocator's.
     pub free: usize,
+    /// `layout_create(key) -> layout`: the layout a texel reader reads a
+    /// description through, which the colour ramp's second call reaches.
+    pub layout_create: usize,
     /// The getters of the textures the fills read, in their order.
     pub getters: [usize; 6],
 }
@@ -213,6 +216,7 @@ pub(super) const LOADED_TEXTURES_1_0_2_1: LoadedTextures = LoadedTextures {
         drawable: 0x4E9_1330,
         alloc: 0x4D9_C140,
         free: 0x4D9_C130,
+        layout_create: 0x97_9BC0,
         getters: [
             0x5CD_6EE0, 0x504_3E10, 0x504_3D40, 0x504_3D70, 0x504_3CE0, 0x504_3D10,
         ],
@@ -266,7 +270,7 @@ impl LoadedTextures {
 
     /// The offsets of every function the replacements call.
     #[cfg(test)]
-    pub(crate) fn called(&self) -> [usize; 23] {
+    pub(crate) fn called(&self) -> [usize; 24] {
         let c = &self.calls;
         let g = &c.getters;
         [
@@ -287,6 +291,7 @@ impl LoadedTextures {
             c.drawable,
             c.alloc,
             c.free,
+            c.layout_create,
             g[0],
             g[1],
             g[2],
