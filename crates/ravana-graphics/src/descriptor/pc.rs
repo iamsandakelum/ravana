@@ -258,8 +258,16 @@ pub struct PcHeap {
     gates: Box<[Mutex<()>]>,
 }
 
-/// The shards a heap's held copies and gates are kept in.
-const HELD_SHARDS: u32 = 64;
+/// The shards a heap's held copies and gates are kept in: a slot's is its
+/// number past the last whole 512, so neighbouring slots, which the list
+/// threads, the round's helpers and the title's copies make together, wait
+/// on none of one another's gates.
+const HELD_SHARDS: u32 = 512;
+
+/// The shard of slot `slot`'s gate and held copy.
+fn shard(slot: u32) -> usize {
+    usize::try_from(slot % HELD_SHARDS).unwrap_or(0)
+}
 
 /// The card memory the PC heaps alive take, their slots by their slots'
 /// bytes.
@@ -404,8 +412,7 @@ impl PcHeap {
     /// of what the slot held before, spec 05 3.12 step 7.6; nothing kept
     /// for none.
     pub fn hold(&self, slot: u32, held: Option<Held>) {
-        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
-        let Some(map) = self.held.get(shard) else {
+        let Some(map) = self.held.get(shard(slot)) else {
             return;
         };
         let before = {
@@ -422,16 +429,14 @@ impl PcHeap {
     /// its view, stride word and held copy are seen whole under it. A holder
     /// makes no slot and makes none null until it lets go.
     pub fn gate(&self, slot: u32) -> Option<MutexGuard<'_, ()>> {
-        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
         self.gates
-            .get(shard)
+            .get(shard(slot))
             .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The texture's copy slot `slot` keeps alive, when it keeps one.
     pub fn held_texture(&self, slot: u32) -> Option<Arc<copies::PcTexture>> {
-        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
-        let map = self.held.get(shard)?;
+        let map = self.held.get(shard(slot))?;
         let map = map.lock().unwrap_or_else(PoisonError::into_inner);
         match map.get(&slot)? {
             Held::Texture(copy) => Some(Arc::clone(copy)),
@@ -441,8 +446,7 @@ impl PcHeap {
 
     /// Whether slot `slot` keeps something alive.
     pub fn holds(&self, slot: u32) -> bool {
-        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
-        self.held.get(shard).is_some_and(|map| {
+        self.held.get(shard(slot)).is_some_and(|map| {
             map.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .contains_key(&slot)
@@ -2248,7 +2252,7 @@ fn sampler_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, words: &
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use super::{make_heap, null_slot};
+    use super::{make_heap, null_slot, shard};
     use crate::descriptor::VIEWS;
 
     /// A slot found stale or away is made null only while its built key is
@@ -2267,5 +2271,17 @@ mod tests {
         assert_eq!(pc.built_key(1), 7);
         null_slot(host, &pc, 1, None, 7);
         assert_eq!(pc.built_key(1), 0);
+    }
+
+    /// Slots fall in 512 shards by their number past the last whole 512, so
+    /// a thread making a slot waits on none of the gates of the 511 after it,
+    /// where slots 64 apart shared one; slots 512 apart share one.
+    #[test]
+    fn neighbours_wait_on_other_gates() {
+        let shards: std::collections::HashSet<usize> = (0..512).map(shard).collect();
+        assert_eq!(shards.len(), 512);
+        assert_ne!(shard(3), shard(3 + 64));
+        assert_eq!(shard(3), shard(3 + 512));
+        assert_eq!(shard(u32::MAX), 511);
     }
 }
