@@ -526,9 +526,11 @@ impl HeapState {
     }
 }
 
-/// The state of each title view heap, by the handle of its first slot.
-static STATES: LazyLock<Mutex<HashMap<usize, Arc<HeapState>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The states of the view heaps alive, for the rare readers that look at
+/// every heap's: each put in once, as its heap's state is made, and taken
+/// out as its heap goes. A slot made, a table read and a pass reach their
+/// own heap's state through the heap, without this lock.
+static STATES: Mutex<Vec<Arc<HeapState>>> = Mutex::new(Vec::new());
 
 /// Whether the backlogs' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
@@ -547,21 +549,35 @@ fn count_made(bytes: u64) {
     }
 }
 
-/// The state of the title view heap `heap`, made at its first asking, the
-/// backlogs' line given to the meter with the first; none for a sampler
-/// heap.
-pub fn state_of(heap: &DescriptorHeap) -> Option<Arc<HeapState>> {
+/// The state of the title view heap `heap`, kept on the heap: made at its
+/// first asking, when it is put among the states every heap's readers look
+/// at and the backlogs' line is given to the meter with the first; after
+/// that one atomic load, with no lock and no count of references taken.
+/// None for a sampler heap.
+pub fn state_of(heap: &DescriptorHeap) -> Option<&HeapState> {
     if heap.kind() != VIEWS {
         return None;
     }
-    let mut states = STATES.lock().unwrap_or_else(PoisonError::into_inner);
-    let state = states.entry(heap.start()).or_insert_with(|| {
+    Some(heap.passes(|| {
         if !TELLING.swap(true, Ordering::Relaxed) {
             crate::output::meter::add_speaker(speak_backlogs);
         }
-        Arc::new(HeapState::new(heap.count()))
-    });
-    Some(Arc::clone(state))
+        let state = Arc::new(HeapState::new(heap.count()));
+        STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&state));
+        state
+    }))
+}
+
+/// The states of the view heaps alive, each with its count of references
+/// taken, for a reader that looks at every heap's.
+fn every_state() -> Vec<Arc<HeapState>> {
+    STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Tells, on the meter's longer lines, what the view heaps' pick backlogs
@@ -583,14 +599,8 @@ fn speak_backlogs(_frames: u64, long: bool) {
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let frame = crate::frames_begun();
-    let states: Vec<Arc<HeapState>> = STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .values()
-        .cloned()
-        .collect();
     let mut all = Census::default();
-    for state in states {
+    for state in every_state() {
         let census = state
             .backlog
             .lock()
@@ -621,16 +631,17 @@ fn speak_backlogs(_frames: u64, long: bool) {
     );
 }
 
-/// Forgets the state of the view heap `heap`, as the title lets it go, so
-/// a heap made later at its start begins with none of its slots' notes.
+/// Takes the state of the view heap `heap` out of those every heap's
+/// readers look at, as the title lets the heap go and its state goes with
+/// it; a heap made later at its start begins with a state of its own.
 pub fn forget_heap(heap: &DescriptorHeap) {
-    if heap.kind() != VIEWS {
+    let Some(state) = heap.passes_made() else {
         return;
-    }
+    };
     STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .remove(&heap.start());
+        .retain(|kept| !Arc::ptr_eq(kept, state));
 }
 
 /// What changed in the backlogs: their write numbers summed, which grows
@@ -639,7 +650,7 @@ pub fn news() -> u64 {
     STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .values()
+        .iter()
         .map(|state| state.shadow.counter())
         .sum()
 }
@@ -758,13 +769,7 @@ fn placed_levels(view: &TitleView, start: u64) -> Option<Levels> {
 /// the view heaps' slots show, spec 05 2.13, the level a copy of it may
 /// start at; none where no noted slot views it.
 pub fn first_viewed(start: u64) -> Option<u32> {
-    let states: Vec<Arc<HeapState>> = STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .values()
-        .cloned()
-        .collect();
-    states
+    every_state()
         .iter()
         .filter_map(|state| state.footprints().lowest_level_at(start))
         .min()
@@ -1225,7 +1230,7 @@ pub unsafe fn texture_pass(
     let (spent, nanos) = spent_in(frame);
     let hold = hold_back(since_last_pass());
     let mut rooms = room_at_start();
-    let due = due_slots(&state, frame, baking, rooms.0);
+    let due = due_slots(state, frame, baking, rooms.0);
     let (budget, catching_up) = catch_up(budget, due.len(), baking, rooms.0 || rooms.1);
     let most_bytes = pass_bytes(budget, spent);
     let began = Instant::now();

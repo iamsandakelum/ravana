@@ -9,7 +9,9 @@
 //! submission (`round`), as they follow its descriptor copies when copies
 //! are left to them (`copy`): a copy into a placed heap is then the
 //! round's from the write log, and one into a heap in Ravana's own memory
-//! is marked for the round in a bit of its slot, with no lock.
+//! is marked for the round in a bit of its slot, with no lock. A view heap
+//! carries what the heap passes keep of it, made once, so a slot made or a
+//! table read reaches its heap's state with no lock of every heap's.
 
 use std::alloc::Layout;
 use std::ffi::c_void;
@@ -24,6 +26,7 @@ use windows::core::{GUID, Interface};
 use super::pc::{self, PcHeap};
 use super::round::Seen;
 use super::{SAMPLERS, VIEWS, increment};
+use crate::draw::heap_pass::HeapState;
 use crate::host::Host;
 use crate::object::{
     self, Answers, E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, Table, unwritten_slots,
@@ -163,6 +166,9 @@ pub struct DescriptorHeap {
     /// The slots copied into it for the rounds to make, when it is a
     /// shader-visible heap in Ravana's own memory; room for none otherwise.
     copied: Marked,
+    /// What the heap passes keep of it, a view heap's, made at the first
+    /// asking and reached with no lock after.
+    passes: OnceLock<Arc<HeapState>>,
 }
 
 impl Answers for DescriptorHeap {
@@ -227,6 +233,17 @@ impl DescriptorHeap {
     /// What rounds keep of it, locked.
     pub fn seen(&self) -> MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the heap passes keep of it, made by `make` at the first asking,
+    /// once, whichever threads ask together; one atomic load after.
+    pub fn passes(&self, make: impl FnOnce() -> Arc<HeapState>) -> &HeapState {
+        self.passes.get_or_init(make)
+    }
+
+    /// What the heap passes keep of it, when made.
+    pub fn passes_made(&self) -> Option<&Arc<HeapState>> {
+        self.passes.get()
     }
 
     /// The slots written before its card side exists, in order.
@@ -452,6 +469,7 @@ pub unsafe extern "system" fn create(
         card: OnceLock::new(),
         seen: Mutex::new(Seen::default()),
         copied,
+        passes: OnceLock::new(),
     };
     let made = Object::boxed(&TABLE, heap);
     if visible {
