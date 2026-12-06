@@ -94,8 +94,9 @@ fn view_heap() -> *mut std::ffi::c_void {
 
 /// On the card, serving: a placed view written into a slot is an event
 /// whose upload the next drain copies into its host texture, ahead of the
-/// lists, in a list of its own; after it the slot is made again showing
-/// that texture, and a list reading the slot asks no upload of it.
+/// lists, in a list of its own; once that list's submission and those
+/// before it have run, the drain after makes the slot again showing that
+/// texture, and a list reading the slot asks no upload of it.
 #[test]
 fn drains_fill_the_textures_slots_show() {
     use crate::descriptor::heap::{DescriptorHeap, heap_of};
@@ -133,6 +134,7 @@ fn drains_fill_the_textures_slots_show() {
     assert!(hosted.ready() && hosted.made().is_some());
     assert!(host.run_now(&[drained.command_list()]).is_ok());
     drained.recycle();
+    assert!(drain(host).is_none());
     assert_eq!(
         card.holding_registry(|shown| Arc::ptr_eq(shown, &hosted)),
         [0]
