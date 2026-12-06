@@ -271,6 +271,7 @@ fn registry_views_are_never_polled() {
         card.holding_registry(|shown| Arc::ptr_eq(shown, &hosted)),
         [0]
     );
+    super::released(address, 1 << 20);
     TESTED.store(0, Ordering::Relaxed);
     drop((hosted, card));
     let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
@@ -349,10 +350,68 @@ fn slots_keep_the_same_texture_while_its_copy_waits() {
     });
     rebuild_slot(host, &card, heap, 0, true);
     assert!(!card.shows(0));
+    super::released(first, 3 << 20);
     TESTED.store(0, Ordering::Relaxed);
     drop((old, new, card));
     let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
         unsafe { crate::tests::method(views, 0x10) };
     assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+}
+
+/// On the card, serving, in a bake: a placed view whose upload waits for the
+/// next drain with its bytes read is the bake's at once, its host texture
+/// made, as the drain's copy runs ahead of the bake's own list, and filled
+/// by that drain; one whose memory is not there is not the bake's, nor any
+/// list's outside a bake before its drain.
+#[test]
+fn bakes_take_textures_their_drain_fills() {
+    use super::lookup;
+    use crate::resource::copies::exact_levels;
+    use windows::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    };
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    TESTED.store(2, Ordering::Relaxed);
+    let title = vec![3_u8; (512 << 10) + (64 << 10)];
+    let address = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10) as u64;
+    let shown = placed(address, 1);
+    assert!(event(&shown));
+    let TitleView::Placed { resource, view, .. } = shown else {
+        unreachable!("a placed view");
+    };
+    assert!(lookup(&resource, &view).is_none());
+    let (hosted, _) = exact_levels(|| lookup(&resource, &view)).unwrap();
+    assert!(hosted.made().is_some() && !hosted.ready());
+    let drained = drain(host).unwrap();
+    assert!(hosted.ready());
+    assert!(host.run_now(&[drained.command_list()]).is_ok());
+    drained.recycle();
+    let reserved = unsafe { VirtualAlloc(None, 1 << 20, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!reserved.is_null());
+    let away = placed(reserved.addr() as u64, 1);
+    assert!(event(&away));
+    let TitleView::Placed { resource, view, .. } = away else {
+        unreachable!("a placed view");
+    };
+    assert!(exact_levels(|| lookup(&resource, &view)).is_none());
+    if let Some(drained) = drain(host) {
+        drained.recycle();
+    }
+    super::released(address, 1 << 20);
+    super::released(reserved.addr() as u64, 1 << 20);
+    TESTED.store(0, Ordering::Relaxed);
+    drop(hosted);
+    unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }.unwrap();
     drop(title);
 }
