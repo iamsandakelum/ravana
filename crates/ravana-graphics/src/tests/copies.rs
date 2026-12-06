@@ -1710,3 +1710,50 @@ fn write_locks_fill_copies_again() {
     assert_eq!(release(texture), 0);
     drop(memory);
 }
+
+/// On the card, while the registry serves slots: the video player's
+/// write-back of a plane takes the copy of the texture object the title
+/// fills at the plane's address as never uploaded, so its next upload reads
+/// the memory whole; without serving it does nothing.
+#[test]
+fn video_write_backs_fill_planes_again() {
+    use super::copy_slots::{pattern, release, title_texture};
+    use crate::resource::events::placing::TESTED;
+    use crate::resource::locks::{video, video_written};
+    use crate::resource::objects::Resource;
+    use std::sync::atomic::Ordering;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = title_texture(&pattern(71));
+    let resource = texture.expose_provenance();
+    let address = unsafe { crate::object::Object::<Resource>::state(texture) }.address();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(copy.filled());
+    video_written(address);
+    assert!(copy.filled());
+    TESTED.store(2, Ordering::Relaxed);
+    let before = video();
+    video_written(address);
+    assert!(!copy.filled());
+    assert_eq!(video(), before + 1);
+    TESTED.store(0, Ordering::Relaxed);
+    drop(copy);
+    assert_eq!(release(texture), 0);
+    drop(memory);
+}

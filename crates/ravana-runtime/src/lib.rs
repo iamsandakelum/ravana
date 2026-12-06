@@ -36,6 +36,7 @@ mod stacks;
 mod structures;
 mod stubs;
 mod upscaler;
+mod video;
 mod watchdog;
 
 #[cfg(test)]
@@ -325,6 +326,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
     slots::install(base, BUILD.get());
+    video::install(base, BUILD.get());
     Ok(())
 }
 

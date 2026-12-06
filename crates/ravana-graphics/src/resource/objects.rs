@@ -286,6 +286,7 @@ impl Drop for Resource {
         }
         if !self.is_buffer() {
             super::alias::forget_writer(object, self.address());
+            super::locks::forget_filled(object, self.address());
         }
         match self.backing {
             Backing::Committed {
@@ -456,6 +457,11 @@ unsafe fn make(resource: Resource, iid: *const GUID, out: *mut *mut c_void) -> i
         crate::memory::uploaded::registering(address, width);
     }
     super::alias::note_writer(
+        made.expose_provenance(),
+        state.address(),
+        state.description(),
+    );
+    super::locks::note_filled(
         made.expose_provenance(),
         state.address(),
         state.description(),

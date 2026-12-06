@@ -14,6 +14,7 @@ mod releases;
 mod settings;
 mod slots;
 mod structures;
+mod video;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use game_settings::{
@@ -26,6 +27,10 @@ pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
 pub use slots::SlotFree;
 pub use structures::StructureMemory;
+pub use video::{
+    PLANE_BYTES, PLANES, PLAYER_OWN_TEXTURES, PLAYER_PLANES, PLAYER_SET, PLAYER_STATE, PLAYING,
+    SET_BYTES, SETS, VideoPlanes,
+};
 
 /// A function of the game's that Ravana's code takes the place of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +171,8 @@ pub struct Hooks {
     pub pager_releases: PagerReleases,
     /// The view heap's pool of single views giving a slot back.
     pub slot_free: SlotFree,
+    /// The video player's write-back of a decoded set of planes.
+    pub video_planes: VideoPlanes,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -265,6 +272,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     render_phases: phases::RENDER_PHASES_1_0_2_1,
     pager_releases: releases::PAGER_RELEASES_1_0_2_1,
     slot_free: slots::SLOT_FREE_1_0_2_1,
+    video_planes: video::VIDEO_PLANES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -336,6 +344,7 @@ mod tests {
             .chain([("write-back", pager.write_back)])
             .chain(HOOKS_1_0_2_1.pager_releases.functions())
             .chain(HOOKS_1_0_2_1.slot_free.functions())
+            .chain(HOOKS_1_0_2_1.video_planes.functions())
         {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));
