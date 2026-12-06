@@ -10,7 +10,7 @@ use ravana_formats::{Desc, Dimension, Layout, Pipes, Swizzle};
 use super::buffers::cover;
 use super::detile::{Read, pieces, place};
 use super::{
-    Content, Count, Destination, Kind, Layer, Levels, Op, Premise, Range, Shape, Staging,
+    Content, Count, Destination, Figures, Kind, Layer, Levels, Op, Premise, Range, Shape, Staging,
     TOKEN_BIT, from_record, is_token, moved_view, next_generation, parts, record_bits, shape,
     shifted, token_of,
 };
@@ -501,6 +501,7 @@ fn thick_volume_and_multisampled_parts_are_refused() {
             bytes: &bytes[4096..],
             image: None,
             cpu: false,
+            check: false,
         };
         assert_eq!(pieces(layout, 0, &part), (Vec::new(), true));
         let whole = Read {
@@ -727,4 +728,194 @@ fn textures_show_once_ahead_of_every_reader() {
         &layer.readable(token, 7).unwrap().levels,
         &grown
     ));
+}
+
+/// `asked` named by content `index` of one file, as the store keeps
+/// textures by.
+fn named(mut asked: Range, index: u32) -> Range {
+    asked.content = Some(Content {
+        path: 0xABCD,
+        index,
+    });
+    asked
+}
+
+/// The texture `token` shows once its open change read `bytes` whole and
+/// they landed, noted made with `made` bytes on the card.
+fn landed_whole(layer: &Layer, token: u64, bytes: &[u8], made: u64) -> Arc<Levels> {
+    let whole = read(layer, token, 0, bytes);
+    layer.issued(token);
+    land(layer, whole);
+    let levels = layer.shown(token).unwrap().levels;
+    levels.note_bytes(made);
+    levels
+}
+
+/// A name the store keeps, asked for with another description, is not
+/// found (said), and its change reads.
+#[test]
+fn kept_names_of_another_description_are_not_found() {
+    let layer = Layer::new(true);
+    let key = description(64, 64, 1, 7);
+    let shape = shape(&key, 0).unwrap();
+    let asked = named(range(Kind::Whole, key, 0, shape.layout().size), 3);
+    let token = layer.hand_out(&asked);
+    landed_whole(&layer, token, &image(shape.layout(), 0), 1 << 20);
+    layer.release(token);
+    assert_eq!(layer.gauges().kept, 1);
+    let mut other = asked;
+    other.description = description(32, 32, 1, 6);
+    let elsewhere = layer.hand_out(&other);
+    assert!(layer.wants_reads(elsewhere));
+    assert_eq!(layer.count(Count::NotFound), 2);
+    assert_eq!(layer.broken(Premise::KeptOtherDescription), 1);
+    assert_eq!(layer.gauges().kept, 1);
+}
+
+/// A texture of the store the host had no memory for is not found.
+#[test]
+fn unmade_textures_are_not_found() {
+    let layer = Layer::new(true);
+    let key = description(64, 64, 1, 7);
+    let shape = shape(&key, 0).unwrap();
+    let asked = named(range(Kind::Whole, key, 0, shape.layout().size), 3);
+    let token = layer.hand_out(&asked);
+    landed_whole(&layer, token, &image(shape.layout(), 0), 1 << 20).note_unmade();
+    let beside = layer.hand_out(&asked);
+    assert!(layer.wants_reads(beside));
+    assert_eq!(layer.count(Count::FromShown), 0);
+    assert_eq!(layer.count(Count::NotFound), 2);
+}
+
+/// A texture completed while another of its name has users is shown but
+/// not indexed, and letting it go keeps nothing.
+#[test]
+fn textures_of_a_name_with_users_are_not_indexed() {
+    let layer = Layer::new(true);
+    let key = description(64, 64, 1, 7);
+    let shape = shape(&key, 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    let asked = named(range(Kind::Whole, key, 0, shape.layout().size), 3);
+    let first = layer.hand_out(&asked);
+    let second = layer.hand_out(&asked);
+    let made = landed_whole(&layer, first, &bytes, 1 << 20);
+    let other = landed_whole(&layer, second, &bytes, 1 << 20);
+    assert!(!Arc::ptr_eq(&made, &other));
+    assert_eq!(layer.count(Count::NotIndexed), 1);
+    layer.release(second);
+    assert_eq!(layer.gauges().kept, 0);
+    layer.release(first);
+    assert_eq!(layer.gauges().kept, 1);
+}
+
+/// A texture completed while another of its name is kept takes its place
+/// in the store, and the next change of the name is answered with it.
+#[test]
+fn newer_textures_supersede_kept_ones() {
+    let layer = Layer::new(true);
+    let key = description(64, 64, 1, 7);
+    let shape = shape(&key, 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    let asked = named(range(Kind::Whole, key, 0, shape.layout().size), 3);
+    let first = layer.hand_out(&asked);
+    let second = layer.hand_out(&asked);
+    landed_whole(&layer, first, &bytes, 1 << 20);
+    layer.release(first);
+    assert_eq!(layer.gauges().kept, 1);
+    let newer = landed_whole(&layer, second, &bytes, 2 << 20);
+    assert_eq!(layer.count(Count::Superseded), 1);
+    assert_eq!(layer.gauges().kept, 0);
+    let third = layer.hand_out(&asked);
+    assert!(!layer.wants_reads(third));
+    layer.issued(third);
+    assert!(Arc::ptr_eq(&layer.shown(third).unwrap().levels, &newer));
+}
+
+/// A layer keeping one texture of each of `sizes` bytes, each named apart,
+/// kept in that order.
+fn kept_layer(sizes: &[u64]) -> Layer {
+    let layer = Layer::new(true);
+    let key = description(64, 64, 1, 7);
+    let shape = shape(&key, 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    for (index, &size) in (0_u32..).zip(sizes) {
+        let token = layer.hand_out(&named(
+            range(Kind::Whole, key, 0, shape.layout().size),
+            index,
+        ));
+        landed_whole(&layer, token, &bytes, size);
+        layer.release(token);
+    }
+    layer
+}
+
+/// Kept textures go least recently kept first until the blocks have the
+/// room the figures ask for, once a frame; bytes dropped count as room
+/// while their submissions run or for three frames, then no more.
+#[test]
+fn kept_textures_go_least_recent_first_against_the_figures() {
+    let layer = kept_layer(&[1 << 20, 2 << 20, 4 << 20]);
+    let mut figures = Figures {
+        used: 0,
+        budget: 1 << 30,
+        free: 0,
+        started: 10,
+        finished: 5,
+        frame: 1,
+    };
+    assert_eq!(figures.target(), 768 << 20);
+    assert_eq!(figures.reserve(), 256 << 20);
+    figures.used = figures.target() - figures.reserve() + (2 << 20);
+    layer.trim(Some(&figures), 1);
+    assert_eq!(layer.gauges().kept, 1);
+    assert_eq!(layer.gauges().kept_bytes, 4 << 20);
+    assert_eq!(layer.count(Count::DroppedBytes), 3 << 20);
+    layer.trim(Some(&figures), 1);
+    layer.trim(Some(&figures), 2);
+    assert_eq!(layer.gauges().kept, 1);
+    figures.finished = 10;
+    layer.trim(Some(&figures), 5);
+    assert_eq!(layer.gauges().kept, 0);
+    assert_eq!(layer.count(Count::Dropped), 3);
+    assert_eq!(layer.figures(), Some(figures));
+}
+
+/// With no figures for the card's memory nothing is kept (said).
+#[test]
+fn no_figures_keep_nothing() {
+    let layer = kept_layer(&[1 << 20, 2 << 20]);
+    layer.trim(None, 1);
+    assert_eq!(layer.gauges().kept, 0);
+    assert_eq!(layer.broken(Premise::NoBudget), 1);
+}
+
+/// With the check, a change the store answered still reads, its pieces
+/// detiled with nothing uploaded and compared with the store's texture:
+/// the same bytes match piece for piece, other bytes differ (said).
+#[test]
+fn checked_answers_compare_what_they_read_again() {
+    let layer = Layer::new(true).checking(true);
+    let key = description(64, 64, 1, 7);
+    let shape = shape(&key, 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    let asked = named(range(Kind::Whole, key, 0, shape.layout().size), 3);
+    let token = layer.hand_out(&asked);
+    let made = landed_whole(&layer, token, &bytes, 1 << 20);
+    layer.take();
+    let again = layer.hand_out(&asked);
+    assert!(layer.wants_reads(again));
+    let whole = read(&layer, again, 0, &bytes);
+    layer.issued(again);
+    land(&layer, whole);
+    assert_eq!(seen(&layer.take()), [Seen::Shows(again, 0)]);
+    assert!(Arc::ptr_eq(&layer.shown(again).unwrap().levels, &made));
+    assert_eq!(layer.count(Count::KeptSame), 7);
+    assert_eq!(layer.count(Count::KeptDifferent), 0);
+    let changed = layer.hand_out(&asked);
+    let whole = read(&layer, changed, 0, &image(shape.layout(), 1));
+    layer.issued(changed);
+    land(&layer, whole);
+    assert_eq!(layer.count(Count::KeptDifferent), 7);
+    assert_eq!(layer.broken(Premise::KeptDiffers), 1);
+    assert_eq!(layer.broken(Premise::KeptRead), 0);
 }

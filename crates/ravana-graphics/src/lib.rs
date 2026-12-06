@@ -60,6 +60,20 @@ pub fn console() -> Console {
     CONSOLE.get().copied().unwrap_or_default()
 }
 
+/// The game's build as Ravana knows it, once set.
+static BUILD: OnceLock<&'static str> = OnceLock::new();
+
+/// Sets the game's build as Ravana knows it, such as `1.0.2.1`, once;
+/// false when one was set already.
+pub fn set_build(version: &'static str) -> bool {
+    BUILD.set(version).is_ok()
+}
+
+/// The game's build as Ravana knows it; none when it does not.
+pub fn build() -> Option<&'static str> {
+    BUILD.get().copied()
+}
+
 /// The frames the title has begun so far.
 pub fn frames_begun() -> u64 {
     FRAMES_BEGUN.load(Ordering::Relaxed)

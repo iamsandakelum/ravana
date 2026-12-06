@@ -8,25 +8,28 @@
 //! of its memory, made once, made resident once and its mappings waited
 //! for once. Pieces are whole 64 KiB and at most 32 MiB; a larger buffer
 //! stays committed. A piece is cut from the fullest heap with room for it,
-//! the tightest free range there; a heap is made with no lock held and put
-//! in its table after. A piece comes back when the runtime destroys its
+//! the tightest free range there; a heap is made with no lock of its table
+//! held and put there after, by one thread of each memory at a time, the
+//! others looking again once it is made. A piece comes back when the runtime destroys its
 //! buffer, a tag the buffer holds telling so, and is cut again once the
 //! card has finished every submission signalled by then. Each memory keeps
 //! one empty heap and lets the rest go. A memory whose heap the device
 //! refused asks again half a second later; one whose placed buffer the
 //! device refused stays refused, its buffers committed again. Placed
-//! buffers are not zeroed: their bytes are what the memory last held.
+//! buffers are not zeroed: their bytes are what the memory last held, and
+//! the heaps themselves are asked for unzeroed, so memory the process gave
+//! back comes again without a clear.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_L0, ID3D12Heap,
-    ID3D12Pageable, ID3D12Resource,
+    D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_MEMORY_POOL_L0, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::{GUID, Interface};
 
@@ -307,8 +310,15 @@ impl<H: Clone> Table<H> {
 /// Each memory's table.
 static TABLES: [Mutex<Table<ID3D12Heap>>; PLACES] = [const { Mutex::new(Table::new()) }; PLACES];
 
+/// Each memory's maker lock, held by the one thread making a heap of it.
+static MAKERS: [Mutex<()>; PLACES] = [const { Mutex::new(()) }; PLACES];
+
 /// Heaps made, heaps let go, and buffers the device refused to place.
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether the device refused a heap left unzeroed, so heaps are asked
+/// for zeroed.
+static ZEROED: AtomicBool = AtomicBool::new(false);
 
 /// Gives the long line to the meter, once.
 static TELLING: std::sync::Once = std::sync::Once::new();
@@ -338,7 +348,12 @@ pub const fn piece_len(size: u64) -> Option<u64> {
 
 /// A piece for a buffer of `size` bytes in `place` on `host` and the heap
 /// it lies in: from the fullest heap with room, else from a heap made for
-/// it with no lock held; none past 32 MiB, in a refused memory, for a
+/// it with no lock of the table held, by one thread of each memory at a
+/// time: one finding no room takes its memory's maker lock and looks again
+/// once it holds it, as the thread before it may have made a heap with
+/// room, and makes one only when there is still none, so a burst makes the
+/// heaps it needs one after another rather than one on every thread that
+/// found the last one full. None past 32 MiB, in a refused memory, for a
 /// device other than the run's host, whose heaps the tables hold, or when
 /// no heap has room and none is made.
 pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
@@ -359,6 +374,18 @@ pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
     let_go(gone);
     if found.is_some() || !may_make {
         return found;
+    }
+    let _making = MAKERS[place as usize]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut table = lock(place);
+        if let Some(found) = table.cut(place, len) {
+            return Some(found);
+        }
+        if table.refused || now_ms() < table.retry_at {
+            return None;
+        }
     }
     let Some(heap) = make(host, place) else {
         lock(place).retry_at = now_ms() + RETRY_MS;
@@ -435,17 +462,32 @@ pub fn counts() -> [u64; 3] {
 
 /// A heap of 128 MiB of `place` on `host` for buffers only, made resident
 /// with the card's mappings waited for, as the buffers placed in it may be
-/// named once they are; none, warned of, when the device refuses it.
+/// named once they are; none, warned of, when the device refuses it. It is
+/// asked for not zeroed, as every buffer cut from it is written before it
+/// is read, so memory the process gave back is used again without being
+/// cleared; a device that refuses that is asked for zeroed heaps from then
+/// on.
 fn make(host: &Host, place: Place) -> Option<ID3D12Heap> {
     let device = host.device();
+    let zeroed = ZEROED.load(Ordering::Relaxed);
+    let flags = if zeroed {
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
+    } else {
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+    };
     let description = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: place.properties(),
         Alignment: 0,
-        Flags: residency::heap_flags(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS),
+        Flags: residency::heap_flags(flags),
     };
     let mut heap: Option<ID3D12Heap> = None;
     let created = unsafe { device.CreateHeap(&raw const description, &raw mut heap) };
+    if created.is_err() && !zeroed && host.removed().is_none() {
+        ZEROED.store(true, Ordering::Relaxed);
+        tracing::info!(target: "d3d12", place = place.name(), "the device makes no heap left unzeroed: heaps for buffers are zeroed from now on");
+        return make(host, place);
+    }
     let heap = created.ok().and(heap);
     let ready = heap.as_ref().is_some_and(|heap| {
         heap.cast::<ID3D12Pageable>().is_ok_and(|pageable| {

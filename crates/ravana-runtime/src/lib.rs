@@ -326,6 +326,9 @@ fn bootstrap() -> Result<u32, String> {
     let console = console();
     ravana_platform::xmem::budget::set_console(console);
     ravana_graphics::set_console(console);
+    if let Some(known) = BUILD.get().and_then(ravana_title::identity::identify) {
+        ravana_graphics::set_build(known.version);
+    }
     let (_, upscaling, frames) = ravana_graphics::effective::asked();
     ravana_graphics::upscale::start(&home, upscaling, frames);
     ravana_graphics::effective::start();

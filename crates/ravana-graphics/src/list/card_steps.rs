@@ -18,6 +18,10 @@
 //! card too. A submission is refused, and waits as before, when a texture
 //! upload or a snapshot reaches what the flights write or what a copy on
 //! the card writes, or the plan or the copies holding the bytes say no.
+//! With `RAVANA_CARD_STEP_EACH=1`, and its read waits left to its lists,
+//! a submission the plan would refuse whole has its steps taken group by
+//! group of those that clash, a group that cannot go staying with the
+//! processor, its lists waiting for the flights that stop it.
 
 mod plan;
 
@@ -25,7 +29,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12CommandList,
     ID3D12GraphicsCommandList,
@@ -45,6 +49,11 @@ use crate::memory::factory::{self, Buffer, Kind};
 /// constant buffers alone, unset or any other value fills and title
 /// copies.
 static CARD_STEPS: Number = Number::new("RAVANA_CARD_STEPS");
+
+/// Whether a submission the plan would refuse whole has its steps taken
+/// group by group, where its read waits are left to its lists:
+/// `RAVANA_CARD_STEP_EACH`, only when 1.
+static EACH: Flag = Flag::new("RAVANA_CARD_STEP_EACH", Rule::OnlyIfOne);
 
 /// The bytes of the buffer a submission's steps are copied through: the
 /// most one submission does on the card.
@@ -70,9 +79,10 @@ const COMMON: u32 = 0;
 static POOL: Mutex<Vec<Buffer>> = Mutex::new(Vec::new());
 
 /// Since the last line: fills and title copies done on the card, their
-/// bytes, the copies into the buffers, submissions done so and
-/// submissions refused.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// bytes, the copies into the buffers, submissions done so, submissions
+/// refused, submissions done so in part, and the steps flights stop those
+/// left to their lists.
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Why submissions were refused since the last line, and how often.
 static REFUSALS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
@@ -96,6 +106,10 @@ thread_local! {
     /// says.
     static FORCED: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 
+    /// A test's word, for its own thread alone, on taking steps group by
+    /// group: none as `RAVANA_CARD_STEP_EACH` says.
+    static EACH_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+
     /// What the calling test's last submission done on the card made: its
     /// buffer, and each slot pointed there with its offset and bytes.
     static LAST: std::cell::RefCell<Option<Pointed>> = const { std::cell::RefCell::new(None) };
@@ -114,6 +128,23 @@ pub fn force(steps: Option<u8>) {
 #[cfg(test)]
 pub fn last() -> Option<Pointed> {
     LAST.with_borrow_mut(Option::take)
+}
+
+/// Has the calling test's submissions take their steps group by group, or
+/// not, whatever `RAVANA_CARD_STEP_EACH` says; none goes back to it.
+#[cfg(test)]
+pub fn force_each(each: Option<bool>) {
+    EACH_FORCED.set(each);
+}
+
+/// Whether a submission the plan would refuse whole has its steps taken
+/// group by group: `RAVANA_CARD_STEP_EACH`, or a test's word.
+fn each() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = EACH_FORCED.get() {
+        return forced;
+    }
+    EACH.on()
 }
 
 /// What is done on the card now: at stage 2 of flights and on, as
@@ -148,9 +179,18 @@ pub struct Done {
     /// The title copies' destinations, by the destination copy's serial,
     /// with the title range each writes.
     copied: Vec<Through>,
+    /// The steps flights stop left to the processor, their lists to wait
+    /// for those flights: groups of clashing steps that could not go.
+    left: usize,
 }
 
 impl Done {
+    /// The steps flights stop that were left to the processor, whose lists
+    /// wait for those flights before their steps.
+    pub const fn left(&self) -> usize {
+        self.left
+    }
+
     /// The list, which goes first in the submission's own call to the
     /// queue, behind its sends and in front of its lists.
     pub fn command_list(&self) -> Option<ID3D12CommandList> {
@@ -430,14 +470,18 @@ const fn reached_why(kind: Reached) -> Option<&'static str> {
 /// waiting for the flights, `reach` what it reaches in title memory, when
 /// all of it can be: its list recorded, the slots of its fills pointed at
 /// the list's buffer, its fills and title copies left by the processor and
-/// the refreshes of the copies they reach asked of the sides. None when
-/// steps are not done on the card, nothing waits, or the submission is
-/// refused, counted with why.
+/// the refreshes of the copies they reach asked of the sides. With its
+/// read waits left to its lists, `late`, and steps taken group by group, a
+/// submission the plan would refuse whole has the groups that can go done
+/// so and the rest left to the processor, the steps left told by the
+/// result. None when steps are not done on the card, nothing waits, or the
+/// submission is refused, counted with why.
 pub fn take(
     host: &Host,
     sides: &mut [Side],
     order: &[usize],
     reach: &[(Reached, (u64, u64))],
+    late: bool,
 ) -> Option<Done> {
     let stage = stage();
     if stage == 0 {
@@ -453,10 +497,22 @@ pub fn take(
         .find_map(|&(kind, _)| reached_why(kind));
     let taken = match refused {
         Some(why) => Err(why),
-        None => take_steps(host, (sides, order), reach, &writers, stage >= 2),
+        None => take_steps(
+            host,
+            (sides, order),
+            reach,
+            &writers,
+            (stage >= 2, late && each()),
+        ),
     };
     match taken {
-        Ok(done) => done,
+        Ok(done) => {
+            if let Some(left) = done.as_ref().map(Done::left).filter(|&left| left > 0) {
+                COUNTS[6].fetch_add(1, Ordering::Relaxed);
+                COUNTS[7].fetch_add(left as u64, Ordering::Relaxed);
+            }
+            done
+        }
         Err(why) => {
             COUNTS[5].fetch_add(1, Ordering::Relaxed);
             let mut refusals = REFUSALS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -534,16 +590,17 @@ fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, V
 }
 
 /// [`take`] for the steps of `sides` run in `order` that `writers` may
-/// stop, title copies among them when `with_copies`.
+/// stop, title copies among them when `with_copies`, group by group when
+/// `each`.
 fn take_steps(
     host: &Host,
     (sides, order): (&mut [Side], &[usize]),
     reach: &[(Reached, (u64, u64))],
     writers: &Writers,
-    with_copies: bool,
+    (with_copies, each): (bool, bool),
 ) -> Result<Option<Done>, &'static str> {
     let (items, seen) = items_of(sides, order, writers);
-    let chosen = plan::choose(&items, with_copies)?;
+    let (chosen, left) = plan::choose_by(&items, with_copies, each)?;
     if chosen.is_empty() {
         return Ok(None);
     }
@@ -638,6 +695,7 @@ fn take_steps(
         between,
         declared,
         copied,
+        left,
     }))
 }
 
@@ -1072,10 +1130,11 @@ fn point_slots(
     LAST.set(Some((between.clone(), pointed)));
 }
 
-/// Says each meter second what was done on the card and why submissions
+/// Says each meter second what was done on the card, the submissions done
+/// so in part with the steps they left to their lists, and why submissions
 /// were refused, a frame of `frames`.
 fn speak(frames: u64, _long: bool) {
-    let [fills, copies, bytes, spans, done, refused] = COUNTS
+    let [fills, copies, bytes, spans, done, refused, partial, left] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let reasons = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1089,7 +1148,7 @@ fn speak(frames: u64, _long: bool) {
         .map(|&(why, count)| format!("{} {why}", per(count)))
         .collect::<Vec<String>>()
         .join("; ");
-    tracing::info!(target: "host", fills = per(fills), title_copies = per(copies), kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), buffer_copies = per(spans), submissions = per(done), refused = per(refused), piecewise = per(pieced), reasons, "steps done on the card per frame (RAVANA_CARD_STEPS)");
+    tracing::info!(target: "host", fills = per(fills), title_copies = per(copies), kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), buffer_copies = per(spans), submissions = per(done), in_part = per(partial), left_to_lists = per(left), refused = per(refused), piecewise = per(pieced), reasons, "steps done on the card per frame (RAVANA_CARD_STEPS)");
 }
 
 /// `count` a frame of `frames` frames.

@@ -240,7 +240,7 @@ unsafe extern "system" fn read_back(item: *mut u8) -> u64 {
     let made = unsafe { layout(words.as_ptr()) };
     unsafe { set_layout(item, made) };
     let mut memory = unsafe { peek::<u64>(texture + 0x18) };
-    if tokens::is_token(memory) {
+    if tokens::is_token(memory) && !crate::levels::reading_back() {
         tokens::layer().read_of(memory);
     }
     if memory == 0 {
