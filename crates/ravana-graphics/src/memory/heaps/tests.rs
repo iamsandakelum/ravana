@@ -202,3 +202,31 @@ fn placed_buffers_on_the_card() {
     assert!(factory::cut(host, Kind::Upload, len).is_some());
     drop((card, back));
 }
+
+/// On the card, eight threads each cutting a piece of the most bytes from
+/// read-back memory at once make the two heaps the pieces fill between
+/// them, one after another, not one heap each.
+#[test]
+fn heaps_are_made_one_at_a_time() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let before = super::counts()[0];
+    let pieces: Vec<Buffer> = std::thread::scope(|scope| {
+        let cutting: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| factory::cut(host, Kind::ReadBack, MOST)))
+            .collect();
+        cutting
+            .into_iter()
+            .filter_map(|cut| cut.join().ok().flatten())
+            .collect()
+    });
+    let made = super::counts()[0] - before;
+    assert_eq!(pieces.len(), 8);
+    assert!(made <= 2, "{made} heaps made for eight pieces of two heaps");
+    drop(pieces);
+    super::sweep(host);
+}

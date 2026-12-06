@@ -7,6 +7,7 @@
 //! texels from it. While no image is there the reader returns and the game
 //! calls it again.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ravana_graphics::resource::tokens::{self, Image, Layer};
@@ -46,6 +47,17 @@ pub(super) struct ReaderCalls {
 
 /// Calls that found no plain image yet.
 static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Whether this thread is making the reader's own readback item, whose
+    /// sizing reads the texture's token as the reader means it to.
+    static READING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread is making the reader's own readback item.
+pub(super) fn reading() -> bool {
+    READING.get()
+}
 
 /// The calling thread's static storage made, as the game makes it before
 /// it uses a readback item: its block's byte +8 tells whether it is.
@@ -162,7 +174,10 @@ pub(super) fn read_once(calls: &ReaderCalls, tokens_layer: &Layer) {
 /// table, then the item let go and the reader done; with no item made, the
 /// reader asked again.
 pub(super) fn hand_over(calls: &ReaderCalls, texture: u64, image: &Image) {
-    let item = usize::try_from(unsafe { (calls.item_create)(texture) }).unwrap_or(0);
+    READING.set(true);
+    let made = unsafe { (calls.item_create)(texture) };
+    READING.set(false);
+    let item = usize::try_from(made).unwrap_or(0);
     unsafe { poke::<u64>(calls.readback + 0x10, item as u64) };
     if item == 0 {
         return;

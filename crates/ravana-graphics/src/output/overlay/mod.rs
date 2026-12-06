@@ -2,9 +2,10 @@
 //! key of Ravana's own: F1 the counter, a pill of one line of the frame
 //! rate the game draws, with the rate frame generation shows after it only
 //! while it makes frames; F2 the full panel of the frames, the card's work and
-//! memory, the PC and their history. Both may show at once, the counter in
-//! the corner and the panel under it. `RAVANA_OVERLAY=0` turns the panels
-//! off.
+//! memory, the PC and their history; F3 the extended figures, where a
+//! frame's time goes. All may show at once, the counter in the corner, the
+//! full panel under it and the extended figures beside the full panel, or
+//! under the counter without it. `RAVANA_OVERLAY=0` turns the panels off.
 //!
 //! The panels must never cost the game a frame. These rules keep it so,
 //! and every change here keeps to them:
@@ -49,6 +50,7 @@
 //!    the frame rate with the panel shown and hidden.
 
 mod blend;
+mod extended;
 mod figures;
 mod frames;
 mod handoff;
@@ -60,6 +62,7 @@ mod sheets;
 mod shown;
 mod status;
 mod texels;
+mod whole;
 mod worker;
 
 #[cfg(test)]
@@ -71,7 +74,7 @@ use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 
-pub use figures::second;
+pub use figures::{line_second, second};
 pub(crate) use sheets::Output;
 pub(crate) use shown::{Recorded, Shown};
 
@@ -90,6 +93,9 @@ const COUNTER: u32 = 1;
 
 /// The bit of [`SHOWING`] for the full status panel.
 const STATUS: u32 = 2;
+
+/// The bit of [`SHOWING`] for the extended figures.
+const EXTENDED: u32 = 4;
 
 /// The moment the presents' moments are counted from, set before the
 /// first panel shows.
@@ -141,8 +147,8 @@ pub enum Key {
 }
 
 /// Takes a press of one of Ravana's panel keys: F1 shows or hides the
-/// counter, F2 the full panel, each on its own. Nothing while
-/// `RAVANA_OVERLAY=0`.
+/// counter, F2 the full panel and F3 the extended figures, each on its
+/// own. Nothing while `RAVANA_OVERLAY=0`.
 pub fn pressed(key: Key) {
     if !OVERLAY.on() {
         return;
@@ -151,7 +157,8 @@ pub fn pressed(key: Key) {
     let (bit, name) = match key {
         Key::Counter => (COUNTER, "F1: the counter"),
         Key::Status => (STATUS, "F2: the full panel"),
-        Key::Extended | Key::Menu => return,
+        Key::Extended => (EXTENDED, "F3: the extended figures"),
+        Key::Menu => return,
     };
     let before = SHOWING.fetch_xor(bit, Ordering::AcqRel);
     let now = if before & bit == 0 { "shown" } else { "hidden" };
@@ -170,6 +177,11 @@ pub fn presented(now: Instant) {
     };
     let micros = now.saturating_duration_since(*epoch).as_micros();
     RING.note(u64::try_from(micros).unwrap_or(u64::MAX));
+}
+
+/// Whether the extended figures show.
+fn extended() -> bool {
+    SHOWING.load(Ordering::Relaxed) & EXTENDED != 0
 }
 
 /// Whether any panel shows.

@@ -3,9 +3,12 @@
 //! top, each line's text laid over the ground by the letters' coverage and
 //! in capitals only, the rules between sections, the history strips'
 //! filled areas across the panel with their underlined labels over their
-//! left ends, and the stacked bars with their parts' names inside. The
-//! spacing follows the rows' letters, so a panel drawn for a larger output
-//! is larger in the same proportions.
+//! left ends, and the stacked bars with their parts' names inside. Text
+//! is set by its capitals, not its letters' cells: a row's capitals stand
+//! in the middle of its band, as a title's and a bar's names do, so there
+//! is as much room above them as below. The spacing follows the rows'
+//! letters, so a panel drawn for a larger output is larger in the same
+//! proportions.
 
 use ravana_sys::font::Letters;
 
@@ -41,6 +44,35 @@ const AREA: u8 = 92;
 /// The lightness above which a bar's part takes dark letters.
 const LIGHT: u32 = 150;
 
+/// The coverage from which a pixel counts as ink when capitals are
+/// measured: half.
+const INK: u8 = 128;
+
+/// The rows of `letters`' cell its capitals' ink takes, top and end, as an
+/// H draws it; the whole cell when it draws none.
+fn capitals(letters: &Letters) -> (u32, u32) {
+    let width = usize::try_from(letters.cell.0).unwrap_or(usize::MAX).max(1);
+    let inked: Vec<u32> = letters.cell_of('H').map_or_else(Vec::new, |cell| {
+        (0_u32..)
+            .zip(cell.chunks(width))
+            .filter(|(_, row)| row.iter().any(|&ink| ink >= INK))
+            .map(|(at, _)| at)
+            .collect()
+    });
+    match (inked.first(), inked.last()) {
+        (Some(&first), Some(&last)) => (first, last + 1),
+        _ => (0, letters.cell.1),
+    }
+}
+
+/// How far below the top of a band `band` pixels high letters whose
+/// capitals take the rows `caps` of their cell are set, for their capitals
+/// to stand in its middle.
+fn centred(band: u32, caps: (u32, u32)) -> u32 {
+    let tall = caps.1.saturating_sub(caps.0);
+    (band.saturating_sub(tall) / 2).saturating_sub(caps.0)
+}
+
 /// A panel's spacing, from its letters' cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Look {
@@ -56,6 +88,8 @@ pub(super) struct Look {
     strip: u32,
     /// Inside a bar, above and below its names.
     pad: u32,
+    /// The rows the plain and small letters' capitals take in their cells.
+    caps: [(u32, u32); 2],
 }
 
 impl Look {
@@ -69,6 +103,7 @@ impl Look {
             edge: (height / 6).max(2),
             strip: height.max(4),
             pad: (letters.small.cell.1 / 6).max(1),
+            caps: [capitals(&letters.plain), capitals(&letters.small)],
         }
     }
 
@@ -78,6 +113,21 @@ impl Look {
             Size::Plain => self.cells[0],
             Size::Small => self.cells[1],
         }
+    }
+
+    /// The rows the capitals of the letters of `size` take in their cell.
+    const fn caps(&self, size: Size) -> (u32, u32) {
+        match size {
+            Size::Plain => self.caps[0],
+            Size::Small => self.caps[1],
+        }
+    }
+
+    /// How far below a line's top its letters of `size` are set, for their
+    /// capitals to stand in the middle of its band, the gap under it
+    /// included.
+    fn centring(&self, size: Size) -> u32 {
+        centred(self.cell(size).1 + self.gap, self.caps(size))
     }
 
     /// The height of `line`, the gap under it included.
@@ -245,9 +295,14 @@ pub(super) fn paint(panel: &Panel, letters: &Type, look: &Look, picture: &mut Pi
     for line in &panel.lines {
         match line {
             Line::Text { size, left, right } => {
-                text(picture, letters.at(*size), sides, top, (left, right));
+                let set = top + look.centring(*size);
+                text(picture, letters.at(*size), sides, set, (left, right));
             }
-            Line::Heading(title) => heading(picture, &letters.small, sides, top, title),
+            Line::Heading(title) => {
+                let set = top + look.centring(Size::Small);
+                let caps = look.caps(Size::Small);
+                heading(picture, &letters.small, sides, (set, caps), title);
+            }
             Line::Strip {
                 label,
                 values,
@@ -292,14 +347,14 @@ fn frame(picture: &mut Picture, edge: u32) {
     }
 }
 
-/// Draws a section's `title` with `letters` in gold at `top` from `sides`'
-/// left, and a thin rule running on from it to the right, level with the
-/// middle of its letters.
+/// Draws a section's `title` with `letters` in gold set at `top` from
+/// `sides`' left, and a thin rule running on from it to the right, level
+/// with the middle of its capitals, which take the rows `caps` of a cell.
 fn heading(
     picture: &mut Picture,
     letters: &Letters,
     (left, right): (u32, u32),
-    top: u32,
+    (top, caps): (u32, (u32, u32)),
     title: &str,
 ) {
     let text = Span {
@@ -307,9 +362,12 @@ fn heading(
         colour: GOLD,
     };
     let ended = write(picture, letters, (left, top), right, &text);
-    let (cell_width, cell_height) = letters.cell;
-    let level = top + letters.baseline.saturating_sub(cell_height / 4);
-    picture.fill((ended + cell_width / 2, level), (right, level + 1), EDGE);
+    let level = top + u32::midpoint(caps.0, caps.1);
+    picture.fill(
+        (ended + letters.cell.0 / 2, level),
+        (right, level + 1),
+        EDGE,
+    );
 }
 
 /// Writes `span` with `letters` from `x`, `top`, a letter each cell, in
@@ -432,8 +490,8 @@ fn bar(
     parts: &[Part],
 ) {
     picture.fill((left, top), (right, bottom), TRACK);
-    let (cell_width, cell_height) = letters.cell;
-    let name_top = top + (bottom - top).saturating_sub(cell_height) / 2;
+    let cell_width = letters.cell.0;
+    let name_top = top + centred(bottom - top, capitals(letters));
     let mut at = 0_u32;
     for (place, part) in parts.iter().enumerate() {
         let next = at + u32::from(part.share);
@@ -473,7 +531,7 @@ fn bar(
 mod tests {
     use ravana_sys::font::Letters;
 
-    use super::{Look, Picture, Type, blend, fuller, paint};
+    use super::{Look, Picture, Type, blend, capitals, centred, fuller, paint};
     use crate::output::overlay::panel::{
         CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Panel, Part, STRIP, Size, TRACK, VALUE, span,
         value,
@@ -506,6 +564,28 @@ mod tests {
         picture.pixels[usize::try_from(y * picture.width + x).unwrap()]
     }
 
+    /// Capitals are measured from an H's ink, the rows of its cell from its
+    /// top to its baseline; set by them, a line has as much room above its
+    /// capitals as below them in its band, within a pixel.
+    #[test]
+    fn sets_text_by_its_capitals() {
+        let mut letters = blocks((10, 20));
+        let area = 10 * 20;
+        let h = ('H' as usize - 0x20) * area;
+        for (at, ink) in letters.coverage[h..h + area].iter_mut().enumerate() {
+            let row = at / 10;
+            *ink = if (5..17).contains(&row) { 255 } else { 0 };
+        }
+        assert_eq!(capitals(&letters), (5, 17));
+        assert_eq!(capitals(&blocks((8, 16))), (0, 16));
+        let band = 23;
+        let set = centred(band, (5, 17));
+        let above = set + 5;
+        let below = band - (set + 17);
+        assert!(above.abs_diff(below) <= 1, "{above} {below}");
+        assert_eq!(centred(10, (0, 20)), 0, "never above the band");
+    }
+
     /// Coverage blends from the ground to the colour, whole and none
     /// exact; a soft edge is made fuller, never past whole.
     #[test]
@@ -521,9 +601,10 @@ mod tests {
     /// size is the padding, its least width and each line's height; the
     /// strip runs from gold at the left to maroon at the right over the
     /// edge, which goes round the rest; a label lands at the left in its
-    /// colour and a value ends at the right margin, its units after it; a
-    /// section's title is gold with a rule running on from it; a line longer
-    /// than the least width widens the panel.
+    /// colour, its capitals in the middle of its band, and a value ends at
+    /// the right margin, its units after it; a section's title is gold with
+    /// a rule running on from it; a line longer than the least width widens
+    /// the panel.
     #[test]
     fn lays_out_rows_titles_and_the_frame() {
         let type_ = letters();
@@ -548,7 +629,8 @@ mod tests {
         assert_eq!(at(&picture, 0, edge + 4), EDGE, "the edge");
         assert_eq!(at(&picture, width - 1, edge + 4), EDGE);
         assert_eq!(at(&picture, 5, picture.height - 1), EDGE);
-        let row = edge + margin;
+        let row = edge + margin + 1;
+        assert_eq!(at(&picture, margin, row - 1), GROUND, "set by its capitals");
         assert_eq!(at(&picture, margin, row), LABEL, "the label");
         assert_eq!(at(&picture, margin + 20, row), GROUND);
         assert_eq!(at(&picture, width - margin - 1, row), DIM, "the units");

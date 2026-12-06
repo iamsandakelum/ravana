@@ -2,10 +2,11 @@
 //! lowest priority, run for efficiency on the efficiency cores. While no
 //! panel shows it sleeps until a key wakes it. While one shows it wakes
 //! four times a second: it reads the presents' moments, gathers the full
-//! panel's figures once a second, redraws the counter at each wake and the
-//! full panel alone at every other, the counter in the corner and the full
-//! panel under it when both show, into the handoff's place once the card is
-//! past it, and once a second tells what the panels cost the presenter. The
+//! panel's figures and the extended figures once a second, redraws the
+//! counter at each wake and the larger panels alone at every other, the
+//! counter in the corner, the full panel under it and the extended figures
+//! beside it, into the handoff's place once the card is past it, and once
+//! a second tells what the panels cost the presenter. The
 //! counter is a pill drawn again only when its text changes, laid over the
 //! picture with a program made here once for the output's format.
 
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use ravana_sys::font::Weight;
 
 use super::blend::Blender;
+use super::extended;
 use super::figures::{self, Card, Figures};
 use super::frames::Frames;
 use super::handoff::{Writer, handoff};
@@ -27,8 +29,8 @@ use super::ring::Reading;
 use super::sheets::{self, Output, Placed, Slot};
 use super::status::{Counter, History, Sources};
 use super::{
-    BYTES, COUNTER, LAYER_WANTED, LONGEST, NANOS, OUTPUT, PRESENTS, RING, SHOWING, SPENT, STATUS,
-    UPLOADS, status,
+    BYTES, COUNTER, EXTENDED, LAYER_WANTED, LONGEST, NANOS, OUTPUT, PRESENTS, RING, SHOWING, SPENT,
+    STATUS, UPLOADS, status,
 };
 use crate::host::Host;
 
@@ -141,12 +143,17 @@ struct Worker {
     figures: (Figures, Option<Instant>),
     /// The full panel's history strips.
     history: History,
+    /// The extended figures as last gathered, and when.
+    extended: (extended::Figures, Option<Instant>),
+    /// The bytes the process had read at the last look, and when.
+    disk: Option<(Instant, u64)>,
     /// When the panels were last drawn, what showed then and the output.
     drawn: Option<(Instant, u32, Output)>,
     /// The letters drawn, with their plain cell height.
     letters: Option<(u32, Type)>,
-    /// The pictures drawn into: the counter's and the full panel's.
-    pictures: [Picture; 2],
+    /// The pictures drawn into: the counter's, the full panel's and the
+    /// extended figures'.
+    pictures: [Picture; 3],
     /// The counter's line the counter's picture holds, and the height of
     /// the letters it was drawn at.
     counted: Option<(Counter, u32)>,
@@ -170,9 +177,11 @@ impl Worker {
             card: None,
             figures: (Figures::default(), None),
             history: History::default(),
+            extended: (extended::Figures::default(), None),
+            disk: None,
             drawn: None,
             letters: None,
-            pictures: [Picture::default(), Picture::default()],
+            pictures: [Picture::default(), Picture::default(), Picture::default()],
             counted: None,
             blender: None,
             number: 0,
@@ -187,6 +196,8 @@ impl Worker {
         self.frames.clear();
         self.figures.1 = None;
         self.history = History::default();
+        self.extended.1 = None;
+        self.disk = None;
         self.drawn = None;
         self.told = None;
     }
@@ -210,6 +221,19 @@ impl Worker {
             let card = self.card.get_or_insert_with(|| Card::of(host));
             self.figures = (figures::gather(card, now), Some(now));
         }
+        if showing & EXTENDED != 0
+            && self
+                .extended
+                .1
+                .is_none_or(|at| now.saturating_duration_since(at) >= SAMPLE_EVERY)
+        {
+            let gathered = extended::Figures {
+                second: figures::extended_second(),
+                line: figures::extended_line(),
+                read: self.read_speed(now),
+            };
+            self.extended = (gathered, Some(now));
+        }
         if let Some(output) = Output::from_word(OUTPUT.load(Ordering::Acquire)) {
             let every = if showing & COUNTER == 0 {
                 FULL_EVERY
@@ -221,7 +245,7 @@ impl Worker {
                     || drawn_for != output
                     || now.saturating_duration_since(at) >= every.saturating_sub(TICK / 4)
             });
-            if due && showing & (COUNTER | STATUS) != 0 {
+            if due && showing & (COUNTER | STATUS | EXTENDED) != 0 {
                 self.draw(host, showing, output, now);
             }
         }
@@ -238,14 +262,23 @@ impl Worker {
         }
     }
 
-    /// The panels of `showing` for `output` on `host`: the counter's line
-    /// and the full panel, either absent.
+    /// The megabytes a second the process read since the last look, at
+    /// `now`; none at the first.
+    fn read_speed(&mut self, now: Instant) -> Option<f64> {
+        let read = ravana_sys::process::own_io()?.read;
+        let (then, before) = self.disk.replace((now, read))?;
+        let seconds = now.saturating_duration_since(then).as_secs_f64();
+        (seconds > 0.0).then(|| megabytes(read.saturating_sub(before)) / seconds)
+    }
+
+    /// The panels of `showing` for `output` on `host`: the counter's line,
+    /// the full panel and the extended figures, any absent.
     fn panels(
         &mut self,
         host: &Host,
         showing: u32,
         output: Output,
-    ) -> (Option<Counter>, Option<Panel>) {
+    ) -> (Option<Counter>, [Option<Panel>; 2]) {
         let summary = self.frames.summary();
         let generated = crate::upscale::generation::shown_per_frame();
         let counter = (showing & COUNTER != 0).then(|| {
@@ -263,7 +296,8 @@ impl Worker {
                 output: Some(output),
             })
         });
-        (counter, full)
+        let more = (showing & EXTENDED != 0).then(|| extended::panel(&self.extended.0));
+        (counter, [full, more])
     }
 
     /// The counter's pill for `counter` with the rows' letters `height`
@@ -311,11 +345,11 @@ impl Worker {
     }
 
     /// Draws the panels of `showing` for `output` on `host` at `now`, the
-    /// full panel under the counter when both show, made smaller together
-    /// when they do not fit, and hands them over once the card is past the
-    /// place they go into.
+    /// full panel under the counter and the extended figures beside it,
+    /// made smaller together when they do not fit, and hands them over once
+    /// the card is past the place they go into.
     fn draw(&mut self, host: &Host, showing: u32, output: Output, now: Instant) {
-        let (counter, full) = self.panels(host, showing, output);
+        let (counter, panels) = self.panels(host, showing, output);
         let blender = counter.as_ref().and_then(|_| self.blender(host, output));
         let counter = counter.filter(|_| blender.is_some());
         let at = inset(output.height);
@@ -329,7 +363,9 @@ impl Worker {
                 return;
             };
             let look = Look::of(letters);
-            let full_size = full.as_ref().map(|panel| look.size(panel));
+            let [full_size, more_size] = panels
+                .each_ref()
+                .map(|panel| panel.as_ref().map(|panel| look.size(panel)));
             let counter_size = match &counter {
                 Some(counter) => {
                     let Some(size) = self.pill(counter, height) else {
@@ -339,21 +375,23 @@ impl Worker {
                 }
                 None => None,
             };
-            let sizes = [counter_size, full_size];
-            let (_, (width, tall)) = stack(sizes, at);
+            let sizes = [counter_size, full_size, more_size];
+            let (_, (width, tall)) = arrange(sizes, at);
             if (width <= room.0 && tall <= room.1) || height <= LEAST_HEIGHT {
                 break sizes;
             }
             height = fitted(height, (width, tall), room);
         };
-        if let Some(panel) = &full {
-            let Some(letters) = letters_for(&mut self.letters, height) else {
-                return;
-            };
-            let look = Look::of(letters);
-            paint(panel, letters, &look, &mut self.pictures[1]);
+        let Some(letters) = letters_for(&mut self.letters, height) else {
+            return;
+        };
+        let look = Look::of(letters);
+        for (panel, picture) in panels.iter().zip(&mut self.pictures[1..]) {
+            if let Some(panel) = panel {
+                paint(panel, letters, &look, picture);
+            }
         }
-        let (corners, (width, tall)) = stack(sizes, at);
+        let (corners, (width, tall)) = arrange(sizes, at);
         if width + 2 * at > output.width || tall + 2 * at > output.height {
             return;
         }
@@ -403,20 +441,36 @@ const fn pill_height(height: u32) -> u32 {
 /// A width and height, or a place's left and top, in pixels.
 type Pair = (u32, u32);
 
-/// Where the counter and the full panel go, of `sizes`, either absent,
-/// `at` from the output's corner and from each other: the counter in the
-/// corner and the full panel under it, or either alone in the corner; and
-/// the width and height of the two together.
-fn stack(sizes: [Option<Pair>; 2], at: u32) -> ([Option<Pair>; 2], Pair) {
-    match sizes {
-        [Some(counter), Some(full)] => (
-            [Some((at, at)), Some((at, at + counter.1 + at))],
-            (counter.0.max(full.0), counter.1 + at + full.1),
-        ),
-        [Some(only), None] => ([Some((at, at)), None], only),
-        [None, Some(only)] => ([None, Some((at, at))], only),
-        [None, None] => ([None, None], (0, 0)),
+/// `bytes` in megabytes.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's bytes read are far below 2^52"
+)]
+fn megabytes(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1_u32 << 20)
+}
+
+/// Where the counter, the full panel and the extended figures go, of
+/// `sizes`, any absent, `at` from the output's corner and from each other:
+/// the counter in the corner, the full panel under it, and the extended
+/// figures beside the full panel, or where the full panel would be without
+/// it; and the width and height of them together.
+fn arrange(sizes: [Option<Pair>; 3], at: u32) -> ([Option<Pair>; 3], Pair) {
+    let [counter, full, more] = sizes;
+    let below = counter.map_or(at, |counter| at + counter.1 + at);
+    let corners = [
+        counter.map(|_| (at, at)),
+        full.map(|_| (at, below)),
+        more.map(|_| full.map_or((at, below), |full| (at + full.0 + at, below))),
+    ];
+    let (mut width, mut tall) = (0, 0);
+    for (corner, size) in corners.iter().zip(sizes) {
+        if let (Some((left, top)), Some((wide, high))) = (corner, size) {
+            width = width.max(left + wide - at);
+            tall = tall.max(top + high - at);
+        }
     }
+    (corners, (width, tall))
 }
 
 /// The letters' cell height that makes a panel of `size` drawn at
@@ -481,27 +535,39 @@ fn tell() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LEAST_HEIGHT, fitted, inset, letter_height, stack};
+    use super::{LEAST_HEIGHT, arrange, fitted, inset, letter_height};
 
-    /// The counter stands in the corner and the full panel under it, each
-    /// alone in the corner when the other is hidden; the two together take
-    /// the room between them.
+    /// The counter stands in the corner, the full panel under it and the
+    /// extended figures beside the full panel, or under the counter
+    /// without it; each alone stands in the corner; together they take the
+    /// room between and around them.
     #[test]
-    fn stacks_the_counter_over_the_panel() {
-        let (counter, full) = (Some((150, 40)), Some((400, 900)));
+    fn places_the_panels() {
+        let (counter, full, more) = (Some((150, 40)), Some((400, 900)), Some((380, 700)));
         assert_eq!(
-            stack([counter, full], 12),
-            ([Some((12, 12)), Some((12, 64))], (400, 952))
+            arrange([counter, full, None], 12),
+            ([Some((12, 12)), Some((12, 64)), None], (400, 952))
         );
         assert_eq!(
-            stack([counter, None], 12),
-            ([Some((12, 12)), None], (150, 40))
+            arrange([counter, full, more], 12),
+            (
+                [Some((12, 12)), Some((12, 64)), Some((424, 64))],
+                (792, 952)
+            )
         );
         assert_eq!(
-            stack([None, full], 12),
-            ([None, Some((12, 12))], (400, 900))
+            arrange([counter, None, more], 12),
+            ([Some((12, 12)), None, Some((12, 64))], (380, 752))
         );
-        assert_eq!(stack([None, None], 12), ([None, None], (0, 0)));
+        assert_eq!(
+            arrange([None, None, more], 12),
+            ([None, None, Some((12, 12))], (380, 700))
+        );
+        assert_eq!(
+            arrange([counter, None, None], 12),
+            ([Some((12, 12)), None, None], (150, 40))
+        );
+        assert_eq!(arrange([None; 3], 12), ([None; 3], (0, 0)));
     }
 
     /// Letters and the inset grow with the output's height, 20 and 16

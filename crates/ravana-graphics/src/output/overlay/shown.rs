@@ -32,6 +32,8 @@ pub(crate) struct Shown {
     output: u64,
     /// The layer frame generation lays over its frames, while it runs.
     layer: Option<Layer>,
+    /// Whether the last present recorded the panels.
+    recorded: bool,
 }
 
 /// What a present recorded for the panels, for when its list is sent.
@@ -183,6 +185,7 @@ impl Shown {
         }
         let started = Instant::now();
         let recorded = self.record_shown(list, back, output);
+        self.recorded = recorded.is_some();
         if recorded.is_none() {
             super::note_spent(started.elapsed(), 0, false);
         }
@@ -302,9 +305,10 @@ impl Shown {
     }
 
     /// The layer to tag as the interface frame generation lays over its
-    /// frames, with the state it rests in: while it holds the panels shown.
+    /// frames, with the state it rests in: while it holds the panels the
+    /// last present recorded.
     pub(crate) fn layer(&self) -> Option<(&ID3D12Resource, u32)> {
-        if !super::showing() {
+        if !super::showing() || !self.recorded {
             return None;
         }
         let layer = self.layer.as_ref().filter(|layer| layer.holds != 0)?;

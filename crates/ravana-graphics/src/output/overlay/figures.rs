@@ -19,8 +19,10 @@ use ravana_sys::machine::Modules;
 use ravana_sys::memory::MemoryStatus;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
 
+use super::extended::{Line, Second};
+use super::whole::Whole;
 use crate::host::Host;
-use crate::output::costs::Part;
+use crate::output::costs::{PARTS, Part};
 use crate::output::meter;
 use crate::video::VideoMemory;
 
@@ -54,14 +56,109 @@ const HELD: usize = PARTS_FROM + NAMED.len();
 /// bits, NaN before the first.
 static SECOND: [AtomicU64; HELD] = [const { AtomicU64::new(u64::MAX) }; HELD];
 
-/// Takes the meter's figures of a second, `figures`, a frame each: a few
-/// stores on the meter's own once-a-second path.
-pub fn second(figures: &meter::Figures) {
+/// The figures [`WHOLE_SECOND`] holds: the frame's milliseconds and
+/// preparing's, each part's and the time in none, then the copies', the
+/// textures', the card's, the bringing back's, the draws' and the holds'.
+const WHOLE_FIGURES: usize = 2 + PARTS + 1 + 2 + 2 + 1 + 2 + 4 + 3;
+
+/// The meter's whole second for the extended figures, written while they
+/// show.
+static WHOLE_SECOND: Whole<WHOLE_FIGURES> = Whole::new();
+
+/// The submission line's last second: its depth on average and at its
+/// most, its thread's working milliseconds and the milliseconds waited for
+/// room, a frame each.
+static LINE: Whole<4> = Whole::new();
+
+/// Takes the meter's figures of a second, `figures`, a frame each, the
+/// frame `milliseconds` long: a few stores on the meter's own
+/// once-a-second path, and the whole second while the extended figures
+/// show.
+pub fn second(figures: &meter::Figures, milliseconds: f64) {
     let head = [figures.draws, figures.dropped.0, figures.preparing];
     let parts = NAMED.map(|part| figures.part(part));
     for (slot, value) in SECOND.iter().zip(head.into_iter().chain(parts)) {
         slot.store(value.to_bits(), Ordering::Relaxed);
     }
+    if !super::extended() {
+        return;
+    }
+    let head = [milliseconds, figures.preparing];
+    let tail = [
+        figures.unparted(),
+        figures.copies.0,
+        figures.copies.1,
+        figures.textures.0,
+        figures.textures.1,
+        figures.card,
+        figures.copying_back.0,
+        figures.copying_back.1,
+        figures.draws,
+        figures.dropped.0,
+        figures.dropped.1,
+        figures.indirect,
+        figures.held.0,
+        figures.held.1,
+        figures.held.2,
+    ];
+    let mut whole = [0.0; WHOLE_FIGURES];
+    for (slot, value) in whole
+        .iter_mut()
+        .zip(head.into_iter().chain(figures.parts).chain(tail))
+    {
+        *slot = value;
+    }
+    WHOLE_SECOND.write(&whole);
+}
+
+/// Takes the submission line's last second while the extended figures
+/// show: its `depth` on average and at its `deepest`, its thread's
+/// `working` milliseconds and the milliseconds waited for `room`, a frame
+/// each.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the line's depth is far below 2^52"
+)]
+pub fn line_second(depth: f64, deepest: u64, working: f64, room: f64) {
+    if super::extended() {
+        LINE.write(&[depth, deepest as f64, working, room]);
+    }
+}
+
+/// The meter's last whole second as the extended figures read it; none
+/// before the first written while they showed.
+pub(super) fn extended_second() -> Option<Second> {
+    let whole = WHOLE_SECOND.read()?;
+    let at = |index: usize| whole.get(index).copied().unwrap_or(0.0);
+    let tail = 2 + PARTS + 1;
+    Some(Second {
+        frame: at(0),
+        preparing: at(1),
+        parts: std::array::from_fn(|index| at(2 + index)),
+        copies: (at(tail), at(tail + 1)),
+        textures: (at(tail + 2), at(tail + 3)),
+        card: at(tail + 4),
+        back: (at(tail + 5), at(tail + 6)),
+        draws: (at(tail + 7), at(tail + 8), at(tail + 9), at(tail + 10)),
+        held: (at(tail + 11), at(tail + 12), at(tail + 13)),
+    })
+}
+
+/// The submission line's last second as the extended figures read it;
+/// none before the first written while they showed.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the deepest the line went, written from a whole number"
+)]
+pub(super) fn extended_line() -> Option<Line> {
+    let [depth, deepest, working, room] = LINE.read()?;
+    Some(Line {
+        depth,
+        deepest: deepest.max(0.0) as u64,
+        working,
+        room,
+    })
 }
 
 /// The meter's figure at `at` of its last second; none before its first.

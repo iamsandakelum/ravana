@@ -9,12 +9,12 @@
 //! levels. A change the store answered reads nothing and shows the store's
 //! texture in its turn.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::detile::{self, Levels, Shape};
 use super::ops::{Op, Showing};
-use super::record::{Name, Record};
+use super::record::{Hashes, Name, Record};
 use super::{Count, Premise, Reach};
 
 /// A change of a token's level set.
@@ -38,8 +38,11 @@ pub(super) struct Change {
     /// The name of its texture, when the token's content has one.
     pub(super) name: Option<Name>,
     /// Whether the store answered it: it is one of its texture's users and
-    /// reads nothing.
+    /// reads nothing, but with the store's check.
     pub(super) found: bool,
+    /// With the store's check, the hashes of the pieces its buffers
+    /// brought, by title level and slice.
+    pub(super) hashes: Hashes,
 }
 
 /// Opens a change of `record` to the levels from `first` on, bringing the
@@ -81,6 +84,7 @@ pub(super) fn open(record: &mut Record, reach: &mut Reach<'_>, first: u32, new: 
         done: BTreeSet::new(),
         name,
         found: answered,
+        hashes: BTreeMap::new(),
     });
 }
 
@@ -132,10 +136,15 @@ fn complete(token: u64, record: &mut Record, reach: &mut Reach<'_>, change: &Cha
     let (ops, kept_whole) = kept_copies(token, record, reach, change, &levels);
     let whole = missing == 0 && kept_whole;
     exchange(token, reach, change.first, &levels, ops);
+    let hashes = if reach.check {
+        Arc::new(texture_hashes(record, change))
+    } else {
+        Arc::default()
+    };
     let indexed = match change.name {
         Some(name) if whole && reach.keep => reach
             .store
-            .enter(name, record.key, &levels, reach.counts)
+            .enter(name, record.key, &levels, Arc::clone(&hashes), reach.counts)
             .then_some(name),
         _ => None,
     };
@@ -146,6 +155,46 @@ fn complete(token: u64, record: &mut Record, reach: &mut Reach<'_>, change: &Cha
     });
     record.shown_name = indexed;
     record.shown_whole = whole;
+    record.shown_hashes = hashes;
+}
+
+/// The hashes of the pieces of the texture `change` completes: those of
+/// the levels it keeps as the texture `record` shows had them, and those
+/// its buffers brought.
+fn texture_hashes(record: &Record, change: &Change) -> Hashes {
+    let kept = |level: u32| level >= change.first && !(change.new.0..change.new.1).contains(&level);
+    record
+        .shown_hashes
+        .iter()
+        .filter(|((level, _), _)| kept(*level))
+        .chain(&change.hashes)
+        .map(|(&piece, &hash)| (piece, hash))
+        .collect()
+}
+
+/// With the store's check, the hashes of the pieces `change` of `token`
+/// read again, compared with those of the store's texture of `name` that
+/// answered it: each piece both hold counted the same or different, a
+/// difference said.
+fn compare(token: u64, change: &Change, name: Name, reach: &Reach<'_>) {
+    let Some(kept) = reach.store.hashes(name) else {
+        return;
+    };
+    let (mut same, mut different) = (0_u64, 0_u64);
+    for (piece, hash) in &change.hashes {
+        match kept.get(piece) {
+            Some(held) if held == hash => same += 1,
+            Some(_) => different += 1,
+            None => {}
+        }
+    }
+    reach.counts.add(Count::KeptSame, same);
+    reach.counts.add(Count::KeptDifferent, different);
+    if different > 0 {
+        reach.counts.premise(Premise::KeptDiffers, || {
+            format!("token {token:#x}: {different} pieces read again differ from the kept texture of {name:?}")
+        });
+    }
 }
 
 /// `change`, answered by the store with `levels`, is complete: shown with
@@ -161,6 +210,9 @@ fn show_found(
     let Some(name) = change.name else {
         return;
     };
+    if reach.check {
+        compare(token, change, name, reach);
+    }
     let same = record
         .shown
         .as_ref()
@@ -177,6 +229,7 @@ fn show_found(
     });
     record.shown_name = Some(name);
     record.shown_whole = true;
+    record.shown_hashes = reach.store.hashes(name).unwrap_or_default();
 }
 
 /// The pieces of the levels `change` brings that none of its buffers

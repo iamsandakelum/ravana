@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use super::super::copies::{self, PcTexture};
 use super::super::pool;
 use super::super::sizes::Placed;
-use super::{Count, Layer, Levels, Op, layer};
+use super::{Count, Figures, Layer, Levels, Op, layer};
 use crate::host::Host;
 use crate::list::host::HostList;
 
@@ -83,6 +83,22 @@ impl Drained {
     }
 }
 
+/// What the store is trimmed by on `host`: the card's memory in use and
+/// its budget, the room in the blocks textures are cut from, the
+/// submissions put on the queue and finished, and the frame; none when
+/// Windows gives no figures for the card's memory.
+fn figures(host: &Host) -> Option<Figures> {
+    let memory = host.adapter().and_then(crate::video::video_memory)?;
+    Some(Figures {
+        used: memory.used,
+        budget: memory.budget,
+        free: pool::card_room(),
+        started: crate::host::signalled(),
+        finished: host.finished(),
+        frame: crate::queue::presents(),
+    })
+}
+
 /// Records the ops the run's tokens queued into one list on `host`, closed,
 /// to go ahead of a submission's lists, as [`send_from`] does.
 pub fn send(host: &Host) -> Option<Drained> {
@@ -95,6 +111,7 @@ pub fn send(host: &Host) -> Option<Drained> {
 /// next drain, every texture's tracked state as before, when the list
 /// cannot be made or closed.
 pub fn send_from(tokens: &'static Layer, host: &Host) -> Option<Drained> {
+    tokens.trim_with(crate::queue::presents(), || figures(host));
     tokens.retry();
     if !tokens.has_ops() {
         return None;

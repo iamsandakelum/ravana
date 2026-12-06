@@ -1,6 +1,9 @@
-//! The tokens' line: once a meter second in which the run's layer counted
+//! The tokens' lines: once a meter second in which the run's layer counted
 //! anything, what it counted in that second, with the premise of another
-//! description since the start and what it holds now beside it.
+//! description since the start and what it holds now beside it; and while
+//! it keeps textures, once a second in which its store counted anything,
+//! what the store answered, kept and dropped, beside the card's figures it
+//! was last trimmed by.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,6 +30,22 @@ const TOLD: [Count; 17] = [
     Count::Remade,
 ];
 
+/// The counts the kept textures' line tells, in its order.
+const KEPT: [Count; 12] = [
+    Count::FromShown,
+    Count::FromKept,
+    Count::NotFound,
+    Count::ReadsSaved,
+    Count::ReadBytesSaved,
+    Count::KeptEntered,
+    Count::Dropped,
+    Count::DroppedBytes,
+    Count::Superseded,
+    Count::NotIndexed,
+    Count::KeptSame,
+    Count::KeptDifferent,
+];
+
 /// Each count as the last line took it.
 static LAST: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -45,6 +64,15 @@ fn moved(count: Count) -> u64 {
     now.wrapping_sub(LAST[count as usize].swap(now, Ordering::Relaxed))
 }
 
+/// Says the tokens' line, and the kept textures' line while the run's
+/// layer keeps textures.
+pub fn speak(_frames: u64, _long: bool) {
+    tell_tokens();
+    if layer().keeps() {
+        tell_kept();
+    }
+}
+
 /// Says, once a meter second in which the run's layer counted anything,
 /// the tokens handed out whole and in place, the level sets grown and
 /// shrunk, the tokens released, the reads asked for and their megabytes,
@@ -56,7 +84,7 @@ fn moved(count: Count) -> u64 {
 /// another description since the start; and the tokens alive, the buffers
 /// not landed, those waiting for upload memory and the textures waiting
 /// for their drains.
-pub fn speak(_frames: u64, _long: bool) {
+fn tell_tokens() {
     let second = TOLD.map(moved);
     if second.iter().all(|&value| value == 0) {
         return;
@@ -107,5 +135,60 @@ pub fn speak(_frames: u64, _long: bool) {
         deferred = gauges.deferred,
         waiting = gauges.waiting,
         "tokens in the last second"
+    );
+}
+
+/// Says, once a meter second in which the store counted anything, the
+/// changes it answered from textures shown and from kept ones, those it
+/// did not, the reads not made for them and their megabytes, the textures
+/// kept, dropped for the card's budget with their megabytes, superseded
+/// and not indexed, and with the check the pieces read again that matched
+/// and that differed, in that second; the textures kept now with their
+/// megabytes; and the card's use, the line the store keeps it under, the
+/// room kept for the next textures and the room in the blocks textures are
+/// cut from, as the store was last trimmed by.
+fn tell_kept() {
+    let second = KEPT.map(moved);
+    if second.iter().all(|&value| value == 0) {
+        return;
+    }
+    let [
+        from_shown,
+        from_kept,
+        not_found,
+        reads_saved,
+        saved_bytes,
+        entered,
+        dropped,
+        dropped_bytes,
+        superseded,
+        not_indexed,
+        same,
+        different,
+    ] = second;
+    let layer = layer();
+    let gauges = layer.gauges();
+    let figures = layer.figures().unwrap_or_default();
+    tracing::info!(
+        target: "d3d12",
+        from_shown,
+        from_kept,
+        not_found,
+        reads_saved,
+        saved_mb = format_args!("{:.1}", megabytes(saved_bytes)),
+        entered,
+        kept = gauges.kept,
+        kept_mb = format_args!("{:.1}", megabytes(gauges.kept_bytes)),
+        dropped,
+        dropped_mb = format_args!("{:.1}", megabytes(dropped_bytes)),
+        superseded,
+        not_indexed,
+        same,
+        different,
+        used_mib = figures.used >> 20,
+        target_mib = figures.target() >> 20,
+        reserve_mib = figures.reserve() >> 20,
+        free_mib = figures.free >> 20,
+        "kept textures in the last second"
     );
 }

@@ -37,15 +37,15 @@
 //! `RAVANA_AMBIENT_SPECULAR_ALPHA=0` leaves the alpha layer's reflections
 //! as the title made them. Every ten seconds a line tells, for each of the
 //! four programs, the frames and dispatches the fill light ran after and
-//! the dispatches it left as the title made them. With ray tracing off the
-//! fill light stays off, light and reflections both, as the game lights its
-//! world its own other ways then.
+//! the dispatches it left as the title made them. It runs with ray
+//! tracing off as well: the game still lights rooms and reflections
+//! through its traced passes then, which find nothing with no structures
+//! built.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use ravana_core::graphics::RayTracing;
 use ravana_core::switches::{Flag, Rule, Text};
 use ravana_programs::native::{Binding, RootKind};
 use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
@@ -324,7 +324,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The settings the switches give, under the ray tracing this run makes.
+    /// The settings the switches give.
     fn read() -> Self {
         Self {
             amount: AMOUNT.get().map_or(Amount::Off, read_amount),
@@ -333,23 +333,6 @@ impl Settings {
             creases: CREASES.get().map_or(CREASES_UNSET, read_creases),
             own_only: OWN_ONLY.on(),
             alpha_too: ALPHA_LAYER.get().is_none_or(|text| text.trim() != "0"),
-        }
-        .under(crate::effective::effective().ray_tracing.runs)
-    }
-
-    /// These settings under ray tracing that runs as `runs`: with it off,
-    /// no light for dark areas and none for reflections, as the game then
-    /// lights its world without the traced light the fill light makes up
-    /// for, and the fill light's tiles would show as flashing boxes.
-    #[must_use]
-    pub fn under(self, runs: RayTracing) -> Self {
-        if runs != RayTracing::Off {
-            return self;
-        }
-        Self {
-            amount: Amount::Off,
-            reflected: None,
-            ..self
         }
     }
 
