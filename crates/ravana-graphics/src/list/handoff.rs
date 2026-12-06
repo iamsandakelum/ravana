@@ -635,15 +635,42 @@ fn ask_write_log(lists: &[&HostList], begun: Option<ravana_watch::ask::Early>, d
 /// flights in the air use.
 fn sweep(host: &Host, flying: bool) {
     let idle = super::flights::idle();
-    let due = crate::resource::room::sweep_due();
+    let now = crate::resource::room::now_ms();
+    let due = crate::resource::room::sweep_due()
+        && settle_due(
+            now,
+            SETTLED_AT.load(Ordering::Relaxed),
+            SWEEP_SETTLE_MS.get(),
+        );
     match sweep_turn(flying, idle, super::flights::stage(), due) {
         Turn::Not => return,
         Turn::Landed => {
             wait_for_flights(Why::Sweep, || true);
+            SETTLED_AT.store(now.max(1), Ordering::Relaxed);
         }
         Turn::Now => {}
     }
     costs::timed(Part::Sweep, || crate::resource::room::sweep(host));
+}
+
+/// The least milliseconds between the sweep's waits for every flight in
+/// the air to land: `RAVANA_SWEEP_SETTLE_MS`; unset, the sweep waits
+/// whenever it is due, about once a second.
+static SWEEP_SETTLE_MS: ravana_core::switches::Number =
+    ravana_core::switches::Number::new("RAVANA_SWEEP_SETTLE_MS");
+
+/// When the sweep last waited for the flights, by the room's clock; 0
+/// before the first.
+static SETTLED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the sweep may wait for the flights at `now`, its last wait at
+/// `last`, 0 for none: always, unless `every` gives the least milliseconds
+/// between the waits and they have not passed.
+pub(crate) const fn settle_due(now: u64, last: u64, every: Option<i64>) -> bool {
+    match every {
+        Some(every) if every > 0 && last != 0 => now >= last.saturating_add(every.unsigned_abs()),
+        _ => true,
+    }
 }
 
 /// Waits for flights in the air to land for `why` until `still` says no

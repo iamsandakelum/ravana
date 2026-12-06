@@ -848,6 +848,7 @@ impl HostList {
             return;
         }
         memory::taken::note_read(memory::taken::Reader::Refresh, address, length);
+        memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
         self.refreshing.insert(copy.serial(), self.steps.len());
         self.steps.push(Step::Refresh {
             copy: Arc::clone(copy),
@@ -1022,6 +1023,7 @@ impl HostList {
             return Some(gpu);
         }
         memory::taken::note_read(memory::taken::Reader::Fill, from, length);
+        memory::owned::note_read(memory::taken::Reader::Fill, from, length);
         let piece = self.scratch.take(host, length)?;
         self.worked = true;
         self.steps.push(Step::Fill {

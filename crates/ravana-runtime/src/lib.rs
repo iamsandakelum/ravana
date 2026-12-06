@@ -17,6 +17,7 @@ mod bind;
 mod book;
 mod changes;
 mod combined;
+mod constants;
 mod cpu;
 mod crash;
 mod exit;
@@ -366,6 +367,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     levels::install(base, BUILD.get());
     heap::install(base, BUILD.get());
     combined::install(base, BUILD.get());
+    constants::install(base, BUILD.get());
     rays::install(base, BUILD.get());
     settings::install(base, BUILD.get());
     phases::install(base, BUILD.get());
