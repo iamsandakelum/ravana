@@ -67,12 +67,13 @@ const SCENE_KERNELS: [[u8; 16]; 10] = [
 
 /// The digests of the compute programs whose console wave is their unit of
 /// work: a block of clusters, a sprite's texels, a range of bins, a probe
-/// or a tile, whose 64 lanes test, add or reduce together. Two host waves
-/// that never exchange would each give half of every result, which shows
-/// as blocks aligned to the screen; so the ladder widens each as it was
-/// built, its skips kept, before any other rung, whatever its switch
-/// says but `never`.
-pub(crate) const WHOLE_WAVE: [[u8; 16]; 13] = [
+/// or a tile, whose 64 lanes test, add or reduce together; and of the
+/// other programs of the light, shadow, tile and decal passes the local
+/// waves would take inexactly. Two host waves that never exchange would
+/// each give half of every result, which shows as blocks aligned to the
+/// screen; so the ladder widens each as it was built, its skips kept,
+/// before any other rung, whatever its switch says but `never`.
+pub(crate) const WHOLE_WAVE: [[u8; 16]; 51] = [
     digest(b"dd607f0436e0f39e27c6adf6fe0cbf34"),
     digest(b"919fa8da66a6eee03bbca04385f0fc36"),
     digest(b"92328756091f4dd762494dc07e8d80ac"),
@@ -86,6 +87,44 @@ pub(crate) const WHOLE_WAVE: [[u8; 16]; 13] = [
     digest(b"aaae5257e0f784e51f3fb8c73439f192"),
     digest(b"cba79ed7e1b4e5273fa4895a502cef0a"),
     digest(b"89a7c0c9801f34103ade39dfec004736"),
+    digest(b"8d4befccef0989da2a9313b1d8f56de7"),
+    digest(b"b15447e459a98d5cef0e93994dfb847d"),
+    digest(b"ee4b3370e5d2bc1956a1eeb15421ebbf"),
+    digest(b"81935bbfe65300d1395a73fce03df9a4"),
+    digest(b"292842d26875689656ba41ee7903a4d4"),
+    digest(b"edeb7ce8a35123150ee5bf4e174b46d6"),
+    digest(b"9b08183fa70b44662c9e66b0df42c5fe"),
+    digest(b"f7244804c29444471d994100b8dba760"),
+    digest(b"1f8aa4fa99b9f5a46bcfa92c05470f38"),
+    digest(b"53546733874ad53c8196506fa649c0e3"),
+    digest(b"f26d9e88200b6acf606b041f7438e076"),
+    digest(b"932bce408feed6b93bd0eee5b51ab19f"),
+    digest(b"8fa0bcb64efb82f1cce475868770749c"),
+    digest(b"253337388fcda0d976d4bcb56d59a0af"),
+    digest(b"eb1c062cf6b491b7f4afa65bd81f0e48"),
+    digest(b"bb07e51de3b97565cf969766d22023ef"),
+    digest(b"419462ab36356be3c70bf74368352b04"),
+    digest(b"1e3505a4e7df61959f14cb86f110c973"),
+    digest(b"754099447d21e824394d18b0872aee98"),
+    digest(b"3b78b49629866cbd3f648be8c6bc104e"),
+    digest(b"690da83a51ef58677c3aee10260fcbcc"),
+    digest(b"b470f8491ce73de2193c05b575022458"),
+    digest(b"fdb7312e9cb7ae10ea5a9eff989b3485"),
+    digest(b"72620bc81caddeb38df9319cddcbd29d"),
+    digest(b"846fb6fb5fa1e2c9d3093c70d1b87b38"),
+    digest(b"35c625366c3797cadaf38fcb34a64f96"),
+    digest(b"11f20e64179a01ca2572c6054cbd1f05"),
+    digest(b"ff9aae55aa673097eb8c23a0dc145fe8"),
+    digest(b"f9e72896d5ec699728dec21d782399d2"),
+    digest(b"4e1ca4457018186fc6dda67b19f3f318"),
+    digest(b"8ba8969c970f9788d566bb034f44198f"),
+    digest(b"0d9811418ea66c88af8729d1041504f8"),
+    digest(b"1226dd445b5f52ddc2ad8769278c3184"),
+    digest(b"6086e1067597ff986789dcc0d2b73a0c"),
+    digest(b"7c35397190cf3944017a34f3343f0ebc"),
+    digest(b"9be8c531e73518b1a0aa8072c9e58edd"),
+    digest(b"4787aca4bc3c4a6b68190f5834df1249"),
+    digest(b"be2ed5267ea5afa03cf2a134aa07e3c9"),
 ];
 
 /// The digest of the scene kernel in groups of 128 threads the ladder
