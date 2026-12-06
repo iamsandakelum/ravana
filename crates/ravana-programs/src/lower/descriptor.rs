@@ -6,12 +6,15 @@
 //! keeps the title's order, or the raw twin of that slot.
 
 use super::attempt::{Attempt, Form};
-use super::reads::{self, PickedRead, TableRead, ViewNeed};
+use super::operand::inline;
+use super::reads::{self, IndexSource, PickedIndex, PickedRead, TableRead, ViewNeed};
 use crate::dxil::op::properties;
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::binding::HostWord;
 use crate::emit::program::HeapAccess;
-use crate::front::ir::Site;
+use crate::front::ir::{Def, Op, Site, Value};
+use crate::isa::effects::Register;
+use crate::isa::fields::{Field, NULL};
 use crate::native::{Binding, ResourceKind, RootKind, RootParameter};
 use crate::trace::{Address, Base, Role, Source};
 
@@ -583,10 +586,103 @@ impl<'a> Attempt<'a> {
             _ => return reads::unseen(UNPLACED),
         };
         let byte = address.offset.wrapping_add(4 * first);
-        if address.computed.is_some() {
-            return reads::picked(PickedRead { table, byte, need });
+        if let Some(computed) = address.computed {
+            let index = self.picked_index(computed);
+            return reads::picked(PickedRead {
+                table,
+                byte,
+                need,
+                index,
+            });
         }
         reads::note(TableRead { table, byte, need });
+    }
+
+    /// Where the index the computed part `computed` of a picked
+    /// descriptor's place comes from, for a check that plants a slot there:
+    /// a root constant, or a dword of a constant buffer whose descriptor a
+    /// table or the heap holds at a place named outright, read by an
+    /// `s_buffer_load_dword*` at a constant byte; either shifted left by a
+    /// constant first or not. None for anything else.
+    fn picked_index(&self, computed: Value) -> Option<PickedIndex> {
+        let (value, shift) = match self.written_by(computed) {
+            Some((op, 0)) if op.machine.name() == "s_lshl_b32" => {
+                let shift = constant_operand(op, 1)?;
+                (scalar_operand(op, 0)?, shift & 31)
+            }
+            _ => (computed, 0),
+        };
+        if let Some(&(place, dword)) = self.trace.params.get(&value) {
+            let parameter = self.native.layout.get(place)?;
+            let source = IndexSource::Root {
+                parameter: u32::from(parameter.slot),
+                dword,
+            };
+            return (parameter.kind == RootKind::Constants)
+                .then_some(PickedIndex { source, shift });
+        }
+        let (op, dword) = self.written_by(value)?;
+        let memory = op.fields.memory?;
+        let plain_offset = match memory.soffset {
+            None => true,
+            Some(Field::Scalar { code, .. }) => code == NULL,
+            Some(_) => false,
+        };
+        if !op.machine.name().starts_with("s_buffer_load_dword") || !plain_offset {
+            return None;
+        }
+        let Def::Op { site, .. } = self.defs.get(value.0 as usize).copied()? else {
+            return None;
+        };
+        let source = self
+            .trace
+            .descriptors
+            .iter()
+            .find(|descriptor| descriptor.site == site && descriptor.role == Role::Resource)
+            .map(|descriptor| &descriptor.source)?;
+        let &Source::Loaded { load, first } = source else {
+            return None;
+        };
+        let address = self.trace.accesses.get(&load)?;
+        let Base::Parameter(place) = address.base else {
+            return None;
+        };
+        let parameter = self.native.layout.get(place)?;
+        let table = match parameter.kind {
+            RootKind::Table => Some(u32::from(parameter.slot)),
+            RootKind::ResourceHeap => None,
+            _ => return None,
+        };
+        if address.computed.is_some() {
+            return None;
+        }
+        let constants = memory.offset.cast_unsigned() / 4;
+        let source = IndexSource::Constants {
+            table,
+            byte: address.offset.wrapping_add(4 * first),
+            dword: constants.wrapping_add(dword),
+        };
+        Some(PickedIndex { source, shift })
+    }
+
+    /// The instruction writing `value`, with the dword of its destination,
+    /// or of the data a scalar load reads into, `value` is.
+    fn written_by(&self, value: Value) -> Option<(&'a Op, u32)> {
+        let Def::Op { site, write } = self.defs.get(value.0 as usize).copied()? else {
+            return None;
+        };
+        let op = self.ir.blocks.get(site.block)?.ops.get(site.op)?;
+        let &(register, _) = op.writes.get(write)?;
+        let destination = op
+            .fields
+            .destination
+            .or_else(|| op.fields.memory.and_then(|memory| memory.data))?;
+        let first = match destination {
+            Field::Scalar { code, .. } => Register::scalar(u16::from(code)),
+            Field::Vector { register, .. } => Register::vector(u16::from(register)),
+            _ => return None,
+        };
+        Some((op, u32::from(register.0.checked_sub(first.0)?)))
     }
 
     /// Whether the descriptor a load at `load` reads from its dword `first`
@@ -794,3 +890,20 @@ fn immediate_leaves(source: &Source, depth: usize, found: &mut Vec<[u32; 4]>) ->
 
 /// The joins of immediate samplers followed into one another.
 const IMMEDIATE_DEPTH: usize = 8;
+
+/// The constant source `index` of `op` gives, where it is one.
+fn constant_operand(op: &Op, index: usize) -> Option<u32> {
+    match op.fields.sources.get(index).copied().flatten()? {
+        Field::Inline(code) => inline(code),
+        Field::Literal(literal) => Some(literal),
+        _ => None,
+    }
+}
+
+/// The value the scalar source `index` of `op` reads, where it reads one.
+fn scalar_operand(op: &Op, index: usize) -> Option<Value> {
+    match op.fields.sources.get(index).copied().flatten()? {
+        Field::Scalar { code, .. } if code != NULL => op.read(Register::scalar(u16::from(code))),
+        _ => None,
+    }
+}
