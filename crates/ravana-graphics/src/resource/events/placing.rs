@@ -61,6 +61,11 @@ const IDLE_FRAMES: u64 = 600;
 /// The slots the events wrote, to make again after the next drain.
 static MIRRORS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+/// The slots drains took, each with the submission the drain went ahead
+/// of, made again once every submission before that one has finished, so
+/// no list sent before the copy reads the texture it shows.
+static PENDING: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
 /// A buffer's dimension in a resource description's first word.
 const BUFFER: u32 = 1;
 
@@ -236,10 +241,11 @@ fn take_out(address: u64) {
 /// taken, those the texture thread has not read read now and the one it
 /// reads waited for. In shadow their bytes are let go, counted. Serving,
 /// a list on the graphics queue copies each into its host texture, as
-/// `record_drain` records it, and the slots the events wrote are made
-/// again from their records after it is recorded, as the lists that read
-/// them go behind it. The list, when it copies anything, to go ahead of
-/// the submission's lists.
+/// `record_drain` records it, and the slots the events wrote since are
+/// made again from their records once every submission sent before this
+/// one has finished, as a list sent before the copy must not read the
+/// texture, those of earlier drains whose time has come with them. The
+/// list, when it copies anything, to go ahead of the submission's lists.
 pub fn drain(host: &Host) -> Option<HostList> {
     if !on() {
         return None;
@@ -249,9 +255,24 @@ pub fn drain(host: &Host) -> Option<HostList> {
         let_go(taken);
         return None;
     }
+    let sent = crate::host::signalled() + 1;
+    let list = record_drain(host, &taken, sent);
     let mirrors = std::mem::take(&mut *MIRRORS.lock().unwrap_or_else(PoisonError::into_inner));
-    let list = record_drain(host, &taken);
-    for handle in mirrors {
+    let finished = host.finished();
+    let due: Vec<usize> = {
+        let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.extend(mirrors.into_iter().map(|handle| (handle, sent)));
+        let mut due = Vec::new();
+        pending.retain(|&(handle, after)| {
+            let waits = finished + 1 < after;
+            if !waits {
+                due.push(handle);
+            }
+            waits
+        });
+        due
+    };
+    for handle in due {
         crate::descriptor::heap::holding(handle, |heap, slot| {
             if let Some(card) = heap.made_card_side() {
                 crate::descriptor::pc::remake_slot(host, &card, heap, slot, true);
@@ -266,10 +287,10 @@ pub fn drain(host: &Host) -> Option<HostList> {
 /// a block whose piece takes its first use; moved from the shader-read
 /// state to copy-dest where a drain moved it before; every subresource
 /// copied from its upload memory, which the list holds until it has run;
-/// moved to the shader-read state; and noted sent ahead of the next
-/// submission once the list is closed. An upload with no bytes copies
-/// nothing and leaves its texture as it was. None when nothing is copied.
-fn record_drain(host: &Host, taken: &[Arc<Late>]) -> Option<HostList> {
+/// moved to the shader-read state; and noted sent ahead of submission
+/// `sent` once the list is closed. An upload with no bytes copies nothing
+/// and leaves its texture as it was. None when nothing is copied.
+fn record_drain(host: &Host, taken: &[Arc<Late>], sent: u64) -> Option<HostList> {
     if taken.is_empty() {
         return None;
     }
@@ -304,7 +325,6 @@ fn record_drain(host: &Host, taken: &[Arc<Late>]) -> Option<HostList> {
         list.recycle();
         return None;
     }
-    let sent = crate::host::signalled() + 1;
     for hosted in &filled {
         hosted.set_sent(sent);
     }
@@ -363,8 +383,10 @@ fn let_go(taken: Vec<Arc<Late>>) {
 /// The host texture and the view's ten words for the placed view of
 /// `resource` over `view` when the registry serves it: the entry at the
 /// view's address with the view's description key, its texture made and
-/// filled by a drain, the view's levels moved to the texture's and clamped
-/// to those filled, the entry noted used; none otherwise.
+/// filled by a drain every submission sent before which has finished, so
+/// no list that may read the slot runs before the copy, the view's levels
+/// moved to the texture's and clamped to those filled, the entry noted
+/// used; none otherwise.
 pub fn lookup(resource: &[u32; 14], view: &[u32; 16]) -> Option<(Arc<Hosted>, [u32; 10])> {
     if !serving() || resource[0] == BUFFER {
         return None;
@@ -374,7 +396,8 @@ pub fn lookup(resource: &[u32; 14], view: &[u32; 16]) -> Option<(Arc<Hosted>, [u
     let mut registry = registry();
     let entry = registry.get(address).filter(|entry| entry.key == key)?;
     let hosted = Arc::clone(&entry.hosted);
-    if !hosted.ready() || hosted.made().is_none() {
+    let finished = crate::host::made().map_or(0, Host::finished);
+    if !hosted.ready() || hosted.made().is_none() || finished + 1 < hosted.sent() {
         return None;
     }
     let shape = Arc::clone(&entry.shape);
