@@ -435,7 +435,7 @@ impl PcHeap {
         let map = map.lock().unwrap_or_else(PoisonError::into_inner);
         match map.get(&slot)? {
             Held::Texture(copy) => Some(Arc::clone(copy)),
-            Held::Memory(_) => None,
+            Held::Memory(_) | Held::Registry(_) => None,
         }
     }
 
