@@ -103,6 +103,16 @@ fn record(window: usize, text: &str) -> bool {
     true
 }
 
+/// The captions set for `window` among `set`, other windows' left out:
+/// the presenter's tests park captions for their own window as their
+/// meter speaks.
+fn set_for(set: &[(usize, String)], window: usize) -> Vec<(usize, String)> {
+    set.iter()
+        .filter(|(at, _)| *at == window)
+        .cloned()
+        .collect()
+}
+
 /// Spec 04 3.11.7: the caption is the title's
 /// name and Ravana's, then the frame rate without decimals, the
 /// milliseconds a frame with one and the draws a frame, 0 while nothing
@@ -127,10 +137,12 @@ fn sets_the_caption_from_its_thread() {
     caption::park(window, 12.0, 83.3, 10.0);
     caption::park(window, 25.0, 40.0, 20.0);
     let waited = Instant::now();
-    while SET.lock().unwrap().is_empty() && waited.elapsed() < Duration::from_secs(5) {
+    while set_for(&SET.lock().unwrap(), window).is_empty()
+        && waited.elapsed() < Duration::from_secs(5)
+    {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let set = SET.lock().unwrap().clone();
+    let set = set_for(&SET.lock().unwrap(), window);
     assert_eq!(set.len(), 1);
     assert_eq!(set[0].0, window);
     assert_eq!(
