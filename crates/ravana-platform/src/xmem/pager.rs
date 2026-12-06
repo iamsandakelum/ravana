@@ -102,6 +102,24 @@ pub struct Title {
 /// The game's lock and counters, from [`install`].
 static TITLE: OnceLock<Title> = OnceLock::new();
 
+/// Told of each range of the arena given back, its start and bytes,
+/// before it may be handed out again, as the texture registry asks.
+static RELEASES: OnceLock<fn(u64, u64)> = OnceLock::new();
+
+/// Has `told` told of each range of the arena given back from now on, its
+/// start and bytes, before the range may be handed out again; the first
+/// asking stands.
+pub fn tell_releases(told: fn(u64, u64)) {
+    let _ = RELEASES.set(told);
+}
+
+/// Tells of the `size` bytes at `at` given back, when one asked.
+fn released(at: usize, size: u64) {
+    if let Some(told) = RELEASES.get() {
+        told(u64::try_from(at).unwrap_or(0), size);
+    }
+}
+
 /// The arena, from [`open`].
 static ARENA: Mutex<Option<Arena>> = Mutex::new(None);
 
@@ -513,6 +531,7 @@ fn block_out(arena: &mut Arena, size: u64) -> usize {
 /// Gives back to `arena` the block for texture levels at `address`, of
 /// `size` bytes; an address outside the arena is let be.
 fn block_back(arena: &mut Arena, address: usize, size: u64) {
+    released(address, size);
     if arena.holds(address)
         && arena.unblock(
             address,
@@ -634,6 +653,7 @@ fn unmap_chunks(arena: &mut Arena, title: &Locked, map: ResourceMap) {
     }
     for index in 0..processor + card {
         let (at, size) = (map.destination(index), map.size(index));
+        released(at, size);
         let on_card = index >= first_card;
         if size < BIG {
             arena.unslot(title, at, slots_for(size), "a map's small chunk");

@@ -6,14 +6,20 @@
 use crate::identity;
 
 mod combined;
+mod game_settings;
 mod heap;
 mod levels;
+mod releases;
 mod settings;
 mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
+pub use game_settings::{
+    Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
+};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
+pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
 pub use structures::StructureMemory;
 
@@ -150,6 +156,8 @@ pub struct Hooks {
     pub structure_memory: StructureMemory,
     /// The mip streaming.
     pub mip_levels: MipLevels,
+    /// The streaming pager's statements that memory is given back.
+    pub pager_releases: PagerReleases,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -246,6 +254,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     settings: settings::SETTINGS_1_0_2_1,
     structure_memory: structures::STRUCTURE_MEMORY_1_0_2_1,
     mip_levels: levels::MIP_LEVELS_1_0_2_1,
+    pager_releases: releases::PAGER_RELEASES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -315,6 +324,7 @@ mod tests {
             .functions()
             .into_iter()
             .chain([("write-back", pager.write_back)])
+            .chain(HOOKS_1_0_2_1.pager_releases.functions())
         {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));
@@ -430,6 +440,23 @@ mod tests {
             settings.verify(base, |address, _| address != apply),
             Some(settings.apply.offset)
         );
+    }
+
+    /// The game's settings Ravana offers never touch a byte of the ray
+    /// tracing fields, which ray tracing's own modes set.
+    #[test]
+    fn the_offered_settings_leave_the_ray_tracing_fields_alone() {
+        let settings = &HOOKS_1_0_2_1.settings;
+        for offered in settings.offered {
+            let span = offered.at..offered.at + offered.storage.width();
+            for (at, width) in settings.fields.all() {
+                assert!(
+                    span.end <= at || at + width <= span.start,
+                    "{} meets the ray tracing field at {at:#x}",
+                    offered.key
+                );
+            }
+        }
     }
 
     /// The structure memory's two functions lie in the code with a start a

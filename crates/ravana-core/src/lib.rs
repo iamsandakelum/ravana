@@ -1,5 +1,6 @@
 //! Configuration, path guard, errors and logging shared by all crates.
 
+pub mod choices;
 pub mod config;
 pub mod console;
 pub mod display;

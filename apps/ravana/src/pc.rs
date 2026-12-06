@@ -3,7 +3,6 @@
 //! its refresh rate. What a setting at `auto` comes to on this PC is read
 //! from them, as the game's process reads it.
 
-use ravana_core::graphics::TextureDetail;
 use ravana_d3d::probe;
 
 /// This PC, as the settings see it.
@@ -47,19 +46,12 @@ impl Pc {
     /// The card's memory in whole gigabytes, as cards are sold; `None`
     /// when not known.
     pub(crate) fn card_gigabytes(&self) -> Option<u64> {
-        (self.card_memory > 0).then(|| self.card_memory.div_ceil(1 << 30))
-    }
-
-    /// Whether textures come on demand with `setting` on this card.
-    pub(crate) fn textures_on_demand(&self, setting: TextureDetail) -> bool {
-        self.card_memory > 0 && setting.on_demand(self.card_memory)
+        ravana_core::choices::card_gigabytes(self.card_memory)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ravana_core::graphics::TextureDetail;
-
     use super::Pc;
 
     /// A PC with a card of `gigabytes`.
@@ -71,14 +63,10 @@ mod tests {
         }
     }
 
-    /// Auto keeps every texture whole on a card of 12 GB or more, and on
-    /// demand on a smaller one; a card of unknown memory says neither.
+    /// A card's memory reads in whole gigabytes, rounded up as cards are
+    /// sold, and a card of unknown memory reads none.
     #[test]
-    fn textures_follow_the_card() {
-        assert!(pc(8).textures_on_demand(TextureDetail::Auto));
-        assert!(!pc(16).textures_on_demand(TextureDetail::Auto));
-        assert!(!pc(8).textures_on_demand(TextureDetail::All));
-        assert!(!pc(0).textures_on_demand(TextureDetail::OnDemand));
+    fn memory_reads_in_gigabytes() {
         assert_eq!(pc(8).card_gigabytes(), Some(8));
         assert_eq!(
             Pc {
