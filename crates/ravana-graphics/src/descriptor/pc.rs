@@ -864,12 +864,20 @@ pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> b
             return;
         };
         for slot in pc.holding(&picked) {
-            if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
-                built.store(0, Ordering::Release);
-            }
-            rebuild_slot(host, &pc, title, slot, true);
+            remake_slot(host, &pc, title, slot, true);
         }
     });
+}
+
+/// Makes the slot `slot` of `heap`, whose PC side is `pc`, again from its
+/// record whatever it was made from, for draws when `for_draw`, its record
+/// taken as never built: a slot whose copy gave way, or a bake's source
+/// made again for a copy holding exactly the levels its view asks.
+pub fn remake_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, for_draw: bool) {
+    if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
+        built.store(0, Ordering::Release);
+    }
+    rebuild_slot(host, pc, heap, slot, for_draw);
 }
 
 /// Makes again from their records, for draws, the PC slots of every
