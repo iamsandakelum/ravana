@@ -56,6 +56,137 @@ pub const PLAYING: RangeInclusive<u8> = 1..=9;
 /// kept in time by a clock of their own.
 pub const NOT_CARDS: [u16; 2] = [14, 37];
 
+/// The timeline clips that show movies, and the movie system's calls by a
+/// movie's handle that they and Ravana use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovieClips {
+    /// `update(clip)`: a movie clip's update each frame its timeline shows
+    /// it: it finds its movie by its hash, plays it, and tells the clip's
+    /// owner when the movie has ended; its window runs on its timeline's
+    /// clock meanwhile, whatever the movie does.
+    pub update: Function,
+    /// `end(clip)`: what the timeline calls when the clip's window is over:
+    /// the movie is stopped and let go.
+    pub end: Function,
+    /// `make(handle_out, request)`: makes a movie of a request's hash and
+    /// type, with the time source the request names, if any; the timeline
+    /// clips' movies and those the movie system plays itself come through
+    /// it with none.
+    pub make: Function,
+    /// `slot_of(handle) -> slot`: the movie slot a handle names, 0 for none,
+    /// as an offset from the image's base.
+    pub slot_of: usize,
+    /// The first bytes of [`MovieClips::slot_of`], checked.
+    pub slot_of_bytes: &'static [u8],
+    /// `set_time_source(handle, source, off)`: gives the movie a handle names
+    /// a time source, `source` pointing at a pair of an object and a function
+    /// the movie system calls each frame for the time in milliseconds the
+    /// movie should be at, then turns its player's sync on; with no source it
+    /// turns sync off. As an offset from the image's base.
+    pub set_time_source: usize,
+    /// The first bytes of [`MovieClips::set_time_source`], checked.
+    pub set_time_source_bytes: &'static [u8],
+    /// `enable_sync(player)`: the player follows the time its target says
+    /// rather than its own clock, as an offset from the image's base.
+    pub enable_sync: usize,
+    /// The first bytes of [`MovieClips::enable_sync`], checked.
+    pub enable_sync_bytes: &'static [u8],
+    /// `sync_to_time(player, ms)`: sets the player's target to the frame its
+    /// movie shows `ms` milliseconds in, as an offset from the image's base.
+    pub sync_to_time: usize,
+    /// The first bytes of [`MovieClips::sync_to_time`], checked.
+    pub sync_to_time_bytes: &'static [u8],
+}
+
+/// Where a movie request keeps its movie's name hash, four bytes.
+pub const MAKE_HASH: usize = 0x0;
+
+/// Where it keeps its movie's type, two bytes.
+pub const MAKE_KIND: usize = 0x4;
+
+/// Where it keeps the address of its time source's object and function
+/// pair, eight bytes; 0 for none.
+pub const MAKE_SOURCE: usize = 0x8;
+
+/// Where a movie clip keeps its movie's name hash, four bytes.
+pub const CLIP_HASH: usize = 0x60;
+
+/// Where it keeps the player it took from the movie cache and steps itself,
+/// eight bytes, when it found no slot for its movie.
+pub const CLIP_PLAYER: usize = 0x68;
+
+/// Where it keeps its movie's handle once it has found it, four bytes.
+pub const CLIP_HANDLE: usize = 0x70;
+
+/// Where a slot keeps its time source's object, then its function, eight
+/// bytes each.
+pub const SLOT_SOURCE: usize = 0x4D8;
+
+/// Where it keeps its flags, four bytes: bit 1 while it plays.
+pub const SLOT_FLAGS: usize = 0x4F8;
+
+/// Where it keeps how many users hold it, four bytes; the movie system
+/// turns a movie's sync off while none does.
+pub const SLOT_USERS: usize = 0x4FC;
+
+/// Where a player keeps its movie's frames a second, a float.
+pub const PLAYER_RATE: usize = 0x204;
+
+/// Where it keeps whether it follows a time source, a byte.
+pub const PLAYER_SYNC: usize = 0x1D4;
+
+/// Build 1.0.2.1's: the clip update's three pushes and frame, the clip
+/// end's two pushes and frame, the handle lookup's frame and the time
+/// source setter's pushes.
+pub(super) const MOVIE_CLIPS_1_0_2_1: MovieClips = MovieClips {
+    update: Function {
+        offset: 0x234_8ED0,
+        start: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30],
+        moved: &[],
+    },
+    end: Function {
+        offset: 0x234_90F0,
+        start: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+        moved: &[],
+    },
+    make: Function {
+        offset: 0x185_01E0,
+        start: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48],
+        moved: &[],
+    },
+    slot_of: 0x5_1B60,
+    slot_of_bytes: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x54, 0x24, 0x24],
+    set_time_source: 0x3A1_B5F0,
+    set_time_source_bytes: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x44, 0x89, 0xC3],
+    enable_sync: 0x442_F620,
+    enable_sync_bytes: &[0xB0, 0x01, 0x88, 0x81, 0xD4, 0x01, 0x00, 0x00],
+    sync_to_time: 0x442_F630,
+    sync_to_time_bytes: &[
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x89, 0x91, 0xD8, 0x01, 0x00, 0x00,
+    ],
+};
+
+impl MovieClips {
+    /// Checks the clip update, the clip end, the handle lookup, the time
+    /// source setter and the player's sync calls in the image at `base`
+    /// with `holds`: the first that differs, as its offset from the base, or
+    /// `None` when all are as expected.
+    pub fn verify(&self, base: usize, holds: impl Fn(usize, &[u8]) -> bool) -> Option<usize> {
+        [
+            (self.update.offset, self.update.start),
+            (self.end.offset, self.end.start),
+            (self.make.offset, self.make.start),
+            (self.slot_of, self.slot_of_bytes),
+            (self.set_time_source, self.set_time_source_bytes),
+            (self.enable_sync, self.enable_sync_bytes),
+            (self.sync_to_time, self.sync_to_time_bytes),
+        ]
+        .into_iter()
+        .find(|&(offset, bytes)| !holds(base + offset, bytes))
+        .map(|(offset, _)| offset)
+    }
+}
+
 /// Build 1.0.2.1's: the slot update's push and frame, the picker's frame
 /// and its first compare.
 pub(super) const MOVIE_CARDS_1_0_2_1: MovieCards = MovieCards {
@@ -93,7 +224,11 @@ impl MovieCards {
 
 #[cfg(test)]
 mod tests {
-    use super::MOVIE_CARDS_1_0_2_1;
+    use super::{
+        CLIP_HANDLE, CLIP_HASH, CLIP_PLAYER, MAKE_HASH, MAKE_KIND, MAKE_SOURCE,
+        MOVIE_CARDS_1_0_2_1, MOVIE_CLIPS_1_0_2_1, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_RATE,
+        PLAYER_STATE, PLAYER_SYNC, SLOT_FLAGS, SLOT_HASH, SLOT_SOURCE, SLOT_TYPE, SLOT_USERS,
+    };
 
     /// The end of build 1.0.2.1's code and the start of its data, as
     /// offsets from the image's base.
@@ -129,6 +264,36 @@ mod tests {
         assert_eq!(
             cards.verify(base, |at, _| at != call_at),
             Some(cards.clock_call)
+        );
+    }
+
+    /// The clip update and end lie in the code with starts a jump fits in
+    /// and nothing moved, the handle lookup and the time source setter lie
+    /// in the code, the fields a clip, a slot and a player keep stand apart,
+    /// and the check names the first part that differs.
+    #[test]
+    fn the_movie_clips_lie_where_they_belong() {
+        let clips = MOVIE_CLIPS_1_0_2_1;
+        const { assert!(MAKE_HASH + 4 <= MAKE_KIND && MAKE_KIND + 2 <= MAKE_SOURCE) };
+        for function in [clips.update, clips.end, clips.make] {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        assert!(clips.slot_of < CODE_END && clips.set_time_source < CODE_END);
+        assert!(clips.enable_sync < CODE_END && clips.sync_to_time == clips.enable_sync + 0x10);
+        const { assert!(CLIP_HASH + 4 <= CLIP_PLAYER && CLIP_PLAYER + 8 == CLIP_HANDLE) };
+        const { assert!(SLOT_SOURCE + 16 <= SLOT_FLAGS && SLOT_FLAGS + 4 == SLOT_USERS) };
+        const { assert!(SLOT_HASH + 4 <= SLOT_SOURCE && SLOT_USERS < SLOT_TYPE) };
+        const { assert!(PLAYER_STATE < PLAYER_FRAME && PLAYER_FRAME + 4 == PLAYER_SYNC) };
+        const { assert!(PLAYER_SYNC < PLAYER_RATE && PLAYER_RATE + 4 == PLAYER_FRAMES) };
+        let base = 0x1_4000_0000;
+        assert_eq!(clips.verify(base, |_, _| true), None);
+        assert_eq!(clips.verify(base, |_, _| false), Some(clips.update.offset));
+        let setter = base + clips.set_time_source;
+        assert_eq!(
+            clips.verify(base, |at, _| at != setter),
+            Some(clips.set_time_source)
         );
     }
 }

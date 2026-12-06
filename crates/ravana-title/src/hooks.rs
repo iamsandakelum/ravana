@@ -45,8 +45,10 @@ pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientP
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
 pub use movies::{
-    MovieCards, NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_STATE as CARD_STATE,
-    PLAYING as CARD_PLAYING, SLOT_HASH, SLOT_PLAYER, SLOT_TYPE,
+    CLIP_HANDLE, CLIP_HASH, CLIP_PLAYER, MAKE_HASH, MAKE_KIND, MAKE_SOURCE, MovieCards, MovieClips,
+    NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_RATE, PLAYER_STATE as CARD_STATE, PLAYER_SYNC,
+    PLAYING as CARD_PLAYING, SLOT_FLAGS, SLOT_HASH, SLOT_PLAYER, SLOT_SOURCE, SLOT_TYPE,
+    SLOT_USERS,
 };
 pub use passes::{Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
@@ -225,6 +227,9 @@ pub struct Hooks {
     pub passes: Passes,
     /// The movie slots' update and the timelines' clock.
     pub movie_cards: MovieCards,
+    /// The timeline clips that show movies, and the movie system's calls by
+    /// handle.
+    pub movie_clips: MovieClips,
     /// The processor's views of textures the card writes.
     pub copy_back: CopyBack,
     /// The look input both player cameras fill their turn from, and the
@@ -343,6 +348,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     video_planes: video::VIDEO_PLANES_1_0_2_1,
     passes: passes::PASSES_1_0_2_1,
     movie_cards: movies::MOVIE_CARDS_1_0_2_1,
+    movie_clips: movies::MOVIE_CLIPS_1_0_2_1,
     copy_back: copy_back::COPY_BACK_1_0_2_1,
     look_input: camera::LOOK_INPUT_1_0_2_1,
     allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
