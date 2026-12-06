@@ -25,6 +25,7 @@ mod structures;
 mod tables;
 mod unbuilt;
 mod video;
+mod views;
 mod waits;
 
 pub use allotments::{AllotmentSites, Rewrite};
@@ -62,6 +63,7 @@ pub use video::{
     PLANE_BYTES, PLANES, PLAYER_OWN_TEXTURES, PLAYER_PLANES, PLAYER_SET, PLAYER_STATE, PLAYING,
     SET_BYTES, SETS, VideoPlanes,
 };
+pub use views::{MATRIX as VIEW_MATRIX, PLANES as VIEW_PLANES, ViewRecords};
 pub use waits::{
     DEVICE_LOST, FENCE_VALUE_METHOD, ID_VALUE_MASK, REACHED_BIT, RING_ONE_FREE, Waits,
 };
@@ -230,6 +232,9 @@ pub struct Hooks {
     pub look_input: LookInput,
     /// The game's code a streamed buffer's allotment needs changed.
     pub allotment_sites: AllotmentSites,
+    /// The view records the game's post-processing takes the camera of
+    /// the frame it upscales from.
+    pub view_records: ViewRecords,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -341,6 +346,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     copy_back: copy_back::COPY_BACK_1_0_2_1,
     look_input: camera::LOOK_INPUT_1_0_2_1,
     allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
+    view_records: views::VIEW_RECORDS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to

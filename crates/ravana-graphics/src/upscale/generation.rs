@@ -4,8 +4,10 @@
 //! through Streamline's proxies (`super::library`); each upscaling DLSS
 //! records notes its depth and motion vectors with the camera, the list
 //! that recorded it carries its number, and once that list is submitted
-//! the present after it sets the frame's latency markers and constants,
-//! tags those inputs and the part of the back buffer the picture fills,
+//! the present after it sets the frame's constants, with the game's camera
+//! (`super::camera`), its latency markers not set by the game's frame loop
+//! (`super::markers`), tags those inputs and the part of the back buffer
+//! the picture fills,
 //! and switches generation on, with as many frames generated for each drawn
 //! as asked and the card answers; a present with no upscaling since the
 //! last switches it off. What the area outside the picture holds is copied
@@ -22,6 +24,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
 use super::abi;
+use super::camera::Camera;
 use super::library::{self, Generation, Library};
 use super::plan::View;
 use crate::resource::copies::PcTexture;
@@ -55,6 +58,8 @@ struct Noted {
     motion: Arc<PcTexture>,
     /// The camera and how to read the inputs.
     view: View,
+    /// The game's camera, read as its dispatch was recorded.
+    camera: Option<Camera>,
 }
 
 /// Upscalings noted in lists not submitted yet.
@@ -68,8 +73,6 @@ static SUBMITTED: Mutex<Option<Noted>> = Mutex::new(None);
 struct Switched {
     /// Whether generation is on.
     on: bool,
-    /// The frame whose simulation's start was marked after a present.
-    simulating: Option<u32>,
     /// Frames generated for each drawn, as last asked.
     generated: u32,
     /// Presents to pass before generation is switched on again after the
@@ -80,7 +83,6 @@ struct Switched {
 /// The state between presents.
 static SWITCHED: Mutex<Switched> = Mutex::new(Switched {
     on: false,
-    simulating: None,
     generated: 0,
     held: 0,
 });
@@ -192,9 +194,15 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 }
 
 /// Notes the inputs of an upscaling DLSS records, `depth` and `motion`
-/// with `view`, for the present after its list's submission; its number,
-/// for the list to carry, while frame generation runs.
-pub(crate) fn note(depth: &Arc<PcTexture>, motion: &Arc<PcTexture>, view: View) -> Option<u64> {
+/// with `view` and the game's `camera` read as its dispatch was recorded,
+/// for the present after its list's submission; its number, for the list
+/// to carry, while frame generation runs.
+pub(crate) fn note(
+    depth: &Arc<PcTexture>,
+    motion: &Arc<PcTexture>,
+    view: View,
+    camera: Option<Camera>,
+) -> Option<u64> {
     if !running() {
         return None;
     }
@@ -206,6 +214,7 @@ pub(crate) fn note(depth: &Arc<PcTexture>, motion: &Arc<PcTexture>, view: View) 
         depth: Arc::clone(depth),
         motion: Arc::clone(motion),
         view,
+        camera,
     });
     Some(number)
 }
@@ -234,8 +243,6 @@ pub(crate) fn submitted(number: u64) {
 /// What a present's start began, for its end.
 #[derive(Debug)]
 pub(crate) struct Presenting {
-    /// The frame's token.
-    token: *mut abi::Token,
     /// The frame.
     frame: u32,
 }
@@ -247,18 +254,14 @@ fn token(library: &Library, frame: u32) -> Option<*mut abi::Token> {
     (code == 0 && !token.is_null()).then_some(token)
 }
 
-/// Sets latency marker `marker` for the frame of `token`.
-fn mark(generation: Generation, marker: u32, token: *mut abi::Token) {
-    unsafe { (generation.marker)(marker, token) };
-}
-
 /// Before the swap chain's Present of frame `frame`, its back buffer `back`
 /// wide and high, the picture filling `place` (top, left, width, height)
 /// of it, and Ravana's panels' layer `interface` with the state it rests in
-/// while they show: the frame's latency markers, and, when an upscaling was
-/// submitted since the last present, its constants and tags, generation
-/// switched on; with none, switched off. What the present's end needs,
-/// while frame generation runs.
+/// while they show: the frame's latency markers the game's frame loop did
+/// not set ([`super::markers`]), and, when an upscaling was submitted since
+/// the last present, its constants and tags, generation switched on; with
+/// none, switched off; then its present start. What the present's end
+/// needs, while frame generation runs.
 pub(crate) fn present_begins(
     frame: u64,
     back: [u32; 2],
@@ -273,17 +276,7 @@ pub(crate) fn present_begins(
     let frame = u32::try_from(frame & u64::from(u32::MAX)).unwrap_or(0);
     let token = token(library, frame)?;
     let mut switched = SWITCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    if switched.simulating != Some(frame) {
-        mark(generation, abi::SIMULATION_START, token);
-    }
-    switched.simulating = None;
-    for marker in [
-        abi::SIMULATION_END,
-        abi::RENDER_SUBMIT_START,
-        abi::RENDER_SUBMIT_END,
-    ] {
-        mark(generation, marker, token);
-    }
+    super::markers::present_begins(u64::from(frame));
     let viewport = abi::Viewport::numbered(VIEWPORT);
     let fresh = SUBMITTED
         .lock()
@@ -303,8 +296,8 @@ pub(crate) fn present_begins(
     let counted = if switched.on { ON } else { OFF };
     COUNTS[counted].fetch_add(1, Ordering::Relaxed);
     drop(switched);
-    mark(generation, abi::PRESENT_START, token);
-    Some(Presenting { token, frame })
+    super::markers::present_starts(u64::from(frame));
+    Some(Presenting { frame })
 }
 
 /// Whether generation, off, may be switched on: the card has room for its
@@ -325,8 +318,9 @@ fn room_for_generation(switched: &mut Switched) -> bool {
     false
 }
 
-/// Sets `noted`'s constants for the frame of `token` on `viewport` and
-/// tags its depth and motion vectors, in the states the lists submitted
+/// Sets `noted`'s constants for the frame of `token` on `viewport`, with
+/// the game's camera where it is taken, and tags its depth and motion
+/// vectors, in the states the lists submitted
 /// left them in, the back buffer's part the picture fills, `place`, and
 /// Ravana's panels' layer as the interface, when given and never refused,
 /// with the state it rests in; whether both took. A refused layer is said
@@ -340,7 +334,8 @@ fn tag(
 ) -> bool {
     let view = noted.view.planes_in_order();
     let (jitter_by, motion_by) = super::record::multipliers();
-    let constants = view.constants(jitter_by, motion_by);
+    let mut constants = view.constants(jitter_by, motion_by);
+    super::camera::fill(&mut constants, noted.camera.as_ref(), &view);
     let set = unsafe { (library.set_constants)(&raw const constants, token, viewport) };
     let mut depth = abi::Resource::texture(noted.depth.texture().as_raw(), noted.depth.state_now());
     let mut motion =
@@ -457,24 +452,19 @@ unsafe extern "C" fn present_failed(error: *const i32) {
     tracing::warn!(target: "d3d12", result = format_args!("{code:#x}"), "a present with DLSS Frame Generation failed");
 }
 
-/// After the swap chain's Present `presenting` began: the frame's last
-/// marker and the next frame's first, and what the generation tells of the
-/// frames it presented and its status, the frames it is asked to generate
-/// raised later where it makes more than it said at first.
+/// After the swap chain's Present `presenting` began: the frame's present
+/// end ([`super::markers`]), and what the generation tells of the frames it
+/// presented and its status, the frames it is asked to generate raised
+/// later where it makes more than it said at first.
 pub(crate) fn present_ends(presenting: Option<&Presenting>) {
-    let Some(&Presenting { token, frame }) = presenting else {
+    let Some(&Presenting { frame }) = presenting else {
         return;
     };
-    let (Some(library), Some(generation)) = (library::library(), library::generation()) else {
+    let Some(generation) = library::generation() else {
         return;
     };
-    mark(generation, abi::PRESENT_END, token);
-    let mut switched = SWITCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    let next = frame.wrapping_add(1);
-    if let Some(following) = self::token(library, next) {
-        mark(generation, abi::SIMULATION_START, following);
-        switched.simulating = Some(next);
-    }
+    super::markers::present_ends(u64::from(frame));
+    let switched = SWITCHED.lock().unwrap_or_else(PoisonError::into_inner);
     if !switched.on {
         return;
     }
@@ -515,7 +505,10 @@ pub(crate) fn resizing() {
 /// Tells, over `frames` frames, the presents with generation on and off
 /// and the frames it presented for each, keeping the frames shown for each
 /// the title presented for Ravana's panels when generation made frames of
-/// its own; nothing while it does not run.
+/// its own; the frames given the game's camera and those whose camera was
+/// not read or not taken; the frames whose latency markers the game's
+/// frame loop set and those a present set, and the markers Streamline did
+/// not take; nothing while it does not run.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of presents a few seconds long are exact in a float"
@@ -539,12 +532,20 @@ pub fn line(frames: u64) {
         (shown + off) as f64 / (on + off) as f64
     };
     PER_FRAME.store(per_frame.to_bits(), Ordering::Relaxed);
+    let [camera, unread, refused] = super::camera::counts_since();
+    let [by_game, by_present, not_taken] = super::markers::counts_since();
     tracing::info!(
         target: "d3d12",
         on = format_args!("{:.2}", per(on)),
         off = format_args!("{:.2}", per(off)),
         shown_for_each = format_args!("{each:.2}"),
         status = format_args!("{:#x}", STATUS.load(Ordering::Relaxed)),
+        game_camera = format_args!("{:.2}", per(camera)),
+        camera_unread = format_args!("{:.2}", per(unread)),
+        camera_refused = format_args!("{:.2}", per(refused)),
+        game_markers = format_args!("{:.2}", per(by_game)),
+        present_markers = format_args!("{:.2}", per(by_present)),
+        markers_refused = not_taken,
         "DLSS Frame Generation per frame"
     );
 }

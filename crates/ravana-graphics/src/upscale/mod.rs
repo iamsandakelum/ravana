@@ -14,8 +14,10 @@
 pub mod generation;
 
 pub mod abi;
+pub mod camera;
 pub mod fidelityfx;
 pub mod library;
+pub(crate) mod markers;
 pub mod plan;
 pub mod record;
 pub mod scale;

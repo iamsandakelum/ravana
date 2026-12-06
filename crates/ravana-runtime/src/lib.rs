@@ -48,6 +48,7 @@ mod title_pace;
 mod unbuilt;
 mod upscaler;
 mod video;
+mod views;
 mod waits;
 mod watchdog;
 
@@ -368,7 +369,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// Puts Ravana's hooks into the title's executable mapped at `base`, for
 /// the build it is: input, prompts, the pager, streamed levels, heaps,
 /// combined passes, rays, settings, render phases, structures, the
-/// pager's releases and the mouse's camera.
+/// pager's releases, the mouse's camera and the reader of the game's
+/// camera for frame generation.
 ///
 /// # Errors
 ///
@@ -397,6 +399,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     title_pace::install(base, BUILD.get());
     copy_back::install(base, BUILD.get());
     camera::install(base, BUILD.get());
+    views::install(base, BUILD.get());
     Ok(())
 }
 

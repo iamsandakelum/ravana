@@ -83,6 +83,9 @@ pub struct Request {
     pub pre_exposure: f32,
     /// The frame's time in milliseconds.
     pub frame_ms: f32,
+    /// The game's camera, read as the dispatch was recorded, for frame
+    /// generation.
+    pub camera: Option<super::camera::Camera>,
 }
 
 /// What became of a request.
@@ -504,7 +507,7 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
         JITTERED.fetch_add(1, Ordering::Relaxed);
     }
     if let (Some((depth, _)), Some((motion, _))) = (&textures[DEPTH], &textures[MOTION])
-        && let Some(number) = super::generation::note(depth, motion, view)
+        && let Some(number) = super::generation::note(depth, motion, view, request.camera)
     {
         list.mark_upscale(number);
     }
