@@ -1,13 +1,17 @@
 //! Spec 06 cases 28, 30, 31, 33 and 34 on WARP and the card: records
 //! clamped by kind with a count and a garbage tail, a saturated budget,
 //! the lane order a group charges in, a budget that starts empty at every
-//! recording, and a scratch kept, grown and moved back to common; an
-//! execution that reads the scratch alone, the count the clamp wrote there
-//! bounded by the most records; the trail a clamp tells what it let run
-//! in; on a card that runs wide dispatches, an indirect dispatch of
-//! 100,000 groups run whole, as asked and through the clamp; records a
-//! dispatch wrote run where they lie, as made, after one barrier; and
-//! which kinds the switch runs as made.
+//! recording, and a scratch kept, grown and moved back to common; mesh
+//! records clamped as X by one by one; an execution that reads the
+//! scratch alone, the count the clamp wrote there bounded by the most
+//! records; the trail a clamp tells what it let run in; on a card that
+//! runs wide dispatches, an indirect dispatch of 100,000 groups run whole,
+//! as asked and through the clamp; records a dispatch wrote run where they
+//! lie, as made, after one barrier; on the run's host, quiet passes of
+//! clamps reading what a dispatch wrote; and which kinds the switch runs
+//! as made.
+
+use std::sync::PoisonError;
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -19,7 +23,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
 
-use super::{Clamp, ListIndirect, Records, count_place, made_by, record, widest};
+use super::{Clamp, ListIndirect, QUIET_TESTED, Records, count_place, made_by, record, widest};
 use crate::draw::batch::PLACE_BYTES;
 use crate::draw::indirect::{DISPATCH, DRAW, INDEXED, MESH};
 use crate::draw::scratch::Scratch;
@@ -149,6 +153,36 @@ fn clamps_dispatches_by_their_count() {
         assert_eq!(words(&first, place + 1)[place], 3);
         assert_eq!(words(&second, place + 1)[place], 2);
         assert_eq!(words(&budget, 1)[0], (6 + 5 + 65_535 + 6 + 5) * 64);
+    }
+}
+
+/// A console mesh record names only its X: the clamp of one execution
+/// writes it as X by one by one whatever its Y and Z, and 0 groups for an
+/// X past 65,535, charging each group 128.
+#[test]
+fn clamps_mesh_records_as_x_by_one() {
+    let flat = [7_u32, 0, 0, 70_000, 2, 2, 4, 5, 6];
+    for (host, clamp) in hosts() {
+        let source = buffer(&host, Kind::Upload, 64 + 3 * 12, 64, &flat);
+        let stale = vec![u32::MAX; 9];
+        let scratch = buffer(&host, Kind::Shared, 3 * 12 + 16, 0, &stale);
+        let budget = buffer(&host, Kind::Shared, 256, 0, &[0; 5]);
+        let mut list = HostList::make(&host).unwrap();
+        let asked = Records {
+            kind: MESH,
+            stride: 12,
+            most: 3,
+            source: source.gpu,
+            offset: 64,
+            count: None,
+            ahead: false,
+            trail: None,
+            fold: false,
+        };
+        assert!(record(list.list(), &clamp, &asked, scratch.gpu, budget.gpu));
+        ran(&host, &mut list);
+        assert_eq!(words(&scratch, 9), [7, 1, 1, 0, 1, 1, 4, 1, 1]);
+        assert_eq!(words(&budget, 1)[0], (7 + 4) * 128);
     }
 }
 
@@ -611,13 +645,90 @@ fn runs_records_as_made() {
     }
 }
 
-/// `RAVANA_CLAMP_MADE` runs every kind as made with 1, only dispatches
-/// with `dispatches`, and none unset or with any other text.
+/// Quiet passes, on the run's host, whose device the run's pass is made
+/// on, where it takes enhanced barriers: a record a dispatch wrote is
+/// clamped by a pass with no wait of the list's before it, and read by its
+/// executions from places of the pass's own; a second execution of it
+/// joins the pass; after another dispatch, the title's wait for every
+/// write and a write of the title's, the next pass writes another region,
+/// waiting for nothing more, and its executions run the record the
+/// dispatch wrote again: four executions run eight groups.
+#[test]
+fn quiet_passes_run_what_the_dispatch_wrote() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    QUIET_TESTED.set(true);
+    let (writer_root, writer) = program(host, WRITER);
+    let (root, pipeline) = counter(host);
+    let signature = dispatches(host, 12);
+    let records = buffer(host, Kind::Unordered, 256, 0, &[]);
+    let tally = buffer(host, Kind::Shared, 256, 0, &[0]);
+    let mut list = HostList::make(host).unwrap();
+    let recording = list.list().clone();
+    let mut indirect = ListIndirect::default();
+    let write = || {
+        unsafe { recording.SetComputeRootSignature(&writer_root) };
+        unsafe { recording.SetPipelineState(&writer) };
+        unsafe { recording.SetComputeRootUnorderedAccessView(0, records.gpu) };
+        unsafe { recording.Dispatch(1, 1, 1) };
+    };
+    let execute = |(resource, place): (ID3D12Resource, u64)| {
+        unsafe { recording.SetComputeRootSignature(&root) };
+        unsafe { recording.SetPipelineState(&pipeline) };
+        unsafe { recording.SetComputeRootUnorderedAccessView(0, tally.gpu) };
+        let none = None::<&ID3D12Resource>;
+        unsafe { recording.ExecuteIndirect(&signature, 1, &resource, place, none, 0) };
+        place
+    };
+    write();
+    indirect.dispatched();
+    let mut places = Vec::new();
+    for _ in 0..2 {
+        let read = indirect.batched(
+            host,
+            &recording,
+            &mut list.scratch,
+            (records.gpu, 0, DISPATCH, 0),
+        );
+        places.push(read.map(execute));
+    }
+    write();
+    indirect.dispatched();
+    indirect.waited();
+    unsafe { recording.ResourceBarrier(&[super::all_written()]) };
+    indirect.all_waited();
+    for _ in 0..2 {
+        let read = indirect.batched(
+            host,
+            &recording,
+            &mut list.scratch,
+            (records.gpu, 0, DISPATCH, 1),
+        );
+        places.push(read.map(execute));
+    }
+    QUIET_TESTED.set(false);
+    indirect.close(&recording);
+    ran(host, &mut list);
+    let quiet = u64::from(PLACE_BYTES) * 256;
+    assert_eq!(places, [Some(0), Some(0), Some(quiet), Some(quiet)]);
+    assert_eq!(words(&tally, 1), [8]);
+}
+
+/// `RAVANA_CLAMP_MADE` runs every kind but mesh dispatches as made with 1,
+/// only dispatches with `dispatches`, and none unset or with any other
+/// text.
 #[test]
 fn reads_which_kinds_run_as_made() {
     let kinds = [DRAW, INDEXED, DISPATCH, MESH];
     let made = |switch: Option<&str>| kinds.map(|kind| made_by(switch, kind));
-    assert_eq!(made(Some("1")), [true; 4]);
+    assert_eq!(made(Some("1")), [true, true, true, false]);
     assert_eq!(made(Some("dispatches")), [false, false, true, false]);
     for switch in [None, Some("0"), Some(""), Some("2"), Some("Dispatches")] {
         assert_eq!(made(switch), [false; 4], "{switch:?}");
