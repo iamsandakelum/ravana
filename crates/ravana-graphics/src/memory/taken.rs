@@ -35,7 +35,8 @@ use super::uploaded::Creating;
 use crate::host::Host;
 
 /// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, only
-/// with 1.
+/// with 1, until the processor's reads of a take's title memory read its
+/// copy instead.
 static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnlyIfOne);
 
 #[cfg(test)]
