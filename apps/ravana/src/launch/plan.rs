@@ -336,6 +336,24 @@ fn dark_areas(screen: &Screen) -> String {
     }
 }
 
+/// What Enter does on the game settings page: starting the game, the game
+/// first handed its own settings as the file holds them, or keeping all
+/// its own values.
+pub(crate) fn game_page(screen: &Screen) -> Vec<Plan> {
+    let count = u64::try_from(screen.game_values.len()).unwrap_or(u64::MAX);
+    let handed = if count == 0 {
+        String::from("the game keeps all its own settings")
+    } else {
+        format!(
+            "the game is handed {} as set here",
+            ravana_core::panel::counted(count, "of its settings", "of its settings")
+        )
+    };
+    let mut plan = start(screen, false);
+    plan.steps.insert(0, Step::plain(handed));
+    vec![plan]
+}
+
 /// What Enter does on the saves page with `action` chosen, once `armed`
 /// for a backup waiting for a second Enter.
 pub(crate) fn saves_page(screen: &Screen, action: Action) -> Vec<Plan> {

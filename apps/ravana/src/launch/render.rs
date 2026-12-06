@@ -22,7 +22,7 @@ use ravana_core::sheet::{self, Fact, Row, Sheet};
 use ravana_sys::clock::Local;
 
 use super::logs::{Count, Log};
-use ravana_core::choices::{self, Choice, NOT_YET, Shown};
+use ravana_core::choices::{self, Choice, Handed, NOT_YET, Shown};
 
 use super::model::{self, Row as Item};
 use super::plan::{self, Plan, Step, Topic};
@@ -52,6 +52,14 @@ const SAVES_BAND: usize = 4;
 
 /// Saves the saves page lists, at most.
 const SAVES_SHOWN: usize = 4;
+
+/// The columns a game setting's value and its note take in the list, beside
+/// its name.
+const GAME_VALUE: usize = 20;
+
+/// The rows a long list keeps when folded before the section of the row
+/// chosen under it shortens: as many as the settings page lists.
+const LIST_LEAST: usize = 15;
 
 /// The lines of a frame besides its panes and keys: the top, the title, the
 /// rules above and under the panes, the credits with their rule, and the
@@ -167,7 +175,7 @@ pub(crate) fn render(
     let mut lines = match panel::frame_width(columns) {
         Some(width) => {
             let inner = width - 4;
-            let left = left_width(columns);
+            let left = page_left(screen, columns, inner);
             if inner >= left + DIVIDER + RIGHT_LEAST {
                 two_panes(screen, inner, left, room).framed(columns, palette)
             } else {
@@ -188,11 +196,34 @@ fn left_width(columns: usize) -> usize {
     LEFT + (columns.saturating_sub(WIDE) / 2).min(LEFT_MOST - LEFT)
 }
 
+/// The left pane's width for the page `screen` shows on a console
+/// `columns` wide, its frame `inner` columns wide inside: the game settings
+/// page's as wide as its longest name and a value need, while the right
+/// pane keeps its least; every other page's as [`left_width`] gives.
+fn page_left(screen: &Screen, columns: usize, inner: usize) -> usize {
+    match screen.page {
+        Page::Game => {
+            let longest = screen
+                .offered
+                .iter()
+                .map(|setting| setting.label.chars().count())
+                .max()
+                .unwrap_or(0);
+            (2 + longest + GAME_VALUE)
+                .min(inner.saturating_sub(DIVIDER + RIGHT_LEAST))
+                .max(LEFT)
+        }
+        Page::Settings | Page::Saves | Page::Log => left_width(columns),
+    }
+}
+
 /// The screen as two panes in a frame `inner` columns wide inside, the left
 /// pane `left` of them, at most `room` lines tall: the layout that takes the
 /// most lines, the facts and what the row does added to the panes as they
 /// fit, ties going to more facts, the newest saves past them; or the panes
-/// shortened on a console too low for the least.
+/// shortened on a console too low for the least. A list longer than what
+/// the right pane fills scrolls in the right pane's height, the panes
+/// fitted to the room the rest leaves.
 fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
     let right = inner - left - DIVIDER;
     let view = View::of(screen, left, right);
@@ -204,12 +235,16 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
     let keys = view.keys.height(inner);
     let band = band_rows(&view, inner);
     let in_pane = about_rows(&view.about, right);
-    let natural = |about: usize| {
-        view.list.len().max(if view.pane.whole {
-            right_full(&view.pane, about, right)
+    let panes_for = |about: usize, others: usize| {
+        let full = right_full(&view.pane, about, right);
+        let least = right_least(&view.pane, about, right, view.topic);
+        if view.pane.whole {
+            Some(view.list.len().max(full))
+        } else if view.list.len() > full {
+            Some(full.min(room.saturating_sub(others))).filter(|&panes| panes >= least.max(1))
         } else {
-            right_least(&view.pane, about, right, view.topic)
-        })
+            Some(view.list.len().max(least))
+        }
     };
     let mut best: Option<Layout> = None;
     for facts in 0..=pairs.len() {
@@ -218,15 +253,19 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
                 continue;
             }
             for with_band in [false, true] {
-                let panes = natural(if with_band { 0 } else { in_pane.len() });
-                let height = FRAME_LINES
-                    + panes
+                let others = FRAME_LINES
                     + keys
                     + pairs[..facts].iter().sum::<usize>()
                     + usize::from(facts > 0 && !joined)
                     + if with_band { band.len() + 1 } else { 0 };
+                let Some(panes) = panes_for(if with_band { 0 } else { in_pane.len() }, others)
+                else {
+                    continue;
+                };
+                let height = others + panes;
                 let better = best.is_none_or(|best| {
-                    (height, facts, with_band) > (best.height, best.facts, best.band)
+                    (height, facts, with_band, !joined)
+                        > (best.height, best.facts, best.band, !best.joined)
                 });
                 if height <= room && better {
                     best = Some(Layout {
@@ -338,6 +377,7 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
         }
     };
     let facts_lines = |shown: usize| heights[..shown].iter().sum::<usize>();
+    let floor = list.min(LIST_LEAST);
     let (shown, list, right, credits) = if total(0, list, least, framed) <= room {
         let shown = (0..=facts.len())
             .rev()
@@ -345,13 +385,18 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
             .unwrap_or(0);
         let spare = room - total(facts_lines(shown), list, least, framed);
         (shown, list, (least + spare).min(full), framed)
+    } else if let Some(rows) = (floor..list)
+        .rev()
+        .find(|&rows| total(0, rows, least, framed) <= room)
+    {
+        (0, rows, least, framed)
     } else if let Some(right) = (1..least)
         .rev()
-        .find(|&right| total(0, list, right, framed) <= room)
+        .find(|&right| total(0, floor, right, framed) <= room)
     {
-        (0, list, right, framed)
-    } else if total(0, list, 0, framed) <= room {
-        (0, list, 0, framed)
+        (0, floor, right, framed)
+    } else if total(0, floor, 0, framed) <= room {
+        (0, floor, 0, framed)
     } else {
         let credits = framed && total(0, 1, 0, true) <= room;
         let least = total(0, 1, 0, credits);
@@ -765,6 +810,7 @@ impl View {
             Page::Settings => settings_view(screen, left, right),
             Page::Saves => saves_view(screen, left, right),
             Page::Log => log_view(screen, left, right),
+            Page::Game => game_view(screen, left, right),
         }
     }
 }
@@ -1080,6 +1126,7 @@ fn keys(screen: &Screen) -> Row {
                     false,
                 ),
                 key("Esc", "quit", false),
+                key("G", "game", false),
                 key("S", "saves", false),
                 key("L", "log", false),
                 key("R", "reset", true),
@@ -1098,7 +1145,174 @@ fn keys(screen: &Screen) -> Row {
             [key("Enter", "open", false), key("Esc", "back", true)].concat(),
             "arrows choose",
         ),
+        Page::Game => Row::line(
+            [
+                key("Enter", "play", false),
+                key("Esc", "back", false),
+                key("R", "reset all", true),
+            ]
+            .concat(),
+            "arrows choose and change",
+        ),
     }
+}
+
+/// The game settings page: how many of the game's own settings there are
+/// and how many the file sets, how many Series X values are known; the
+/// settings under their groups on the left, each with its value, the
+/// console's noted; and the one chosen on the right with what it changes,
+/// when that takes effect, every value and what Enter does.
+fn game_view(screen: &Screen, left: usize, right: usize) -> View {
+    let settings = &screen.offered;
+    let column = settings
+        .iter()
+        .map(|setting| setting.label.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(left.saturating_sub(2 + GAME_VALUE));
+    let mut list = Vec::new();
+    let mut chosen = 0;
+    let mut group = "";
+    for (index, setting) in settings.iter().enumerate() {
+        if setting.group != group {
+            group = setting.group;
+            list.push(Entry::Row(Row::text(vec![piece(Tone::Bold, group)])));
+        }
+        if index == screen.game_row {
+            chosen = list.len();
+        }
+        let set = screen.game_values.get(setting.key).map(String::as_str);
+        list.push(Entry::Row(game_row(
+            setting,
+            set,
+            index == screen.game_row,
+            column,
+            left,
+        )));
+    }
+    let setting = settings.get(screen.game_row);
+    View {
+        words: "game settings",
+        context: context(screen),
+        facts: game_facts(screen),
+        saves: Vec::new(),
+        list,
+        chosen,
+        pane: game_pane(screen, setting, right),
+        about: about_of(screen, setting.map_or_else(String::new, game_about)),
+        abouts: settings.iter().map(game_about).collect(),
+        keys: keys(screen),
+        topic: None,
+    }
+}
+
+/// What `setting` changes, and when a change made while the game runs
+/// takes effect.
+fn game_about(setting: &Handed) -> String {
+    let takes = if setting.at_once {
+        "A change takes effect at once."
+    } else {
+        "A change takes effect when the game next resets its picture, a short pause."
+    };
+    format!("{}. {takes}", setting.about.trim_end_matches('.'))
+}
+
+/// The row of the game's own `setting` in the list, `width` columns wide,
+/// its value `set` in the file or none for the game's own: a mark when
+/// `chosen`, its name in `column` columns, cut there when longer, its value
+/// between the arrows' marks when chosen, and the console's noted.
+fn game_row(setting: &Handed, set: Option<&str>, chosen: bool, column: usize, width: usize) -> Row {
+    let shown = setting.shown(set);
+    let name = format!("{:<column$}", panel::clip(setting.label, column));
+    let (name_tone, value_tone, value) = if chosen {
+        (Tone::Bold, Tone::Accent, format!("< {} >", shown.value))
+    } else {
+        (Tone::Plain, Tone::Plain, format!("  {}", shown.value))
+    };
+    let mut pieces = vec![
+        mark(chosen),
+        piece(name_tone, name),
+        piece(value_tone, value),
+    ];
+    let used = panel::pieces_width(&pieces);
+    pieces.extend(note(&shown, width.saturating_sub(used), Tone::Quiet));
+    Row::text(pieces)
+}
+
+/// The game settings page's right pane for `setting`, `width` columns
+/// wide: its name and the value the game gives it as a Series X, every
+/// value it offers with the one set marked and the console's noted, and
+/// what Enter does.
+fn game_pane(screen: &Screen, setting: Option<&Handed>, width: usize) -> Pane {
+    let Some(setting) = setting else {
+        return Pane {
+            heading: Row::line(vec![piece(Tone::Bold, "game settings")], ""),
+            choices: Vec::new(),
+            current: None,
+            inline: None,
+            plans: plan::game_page(screen),
+            whole: false,
+        };
+    };
+    let set = screen.game_values.get(setting.key).map(String::as_str);
+    let console = setting.console.map_or_else(
+        || String::from("Series X: not known yet"),
+        |value| format!("Series X: {value}"),
+    );
+    let heading = Row::line(vec![piece(Tone::Bold, setting.label)], &console);
+    let listed = setting.choices(set);
+    let column = listed
+        .iter()
+        .map(|choice| choice.shown.value.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    Pane {
+        heading,
+        choices: listed
+            .iter()
+            .map(|choice| choice_row(choice, column, width))
+            .collect(),
+        current: listed.iter().position(|choice| choice.current),
+        inline: Some(inline_choices(&listed)),
+        plans: plan::game_page(screen),
+        whole: false,
+    }
+}
+
+/// The game settings page's facts: how many of the game's own settings
+/// Ravana offers and how many the file sets; how many Series X values are
+/// known.
+fn game_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
+    let count = |items: usize| u64::try_from(items).unwrap_or(u64::MAX);
+    let offered = count(screen.offered.len());
+    let known = count(
+        screen
+            .offered
+            .iter()
+            .filter(|setting| setting.console.is_some())
+            .count(),
+    );
+    let set = count(screen.game_values.len());
+    vec![(
+        Fact::new(
+            "settings",
+            panel::glued_parts(&[
+                piece(Tone::Plain, format!("{offered} of the game's own")),
+                piece(Tone::Plain, format!("{set} set here")),
+            ]),
+        ),
+        Fact::new(
+            "Series X",
+            panel::glued_parts(&[
+                piece(Tone::Plain, format!("{known} values known")),
+                piece(
+                    Tone::Plain,
+                    format!("{} not yet", offered.saturating_sub(known)),
+                ),
+            ]),
+        ),
+    )]
 }
 
 /// The saves page: where the saves, the game's storage and the backups
@@ -1626,7 +1840,7 @@ mod tests {
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
 │ is the one the console uses.                                                                                      │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Enter play · Esc quit · S saves · L log · R reset                                        arrows choose and change │
+│ Enter play · Esc quit · G game · S saves · L log · R reset                               arrows choose and change │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
 ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
@@ -1655,7 +1869,7 @@ mod tests {
 │   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
 │   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
-│ Enter play · Esc quit · S saves · L log · R reset                  arrows choose and change │
+│ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯";
@@ -1716,6 +1930,70 @@ mod tests {
         screen
     }
 
+    /// `screen` on the game settings page with sun shadows set to ultra and
+    /// gamma to 17 in the file.
+    fn game_page(mut screen: Screen) -> Screen {
+        screen.page = Page::Game;
+        screen
+            .game_values
+            .insert(String::from("sun_shadows"), String::from("ultra"));
+        screen
+            .game_values
+            .insert(String::from("gamma"), String::from("17"));
+        screen
+    }
+
+    /// The game settings page, 118 columns by 32 rows and 96 by 26: how
+    /// many of the game's own settings there are, how many the file sets
+    /// and how many Series X values are known in the facts band; the
+    /// settings under their groups on the left, the list scrolling past
+    /// what fits, each with the value the file sets or the game's own, the
+    /// console's noted; on the right the setting chosen with its Series X
+    /// value, every value it offers and what Enter does; what it changes
+    /// and when in the band under the panes.
+    #[test]
+    fn draws_the_game_page() {
+        let screen = game_page(designed());
+        assert_eq!(render(&screen, 118, 32, &PLAIN).join("\n"), GAME_WIDE);
+        assert_eq!(render(&screen, 96, 26, &PLAIN).join("\n"), GAME_NARROW);
+    }
+
+    /// The game settings page lists every one of the game's own settings
+    /// under the table's groups, in their order, and every word of what
+    /// each changes, of when that takes effect and of its name is drawn at
+    /// every width with it chosen, framed, folded or compact.
+    #[test]
+    fn game_page_never_cuts() {
+        let mut screen = game_page(designed());
+        let groups: Vec<&str> = ravana_title::hooks::Group::ALL
+            .into_iter()
+            .map(ravana_title::hooks::Group::name)
+            .collect();
+        let mut seen: Vec<&str> = Vec::new();
+        for setting in &screen.offered {
+            if seen.last() != Some(&setting.group) {
+                seen.push(setting.group);
+            }
+        }
+        assert_eq!(seen, groups);
+        assert_eq!(screen.offered.len(), ravana_title::hooks::offered().len());
+        for row in (0..screen.offered.len()).step_by(9) {
+            screen.game_row = row;
+            let setting = screen.offered[row].clone();
+            let about = super::game_about(&setting);
+            for columns in (40..=NARROWEST).chain(widths().step_by(4).map(|width| width + 1)) {
+                let drawn: String = render(&screen, columns, 60, &PLAIN)
+                    .iter()
+                    .map(|line| visible(line))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for word in about.split(' ').chain([setting.label]) {
+                    assert!(drawn.contains(word), "{columns} {}: {word}", setting.key);
+                }
+            }
+        }
+    }
+
     /// The saves page, the log page, and the settings page with a download
     /// chosen whose files are not here, drawn 118 columns by 32 rows: the
     /// saves page's folders a line each, its actions on the left and the
@@ -1763,6 +2041,11 @@ mod tests {
             fetching(designed()),
             on_page(designed(), Page::Saves),
             on_page(designed(), Page::Log),
+            game_page(designed()),
+            Screen {
+                game_row: 40,
+                ..game_page(screen())
+            },
             told,
         ];
         for screen in &screens {
@@ -1918,7 +2201,7 @@ mod tests {
     /// each log chosen; and the sources draw only glyphs of the rounded set.
     #[test]
     fn lines_align() {
-        for page in [Page::Settings, Page::Saves, Page::Log] {
+        for page in [Page::Settings, Page::Game, Page::Saves, Page::Log] {
             let mut screen = on_page(designed(), page);
             aligned(&screen);
             screen.build = Build::Reading;
@@ -2042,8 +2325,72 @@ mod tests {
 │ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
 │ signature. Nothing uses it yet.                                                                                   │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ Enter fetch · Esc quit · S saves · L log · R reset                                                  arrows choose │
+│ Enter fetch · Esc quit · G game · S saves · L log · R reset                                         arrows choose │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
 ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
+
+    /// The game settings page of the screen the design draws, sun shadows
+    /// and gamma set, 118 columns by 32 rows, as drawn without colour.
+    const GAME_WIDE: &str = "\
+╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · game settings                                                              1.0.2.1 · Xbox Series X │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ settings  76 of the game's own · 2 set here                    Series X  42 values known · 34 not yet             │
+├──────────────────────────────────────────────────────────────┬────────────────────────────────────────────────────┤
+│ Shadows                                                      │ Sun shadows                Series X: not known yet │
+│ » Sun shadows                           < ultra >            │   the game's own  not known yet                    │
+│   Shadows of local lights                 the game's own     │   low                                              │
+│   Screen-space sun shadows                0 · console        │   medium                                           │
+│   Shadows of see-through surfaces         the game's own     │   high                                             │
+│   Tinted shadows                          on · console       │ ● ultra                                            │
+│   Grass shadows                           the game's own     │ Enter starts the game                              │
+│   Long shadows                            off · console      │ · the game is handed 2 of its settings as set here │
+│   Particle shadows                        on · console       │ · the 4 saves are backed up first                  │
+│   Soft shadows                            the game's own     │ · the pipelines are built before play              │
+│   Height-map shadows                      0 · console        │ · DLSS rebuilds 1484x835 to 2560x1440              │
+│ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
+│   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │
+│   Lighting                                the game's own     │ · 13.5 GiB of memory, as on a Series X             │
+│   Fog and light shafts                    the game's own     │ · this window becomes the game's panel             │
+│   Light through thin surfaces             the game's own     │ · no frames generated between the game's           │
+│   Lighting of fog                         the game's own     │ · Ravana plans for the card's 8 GB                 │
+│   and 69 more                                                │ · shaded places get 0.8 of the bounced light       │
+├──────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────┤
+│ Detail and reach of the shadows the sun casts. A change takes effect when the game next resets its picture, a     │
+│ short pause.                                                                                                      │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Enter play · Esc back · R reset all                                                      arrows choose and change │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
+
+    /// The game settings page as [`GAME_WIDE`] has it, 96 columns by 26
+    /// rows.
+    const GAME_NARROW: &str = "\
+╭─────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · game settings                                        1.0.2.1 · Xbox Series X │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ settings  76 of the game's own · 2 set here            Series X  42 values known ·          │
+│                                                                  34 not yet                 │
+├──────────────────────────────────────────────────────┬──────────────────────────────────────┤
+│ Shadows                                              │ Sun shadows  Series X: not known yet │
+│ » Sun shadows                   < ultra >            │   the game's own  not known yet      │
+│   Shadows of local lights         the game's own     │   low                                │
+│   Screen-space sun shadows        0 · console        │   medium                             │
+│   Shadows of see-through surfac…  the game's own     │   high                               │
+│   Tinted shadows                  on · console       │ ● ultra                              │
+│   Grass shadows                   the game's own     │ Enter starts the game                │
+│   Long shadows                    off · console      │ · the game is handed 2 of its        │
+│   Particle shadows                on · console       │   settings as set here               │
+│   Soft shadows                    the game's own     │ · the 4 saves are backed up first    │
+│   and 76 more                                        │ · Ravana plans for the card's 8 GB   │
+├──────────────────────────────────────────────────────┴──────────────────────────────────────┤
+│ Detail and reach of the shadows the sun casts. A change takes effect when the game next     │
+│ resets its picture, a short pause.                                                          │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Enter play · Esc back · R reset all                                arrows choose and change │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯";
 }

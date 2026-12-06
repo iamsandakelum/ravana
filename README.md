@@ -328,8 +328,14 @@ the last start went. The settings are on the left, each with what it comes to
 on your PC; on the right is the setting you are on, every choice with what it
 comes to, and what Enter will do, step by step. The arrows choose and change;
 Enter starts the game with the settings shown, your last start's or the ones
-chosen for your PC the first time; Esc closes, S opens the saves page and L the
-log page. Each change is saved to `ravana.toml` as you make it. Under the
+chosen for your PC the first time; Esc closes, G opens the game's own settings,
+S the saves page and L the log page. Each change is saved to `ravana.toml` as
+you make it. The game settings page lists every one of the game's own settings
+Ravana can set, under the groups of [the tables below](#settings), each with
+its value and `console` beside the one the game uses on a Series X where that
+is known; on the right are what the setting changes, when a change takes
+effect, and every value it takes. A change there goes to `[game]`, and R gives
+the game back all its own values. Under the
 settings, the rows get DLSS, get FSR and get D3D12 say whether each
 [optional extra](#optional-extras) is here, and which release; Enter on one
 that is not fetches it, on the same panel and with the same checks as
@@ -358,7 +364,7 @@ nothing was:
 │   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
 │   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
-│ Enter play · Esc quit · S saves · L log · R reset                  arrows choose and change │
+│ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯
