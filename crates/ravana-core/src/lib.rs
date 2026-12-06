@@ -9,6 +9,7 @@ pub mod graphics;
 pub mod guard;
 pub mod logging;
 pub mod output;
+pub mod overlay;
 pub mod panel;
 pub mod progress;
 pub mod refresh;

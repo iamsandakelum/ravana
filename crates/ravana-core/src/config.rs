@@ -105,6 +105,10 @@ pub(crate) struct FileConfig {
     /// file; accepted here and left to it.
     #[serde(default, rename = "controls")]
     _controls: Option<toml::Table>,
+    /// The `[overlay]` table, which the game's process reads for its
+    /// panels.
+    #[serde(default)]
+    pub(crate) overlay: crate::overlay::FileOverlay,
 }
 
 /// The `[game]` table of `ravana.toml`.
@@ -481,6 +485,7 @@ mod tests {
             graphics: Graphics::default(),
             play: FilePlay { warm: Some(false) },
             _controls: None,
+            overlay: crate::overlay::FileOverlay::default(),
         };
         let environment = |key: &str| match key {
             "RAVANA_GAME_DIR" => Some(OsString::from("env-game")),
