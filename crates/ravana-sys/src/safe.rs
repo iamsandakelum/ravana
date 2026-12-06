@@ -7,7 +7,8 @@
 //! of ending the process, and a guard page it set off is guarded again.
 //! The process's fault handler does the sending ([`resume_failed`]);
 //! [`install`] puts a plain one in place for programs and tests that have
-//! no other.
+//! no other, and none once the process's own says it is in place
+//! ([`handled_by`]), so the plain one never runs before it.
 //!
 //! The merge kernel has an AVX2 form and a scalar one; the scalar one runs
 //! where the processor lacks AVX2.
@@ -15,7 +16,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::fault::{Access, Fault, Position, Verdict};
 
@@ -189,6 +190,10 @@ static WIDE: OnceLock<bool> = OnceLock::new();
 /// Whether the plain handler is in place, once [`install`] asked.
 static PLAIN: OnceLock<bool> = OnceLock::new();
 
+/// Whether the process's own handler, which sends faults in the routines
+/// to their failure exits, is in place ([`handled_by`]).
+static HANDLED: Mutex<bool> = Mutex::new(false);
+
 /// Bytes of one kernel block.
 const BLOCK: usize = 32;
 
@@ -278,15 +283,46 @@ fn plain(fault: &mut Fault<'_>) -> Verdict {
 }
 
 /// Puts the plain handler first in the process's chain, once; true when it
-/// is in place. A process whose own handler calls [`resume_failed`] does
-/// not need it.
+/// is in place or the process's own handler does its work. A process
+/// whose own handler calls [`resume_failed`] does not need it: once that
+/// handler is in place ([`handled_by`]) none is added, as one added after
+/// it would run before it and fail the faults it would let through.
 pub fn install() -> bool {
     *PLAIN.get_or_init(|| {
-        crate::fault::add(plain, Position::First).is_some_and(|registration| {
-            registration.keep();
-            true
+        place_plain(&HANDLED, || {
+            crate::fault::add(plain, Position::First).is_some_and(|registration| {
+                registration.keep();
+                true
+            })
         })
     })
+}
+
+/// Runs `put`, which puts the process's own handler first in its chain,
+/// one that sends faults in the routines to their failure exits
+/// ([`resume_failed`]) and lets through those it settles itself; once it
+/// is in place [`install`] adds no plain handler, whichever is asked for
+/// first. Whether `put` placed it.
+pub fn handled_by(put: impl FnOnce() -> bool) -> bool {
+    mark_handled(&HANDLED, put)
+}
+
+/// [`handled_by`] with `handled` noting whether the process's own handler
+/// is in place: `put` runs under its lock, so a plain handler is never
+/// added between the two.
+fn mark_handled(handled: &Mutex<bool>, put: impl FnOnce() -> bool) -> bool {
+    let mut handled = handled.lock().unwrap_or_else(PoisonError::into_inner);
+    let placed = put();
+    *handled |= placed;
+    placed
+}
+
+/// [`install`]'s choice with `handled` noting whether the process's own
+/// handler is in place: `add`, which puts the plain handler first, runs
+/// only where it is not. Whether the routines' faults go to their exits.
+fn place_plain(handled: &Mutex<bool>, add: impl FnOnce() -> bool) -> bool {
+    let handled = handled.lock().unwrap_or_else(PoisonError::into_inner);
+    *handled || add()
 }
 
 /// Copies `len` bytes from `src` to `dst`: false when a page of the source
