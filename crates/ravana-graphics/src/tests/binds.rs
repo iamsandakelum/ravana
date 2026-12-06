@@ -13,8 +13,8 @@
 //! as before, then with one more way of binding on at each step: records
 //! decoded with no lock, tables made afresh found again by their records,
 //! copies of title memory kept by their lists, views kept per record,
-//! views made readable once a list, and the slots tables read marked
-//! taken with no lock. With `RAVANA_THIN_COSTS=1` each case's line is
+//! views made readable once a list, the slots tables read marked taken
+//! with no lock, and tables made afresh kept across lists. With `RAVANA_THIN_COSTS=1` each case's line is
 //! followed by the binder's parts and the parts of tables made afresh a
 //! call.
 
@@ -534,6 +534,8 @@ struct Ways {
     ready_once: bool,
     /// Slots tables read marked taken with no lock, `RAVANA_TABLED_MARKS`.
     marks: bool,
+    /// Tables made afresh kept across lists, `RAVANA_KEPT_TABLES`.
+    kept_tables: bool,
 }
 
 impl Ways {
@@ -545,6 +547,7 @@ impl Ways {
         unlocked: true,
         ready_once: true,
         marks: false,
+        kept_tables: false,
     };
 
     /// No way on.
@@ -555,6 +558,7 @@ impl Ways {
         unlocked: false,
         ready_once: false,
         marks: false,
+        kept_tables: false,
     };
 
     /// Turns the ways on for this thread, or off.
@@ -565,6 +569,7 @@ impl Ways {
         crate::descriptor::table::LOCKED_TESTED.set(!self.unlocked);
         crate::draw::tables::READY_TESTED.set(self.ready_once);
         crate::draw::backlog::MARKS_TESTED.set(self.marks);
+        crate::draw::kept_tables::TESTED.set(self.kept_tables);
     }
 
     /// What the ways are called on the bench's lines.
@@ -576,21 +581,23 @@ impl Ways {
             self.kept_views,
             self.ready_once,
             self.marks,
+            self.kept_tables,
         ) {
-            (false, false, false, false, false, false) => "as before",
-            (true, false, false, false, false, false) => "records read unlocked",
-            (true, true, false, false, false, false) => "and tables by records",
-            (true, true, true, false, false, false) => "and copies kept",
-            (true, true, true, true, false, false) => "and views kept",
-            (true, true, true, true, true, false) => "every way on",
-            (true, true, true, true, true, true) => "and slots marked",
+            (false, false, false, false, false, false, false) => "as before",
+            (true, false, false, false, false, false, false) => "records read unlocked",
+            (true, true, false, false, false, false, false) => "and tables by records",
+            (true, true, true, false, false, false, false) => "and copies kept",
+            (true, true, true, true, false, false, false) => "and views kept",
+            (true, true, true, true, true, false, false) => "every way on",
+            (true, true, true, true, true, true, false) => "and slots marked",
+            (true, true, true, true, true, true, true) => "and tables kept",
             _ => "some ways on",
         }
     }
 }
 
 /// The ways the bench binds with, one more on at each step.
-const WAYS: [Ways; 7] = [
+const WAYS: [Ways; 8] = [
     Ways::NONE,
     Ways {
         unlocked: true,
@@ -614,6 +621,11 @@ const WAYS: [Ways; 7] = [
     Ways::ALL,
     Ways {
         marks: true,
+        ..Ways::ALL
+    },
+    Ways {
+        marks: true,
+        kept_tables: true,
         ..Ways::ALL
     },
 ];

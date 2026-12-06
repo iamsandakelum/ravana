@@ -458,6 +458,15 @@ impl PcHeap {
             .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// What slot `slot` keeps alive, when it keeps anything.
+    pub fn held(&self, slot: u32) -> Option<Held> {
+        let map = self.held.get(shard(slot))?;
+        map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&slot)
+            .cloned()
+    }
+
     /// The texture's copy slot `slot` keeps alive, when it keeps one.
     pub fn held_texture(&self, slot: u32) -> Option<Arc<copies::PcTexture>> {
         let map = self.held.get(shard(slot))?;
@@ -1026,6 +1035,30 @@ pub fn make_slot_at(
 ) -> bool {
     let _gate = pc.gate(pc_slot);
     make_slot_in(host, pc, heap, (title_slot, pc_slot), for_draw, None) == Slot::Made
+}
+
+/// [`make_slot_at`] for a table made afresh kept across lists: the view
+/// also copied to `kept`, a slot of the heap of kept tables, and, when it
+/// was made whole, with no stand-in and no levels in waiting, its stride
+/// word and what it holds given back for the kept table's entry; none for
+/// a view the kept table cannot stand for.
+pub fn make_slot_kept(
+    host: &Host,
+    pc: &PcHeap,
+    heap: &DescriptorHeap,
+    (title_slot, pc_slot): (u32, u32),
+    kept: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(u32, Option<Held>)> {
+    let _gate = pc.gate(pc_slot);
+    levels::take_interim();
+    standin::take_noted();
+    let made = make_slot_in(host, pc, heap, (title_slot, pc_slot), true, None) == Slot::Made;
+    let interim = levels::take_interim();
+    let standing = standin::take_noted();
+    let device = host.device();
+    let staging = staging_slot(device, pc.kind)?;
+    unsafe { device.CopyDescriptorsSimple(1, kept, staging, pc.kind) };
+    (made && !interim && standing.is_none()).then(|| (pc.stride(pc_slot), pc.held(pc_slot)))
 }
 
 /// Moved whenever an event makes slots again or null, as what a record's
