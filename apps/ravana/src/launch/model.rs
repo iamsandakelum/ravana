@@ -27,9 +27,10 @@ pub(crate) enum Row {
 
 impl Row {
     /// Every row, top to bottom: the settings, then the downloads.
-    pub(crate) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 16] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
+        Self::Setting(Setting::DlssModel),
         Self::Setting(Setting::FrameGeneration),
         Self::Setting(Setting::RayTracing),
         Self::Setting(Setting::FrameRate),
@@ -100,7 +101,7 @@ impl Here<'_> {
             display: self.pc.display,
             refresh: self.pc.refresh,
             card_memory: self.pc.card_memory,
-            rtx: self.pc.rtx(),
+            series: self.pc.series(),
             known: self.known,
             structures: false,
             dlss: self.kept.contains(&Extra::Dlss),
@@ -331,6 +332,6 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 11);
+        assert_eq!(reset(&mut config).len(), 12);
     }
 }

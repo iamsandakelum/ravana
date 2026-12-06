@@ -20,6 +20,7 @@ use std::path::PathBuf;
 
 use ravana_core::choices::{self, Context, Handed, Setting, State};
 use ravana_core::config::{Config, ConfigOverrides};
+use ravana_core::graphics::RtxSeries;
 use ravana_core::settings;
 use ravana_graphics::output::overlay::menu::{Applies, Book, Outcome, Page, Row};
 use ravana_title::hooks::{Group, Takes, offered};
@@ -50,6 +51,7 @@ const PAGES: [(&str, &[Setting]); 4] = [
         &[
             Setting::Preset,
             Setting::Upscaling,
+            Setting::DlssModel,
             Setting::FrameGeneration,
             Setting::Textures,
             Setting::CardMemory,
@@ -124,8 +126,8 @@ fn took_line(label: &str, value: &str, took: Option<Takes>) -> String {
 }
 
 /// What the settings' values are read against in the game's process: the
-/// main display and its refresh, the card's memory, whether it is an NVIDIA
-/// RTX card by its name, whether Ravana knows the build, `known`, whether
+/// main display and its refresh, the card's memory, its RTX series by its
+/// name, whether Ravana knows the build, `known`, whether
 /// the game's ray-tracing structures are built and whether DLSS started.
 fn context(known: bool) -> Context {
     let card = ravana_d3d::probe::preferred_card().ok();
@@ -137,9 +139,9 @@ fn context(known: bool) -> Context {
     Context {
         display: output.map(|output| (output.width, output.height)),
         refresh,
-        rtx: card
+        series: card
             .as_ref()
-            .is_some_and(|card| card.name.to_ascii_uppercase().contains("RTX")),
+            .map_or(RtxSeries::None, |card| RtxSeries::of_name(&card.name)),
         card_memory: card.map_or(0, |card| card.memory),
         known,
         structures: ravana_graphics::structures::on(),
@@ -370,6 +372,7 @@ impl Book for Settings {
 #[cfg(test)]
 mod tests {
     use ravana_core::choices::Setting;
+    use ravana_core::graphics::RtxSeries;
 
     use ravana_graphics::output::overlay::menu::Applies;
     use ravana_title::hooks::Takes;
@@ -477,7 +480,7 @@ mod tests {
                 display: None,
                 refresh: None,
                 card_memory: 0,
-                rtx: false,
+                series: RtxSeries::None,
                 known: true,
                 structures: false,
                 dlss: false,

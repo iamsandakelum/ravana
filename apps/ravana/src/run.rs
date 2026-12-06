@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ravana_core::display::DisplayMode;
+use ravana_core::graphics::RtxSeries;
 use ravana_core::panel::{self, Mark, Piece, Surface, Tone};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_core::{Config, Console, Output, logging, relay};
@@ -181,8 +182,8 @@ pub(crate) fn game_command(
         Some(source) => command.env("RAVANA_CONFIG", source),
         None => command.env_remove("RAVANA_CONFIG"),
     };
-    let (rtx, dlss) = upscaling_facts(config);
-    let given = unset(settings_environment(config, rtx, dlss), |variable| {
+    let (series, dlss) = dlss_facts(config);
+    let given = unset(settings_environment(config, series, dlss), |variable| {
         std::env::var_os(variable).is_some()
     });
     command.envs(given);
@@ -210,33 +211,32 @@ pub(crate) fn game_settings(config: &Config) -> Option<String> {
     (!pairs.is_empty()).then(|| pairs.join(","))
 }
 
-/// What Ravana's choice of upscaling is read against at a start: whether
-/// this PC's card is an NVIDIA RTX card, and whether DLSS's files are in
-/// `config`'s extras.
-pub(crate) fn upscaling_facts(config: &Config) -> (bool, bool) {
+/// What Ravana's DLSS choices are read against at a start: this PC's
+/// card's RTX series, and whether DLSS's files are in `config`'s extras.
+pub(crate) fn dlss_facts(config: &Config) -> (RtxSeries, bool) {
     (
-        crate::pc::Pc::look().rtx(),
+        crate::pc::Pc::look().series(),
         crate::get::kept(config).contains(&crate::get::Extra::Dlss),
     )
 }
 
 /// The variables the game's process takes for `config`'s settings: the
-/// `[graphics]` settings, the upscaling left to Ravana resolved for a card
-/// that is an NVIDIA RTX card when `rtx` with DLSS's files here when
-/// `dlss`, variable refresh, a window when one is asked for, the frame rate
+/// `[graphics]` settings, the upscaling left to Ravana and the frame
+/// generation held to what a card of `series` makes, with DLSS's files
+/// here or not, `dlss`, variable refresh, a window when one is asked for, the frame rate
 /// when it is not the game's own, the game's own settings `[game]` holds,
 /// the book of created pipelines the runtime keeps for `ravana warm`, and
 /// the fill light's haze and reflections.
 pub(crate) fn settings_environment(
     config: &Config,
-    rtx: bool,
+    series: RtxSeries,
     dlss: bool,
 ) -> Vec<(&'static str, String)> {
     let window = (config.display == DisplayMode::Windowed).then(|| String::from("1"));
     let rate = config.frame_rate.interval_ms().map(str::to_owned);
     config
         .graphics
-        .environment(rtx, dlss)
+        .environment(series, dlss)
         .into_iter()
         .chain([("RAVANA_VRR", config.vrr.key().to_owned())])
         .chain(window.map(|value| ("RAVANA_WINDOWED", value)))
@@ -563,6 +563,7 @@ pub(crate) fn unix_seconds() -> u64 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use ravana_core::graphics::RtxSeries;
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Tone, bottom, visible_width};
     use ravana_core::sheet::Sheet;
 
@@ -648,7 +649,7 @@ pub(crate) mod tests {
                 let back = read.get(setting.key).and_then(|text| setting.choice(text));
                 assert_eq!(back, Some(pick(setting)), "{}", setting.key);
             }
-            let given = settings_environment(&load(), false, false);
+            let given = settings_environment(&load(), RtxSeries::None, false);
             let (_, pairs) = given
                 .iter()
                 .find(|(variable, _)| *variable == "RAVANA_GAME_SETTINGS")
@@ -679,22 +680,28 @@ pub(crate) mod tests {
             })
             .unwrap()
         };
-        let given = settings_environment(&read(""), false, false);
+        let given = settings_environment(&read(""), RtxSeries::None, false);
         assert!(given.contains(&("RAVANA_VRR", String::from("auto"))));
         assert!(given.contains(&("RAVANA_UPSCALING", String::from("game"))));
-        let upscaling = |text: &str, rtx: bool, dlss: bool| {
-            settings_environment(&read(text), rtx, dlss)
+        let upscaling = |text: &str, series: RtxSeries, dlss: bool| {
+            settings_environment(&read(text), series, dlss)
                 .into_iter()
                 .find(|(variable, _)| *variable == "RAVANA_UPSCALING")
                 .map(|(_, value)| value)
         };
-        assert_eq!(upscaling("", true, true).as_deref(), Some("dlss-balanced"));
-        assert_eq!(upscaling("", true, false).as_deref(), Some("game"));
         assert_eq!(
-            upscaling("[graphics]\nupscaling = \"game\"\n", true, true).as_deref(),
+            upscaling("", RtxSeries::Fifty, true).as_deref(),
+            Some("dlss-balanced")
+        );
+        assert_eq!(
+            upscaling("", RtxSeries::Fifty, false).as_deref(),
             Some("game")
         );
-        let given = settings_environment(&read("[game]\nvrr = \"off\"\n"), false, false);
+        assert_eq!(
+            upscaling("[graphics]\nupscaling = \"game\"\n", RtxSeries::Fifty, true).as_deref(),
+            Some("game")
+        );
+        let given = settings_environment(&read("[game]\nvrr = \"off\"\n"), RtxSeries::None, false);
         assert!(given.contains(&("RAVANA_VRR", String::from("off"))));
         let kept = unset(given.clone(), |variable| variable == "RAVANA_VRR");
         assert!(kept.iter().all(|(variable, _)| *variable != "RAVANA_VRR"));
@@ -732,7 +739,7 @@ pub(crate) mod tests {
             .map(|rate| {
                 let given = settings_environment(
                     &read(&format!("[game]\nframe_rate = {}\n", rate.toml())),
-                    false,
+                    RtxSeries::None,
                     false,
                 );
                 assert!(
@@ -751,8 +758,8 @@ pub(crate) mod tests {
             [None, Some(40), Some(60), Some(90), Some(120), Some(0)]
         );
         assert_eq!(
-            settings_environment(&read(""), false, false),
-            settings_environment(&read("[game]\nframe_rate = 30\n"), false, false)
+            settings_environment(&read(""), RtxSeries::None, false),
+            settings_environment(&read("[game]\nframe_rate = 30\n"), RtxSeries::None, false)
         );
     }
 
@@ -779,14 +786,22 @@ pub(crate) mod tests {
                 .find(|(variable, _)| *variable == "RAVANA_AMBIENT")
                 .map(|(_, value)| value.clone())
         };
-        let given = settings_environment(&read(""), false, false);
+        let given = settings_environment(&read(""), RtxSeries::None, false);
         assert_eq!(share(&given).as_deref(), Some("0.8"));
         assert!(given.contains(&("RAVANA_AMBIENT_AIR", String::from("1.5"))));
         assert!(given.contains(&("RAVANA_AMBIENT_SPECULAR", String::from("1"))));
-        let off = settings_environment(&read("[graphics]\ndark_areas = 0\n"), false, false);
+        let off = settings_environment(
+            &read("[graphics]\ndark_areas = 0\n"),
+            RtxSeries::None,
+            false,
+        );
         assert_eq!(share(&off).as_deref(), Some("off"));
         assert!(off.contains(&("RAVANA_AMBIENT_SPECULAR", String::from("1"))));
-        let brighter = settings_environment(&read("[graphics]\ndark_areas = 1.4\n"), false, false);
+        let brighter = settings_environment(
+            &read("[graphics]\ndark_areas = 1.4\n"),
+            RtxSeries::None,
+            false,
+        );
         assert_eq!(share(&brighter).as_deref(), Some("1.4"));
         let kept = unset(brighter, |variable| variable == "RAVANA_AMBIENT");
         assert_eq!(share(&kept), None);
