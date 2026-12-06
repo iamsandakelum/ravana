@@ -51,7 +51,9 @@ pub enum Press {
     PreviousPage,
     /// The search's last letter taken off.
     Erase,
-    /// A letter, figure or space typed into the search.
+    /// The search opened for letters to type into.
+    Search,
+    /// A letter, figure or space typed.
     Letter(char),
     /// The pointer moved to a place in the window: its left and top in
     /// 65,536ths of the window's width and height.

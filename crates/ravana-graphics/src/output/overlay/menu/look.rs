@@ -4,7 +4,8 @@
 //! lines, top down: the pages in tabs over a rule, the open tab framed,
 //! gold and joined to the page, a key cap at either end for turning the
 //! page, the tabs scrolled to keep the open one in view where they do not
-//! all fit, a mark at each cut end; the search, or that typing searches,
+//! all fit, a mark at each cut end; the search line, open with what is
+//! typed and a cursor, shut with what it found, or the key that opens it,
 //! with how many rows it found or, in a list longer than shows, which row
 //! of how many is chosen; on a page of groups the title of the group its
 //! top row falls under; the rows, each its name at the left and its value
@@ -53,18 +54,23 @@ const TEXT_LINES: usize = 4;
 const CHOSEN: (&str, &str) = ("» ", "  ");
 
 /// The keys on a keyboard the foot names: each key and what it does.
-const KEYBOARD_KEYS: [(&str, &str); 3] = [
+const KEYBOARD_KEYS: [(&str, &str); 4] = [
     ("UP DOWN", "CHOOSE"),
     ("LEFT RIGHT", "CHANGE"),
+    ("/", "SEARCH"),
     ("ESC", "CLOSE"),
 ];
 
 /// The keys on a pad it names.
-const PAD_KEYS: [(&str, &str); 3] = [
+const PAD_KEYS: [(&str, &str); 4] = [
     ("UP DOWN", "CHOOSE"),
     ("LEFT RIGHT", "CHANGE"),
+    ("Y", "SEARCH"),
     ("B", "CLOSE"),
 ];
+
+/// The key that opens the search on a keyboard and on a pad.
+const SEARCH_KEYS: (&str, &str) = ("/", "Y");
 
 /// The key caps at the ends of the tabs on a keyboard, back and on.
 const KEYBOARD_CAPS: (&str, &str) = ("Q", "E");
@@ -481,9 +487,10 @@ fn strip(menu: &Menu, columns: usize) -> (Line, Part) {
     (Line::Tabs(tabs), Part::Strip(places))
 }
 
-/// The search's line of `menu`: what is typed, or that typing searches;
-/// at the right, when `list` holds more rows than `fits`, which of them
-/// is chosen, else how many a search found.
+/// The search's line of `menu`: open, what is typed and a cursor; shut,
+/// what it found, or the key that opens it, a pad's while the last press
+/// came from a pad; at the right, when `list` holds more rows than `fits`,
+/// which of them is chosen, else how many a search found.
 fn search(menu: &Menu, list: &[Place], fits: usize) -> Line {
     let choosable = |place: &&Place| menu.row(**place).is_some_and(|row| !row.applies.heading());
     let total = list.iter().filter(choosable).count();
@@ -504,10 +511,19 @@ fn search(menu: &Menu, list: &[Place], fits: usize) -> Line {
     } else {
         DIM
     };
-    let left = menu.searching().map_or_else(
-        || vec![span("TYPE TO SEARCH EVERY PAGE", hint)],
-        |typed| vec![span("SEARCH ", LABEL), span(&format!("{typed}_"), VALUE)],
-    );
+    let key = if menu.by_pad() {
+        SEARCH_KEYS.1
+    } else {
+        SEARCH_KEYS.0
+    };
+    let typed = menu.searching().unwrap_or_default();
+    let left = if menu.typing() {
+        vec![span("SEARCH ", LABEL), span(&format!("{typed}_"), VALUE)]
+    } else if typed.is_empty() {
+        vec![span(&format!("PRESS {key} TO SEARCH EVERY PAGE"), hint)]
+    } else {
+        vec![span("SEARCH ", LABEL), span(typed, VALUE)]
+    };
     let right = if right.is_empty() {
         Vec::new()
     } else {
@@ -849,7 +865,7 @@ mod tests {
             title: String::from("About"),
             rows: vec![row(
                 "Graphics card",
-                "NVIDIA GeForce RTX 5070 Laptop GPU · 8 GB of GDDR7",
+                "NVIDIA GeForce RTX 5070 Laptop GPU · 8 GB of GDDR7 VRAM",
                 Applies::Fact,
             )],
         };
@@ -914,7 +930,7 @@ mod tests {
     }
 
     /// The keys a keyboard's foot names.
-    const KEYS: &str = "UP DOWN CHOOSE  LEFT RIGHT CHANGE  ESC CLOSE";
+    const KEYS: &str = "UP DOWN CHOOSE  LEFT RIGHT CHANGE  / SEARCH  ESC CLOSE";
 
     /// The letters of the foot: Ravana's name, four letters' room and the
     /// keys.
@@ -937,7 +953,8 @@ mod tests {
 
     /// The menu is a panel of the panels' kind: the pages in tabs between
     /// the key caps that turn them, the open one joined to the page and
-    /// gold, the others dim; the search's hint; the page's rows with no
+    /// gold, the others dim; the key that opens the search; the page's
+    /// rows with no
     /// title repeating its name, the chosen one marked and its value gold
     /// between arrows, every value before a column of when its change takes
     /// hold in the quiet colour; under a rule what the chosen row does with
@@ -952,7 +969,7 @@ mod tests {
         let lines: Vec<(String, String)> = panel.lines.iter().map(read).collect();
         let expected = [
             ("[Q] <Display> Game About [E]", String::new()),
-            ("TYPE TO SEARCH EVERY PAGE", String::new()),
+            ("PRESS / TO SEARCH EVERY PAGE", String::new()),
             (
                 "» Display",
                 format!("< Fullscreen >{}", column("NEXT START")),
@@ -961,10 +978,10 @@ mod tests {
             ("  Frame rate", format!("30{}", column("LIVE"))),
             ("# ", String::new()),
             (
-                "Fullscreen sends frames straight to the display, so a laptop's",
+                "Fullscreen sends frames straight to the display, so a laptop's panel",
                 String::new(),
             ),
-            ("panel can switch to the graphics card.", String::new()),
+            ("can switch to the graphics card.", String::new()),
             ("240 Hz", String::new()),
             ("", String::new()),
             (ravana_core::panel::BRAND, String::from(KEYS)),
@@ -1001,7 +1018,7 @@ mod tests {
         assert_eq!(
             shape(&menu, WIDE),
             Shape {
-                columns: 2 + 13 + 1 + 50,
+                columns: 2 + 13 + 1 + 55,
                 words: 3,
                 titled: false
             }
@@ -1085,8 +1102,9 @@ mod tests {
     /// A page of groups: the list's title is the group its top row falls
     /// under, that group's own title not shown again under it, and the
     /// chosen row's number among the rows shows while the list is longer
-    /// than fits; a search opens no tab and has no title, tells each row's
-    /// group and how many rows hold it, or that none does.
+    /// than fits; a search opens no tab and has no title, its open line
+    /// showing what is typed and a cursor and its shut one what it found,
+    /// tells each row's group and how many rows hold it, or that none does.
     #[test]
     fn titles_groups_and_searches() {
         let mut menu = menu(3);
@@ -1111,6 +1129,7 @@ mod tests {
         assert_eq!(lines[2].0, "# Water");
         assert_eq!(lines[3].0, "  Waves");
         assert_eq!(lines[4].0, "» Foam");
+        menu.press(Press::Search, false, None, now);
         for letter in "sha".chars() {
             menu.press(Press::Letter(letter), false, None, now);
         }
@@ -1122,6 +1141,9 @@ mod tests {
         );
         assert_eq!(lines[2].0, "» Sun shadows  Shadows");
         assert_eq!(lines[3].0, "  Local shadows  Shadows");
+        menu.press(Press::Accept, false, None, now);
+        assert_eq!(shown(&menu, 3)[1].0, "SEARCH sha");
+        menu.press(Press::Search, false, None, now);
         menu.press(Press::Letter('z'), false, None, now);
         let lines = shown(&menu, 3);
         assert_eq!(lines[2].0, "NOTHING ON ANY PAGE HOLDS THAT");
@@ -1187,24 +1209,28 @@ mod tests {
         let lines: Vec<(String, String)> = panel.lines.iter().map(read).collect();
         assert_eq!(
             lines[6].0,
-            "Fullscreen sends frames straight to the display, so a laptop's..."
+            "Fullscreen sends frames straight to the display, so a laptop's panel..."
         );
         assert_eq!(
             lines[7].0,
-            "Display: Fullscreen, from the next start. Saved to ravana.toml,"
+            "Display: Fullscreen, from the next start. Saved to ravana.toml, which"
         );
-        assert_eq!(lines[8].0, "which the launch screen reads too.");
+        assert_eq!(lines[8].0, "the launch screen reads too.");
         assert_eq!(colour_of(&panel.lines[7], &lines[7].0), Some(GOLD));
         menu.press(Press::Down, true, None, now);
         menu.press(Press::Right, true, None, now);
         let (panel, _) = super::panel(&menu, shape(&menu, WIDE), 10);
         let lines: Vec<(String, String)> = panel.lines.iter().map(read).collect();
         assert_eq!(lines[0].0, "[LB] <Display> Game About [RB]");
+        assert_eq!(lines[1].0, "PRESS Y TO SEARCH EVERY PAGE");
         assert_eq!(lines[6].0, "What Output does.");
         assert_eq!(lines[7].0, "Output is fixed: RAVANA_OUTPUT sets it.");
         assert_eq!(colour_of(&panel.lines[7], &lines[7].0), Some(CRIMSON));
         assert_eq!(lines[9].0, "");
-        assert_eq!(lines[10].1, "UP DOWN CHOOSE  LEFT RIGHT CHANGE  B CLOSE");
+        assert_eq!(
+            lines[10].1,
+            "UP DOWN CHOOSE  LEFT RIGHT CHANGE  Y SEARCH  B CLOSE"
+        );
     }
 
     /// As many rows show as fit the output under the tabs and the menu's
@@ -1242,7 +1268,7 @@ mod tests {
         let shape = shape(&menu, WIDE);
         let mut picture = Picture::default();
         let layout = draw(&menu, (shape, 10), &letters, &look, &mut picture);
-        assert_eq!(picture.width, 2 * look.margin() + 660);
+        assert_eq!(picture.width, 2 * look.margin() + 710);
         assert!(picture.alpha.is_empty(), "opaque, as the panels are");
         assert_eq!(picture.pixels[0], STRIP[0]);
         let width = picture.width;

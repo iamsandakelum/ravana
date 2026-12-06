@@ -60,12 +60,15 @@ impl<const N: usize> Whole<N> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use super::Whole;
 
     /// Nothing reads before a write; a set written reads back whole; sets
-    /// written on one thread while another reads are never torn.
+    /// written on one thread while another reads are never torn, the
+    /// writer going on until the reader has read a thousand of them however
+    /// busy the machine, and the reader until it has read one after the
+    /// last write, which is that last set.
     #[test]
     fn reads_sets_whole() {
         let whole = Arc::new(Whole::<16>::new());
@@ -73,11 +76,12 @@ mod tests {
         whole.write(&[2.5; 16]);
         assert_eq!(whole.read(), Some([2.5; 16]));
         let done = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(AtomicU32::new(0));
         let reader = {
-            let (whole, done) = (Arc::clone(&whole), Arc::clone(&done));
+            let (whole, done, seen) = (Arc::clone(&whole), Arc::clone(&done), Arc::clone(&seen));
             std::thread::spawn(move || {
-                let mut read = 0_u32;
-                while !done.load(Ordering::Acquire) {
+                loop {
+                    let finished = done.load(Ordering::Acquire);
                     if let Some(values) = whole.read() {
                         assert!(
                             values
@@ -85,17 +89,22 @@ mod tests {
                                 .all(|value| value.to_bits() == values[0].to_bits()),
                             "torn"
                         );
-                        read += 1;
+                        seen.fetch_add(1, Ordering::Relaxed);
+                        if finished {
+                            return values[0];
+                        }
                     }
                 }
-                read
             })
         };
-        for set in 0..100_000_u32 {
+        let mut set = 0_u32;
+        while set < 100_000 || seen.load(Ordering::Relaxed) < 1_000 {
             whole.write(&[f64::from(set); 16]);
+            set += 1;
         }
         done.store(true, Ordering::Release);
-        assert!(reader.join().unwrap() > 0);
-        assert_eq!(whole.read(), Some([99_999.0; 16]));
+        let last = f64::from(set - 1);
+        assert_eq!(reader.join().unwrap(), last);
+        assert_eq!(whole.read(), Some([last; 16]));
     }
 }
