@@ -14,11 +14,13 @@
 use super::attempt::Attempt;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Cast, Predicate};
-use crate::emit::binding::FIRST_STRUCTURE;
+use crate::emit::binding::{COPIES_POOL, FIRST_ARRAY, FIRST_STRUCTURE};
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::lift::query::{QueryOp, Step};
-use crate::lift::{Commit, Meaning, Minimum, STRUCTURE_VIEWS, Walk, vector, view_slot};
+use crate::lift::{
+    Commit, Mask, Meaning, Minimum, STRUCTURE_VIEWS, Walk, pair_view, vector, view_slot,
+};
 use crate::native::RootKind;
 use crate::trace::Base;
 
@@ -43,6 +45,19 @@ const FRONT_FACE: u32 = 0xFE;
 /// D3D12's hit kind of a back face.
 const BACK_FACE: u32 = 0xFF;
 
+/// An instance array's dword naming no copy of a bottom level's triangles.
+const NO_COPY: u32 = u32::MAX;
+
+/// The bytes of an instance's entry in an instance array: its copy's
+/// place, then its transform's twelve floats.
+const ENTRY_BYTES: u32 = 52;
+
+/// The bytes before an instance array's first entry: its count.
+const ARRAY_HEAD: u32 = 4;
+
+/// The bytes of a triangle in a copy: three corners of three floats.
+const TRIANGLE_BYTES: u32 = 36;
+
 /// The query of a walk with a body, from its trace at E to its committed
 /// step: its handle, and whether the lane traced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +81,8 @@ struct Ray {
     direction: [dxil::Value; 3],
     /// The least distance.
     minimum: dxil::Value,
+    /// The instance mask.
+    mask: dxil::Value,
 }
 
 /// What a whole query found: whether it hit, false in lanes that did not
@@ -76,6 +93,10 @@ struct Found {
     hit: dxil::Value,
     /// The committed distance, 0 where it missed.
     distance: Option<dxil::Value>,
+    /// For a walk splitting its candidates, the least distance of one
+    /// facing the ray, the value at E where none came nearer or the query
+    /// did not run.
+    front: Option<dxil::Value>,
 }
 
 impl Attempt<'_> {
@@ -108,6 +129,7 @@ impl Attempt<'_> {
             Step::Candidate => self.candidate_step(op, query, walk),
             Step::Commit => self.commit_step(op, query, walk),
             Step::Committed => self.committed_step(op, query, walk),
+            Step::Field => self.field_step(op, query),
         }
     }
 
@@ -137,6 +159,10 @@ impl Attempt<'_> {
                     .ok_or("a committed distance without the query's")?;
                 let bits = self.bits_of(distance);
                 self.select(found.hit, bits, entry)
+            }
+            Meaning::FrontDistance => {
+                let front = found.front.ok_or("a front distance without the query's")?;
+                self.bits_of(front)
             }
             _ => return Err("an output a query without a body cannot give"),
         })
@@ -168,11 +194,11 @@ impl Attempt<'_> {
         self.ray_operation(Operation::AllocateRayQuery, (void, int), &[int], &[flags])
     }
 
-    /// Traces `ray` with `query`, `flags` and `mask`, in the current block.
-    fn trace_ray(&mut self, query: dxil::Value, flags: u32, mask: u32, ray: &Ray) {
+    /// Traces `ray` with `query` and `flags`, in the current block.
+    fn trace_ray(&mut self, query: dxil::Value, flags: u32, ray: &Ray) {
         let types = self.out.types;
         let (void, int, float) = (types.void, types.int, types.float);
-        let (flags, mask) = (self.int(flags), self.int(mask));
+        let (flags, mask) = (self.int(flags), ray.mask);
         let parameters = [
             int,
             types.handle,
@@ -317,12 +343,22 @@ impl Attempt<'_> {
                 self.float_of(bits)
             }
         };
+        let mask = match walk.mask {
+            Mask::Bits(bits) => self.int(bits),
+            Mask::Register(sgpr) => {
+                let value = op.read(Register::scalar(u16::from(sgpr))).ok_or(UNREAD)?;
+                let word = self.number(value)?;
+                let low = self.int(0xFF);
+                self.binary(Binary::And, word, low)
+            }
+        };
         Ok(Ray {
             structure,
             extent: values[0],
             origin: [values[1], values[2], values[3]],
             direction: [values[4], values[5], values[6]],
             minimum,
+            mask,
         })
     }
 
@@ -340,6 +376,13 @@ impl Attempt<'_> {
         let no = self.out.module.bool(false);
         let no_distance = self.out.module.f32(0);
         let needs_distance = walk.needs_distance();
+        let front_entry = match walk.front_distance() {
+            Some(register) => {
+                let bits = self.query_read(op, register)?;
+                Some(self.float_of(bits))
+            }
+            None => None,
+        };
         let outer = self.current;
         let (inside, after) = match guard {
             Some(guard) => {
@@ -360,11 +403,10 @@ impl Attempt<'_> {
         self.out.module.branch(start, valid, trace, join);
         self.current = trace;
         let made = self.allocate_query(walk.flags);
-        self.trace_ray(made, walk.flags, walk.mask, &ray);
-        self.out.module.jump(self.current, walking);
-        self.current = walking;
-        let more = self.proceed(made);
-        self.out.module.branch(self.current, more, walking, done);
+        self.trace_ray(made, walk.flags, &ray);
+        let entered = self.current;
+        self.out.module.jump(entered, walking);
+        let front = self.walking_loop(made, [entered, walking, done], front_entry);
         self.current = done;
         let status = self.query_word(Operation::RayQueryCommittedStatus, made);
         let triangle = self.int(TRIANGLE_HIT);
@@ -372,37 +414,93 @@ impl Attempt<'_> {
         let distance =
             needs_distance.then(|| self.query_float(Operation::RayQueryCommittedRayT, made));
         self.out.module.jump(self.current, join);
-        let hit_join = self.out.module.phi(join, types.bit);
-        self.out.module.incoming(hit_join, hit, done);
-        self.out.module.incoming(hit_join, no, start);
+        let hit_join = self.join_of(join, types.bit, [(hit, done), (no, start)]);
         let distance_join = distance.map(|distance| {
-            let joined = self.out.module.phi(join, types.float);
-            self.out.module.incoming(joined, distance, done);
-            self.out.module.incoming(joined, no_distance, start);
-            joined
+            self.join_of(join, types.float, [(distance, done), (no_distance, start)])
         });
+        let front_join = front
+            .zip(front_entry)
+            .map(|(front, entry)| self.join_of(join, types.float, [(front, done), (entry, start)]));
         self.current = join;
         let Some(after) = after else {
             return Ok(Found {
                 hit: hit_join,
                 distance: distance_join,
+                front: front_join,
             });
         };
         self.out.module.jump(join, after);
         self.current = after;
-        let hit_after = self.out.module.phi(after, types.bit);
-        self.out.module.incoming(hit_after, hit_join, join);
-        self.out.module.incoming(hit_after, no, outer);
-        let distance_after = distance_join.map(|joined| {
-            let after_phi = self.out.module.phi(after, types.float);
-            self.out.module.incoming(after_phi, joined, join);
-            self.out.module.incoming(after_phi, no_distance, outer);
-            after_phi
+        let hit_after = self.join_of(after, types.bit, [(hit_join, join), (no, outer)]);
+        let distance_after = distance_join
+            .map(|joined| self.join_of(after, types.float, [(joined, join), (no_distance, outer)]));
+        let front_after = front_join.zip(front_entry).map(|(joined, entry)| {
+            self.join_of(after, types.float, [(joined, join), (entry, outer)])
         });
         Ok(Found {
             hit: hit_after,
             distance: distance_after,
+            front: front_after,
         })
+    }
+
+    /// A join at `block` of type `ty` of each value coming from its block.
+    fn join_of(
+        &mut self,
+        block: dxil::Block,
+        ty: dxil::Type,
+        incoming: [(dxil::Value, dxil::Block); 2],
+    ) -> dxil::Value {
+        let phi = self.out.module.phi(block, ty);
+        for (value, from) in incoming {
+            self.out.module.incoming(phi, value, from);
+        }
+        phi
+    }
+
+    /// The loop of `query`'s steps at `walking`, entered from `entered`
+    /// and left to `done`. For a walk splitting its candidates, from
+    /// `front`, the least distance of one facing the ray so far: each
+    /// non-opaque candidate facing away is committed and each facing the
+    /// ray lowers that distance, which the loop leaves; else the steps
+    /// alone.
+    fn walking_loop(
+        &mut self,
+        query: dxil::Value,
+        [entered, walking, done]: [dxil::Block; 3],
+        front: Option<dxil::Value>,
+    ) -> Option<dxil::Value> {
+        self.current = walking;
+        let Some(entry) = front else {
+            let more = self.proceed(query);
+            self.out.module.branch(walking, more, walking, done);
+            return None;
+        };
+        let least = self.out.module.phi(walking, self.out.types.float);
+        let more = self.proceed(query);
+        let candidate = self.out.module.block();
+        self.out.module.branch(walking, more, candidate, done);
+        self.current = candidate;
+        let facing = self.query_bit(Operation::RayQueryCandidateTriangleFrontFace, query);
+        let distance = self.query_float(Operation::RayQueryCandidateTriangleRayT, query);
+        let (keep, commit) = (self.out.module.block(), self.out.module.block());
+        self.out.module.branch(candidate, facing, keep, commit);
+        self.current = keep;
+        let lowered = self.float_binary(Operation::FMin, least, distance);
+        self.out.module.jump(keep, walking);
+        self.current = commit;
+        let (void, int) = (self.out.types.void, self.out.types.int);
+        self.ray_operation(
+            Operation::RayQueryCommitNonOpaqueTriangleHit,
+            (void, void),
+            &[int],
+            &[query],
+        );
+        self.out.module.jump(commit, walking);
+        self.out.module.incoming(least, entry, entered);
+        self.out.module.incoming(least, lowered, keep);
+        self.out.module.incoming(least, least, commit);
+        Some(least)
     }
 
     /// A walk with a body, at E: its query made, the ray traced in the
@@ -417,7 +515,7 @@ impl Attempt<'_> {
             None => valid,
         };
         self.guarded(Some(traced), |attempt| {
-            attempt.trace_ray(made, walk.flags, walk.mask, &ray);
+            attempt.trace_ray(made, walk.flags, &ray);
         });
         self.queries.insert(
             query.walk,
@@ -482,6 +580,150 @@ impl Attempt<'_> {
         values
     }
 
+    /// A field step, in its guard: the transform's row or the corner it
+    /// names, read from the host's copies by the instance's index, the
+    /// geometry and the primitive its field registers hold, of its walk's
+    /// structure view or, where it reads the lane's view, of the pair's
+    /// other walk's in the lanes that walk committed in, written to its
+    /// VGPRs.
+    fn field_step(&mut self, op: &Op, query: QueryOp) -> Result<(), &'static str> {
+        let guard = self.guard()?;
+        let view = view_slot(query.walk).ok_or(UNLISTED)?;
+        let mut sources = Vec::with_capacity(3);
+        for register in query.field_sources() {
+            let value = op.read(register).ok_or(UNREAD)?;
+            sources.push(self.number(value)?);
+        }
+        let [index, geometry, primitive] =
+            <[dxil::Value; 3]>::try_from(sources).map_err(|_| UNREAD)?;
+        let eight = self.int(8);
+        let geometry = self.binary(Binary::LShr, geometry, eight);
+        let sources = [index, geometry, primitive];
+        let mut values = self.copied_field(view, sources, query.code());
+        if let Some(register) = query.view_source() {
+            let other = pair_view(query.walk).ok_or(UNLISTED)?;
+            let value = op.read(register).ok_or(UNREAD)?;
+            let lane = self.number(value)?;
+            let theirs = self.int(other);
+            let taken = self.compare(Predicate::Eq, lane, theirs);
+            let others = self.copied_field(other, sources, query.code());
+            values = values
+                .into_iter()
+                .zip(others)
+                .map(|(own, other)| self.select(taken, other, own))
+                .collect();
+        }
+        for (register, value) in query.targets().into_iter().zip(values) {
+            self.write_vgpr(op, register, value, guard);
+        }
+        Ok(())
+    }
+
+    /// The field of `code`, a transform's row or a corner, of the instance,
+    /// geometry and primitive `sources` from the copies of structure view
+    /// `view`.
+    fn copied_field(
+        &mut self,
+        view: u32,
+        [index, geometry, primitive]: [dxil::Value; 3],
+        code: u8,
+    ) -> Vec<dxil::Value> {
+        if code < 3 {
+            self.copied_row(view, index, code)
+        } else {
+            self.copied_corner(view, [index, geometry, primitive], code - 3)
+        }
+    }
+
+    /// The byte offset in the instance array `array` of the entry of the
+    /// instance of index `index`, read against the count the array starts
+    /// with, and whether the array holds it; the first entry's place where
+    /// it does not, which every array has room for.
+    fn array_entry(
+        &mut self,
+        array: dxil::Value,
+        index: dxil::Value,
+    ) -> (dxil::Value, dxil::Value) {
+        let undefined = self.out.module.undef(self.out.types.int);
+        let zero = self.int(0);
+        let count = self.load_raw(array, [zero, undefined], 1)[0];
+        let listed = self.compare(Predicate::ULt, index, count);
+        let held = self.select(listed, index, zero);
+        let stride = self.int(ENTRY_BYTES);
+        let entry = self.binary(Binary::Mul, held, stride);
+        let prefix = self.int(ARRAY_HEAD);
+        (self.binary(Binary::Add, entry, prefix), listed)
+    }
+
+    /// The bits of row `row` of the object-to-world transform of the
+    /// instance of index `index` of the top level of structure view `view`,
+    /// four floats from its instance array; zeros past the array.
+    fn copied_row(&mut self, view: u32, index: dxil::Value, row: u8) -> Vec<dxil::Value> {
+        let array = self.out.copies(FIRST_ARRAY + view);
+        let (entry, listed) = self.array_entry(array, index);
+        let offset = self.int(4 + 16 * u32::from(row));
+        let at = self.binary(Binary::Add, entry, offset);
+        let undefined = self.out.module.undef(self.out.types.int);
+        let zero = self.int(0);
+        let loaded = self.load_raw(array, [at, undefined], 4);
+        loaded
+            .into_iter()
+            .map(|word| self.select(listed, word, zero))
+            .collect()
+    }
+
+    /// The bits of corner `corner` of the triangle of the primitive, of
+    /// the geometry, of the bottom level of the instance of index `index` of
+    /// the top level of structure view `view`, three floats from the host's
+    /// copy of the bottom level's triangles, the copy's place read from the
+    /// instance array; zeros where the array holds no such instance, the
+    /// instance's bottom level has no copy or the copy no such triangle.
+    /// Every read stays inside what the host wrote.
+    fn copied_corner(
+        &mut self,
+        view: u32,
+        [index, geometry, primitive]: [dxil::Value; 3],
+        corner: u8,
+    ) -> Vec<dxil::Value> {
+        let array = self.out.copies(FIRST_ARRAY + view);
+        let pool = self.out.copies(COPIES_POOL);
+        let undefined = self.out.module.undef(self.out.types.int);
+        let (zero, four) = (self.int(0), self.int(4));
+        let (entry, listed) = self.array_entry(array, index);
+        let copy = self.load_raw(array, [entry, undefined], 1)[0];
+        let none = self.int(NO_COPY);
+        let named = self.compare(Predicate::Ne, copy, none);
+        let named = self.binary(Binary::And, named, listed);
+        let place = self.select(named, copy, zero);
+        let geometries = self.load_raw(pool, [place, undefined], 1)[0];
+        let held = self.compare(Predicate::ULt, geometry, geometries);
+        let first_at = self.binary(Binary::Mul, geometry, four);
+        let first_at = self.binary(Binary::Add, first_at, four);
+        let first_at = self.binary(Binary::Add, first_at, place);
+        let first_at = self.select(held, first_at, place);
+        let firsts = self.load_raw(pool, [first_at, undefined], 2);
+        let triangles = self.binary(Binary::Sub, firsts[1], firsts[0]);
+        let inside = self.compare(Predicate::ULt, primitive, triangles);
+        let found = self.binary(Binary::And, named, held);
+        let found = self.binary(Binary::And, found, inside);
+        let two = self.int(2);
+        let header = self.binary(Binary::Add, geometries, two);
+        let header = self.binary(Binary::Mul, header, four);
+        let triangle = self.binary(Binary::Add, firsts[0], primitive);
+        let bytes = self.int(TRIANGLE_BYTES);
+        let triangle = self.binary(Binary::Mul, triangle, bytes);
+        let start = self.binary(Binary::Add, place, header);
+        let start = self.binary(Binary::Add, start, triangle);
+        let offset = self.int(12 * u32::from(corner));
+        let start = self.binary(Binary::Add, start, offset);
+        let start = self.select(found, start, zero);
+        let loaded = self.load_raw(pool, [start, undefined], 3);
+        loaded
+            .into_iter()
+            .map(|word| self.select(found, word, zero))
+            .collect()
+    }
+
     /// D3D12's hit kind of a triangle hit facing as `front` says.
     fn hit_kind(&mut self, front: dxil::Value) -> dxil::Value {
         let (front_face, back_face) = (self.int(FRONT_FACE), self.int(BACK_FACE));
@@ -530,7 +772,7 @@ impl Attempt<'_> {
                             attempt.bits_of(weight)
                         }
                         Meaning::Zero => attempt.int(0),
-                        Meaning::Distance => {
+                        Meaning::Distance | Meaning::FrontDistance => {
                             return Err("a candidate register the query cannot give");
                         }
                     });
@@ -677,7 +919,7 @@ impl Attempt<'_> {
                     };
                     self.select(hit, weight, entry)
                 }
-                Meaning::CandidateDistance => {
+                Meaning::CandidateDistance | Meaning::FrontDistance => {
                     return Err("an output the committed hit cannot give");
                 }
             };
@@ -688,6 +930,8 @@ impl Attempt<'_> {
             registers.push(register);
             values.push(self.select(hit, field, zero));
         }
+        registers.push(query.committed_view());
+        values.push(self.int(view_slot(query.walk).ok_or(UNLISTED)?));
         for (register, value) in registers.into_iter().zip(values) {
             self.write_vgpr(op, register, value, guard);
         }

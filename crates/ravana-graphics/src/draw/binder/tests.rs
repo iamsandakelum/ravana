@@ -40,6 +40,13 @@ const ZEROS: u64 = 0x2E20_0000;
 /// title address a structure view names.
 const STRUCTURE: u64 = 0x5000_0000_0000;
 
+/// What the double gives the instance array of the top level at an
+/// address: the address with this bit.
+const ARRAY: u64 = 0x6000_0000_0000;
+
+/// What the double gives the pool of copies.
+const POOL: u64 = 0x7000_0000_0000;
+
 /// The title view heap the stand-ins bind: its first descriptor's handle.
 const HEAP: u64 = 0x10_0000;
 
@@ -144,6 +151,14 @@ impl Heaps for Slots {
 
     fn structure(&mut self, address: Option<u64>) -> Option<u64> {
         Some(address.unwrap_or(0) | STRUCTURE)
+    }
+
+    fn array(&mut self, address: Option<u64>) -> Option<u64> {
+        Some(address.unwrap_or(0) | ARRAY)
+    }
+
+    fn pool(&mut self) -> Option<u64> {
+        Some(POOL)
     }
 
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
@@ -279,6 +294,7 @@ fn stage_storing(
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             structures: Vec::new(),
+            copies: Vec::new(),
             wave_size: None,
             inexact: Vec::new(),
             ordered: Vec::new(),
@@ -304,6 +320,7 @@ fn stage_storing(
             srvs,
             uavs,
             structures: Vec::new(),
+            copies: Vec::new(),
             ordered: None,
         },
     }
@@ -897,6 +914,60 @@ fn binds_host_top_levels() {
         [
             root_view(3, ViewKind::Srv, (HEAP << 8 | 8) | STRUCTURE),
             root_view(4, ViewKind::Srv, STRUCTURE),
+        ]
+    );
+}
+
+/// A stage reading its hits' corners binds, after its host top levels,
+/// the instance array of the top level each structure view binds, at its
+/// root UAV from 240, and the pool of copies at 244.
+#[test]
+fn binds_copies_of_the_triangles() {
+    let mut stage = stage(Vec::new(), Vec::new(), Vec::new());
+    let base = Arc::clone(&stage.translation);
+    let mut program = base.program.clone();
+    program.structures = vec![
+        StructureView {
+            register: 248,
+            slot: 1,
+            dword: 8,
+        },
+        StructureView {
+            register: 249,
+            slot: 6,
+            dword: 24,
+        },
+    ];
+    stage.translation = Arc::new(Translation {
+        program,
+        stores: base.stores,
+        group: base.group,
+        resources: base.resources.clone(),
+    });
+    stage.roots.structures = vec![view(248, 3, false), view(249, 4, false)];
+    stage.roots.copies = vec![
+        view(240, 5, false),
+        view(244, 6, false),
+        view(241, 7, false),
+    ];
+    let mut roots = roots();
+    roots[1] = Root::Table(HEAP);
+    let inputs = inputs(&roots);
+    let mut heaps = Slots::default();
+    let mut kept = Kept::default();
+    assert!(bind_stage(
+        &stage,
+        &inputs,
+        [None, None],
+        (&mut heaps, &Zero),
+        &mut kept
+    ));
+    assert_eq!(
+        kept.0[3..],
+        [
+            root_view(5, ViewKind::Uav, (HEAP << 8 | 8) | ARRAY),
+            root_view(6, ViewKind::Uav, POOL),
+            root_view(7, ViewKind::Uav, ARRAY),
         ]
     );
 }

@@ -149,6 +149,9 @@ struct Entry {
     /// The kind of call, by the name of the type of the closure written
     /// down.
     kind: fn() -> &'static str,
+    /// The game's render phase it was written in, `crate::phase::NONE`
+    /// for none or while phases are not told apart.
+    phase: u16,
 }
 
 /// Calls written down together, in order: each call's entry, and the words
@@ -186,6 +189,7 @@ impl Chunk {
             drop: drop_at::<F>,
             at,
             kind,
+            phase: crate::phase::written(),
         });
     }
 
@@ -206,17 +210,24 @@ impl Chunk {
         let base = self.words.as_mut_ptr();
         let (mut applied, mut dropped) = (0, 0);
         let mut cutting = false;
+        let phases = crate::phase::on();
         for entry in self.entries.drain(..) {
             cutting = cutting || cut();
             if cutting {
                 unsafe { (entry.drop)(base.wrapping_add(entry.at)) };
                 dropped += 1;
             } else if let Some(costs) = costs.as_deref_mut() {
+                if phases {
+                    crate::phase::applying(entry.phase);
+                }
                 let began = Instant::now();
                 unsafe { (entry.apply)(base.wrapping_add(entry.at)) };
                 add_cost(costs, entry.kind, began.elapsed());
                 applied += 1;
             } else {
+                if phases {
+                    crate::phase::applying(entry.phase);
+                }
                 unsafe { (entry.apply)(base.wrapping_add(entry.at)) };
                 applied += 1;
             }

@@ -102,6 +102,7 @@ fn translation(kind: Kind, container: Vec<u8>, samplers: usize) -> Arc<Translati
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 structures: Vec::new(),
+                copies: Vec::new(),
                 wave_size: None,
                 inexact: Vec::new(),
                 ordered: Vec::new(),

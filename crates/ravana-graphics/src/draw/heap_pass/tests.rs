@@ -8,11 +8,13 @@ use std::ffi::c_void;
 use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
 use windows::core::Interface;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    Budget, admission, caught_up, forget_heap, frame_bytes, frame_cap, hold_back, nulled,
-    placed_at, placed_span, slot_made, span_left, state_of, table_slot, texture_object,
+    Budget, HeapState, admission, caught_up, every_state, forget_heap, frame_bytes, frame_cap,
+    hold_back, nulled, placed_at, placed_span, slot_made, span_left, state_of, table_slot,
+    texture_object,
 };
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
@@ -117,7 +119,6 @@ fn queues_nulled_slots() {
     assert!(early.fresh.iter().all(|due| due.slot != 9));
     let late = state.backlog.lock().unwrap().scan(frame + 72);
     assert!(late.fresh.iter().any(|due| due.slot == 9));
-    drop(state);
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }
@@ -125,7 +126,7 @@ fn queues_nulled_slots() {
 /// A slot the title makes showing a placed texture is queued and one
 /// showing nothing is not; a table's read takes it out; the title's
 /// write queues it again and a write of nothing takes it out; a sampler
-/// heap keeps no backlog; a heap let go starts again empty.
+/// heap keeps no backlog.
 #[test]
 fn queues_texture_slots() {
     let views = title_heap(0, 16);
@@ -147,8 +148,6 @@ fn queues_texture_slots() {
     slot_made(heap, 5, Some(&texture), false);
     assert!(queued(heap, 5));
     forget_heap(heap);
-    assert!(!queued(heap, 5));
-    forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
     assert_eq!(unsafe { release::<DescriptorHeap>(samplers) }, 0);
 }
@@ -168,6 +167,34 @@ fn heaps_let_go_forget_their_slots() {
     let heap = unsafe { Object::<DescriptorHeap>::state(second) };
     assert!(!queued(heap, 3));
     forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(second) }, 0);
+    drop(memory);
+}
+
+/// Each view heap keeps its own state, made once: asked twice it is the
+/// same, and two heaps placed at one start at once keep theirs apart, a
+/// slot queued in one not queued in the other; a heap let go takes its
+/// state out of those every heap's readers look at.
+#[test]
+fn heaps_keep_states_of_their_own() {
+    let mut memory = vec![0_u64; 16 * 4];
+    let at = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let (first, second) = (placed_heap(16, at), placed_heap(16, at));
+    let one = unsafe { Object::<DescriptorHeap>::state(first) };
+    let other = unsafe { Object::<DescriptorHeap>::state(second) };
+    assert!(std::ptr::eq(state_of(one).unwrap(), state_of(one).unwrap()));
+    assert!(!std::ptr::eq(
+        state_of(one).unwrap(),
+        state_of(other).unwrap()
+    ));
+    slot_made(one, 3, Some(&placed(0x3_0000_0000)), false);
+    assert!(queued(one, 3) && !queued(other, 3));
+    let kept = Arc::clone(one.passes_made().unwrap());
+    let tracked =
+        |state: &Arc<HeapState>| every_state().iter().any(|known| Arc::ptr_eq(known, state));
+    assert!(tracked(&kept));
+    assert_eq!(unsafe { release::<DescriptorHeap>(first) }, 0);
+    assert!(!tracked(&kept));
     assert_eq!(unsafe { release::<DescriptorHeap>(second) }, 0);
     drop(memory);
 }
@@ -219,7 +246,7 @@ fn pc_room_needs_the_pc_not_short() {
 /// may always.
 #[test]
 fn notes_which_slots_may_hold_footprints() {
-    let state = super::HeapState::new(130);
+    let state = HeapState::new(130);
     assert!(!state.spanned(0) && !state.spanned(129));
     state.mark_spanned(129, true);
     state.mark_spanned(64, true);
@@ -305,6 +332,38 @@ fn token_views_are_no_addresses() {
     let heap = unsafe { Object::<DescriptorHeap>::state(views) };
     assert_eq!(slot_made(heap, 2, Some(&view), false).len(), 0);
     assert!(!queued(heap, 2));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+}
+
+/// A slot made showing a buffer view is marked among the buffer slots and
+/// those changed; made again showing no buffer it leaves the first and is
+/// changed again; a slot that never showed one changes nothing; the
+/// pass's taking leaves none changed. No lock is taken for any of it.
+#[test]
+fn marks_buffer_slots_without_a_lock() {
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let mut resource = [0; 14];
+    resource[0] = 1;
+    resource[4] = 256;
+    let mut view = [0; 16];
+    view[10] = 0x5000;
+    view[11] = 0x2;
+    let buffer = TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    };
+    slot_made(heap, 4, Some(&buffer), false);
+    let state = state_of(heap).unwrap();
+    assert!(state.buffer_slots.is_marked(4));
+    assert_eq!(state.changed_buffers.take_marked(), [4]);
+    slot_made(heap, 4, None, false);
+    assert!(!state.buffer_slots.is_marked(4));
+    assert_eq!(state.changed_buffers.take_marked(), [4]);
+    slot_made(heap, 5, None, false);
+    assert_eq!(state.changed_buffers.take_marked(), Vec::<u32>::new());
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }

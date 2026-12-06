@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::Text;
 use ravana_programs::emit::rectangles::rectangle_stage;
 use ravana_programs::emit::translate::HostProgram;
 use windows::Win32::Graphics::Direct3D12::{
@@ -51,9 +51,10 @@ use super::state::{GraphicsState, QUADS, RECTANGLES, TRIANGLES};
 use super::translation::{self, Translation};
 use crate::resource::formats::element;
 
-/// Pipelines whose root signatures hold static samplers go through the
-/// library too at `1`.
-static LIBRARY_SAMPLERS: Flag = Flag::new("RAVANA_LIBRARY_STATIC_SAMPLERS", Rule::OnlyIfOne);
+/// Which pipelines whose root signatures hold static samplers go through
+/// the library: unset, those whose samplers the list places alike in every
+/// process; `1`, every one; `0`, none.
+static LIBRARY_SAMPLERS: Text = Text::new("RAVANA_LIBRARY_STATIC_SAMPLERS");
 
 /// D3D12's offset that appends an element after the one before it.
 const APPEND: u32 = u32::MAX;
@@ -339,6 +340,42 @@ fn layout_of(assembly: &Assembly<'_>, device: &ID3D12Device) -> Layout {
     )
 }
 
+/// The places in the driver's table of `layout`'s static samplers, where
+/// the list places them alike in every process; none without samplers or
+/// where it does not.
+fn sampler_places(layout: &Layout) -> Option<Vec<u32>> {
+    if !layout.has_samplers() {
+        return None;
+    }
+    super::samplers::primed_places(layout.samplers.iter().map(|sampler| &sampler.host))
+}
+
+/// Whether a pipeline whose static samplers hold `places` in the driver's
+/// table, none where the list does not place them alike in every process,
+/// goes around the library, as `RAVANA_LIBRARY_STATIC_SAMPLERS` says.
+fn around_library(places: Option<&[u32]>) -> bool {
+    match LIBRARY_SAMPLERS.get() {
+        Some("1") => false,
+        Some("0") => true,
+        _ => places.is_none(),
+    }
+}
+
+/// The serialized root signature `root` as a pipeline's name takes it:
+/// followed by `places`, its static samplers' places in the driver's
+/// table, which a pipeline built holds, so a pipeline kept is found again
+/// only where they match; as it is without.
+fn named_root(root: &[u8], places: Option<&[u32]>) -> Vec<u8> {
+    let mut named = root.to_vec();
+    if let Some(places) = places {
+        named.extend(b"static sampler places");
+        for place in places {
+            named.extend(place.to_le_bytes());
+        }
+    }
+    named
+}
+
 /// The host pipeline's own hash for `assembly`, as [`assemble`] names it on
 /// `device`, a card that tests depth bounds when `depth_bounds`, with no
 /// pipeline made: the kind, root signature, programs and state; why there
@@ -350,9 +387,13 @@ fn assembly_key(
     device: &ID3D12Device,
     depth_bounds: bool,
 ) -> Result<String, &'static str> {
-    let root = layout_of(assembly, device)
-        .serialize()
-        .map_err(|_| "a root signature the serializer refuses")?;
+    let layout = layout_of(assembly, device);
+    let root = named_root(
+        &layout
+            .serialize()
+            .map_err(|_| "a root signature the serializer refuses")?,
+        sampler_places(&layout).as_deref(),
+    );
     let first = assembly.stages[0].1.program.finished.container.as_slice();
     let pixel = assembly
         .stages
@@ -427,13 +468,15 @@ fn assemble(
     let device: ID3D12Device2 = device
         .cast()
         .map_err(|error| (error.message(), "a device without pipeline streams"))?;
+    let places = sampler_places(&layout);
+    let named = named_root(&root_bytes, places.as_deref());
     let parts = Parts {
         device: &device,
         library,
         root: &root,
-        root_bytes: &root_bytes,
+        root_bytes: &named,
     };
-    let samplers = layout.has_samplers() && !LIBRARY_SAMPLERS.on();
+    let samplers = layout.has_samplers() && around_library(places.as_deref());
     let first = &assembly.stages[0].1;
     let pixel = assembly
         .stages
@@ -847,7 +890,7 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::{D3D12_BLEND_DESC, D3D12_BLEND_SRC_ALPHA};
     use windows::core::BOOL;
 
-    use super::{adjusted_blend, inputs, shape};
+    use super::{adjusted_blend, around_library, inputs, named_root, shape};
     use crate::pipeline::intern;
     use crate::pipeline::state::{GraphicsState, InputElement};
 
@@ -955,5 +998,26 @@ mod tests {
             Some("only vertex, mesh, pixel and compute are translated")
         );
         assert!(shape(&[compute.clone(), compute]).is_err());
+    }
+
+    /// A root signature without static samplers is named as it is; with
+    /// their places, the places follow it, so other places name another
+    /// pipeline.
+    #[test]
+    fn sampler_places_name_their_pipelines() {
+        let root = [1_u8, 2, 3];
+        assert_eq!(named_root(&root, None), root);
+        let placed = named_root(&root, Some(&[4, 0]));
+        assert!(placed.starts_with(&root));
+        assert!(placed.ends_with(&[4, 0, 0, 0, 0, 0, 0, 0]));
+        assert_ne!(placed, named_root(&root, Some(&[0, 4])));
+    }
+
+    /// By default a pipeline whose samplers the list places alike in every
+    /// process goes through the library and one it does not goes around.
+    #[test]
+    fn placed_samplers_go_through_the_library() {
+        assert!(!around_library(Some(&[0, 1])));
+        assert!(around_library(None));
     }
 }

@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use super::lanes::Lanes;
 use super::query::{QueryOp, Step};
 use super::{
-    Body, COMMITTED_FIELDS, Commit, Listed, Meaning, Minimum, SPARES, STRUCTURE_VIEWS, Walk,
+    Body, COMMITTED_FIELDS, Commit, Listed, Mask, Meaning, Minimum, SPARES, STRUCTURE_VIEWS, Walk,
     first_ordinal, program_views, vector,
 };
 use crate::front::graph::reverse_postorder;
@@ -91,6 +91,7 @@ impl Planned {
             walk: self.ordinal,
             spare: self.spare,
             fields: self.fields,
+            target: 0,
         }
     }
 }
@@ -238,20 +239,33 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
             .outputs
             .iter()
             .find(|(_, meaning)| {
-                !matches!(meaning, Meaning::Hit | Meaning::Zero | Meaning::Distance)
+                !matches!(
+                    meaning,
+                    Meaning::Hit | Meaning::Zero | Meaning::Distance | Meaning::FrontDistance
+                )
             })
             .map(|&(_, meaning)| meaning),
         Some(body) => walk
             .outputs
             .iter()
-            .find(|&&(_, meaning)| meaning == Meaning::CandidateDistance)
+            .find(|&&(_, meaning)| {
+                matches!(meaning, Meaning::CandidateDistance | Meaning::FrontDistance)
+            })
             .or_else(|| {
-                body.candidates
-                    .iter()
-                    .find(|&&(_, meaning)| meaning == Meaning::Distance)
+                body.candidates.iter().find(|&&(_, meaning)| {
+                    matches!(meaning, Meaning::Distance | Meaning::FrontDistance)
+                })
             })
             .map(|&(_, meaning)| meaning),
     };
+    let fronts = walk
+        .outputs
+        .iter()
+        .filter(|&&(_, meaning)| meaning == Meaning::FrontDistance)
+        .count();
+    if fronts > 1 {
+        return Err(String::from("meanings: two front distances"));
+    }
     if let Some(meaning) = bad {
         return Err(format!(
             "meanings: {meaning:?} where this walk cannot give it"
@@ -315,8 +329,8 @@ pub(super) fn unique_op(program: &Program, offset: u32) -> Option<(usize, usize)
 }
 
 /// A body's checks: from C to J it is entered only at C and left only to
-/// J, inside the walk; it holds no node test and no LDS access; it writes
-/// its decision register and no output. Its instructions.
+/// J, inside the walk; its instructions pass [`body_ops`]; it writes its
+/// decision register. Its instructions.
 fn check_body(
     walk: &Walk,
     body: &Body,
@@ -371,18 +385,34 @@ fn check_body(
         }
     }
     let range = Range { c, j, blocks };
-    for op in range_ops(program, &range) {
+    body_ops(walk, program, &range)?;
+    if !range_ops(program, &range).any(|op| written(op, vector(body.decision)).is_some()) {
+        return Err(String::from(
+            "body: it does not write its decision register",
+        ));
+    }
+    commit_check(body, program, &range)?;
+    Ok(range)
+}
+
+/// The instructions of the body `range` of `walk` in `program` checked:
+/// no node test, no LDS access, no output written and no cross-lane
+/// operation but a first-lane read. A first-lane read takes a running
+/// lane's value as the console's does: in a loop serving one descriptor a
+/// pass each lane's own; elsewhere, for a descriptor's index or a stride
+/// the console takes as one for the wave, a lane's the console might have
+/// read, as the lanes running the body together are others on the host.
+fn body_ops(walk: &Walk, program: &Program, range: &Range) -> Result<(), String> {
+    for op in range_ops(program, range) {
         let offset = op.machine.offset;
         let name = op.machine.name();
         if name.starts_with("image_bvh") {
             return Err(format!("body: a node test at {offset:#x}"));
         }
-        match op.machine.encoding {
-            Encoding::Ds => return Err(format!("body: an LDS access at {offset:#x}")),
-            Encoding::Smem => return Err(format!("body: a scalar load at {offset:#x}")),
-            _ => {}
+        if op.machine.encoding == Encoding::Ds {
+            return Err(format!("body: an LDS access at {offset:#x}"));
         }
-        if across_lanes(op) {
+        if across_lanes(op) && name != "v_readfirstlane_b32" {
             return Err(format!(
                 "body: a cross-lane operation at {offset:#x} ({name})"
             ));
@@ -397,13 +427,7 @@ fn check_body(
             ));
         }
     }
-    if !range_ops(program, &range).any(|op| written(op, vector(body.decision)).is_some()) {
-        return Err(String::from(
-            "body: it does not write its decision register",
-        ));
-    }
-    commit_check(body, program, &range)?;
-    Ok(range)
+    Ok(())
 }
 
 /// Whether `op` is a vector ALU instruction.
@@ -1043,6 +1067,17 @@ fn node_tests(walk: &Walk, program: &Program, inside: &[bool]) -> Result<(), Str
         if !walk_ops().any(|op| op.machine.offset == test && op.read(vector(register)).is_some()) {
             return Err(String::from(
                 "least distance: the listed triangle test is not in the walk or does not read it",
+            ));
+        }
+    }
+    if let Mask::Register(sgpr) = walk.mask {
+        let register = Register::scalar(u16::from(sgpr));
+        if walk_ops().any(|op| written(op, register).is_some()) {
+            return Err(String::from("instance mask: the walk writes its register"));
+        }
+        if !walk_ops().any(|op| op.read(register).is_some()) {
+            return Err(String::from(
+                "instance mask: the walk does not read its register",
             ));
         }
     }

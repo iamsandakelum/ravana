@@ -3737,3 +3737,35 @@ fn submissions_sent_apart_keep_their_order() {
     super::levels::release(views);
     drop(memory);
 }
+
+/// Memory with no view at its address yet whose page mapping waits, its pool
+/// page there, is there ahead and reads as the pool page; once the mapping
+/// is no longer waiting it is neither.
+#[test]
+fn pages_read_through_their_waiting_mappings() {
+    use crate::memory::copy::{read_gap_ahead, whole_there_ahead};
+    use crate::queue::pages::{made_for_test, pending_for_test, pending_source};
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+    ravana_sys::safe::install();
+    let page = 64_usize << 10;
+    let shown = unsafe { VirtualAlloc(None, page, MEM_RESERVE, PAGE_NOACCESS) };
+    let pool = unsafe { VirtualAlloc(None, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!shown.is_null() && !pool.is_null());
+    unsafe { pool.cast::<u8>().write_bytes(0x5A, page) };
+    let (at, from) = (shown.expose_provenance(), pool.expose_provenance());
+    assert!(!whole_there_ahead(at, page));
+    let number = pending_for_test(&[(at as u64, from as u64, page as u64)]);
+    assert_eq!(pending_source(at as u64 + 5), Some(from as u64 + 5));
+    assert!(whole_there_ahead(at, page));
+    let mut read = vec![0_u8; page];
+    assert_eq!(read_gap_ahead(at, &mut read), None);
+    assert!(read.iter().all(|&byte| byte == 0x5A));
+    made_for_test(number);
+    assert_eq!(pending_source(at as u64), None);
+    assert!(!whole_there_ahead(at, page));
+    unsafe { VirtualFree(shown, 0, MEM_RELEASE) }.unwrap();
+    unsafe { VirtualFree(pool, 0, MEM_RELEASE) }.unwrap();
+}
