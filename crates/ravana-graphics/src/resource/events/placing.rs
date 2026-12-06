@@ -85,8 +85,38 @@ static QUEUE: Mutex<Vec<Arc<Late>>> = Mutex::new(Vec::new());
 /// then views of address 0, descriptions with no shape, textures with no
 /// footprints, uploads the drains let go in shadow with their bytes, drain
 /// lists recorded with the textures they filled, and the game's releases
-/// with the entries they took out.
-static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// with the entries they took out, and slots made null once a released
+/// texture's linger was over.
+static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// Where it counts slots made null after a released texture's linger.
+const NULLED: usize = 13;
+
+/// The frames a slot keeps showing a released texture: the title's own
+/// wait between a range's last view and its free.
+const LINGER_FRAMES: u64 = 2;
+
+/// The textures whose memory the title released, lingering in the slots
+/// showing them: each with the submission whose finish, every one before
+/// it finished too, ends its linger, and the frame it was released in.
+static LINGER: Mutex<Vec<(Arc<Hosted>, u64, u64)>> = Mutex::new(Vec::new());
+
+/// The frame a test has the registry in, read in place of the frames
+/// presented when not 0.
+#[cfg(test)]
+pub(crate) static FRAME_TESTED: AtomicU64 = AtomicU64::new(0);
+
+/// The frames presented, or a test's.
+fn frame() -> u64 {
+    #[cfg(test)]
+    {
+        let tested = FRAME_TESTED.load(Ordering::Relaxed);
+        if tested != 0 {
+            return tested;
+        }
+    }
+    crate::queue::presents()
+}
 
 /// Where [`COUNTS`] counts views of address 0.
 const NO_ADDRESS: usize = 4;
@@ -241,7 +271,9 @@ pub fn written(handle: usize) {
 /// memory goes, as it may be handed out again at once: the entries starting
 /// in it leave the registry, and their queued uploads are dropped, a read
 /// in progress thrown away when it ends; the slots showing their textures
-/// keep them, holding them, until they are made again.
+/// keep them, holding them, until they are made again or, while the
+/// registry serves, their linger is over, when the next drain makes them
+/// null, as `null_lingered` says.
 pub fn released(start: u64, len: u64) {
     if !on() {
         return;
@@ -249,11 +281,21 @@ pub fn released(start: u64, len: u64) {
     tell();
     COUNTS[RELEASES].fetch_add(1, Ordering::Relaxed);
     let end = start.saturating_add(len.max(1));
-    let gone = registry().let_go_range(start, end);
-    if gone == 0 {
+    let gone = registry().take_range(start, end);
+    if gone.is_empty() {
         return;
     }
-    COUNTS[RELEASED].fetch_add(u64::try_from(gone).unwrap_or(u64::MAX), Ordering::Relaxed);
+    COUNTS[RELEASED].fetch_add(
+        u64::try_from(gone.len()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    if serving() {
+        let (sent, at) = (crate::host::signalled() + 1, frame());
+        LINGER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(gone.into_iter().map(|hosted| (hosted, sent, at)));
+    }
     QUEUE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -265,6 +307,38 @@ pub fn released(start: u64, len: u64) {
             }
             !inside
         });
+}
+
+/// Makes null, on `host`, the slots of every visible view heap still
+/// showing a texture whose memory the title released, once its linger is
+/// over: every submission sent before the release's next has finished and
+/// two frames have gone by, as the console's slot names that memory until
+/// the title writes it again and the title waits so long before it frees
+/// a range; a slot made again from a record since shows what that record
+/// names and is left as it is.
+fn null_lingered(host: &Host) {
+    let (finished, now) = (host.finished(), frame());
+    let over: Vec<Arc<Hosted>> = {
+        let mut linger = LINGER.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = std::mem::take(&mut *linger);
+        let (over, still): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|&(_, sent, released)| sent <= finished && released + LINGER_FRAMES <= now);
+        *linger = still;
+        over.into_iter().map(|(hosted, _, _)| hosted).collect()
+    };
+    if over.is_empty() {
+        return;
+    }
+    crate::descriptor::heap::each_visible(|heap| {
+        let Some(pc) = heap.made_card_side() else {
+            return;
+        };
+        for slot in pc.holding_registry(|shown| over.iter().any(|gone| Arc::ptr_eq(shown, gone))) {
+            crate::descriptor::pc::null_slot(host, &pc, slot, None, pc.built_key(slot));
+            COUNTS[NULLED].fetch_add(1, Ordering::Relaxed);
+        }
+    });
 }
 
 /// Takes the entry at `address` out of the registry, its host texture left
@@ -293,6 +367,7 @@ pub fn drain(host: &Host) -> Option<HostList> {
         let_go(taken);
         return None;
     }
+    null_lingered(host);
     let sent = crate::host::signalled() + 1;
     let list = record_drain(host, &taken, sent);
     let mirrors = std::mem::take(&mut *MIRRORS.lock().unwrap_or_else(PoisonError::into_inner));
@@ -552,7 +627,7 @@ fn tell() {
 /// and the textures they filled; the game's releases and the entries
 /// they took out; the entries now.
 fn speak(_frames: u64, _long: bool) {
-    let events: [u64; 13] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let events: [u64; 14] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     let read = reads::take_counts();
     if events.iter().chain(&read).all(|&count| count == 0) {
         return;
@@ -578,6 +653,7 @@ fn speak(_frames: u64, _long: bool) {
         filled = events[COPIED],
         releases = events[RELEASES],
         released = events[RELEASED],
+        nulled = events[NULLED],
         serving = serving(),
         entries = entries(),
         "texture registry events in the last second"
