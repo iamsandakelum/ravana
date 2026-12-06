@@ -1084,9 +1084,9 @@ impl HostList {
 
     /// The list goes to the queue in the title's order: each laid copy's
     /// subresources take the layouts its barriers leave them in, an entry
-    /// whose layout before is not the one its subresources were in counted.
+    /// whose layout before is not the one its subresources were in counted
+    /// and, among the first, told.
     pub fn lay_submitted(&self) {
-        let mut disagreed = 0;
         for lay in &self.laid {
             let Some(kept) = lay.copy.laid() else {
                 continue;
@@ -1094,16 +1094,13 @@ impl HostList {
             let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
             let before = lay.layout[0];
             if before != crate::list::barrier::layouts::UNDEFINED
-                && kept.layout_of(lay.range).is_some_and(|was| was != before)
+                && let Some(was) = kept.layout_of(lay.range)
+                && was != before
             {
-                disagreed += 1;
+                crate::list::barrier::laid::disagreed(&lay.copy, lay.range, before, was);
             }
             kept.stated(lay.range, lay.layout[1]);
         }
-        crate::list::barrier::laid::tally(
-            crate::list::barrier::laid::Counted::Disagreed,
-            disagreed,
-        );
     }
 
     /// Gives back each depth copy whose twins this list wrote or whose
