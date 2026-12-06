@@ -1111,6 +1111,54 @@ fn clamped(
     })
 }
 
+/// Stamps the card's clock on `pc` of `host` for the program `program`
+/// names, with card times on; one load of the switch with them off.
+fn stamp(
+    host: &Host,
+    pc: &mut HostList,
+    program: impl FnOnce() -> crate::output::card_times::Program,
+) {
+    if crate::output::card_times::on() {
+        pc.time_work(host, program());
+    }
+}
+
+/// Where the indirect execution numbered `number` of `most` records of
+/// `kind`, `stride` bytes apart, at title `arguments`, at card address
+/// `source` in its copy, with the card address `counted` of its count when
+/// it has one and the place of a folded dispatch's word where its program
+/// takes one, reads its records on `recording`: clamped by the list's pass
+/// of many when it runs one record with no count, else alone, the card's
+/// clock stamped for the clamp first. None, recording nothing more, when
+/// neither can clamp them.
+fn clamped_reading(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    (kind, stride, most, number): (u32, u32, u32, u64),
+    (arguments, source, counted, place): (u64, u64, Option<u64>, Option<(u32, u32)>),
+) -> Option<Reading> {
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Own("indirect clamp")
+    });
+    let job = if place.is_some() { fold::FOLDED } else { kind };
+    let batched = (most == 1 && counted.is_none() && super::batch::TOGETHER.on())
+        .then(|| batched(host, pc, recording, (arguments, source, job)))
+        .flatten();
+    let records = Records {
+        kind,
+        stride,
+        most,
+        source,
+        offset: 0,
+        count: counted.map(|gpu| (gpu, 0)),
+        ahead: false,
+        trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
+        fold: place.is_some(),
+    };
+    batched.or_else(|| clamped(host, pc, recording, &records))
+}
+
 /// Records on `pc` the indirect execution by `signature` of what
 /// `reading` says.
 fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading) {
@@ -1560,22 +1608,13 @@ unsafe fn run_indirect(
     if kind != DISPATCH && most == 1 && count.is_none() {
         pc.targets.waited();
     }
-    let job = if place.is_some() { fold::FOLDED } else { kind };
-    let batched = (most == 1 && count.is_none() && super::batch::TOGETHER.on())
-        .then(|| batched(host, pc, &recording, (arguments, source, job)))
-        .flatten();
-    let records = Records {
-        kind,
-        stride,
-        most,
-        source,
-        offset: 0,
-        count: counted.map(|gpu| (gpu, 0)),
-        ahead: false,
-        trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
-        fold: place.is_some(),
-    };
-    let Some(reading) = batched.or_else(|| clamped(host, pc, &recording, &records)) else {
+    let Some(reading) = clamped_reading(
+        host,
+        pc,
+        &recording,
+        (kind, stride, most, number),
+        (arguments, source, counted, place),
+    ) else {
         dropped(Why::Unclamped);
         return;
     };
@@ -1600,6 +1639,9 @@ unsafe fn run_indirect(
     timed.part(Part::Bound);
     note_call(pc, pipeline, || format!("indirect {call:?} most {most}"));
     snap(host, pc, &watched, "before");
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Title(Arc::clone(&made))
+    });
     execute(pc, made_signature, &reading);
     timed.part(Part::Recorded);
     snap(host, pc, &watched, "after");

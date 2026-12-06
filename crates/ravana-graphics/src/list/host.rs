@@ -1339,6 +1339,11 @@ impl HostList {
         check("Reset", unsafe { self.allocator.Reset() })?;
         check("Reset", unsafe { self.list.Reset(&self.allocator, None) })?;
         self.open = true;
+        if crate::output::card_times::on()
+            && let Some(host) = crate::host::made()
+        {
+            crate::output::card_times::begun(host, &self.list, &mut self.card_times);
+        }
         Ok(())
     }
 
