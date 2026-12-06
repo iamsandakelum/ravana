@@ -15,6 +15,7 @@
 //! run as made, where the device takes enhanced barriers, are ordered
 //! after earlier work by one global barrier to the argument fetch.
 
+pub mod layouts;
 pub mod scopes;
 
 use std::ffi::c_void;
