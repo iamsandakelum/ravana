@@ -1,0 +1,216 @@
+//! Ravana's panels over the game's picture, shown and hidden with Ravana's
+//! own keys. F2 steps the status panel from hidden to a small counter of
+//! the frame rate, with the rate frame generation presents at in brackets
+//! while it runs, to the full panel of frame times, the card's work and
+//! memory, and back to hidden. `RAVANA_OVERLAY=0` turns the panels off.
+//!
+//! The panels must never cost the game a frame. These rules keep it so,
+//! and every change here keeps to them:
+//!
+//! 1. Nothing new runs on the game's threads, the submitting thread, the
+//!    submission line or the recording threads: no lock, no allocation, no
+//!    call into the system and no new work. While a panel of frame times
+//!    shows, a present notes its moment in a ring of fixed size with one
+//!    atomic step to claim a slot and one to fill it; every other figure is
+//!    read from counters kept already, or published by work that runs
+//!    already (the meter's once-a-second line, the sweep of the card's
+//!    room), with a store or two.
+//! 2. The figures are gathered and the panels drawn on one thread of the
+//!    overlay's own, at the lowest priority, run for efficiency on the
+//!    efficiency cores, and awake only while a panel shows. Four times a
+//!    second it reads the presents' moments; once a second the process's
+//!    memory, the card's budget and how busy its engines were; it redraws
+//!    the counter four times a second and the full panel twice, into
+//!    buffers kept from one drawing to the next, and hands the newest over
+//!    with one atomic swap, through the handoff module. It shares no lock
+//!    with the presenter and takes none a busy thread takes: a lock held by
+//!    a thread of the lowest priority could hold that thread up.
+//! 3. The presenter records one copy of each panel into the back buffer,
+//!    from the card's memory, where a panel is uploaded once each time it
+//!    changes. It never waits for a drawing and keeps showing the last one
+//!    while no newer one is ready. With no panel showing, a present reads
+//!    one atomic flag and does nothing more.
+//! 4. While frame generation runs, the panels also go into a layer of their
+//!    own, tagged as the interface frame generation lays over the frames
+//!    it makes, opaque where the panels are and clear elsewhere, so the
+//!    text it would smear by interpolating the picture shows sharp; the
+//!    layer is written only when a panel changes.
+//! 5. No present is added, no fence waited for and the card never stands
+//!    idle for a panel. Shown, a present spends under 0.05 ms of the
+//!    presenter's time and of the card's on the panels.
+//! 6. What the presenter spends on the panels is counted and told once a
+//!    second while one shows, by the overlay's thread, so a run compares
+//!    the frame rate with the panel shown and hidden.
+
+mod figures;
+mod frames;
+mod handoff;
+mod paint;
+mod panel;
+mod ring;
+mod sheets;
+mod shown;
+mod status;
+mod texels;
+mod worker;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use ravana_core::switches::{Flag, Rule};
+
+pub use figures::second;
+pub(crate) use sheets::Output;
+pub(crate) use shown::{Recorded, Shown};
+
+use handoff::Reader;
+use sheets::Slot;
+
+/// Whether the panels may show at all: `RAVANA_OVERLAY`, on unless 0.
+static OVERLAY: Flag = Flag::new("RAVANA_OVERLAY", Rule::OnUnlessZero);
+
+/// What shows, a bit for each panel; 0 while none does, all a present
+/// reads then.
+static SHOWING: AtomicU32 = AtomicU32::new(0);
+
+/// The bit of [`SHOWING`] for the counter.
+const COUNTER: u32 = 1;
+
+/// The bit of [`SHOWING`] for the full status panel.
+const STATUS: u32 = 2;
+
+/// The moment the presents' moments are counted from, set before the
+/// first panel shows.
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// The presents' moments while a panel shows.
+static RING: ring::Ring = ring::Ring::new();
+
+/// The output the presenter last drew panels into, as a word; 0 before.
+static OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// The presenter's end of the handoff, until the presenter takes it.
+static READER: Mutex<Option<Reader<Slot>>> = Mutex::new(None);
+
+/// Whether the presenter asks for a layer for frame generation.
+static LAYER_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// What the presenter spent on the panels since the last line: presents,
+/// nanoseconds, uploads, the bytes the card copied, and the longest
+/// present's nanoseconds.
+static SPENT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Where [`SPENT`] counts presents.
+const PRESENTS: usize = 0;
+
+/// Where it counts nanoseconds.
+const NANOS: usize = 1;
+
+/// Where it counts uploads.
+const UPLOADS: usize = 2;
+
+/// Where it counts the bytes the card copied.
+const BYTES: usize = 3;
+
+/// Where it keeps the longest present's nanoseconds.
+const LONGEST: usize = 4;
+
+/// One of Ravana's keys for its panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// F1, the settings menu.
+    Menu,
+    /// F2, the status panel.
+    Status,
+    /// F3, the extended figures.
+    Extended,
+}
+
+/// Takes a press of one of Ravana's panel keys: F2 steps the status panel
+/// from hidden to the counter, to the full panel, to hidden. Nothing while
+/// `RAVANA_OVERLAY=0`.
+pub fn pressed(key: Key) {
+    if !OVERLAY.on() {
+        return;
+    }
+    EPOCH.get_or_init(Instant::now);
+    if key == Key::Status {
+        let step = |showing: u32| {
+            let next = match showing & (COUNTER | STATUS) {
+                0 => COUNTER,
+                COUNTER => STATUS,
+                _ => 0,
+            };
+            Some((showing & !(COUNTER | STATUS)) | next)
+        };
+        let before = SHOWING
+            .try_update(Ordering::AcqRel, Ordering::Acquire, step)
+            .unwrap_or_else(|before| before);
+        let now = match before & (COUNTER | STATUS) {
+            0 => "the counter",
+            COUNTER => "the full panel",
+            _ => "hidden",
+        };
+        tracing::info!(target: "host", now, "F2: the status panel");
+    }
+    worker::wake();
+}
+
+/// Notes a present the title made at `now`, while a panel shows; with
+/// none, one atomic read and nothing more.
+pub fn presented(now: Instant) {
+    if SHOWING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(epoch) = EPOCH.get() else {
+        return;
+    };
+    let micros = now.saturating_duration_since(*epoch).as_micros();
+    RING.note(u64::try_from(micros).unwrap_or(u64::MAX));
+}
+
+/// Whether any panel shows.
+pub(crate) fn showing() -> bool {
+    SHOWING.load(Ordering::Relaxed) != 0
+}
+
+/// Tells the overlay's thread the output the presenter draws panels into,
+/// as a word.
+fn tell_output(word: u64) {
+    OUTPUT.store(word, Ordering::Release);
+}
+
+/// Hands the presenter's end of the handoff to the presenter.
+fn give_reader(reader: Reader<Slot>) {
+    *READER.lock().unwrap_or_else(PoisonError::into_inner) = Some(reader);
+}
+
+/// The presenter's end of the handoff, the first time it asks after the
+/// overlay's thread started; none before, or while the thread hands it.
+fn take_reader() -> Option<Reader<Slot>> {
+    READER.try_lock().ok()?.take()
+}
+
+/// Asks the overlay's thread for a layer for frame generation.
+fn want_layer() {
+    if !LAYER_WANTED.load(Ordering::Relaxed) {
+        LAYER_WANTED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Counts what a present spent on the panels: `spent` of the presenter's
+/// time, `bytes` the card copies, and an upload when `uploaded`.
+fn note_spent(spent: Duration, bytes: u64, uploaded: bool) {
+    let nanos = u64::try_from(spent.as_nanos()).unwrap_or(u64::MAX);
+    SPENT[PRESENTS].fetch_add(1, Ordering::Relaxed);
+    SPENT[NANOS].fetch_add(nanos, Ordering::Relaxed);
+    SPENT[BYTES].fetch_add(bytes, Ordering::Relaxed);
+    if uploaded {
+        SPENT[UPLOADS].fetch_add(1, Ordering::Relaxed);
+    }
+    SPENT[LONGEST].fetch_max(nanos, Ordering::Relaxed);
+}

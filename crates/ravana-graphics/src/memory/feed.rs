@@ -239,6 +239,11 @@ pub fn made() -> bool {
     RANGE[1].load(Ordering::Acquire) != 0
 }
 
+/// The bytes of the card buffer, 0 before it is made.
+pub fn card_bytes() -> u64 {
+    FED.get().map_or(0, |copy| copy.buffer().size)
+}
+
 /// Whether title memory `[at, at + length)` lies in the fed heap.
 pub fn holds(at: u64, length: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);

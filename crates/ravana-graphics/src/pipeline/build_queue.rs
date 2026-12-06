@@ -522,6 +522,11 @@ pub fn queued() -> u64 {
     QUEUE.queued()
 }
 
+/// Host pipelines the workers made so far.
+pub fn made_so_far() -> u64 {
+    MADE.load(Ordering::Relaxed)
+}
+
 /// Records queued and not made now, as the hold on a first start counts
 /// them.
 fn waiting() -> usize {
