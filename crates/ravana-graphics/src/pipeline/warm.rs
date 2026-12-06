@@ -13,12 +13,13 @@
 //! `shipped:` or `pack:`, it is of that book instead, in its folder under
 //! the book's own. `ship` writes the book of the compute pipelines the game
 //! ships, [`super::shipped`], of the archive in `RAVANA_GAME_DIR` and of
-//! this process's image; `pack` the book of the graphics pipelines of its
-//! pipeline pack, [`super::pack`]. `library` makes, on every core and
-//! through the pipeline library, every pipeline the list [`KEEP_LIST`] in
-//! the pipelines folder names, so the library keeps each, and saves it
-//! once at the end: the warm's builds before it leave each in the driver's
-//! own cache, so making it again takes little.
+//! this process's image and the game's libraries beside it; `pack` the
+//! book of the graphics pipelines of its pipeline pack, [`super::pack`].
+//! `library` makes, on every core and through the pipeline library, every
+//! pipeline the list [`KEEP_LIST`] in the pipelines folder names, so the
+//! library keeps each, and saves it once at the end: the warm's builds
+//! before it leave each in the driver's own cache, so making it again
+//! takes little.
 //!
 //! ```text
 //! shipped <pipelines>                that book written, when asked to ship
@@ -60,6 +61,11 @@ use super::{host_build, library, shipped};
 /// Keeps what the process makes in the pipeline library and saves it at
 /// the end: `RAVANA_WARM_LIBRARY=1`.
 static WARM_LIBRARY: Flag = Flag::new("RAVANA_WARM_LIBRARY", Rule::OnlyIfOne);
+
+/// Runs the process quietly, on the efficiency cores at their lowest
+/// clocks, as a warm going on while the game plays asks:
+/// `RAVANA_WARM_QUIET=1`.
+static WARM_QUIET: Flag = Flag::new("RAVANA_WARM_QUIET", Rule::OnlyIfOne);
 
 /// How often the process's memory is looked at while it builds.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
@@ -279,7 +285,8 @@ fn tell_hosts(
 
 /// Writes the book of the compute pipelines the game in `RAVANA_GAME_DIR`
 /// ships, of its shader archive and of this process's image, the game's
-/// own prepared, and tells how many it holds; the process's exit code.
+/// own prepared, with its libraries beside it, and tells how many it
+/// holds; the process's exit code.
 fn ship() -> u32 {
     let game = std::env::var_os("RAVANA_GAME_DIR").map(PathBuf::from);
     let image = std::env::current_exe().ok();
@@ -289,7 +296,7 @@ fn ship() -> u32 {
     let written = shipped::write(
         &folder.join(shipped::FOLDER),
         &game.join(shipped::ARCHIVE),
-        &image,
+        &shipped::images_of(&image),
     );
     match written {
         Ok(count)
@@ -428,6 +435,9 @@ fn keep() -> u32 {
 /// pipelines or of its pipeline pack's graphics pipelines; the process's
 /// exit code.
 pub fn run(spec: &str) -> u32 {
+    if WARM_QUIET.on() {
+        let _ = ravana_sys::process::run_quietly();
+    }
     let Some((named, request)) = parse(spec) else {
         return UNREAD_REQUEST;
     };

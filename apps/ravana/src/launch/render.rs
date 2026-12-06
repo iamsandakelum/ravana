@@ -1224,8 +1224,8 @@ fn context(screen: &Screen) -> String {
 
 /// The keys at the foot: those that do the most first, and how to move
 /// quietly on the right. On the settings page Enter fetches the download
-/// chosen when its files are not here, and the arrows change no
-/// download.
+/// chosen when its files are not here, D fetches DLSS's files where the RTX
+/// card lacks them, and the arrows change no download.
 fn keys(screen: &Screen) -> Row {
     let key = |name: &str, does: &str, last: bool| {
         [
@@ -1241,29 +1241,31 @@ fn keys(screen: &Screen) -> Row {
         ]
     };
     match screen.page {
-        Page::Settings => Row::line(
-            [
-                key(
-                    "Enter",
-                    if screen.fetches().is_some() {
-                        "fetch"
-                    } else {
-                        "play"
-                    },
-                    false,
-                ),
-                key("Esc", "quit", false),
-                key("G", "game", false),
-                key("S", "saves", false),
-                key("L", "log", false),
-                key("R", "reset", true),
-            ]
-            .concat(),
-            match Item::ALL.get(screen.row) {
-                Some(Item::Get(_)) => "arrows choose",
-                _ => "arrows choose and change",
-            },
-        ),
+        Page::Settings => {
+            let enter = if screen.fetches().is_some() {
+                "fetch"
+            } else {
+                "play"
+            };
+            let dlss = screen.wants_dlss().then(|| key("D", "get DLSS", false));
+            Row::line(
+                std::iter::once(key("Enter", enter, false))
+                    .chain(dlss)
+                    .chain([
+                        key("Esc", "quit", false),
+                        key("G", "game", false),
+                        key("S", "saves", false),
+                        key("L", "log", false),
+                        key("R", "reset", true),
+                    ])
+                    .flatten()
+                    .collect(),
+                match Item::ALL.get(screen.row) {
+                    Some(Item::Get(_)) => "arrows choose",
+                    _ => "arrows choose and change",
+                },
+            )
+        }
         Page::Saves => Row::line(
             [key("Enter", "do", false), key("Esc", "back", true)].concat(),
             "arrows choose",
@@ -1866,7 +1868,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use ravana_core::choices;
-    use ravana_core::graphics::{DlssMode, RayTracing, Upscaling};
+    use ravana_core::graphics::RayTracing;
     use ravana_core::panel::{
         COLOURED, Glyphs, NARROWEST, PLAIN, Tone, square_glyph, stray_glyphs, visible_width,
     };
@@ -1919,17 +1921,18 @@ mod tests {
         (now, if days < 0 { at - shift } else { at + shift })
     }
 
-    /// The screen the design draws: DLSS Balanced set and every download
-    /// here, four saves the newest written yesterday at 23:12 and changed
-    /// since the six backups, the newest made today at 13:50, and the log
-    /// of the last start, today at 14:02, holding two warnings; Ravana's
-    /// home shown where it is on any PC.
+    /// The screen the design draws: the upscaling left to Ravana, DLSS
+    /// Balanced on the laptop's RTX card, and its row chosen, every
+    /// download here, four saves the newest written yesterday at 23:12 and
+    /// changed since the six backups, the newest made today at 13:50, and
+    /// the log of the last start, today at 14:02, holding two warnings;
+    /// Ravana's home shown where it is on any PC.
     fn designed() -> Screen {
         let mut screen = screen();
         let home = PathBuf::from(r"%LOCALAPPDATA%\Ravana");
         screen.config.home = home.clone();
         screen.file = Some(home.join("ravana.toml"));
-        screen.config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
+        screen.row = row_of(choices::Setting::Upscaling);
         screen.kept = Extra::ALL.to_vec();
         let (today, newest) = clock_at(-1, 23, 12);
         screen.today = Some(today);
@@ -1984,15 +1987,15 @@ mod tests {
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
-│ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   preset              balanced · not yet           │ upscaling                          the game's own by default │
-│ » upscaling         < DLSS Balanced > · 1484x835   │   the game's own          as the console                     │
-│   frame generation    off                          │   DLAA                    2560x1440 · every pixel            │
+│   preset              balanced · DLSS Balanced     │ upscaling                                    auto by default │
+│ » upscaling         < auto > · DLSS Balanced       │ ● auto                    DLSS Balanced · 1484x835           │
+│   frame generation    off                          │   the game's own          as the console                     │
+│   ray tracing         off · no rays                │   DLAA                    2560x1440 · every pixel            │
 │   frame rate          30 a second · as the console │   DLSS Quality            1706x960 · 44% of the pixels       │
-│   display             fullscreen                   │ ● DLSS Balanced           1484x835 · 34% of the pixels       │
+│   display             fullscreen                   │   DLSS Balanced           1484x835 · 34% of the pixels       │
 │   output              auto · 2560x1440             │   DLSS Performance        1280x720 · 25% of the pixels       │
-│   textures            auto · not yet               │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
+│   textures            auto · on demand             │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
 │   card memory         auto · 8 GB on this card     │ Enter starts the game                                        │
 │   dark areas          0.8 · Ravana's default       │ · the 4 saves are backed up first                            │
 │   console             Xbox Series X                │ · the pipelines are built before play                        │
@@ -2015,18 +2018,18 @@ mod tests {
     const DESIGNED_NARROW: &str = "\
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · ready to play                                        1.0.2.1 · Xbox Series X │
-├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
-│   preset              balanced · not yet           │ upscaling    the game's own by default │
-│ » upscaling         < DLSS Balanced > · 1484x835   │ DLSS draws the scene smaller and       │
+│   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
+│ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and       │
 │   frame generation    off                          │ NVIDIA's model rebuilds the detail at  │
-│   frame rate          30 a second · as the console │ the output's size; the game's own      │
-│   display             fullscreen                   │ upscaler is the one the console uses.  │
+│   ray tracing         off · no rays                │ the output's size; the game's own      │
+│   frame rate          30 a second · as the console │ upscaler is the one the console uses.  │
+│   display             fullscreen                   │ ● auto                                 │
 │   output              auto · 2560x1440             │   the game's own                       │
-│   textures            auto · not yet               │   DLAA                    2560x1440    │
+│   textures            auto · on demand             │   DLAA                    2560x1440    │
 │   card memory         auto · 8 GB on this card     │   DLSS Quality            1706x960     │
-│   dark areas          0.8 · Ravana's default       │ ● DLSS Balanced           1484x835     │
+│   dark areas          0.8 · Ravana's default       │   DLSS Balanced           1484x835     │
 │   console             Xbox Series X                │   DLSS Performance        1280x720     │
 │   pipelines           built before play            │   DLSS Ultra Performance  853x480      │
 ├────────────────────────────────────────────────────┤ Enter starts the game                  │
@@ -2159,29 +2162,36 @@ mod tests {
         }
     }
 
-    /// With ray tracing on the card's ray-tracing hardware, where the
-    /// game's rays bring the light the dark areas' fill light stands in for,
-    /// the dark areas row is greyed like the rows this build lacks and
-    /// reads not with ray tracing, every other line as the design draws it;
-    /// chosen, its right pane says it takes effect only with ray tracing
-    /// off and what Enter does says the game's rays light shaded places;
-    /// chosen or not, the lines align at every width.
+    /// With ray tracing on the card's ray-tracing hardware, set by hand,
+    /// where the game's rays bring the light the dark areas' fill light
+    /// stands in for, the ray tracing row reads hardware as not in this
+    /// build yet and the dark areas row is greyed like the rows this build
+    /// lacks and reads not with ray tracing, every other line as the design
+    /// draws it; chosen, its right pane says it takes effect only with ray
+    /// tracing off and what Enter does says the game's rays light shaded
+    /// places; chosen or not, the lines align at every width.
     #[test]
     fn dark_areas_step_aside_for_ray_tracing() {
         let mut screen = designed();
         screen.config.graphics.ray_tracing = RayTracing::Hardware;
         let lines = render(&screen, 118, 32, &PLAIN);
         let design: Vec<&str> = DESIGNED_WIDE.lines().collect();
-        let row = design
-            .iter()
-            .position(|line| line.contains("dark areas"))
-            .unwrap();
+        let at = |label: &str| design.iter().position(|line| line.contains(label)).unwrap();
+        let (row, rays) = (at("dark areas"), at("ray tracing"));
         assert_eq!(
             lines[row],
             "│   dark areas          0.8 · not with ray tracing   │ · the 4 saves are backed up first                            │"
         );
-        for (at, line) in lines.iter().enumerate().filter(|&(at, _)| at != row) {
-            assert_eq!(line, design[at], "{at}");
+        assert_eq!(
+            lines[rays],
+            "│   ray tracing         hardware · not yet           │   DLAA                    2560x1440 · every pixel            │"
+        );
+        for (index, line) in lines
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| index != row && index != rays)
+        {
+            assert_eq!(line, design[index], "{index}");
         }
         let coloured = render(&screen, 118, 32, &COLOURED);
         assert!(
@@ -2274,11 +2284,11 @@ mod tests {
     }
 
     /// At 118 columns the frame takes the console's rows as the design packs
-    /// them: the panes and the keys from 23 lines, the one line of facts in
-    /// the title's section at 24, then with a rule of its own, a line of
-    /// facts more for each line to 28, what the row does in its band from 29
-    /// with two lines of facts, three at 30 and all four at 31, what it is
-    /// by default on a line of its own under that from 32, then the newest
+    /// them: the panes and the keys from 24 lines, the one line of facts in
+    /// the title's section at 25, then with a rule of its own, a line of
+    /// facts more for each line to 29, what the row does in its band from 30
+    /// with two lines of facts, three at 31 and all four at 32, what it is
+    /// by default on a line of its own under that from 33, then the newest
     /// saves a line each, after which the frame ends at its last row. On a
     /// lower console the list scrolls around the row chosen, the keys stay,
     /// and the credits go only below nine lines.
@@ -2296,18 +2306,18 @@ mod tests {
             let shows = |text: &str| lines.iter().any(|line| line.starts_with(text));
             let has = |text: &str| lines.iter().any(|line| line.contains(text));
             let height = match room {
-                33 => 32,
-                38.. => 37,
+                34 => 33,
+                39.. => 38,
                 _ => room,
             };
             assert_eq!(lines.len(), height, "{room}: {lines:#?}");
             let (expected, band, saves) = match room {
-                ..=23 => (0, false, 0),
-                24 | 25 => (1, false, 0),
-                26..=28 => (room - 24, false, 0),
-                29 | 30 => (room - 27, true, 0),
-                31..=33 => (4, true, 0),
-                34..=37 => (4, true, room - 33),
+                ..=24 => (0, false, 0),
+                25 | 26 => (1, false, 0),
+                27..=29 => (room - 25, false, 0),
+                30 | 31 => (room - 28, true, 0),
+                32..=34 => (4, true, 0),
+                35..=38 => (4, true, room - 34),
                 _ => (4, true, 4),
             };
             let seen = facts.iter().filter(|fact| shows(fact)).count();
@@ -2318,8 +2328,8 @@ mod tests {
                 "{room}"
             );
             assert_eq!(
-                shows("│ The game's own by default.  "),
-                room >= 32,
+                shows("│ Auto by default.  "),
+                room >= 33,
                 "{room}: {lines:#?}"
             );
             let listed = lines
@@ -2327,7 +2337,7 @@ mod tests {
                 .filter(|line| line.contains(" · written "))
                 .count();
             assert_eq!(listed, saves, "{room}: {lines:#?}");
-            if room == 24 {
+            if room == 25 {
                 assert!(lines[2].starts_with("│ graphics"), "{lines:#?}");
             }
             if room >= 7 {
@@ -2338,9 +2348,21 @@ mod tests {
                 assert!(lines[lines.len() - 1].starts_with('╰'), "{room}");
                 assert_eq!(has("Released under"), room >= 9, "{room}");
                 let panes = if room >= 9 { room - 8 } else { room - 6 };
-                assert_eq!(has(" more"), (2..15).contains(&panes), "{room}: {lines:#?}");
+                assert_eq!(
+                    has(" more"),
+                    (2..Item::ALL.len() + 1).contains(&panes),
+                    "{room}: {lines:#?}"
+                );
             }
         }
+    }
+
+    /// The place of `setting`'s row among the settings page's rows.
+    fn row_of(setting: choices::Setting) -> usize {
+        Item::ALL
+            .iter()
+            .position(|item| *item == Item::Setting(setting))
+            .unwrap()
     }
 
     /// The text of the band under the panes of `lines`, a frame of two
@@ -2378,24 +2400,24 @@ mod tests {
     #[test]
     fn band_fills_its_lines() {
         let mut settings = designed();
-        settings.row = 0;
+        settings.row = row_of(choices::Setting::Preset);
         assert_eq!(
             band_of(&render(&settings, 118, 32, &PLAIN)),
-            [Item::ALL[0].about(), "Not in this build yet."]
+            [choices::Setting::Preset.about(), "Balanced by default."]
         );
-        settings.row = 5;
+        settings.row = row_of(choices::Setting::Output);
         assert_eq!(
             band_of(&render(&settings, 118, 32, &PLAIN)),
-            [Item::ALL[5].about(), "Auto by default."]
+            [choices::Setting::Output.about(), "Auto by default."]
         );
-        settings.row = 1;
+        settings.row = row_of(choices::Setting::Upscaling);
         let upscaling = [
             "DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler",
             "is the one the console uses.",
         ];
         assert_eq!(band_of(&render(&settings, 118, 32, &PLAIN)), upscaling);
         let mut taller = upscaling.to_vec();
-        taller.push("The game's own by default.");
+        taller.push("Auto by default.");
         assert_eq!(band_of(&render(&settings, 118, 40, &PLAIN)), taller);
         let mut game = game_page(designed());
         game.game_row = game
@@ -2661,23 +2683,23 @@ mod tests {
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
-│ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   preset              balanced · not yet           │ get FSR                                   AMD FSR SDK v2.4.0 │
-│   upscaling           DLSS Balanced · 1484x835     │ Enter fetches FSR                                            │
+│   preset              balanced · DLSS Balanced     │ get FSR                                   AMD FSR SDK v2.4.0 │
+│   upscaling           auto · DLSS Balanced         │ Enter fetches FSR                                            │
 │   frame generation    off                          │ · about 83 MB from AMD's GitHub                              │
-│   frame rate          30 a second · as the console │ · every file checked by AMD's signature                      │
-│   display             fullscreen                   │ · kept in Ravana's data folder                               │
-│   output              auto · 2560x1440             │ · then back here saying what was kept                        │
-│   textures            auto · not yet               │ then Enter starts the game                                   │
-│   card memory         auto · 8 GB on this card     │ · the 4 saves are backed up first                            │
-│   dark areas          0.8 · Ravana's default       │ · the pipelines are built before play                        │
-│   console             Xbox Series X                │ · DLSS rebuilds 1484x835 to 2560x1440                        │
-│   pipelines           built before play            │ · fullscreen on the 2560x1600 display                        │
-├────────────────────────────────────────────────────┤ · 30 frames a second, each shown 8 times                     │
-│   get DLSS            ready · Streamline v2.14.16  │ · 13.5 GiB of memory, as on a Series X                       │
-│ » get FSR             not here · about 83 MB       │ · this window becomes the game's panel                       │
-│   get D3D12           not here · about 3 MB        │ · no frames generated between the game's                     │
+│   ray tracing         off · no rays                │ · every file checked by AMD's signature                      │
+│   frame rate          30 a second · as the console │ · kept in Ravana's data folder                               │
+│   display             fullscreen                   │ · then back here saying what was kept                        │
+│   output              auto · 2560x1440             │ then Enter starts the game                                   │
+│   textures            auto · on demand             │ · the 4 saves are backed up first                            │
+│   card memory         auto · 8 GB on this card     │ · the pipelines are built before play                        │
+│   dark areas          0.8 · Ravana's default       │ · DLSS rebuilds 1484x835 to 2560x1440                        │
+│   console             Xbox Series X                │ · fullscreen on the 2560x1600 display                        │
+│   pipelines           built before play            │ · 30 frames a second, each shown 8 times                     │
+├────────────────────────────────────────────────────┤ · 13.5 GiB of memory, as on a Series X                       │
+│   get DLSS            ready · Streamline v2.14.16  │ · this window becomes the game's panel                       │
+│ » get FSR             not here · about 83 MB       │ · no frames generated between the game's                     │
+│   get D3D12           not here · about 3 MB        │ · Ravana plans for the card's 8 GB                           │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
 │ signature. Nothing uses it yet.                                                                                   │
@@ -2711,8 +2733,8 @@ mod tests {
 │   Lighting                                medium · console   │ · this window becomes the game's panel             │
 │   Fog and light shafts                    max · console      │ · no frames generated between the game's           │
 │   Light through thin surfaces             high · console     │ · Ravana plans for the card's 8 GB                 │
-│   Lighting of fog                         medium · console   │ · shaded places get 0.8 of the bounced light       │
-│   and 69 more                                                │ · Ctrl+C in the panel closes the game and saves    │
+│   Lighting of fog                         medium · console   │ · the game's light is drawn without rays           │
+│   and 69 more                                                │ · shaded places get 0.8 of the bounced light       │
 ├──────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────┤
 │ Detail and reach of the shadows the sun casts.                                                                    │
 │ A change takes effect when the game next resets its picture, a short pause.                                       │

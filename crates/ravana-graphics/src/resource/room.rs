@@ -114,6 +114,19 @@ impl Account {
             .is_ok()
     }
 
+    /// Takes `bytes` when the use with them, what was taken since the
+    /// last reading counted, stays at or under `line`: whether they were
+    /// taken.
+    pub fn take_under(&self, bytes: u64, line: u64) -> bool {
+        let used = self.used.load(Ordering::Relaxed);
+        self.since
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |since| {
+                let after = since.saturating_add(bytes);
+                (used.saturating_add(after) <= line).then_some(after)
+            })
+            .is_ok()
+    }
+
     /// Gives back `bytes` taken since the last reading.
     pub fn give_back(&self, bytes: u64) {
         let _ = self
@@ -157,6 +170,40 @@ static TARGETS_SETTLE: Number = Number::new("RAVANA_CARD_ROOM_FOR_TARGETS_SETTLE
 /// for copies of game-filled textures, whatever its line:
 /// `RAVANA_ROOM_REAL`, on unless 0.
 static ROOM_REAL: Flag = Flag::new("RAVANA_ROOM_REAL", Rule::OnUnlessZero);
+
+/// Whether a texture the title shows is never held back for room: with no
+/// room on the card or in the PC's
+/// memory its copy is made from the levels that fit 256 KiB and grows once
+/// there is room, the room kept for buffer copies and render targets left
+/// to them, so a texture with no room outside it is made small rather than
+/// taking it: `RAVANA_SHOWN_ALWAYS`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests take shown textures as never held back only when a test has it"
+    )
+)]
+static SHOWN_ALWAYS: Flag = Flag::new("RAVANA_SHOWN_ALWAYS", Rule::OnUnlessZero);
+
+/// Whether a test has shown textures never held back whatever the switch
+/// says.
+#[cfg(test)]
+pub(crate) static SHOWN_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a texture the title shows is never held back for room, as
+/// `RAVANA_SHOWN_ALWAYS` says; in tests only as a test has it, so the tests
+/// of holding back keep running the pass that holds back.
+pub fn shown_always() -> bool {
+    #[cfg(test)]
+    {
+        SHOWN_TESTED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        SHOWN_ALWAYS.on()
+    }
+}
 
 /// How near its budget the card's use may come while it has room.
 const NEAR_BUDGET: u64 = 256 << 20;
@@ -503,6 +550,51 @@ pub fn count_card(bytes: u64) {
     CARD.count(bytes);
 }
 
+/// The least margin between the card's budget and its target.
+const MARGIN_LEAST: u64 = 256 << 20;
+
+/// The card's target, what everything Ravana puts on it aims to stay
+/// under: its known budget less a sixteenth of it, at least 256 MiB; 0
+/// with no budget known.
+pub fn target() -> u64 {
+    let budget = BUDGET.load(Ordering::Relaxed);
+    budget.saturating_sub((budget / 16).max(MARGIN_LEAST))
+}
+
+/// Whether `bytes` more on the card keep its use, with what was taken
+/// since the last reading, at or under its target; yes with no budget
+/// known. Nothing is taken.
+pub fn stays_under_target(bytes: u64) -> bool {
+    BUDGET.load(Ordering::Relaxed) == 0 || CARD.in_use().saturating_add(bytes) <= target()
+}
+
+/// Takes `bytes` of the card's memory when its use with them, what was
+/// taken since the last reading counted, stays at or under its target,
+/// or with no budget known, counted then: whether they were taken.
+pub fn take_under_target(bytes: u64) -> bool {
+    if BUDGET.load(Ordering::Relaxed) == 0 {
+        CARD.count(bytes);
+        return true;
+    }
+    CARD.take_under(bytes, target())
+}
+
+/// Whether `bytes` of the card's memory may go to a copy that has its
+/// variant in the PC's memory the card reads, a streamed buffer's
+/// allotment, a buffer taken as the card's or the alias pool's copy:
+/// while the card's use with them, what was taken since the last reading
+/// counted, stays at or under four fifths of its budget, the last fifth
+/// left to textures and targets; taken when they may, and with no budget
+/// known counted and allowed.
+pub fn may_place(bytes: u64) -> bool {
+    let budget = BUDGET.load(Ordering::Relaxed);
+    if budget == 0 {
+        CARD.count(bytes);
+        return true;
+    }
+    CARD.take_under(bytes, budget / 5 * 4)
+}
+
 /// Takes `bytes` of the PC's memory the card reads for a copy: when they
 /// fit under that memory's line, or no line is known. The PC being short
 /// of memory refuses no copy, as a refusal frees nothing and leaves the
@@ -665,6 +757,12 @@ pub fn sweep_due() -> bool {
     now_ms() >= LAST.load(Ordering::Relaxed).saturating_add(EVERY_MS)
 }
 
+/// The line copies are kept under on the card for its `budget` bytes, as
+/// the sweep reads it: [`line()`] with `RAVANA_TEXTURE_ROOM_PERCENT`.
+pub fn card_line(budget: u64) -> u64 {
+    line(budget, ROOM_PERCENT.get())
+}
+
 /// The line copies are kept under for `budget` bytes: with
 /// `RAVANA_TEXTURE_ROOM_PERCENT` that share of it, 50 to 97; otherwise the
 /// budget less the larger of 768 MiB and a twentieth, never under nine
@@ -725,7 +823,7 @@ fn read_figures(
         let line = if memory.budget == 0 {
             0
         } else {
-            line(memory.budget, ROOM_PERCENT.get())
+            card_line(memory.budget)
         };
         (
             (memory.used, line),
@@ -760,7 +858,10 @@ const TELL_EVERY_MS: u64 = 5_000;
 /// process's memory goes: its working set, its private bytes and its peak;
 /// the accounts and whether the PC is short; and the copies: textures on
 /// the card and in the PC's memory, those waiting for room, buffer copies,
-/// windows, card sides, exact copies and the exact copies' pool.
+/// windows, card sides, exact copies and the exact copies' pool; with the
+/// texture pool's blocks on the card and their bytes no texture holds, the
+/// card-level textures cut from them, and the copies on the card made
+/// apart from them, so its parts sum to the card's use.
 fn tell(now: u64, short: bool) {
     let last = TOLD.load(Ordering::Relaxed);
     if now < last + TELL_EVERY_MS
@@ -778,8 +879,22 @@ fn tell(now: u64, short: bool) {
     let exact = crate::memory::exact::totals();
     let pooled = crate::memory::exact::pooled();
     let (sides, window_sides, _, _) = crate::memory::card::totals();
+    let blocks = super::pool::card_blocks();
+    let blocks_bytes: u64 = blocks.iter().map(|pool| pool.0).sum();
+    let blocks_free: u64 = blocks.iter().map(|pool| pool.2 + pool.3).sum();
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
+    crate::output::overlay::memory_told(&[
+        mib(card.0),
+        mib(card.1),
+        mib(pc.0),
+        mib(pc.1),
+        mib(blocks_bytes),
+        mib(blocks_free),
+        mib(textures.apart.1),
+        mib(sides + window_sides),
+        mib(exact.1),
+    ]);
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), blocks_mib = mib(blocks_bytes), blocks_free_mib = mib(blocks_free), card_levels_mib = mib(textures.card_levels.1), apart_textures_mib = mib(textures.apart.1), "where memory goes");
 }
 
 /// Sweeps the copies as a submission starts, at most once a second: the
@@ -812,6 +927,10 @@ pub fn sweep(host: &Host) {
     let memory = host.adapter().and_then(crate::video::video_memory);
     let status = ravana_sys::memory::status().ok();
     let short = read_figures(memory, status);
+    if let Some(memory) = memory.filter(|memory| memory.budget != 0) {
+        let line = card_line(memory.budget);
+        super::detail::look(host, (memory.used, memory.budget, line), now);
+    }
     let frame = crate::queue::presents();
     let times = idle_times();
     let (idle, cap) = memory.map_or((times.unknown, None), |memory| {

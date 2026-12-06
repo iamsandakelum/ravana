@@ -18,11 +18,16 @@ use ravana_core::switches::{Flag, Rule};
 
 use super::census::{self, Class};
 use super::copy::Copy;
-use super::factory::{self, Kind};
+use super::factory;
 use super::taken::{READERS, Reader};
 use crate::host::Host;
 
-/// Whether the alias pool is the card's: `RAVANA_OWNED_POOL`, only with 1.
+/// Whether the alias pool is the card's: `RAVANA_OWNED_POOL`, only with 1,
+/// until the opening's card loss with taken buffers beside it is fixed.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests own the pool only where a test turns it on")
+)]
 static OWNED_POOL: Flag = Flag::new("RAVANA_OWNED_POOL", Rule::OnlyIfOne);
 
 #[cfg(test)]
@@ -51,8 +56,12 @@ enum Counted {
 /// Where [`COUNTS`] counts reads.
 const READ: usize = Counted::Read as usize;
 
+/// Where [`COUNTS`] counts copies placed in the PC's memory the card
+/// reads, the card past four fifths of its budget.
+const IN_PC: usize = READ + READERS;
+
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = READ + READERS;
+const COUNTED: usize = IN_PC + 1;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -68,14 +77,17 @@ fn count(at: usize, amount: u64) {
     COUNTS[at].fetch_add(amount, Ordering::Relaxed);
 }
 
-/// Whether the pool is the card's: `RAVANA_OWNED_POOL`, or a test on this
-/// thread that turned it on.
+/// Whether the pool is the card's: `RAVANA_OWNED_POOL`, only with 1; in
+/// tests only where a test on the thread turned it on.
 pub fn wanted() -> bool {
     #[cfg(test)]
-    if TESTED.get() {
-        return true;
+    {
+        TESTED.get()
     }
-    OWNED_POOL.on()
+    #[cfg(not(test))]
+    {
+        OWNED_POOL.on()
+    }
 }
 
 /// Whether all of `[start, start + length)` lies in one reservation of the
@@ -96,10 +108,13 @@ pub fn made(host: &Host, start: u64, length: u64) -> Option<Arc<Copy>> {
         return None;
     }
     let size = length.next_multiple_of(COPY_STEP);
-    let Some(buffer) = factory::make(host, Kind::Unordered, size) else {
+    let Some((buffer, on_card)) = factory::placeable(host, size) else {
         count(Counted::NoMemory as usize, 1);
         return None;
     };
+    if !on_card {
+        count(IN_PC, 1);
+    }
     crate::removal::name(&buffer.resource, || {
         format!("the alias pool at {start:#x}, {length} bytes, the card's")
     });
@@ -136,6 +151,7 @@ fn speak(_frames: u64, _long: bool) {
         read_fills = counts[READ],
         read_title_copies = counts[READ + 1],
         read_refreshes = counts[READ + 2],
+        in_pc = counts[IN_PC],
         "the alias pool's buffers, the card's, in the last second"
     );
 }

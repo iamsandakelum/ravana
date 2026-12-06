@@ -8,11 +8,13 @@ use std::ffi::c_void;
 use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
 use windows::core::Interface;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    Budget, admission, caught_up, forget_heap, frame_bytes, frame_cap, hold_back, nulled,
-    placed_at, placed_span, slot_made, span_left, state_of, table_slot, texture_object,
+    Admitted, Budget, HeapState, admission, bursts, caught_up, every_state, forget_heap,
+    frame_bytes, frame_cap, hold_back, nulled, placed_at, placed_span, slot_made, span_left,
+    state_of, table_slot, texture_object,
 };
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
@@ -117,7 +119,6 @@ fn queues_nulled_slots() {
     assert!(early.fresh.iter().all(|due| due.slot != 9));
     let late = state.backlog.lock().unwrap().scan(frame + 72);
     assert!(late.fresh.iter().any(|due| due.slot == 9));
-    drop(state);
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }
@@ -125,7 +126,7 @@ fn queues_nulled_slots() {
 /// A slot the title makes showing a placed texture is queued and one
 /// showing nothing is not; a table's read takes it out; the title's
 /// write queues it again and a write of nothing takes it out; a sampler
-/// heap keeps no backlog; a heap let go starts again empty.
+/// heap keeps no backlog.
 #[test]
 fn queues_texture_slots() {
     let views = title_heap(0, 16);
@@ -146,8 +147,6 @@ fn queues_texture_slots() {
     assert!(state_of(sampler_heap).is_none());
     slot_made(heap, 5, Some(&texture), false);
     assert!(queued(heap, 5));
-    forget_heap(heap);
-    assert!(!queued(heap, 5));
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
     assert_eq!(unsafe { release::<DescriptorHeap>(samplers) }, 0);
@@ -172,26 +171,76 @@ fn heaps_let_go_forget_their_slots() {
     drop(memory);
 }
 
+/// Each view heap keeps its own state, made once: asked twice it is the
+/// same, and two heaps placed at one start at once keep theirs apart, a
+/// slot queued in one not queued in the other; a heap let go takes its
+/// state out of those every heap's readers look at.
+#[test]
+fn heaps_keep_states_of_their_own() {
+    let mut memory = vec![0_u64; 16 * 4];
+    let at = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let (first, second) = (placed_heap(16, at), placed_heap(16, at));
+    let one = unsafe { Object::<DescriptorHeap>::state(first) };
+    let other = unsafe { Object::<DescriptorHeap>::state(second) };
+    assert!(std::ptr::eq(state_of(one).unwrap(), state_of(one).unwrap()));
+    assert!(!std::ptr::eq(
+        state_of(one).unwrap(),
+        state_of(other).unwrap()
+    ));
+    slot_made(one, 3, Some(&placed(0x3_0000_0000)), false);
+    assert!(queued(one, 3) && !queued(other, 3));
+    let kept = Arc::clone(one.passes_made().unwrap());
+    let tracked =
+        |state: &Arc<HeapState>| every_state().iter().any(|known| Arc::ptr_eq(known, state));
+    assert!(tracked(&kept));
+    assert_eq!(unsafe { release::<DescriptorHeap>(first) }, 0);
+    assert!(!tracked(&kept));
+    assert_eq!(unsafe { release::<DescriptorHeap>(second) }, 0);
+    drop(memory);
+}
+
 /// Spec 06 3.20 with no room, as the reference's pass decides: slots are
 /// held back 4,000 frames over the milliseconds since the last pass, from
 /// 16 to 256; with room on the card a slot is made on the card; without
 /// it a slot whose texture has its copy is refreshed there while copies
 /// are refreshed when full, the others made in the PC's memory while it
-/// has room and held back while it has none.
+/// has room and held back while it has none, or made small on the card
+/// when textures shown are never held back.
 #[test]
 fn holds_slots_back_without_room() {
     assert_eq!(hold_back(0), 256);
     assert_eq!(hold_back(16), 250);
     assert_eq!(hold_back(100), 40);
     assert_eq!(hold_back(1_000), 16);
-    assert_eq!(admission((true, false), false, true), Some(false));
-    assert_eq!(admission((true, false), true, false), Some(false));
-    assert_eq!(admission((false, false), true, true), Some(false));
-    assert_eq!(admission((false, true), true, true), Some(false));
-    assert_eq!(admission((false, true), false, true), Some(true));
-    assert_eq!(admission((false, true), true, false), Some(true));
-    assert_eq!(admission((false, false), true, false), None);
-    assert_eq!(admission((false, false), false, true), None);
+    for shown in [false, true] {
+        let small = shown.then_some(Admitted::Small);
+        assert_eq!(
+            admission((true, false), false, true, shown),
+            Some(Admitted::Card)
+        );
+        assert_eq!(
+            admission((true, false), true, false, shown),
+            Some(Admitted::Card)
+        );
+        assert_eq!(
+            admission((false, false), true, true, shown),
+            Some(Admitted::Card)
+        );
+        assert_eq!(
+            admission((false, true), true, true, shown),
+            Some(Admitted::Card)
+        );
+        assert_eq!(
+            admission((false, true), false, true, shown),
+            Some(Admitted::Pc)
+        );
+        assert_eq!(
+            admission((false, true), true, false, shown),
+            Some(Admitted::Pc)
+        );
+        assert_eq!(admission((false, false), true, false, shown), small);
+        assert_eq!(admission((false, false), false, true, shown), small);
+    }
 }
 
 /// The pass's rooms: with the card full and the PC's memory under its
@@ -219,7 +268,7 @@ fn pc_room_needs_the_pc_not_short() {
 /// may always.
 #[test]
 fn notes_which_slots_may_hold_footprints() {
-    let state = super::HeapState::new(130);
+    let state = HeapState::new(130);
     assert!(!state.spanned(0) && !state.spanned(129));
     state.mark_spanned(129, true);
     state.mark_spanned(64, true);
@@ -265,9 +314,14 @@ fn frame_passes_share_their_time_and_bytes() {
 /// A pass catches up with its switch on, 1,024 or more slots due, room
 /// for copies and the PC not short of memory: three times its time and
 /// bytes; not with fewer due, for a bake, without room, while short, or
-/// with the switch off.
+/// with the switch off. With textures shown never held back a pass takes
+/// a burst of 256 or more due slots so, but not for a bake.
 #[test]
 fn passes_catch_up_on_long_backlogs() {
+    assert!(bursts(256, false, true));
+    assert!(!bursts(255, false, true));
+    assert!(!bursts(4_096, true, true));
+    assert!(!bursts(4_096, false, false));
     let budget = Budget {
         milliseconds: 16,
         bytes: 192 << 20,
@@ -305,6 +359,38 @@ fn token_views_are_no_addresses() {
     let heap = unsafe { Object::<DescriptorHeap>::state(views) };
     assert_eq!(slot_made(heap, 2, Some(&view), false).len(), 0);
     assert!(!queued(heap, 2));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+}
+
+/// A slot made showing a buffer view is marked among the buffer slots and
+/// those changed; made again showing no buffer it leaves the first and is
+/// changed again; a slot that never showed one changes nothing; the
+/// pass's taking leaves none changed. No lock is taken for any of it.
+#[test]
+fn marks_buffer_slots_without_a_lock() {
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let mut resource = [0; 14];
+    resource[0] = 1;
+    resource[4] = 256;
+    let mut view = [0; 16];
+    view[10] = 0x5000;
+    view[11] = 0x2;
+    let buffer = TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    };
+    slot_made(heap, 4, Some(&buffer), false);
+    let state = state_of(heap).unwrap();
+    assert!(state.buffer_slots.is_marked(4));
+    assert_eq!(state.changed_buffers.take_marked(), [4]);
+    slot_made(heap, 4, None, false);
+    assert!(!state.buffer_slots.is_marked(4));
+    assert_eq!(state.changed_buffers.take_marked(), [4]);
+    slot_made(heap, 5, None, false);
+    assert_eq!(state.changed_buffers.take_marked(), Vec::<u32>::new());
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }

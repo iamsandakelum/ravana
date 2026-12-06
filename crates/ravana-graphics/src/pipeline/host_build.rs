@@ -49,6 +49,7 @@ use super::record::{Made, Record};
 use super::root::{self, Layout, StageRoots, Visibility};
 use super::state::{GraphicsState, QUADS, RECTANGLES, TRIANGLES};
 use super::translation::{self, Translation};
+use crate::draw::plan::TablePlan;
 use crate::resource::formats::element;
 
 /// Which pipelines whose root signatures hold static samplers go through
@@ -78,14 +79,17 @@ static DEPTH_BOUNDS_DROPPED: AtomicU32 = AtomicU32::new(0);
 /// The refusals said once, by reason.
 static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// A stage of a host pipeline: its shader, its translation and where its
-/// bindings went.
+/// A stage of a host pipeline: its shader, its translation, what its
+/// program reads of its tables and where its bindings went.
 #[derive(Debug)]
 pub struct StageBinding {
     /// The shader.
     pub shader: Arc<Shader>,
     /// Its translation.
     pub translation: Arc<Translation>,
+    /// What its program reads of its descriptor tables, worked out once
+    /// for every call that binds it.
+    pub plan: TablePlan,
     /// Where its user data and root views went.
     pub roots: StageRoots,
 }
@@ -516,6 +520,7 @@ fn assemble(
             .zip(layout.stages)
             .map(|((shader, translation), roots)| StageBinding {
                 shader: Arc::clone(shader),
+                plan: TablePlan::of(&translation.resources, &translation.program.views),
                 translation: Arc::clone(translation),
                 roots,
             })

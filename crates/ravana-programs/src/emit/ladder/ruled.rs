@@ -1,0 +1,208 @@
+//! The programs the ladder's default order takes otherwise than every
+//! other, by their short keys: a program whose console wave is its unit of
+//! work, a probe, a tile, a sprite or a block of clusters whose 64 lanes
+//! reduce, test or walk together, is widened as built before anything
+//! else, as is one with no exact local form whose lanes choose a whole
+//! tile's, cell's or box's result, where an approximate form draws blocks
+//! out of place; a program whose wave-wide values steer its branches is
+//! widened after its exact forms and before any approximate one; and a
+//! program whose waves only allocate is taken in local waves first, where
+//! its halves' exchange of the reservation through shared memory was seen
+//! to lose tiles on the host. Every other program reaches widening last of
+//! all, after the approximate local forms, as widening puts group barriers
+//! inside branches and loops.
+
+/// How the default order takes a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ruled {
+    /// Widened as built before any other form.
+    WaveFirst,
+    /// Widened as built after its exact forms, before the approximate ones.
+    AfterExact,
+    /// In local waves first, where the allocation idiom holds.
+    LocalFirst,
+}
+
+/// The programs widened before any other form: the hair shadow masks, the
+/// irradiance cache's two shades, the local lights' transmission tiles,
+/// the light atlas sprites, the sky probe fallbacks, the light clusters,
+/// the six tiled shadow renderers whose wave-wide tests pick one filter
+/// for a block, and the triangle heap's relocations, whose scan reads the
+/// whole group's counts; then the seven other tiled cascade and misc
+/// shadow renderers, whose local forms are not exact, so that every tile
+/// of the sun's shadow takes its filter as the console does; then the
+/// programs of the whole-wave table whose local forms are not exact and
+/// whose lanes choose a whole tile's, cell's or box's result: the shadow
+/// cascades' two tile clears, the traced shadows' tile classification and
+/// screen-space rays, the sun shadow's vertical denoise, the deferred
+/// indirect light's three fallbacks, its voxel resolve, ray bin offsets
+/// and probe irradiance, the traced reflections' two tilings, ray bin
+/// offsets and volumetrics resolve, the material tiles' first classifier,
+/// the intensity-based light clusters, the light atlas trail, the
+/// scattering gathers and ray tile sort, the water's optical depth, the
+/// two fire resolves and the four liquid trail decal spawns. The table's
+/// distant vehicle light culls and lens flare scans, which choose sprites
+/// and no tile, take the order every other program takes.
+const WAVE_FIRST: [u64; 49] = [
+    0x0A5E_CFEE_6B79_E13B,
+    0xA53A_7977_FE76_2268,
+    0xBE14_E72D_8636_2031,
+    0x6F22_5B64_1C5B_0708,
+    0x2561_AF95_77C4_7289,
+    0xB795_3A05_B189_DFC1,
+    0xD3E5_B737_EA7C_C150,
+    0xF133_E35E_FED2_A48A,
+    0x20B7_8EE1_2ECD_B57D,
+    0xCE79_E9EB_A7AE_0348,
+    0xFA0B_D10A_35BF_EF3C,
+    0x922E_1D0E_E1E1_9A85,
+    0xBE6C_E5D8_49D5_1127,
+    0x0238_4A60_FDA6_F2D0,
+    0xD7DB_5773_1ADA_919B,
+    0xAB54_55FC_6ABB_804F,
+    0x191E_CAED_66EE_A3B1,
+    0x31D7_0320_7B51_549A,
+    0xABD7_A221_0689_8C66,
+    0x1D44_A723_BDEB_BF27,
+    0xB4B0_4272_3270_7598,
+    0xEAB9_6ED5_D168_4967,
+    0x0C02_8454_B585_43F0,
+    0x2620_6188_6907_2A85,
+    0xEB9A_057A_81D1_8C42,
+    0x58EA_F4A1_7110_2E0A,
+    0xF8F7_1293_0C60_6707,
+    0x40BC_5FD0_52AC_FDF4,
+    0x294E_7CDD_91EB_D1F1,
+    0xA893_B565_F109_94B2,
+    0x2809_DB6C_31DE_483D,
+    0x0A5D_4F90_47B3_DCE4,
+    0xA14C_1DA4_BE7B_9837,
+    0x5E7C_D6D3_557A_6C35,
+    0x9D1D_228B_02E5_6A96,
+    0x89ED_0B98_1F99_573C,
+    0xBAD0_1F53_F532_48E5,
+    0x55D2_BCE9_1EC9_ABCC,
+    0xC06A_A621_12FF_BA4C,
+    0xB271_1644_CA55_66CC,
+    0x0903_8027_4598_5664,
+    0xA1BF_269D_5B19_F025,
+    0xA929_1095_52CE_1E84,
+    0x2E92_491C_2AE5_472B,
+    0xDA90_3250_B26C_2B55,
+    0x13FE_788A_3C12_362F,
+    0x6D0D_87C9_4738_9C8D,
+    0xA90B_4F95_3443_A7F4,
+    0xEC19_B58C_520A_DD6C,
+];
+
+/// The programs widened after their exact forms: the two decal resolves,
+/// the density and diffusion gathers, the shader bin offsets and the
+/// opaque tiling.
+const AFTER_EXACT: [u64; 6] = [
+    0xC418_3D3C_BEE2_8E8E,
+    0xE4A9_F58E_3ACF_CF7B,
+    0x1369_8681_2880_CEAD,
+    0x8DD8_D739_047F_E557,
+    0xCE23_78E5_E871_1AAD,
+    0x2CC4_C197_EE29_E291,
+];
+
+/// The programs taken in local waves first: the water's tile lists.
+const LOCAL_FIRST: [u64; 1] = [0x1AA2_47ED_3653_B616];
+
+/// The programs of several console waves a group whose first lanes may
+/// reserve on a counter in the group's LDS with the allocation idiom's
+/// further rules: the meshlets' and the plain triangle collections and the
+/// decal trails' vertex and box builds, whose LDS dwords one lane writes
+/// and another reads between two of the console's barriers are touched only
+/// by atomics or by one lane alone, so a host wave reserving its own slots
+/// there keeps every order the program relies on.
+const LDS_COUNTERS: [u64; 4] = [
+    0x6B82_BC7D_2201_6CB5,
+    0x6832_A9DA_15C2_E584,
+    0x1D43_4307_D981_352A,
+    0x3B02_415F_67C6_B0D8,
+];
+
+/// The programs that run two console lanes a host thread before any other
+/// form when the switch takes lane pairs: the tiled shadow renderers
+/// widened first without the switch, two or four console waves a group
+/// using no LDS, whose wave-wide tests pick one filter for a block: the six
+/// the spec runs so, then the seven other cascade and misc renderers.
+const LANE_PAIRS: [u64; 13] = [
+    0xF133_E35E_FED2_A48A,
+    0x20B7_8EE1_2ECD_B57D,
+    0xCE79_E9EB_A7AE_0348,
+    0xFA0B_D10A_35BF_EF3C,
+    0x922E_1D0E_E1E1_9A85,
+    0xBE6C_E5D8_49D5_1127,
+    0xD7DB_5773_1ADA_919B,
+    0xAB54_55FC_6ABB_804F,
+    0x191E_CAED_66EE_A3B1,
+    0x31D7_0320_7B51_549A,
+    0xABD7_A221_0689_8C66,
+    0x1D44_A723_BDEB_BF27,
+    0xB4B0_4272_3270_7598,
+];
+
+/// Whether the program of short key `key` runs two console lanes a host
+/// thread when the switch takes lane pairs.
+pub(super) fn lane_paired(key: u64) -> bool {
+    LANE_PAIRS.contains(&key)
+}
+
+/// Whether the program of short key `key` may reserve on a counter in its
+/// group's LDS.
+pub(super) fn lds_counter(key: u64) -> bool {
+    LDS_COUNTERS.contains(&key)
+}
+
+/// How the default order takes the program of short key `key`; none for
+/// the order every other program takes.
+pub(super) fn ruled(key: u64) -> Option<Ruled> {
+    if WAVE_FIRST.contains(&key) {
+        Some(Ruled::WaveFirst)
+    } else if AFTER_EXACT.contains(&key) {
+        Some(Ruled::AfterExact)
+    } else if LOCAL_FIRST.contains(&key) {
+        Some(Ruled::LocalFirst)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ruled, lane_paired, lds_counter, ruled};
+
+    /// The programs sharing a counter in LDS are found by their short keys,
+    /// and no other.
+    #[test]
+    fn lds_counters_are_found_by_short_key() {
+        assert!(lds_counter(0x1D43_4307_D981_352A));
+        assert!(lds_counter(0x6B82_BC7D_2201_6CB5));
+        assert!(!lds_counter(0x3C19_6D81_ECA7_FF15));
+    }
+
+    /// The programs run two console lanes a host thread are found by their
+    /// short keys, each also widened first, and no other.
+    #[test]
+    fn lane_pairs_are_found_by_short_key() {
+        assert!(lane_paired(0xF133_E35E_FED2_A48A));
+        assert!(lane_paired(0xBE6C_E5D8_49D5_1127));
+        assert!(lane_paired(0x191E_CAED_66EE_A3B1));
+        assert_eq!(ruled(0xF133_E35E_FED2_A48A), Some(Ruled::WaveFirst));
+        assert!(!lane_paired(0xD3E5_B737_EA7C_C150));
+    }
+
+    /// A program of each rule is found by its short key, and one of none.
+    #[test]
+    fn programs_are_ruled_by_short_key() {
+        assert_eq!(ruled(0xD3E5_B737_EA7C_C150), Some(Ruled::WaveFirst));
+        assert_eq!(ruled(0x8DD8_D739_047F_E557), Some(Ruled::AfterExact));
+        assert_eq!(ruled(0x1AA2_47ED_3653_B616), Some(Ruled::LocalFirst));
+        assert_eq!(ruled(0x191E_CAED_66EE_A3B1), Some(Ruled::WaveFirst));
+        assert_eq!(ruled(0xBAD0_1F53_F532_48E5), Some(Ruled::WaveFirst));
+        assert_eq!(ruled(0x3C19_6D81_ECA7_FF15), None);
+    }
+}

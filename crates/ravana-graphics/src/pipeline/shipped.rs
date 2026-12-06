@@ -1,10 +1,11 @@
 //! The book of the compute pipelines the game ships, which `ravana warm`
 //! builds ahead of play with no earlier run: a warm process asked
 //! `RAVANA_WARM=ship` reads every container of the game's shader archive,
-//! and every container the game's executable holds as it is, cuts each to
-//! the container's own size, as the title passes a container, keeps those
-//! holding a compute program, each once by its BLAKE3, in the archive's
-//! order and then the executable's, and writes them as the book of created
+//! and every container the game's executable and its libraries hold as
+//! they are, cuts each to the container's own size, as the title passes a
+//! container, keeps those holding a compute program, each once by its
+//! BLAKE3, in the archive's order and then the images', and writes them as
+//! the book of created
 //! pipelines is written, in [`FOLDER`] under the book's folder, each file
 //! whole beside its place and then put there, the shaders first. A compute
 //! pipeline's record is its one shader, so each is keyed as the title's
@@ -153,23 +154,64 @@ fn write_book(folder: &Path, containers: &[Vec<u8>]) -> std::io::Result<()> {
     put(folder, book::PIPELINES, &pipelines)
 }
 
+/// The executable at `image` and the libraries beside it that are the
+/// game's, in name order: every one but Ravana's own.
+pub fn images_of(image: &Path) -> Vec<std::path::PathBuf> {
+    let mut libraries: Vec<std::path::PathBuf> = image
+        .parent()
+        .and_then(|folder| std::fs::read_dir(folder).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let library = path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"));
+            let ours = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with("ravana"));
+            library && !ours
+        })
+        .collect();
+    libraries.sort();
+    std::iter::once(image.to_path_buf())
+        .chain(libraries)
+        .collect()
+}
+
 /// Writes in `folder` the book of the compute pipelines of the shader
-/// archive at `archive` and of the executable at `image`; how many it
-/// holds.
+/// archive at `archive` and of the executable and libraries at `images`;
+/// how many it holds. An image that cannot be read gives none.
 ///
 /// # Errors
 ///
-/// When either file cannot be read or the book cannot be written.
-pub fn write(folder: &Path, archive: &Path, image: &Path) -> std::io::Result<usize> {
+/// When the archive cannot be read or the book cannot be written.
+pub fn write(
+    folder: &Path,
+    archive: &Path,
+    images: &[std::path::PathBuf],
+) -> std::io::Result<usize> {
     let data = std::fs::read(archive)?;
     let from_archive = unpacked(&data, computes);
     drop(data);
-    let image = std::fs::read(image)?;
-    let from_image = raw(&image)
-        .into_iter()
-        .filter(|container| computes(container))
-        .collect();
-    let containers = once(from_archive, from_image);
+    let mut from_images = Vec::new();
+    for image in images {
+        let Ok(bytes) = std::fs::read(image) else {
+            continue;
+        };
+        from_images.extend(
+            raw(&bytes)
+                .into_iter()
+                .filter(|container| computes(container))
+                .map(<[u8]>::to_vec),
+        );
+    }
+    let containers = once(
+        from_archive,
+        from_images.iter().map(Vec::as_slice).collect(),
+    );
     write_book(folder, &containers)?;
     Ok(containers.len())
 }

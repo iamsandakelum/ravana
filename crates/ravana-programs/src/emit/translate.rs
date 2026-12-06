@@ -15,6 +15,7 @@ use crate::emit::binding::{StructureView, UserWord, WordKind};
 use crate::emit::console_signature::{self, ConsoleSignatures};
 use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
 use crate::emit::ladder::{Emitted, Ladder, Rung};
+use crate::emit::named::whole_mesh_records;
 use crate::emit::program::Finished;
 use crate::emit::samplers::StaticSampler;
 use crate::emit::switches::LadderSwitches;
@@ -179,13 +180,14 @@ pub fn translate_lifted(
     options: &Options,
     lift: Lift,
 ) -> (Result<HostProgram, TranslateError>, Option<Rung>) {
-    match readied(data) {
+    match readied(data, options) {
         Ok((container, program, prepared, signatures)) => {
             let ladder = Ladder {
                 native: &program,
                 signatures: &signatures,
                 options,
                 digest: container.digest,
+                key: lift::key(data),
                 accc_only: container.part(Tag::DXIL).is_none(),
                 modes: LowerModes::default(),
             };
@@ -241,28 +243,33 @@ fn lifted_run(
 }
 
 /// The container `data` holds, its program, the program readied by the
-/// front end and its signatures.
+/// front end and its signatures; where `options` take mesh records whole,
+/// the tessellation pass stores them so.
 ///
 /// # Errors
 ///
 /// Returns why the container cannot be read, the front end's error, or a
 /// signature the translation does not take.
-fn readied(
-    data: &[u8],
-) -> Result<(Container<'_>, native::Program, Prepared, ConsoleSignatures), TranslateError> {
+fn readied<'a>(
+    data: &'a [u8],
+    options: &Options,
+) -> Result<(Container<'a>, native::Program, Prepared, ConsoleSignatures), TranslateError> {
     let container = Container::parse(data)?;
     let part = container
         .part(Tag::DXIL)
         .or_else(|| container.part(Tag::ACCC))
         .ok_or(ShaderError::Malformed(NO_PART))?;
     let programs = native::programs(part)?;
-    let program = programs
+    let mut program = programs
         .into_iter()
         .find(|program| kind_of(program.stage).is_some())
         .ok_or(Refusal {
             offset: 0,
             reason: NO_STAGE,
         })?;
+    if options.switches.mesh_records {
+        whole_mesh_records(lift::key(data), &mut program);
+    }
     let prepared = prepare(&program)?;
     let signatures = signatures_of(&container, program.stage)?;
     Ok((container, program, prepared, signatures))

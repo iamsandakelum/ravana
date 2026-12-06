@@ -1,11 +1,15 @@
 //! The allocation idiom checked over compute programs in console waves of
 //! 64 lanes: slots reserved by the first lane for a count of the wave, or
 //! for a sum a whole-wave section makes, every lane taking the base plus
-//! its place, hold; a count stored as data does not.
+//! its place, hold; a count stored as data does not. With the further
+//! rules a place times a size by a 24-bit multiply-add, a guarded write
+//! read under its own guard and, for a group sharing a counter in LDS, a
+//! reservation there hold too.
 
-use super::check_local_idiom;
-use crate::encode::{int, mubuf, sop1, sopp, vgpr, vop1, vop2, vop3, vopc};
-use crate::lower::card::{Around, DESCRIPTOR, UAV_VIEW, descriptor, viewing};
+use super::{Rules, check_local_idiom};
+use crate::encode::{int, mubuf, sop1, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc};
+use crate::lower::card::{Around, DESCRIPTOR, MINUS_ONE, UAV_VIEW, descriptor, viewing};
+use crate::lower::halves_tests::shared;
 use crate::lower::sections_tests::reduction;
 use crate::native;
 use crate::prepare::prepare;
@@ -49,6 +53,12 @@ const SLOT: u32 = 4;
 /// The VGPR a thread stores.
 const DATA: u32 = 5;
 
+/// The VGPR an LDS reservation's address is made in.
+const COUNTER: u32 = 6;
+
+/// The VGPR a lane's number is counted in.
+const LANE_NUMBER: u32 = 7;
+
 /// The words of a compute program in console waves of 64 lanes: `total`
 /// makes the count of the wave in [`COUNT`]; the first lane, found by its
 /// number, adds it to the buffer's first dword and every lane takes the
@@ -57,26 +67,81 @@ const DATA: u32 = 5;
 fn reserving(total: &[u32], after: &[u32]) -> Vec<u32> {
     let mut reservation = mubuf("buffer_atomic_add", RESERVED, 0, DESCRIPTOR, NULL, 0);
     reservation[0] |= GLC;
+    reserving_by(
+        total,
+        (&elected_by_thread(), &reservation),
+        &plain_slot(),
+        after,
+    )
+}
+
+/// The words making each lane's byte offset in [`SLOT`]: the base in
+/// [`BASE`] plus the lane's place in [`PLACE`], four bytes a place.
+fn plain_slot() -> Vec<u32> {
+    vec![
+        vop2("v_add_nc_u32", SLOT, BASE, PLACE),
+        vop2("v_lshlrev_b32", SLOT, int(2), SLOT),
+    ]
+}
+
+/// The words electing the wave's first lane by its thread id: its number
+/// found, compared with each lane's thread id, `EXEC` saved and narrowed
+/// to the lane.
+fn elected_by_thread() -> Vec<u32> {
+    vec![
+        sop1("s_ff1_i32_b64", FIRST_FOUND, EXEC_LOW),
+        vopc("v_cmp_eq_u32", FIRST_FOUND, 0),
+        sop1("s_and_saveexec_b64", SAVED, VCC_LOW),
+    ]
+}
+
+/// The words electing the wave's first lane by its lane number, which
+/// `v_mbcnt` counts of the constant mask -1 into [`LANE_NUMBER`].
+fn elected_by_lane() -> Vec<u32> {
+    [
+        vop3("v_mbcnt_lo_u32_b32", LANE_NUMBER, MINUS_ONE, int(0)).to_vec(),
+        vop3(
+            "v_mbcnt_hi_u32_b32",
+            LANE_NUMBER,
+            MINUS_ONE,
+            vgpr(LANE_NUMBER),
+        )
+        .to_vec(),
+        vec![
+            sop1("s_ff1_i32_b64", FIRST_FOUND, EXEC_LOW),
+            vopc("v_cmp_eq_u32", FIRST_FOUND, LANE_NUMBER),
+            sop1("s_and_saveexec_b64", SAVED, VCC_LOW),
+        ],
+    ]
+    .concat()
+}
+
+/// The words of [`reserving`] with the first lane elected by `elect` and
+/// its reservation `reservation`, adding [`RESERVED`] and returning the
+/// base there, and each lane's byte offset made in [`SLOT`] by `slot` from
+/// the base in [`BASE`] and the lane's place in [`PLACE`].
+fn reserving_by(
+    total: &[u32],
+    (elect, reservation): (&[u32], &[u32]),
+    slot: &[u32],
+    after: &[u32],
+) -> Vec<u32> {
     [
         descriptor(Around::Plain),
         total.to_vec(),
         vop3("v_mbcnt_lo_u32_b32", PLACE, EXEC_LOW, int(0)).to_vec(),
         vop3("v_mbcnt_hi_u32_b32", PLACE, EXEC_HIGH, vgpr(PLACE)).to_vec(),
-        vec![
-            sop1("s_ff1_i32_b64", FIRST_FOUND, EXEC_LOW),
-            vopc("v_cmp_eq_u32", FIRST_FOUND, 0),
-            sop1("s_and_saveexec_b64", SAVED, VCC_LOW),
-            vop1("v_mov_b32", RESERVED, COUNT),
-        ],
+        vec![vop1("v_mov_b32", COUNTER, int(0))],
+        elect.to_vec(),
+        vec![vop1("v_mov_b32", RESERVED, COUNT)],
         reservation.to_vec(),
         vec![
             sopp("s_waitcnt", 0),
             sop1("s_mov_b64", EXEC_LOW, SAVED),
             vop1("v_readfirstlane_b32", BASE, vgpr(RESERVED)),
-            vop2("v_add_nc_u32", SLOT, BASE, PLACE),
-            vop2("v_lshlrev_b32", SLOT, int(2), SLOT),
-            vop1("v_mov_b32", DATA, vgpr(0)),
         ],
+        slot.to_vec(),
+        vec![vop1("v_mov_b32", DATA, vgpr(0))],
         mubuf("buffer_store_dword", DATA, SLOT, DESCRIPTOR, NULL, 0).to_vec(),
         after.to_vec(),
         vec![sopp("s_endpgm", 0)],
@@ -92,12 +157,23 @@ fn wide(words: &[u32]) -> native::Program {
     native
 }
 
-/// What the idiom check says of `words`.
+/// What the idiom check says of `words`, with its own rules alone.
 fn checked(words: &[u32]) -> Result<(), (u32, &'static str)> {
+    checked_by(words, Rules::default())
+}
+
+/// What the idiom check says of `words` with `rules`.
+fn checked_by(words: &[u32], rules: Rules) -> Result<(), (u32, &'static str)> {
     let native = wide(words);
     let prepared = prepare(&native).unwrap();
-    check_local_idiom(&prepared.program, &prepared.lanes)
+    check_local_idiom(&prepared.program, &prepared.lanes, rules)
 }
+
+/// The further rules, without a counter in LDS.
+const FURTHER: Rules = Rules {
+    further: true,
+    lds_counter: false,
+};
 
 /// Spec 11 3.14.8: a count of the wave's lanes, the first lane reserving
 /// that many slots by an atomic add under a mask of itself, every lane
@@ -131,4 +207,90 @@ fn counts_stored_as_data_are_refused() {
     .concat();
     let refused = checked(&reserving(&total, &after)).unwrap_err();
     assert_eq!(refused.1, "a count or sum over the wave used as data");
+}
+
+/// The further rules: a place times a plain size by `v_mad_u32_u24` onto
+/// the reserved base is the base, so slots so made hold; without them the
+/// place is refused there.
+#[test]
+fn places_sized_by_a_multiply_add_hold_with_the_further_rules() {
+    let total = [sop1("s_bcnt1_i32_b64", COUNT, EXEC_LOW)];
+    let mut reservation = mubuf("buffer_atomic_add", RESERVED, 0, DESCRIPTOR, NULL, 0);
+    reservation[0] |= GLC;
+    let slot = vop3_three("v_mad_u32_u24", SLOT, vgpr(PLACE), int(4), BASE);
+    let words = reserving_by(&total, (&elected_by_thread(), &reservation), &slot, &[]);
+    assert_eq!(checked_by(&words, FURTHER), Ok(()));
+    let refused = checked(&words).unwrap_err();
+    assert_eq!(
+        refused.1,
+        "a lane's place in the wave used without a reserved base"
+    );
+}
+
+/// The further rules: a guarded write of a plain value over a lane's
+/// place, and a write over that, are plain to the store under the same
+/// guard in the same block; without them the store is refused.
+#[test]
+fn guarded_writes_read_under_their_guard_hold_with_the_further_rules() {
+    let total = [sop1("s_bcnt1_i32_b64", COUNT, EXEC_LOW)];
+    let after = [
+        vec![
+            vopc("v_cmpx_gt_u32", int(5), 0),
+            vop1("v_mov_b32", PLACE, vgpr(0)),
+            vop2("v_add_nc_u32", PLACE, int(1), PLACE),
+        ],
+        mubuf("buffer_store_dword", PLACE, SLOT, DESCRIPTOR, NULL, 0).to_vec(),
+    ]
+    .concat();
+    let words = reserving(&total, &after);
+    assert_eq!(checked_by(&words, FURTHER), Ok(()));
+    let refused = checked(&words).unwrap_err();
+    assert_eq!(
+        refused.1,
+        "a value that depends on the wave on some paths only"
+    );
+}
+
+/// For a group sharing a counter in LDS, the first lane's add with return
+/// there is its reservation; without the counter it is a write of the
+/// first lane's other than its reservation.
+#[test]
+fn reservations_on_a_counter_in_lds_hold_where_the_group_shares_one() {
+    let total = [sop1("s_bcnt1_i32_b64", COUNT, EXEC_LOW)];
+    let reservation = shared("ds_add_rtn_u32", RESERVED, COUNTER, RESERVED);
+    let words = reserving_by(
+        &total,
+        (&elected_by_thread(), &reservation),
+        &plain_slot(),
+        &[],
+    );
+    let counter = Rules {
+        further: true,
+        lds_counter: true,
+    };
+    assert_eq!(checked_by(&words, counter), Ok(()));
+    let refused = checked_by(&words, FURTHER).unwrap_err();
+    assert_eq!(
+        refused.1,
+        "a write by the wave's first lane other than its reservation"
+    );
+}
+
+/// The further rules: a lane's number `v_mbcnt` counts of the constant
+/// mask -1 is plain, so a first lane elected by comparing its number with
+/// the wave's first-lane number reserves as one elected by its thread id;
+/// without them the number is a place and the election is refused.
+#[test]
+fn lanes_elected_by_their_number_hold_with_the_further_rules() {
+    let total = [sop1("s_bcnt1_i32_b64", COUNT, EXEC_LOW)];
+    let mut reservation = mubuf("buffer_atomic_add", RESERVED, 0, DESCRIPTOR, NULL, 0);
+    reservation[0] |= GLC;
+    let words = reserving_by(
+        &total,
+        (&elected_by_lane(), &reservation),
+        &plain_slot(),
+        &[],
+    );
+    assert_eq!(checked_by(&words, FURTHER), Ok(()));
+    assert!(checked(&words).is_err());
 }

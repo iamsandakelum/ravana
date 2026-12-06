@@ -1,5 +1,6 @@
 //! What the game's streaming says of its resources' physical chunks, told
-//! to their finals, behind `RAVANA_STREAMED_FINALS=1`
+//! to their finals, behind `RAVANA_STREAMED_FINALS=1`, or with Ravana's
+//! arena in the pager's place unless it is 0
 //! (`ravana_graphics::memory::streamed`). Every placement ends in the
 //! pager's write-back with the resource's map: its physical chunks are
 //! final from then on, at the addresses the card is given for them in the
@@ -32,6 +33,11 @@ static OWNERS: OnceLock<(VertexCopyFills, BufferLayout)> = OnceLock::new();
 
 /// Whether placements are told: the releases are heard.
 static TELLING: AtomicBool = AtomicBool::new(false);
+
+/// Whether placements and the fills of vertex copies are told.
+pub(crate) fn telling() -> bool {
+    TELLING.load(Ordering::Acquire)
+}
 
 /// The eight bytes of the game's at `at`, read through the guarded copy; 0
 /// where they cannot be read.
@@ -89,7 +95,8 @@ extern "system" fn writing_back(map: usize) -> u64 {
 
 /// Calls the fill kept at `place` of [`FILLS`] with the four argument
 /// registers as they came, then tells the vertex buffer the owner's copy
-/// now shows.
+/// now shows, to the streamed chunks' finals and to the streamed buffers'
+/// allotments, which send its bytes up again.
 fn fill(place: usize, owner: usize, (b, c, d): (usize, usize, usize)) -> u64 {
     let original = unsafe {
         std::mem::transmute::<usize, extern "system" fn(usize, usize, usize, usize) -> u64>(
@@ -113,6 +120,7 @@ fn fill(place: usize, owner: usize, (b, c, d): (usize, usize, usize)) -> u64 {
             if let Ok(start) = usize::try_from(start) {
                 streamed::filled(start, shown.length);
             }
+            ravana_graphics::memory::allotted::filled(shown.memory, shown.length);
         }
     }
     result

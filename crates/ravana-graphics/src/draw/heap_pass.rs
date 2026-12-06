@@ -27,9 +27,13 @@
 //! memory is away keeps what it shows until its wait has passed, spec 05
 //! 3.21. While neither the card nor the PC's memory it reads has room for
 //! more copies, the pass refreshes only textures that have their copies
-//! and holds the other slots back until room comes back, spec 06 3.20.
+//! and holds the other slots back until room comes back, spec 06 3.20;
+//! with `RAVANA_SHOWN_ALWAYS=1` it holds back no texture the title shows:
+//! their copies are made from the levels
+//! that fit 256 KiB, 512 a pass, and grow once there is room, and a cut's
+//! burst of due slots takes three times the pass's time and bytes.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -37,13 +41,13 @@ use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Number, Rule};
 
-use super::backlog::{Backlog, Census, Due, Print, Shadow, Verdict, serve};
+use super::backlog::{Backlog, Batch, Census, Due, Print, Shadow, Verdict, serve};
 use super::footprints::{Footprints, Levels, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
 use super::{away, notices};
 use crate::descriptor::VIEWS;
-use crate::descriptor::heap::{DescriptorHeap, heap_of};
-use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot};
+use crate::descriptor::heap::{DescriptorHeap, Marked, heap_of};
+use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot, rebuild_slot_with};
 use crate::descriptor::standin::{self, Until};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::view_at;
@@ -114,6 +118,14 @@ static FULL_CARD_PASS: Flag = Flag::new("RAVANA_FULL_CARD_PASS", Rule::OnUnlessZ
 /// those left due.
 const MOST_REFUSED: (usize, usize) = (1024, 256);
 
+/// The slots a pass makes at most with copies made small for want of room,
+/// the rest left due for the next.
+const SMALL_PER_PASS: usize = 512;
+
+/// The slots due from which a pass whose textures are never held back takes
+/// a cut's burst at three times its time and bytes.
+const BURST_DUE: usize = 256;
+
 /// The bytes asked for between two looks at the card's room.
 const ROOM_EVERY: u64 = 32 << 20;
 
@@ -171,21 +183,36 @@ fn hold_back(since: u64) -> u64 {
     (4_000 / since.max(1)).clamp(16, 256)
 }
 
+/// Where a pass makes a slot's copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admitted {
+    /// On the card.
+    Card,
+    /// In the PC's memory the card reads.
+    Pc,
+    /// On the card from the levels that fit 256 KiB, for want of room.
+    Small,
+}
+
 /// Whether a pass makes a slot whose texture `has_copy` already or not,
-/// and whether its copy goes to the PC's memory, with the card's `room`
-/// and the PC's `pc_room` as last read, as the reference's pass decides:
-/// made, on the card, while the card has room or, a copy refreshed anyway
-/// when `reupload_when_full`, for a texture with its copy; else made in
-/// the PC's memory while it has room; none, the slot held back, else.
+/// and where, with the card's `room` and the PC's `pc_room` as last read,
+/// as the reference's pass decides: on the card while the card has room or,
+/// a copy refreshed anyway when `reupload_when_full`, for a texture with
+/// its copy; else in the PC's memory while it has room; else small on the
+/// card when textures shown are never held back (`shown`); none, the slot
+/// held back, else.
 const fn admission(
     (room, pc_room): (bool, bool),
     has_copy: bool,
     reupload_when_full: bool,
-) -> Option<bool> {
+    shown: bool,
+) -> Option<Admitted> {
     if room || (has_copy && reupload_when_full) {
-        Some(false)
+        Some(Admitted::Card)
     } else if pc_room {
-        Some(true)
+        Some(Admitted::Pc)
+    } else if shown {
+        Some(Admitted::Small)
     } else {
         None
     }
@@ -251,7 +278,7 @@ fn pass_span(
     }
     let line = crate::resource::room::accounts()[0].1;
     let short = crate::resource::room::short();
-    let cap = if catching_up && room && !short {
+    let cap = if catching_up && ((room && !short) || crate::resource::room::shown_always()) {
         passes.saturating_mul(3).min(MOST_PASSES_MS)
     } else {
         frame_cap(passes, line, room, short)
@@ -262,8 +289,12 @@ fn pass_span(
 /// A pass of `budget` as it catches up on a long backlog, as the
 /// reference's pass does with its catch-up on: with
 /// `RAVANA_TEXTURE_CATCHUP=1`, as [`caught_up`] says with the PC's
-/// memory short or not.
+/// memory short or not; and a cut's burst whatever the room, as
+/// [`bursts`] says, while textures shown are never held back.
 fn catch_up(budget: Budget, due: usize, baking: bool, room: bool) -> (Budget, bool) {
+    if bursts(due, baking, crate::resource::room::shown_always()) {
+        return (tripled(budget), true);
+    }
     caught_up(
         budget,
         (CATCH_UP.on(), crate::resource::room::short()),
@@ -285,12 +316,24 @@ fn caught_up(
     if !on || baking || due < CATCH_UP_DUE || !room || short {
         return (budget, false);
     }
-    let caught = Budget {
+    (tripled(budget), true)
+}
+
+/// Whether a pass not for a bake (`baking`), with `due` slots, takes a
+/// cut's burst at three times its time and bytes whatever the room or the
+/// PC's memory: with textures shown never held back (`shown`), whose
+/// copies are small while there is no room, and 256 or more slots due.
+pub const fn bursts(due: usize, baking: bool, shown: bool) -> bool {
+    shown && !baking && due >= BURST_DUE
+}
+
+/// `budget` with three times its milliseconds and bytes.
+const fn tripled(budget: Budget) -> Budget {
+    Budget {
         milliseconds: budget.milliseconds.saturating_mul(3),
         bytes: budget.bytes.saturating_mul(3),
         ..budget
-    };
-    (caught, true)
+    }
 }
 
 /// The bytes the frame's passes may have asked when a pass of `budget`
@@ -400,6 +443,48 @@ unsafe fn ask_upload(list: &mut HostList, resource: usize, baking: bool) -> u64 
     bytes
 }
 
+/// The bytes a pass asked of `list` on `host` for the slot it made showing
+/// `view`, of the title texture at `resource`, for a bake when `baking`:
+/// none for a texture filled from the one the card writes at its address,
+/// else those of the upload asked, counted as the bytes the card gave its
+/// copy for one made `small` for want of room.
+///
+/// # Safety
+///
+/// `resource` is a live object.
+unsafe fn upload_bytes(
+    host: &Host,
+    list: &mut HostList,
+    view: Option<&TitleView>,
+    resource: usize,
+    (baking, small): (bool, bool),
+) -> u64 {
+    if unsafe { filled_from_writer(host, list, view, resource) } {
+        return 0;
+    }
+    let asked = unsafe { ask_upload(list, resource, baking) };
+    if !small || asked == 0 {
+        return asked;
+    }
+    unsafe { copies::copy_of(resource, Ask::Peek) }.map_or(asked, |(copy, _)| copy.bytes())
+}
+
+/// The PC side of the title view heap at `heap`, the heap and the pass
+/// state kept on it; none for no heap, no PC side or no state.
+///
+/// # Safety
+///
+/// `heap` is 0 or a live title descriptor heap that outlives `'a`.
+unsafe fn pass_heaps<'a>(heap: usize) -> Option<(Arc<PcHeap>, &'a DescriptorHeap, &'a HeapState)> {
+    if heap == 0 {
+        return None;
+    }
+    let pc = unsafe { heap_of(heap) }?;
+    let object = std::ptr::with_exposed_provenance::<c_void>(heap);
+    let title = unsafe { Object::<DescriptorHeap>::state(object) };
+    Some((pc, title, state_of(title)?))
+}
+
 /// Whether the placed texture `view` shows, the object at `resource`, is
 /// the alias of a texture the card writes and was filled from that
 /// writer on `list` of `host`'s device, as the reference's pass reads an
@@ -436,13 +521,11 @@ fn count_time(began: Instant, baking: bool) {
 /// A range of title memory and the copy holding it.
 type Range = (Arc<TitleCopy>, u64, u64);
 
-/// The buffer slots of a view heap and what the buffer pass learnt.
+/// What the buffer pass of a view heap learnt, its own: the slots showing
+/// buffer views are kept beside it, a bit each, as every slot made changes
+/// them.
 #[derive(Debug, Default)]
 struct BufferSlots {
-    /// The slots showing buffer views.
-    all: BTreeSet<u32>,
-    /// The slots made since the last pass that show buffer views or did.
-    changed: BTreeSet<u32>,
     /// The copy and range of title memory each slot looked at reads.
     ranges: HashMap<u32, Range>,
     /// The passes run.
@@ -463,8 +546,14 @@ pub struct HeapState {
     pub shadow: Arc<Shadow>,
     /// Its table stamps.
     pub stamps: Stamps,
-    /// Its buffer slots.
+    /// What its buffer pass learnt, locked by the pass alone.
     buffers: Mutex<BufferSlots>,
+    /// The slots showing buffer views, a bit each, changed with no lock as
+    /// slots are made.
+    buffer_slots: Marked,
+    /// The slots made since the last buffer pass that show buffer views or
+    /// did, a bit each, taken by the pass.
+    changed_buffers: Marked,
     /// Where its placed texture views lie.
     footprints: Mutex<Footprints>,
     /// The slots that may be noted in the footprints, a bit each: set
@@ -483,6 +572,8 @@ impl HeapState {
             shadow,
             stamps: Stamps::new(slots),
             buffers: Mutex::new(BufferSlots::default()),
+            buffer_slots: Marked::new(slots),
+            changed_buffers: Marked::new(slots),
             footprints: Mutex::new(Footprints::new(Staleness::chosen())),
             spanned: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
@@ -526,42 +617,60 @@ impl HeapState {
     }
 }
 
-/// The state of each title view heap, by the handle of its first slot.
-static STATES: LazyLock<Mutex<HashMap<usize, Arc<HeapState>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The states of the view heaps alive, for the rare readers that look at
+/// every heap's: each put in once, as its heap's state is made, and taken
+/// out as its heap goes. A slot made, a table read and a pass reach their
+/// own heap's state through the heap, without this lock.
+static STATES: Mutex<Vec<Arc<HeapState>>> = Mutex::new(Vec::new());
 
 /// Whether the backlogs' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
 /// The slots the texture passes made, the uploads they asked and those
-/// uploads' bytes, since the backlogs' line last spoke.
-static PASSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// uploads' bytes, and the slots made with copies small for want of room,
+/// since the backlogs' line last spoke.
+static PASSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Counts a slot a texture pass made, which asked an upload of `bytes`
 /// when they are not 0.
-fn count_made(bytes: u64) {
+fn count_made(bytes: u64, small: bool) {
     PASSED[0].fetch_add(1, Ordering::Relaxed);
+    PASSED[3].fetch_add(u64::from(small), Ordering::Relaxed);
     if bytes != 0 {
         PASSED[1].fetch_add(1, Ordering::Relaxed);
         PASSED[2].fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
-/// The state of the title view heap `heap`, made at its first asking, the
-/// backlogs' line given to the meter with the first; none for a sampler
-/// heap.
-pub fn state_of(heap: &DescriptorHeap) -> Option<Arc<HeapState>> {
+/// The state of the title view heap `heap`, kept on the heap: made at its
+/// first asking, when it is put among the states every heap's readers look
+/// at and the backlogs' line is given to the meter with the first; after
+/// that one atomic load, with no lock and no count of references taken.
+/// None for a sampler heap.
+pub fn state_of(heap: &DescriptorHeap) -> Option<&HeapState> {
     if heap.kind() != VIEWS {
         return None;
     }
-    let mut states = STATES.lock().unwrap_or_else(PoisonError::into_inner);
-    let state = states.entry(heap.start()).or_insert_with(|| {
+    Some(heap.passes(|| {
         if !TELLING.swap(true, Ordering::Relaxed) {
             crate::output::meter::add_speaker(speak_backlogs);
         }
-        Arc::new(HeapState::new(heap.count()))
-    });
-    Some(Arc::clone(state))
+        let state = Arc::new(HeapState::new(heap.count()));
+        STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&state));
+        state
+    }))
+}
+
+/// The states of the view heaps alive, each with its count of references
+/// taken, for a reader that looks at every heap's.
+fn every_state() -> Vec<Arc<HeapState>> {
+    STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Tells, on the meter's longer lines, what the view heaps' pick backlogs
@@ -569,8 +678,9 @@ pub fn state_of(heap: &DescriptorHeap) -> Option<Arc<HeapState>> {
 /// oldest not uploaded has waited since its write, those waiting for their
 /// memory, those uploaded in part and those uploaded whole and waiting to
 /// be looked at again; with the slots the texture passes made since the
-/// line before, the uploads they asked and those uploads' MiB; nothing
-/// while the backlogs hold none and the passes made none.
+/// line before, those of them made small for want of room, the uploads
+/// they asked and those uploads' MiB; nothing while the backlogs hold none
+/// and the passes made none.
 #[expect(
     clippy::cast_precision_loss,
     reason = "MiB told to a tenth, far below 2^52"
@@ -579,18 +689,12 @@ fn speak_backlogs(_frames: u64, long: bool) {
     if !long {
         return;
     }
-    let [made, asked, bytes] = PASSED
+    let [made, asked, bytes, small] = PASSED
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let frame = crate::frames_begun();
-    let states: Vec<Arc<HeapState>> = STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .values()
-        .cloned()
-        .collect();
     let mut all = Census::default();
-    for state in states {
+    for state in every_state() {
         let census = state
             .backlog
             .lock()
@@ -615,22 +719,24 @@ fn speak_backlogs(_frames: u64, long: bool) {
         in_part = all.partly,
         whole = all.fingerprinted,
         made,
+        small,
         asked,
         asked_mib = format_args!("{:.1}", bytes as f64 / f64::from(1_u32 << 20)),
         "textures picked by index waiting for the texture pass"
     );
 }
 
-/// Forgets the state of the view heap `heap`, as the title lets it go, so
-/// a heap made later at its start begins with none of its slots' notes.
+/// Takes the state of the view heap `heap` out of those every heap's
+/// readers look at, as the title lets the heap go and its state goes with
+/// it; a heap made later at its start begins with a state of its own.
 pub fn forget_heap(heap: &DescriptorHeap) {
-    if heap.kind() != VIEWS {
+    let Some(state) = heap.passes_made() else {
         return;
-    }
+    };
     STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .remove(&heap.start());
+        .retain(|kept| !Arc::ptr_eq(kept, state));
 }
 
 /// What changed in the backlogs: their write numbers summed, which grows
@@ -639,7 +745,7 @@ pub fn news() -> u64 {
     STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .values()
+        .iter()
         .map(|state| state.shadow.counter())
         .sum()
 }
@@ -758,13 +864,7 @@ fn placed_levels(view: &TitleView, start: u64) -> Option<Levels> {
 /// the view heaps' slots show, spec 05 2.13, the level a copy of it may
 /// start at; none where no noted slot views it.
 pub fn first_viewed(start: u64) -> Option<u32> {
-    let states: Vec<Arc<HeapState>> = STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .values()
-        .cloned()
-        .collect();
-    states
+    every_state()
         .iter()
         .filter_map(|state| state.footprints().lowest_level_at(start))
         .min()
@@ -826,6 +926,16 @@ pub fn slot_made(
     view: Option<&TitleView>,
     seen: bool,
 ) -> Vec<u32> {
+    slot_made_with(heap, (slot, view, seen), None)
+}
+
+/// [`slot_made`] with the pick backlog's change held in `batch` when there
+/// is one, to be applied with a table's others.
+pub fn slot_made_with(
+    heap: &DescriptorHeap,
+    (slot, view, seen): (u32, Option<&TitleView>, bool),
+    batch: Option<&mut Batch<'_>>,
+) -> Vec<u32> {
     let Some(state) = state_of(heap) else {
         return Vec::new();
     };
@@ -835,7 +945,7 @@ pub fn slot_made(
         (slot, shows_texture(view), seen),
         frame,
         state.queue(),
-        (None, switches),
+        (batch, switches),
     );
     let span = view
         .and_then(placed_span)
@@ -877,15 +987,11 @@ pub fn slot_made(
             backlog.remove(old);
         }
     }
-    {
-        let buffer = view.and_then(buffer_memory).is_some();
-        let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
-        if buffer {
-            buffers.all.insert(slot);
-            buffers.changed.insert(slot);
-        } else if buffers.all.remove(&slot) {
-            buffers.changed.insert(slot);
-        }
+    if view.and_then(buffer_memory).is_some() {
+        state.buffer_slots.mark_one(slot);
+        state.changed_buffers.mark_one(slot);
+    } else if state.buffer_slots.unmark(slot) {
+        state.changed_buffers.mark_one(slot);
     }
     outdated
 }
@@ -897,14 +1003,16 @@ pub fn slot_made(
 /// copy its slot shows over the bytes it covers, the copy holding its
 /// buffer or an exact copy of its own bytes where it starts on no element
 /// of that copy; then every range known, joined by copy and cut to the
-/// copy's end, asked of the list to be brought up to date at submission.
-/// Whether it ran, the first time this frame for the heap.
+/// copy's end, asked of the list to be brought up to date at submission;
+/// the buffer objects behind the ranges' copies noted once each, by a set
+/// of their addresses. Whether it ran, the first time this frame for the
+/// heap.
 pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> bool {
     let Some(state) = state_of(heap) else {
         return false;
     };
     let frame = crate::frames_begun();
-    let look: Vec<u32> = {
+    let (whole, part) = {
         let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         if buffers.frame == Some(frame) {
             return false;
@@ -913,16 +1021,16 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         let whole = buffers.passes == 0 || !HEAP_SPREAD.on();
         let part = buffers.passes % SPREAD_PARTS;
         buffers.passes = buffers.passes.wrapping_add(1);
-        let mut look: BTreeSet<u32> = std::mem::take(&mut buffers.changed);
-        look.extend(
-            buffers
-                .all
-                .iter()
-                .copied()
-                .filter(|slot| whole || slot % SPREAD_PARTS == part),
-        );
-        look.into_iter().collect()
+        (whole, part)
     };
+    let mut look = state.changed_buffers.take_marked();
+    look.extend(
+        state
+            .buffer_slots
+            .marked(|slot| whole || slot % SPREAD_PARTS == part),
+    );
+    look.sort_unstable();
+    look.dedup();
     let found: Vec<(u32, Option<Range>)> = look
         .into_iter()
         .map(|slot| {
@@ -935,7 +1043,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         .collect();
     let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
     for (slot, range) in found {
-        let kept = range.filter(|_| buffers.all.contains(&slot));
+        let kept = range.filter(|_| state.buffer_slots.is_marked(slot));
         if let Some(range) = kept {
             buffers.ranges.insert(slot, range);
         } else {
@@ -943,9 +1051,10 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         }
     }
     let mut objects: Vec<Arc<crate::memory::uploaded::Object>> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
     for (copy, _, _) in buffers.ranges.values() {
         if let Some(object) = copy.object().filter(|object| object.in_class())
-            && !objects.iter().any(|known| Arc::ptr_eq(known, &object))
+            && seen.insert(Arc::as_ptr(&object).addr())
         {
             objects.push(object);
         }
@@ -998,6 +1107,57 @@ pub fn table_slot(heap: &DescriptorHeap, slot: u32, read: bool) {
     }
 }
 
+/// [`table_slot`] with the slot's way out of the pick backlog held in
+/// `batch`, a batch of the backlog of `heap`, applied with the table's
+/// others under one lock.
+pub fn table_slot_held(heap: &DescriptorHeap, slot: u32, read: bool, batch: &mut Batch<'_>) {
+    if let Some(state) = state_of(heap) {
+        state.stamps.table_held(
+            (slot, crate::frames_begun(), read),
+            (&state.shadow, batch),
+            Switches::chosen(),
+        );
+    }
+}
+
+/// A batch of changes to the pick backlog of a heap, kept by a list for
+/// its binds' table reads, with the heap's pass state it reaches, which it
+/// keeps alive beside it, so the heap may go before the list lets the
+/// batch go: the batch is applied, and goes, before the state.
+#[derive(Debug)]
+pub struct HeldBatch {
+    /// The changes held, applied when it goes.
+    batch: Batch<'static>,
+    /// The pass state whose backlog the batch reaches.
+    state: Arc<HeapState>,
+}
+
+impl HeldBatch {
+    /// Whether it is a batch for `heap`'s pass state now.
+    pub fn is_for(&self, heap: &DescriptorHeap) -> bool {
+        heap.passes_made()
+            .is_some_and(|state| Arc::ptr_eq(state, &self.state))
+    }
+
+    /// The batch, to hold changes in.
+    pub fn batch(&mut self) -> &mut Batch<'static> {
+        &mut self.batch
+    }
+}
+
+/// A batch of changes to the pick backlog of the title view heap `heap`,
+/// for a list's binds' table reads, the heap's pass state made when it
+/// has none; none for a heap of another kind.
+pub fn backlog_batch(heap: &DescriptorHeap) -> Option<HeldBatch> {
+    state_of(heap)?;
+    let state = Arc::clone(heap.passes_made()?);
+    let backlog: &'static Mutex<Backlog> = unsafe { &*std::ptr::from_ref(&state.backlog) };
+    Some(HeldBatch {
+        batch: Batch::new(backlog),
+        state,
+    })
+}
+
 /// Notes on `list` the buffer objects the buffer slots of `heap` show whose
 /// write lock is open now, when a write lock opened on an object since the
 /// list last looked: what a program picking buffers by index reads under
@@ -1030,19 +1190,22 @@ pub fn note_open_objects(list: &mut HostList, heap: &DescriptorHeap) {
 /// a draw on `list` read it through a table made afresh, which took it out
 /// of the backlog, and it shows a texture the pass brings up to date: a
 /// copy made within the last second and not filled yet shows the stand-in
-/// until a lead-in fills it or `list`'s submission has run.
+/// until a lead-in fills it or the submission of the list numbered `list`
+/// has run. The slot's pick backlog change goes through the list's
+/// `batch` when there is one.
 pub fn mirror_tabled(
     host: &Host,
-    list: &HostList,
+    list: u64,
     (pc, heap): (&PcHeap, &DescriptorHeap),
     slot: u32,
+    batch: Option<&mut Batch<'_>>,
 ) {
     let view = heap
         .handle(slot)
         .and_then(|handle| unsafe { view_at(handle) });
     if shows_texture(view.as_ref()) {
-        standin::after(Until::List(list.number()), true, || {
-            rebuild_slot(host, pc, heap, slot, true);
+        standin::after(Until::List(list), true, || {
+            rebuild_slot_with(host, pc, heap, (slot, true), batch);
         });
     }
 }
@@ -1188,8 +1351,10 @@ fn looked(print: Option<Print>, frame: u64) -> Verdict {
 /// once, its texture theirs. The pass alone asks for room, as the reference's does:
 /// while the card has none, a slot whose texture has its copy is still
 /// refreshed, the others are made with their copies in the PC's memory
-/// while it has room and is not short of memory, and else held back,
-/// 4,000 frames over the
+/// while it has room and is not short of memory, else, with
+/// `RAVANA_SHOWN_ALWAYS=1`, made with copies small, from the levels that
+/// fit 256 KiB, 512 a pass with the rest left due, their bytes counted as
+/// the small copies', and else held back, 4,000 frames over the
 /// milliseconds since the last pass, from 16 to 256, the pass stopping
 /// after 1,024 of them; slots held back are due at once when the card has
 /// room again, and the room is looked at again every 32 MiB asked for. A slot
@@ -1209,15 +1374,7 @@ pub unsafe fn texture_pass(
     budget: Budget,
     _publish: Option<&mut Publish>,
 ) -> Served {
-    if heap == 0 {
-        return Served::default();
-    }
-    let Some(pc) = (unsafe { heap_of(heap) }) else {
-        return Served::default();
-    };
-    let object = std::ptr::with_exposed_provenance::<c_void>(heap);
-    let title = unsafe { Object::<DescriptorHeap>::state(object) };
-    let Some(state) = state_of(title) else {
+    let Some((pc, title, state)) = (unsafe { pass_heaps(heap) }) else {
         return Served::default();
     };
     let frame = crate::frames_begun();
@@ -1225,7 +1382,7 @@ pub unsafe fn texture_pass(
     let (spent, nanos) = spent_in(frame);
     let hold = hold_back(since_last_pass());
     let mut rooms = room_at_start();
-    let due = due_slots(&state, frame, baking, rooms.0);
+    let due = due_slots(state, frame, baking, rooms.0);
     let (budget, catching_up) = catch_up(budget, due.len(), baking, rooms.0 || rooms.1);
     let most_bytes = pass_bytes(budget, spent);
     let began = Instant::now();
@@ -1243,6 +1400,8 @@ pub unsafe fn texture_pass(
     };
     let mut told = Vec::with_capacity(due.len());
     let mut refusals = 0;
+    let mut smalls = 0;
+    let shown = crate::resource::room::shown_always();
     let mut next_look = ROOM_EVERY;
     let (held_back, most_refused) = refusal_rule();
     for slot in &due {
@@ -1273,31 +1432,31 @@ pub unsafe fn texture_pass(
             continue;
         }
         let copied = !rooms.0 && unsafe { has_copy(resource) };
-        let Some(in_pc) = admission(rooms, copied, REUPLOAD_WHEN_FULL.on()) else {
+        let Some(admitted) = admission(rooms, copied, REUPLOAD_WHEN_FULL.on(), shown) else {
             refusals += 1;
             if held_back {
                 told.push((slot.slot, slot.write, Verdict::NoRoom { due: frame + hold }));
             }
             continue;
         };
-        if !make_admitted(
-            host,
-            (&pc, title),
-            slot.slot,
-            (baking, in_pc),
-            list.number(),
-        ) {
+        let small = admitted == Admitted::Small;
+        if (small && smalls >= SMALL_PER_PASS)
+            || !make_admitted(
+                host,
+                (&pc, title),
+                slot.slot,
+                (baking, admitted == Admitted::Pc),
+                list.number(),
+            )
+        {
             served.complete = false;
             break;
         }
-        let bytes = if unsafe { filled_from_writer(host, list, view.as_ref(), resource) } {
-            0
-        } else {
-            unsafe { ask_upload(list, resource, baking) }
-        };
+        smalls += usize::from(small);
+        let bytes = unsafe { upload_bytes(host, list, view.as_ref(), resource, (baking, small)) };
         served.bytes += bytes;
         SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        count_made(bytes);
+        count_made(bytes, small);
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }
     state

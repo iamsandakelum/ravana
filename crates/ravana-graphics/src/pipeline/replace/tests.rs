@@ -14,7 +14,7 @@ use ravana_programs::emit::binding::{OrderedTable, UserWord, WordKind};
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::translate::HostProgram;
 
-use super::{Bound, declared, key, read, swapped, undeclared};
+use super::{BUILT_IN, Bound, declared, key, other_group, read, swapped, undeclared};
 
 /// Bitcode the checks never read.
 const BITCODE: [u8; 8] = *b"BC\xC0\xDE\0\0\0\0";
@@ -74,9 +74,20 @@ const fn resource(class: u32, space: u32, (lower, upper): (u32, u32), kind: u32)
 /// The container of a program of `kind` binding `resources`, with the
 /// further parts `more`.
 fn container(kind: Kind, resources: &[BoundResource], more: &[(Tag, &[u8])]) -> Vec<u8> {
+    grouped(kind, [32, 1, 1], resources, more)
+}
+
+/// The container of a program of `kind` running `threads` in a group and
+/// binding `resources`, with the further parts `more`.
+fn grouped(
+    kind: Kind,
+    threads: [u32; 3],
+    resources: &[BoundResource],
+    more: &[(Tag, &[u8])],
+) -> Vec<u8> {
     let psv = validation(&Validation {
         kind,
-        threads: [32, 1, 1],
+        threads,
         wave_size: Some(32),
         resources,
         inputs: &[],
@@ -282,6 +293,74 @@ void main(uint3 thread : SV_DispatchThreadID)
     let mut without = translation();
     without.finished.root_uavs.clear();
     assert!(undeclared(&without, &replacement).is_some());
+}
+
+/// A replacement runs the threads of its translation's group: one
+/// running another group is told apart, and a translation or replacement
+/// whose validation data gives no group is not held to one.
+#[test]
+fn replacements_run_their_translations_group() {
+    let (_, replacement) = read(
+        "0123456789abcdef.compute.dxil",
+        container(Kind::Compute, &[], &[]),
+        String::new(),
+    )
+    .unwrap();
+    assert_eq!(replacement.threads, Some([32, 1, 1]));
+    let mut program = translation();
+    program.finished.container = grouped(Kind::Compute, [32, 1, 1], &[], &[]);
+    assert_eq!(other_group(&program, &replacement), None);
+    program.finished.container = grouped(Kind::Compute, [16, 16, 1], &[], &[]);
+    assert_eq!(
+        other_group(&program, &replacement),
+        Some(([16, 16, 1], [32, 1, 1]))
+    );
+    program.finished.container = vec![1, 2, 3];
+    assert_eq!(other_group(&program, &replacement), None);
+}
+
+/// What each built-in replacement was written against: its short hash, the
+/// dwords of user data and the immediate samplers its translation
+/// declares, those comparing as a mask, and the threads of its group.
+const WRITTEN_AGAINST: [(&str, u32, u32, u64, [u32; 3]); 2] = [
+    ("a1bf269d5b19f025", 7, 0, 0, [256, 1, 1]),
+    ("e4a9f58e3acfcf7b", 9, 1, 0, [64, 1, 1]),
+];
+
+/// Every built-in replacement reads, binds only what the translation it
+/// was written against declares, user data, its immediate samplers and the
+/// heaps, and runs that translation's group; none is built in without its
+/// row.
+#[test]
+fn built_in_replacements_fit_their_translations() {
+    for &(short, stage, bytes) in BUILT_IN {
+        let &(_, user_dwords, samplers, comparisons, group) = WRITTEN_AGAINST
+            .iter()
+            .find(|row| row.0 == short)
+            .unwrap_or_else(|| panic!("{short}.{stage} is built in with no translation to fit"));
+        let (_, replacement) = read(
+            &format!("{short}.{stage}.dxil"),
+            bytes.to_vec(),
+            String::new(),
+        )
+        .unwrap();
+        let mut program = translation();
+        program.finished = Finished {
+            container: grouped(Kind::Compute, group, &[], &[]),
+            user_dwords,
+            samplers,
+            comparisons,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            structures: Vec::new(),
+            ordered: Vec::new(),
+            ..program.finished
+        };
+        assert_eq!(undeclared(&program, &replacement), None, "{short}");
+        assert_eq!(other_group(&program, &replacement), None, "{short}");
+        assert_eq!(replacement.threads, Some(group), "{short}");
+    }
 }
 
 /// The program `source` compiled for `profile` by the PC's shader

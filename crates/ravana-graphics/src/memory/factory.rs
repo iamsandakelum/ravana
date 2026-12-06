@@ -192,6 +192,21 @@ pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     made(host, kind, size, true)
 }
 
+/// A buffer of `size` bytes on `host` for a copy that shaders read and
+/// write and the processor fills through the copy queue, placed as the
+/// card's room allows (`crate::resource::room::may_place`): in the card's
+/// own memory while its use stays under four fifths of its budget, else
+/// in the PC's memory the card reads, counted there. The buffer and
+/// whether it lies in the card's memory; none where neither can be made.
+pub fn placeable(host: &Host, size: u64) -> Option<(Buffer, bool)> {
+    if crate::resource::room::may_place(size) {
+        return make(host, Kind::Unordered, size).map(|buffer| (buffer, true));
+    }
+    let buffer = make(host, Kind::Shared, size)?;
+    crate::resource::room::count_pc(size);
+    Some((buffer, false))
+}
+
 /// A buffer as [`make`] makes it for lists sent after it alone, never
 /// named in a descriptor heap: unless `RAVANA_PLACED_BUFFERS=0` cut from a
 /// kept heap where it can be, as [`cut`] cuts it, else committed and

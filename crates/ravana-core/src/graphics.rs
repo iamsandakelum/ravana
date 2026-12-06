@@ -151,7 +151,7 @@ impl TextureDetail {
 
     /// Whether textures wait for room on the card with this setting, on a
     /// card with `card_bytes` of memory of its own.
-    pub(crate) const fn on_demand(self, card_bytes: u64) -> bool {
+    pub const fn on_demand(self, card_bytes: u64) -> bool {
         match self {
             Self::Auto => card_bytes < ALL_DETAIL_FROM,
             Self::All => false,
@@ -184,14 +184,14 @@ impl fmt::Display for TextureDetail {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "String")]
 pub enum RayTracing {
-    /// Not traced: the game told through its own settings to leave its
-    /// traced shadows off and its structures, global illumination and
-    /// reflections at their lowest quality, its structures not built, and
-    /// the fill light off.
+    /// Not traced, the default: the game told through its own settings to
+    /// leave its traced shadows off and its structures, global illumination
+    /// and reflections at their lowest quality, its structures not built,
+    /// the fill light lighting what its rays would have reached.
+    #[default]
     Off,
     /// The game's own tracing, wholly on the shader cores: its walks, and
     /// the node tests the console makes on its ray accelerators.
-    #[default]
     Software,
     /// The same rays on the card's ray-tracing hardware, through DXR 1.1.
     Hardware,
@@ -415,9 +415,9 @@ impl Upscaling {
 impl FromStr for Upscaling {
     type Err = String;
 
-    /// Parses an [`Upscaling::key`], trimmed and in any case; `auto`, the
-    /// default of the files written before the game's own was, reads as
-    /// the game's own.
+    /// Parses an [`Upscaling::key`], trimmed and in any case; `auto`, which
+    /// the settings file reads as Ravana's choice and a start resolves
+    /// before the game is told, reads here as the game's own.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         if text.trim().eq_ignore_ascii_case("auto") {
             return Ok(Self::Game);
@@ -623,12 +623,37 @@ pub struct Graphics {
     /// How the game's traced light, reflections and shadows are made.
     #[serde(default)]
     pub ray_tracing: RayTracing,
-    /// How the picture is brought to the output's size.
-    #[serde(default)]
-    pub upscaling: Upscaling,
+    /// How the picture is brought to the output's size; none, as by
+    /// default or written `auto`, leaves it to Ravana, see
+    /// [`Graphics::upscaling_runs`].
+    #[serde(default, deserialize_with = "upscaling_set")]
+    pub upscaling: Option<Upscaling>,
     /// The frames made between the game's own.
     #[serde(default)]
     pub frame_generation: FrameGeneration,
+}
+
+/// The upscaling Ravana chooses where none is set: DLSS Balanced on an
+/// NVIDIA RTX card, `rtx`, whose DLSS files are here, `dlss`; else the
+/// game's own.
+pub(crate) const fn auto_upscaling(rtx: bool, dlss: bool) -> Upscaling {
+    if rtx && dlss {
+        Upscaling::Dlss(DlssMode::Balanced)
+    } else {
+        Upscaling::Game
+    }
+}
+
+/// Reads [`Graphics::upscaling`]: `auto` leaves it to Ravana, any other
+/// value is an [`Upscaling::key`].
+fn upscaling_set<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Option<Upscaling>, D::Error> {
+    let text = String::deserialize(reader)?;
+    if text.trim().eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    text.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 /// Settings compare as equal only to themselves: the share of
@@ -647,11 +672,22 @@ fn dark_share<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<f32>
 }
 
 impl Graphics {
+    /// The upscaling a start runs with these settings: the one set, else
+    /// Ravana's choice, DLSS Balanced on an NVIDIA RTX card, `rtx`, whose
+    /// DLSS files are here, `dlss`, and the game's own otherwise.
+    pub const fn upscaling_runs(&self, rtx: bool, dlss: bool) -> Upscaling {
+        match self.upscaling {
+            Some(upscaling) => upscaling,
+            None => auto_upscaling(rtx, dlss),
+        }
+    }
+
     /// The environment variables the game's process takes for these
     /// settings, with their values: the card's memory when it is limited,
     /// and spec 15's three and the dark areas' share always, so the game
-    /// never falls back on a default of its own.
-    pub fn environment(&self) -> Vec<(&'static str, String)> {
+    /// never falls back on a default of its own, the upscaling as
+    /// [`Graphics::upscaling_runs`] gives it for `rtx` and `dlss`.
+    pub fn environment(&self, rtx: bool, dlss: bool) -> Vec<(&'static str, String)> {
         let mut variables: Vec<(&'static str, String)> = self
             .vram_limit
             .mebibytes()
@@ -660,10 +696,17 @@ impl Graphics {
             .collect();
         variables.extend([
             ("RAVANA_RAY_TRACING", self.ray_tracing.key().to_owned()),
-            ("RAVANA_UPSCALING", self.upscaling.key().to_owned()),
+            (
+                "RAVANA_UPSCALING",
+                self.upscaling_runs(rtx, dlss).key().to_owned(),
+            ),
             (
                 "RAVANA_FRAME_GENERATION",
                 self.frame_generation.key().to_owned(),
+            ),
+            (
+                "RAVANA_TEXTURE_DETAIL",
+                self.texture_detail.key().to_owned(),
             ),
             ("RAVANA_AMBIENT", self.dark_areas_value()),
         ]);
@@ -684,7 +727,7 @@ impl Graphics {
 mod tests {
     use super::{
         DlssMode, FrameGeneration, FrameKind, FsrMode, Graphics, RayTracing, TextureDetail,
-        Upscaling, VramLimit,
+        Upscaling, VramLimit, auto_upscaling,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -733,29 +776,26 @@ mod tests {
         assert!(read("sharpness = 1").is_err());
     }
 
-    /// Case 1 of spec 15 and the keys: `upscaling = "auto"`, the default of
-    /// files written before, reads as the game's own, now the default, which
-    /// the game's process is told as `game`; every setting reads back from
-    /// its key, in any case and with spaces around it, and what is not one
-    /// refuses the file with the values named.
+    /// Case 1 of spec 15 and the keys: `upscaling = "auto"` leaves it to
+    /// Ravana, as leaving it out does by default; every setting reads back
+    /// from its key, in any case and with spaces around it, and what is not
+    /// one refuses the file with the values named.
     #[test]
     fn upscaling_keys_parse() {
         let read = |text: &str| toml::from_str::<Graphics>(text);
-        let graphics = read("upscaling = \"auto\"\n").unwrap();
-        assert_eq!(graphics.upscaling, Upscaling::Game);
-        assert!(
-            graphics
-                .environment()
-                .contains(&("RAVANA_UPSCALING", String::from("game")))
-        );
-        assert_eq!(Graphics::default().upscaling, Upscaling::Game);
+        assert_eq!(read("upscaling = \" Auto \"\n").unwrap().upscaling, None);
+        assert_eq!(Graphics::default().upscaling, None);
         assert_eq!(
             read("upscaling = \" DLAA \"").unwrap().upscaling,
-            Upscaling::Dlss(DlssMode::Dlaa)
+            Some(Upscaling::Dlss(DlssMode::Dlaa))
         );
         assert_eq!(
             read("upscaling = \"fsr-balanced\"").unwrap().upscaling,
-            Upscaling::Fsr(FsrMode::Balanced)
+            Some(Upscaling::Fsr(FsrMode::Balanced))
+        );
+        assert_eq!(
+            read("upscaling = \"game\"").unwrap().upscaling,
+            Some(Upscaling::Game)
         );
         for setting in Upscaling::ALL {
             assert_eq!(setting.key().parse::<Upscaling>(), Ok(setting));
@@ -766,6 +806,45 @@ mod tests {
         }
         assert_eq!(DlssMode::UltraPerformance.name(), "Ultra Performance");
         assert_eq!(FsrMode::Native.name(), "Native AA");
+    }
+
+    /// Left to Ravana, the upscaling is DLSS Balanced on an NVIDIA RTX card
+    /// whose DLSS files are here, and the game's own on one whose files are
+    /// not, or on any other card; one set wins on every card, and the game's
+    /// process is told what runs.
+    #[test]
+    fn upscaling_left_to_ravana() {
+        assert_eq!(
+            auto_upscaling(true, true),
+            Upscaling::Dlss(DlssMode::Balanced)
+        );
+        assert_eq!(auto_upscaling(true, false), Upscaling::Game);
+        assert_eq!(auto_upscaling(false, true), Upscaling::Game);
+        assert_eq!(auto_upscaling(false, false), Upscaling::Game);
+        let left = Graphics::default();
+        let told = |graphics: &Graphics, rtx: bool, dlss: bool| {
+            graphics
+                .environment(rtx, dlss)
+                .into_iter()
+                .find(|(variable, _)| *variable == "RAVANA_UPSCALING")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(told(&left, true, true).as_deref(), Some("dlss-balanced"));
+        assert_eq!(told(&left, true, false).as_deref(), Some("game"));
+        assert_eq!(told(&left, false, true).as_deref(), Some("game"));
+        let game = Graphics {
+            upscaling: Some(Upscaling::Game),
+            ..Graphics::default()
+        };
+        assert_eq!(game.upscaling_runs(true, true), Upscaling::Game);
+        let quality = Graphics {
+            upscaling: Some(Upscaling::Dlss(DlssMode::Quality)),
+            ..Graphics::default()
+        };
+        assert_eq!(
+            told(&quality, false, false).as_deref(),
+            Some("dlss-quality")
+        );
     }
 
     /// Case 2 of spec 15: `frame_generation = 3`, as files wrote DLSS's
@@ -840,8 +919,8 @@ mod tests {
     }
 
     /// Case 3 of spec 15: `ray_tracing = " Hardware "` reads as hardware and
-    /// `"on"` refuses the file; the default, as the game runs today, is
-    /// software.
+    /// `"on"` refuses the file; the default is off, the game's own light
+    /// without rays.
     #[test]
     fn reads_ray_tracing() {
         let read = |text: &str| toml::from_str::<Graphics>(text);
@@ -854,7 +933,7 @@ mod tests {
         for setting in RayTracing::ALL {
             assert_eq!(setting.key().parse::<RayTracing>(), Ok(setting));
         }
-        assert_eq!(Graphics::default().ray_tracing, RayTracing::Software);
+        assert_eq!(Graphics::default().ray_tracing, RayTracing::Off);
     }
 
     /// Case 8's sizes of spec 15: the scene the game draws for each mode at
@@ -932,25 +1011,27 @@ mod tests {
             texture_detail: TextureDetail::All,
             dark_areas: Some(0.0),
             ray_tracing: RayTracing::Hardware,
-            upscaling: Upscaling::Dlss(DlssMode::Quality),
+            upscaling: Some(Upscaling::Dlss(DlssMode::Quality)),
             frame_generation: FrameGeneration::Dlss2x,
         };
         assert_eq!(
-            graphics.environment(),
+            graphics.environment(true, true),
             vec![
                 ("RAVANA_VRAM_BUDGET_MB", String::from("6144")),
                 ("RAVANA_RAY_TRACING", String::from("hardware")),
                 ("RAVANA_UPSCALING", String::from("dlss-quality")),
                 ("RAVANA_FRAME_GENERATION", String::from("dlss-2x")),
+                ("RAVANA_TEXTURE_DETAIL", String::from("all")),
                 ("RAVANA_AMBIENT", String::from("off")),
             ]
         );
         assert_eq!(
-            Graphics::default().environment(),
+            Graphics::default().environment(false, false),
             vec![
-                ("RAVANA_RAY_TRACING", String::from("software")),
+                ("RAVANA_RAY_TRACING", String::from("off")),
                 ("RAVANA_UPSCALING", String::from("game")),
                 ("RAVANA_FRAME_GENERATION", String::from("off")),
+                ("RAVANA_TEXTURE_DETAIL", String::from("auto")),
                 ("RAVANA_AMBIENT", String::from("0.8")),
             ]
         );
@@ -960,7 +1041,7 @@ mod tests {
         };
         assert!(
             brighter
-                .environment()
+                .environment(false, false)
                 .contains(&("RAVANA_AMBIENT", String::from("1.3")))
         );
     }

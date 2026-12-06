@@ -605,3 +605,133 @@ fn a_24_bit_depth_plane_is_drawn_from_its_twin() {
     drop((copy, stencil, plane));
     release(texture);
 }
+
+/// Records on `list` the copy of `staging`'s two planes of rows into the
+/// depth plane's twin `plane` and the stencil plane's twin `stencil`, each
+/// moved to copy-dest first, as shaders writing them would leave them.
+fn write_twins(
+    list: &mut HostList,
+    (plane, stencil): (&Arc<PcTexture>, &Arc<PcTexture>),
+    staging: &Buffer,
+) {
+    list.want(plane, COPY_DEST);
+    copy_rows(
+        list,
+        (plane.texture(), 0, (0, 0)),
+        (&staging.resource, footprint(41, SIZE, 0)),
+        true,
+    );
+    list.want(stencil, COPY_DEST);
+    copy_rows(
+        list,
+        (stencil.texture(), 0, (0, 0)),
+        (&staging.resource, footprint(62, SIZE, PLANE)),
+        true,
+    );
+}
+
+/// On the card with the title's barriers passed with their layouts, for a
+/// 24-bit depth plane with a stencil plane: the title's barrier taking the
+/// texture into unordered access, what is then written into the depth
+/// plane's twin and the stencil plane's twin, as shaders would, reaches the
+/// planes at the title's barrier taking it out to depth read, the depth
+/// plane drawn by the pass with the copy taken to depth write and back, the
+/// stencil plane through the buffer; both read back as written through a
+/// copy-source bracket, the copy left in depth read, and the debug layer,
+/// when it is on, says nothing.
+#[test]
+fn laid_24_bit_planes_come_back_at_the_title_s_barrier() {
+    use std::sync::atomic::Ordering;
+
+    use crate::list::barrier::laid::{self, ACCESS_COPY_SOURCE};
+    use crate::list::barrier::layouts::{
+        COMMON, DEPTH_STENCIL_READ, UNORDERED_ACCESS as LAID_UNORDERED, WHOLE,
+    };
+    use crate::list::barrier::scopes::{LAYOUTS, TESTED, TitleTexture};
+
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    TESTED.store(LAYOUTS, Ordering::Relaxed);
+    let (texture, copy) = depth_texture(0x7762_0010_0000, 45);
+    assert!(copy.laid().is_some());
+    let stencil = copy.twin().cloned().unwrap();
+    let plane = copy.plane().cloned().unwrap();
+    let step = |x: usize, y: usize| u32::try_from(y * SIZE.0 + x + 1).unwrap();
+    let depth = |x: usize, y: usize| f32::from(u16::try_from(step(x, y)).unwrap()) / 16_777_215.0;
+    let staging = staged(
+        host,
+        &[
+            rows(SIZE, |x, y| depth(x, y).to_le_bytes()),
+            rows(SIZE, |x, y| [mask(x, y)]),
+        ]
+        .concat(),
+    );
+    let resource = texture.expose_provenance();
+    let entry = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| TitleTexture {
+        sync,
+        access,
+        layout,
+        resource,
+        range: WHOLE,
+        flags: 0,
+        pad: 0,
+    };
+    let mut list = HostList::fresh(host).unwrap();
+    let into = entry([0x1, 0x80], [0, 0x10], [COMMON, LAID_UNORDERED]);
+    unsafe { laid::record(&mut list, &[], &[into]) };
+    write_twins(&mut list, (&plane, &stencil), &staging);
+    let out = entry(
+        [0x80, 0x20],
+        [0x10, 0x40],
+        [LAID_UNORDERED, DEPTH_STENCIL_READ],
+    );
+    unsafe { laid::record(&mut list, &[], &[out]) };
+    let back = make(host, Kind::ReadBack, 2 * PLANE as u64).unwrap();
+    let [there, again] =
+        laid::around(&copy, WHOLE, DEPTH_STENCIL_READ, ACCESS_COPY_SOURCE).unwrap();
+    laid::record_textures(list.list(), &[there]);
+    let (depth_at, stencil_at) = (
+        plane_rows(host, &copy, 0, 0),
+        plane_rows(host, &copy, 1, PLANE),
+    );
+    copy_rows(
+        &list,
+        (copy.texture(), 0, (0, 0)),
+        (&back.resource, depth_at),
+        false,
+    );
+    copy_rows(
+        &list,
+        (copy.texture(), 1, (0, 0)),
+        (&back.resource, stencil_at),
+        false,
+    );
+    laid::record_textures(list.list(), &[again]);
+    list.hold(staging);
+    run(host, list);
+    let steps: Vec<u32> = floats(&back, 0)
+        .into_iter()
+        .map(|read| read.to_bits() & 0x00FF_FFFF)
+        .collect();
+    assert_eq!(steps, each(step));
+    assert_eq!(bytes(&back, PLANE), each(mask));
+    let kept = copy
+        .laid()
+        .unwrap()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .layout_of(WHOLE);
+    assert_eq!(kept, Some(DEPTH_STENCIL_READ));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+    TESTED.store(0, Ordering::Relaxed);
+    drop((copy, stencil, plane));
+    release(texture);
+}

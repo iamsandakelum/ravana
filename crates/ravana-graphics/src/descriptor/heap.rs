@@ -9,7 +9,9 @@
 //! submission (`round`), as they follow its descriptor copies when copies
 //! are left to them (`copy`): a copy into a placed heap is then the
 //! round's from the write log, and one into a heap in Ravana's own memory
-//! is marked for the round in a bit of its slot, with no lock.
+//! is marked for the round in a bit of its slot, with no lock. A view heap
+//! carries what the heap passes keep of it, made once, so a slot made or a
+//! table read reaches its heap's state with no lock of every heap's.
 
 use std::alloc::Layout;
 use std::ffi::c_void;
@@ -24,6 +26,7 @@ use windows::core::{GUID, Interface};
 use super::pc::{self, PcHeap};
 use super::round::Seen;
 use super::{SAMPLERS, VIEWS, increment};
+use crate::draw::heap_pass::HeapState;
 use crate::host::Host;
 use crate::object::{
     self, Answers, E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, Table, unwritten_slots,
@@ -65,15 +68,16 @@ impl Pending {
     }
 }
 
-/// Slots of a heap, a bit each, put in and taken out with no lock: the
-/// slots copied into a heap in Ravana's own memory while copies are left
-/// to the rounds, which take them.
+/// Slots of a heap, a bit each, marked, unmarked, looked at and taken
+/// with no lock: the slots copied into a heap in Ravana's own memory while
+/// copies are left to the rounds, which take them, and a view heap's slots
+/// showing buffer views, with those made since the buffer pass looked.
 #[derive(Debug, Default)]
 pub struct Marked {
     /// A bit per slot.
     bits: Box<[AtomicU64]>,
-    /// Whether a bit may be set: set after a put sets one, cleared before
-    /// the bits are taken, so a put the taking misses leaves it set.
+    /// Whether a bit may be set: set after a mark sets one, cleared before
+    /// the bits are taken, so a mark the taking misses leaves it set.
     any: AtomicBool,
 }
 
@@ -86,10 +90,54 @@ impl Marked {
         }
     }
 
-    /// Puts slots `[first, end)` in, a word of them at a time, those past
+    /// The word holding slot `slot`'s bit, and the bit; none past the
+    /// room.
+    fn bit(&self, slot: u32) -> Option<(&AtomicU64, u64)> {
+        let word = self.bits.get(usize::try_from(slot / 64).ok()?)?;
+        Some((word, 1 << (slot % 64)))
+    }
+
+    /// Marks slot `slot`, nothing past the room.
+    pub fn mark_one(&self, slot: u32) {
+        self.mark(slot, slot.saturating_add(1));
+    }
+
+    /// Unmarks slot `slot`: whether it was marked. A slot not marked costs
+    /// one load; whoever marks and unmarks one slot does it under that
+    /// slot's own gate, so the load sees the last.
+    pub fn unmark(&self, slot: u32) -> bool {
+        let Some((word, bit)) = self.bit(slot) else {
+            return false;
+        };
+        word.load(Ordering::Acquire) & bit != 0 && word.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+    }
+
+    /// Whether slot `slot` is marked.
+    pub fn is_marked(&self, slot: u32) -> bool {
+        self.bit(slot)
+            .is_some_and(|(word, bit)| word.load(Ordering::Acquire) & bit != 0)
+    }
+
+    /// The marked slots `which` keeps, in order, all left marked.
+    pub fn marked(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for (word, bits) in (0_u32..).zip(self.bits.iter()) {
+            let mut left = bits.load(Ordering::Acquire);
+            while left != 0 {
+                let slot = word * 64 + left.trailing_zeros();
+                left &= left - 1;
+                if which(slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+        slots
+    }
+
+    /// Marks slots `[first, end)`, a word of them at a time, those past
     /// its room left out; each word is set by one atomic step after the
     /// copy's bytes, so a round that takes the slot reads them.
-    pub fn put(&self, first: u32, end: u32) {
+    pub fn mark(&self, first: u32, end: u32) {
         let mut slot = u64::from(first);
         let end = u64::from(end);
         let mut new = false;
@@ -113,9 +161,9 @@ impl Marked {
         }
     }
 
-    /// Takes every slot in, in order, leaving none; nothing to look at
-    /// when no put set a bit since the last taking.
-    pub fn take(&self) -> Vec<u32> {
+    /// Takes every marked slot, in order, leaving none marked; nothing to
+    /// look at when no mark set a bit since the last taking.
+    pub fn take_marked(&self) -> Vec<u32> {
         let mut slots = Vec::new();
         if !self.any.swap(false, Ordering::AcqRel) {
             return slots;
@@ -163,6 +211,9 @@ pub struct DescriptorHeap {
     /// The slots copied into it for the rounds to make, when it is a
     /// shader-visible heap in Ravana's own memory; room for none otherwise.
     copied: Marked,
+    /// What the heap passes keep of it, a view heap's, made at the first
+    /// asking and reached with no lock after.
+    passes: OnceLock<Arc<HeapState>>,
 }
 
 impl Answers for DescriptorHeap {
@@ -224,9 +275,31 @@ impl DescriptorHeap {
         self.card.get().cloned().flatten()
     }
 
+    /// Its card side, made now if it has none, as [`DescriptorHeap::card_side`]
+    /// makes it, borrowed: the threads binding at once take no count of
+    /// it, whose line they would meet on at every call.
+    pub fn card_ref(&self) -> Option<&PcHeap> {
+        if let Some(made) = self.card.get() {
+            return made.as_deref();
+        }
+        self.card_side()?;
+        self.card.get()?.as_deref()
+    }
+
     /// What rounds keep of it, locked.
     pub fn seen(&self) -> MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the heap passes keep of it, made by `make` at the first asking,
+    /// once, whichever threads ask together; one atomic load after.
+    pub fn passes(&self, make: impl FnOnce() -> Arc<HeapState>) -> &HeapState {
+        self.passes.get_or_init(make)
+    }
+
+    /// What the heap passes keep of it, when made.
+    pub fn passes_made(&self) -> Option<&Arc<HeapState>> {
+        self.passes.get()
     }
 
     /// The slots written before its card side exists, in order.
@@ -288,7 +361,7 @@ impl DescriptorHeap {
             }
         }
         if !self.placed() && matches!(self.card.get(), Some(Some(_))) {
-            self.copied.put(first, end);
+            self.copied.mark(first, end);
         }
     }
 
@@ -452,6 +525,7 @@ pub unsafe extern "system" fn create(
         card: OnceLock::new(),
         seen: Mutex::new(Seen::default()),
         copied,
+        passes: OnceLock::new(),
     };
     let made = Object::boxed(&TABLE, heap);
     if visible {
@@ -607,7 +681,7 @@ pub fn make_copied(host: &Host) {
         if heap.placed() {
             return;
         }
-        let slots = heap.copied.take();
+        let slots = heap.copied.take_marked();
         if slots.is_empty() {
             return;
         }

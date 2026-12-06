@@ -196,6 +196,12 @@ impl Screen {
         }
     }
 
+    /// Whether D fetches DLSS's files on the settings page: the card is an
+    /// NVIDIA RTX card, which would use them, and they are not here.
+    pub(crate) fn wants_dlss(&self) -> bool {
+        self.pc.rtx() && !self.kept.contains(&Extra::Dlss)
+    }
+
     /// What the saves page offers, top to bottom.
     pub(crate) fn actions(&self) -> Vec<Action> {
         std::iter::once(Action::BackUp)
@@ -632,7 +638,8 @@ fn turn(screen: &mut Screen, page: Page) {
 }
 
 /// Does what `key` asks on the settings page: Enter fetches the download
-/// chosen when its files are not here, and starts the game otherwise.
+/// chosen when its files are not here, and starts the game otherwise; D
+/// fetches DLSS's files where the RTX card lacks them.
 fn settings_key(screen: &mut Screen, key: Key) -> Next {
     if let Some(row) = moved(screen.row, Row::ALL.len() - 1, key) {
         screen.row = row;
@@ -640,6 +647,7 @@ fn settings_key(screen: &mut Screen, key: Key) -> Next {
     }
     match key {
         Key::Enter => return screen.fetches().map_or(Next::Play, Next::Fetch),
+        Key::Char('d' | 'D') if screen.wants_dlss() => return Next::Fetch(Extra::Dlss),
         Key::Escape | Key::Char('q' | 'Q') => return Next::Quit,
         Key::Left | Key::Right => change(screen, key == Key::Left),
         Key::Char('g' | 'G') | Key::Tab => turn(screen, Page::Game),
@@ -886,7 +894,7 @@ pub(crate) mod tests {
     use super::model::tests::{config, laptop};
     use super::saves::{Places, Shelf};
     use super::{
-        Build, Game, KEPT, Next, Opening, Page, RAYS_KEPT, Row, Screen, answer, fetched, first_row,
+        Build, Game, Next, Opening, Page, RAYS_KEPT, Row, Screen, answer, fetched, first_row,
         moved, wanted,
     };
     use crate::cli::{Cli, parse_from};
@@ -950,6 +958,27 @@ pub(crate) mod tests {
     fn refused(_: &Config, _: Extra) -> anyhow::Result<String> {
         Err(anyhow::anyhow!("the server answered 503 to a part request")
             .context("reading the release archive"))
+    }
+
+    /// D asks for DLSS's files from any row while the RTX card lacks them,
+    /// as Enter on their row does; once they are here, or on a card that is
+    /// not an RTX card, D does nothing and nothing is fetched.
+    #[test]
+    fn d_gets_dlss_where_the_rtx_card_lacks_it() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        assert!(screen.wants_dlss());
+        assert_eq!(
+            answer(&mut screen, Key::Char('d')),
+            Next::Fetch(Extra::Dlss)
+        );
+        fetched(&mut screen, Extra::Dlss, placed);
+        assert!(!screen.wants_dlss());
+        assert_eq!(answer(&mut screen, Key::Char('D')), Next::Stay);
+        let mut other = screen_in(home.path());
+        other.pc.card = Some(String::from("AMD Radeon RX 7900 XTX"));
+        assert!(!other.wants_dlss());
+        assert_eq!(answer(&mut other, Key::Char('d')), Next::Stay);
     }
 
     /// Enter on a download whose files are not here asks for it, and the
@@ -1032,7 +1061,7 @@ pub(crate) mod tests {
     fn answers_keys() {
         let home = tempfile::tempdir().unwrap();
         let mut screen = screen_in(home.path());
-        assert_eq!(Row::ALL[screen.row], Row::Setting(Setting::Upscaling));
+        assert_eq!(Row::ALL[screen.row], Row::Setting(Setting::Preset));
         assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
         assert_eq!(answer(&mut screen, Key::Escape), Next::Quit);
         assert_eq!(answer(&mut screen, Key::Char('q')), Next::Quit);
@@ -1241,10 +1270,10 @@ pub(crate) mod tests {
         assert!(!home.path().join("ravana.toml").exists());
     }
 
-    /// A change is written as it is made and reads back; a setting this
-    /// build lacks is kept and the news says so; a write Ravana refuses
-    /// puts the setting back and says why; reset keeps what this build
-    /// lacks.
+    /// A change is written as it is made and reads back, the textures'
+    /// setting among them; reset puts both back to their defaults, taking
+    /// their keys out of the file; a write Ravana refuses puts the setting
+    /// back and says why.
     #[test]
     fn writes_each_change() {
         let home = tempfile::tempdir().unwrap();
@@ -1264,25 +1293,32 @@ pub(crate) mod tests {
             .iter()
             .position(|row| *row == Row::Setting(Setting::Textures))
             .unwrap();
-        let before = screen.config.clone();
         answer(&mut screen, Key::Right);
-        assert_eq!(screen.config, before);
-        assert_eq!(screen.news, Some((Tone::Warning, String::from(KEPT))));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(screen.news, None);
+        assert_eq!(
+            screen.config.graphics.texture_detail,
+            TextureDetail::OnDemand
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("texture_detail = \"on-demand\""), "{text}");
         answer(&mut screen, Key::Char('r'));
         assert_eq!(
             screen.news.as_ref().map(|(tone, _)| *tone),
             Some(Tone::Done)
         );
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "[graphics]\ntexture_detail = \"all\"\n\n[game]\n"
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("texture_detail") && !text.contains("frame_rate"),
+            "{text}"
         );
         let game = home.path().join("game");
         std::fs::create_dir_all(&game).unwrap();
         screen.config.game_dir = Some(game.clone());
         screen.file = Some(game.join("ravana.toml"));
-        screen.row = 4;
+        screen.row = Row::ALL
+            .iter()
+            .position(|row| *row == Row::Setting(Setting::Display))
+            .unwrap();
         let before = screen.config.clone();
         answer(&mut screen, Key::Right);
         assert_eq!(screen.config, before);

@@ -8,25 +8,44 @@
 //! 16 MiB in the PC's; a copy of more than half a block keeps an
 //! allocation of its own, as does one the card renders, holds depth in or
 //! writes, one of many samples or with a clear value, and one laid out in
-//! a pipe or bank mode. A piece is the tightest free range of the first
-//! block with one for it at its alignment; it comes back when the last
-//! reference to its texture goes, an object the texture holds telling so,
-//! and is used again 2.5 seconds later, when nothing the card was told
-//! before is still running. Each sweep lets go of the empty blocks past
-//! those kept: 64 while the card uses under 85 % of its budget, else 2,
-//! and in the PC's memory at most 8, 1 while the PC is short and none
-//! while its commit is critical; the PC's pool makes 64 blocks at most, a
-//! GiB, and none while the PC is short or upload buffers are refused. A
-//! copy the card has no room for takes free
-//! space in the card's blocks before the PC's memory. `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of
-//! its own again. The meter's longer line tells the blocks and what lies
+//! a pipe or bank mode. A piece is the tightest free range of the
+//! fullest block with one for it at its alignment, so the emptier blocks
+//! drain as textures go; it comes back when the last reference to its
+//! texture goes, an object the texture holds telling so, and is used
+//! again 2.5 seconds later, when nothing the card was told before is
+//! still running. Each sweep lets go of the empty blocks past those kept:
+//! one, none while the card uses its budget, and in the PC's memory at
+//! most 8, 1 while the PC is short and none while its commit is critical;
+//! the PC's pool makes 64 blocks at most, a GiB, and none while the PC is
+//! short or upload buffers are refused. `RAVANA_TEXTURE_PACK=0` takes the
+//! first block with a place instead and keeps 64 empty blocks while the
+//! card uses under 85 % of its budget, else 2. A copy the card has no
+//! room for takes free space in the card's blocks before the PC's memory.
+//! `RAVANA_TEXTURE_POOL=0` gives every copy an allocation of its own
+//! again. Textures placed on 4 KiB, those of 128 KiB or less unless
+//! `RAVANA_SMALL_TEXTURES=0`, are cut from blocks of their own in the
+//! card's memory, as tens of thousands of pieces of a few KiB taken and
+//! given back among pieces of megabytes leave free space in which no
+//! larger texture fits. With `RAVANA_POOL_BUDGET=1` a card block is made
+//! only while the card's use with it stays under its line: past it a copy
+//! takes the free space of the blocks there are, and one that finds none
+//! is made small, from the levels that fit 256 KiB; a texture that
+//! still finds no free piece, a small copy or one with no smaller form as
+//! the card levels of streamed textures, has a block made for it all the
+//! same, counted, as a texture the title shows, never an allocation of
+//! its own, which takes 64 KiB however small the texture. With
+//! `RAVANA_POOL_GIVE_BACK=1`, while the card stands past its line, each
+//! sweep gives back the two emptiest card blocks whose pieces only idle
+//! copies hold, those copies let go as the idle sweep lets copies go, so
+//! blocks that hold a few stray pieces leave the card rather than stand
+//! all but empty. The meter's longer line tells the blocks and what lies
 //! in them.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -47,16 +66,263 @@ use crate::residency;
 /// Whether copies are cut from blocks: `RAVANA_TEXTURE_POOL`, on unless 0.
 static POOL: Flag = Flag::new("RAVANA_TEXTURE_POOL", Rule::OnUnlessZero);
 
+/// Whether a piece comes from the fullest block with a place for it and
+/// the card keeps one empty block, none while it uses its budget:
+/// `RAVANA_TEXTURE_PACK`, on unless 0.
+static PACK: Flag = Flag::new("RAVANA_TEXTURE_PACK", Rule::OnUnlessZero);
+
+/// The empty blocks the card keeps, its blocks packed, while it uses less
+/// than its budget.
+const PACKED_KEPT: usize = 1;
+
+/// Whether a card block is made only while the card's use with it stays
+/// under its line: `RAVANA_POOL_BUDGET`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests budget the pool only where a test has it")
+)]
+static POOL_BUDGET: Flag = Flag::new("RAVANA_POOL_BUDGET", Rule::OnUnlessZero);
+
+/// Whether the tests keep the card's blocks to the budget whatever the
+/// switch says.
+#[cfg(test)]
+pub(crate) static BUDGET_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the tests have the card's blocks full: no free piece in them
+/// and no block made.
+#[cfg(test)]
+pub(crate) static FULL_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether card blocks are made only under the card's line, as
+/// `RAVANA_POOL_BUDGET` says, on unless 0; in tests only as a test has it.
+pub fn budget() -> bool {
+    #[cfg(test)]
+    {
+        BUDGET_TESTED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        POOL_BUDGET.on()
+    }
+}
+
+/// Whether a card block of `size` bytes may be made, the pool's budget
+/// `on` or not, with the card's use as far as copies know and its line,
+/// `card`: always with the budget off or no line known; else while the use
+/// with the block stays at or under the line.
+pub const fn block_fits(on: bool, card: (u64, u64), size: u64) -> bool {
+    let (used, line) = card;
+    !on || line == 0 || used.saturating_add(size) <= line
+}
+
+/// Whether a card block may be made now, as [`block_fits`] says with the
+/// card's account and the card's block size.
+pub fn card_block_fits() -> bool {
+    let size = lock(&CARD).block_size();
+    block_fits(budget(), super::room::accounts()[0], size)
+}
+
+/// Notes a copy made small and apart, the card's blocks having neither a
+/// free piece for it nor room for another block under the card's line.
+pub fn note_made_small() {
+    COUNTS[3].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether the card's emptiest blocks are given back while the card stands
+/// past its line, the idle copies alone holding their pieces let go:
+/// `RAVANA_POOL_GIVE_BACK`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests give blocks back only where a test has it")
+)]
+static GIVE_BACK: Flag = Flag::new("RAVANA_POOL_GIVE_BACK", Rule::OnUnlessZero);
+
+/// Whether the tests give blocks back whatever the switch says, taking
+/// every copy as idle and no sweep's most.
+#[cfg(test)]
+pub(crate) static GIVE_BACK_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the tests cut each texture from a block of its own.
+#[cfg(test)]
+pub(crate) static FRESH_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// The card blocks a sweep gives back at most, so the copies let go are
+/// not all made again at once.
+const GIVE_BACK_MOST: usize = 2;
+
+/// The milliseconds and frames a copy stands unasked before it counts as
+/// idle for a block given back.
+const GIVE_BACK_IDLE: (u64, u64) = (2_000, 60);
+
+/// Whether blocks are given back, as `RAVANA_POOL_GIVE_BACK` says, on
+/// unless 0; in tests only as a test has it.
+fn give_back_on() -> bool {
+    #[cfg(test)]
+    {
+        GIVE_BACK_TESTED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        GIVE_BACK.on()
+    }
+}
+
+/// The milliseconds and frames a copy stands unasked before it counts as
+/// idle for a block given back, none for a test giving blocks back, and
+/// the blocks a sweep gives back at most.
+fn give_back_terms() -> ((u64, u64), usize) {
+    #[cfg(test)]
+    if GIVE_BACK_TESTED.load(Ordering::Relaxed) {
+        return ((0, 0), usize::MAX);
+    }
+    (GIVE_BACK_IDLE, GIVE_BACK_MOST)
+}
+
+/// Whether a test cuts the texture it makes from a block of its own.
+#[cfg(test)]
+fn fresh_block() -> bool {
+    FRESH_TESTED.load(Ordering::Relaxed)
+}
+
+/// Whether a test cuts the texture it makes from a block of its own: never
+/// outside the tests.
+#[cfg(not(test))]
+const fn fresh_block() -> bool {
+    false
+}
+
+/// The card blocks made past the card's line all the same, since the start.
+pub fn made_past_line() -> u64 {
+    COUNTS[6].load(Ordering::Relaxed)
+}
+
+/// The card blocks given back and the copies let go for them, since the
+/// start.
+pub fn given_back() -> (u64, u64) {
+    (
+        COUNTS[4].load(Ordering::Relaxed),
+        COUNTS[5].load(Ordering::Relaxed),
+    )
+}
+
+/// The blocks to give back of those `held`, each a pool's index, a block's
+/// place and the bytes its pieces hold, given the bytes idle copies hold in
+/// each, `idle`: those holding something whose every held byte an idle
+/// copy holds, emptiest first, `most` of them at most.
+fn chosen(
+    held: &[((usize, usize), u64)],
+    idle: &HashMap<(usize, usize), u64>,
+    most: usize,
+) -> Vec<(usize, usize)> {
+    let mut found: Vec<(u64, (usize, usize))> = held
+        .iter()
+        .filter(|&&(at, bytes)| bytes > 0 && idle.get(&at).is_some_and(|&idle| idle >= bytes))
+        .map(|&(at, bytes)| (bytes, at))
+        .collect();
+    found.sort_unstable();
+    found.into_iter().take(most).map(|(_, at)| at).collect()
+}
+
+/// The card's pool a texture was cut from, its own (0) or that of textures
+/// placed on 4 KiB (1), with its piece; none for one of the PC's pool or
+/// one made apart.
+fn piece_of(texture: &ID3D12Resource) -> Option<(usize, Piece)> {
+    let mut size = u32::try_from(size_of::<*mut c_void>()).ok()?;
+    let mut object: *mut c_void = std::ptr::null_mut();
+    unsafe { texture.GetPrivateData(&KEY, &raw mut size, Some((&raw mut object).cast())) }.ok()?;
+    if object.is_null() {
+        return None;
+    }
+    let (pool, piece) = {
+        let reclaim = unsafe { &*object.cast::<Reclaim>() };
+        (reclaim.pool, reclaim.piece)
+    };
+    unsafe { release(object) };
+    if std::ptr::eq(pool, &raw const CARD) {
+        Some((0, piece))
+    } else if std::ptr::eq(pool, &raw const SMALL_POOL) {
+        Some((1, piece))
+    } else {
+        None
+    }
+}
+
+/// The bytes idle copies hold in a block, with those copies and their
+/// title textures.
+type IdleIn = (u64, Vec<(usize, Arc<super::copies::PcTexture>)>);
+
+/// Gives back, while blocks are given back and the card's use `card`, its
+/// bytes used and budget, stands past its line, the emptiest card blocks
+/// whose pieces only idle copies hold, two a sweep at most: those copies,
+/// unasked two seconds and 60 frames, are let go as the idle sweep lets
+/// copies go, so the block is whole once their pieces have rested and goes
+/// with the empty blocks past those kept. A copy a slot, list or upload
+/// still names is never let go, and its block stays. Counted.
+fn give_back(card: Option<(u64, u64)>) {
+    let Some((used, budget)) = card else {
+        return;
+    };
+    if !give_back_on() || budget == 0 || used <= super::room::card_line(budget) {
+        return;
+    }
+    let ((idle_ms, idle_frames), most) = give_back_terms();
+    let now = now_ms();
+    let frame = crate::queue::presents();
+    let idle = super::copies::idle(
+        now.saturating_sub(idle_ms),
+        frame.saturating_sub(idle_frames),
+    );
+    let mut by_block: HashMap<(usize, usize), IdleIn> = HashMap::new();
+    for (resource, copy) in idle {
+        if let Some((pool, piece)) = piece_of(copy.texture()) {
+            let entry = by_block.entry((pool, piece.block)).or_default();
+            entry.0 += piece.len;
+            entry.1.push((resource, copy));
+        }
+    }
+    let idle_bytes: HashMap<(usize, usize), u64> = by_block
+        .iter()
+        .map(|(&at, (bytes, _))| (at, *bytes))
+        .collect();
+    let held: Vec<((usize, usize), u64)> = [&CARD, &SMALL_POOL]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, pool)| {
+            lock(pool)
+                .held_by_block()
+                .into_iter()
+                .map(move |(block, bytes)| ((index, block), bytes))
+        })
+        .collect();
+    for at in chosen(&held, &idle_bytes, most) {
+        let Some((_, copies)) = by_block.remove(&at) else {
+            continue;
+        };
+        let mut whole = true;
+        for (resource, copy) in copies {
+            if unsafe { super::copies::let_go(resource, copy) } {
+                COUNTS[5].fetch_add(1, Ordering::Relaxed);
+            } else {
+                whole = false;
+            }
+        }
+        if whole {
+            COUNTS[4].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Whether a texture of 128 KiB or less at the default 64 KiB placement is
 /// placed on 4 KiB where the host allows it and it then takes less, as the
 /// title streams tens of thousands of textures smaller than 64 KiB, each
-/// taking that at the default: `RAVANA_SMALL_TEXTURES`, only when set to 1.
-static SMALL_TEXTURES: Flag = Flag::new("RAVANA_SMALL_TEXTURES", Rule::OnlyIfOne);
+/// taking that at the default, cut in the card's memory from blocks of
+/// such textures alone: `RAVANA_SMALL_TEXTURES`, on unless 0.
+static SMALL_TEXTURES: Flag = Flag::new("RAVANA_SMALL_TEXTURES", Rule::OnUnlessZero);
 
-/// Whether the tests place small textures on 4 KiB whatever the switch
-/// says.
+/// Whether the tests place small textures on the default placement
+/// whatever the switch says.
 #[cfg(test)]
-pub(crate) static SMALL_TESTED: AtomicBool = AtomicBool::new(false);
+pub(crate) static SMALL_OFF_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// The bytes, at the default placement, up to which a texture is placed on
 /// 4 KiB where the host allows it.
@@ -74,26 +340,26 @@ pub fn small_placed() -> u64 {
 }
 
 /// Whether small textures are placed on 4 KiB, as `RAVANA_SMALL_TEXTURES`
-/// says or a test has it.
+/// says, unless a test has them on the default placement.
 fn small_textures() -> bool {
     #[cfg(test)]
-    if SMALL_TESTED.load(Ordering::Relaxed) {
-        return true;
+    if SMALL_OFF_TESTED.load(Ordering::Relaxed) {
+        return false;
     }
     SMALL_TEXTURES.on()
 }
 
 /// The description and allocation `shape` is placed with on `device`, the
-/// default placement's `info` given: on 4 KiB where small textures are,
-/// it takes 128 KiB or less at the default, and the host allows 4 KiB and
-/// then gives it fewer bytes; else as it is.
+/// default placement's `info` given, and whether that is on 4 KiB: so
+/// where small textures are, it takes 128 KiB or less at the default, and
+/// the host allows 4 KiB and then gives it fewer bytes; else as it is.
 fn small_placement(
     device: &ID3D12Device,
     shape: D3D12_RESOURCE_DESC,
     info: D3D12_RESOURCE_ALLOCATION_INFO,
-) -> (D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO) {
+) -> (D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO, bool) {
     if !small_textures() || info.SizeInBytes > SMALL {
-        return (shape, info);
+        return (shape, info, false);
     }
     let small = D3D12_RESOURCE_DESC {
         Alignment: SMALL_ALIGNMENT,
@@ -102,9 +368,9 @@ fn small_placement(
     let asked = unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&small)) };
     if asked.Alignment == SMALL_ALIGNMENT && asked.SizeInBytes < info.SizeInBytes {
         SMALL_PLACED.fetch_add(1, Ordering::Relaxed);
-        (small, asked)
+        (small, asked, true)
     } else {
-        (shape, info)
+        (shape, info, false)
     }
 }
 
@@ -151,8 +417,11 @@ const KEY: GUID = GUID::from_u128(0x2a6f_93c1_5d0e_4b7a_9c31_e84d_06b2_f5a7);
 /// Whether the pools' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
-/// Blocks made, and pieces the host refused a placed texture in.
-static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Blocks made, pieces the host refused a placed texture in, card blocks
+/// not made for the card's line, copies made small for it, card blocks
+/// given back past it and the copies let go for them, and card blocks made
+/// past it all the same, since the start.
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// The free ranges of a block, by start, no two touching, and their bytes.
 #[derive(Debug)]
@@ -308,21 +577,35 @@ impl Pool {
         &mut self,
         (len, align): (u64, u64),
         (now, kept): (u64, usize),
-        make: impl FnOnce() -> Option<ID3D12Heap>,
+        (may_make, make): (bool, impl FnOnce() -> Option<ID3D12Heap>),
     ) -> Option<(Piece, ID3D12Heap)> {
         let size = self.block_size();
         if len == 0 || len > size / 2 {
             return None;
         }
         self.reclaim(now, kept, false);
-        let found = self.blocks.iter_mut().enumerate().find_map(|(at, block)| {
-            let block = block.as_mut()?;
-            Some((at, block.free.take(len, align)?))
-        });
+        let found = if fresh_block() {
+            None
+        } else if PACK.on() {
+            let free: Vec<Option<u64>> = self
+                .blocks
+                .iter()
+                .map(|block| block.as_ref().map(|block| block.free.bytes()))
+                .collect();
+            order(&free, len, true).into_iter().find_map(|at| {
+                let block = self.blocks.get_mut(at)?.as_mut()?;
+                Some((at, block.free.take(len, align)?))
+            })
+        } else {
+            self.blocks.iter_mut().enumerate().find_map(|(at, block)| {
+                let block = block.as_mut()?;
+                Some((at, block.free.take(len, align)?))
+            })
+        };
         let (at, start) = if let Some(found) = found {
             found
         } else {
-            if now < self.retry_at {
+            if !may_make || now < self.retry_at {
                 return None;
             }
             let Some(heap) = make() else {
@@ -405,6 +688,31 @@ impl Pool {
         }
     }
 
+    /// Each live block's place and the bytes the pieces textures hold in
+    /// it: the block's bytes less those lying free and those resting.
+    fn held_by_block(&self) -> Vec<(usize, u64)> {
+        let size = self.block_size();
+        let mut resting = vec![0_u64; self.blocks.len()];
+        for (_, piece) in &self.resting {
+            if let Some(bytes) = resting.get_mut(piece.block) {
+                *bytes += piece.len;
+            }
+        }
+        self.blocks
+            .iter()
+            .zip(resting)
+            .enumerate()
+            .filter_map(|(at, (block, rests))| {
+                let block = block.as_ref()?;
+                Some((
+                    at,
+                    size.saturating_sub(block.free.bytes())
+                        .saturating_sub(rests),
+                ))
+            })
+            .collect()
+    }
+
     /// The blocks it has, the bytes they lie free in them, and the bytes
     /// of the pieces textures hold and of those resting.
     fn figures(&self) -> (usize, u64, u64, u64) {
@@ -415,17 +723,42 @@ impl Pool {
     }
 }
 
+/// The order the blocks with `free` bytes lying free, none where a block
+/// was let go, are tried in for a piece of `len` bytes: by their place;
+/// with `pack`, the fullest first, those with fewer free bytes than the
+/// piece passed over, a tie by place.
+fn order(free: &[Option<u64>], len: u64, pack: bool) -> Vec<usize> {
+    let mut order: Vec<(u64, usize)> = free
+        .iter()
+        .enumerate()
+        .filter_map(|(at, bytes)| Some(((*bytes)?, at)))
+        .filter(|&(bytes, _)| !pack || bytes >= len)
+        .collect();
+    if pack {
+        order.sort_unstable();
+    }
+    order.into_iter().map(|(_, at)| at).collect()
+}
+
 /// The card's pool.
 static CARD: Mutex<Pool> = Mutex::new(Pool::new(0));
+
+/// The card's pool of textures placed on 4 KiB, apart from the others.
+static SMALL_POOL: Mutex<Pool> = Mutex::new(Pool::new(0));
+
+/// The bytes of the small pool's blocks no texture holds, lying free or
+/// resting, at the last sweep that held the pool.
+static SMALL_FREE: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes of the card pool's blocks no texture holds, lying free or
 /// resting, at the last sweep that held the pool.
 static CARD_FREE: AtomicU64 = AtomicU64::new(0);
 
-/// The bytes of the card pool's blocks no texture holds at the last sweep
-/// that held the pool, for Ravana's panels.
+/// The bytes of the card's blocks no texture holds at the last sweep that
+/// held their pool, those of textures placed on 4 KiB with them, for
+/// Ravana's panels.
 pub fn card_free() -> u64 {
-    CARD_FREE.load(Ordering::Relaxed)
+    CARD_FREE.load(Ordering::Relaxed) + SMALL_FREE.load(Ordering::Relaxed)
 }
 
 /// Whether the PC's pool may make another block with `blocks` made, the PC
@@ -480,8 +813,8 @@ struct Reclaim {
     references: AtomicU32,
     /// The piece it gives back.
     piece: Piece,
-    /// Whether the piece lies in the PC's memory.
-    in_pc: bool,
+    /// The pool it gives the piece back to.
+    pool: &'static Mutex<Pool>,
 }
 
 /// `QueryInterface` of a [`Reclaim`]: itself as `IUnknown`, nothing else.
@@ -530,21 +863,20 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     let left = reclaim.references.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         let gone = unsafe { Box::from_raw(this.cast::<Reclaim>()) };
-        let pool = if gone.in_pc { &PC } else { &CARD };
-        lock(pool).give(gone.piece, now_ms());
+        lock(gone.pool).give(gone.piece, now_ms());
     }
     left
 }
 
-/// Makes `texture` give `piece`, of the PC's pool when `in_pc`, back when
-/// the last reference to it goes. A texture that would not hold the
-/// object keeps its piece for good.
-fn hold_piece(texture: &ID3D12Resource, piece: Piece, in_pc: bool) {
+/// Makes `texture` give `piece` back to `pool` when the last reference to
+/// it goes. A texture that would not hold the object keeps its piece for
+/// good.
+fn hold_piece(texture: &ID3D12Resource, piece: Piece, pool: &'static Mutex<Pool>) {
     let made = Box::into_raw(Box::new(Reclaim {
         methods: &METHODS,
         references: AtomicU32::new(1),
         piece,
-        in_pc,
+        pool,
     }));
     let object = unsafe { IUnknown::from_raw(made.cast()) };
     if unsafe { texture.SetPrivateDataInterface(&KEY, &object) }.is_err() {
@@ -558,23 +890,58 @@ pub fn pooled(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetPrivateData(&KEY, &raw mut size, None) }.is_ok()
 }
 
-/// The card pool's blocks, the bytes lying free in them, and the bytes of
-/// the pieces textures hold and of those resting before reuse.
+/// The card's blocks, those of textures placed on 4 KiB with them, the
+/// bytes lying free in them, and the bytes of the pieces textures hold and
+/// of those resting before reuse.
 pub fn card_figures() -> (usize, u64, u64, u64) {
-    lock(&CARD).figures()
+    let (blocks, free, held, resting) = lock(&CARD).figures();
+    let (small, small_free, small_held, small_resting) = small_figures();
+    (
+        blocks + small,
+        free + small_free,
+        held + small_held,
+        resting + small_resting,
+    )
 }
 
-/// The bytes of the card's blocks no texture holds and no piece rests in:
-/// the card's memory in use that new copies take first, as the reference
-/// counts it. Resting pieces are not counted, as they are free only once
-/// each has rested.
+/// The same of the blocks of textures placed on 4 KiB alone.
+pub fn small_figures() -> (usize, u64, u64, u64) {
+    lock(&SMALL_POOL).figures()
+}
+
+/// The card's pools, its own and that of textures placed on 4 KiB: each
+/// one's blocks' bytes, then the bytes of the pieces textures hold, of
+/// those lying free and of those resting before reuse.
+pub fn card_blocks() -> [(u64, u64, u64, u64); 2] {
+    [&CARD, &SMALL_POOL].map(|pool| {
+        let pool = lock(pool);
+        let (blocks, free, held, resting) = pool.figures();
+        let blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
+        (
+            blocks.saturating_mul(pool.block_size()),
+            held,
+            free,
+            resting,
+        )
+    })
+}
+
+/// The bytes of the card's blocks, those of textures placed on 4 KiB with
+/// them, no texture holds and no piece rests in: the card's memory in use
+/// that new copies take first, as the reference counts it. Resting pieces
+/// are not counted, as they are free only once each has rested.
 pub fn card_room() -> u64 {
-    let pool = lock(&CARD);
-    let blocks = u64::try_from(pool.blocks.iter().flatten().count()).unwrap_or(u64::MAX);
-    blocks
-        .saturating_mul(pool.block_size())
-        .saturating_sub(pool.held)
-        .saturating_sub(pool.resting_bytes)
+    [&CARD, &SMALL_POOL]
+        .into_iter()
+        .map(|pool| {
+            let pool = lock(pool);
+            let blocks = u64::try_from(pool.blocks.iter().flatten().count()).unwrap_or(u64::MAX);
+            blocks
+                .saturating_mul(pool.block_size())
+                .saturating_sub(pool.held)
+                .saturating_sub(pool.resting_bytes)
+        })
+        .fold(0, u64::saturating_add)
 }
 
 /// Whether `texture` was cut from a block of the card's memory: placed in
@@ -653,6 +1020,11 @@ fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
         tracing::warn!(target: "d3d12", mib = size >> 20, in_pc, "no block of memory for copies of the title's textures");
         return None;
     }
+    if in_pc {
+        super::room::count_pc(size);
+    } else {
+        super::room::count_card(size);
+    }
     let made = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
     let memory = if in_pc { "PC's" } else { "card's" };
     if let Some(heap) = &heap {
@@ -677,8 +1049,9 @@ fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
 }
 
 /// A texture of `shape` in `state`, cut from a block of `pool`, in the
-/// PC's memory when `in_pc`, on `host`; a block made for it when none has
-/// a place and `grow`. None when copies are not cut from blocks, the
+/// PC's memory when `in_pc`, on `host`, or of the card's blocks of
+/// textures placed on 4 KiB when it is one; a block made for it when none
+/// has a place and `grow`. None when copies are not cut from blocks, the
 /// texture takes more than half a block, no block has a place and none is
 /// made, or the host refuses the placed texture, said at powers of two.
 fn texture_in(
@@ -699,7 +1072,12 @@ fn texture_in(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    let (shape, info) = small_placement(device, shape, info);
+    let (shape, info, small) = small_placement(device, shape, info);
+    let pool = if small && !in_pc { &SMALL_POOL } else { pool };
+    #[cfg(test)]
+    if !in_pc && FULL_TESTED.load(Ordering::Relaxed) {
+        return None;
+    }
     let now = now_ms();
     let kept = if in_pc { &PC_SPARES } else { &SPARES }.load(Ordering::Relaxed);
     let (size, blocks) = {
@@ -708,11 +1086,25 @@ fn texture_in(
     };
     let grows =
         grow && (!in_pc || pc_grows(blocks, super::room::short(), super::room::uploads_refused()));
-    let (piece, heap) = lock(pool).take(
+    let past = !in_pc && !block_fits(budget(), super::room::accounts()[0], size);
+    let may_pass = !super::copies::pool_only();
+    let taken = lock(pool).take(
         (info.SizeInBytes, info.Alignment.max(1)),
         (now, kept),
-        || grows.then(|| make_block(host, size, in_pc)).flatten(),
-    )?;
+        (grows && (!past || may_pass), || {
+            let made = make_block(host, size, in_pc);
+            if past && made.is_some() {
+                COUNTS[6].fetch_add(1, Ordering::Relaxed);
+            }
+            made
+        }),
+    );
+    let Some((piece, heap)) = taken else {
+        if grows && past && !may_pass {
+            COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
+    };
     let mut made: Option<ID3D12Resource> = None;
     let created = unsafe {
         device.CreatePlacedResource(
@@ -725,7 +1117,7 @@ fn texture_in(
         )
     };
     if let (Ok(()), Some(texture)) = (created, &made) {
-        hold_piece(texture, piece, in_pc);
+        hold_piece(texture, piece, pool);
         return made;
     }
     lock(pool).give(piece, now);
@@ -775,58 +1167,83 @@ pub fn texture_pc(
 /// sweep does once a second, noting what lies free in the card's blocks; a
 /// pool another thread holds is left for the next.
 pub fn sweep(card: Option<(u64, u64)>, short: bool) {
-    let (kept, pc_kept) = kept_for(card, short, super::room::critical());
+    let (kept, pc_kept) = kept_for(card, short, super::room::critical(), PACK.on());
     SPARES.store(kept, Ordering::Relaxed);
     PC_SPARES.store(pc_kept, Ordering::Relaxed);
     let now = now_ms();
-    if let Ok(mut pool) = CARD.try_lock() {
-        pool.reclaim(now, kept, true);
-        let (_, free, _, resting) = pool.figures();
-        CARD_FREE.store(free + resting, Ordering::Relaxed);
+    for (pool, free) in [(&CARD, &CARD_FREE), (&SMALL_POOL, &SMALL_FREE)] {
+        if let Ok(mut pool) = pool.try_lock() {
+            pool.reclaim(now, kept, true);
+            let (_, lying, _, resting) = pool.figures();
+            free.store(lying + resting, Ordering::Relaxed);
+        }
     }
     if let Ok(mut pool) = PC.try_lock() {
         pool.reclaim(now, pc_kept, true);
     }
+    give_back(card);
 }
 
 /// The empty blocks the card's pool and the PC's keep, by the card's use
-/// and budget when read, whether the PC is `short` of memory and whether
-/// its commit is `critical`: the card 64 while it uses under 85 % of its
-/// budget, else 2; the PC as many up to 8, 1 while short and none while
-/// critical.
-fn kept_for(card: Option<(u64, u64)>, short: bool, critical: bool) -> (usize, usize) {
-    let kept = match card {
+/// and budget when read, whether the PC is `short` of memory, whether its
+/// commit is `critical` and whether the card's blocks are packed: the
+/// card 64 while it uses under 85 % of its budget, else 2, or packed one,
+/// none while it uses its budget; the PC as many as the card's unpacked
+/// up to 8, 1 while short and none while critical.
+fn kept_for(card: Option<(u64, u64)>, short: bool, critical: bool, pack: bool) -> (usize, usize) {
+    let spare = match card {
         Some((used, budget)) if u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
+    };
+    let kept = match card {
+        Some((used, budget)) if pack && used >= budget => 0,
+        _ if pack => PACKED_KEPT,
+        _ => spare,
     };
     let pc_kept = if critical {
         0
     } else if short {
         1
     } else {
-        PC_KEPT.min(kept)
+        PC_KEPT.min(spare)
     };
     (kept, pc_kept)
 }
 
 /// Tells, on the meter's longer lines, each pool's blocks and the MiB its
-/// textures hold, lying free in its blocks and resting before reuse.
+/// textures hold, lying free in its blocks and resting before reuse, with
+/// the card blocks not made for the card's line and the copies made small
+/// and apart for it, and the card blocks given back past it with the copies
+/// let go for them, since the start.
 fn speak(_frames: u64, long: bool) {
     if !long {
         return;
     }
     let (blocks, free, held, resting) = lock(&CARD).figures();
+    let (small_blocks, small_free, small_held, small_resting) = small_figures();
     let (pc_blocks, pc_free, pc_held, pc_resting) = lock(&PC).figures();
+    let levels_apart = super::copies::totals().card_levels_apart;
     tracing::info!(
         target: "d3d12",
         blocks,
         held_mib = held >> 20,
         free_mib = free >> 20,
         resting_mib = resting >> 20,
+        small_blocks,
+        small_held_mib = small_held >> 20,
+        small_free_mib = small_free >> 20,
+        small_resting_mib = small_resting >> 20,
         pc_blocks,
         pc_held_mib = pc_held >> 20,
         pc_free_mib = pc_free >> 20,
         pc_resting_mib = pc_resting >> 20,
+        refused_for_line = COUNTS[2].load(Ordering::Relaxed),
+        made_small_for_line = COUNTS[3].load(Ordering::Relaxed),
+        made_past_line = COUNTS[6].load(Ordering::Relaxed),
+        card_levels_apart = levels_apart.0,
+        card_levels_apart_mib = levels_apart.1 >> 20,
+        blocks_given_back = COUNTS[4].load(Ordering::Relaxed),
+        copies_let_go_for_room = COUNTS[5].load(Ordering::Relaxed),
         "blocks of memory the copies of the title's textures are cut from"
     );
 }

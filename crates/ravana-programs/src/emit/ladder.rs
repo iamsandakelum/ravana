@@ -4,15 +4,19 @@
 //! other forms in the order they pay off: without early-outs and without
 //! skips; in local waves where the allocation idiom is proven; without
 //! skips with scalars followed; with the branches around the blocks that
-//! needed every lane taken by the whole console wave; in local waves where
-//! the idiom is not proven; and with every mask read per host wave last.
+//! needed every lane taken by the whole console wave; where only forms that
+//! may give a lane otherwise than the console are left, the program as
+//! built so widened, taken where that is exact; in local waves where the
+//! idiom is not proven; and with every mask read per host wave last.
 //! Every emission also tries the program with its loops' branches taken by
 //! each host wave, which wins where it lowers. A compute program refused
 //! for a lane mask read as data is widened around the blocks that needed
 //! every lane. A program every form refuses climbs the ladder again in the
 //! last resort's forms, each named inexact where it is used, then once more
 //! with them and its regions bounded where their lanes join, and is taken
-//! from the first climb that lowers it.
+//! from the first climb that lowers it. With the switch's lane pairs, a
+//! program ruled to run two console lanes a host thread does so before any
+//! other form of a climb.
 
 use std::collections::BTreeSet;
 
@@ -22,13 +26,16 @@ use super::translate::{HostProgram, NO_WAVE32, Options, emit};
 use crate::front::FrontError;
 use crate::front::forms::{threaded, without_early_outs, without_skips};
 use crate::front::ir::{Exit, Program};
-use crate::lanes::regions::{Regions, Variant, loop_branches};
+use crate::lanes::regions::{Regions, Variant, lane_branches, loop_branches};
 use crate::lanes::threading::constant_edges;
 use crate::lower::Refusal;
-use crate::lower::local::check_local_idiom;
-use crate::lower::options::LowerModes;
+use crate::lower::local::{Rules, check_local_idiom};
+use crate::lower::options::{HostFacts, LowerModes};
 use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
+use ruled::{Ruled, lane_paired, lds_counter, ruled};
+
+mod ruled;
 
 /// Why widening a program whose group holds several console waves, where
 /// the ladder does not allow groups, is refused.
@@ -160,6 +167,8 @@ pub enum Rung {
     Plain,
     /// Its loops' branches taken by each host wave.
     LoopWide,
+    /// Two console lanes a host thread.
+    LanePairs,
     /// Without early-outs.
     EarlyOuts,
     /// Without skips.
@@ -188,6 +197,7 @@ impl Rung {
         match self {
             Self::Plain => "plain",
             Self::LoopWide => "loops taken by each host wave",
+            Self::LanePairs => "two console lanes a host thread",
             Self::EarlyOuts => "without early-outs",
             Self::Skips => "without skips",
             Self::LocalExact => "local waves, the idiom proven",
@@ -215,6 +225,14 @@ pub(super) struct Emitted {
 }
 
 impl Emitted {
+    /// Whether it lowered with no form that may give a lane otherwise than
+    /// the console.
+    fn exact(&self) -> bool {
+        self.outcome
+            .as_ref()
+            .is_ok_and(|program| program.finished.inexact.is_empty())
+    }
+
     /// Whether it is a program a host whose waves have `widest` lanes
     /// runs: not one needing waves of 64 on a host of 32.
     fn usable(&self, widest: u32) -> bool {
@@ -233,6 +251,51 @@ impl Emitted {
     }
 }
 
+/// The short keys `text`, the setting of `RAVANA_WAVE_WIDE_SKIP`, names:
+/// sixteen hex digits each, commas between, anything else left out.
+pub fn wide_skip_keys(text: Option<&str>) -> Vec<u64> {
+    text.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|key| key.len() == 16)
+        .filter_map(|key| u64::from_str_radix(key, 16).ok())
+        .collect()
+}
+
+/// The programs `RAVANA_WAVE_WIDE_SKIP` takes out of widening, read once.
+fn taken_out_keys() -> &'static [u64] {
+    static KEYS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| wide_skip_keys(std::env::var("RAVANA_WAVE_WIDE_SKIP").ok().as_deref()))
+}
+
+/// The forms of a program the exact rungs made, for the rest of the climb.
+struct Forms {
+    /// Without its early-outs.
+    early: Option<Prepared>,
+    /// Without its skips.
+    skips: Option<Prepared>,
+    /// Without its skips, scalars followed; made only when the earlier
+    /// rungs gave nothing.
+    deep: Option<Prepared>,
+    /// Whether local waves are tried.
+    local: bool,
+}
+
+impl Forms {
+    /// The forms local waves are tried in, `prepared` last.
+    fn listed<'a>(&'a self, prepared: &'a Prepared) -> [Option<&'a Prepared>; 3] {
+        [self.early.as_ref(), self.skips.as_ref(), Some(prepared)]
+    }
+
+    /// The form widening starts from: the deepest stripped one made.
+    fn base(&self) -> Option<&Prepared> {
+        self.deep
+            .as_ref()
+            .or(self.skips.as_ref())
+            .or(self.early.as_ref())
+    }
+}
+
 /// The ladder of one container's program.
 #[derive(Clone, Copy)]
 pub(crate) struct Ladder<'a> {
@@ -244,6 +307,9 @@ pub(crate) struct Ladder<'a> {
     pub(crate) options: &'a Options,
     /// The container's digest.
     pub(crate) digest: [u8; 16],
+    /// The container's short key, the first eight bytes of its BLAKE3
+    /// hash, as logs and replacements name programs.
+    pub(crate) key: u64,
     /// Whether the container holds its program in an `ACCC` part only.
     pub(crate) accc_only: bool,
     /// The modes every emission starts from: the default, or the last
@@ -252,6 +318,20 @@ pub(crate) struct Ladder<'a> {
 }
 
 impl Ladder<'_> {
+    /// Whether the allocation idiom is proven over `prepared`, so local
+    /// waves give each lane what the console does but for the order of
+    /// slots: with the spec's further rules where its switch says so, and
+    /// a reservation on a counter in LDS for the programs ruled to share
+    /// one.
+    fn idiom_holds(&self, prepared: &Prepared) -> bool {
+        let further = self.options.ladder.forms.idiom;
+        let rules = Rules {
+            further,
+            lds_counter: further && lds_counter(self.key),
+        };
+        check_local_idiom(&prepared.program, &prepared.lanes, rules).is_ok()
+    }
+
     /// The threads of the program's group.
     fn group(&self) -> u32 {
         match &self.native.io {
@@ -378,6 +458,13 @@ impl Ladder<'_> {
         let mut found = None;
         if first.stuck() && self.native.stage == Stage::Cs && self.halves() {
             found = self.climb(prepared, &first);
+        } else if self.native.stage == Stage::Cs
+            && self.halves()
+            && self.options.ladder.exact_first
+            && first.usable(self.options.host.widest_wave)
+            && !first.exact()
+        {
+            found = self.exact_instead(prepared);
         }
         let (result, rung) = match found {
             Some((emitted, rung)) => (emitted.outcome, rung),
@@ -438,11 +525,167 @@ impl Ladder<'_> {
         }
     }
 
+    /// In the place of a first emission that lowers only with forms that may
+    /// give a lane otherwise than the console, the first of the program's
+    /// forms without its early-outs, without its skips and, where the
+    /// allocation idiom holds, in local waves that lowers exact: a block the
+    /// first emission reads a first lane in where not every lane runs may be
+    /// one every lane runs in another form, where the halves exchange. None
+    /// where none is exact.
+    fn exact_instead(&self, prepared: &Prepared) -> Option<(Emitted, Rung)> {
+        let widest = self.options.host.widest_wave;
+        let exact = |emitted: Emitted, rung: Rung| {
+            (emitted.usable(widest) && emitted.exact()).then_some((emitted, rung))
+        };
+        let early = self.readied(without_early_outs(&prepared.program));
+        let skips = self.readied(without_skips(&prepared.program, false).0);
+        for (form, rung) in [(&early, Rung::EarlyOuts), (&skips, Rung::Skips)] {
+            if let Some(form) = form
+                && let Some(found) = exact(self.emit(form, self.modes), rung)
+            {
+                return Some(found);
+            }
+        }
+        if self.options.ladder.local == WaveLocal::Off || !self.idiom_holds(prepared) {
+            return None;
+        }
+        let local = LowerModes {
+            local: true,
+            ..self.modes
+        };
+        exact(self.emit(prepared, local), Rung::LocalExact)
+    }
+
     /// The rungs of the wave64 part of the ladder over `prepared`, its
-    /// first emission `first` stuck: the first usable emission and its
-    /// rung. A program whose console wave is its unit of work is widened as
-    /// it was built first, unless the switch says `never`.
+    /// first emission `first` stuck: with the switch's lane pairs, a
+    /// program ruled to run two console lanes a host thread so first; then
+    /// the first usable emission and its rung, in the order the switch
+    /// names.
     fn climb(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
+        if self.options.ladder.forms.pairs && lane_paired(self.key) {
+            let paired = self.paired(prepared);
+            if paired.usable(self.options.host.widest_wave) {
+                return Some((paired, Rung::LanePairs));
+            }
+        }
+        if self.options.ladder.wide == WaveWide::Ruled {
+            self.climb_ruled(prepared, first)
+        } else {
+            self.climb_earlier(prepared, first)
+        }
+    }
+
+    /// The program `prepared` readies as the console runs it, two console
+    /// lanes to a host thread: every branch each lane takes its own way
+    /// with a known meaning for the whole console wave taken by the whole
+    /// wave, again over the program so formed until none is left, as lanes
+    /// a widened branch lets in can make a branch behind it each lane's;
+    /// lowered for waves of 64 lanes and rewritten so that a host wave of
+    /// 32 holds a whole console wave, with no meeting and no memory the
+    /// group shares but the dword its host waves count themselves in.
+    fn paired(&self, prepared: &Prepared) -> Emitted {
+        let mut wide = BTreeSet::new();
+        let mut more = lane_branches(&prepared.lanes);
+        let formed = loop {
+            wide.extend(more);
+            let formed = match prepare_form(
+                self.native,
+                prepared.program.clone(),
+                &wide,
+                &BTreeSet::new(),
+            ) {
+                Ok(formed) => formed,
+                Err(error) => {
+                    return Emitted {
+                        outcome: Err(Refusal {
+                            offset: 0,
+                            reason: front_reason(&error),
+                        }),
+                        needs: BTreeSet::new(),
+                        loop_wide: false,
+                    };
+                }
+            };
+            more = lane_branches(&formed.lanes);
+            more.retain(|block| !wide.contains(block));
+            if more.is_empty() {
+                break formed;
+            }
+        };
+        let options = Options {
+            host: HostFacts {
+                widest_wave: WIDE,
+                ..self.options.host
+            },
+            ..*self.options
+        };
+        let modes = LowerModes {
+            lane_pairs: true,
+            ..self.modes
+        };
+        emit(self.native, &formed, self.signatures, (&options, modes))
+    }
+
+    /// The default order: a program ruled to be widened first is widened as
+    /// built; then the exact forms; a program ruled to be widened after
+    /// them is widened as built; then the approximate local forms; and
+    /// every program left stuck is widened last of all, as widening puts
+    /// group barriers inside branches and loops. A program ruled to take
+    /// local waves first takes them before anything where its waves only
+    /// allocate. A program taken out of widening is never widened here.
+    fn climb_ruled(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
+        let widest = self.options.host.widest_wave;
+        let usable =
+            |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
+        let rule = ruled(self.key).filter(|_| !self.taken_out());
+        let local_modes = LowerModes {
+            local: true,
+            ..self.modes
+        };
+        if rule == Some(Ruled::LocalFirst)
+            && self.idiom_holds(prepared)
+            && let Some(found) = usable(self.emit(prepared, local_modes), Rung::LocalExact)
+        {
+            return Some(found);
+        }
+        if rule == Some(Ruled::WaveFirst)
+            && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
+        {
+            return Some(found);
+        }
+        let (found, forms) = self.exact_forms(prepared, first);
+        if found.is_some() {
+            return found;
+        }
+        if rule == Some(Ruled::AfterExact)
+            && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
+        {
+            return Some(found);
+        }
+        if forms.local
+            && self.options.ladder.local != WaveLocal::Idiom
+            && let Some(found) = self.local_inexact(&forms.listed(prepared), local_modes)
+        {
+            return Some(found);
+        }
+        if self.taken_out() {
+            return None;
+        }
+        let driver_loop = self.accc_only
+            && first
+                .outcome
+                .as_ref()
+                .is_err_and(Refusal::divergent_exchange);
+        let base = forms.base().unwrap_or(prepared);
+        usable(self.widen(&base.program, driver_loop, true), Rung::Widened)
+    }
+
+    /// The earlier order, `RAVANA_WAVE_WIDE` other than unset or `ruled`: a
+    /// program whose console wave is its unit of work is widened as built
+    /// first, unless the switch says `never`; then the exact forms; then
+    /// the scene kernels and, with `scenes`, every program whose widening
+    /// is exact; then the approximate local forms.
+    fn climb_earlier(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
         let widest = self.options.host.widest_wave;
         let usable =
             |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
@@ -451,92 +694,136 @@ impl Ladder<'_> {
         {
             return Some(found);
         }
-        let early = self.readied(without_early_outs(&prepared.program));
-        let skips = self.readied(without_skips(&prepared.program, false).0);
-        for (form, rung) in [(&early, Rung::EarlyOuts), (&skips, Rung::Skips)] {
-            if let Some(form) = form
-                && let Some(found) = usable(self.emit(form, self.modes), rung)
-            {
-                return Some(found);
-            }
+        let (found, forms) = self.exact_forms(prepared, first);
+        if found.is_some() {
+            return found;
         }
         let ladder = self.options.ladder;
-        let exact_only = first.outcome.as_ref().is_err_and(Refusal::exact_only);
-        let local = ladder.local != WaveLocal::Off && !exact_only;
-        let local_modes = LowerModes {
-            local: true,
-            ..self.modes
-        };
-        let forms = [early.as_ref(), skips.as_ref(), Some(prepared)];
-        if local {
-            for form in forms.iter().flatten() {
-                if idiom_holds(form)
-                    && let Some(found) = usable(self.emit(form, local_modes), Rung::LocalExact)
-                {
-                    return Some(found);
-                }
-            }
-        }
-        let deep = ladder
-            .deep_skips
-            .then(|| self.readied(without_skips(&prepared.program, true).0))
-            .flatten();
-        if let Some(deep) = &deep
-            && let Some(found) = usable(self.emit(deep, self.modes), Rung::DeepSkips)
-        {
-            return Some(found);
-        }
-        let wide_on = match ladder.wide {
-            WaveWide::Scenes => self.scene_kernel(),
-            WaveWide::Every => true,
-            WaveWide::Never | WaveWide::MaskOnly => false,
-        };
-        let driver_loop = ladder.wide == WaveWide::Scenes
+        let taken_out = self.taken_out();
+        let wide_on = !taken_out
+            && match ladder.wide {
+                WaveWide::Scenes | WaveWide::Kernels => self.scene_kernel(),
+                WaveWide::Every => true,
+                WaveWide::Never | WaveWide::MaskOnly | WaveWide::Ruled => false,
+            };
+        let driver_loop = !taken_out
+            && matches!(ladder.wide, WaveWide::Scenes | WaveWide::Kernels)
             && self.accc_only
             && first
                 .outcome
                 .as_ref()
                 .is_err_and(Refusal::divergent_exchange);
-        if wide_on || driver_loop {
-            let base = [
-                deep.as_ref(),
-                skips.as_ref(),
-                early.as_ref(),
-                Some(prepared),
-            ]
-            .into_iter()
-            .flatten()
-            .next();
-            if let Some(base) = base
-                && let Some(found) = usable(
-                    self.widen(&base.program, driver_loop, wide_on),
-                    Rung::Widened,
-                )
-            {
-                return Some(found);
-            }
+        if (wide_on || driver_loop)
+            && let Some(base) = forms.base().or(Some(prepared))
+            && let Some(found) = usable(
+                self.widen(&base.program, driver_loop, wide_on),
+                Rung::Widened,
+            )
+        {
+            return Some(found);
         }
-        if ladder.local == WaveLocal::Idiom {
+        if !taken_out
+            && matches!(ladder.wide, WaveWide::Scenes | WaveWide::Every)
+            && !self.whole_wave()
+            && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
+            && found.0.exact()
+        {
+            return Some(found);
+        }
+        if ladder.local == WaveLocal::Idiom || !forms.local {
             return None;
         }
-        if local {
-            for form in forms.iter().flatten() {
-                if !idiom_holds(form)
-                    && let Some(found) =
-                        usable(self.emit(form, local_modes), Rung::LocalApproximate)
-                {
-                    return Some(inexact(found, LOCAL_APPROXIMATE));
-                }
-            }
-            let any = LowerModes {
+        let local_modes = LowerModes {
+            local: true,
+            ..self.modes
+        };
+        self.local_inexact(&forms.listed(prepared), local_modes)
+    }
+
+    /// The exact forms both orders try: the program without its early-outs
+    /// and without its skips; in local waves where the allocation idiom
+    /// holds, of those forms and as built; and without its skips with
+    /// scalars followed. The first usable with its rung, beside the forms
+    /// made for the rest of the climb.
+    fn exact_forms(
+        &self,
+        prepared: &Prepared,
+        first: &Emitted,
+    ) -> (Option<(Emitted, Rung)>, Forms) {
+        let widest = self.options.host.widest_wave;
+        let usable =
+            |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
+        let ladder = self.options.ladder;
+        let exact_only = first.outcome.as_ref().is_err_and(Refusal::exact_only);
+        let mut forms = Forms {
+            early: self.readied(without_early_outs(&prepared.program)),
+            skips: self.readied(without_skips(&prepared.program, false).0),
+            deep: None,
+            local: ladder.local != WaveLocal::Off && !exact_only,
+        };
+        let stripped = [
+            (forms.early.as_ref(), Rung::EarlyOuts),
+            (forms.skips.as_ref(), Rung::Skips),
+        ]
+        .into_iter()
+        .find_map(|(form, rung)| form.and_then(|form| usable(self.emit(form, self.modes), rung)));
+        if stripped.is_some() {
+            return (stripped, forms);
+        }
+        if forms.local {
+            let local_modes = LowerModes {
                 local: true,
-                local_any: true,
                 ..self.modes
             };
-            for form in forms.iter().flatten() {
-                if let Some(found) = usable(self.emit(form, any), Rung::AnyMask) {
-                    return Some(inexact(found, ANY_MASK));
-                }
+            let local = forms
+                .listed(prepared)
+                .into_iter()
+                .flatten()
+                .filter(|form| self.idiom_holds(form))
+                .find_map(|form| usable(self.emit(form, local_modes), Rung::LocalExact));
+            if local.is_some() {
+                return (local, forms);
+            }
+        }
+        forms.deep = ladder
+            .deep_skips
+            .then(|| self.readied(without_skips(&prepared.program, true).0))
+            .flatten();
+        if let Some(deep) = &forms.deep
+            && let Some(found) = usable(self.emit(deep, self.modes), Rung::DeepSkips)
+        {
+            return (Some(found), forms);
+        }
+        (None, forms)
+    }
+
+    /// The first of `forms` that lowers in local waves, in `local_modes`,
+    /// without the allocation idiom proven, else the first that lowers with
+    /// every mask and lane read per half, each named inexact; none where
+    /// neither lowers.
+    fn local_inexact(
+        &self,
+        forms: &[Option<&Prepared>],
+        local_modes: LowerModes,
+    ) -> Option<(Emitted, Rung)> {
+        let widest = self.options.host.widest_wave;
+        let usable =
+            |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
+        for form in forms.iter().flatten() {
+            if !self.idiom_holds(form)
+                && let Some(found) = usable(self.emit(form, local_modes), Rung::LocalApproximate)
+            {
+                return Some(inexact(found, LOCAL_APPROXIMATE));
+            }
+        }
+        let any = LowerModes {
+            local: true,
+            local_any: true,
+            ..self.modes
+        };
+        for form in forms.iter().flatten() {
+            if let Some(found) = usable(self.emit(form, any), Rung::AnyMask) {
+                return Some(inexact(found, ANY_MASK));
             }
         }
         None
@@ -572,9 +859,22 @@ impl Ladder<'_> {
     }
 
     /// Whether the program's console wave is its unit of work, which the
-    /// ladder widens first unless its switch says `never`.
+    /// ladder widens first unless its switch says `never` or the program is
+    /// taken out of widening.
     fn whole_wave(&self) -> bool {
-        self.options.ladder.wide != WaveWide::Never && WHOLE_WAVE.contains(&self.digest)
+        let listed = match self.options.ladder.wide {
+            WaveWide::Never => false,
+            WaveWide::Ruled => ruled(self.key) == Some(Ruled::WaveFirst),
+            _ => WHOLE_WAVE.contains(&self.digest),
+        };
+        listed && !self.taken_out()
+    }
+
+    /// Whether `RAVANA_WAVE_WIDE_SKIP` names the program's short key: it
+    /// is then widened only where it reads a lane mask as data, as before
+    /// the whole-wave table and the exact widenings.
+    fn taken_out(&self) -> bool {
+        taken_out_keys().contains(&self.key)
     }
 
     /// Whether the program is a scene kernel, which the ladder widens when
@@ -690,12 +990,6 @@ fn wave_latch(program: &Program, block: usize) -> bool {
         return false;
     };
     names == ["s_cbranch_scc1", "s_andn2_wrexec_b64"] && taken <= block && not_taken > block
-}
-
-/// Whether the allocation idiom is proven over `prepared`, so local waves
-/// give each lane what the console does but for the order of slots.
-fn idiom_holds(prepared: &Prepared) -> bool {
-    check_local_idiom(&prepared.program, &prepared.lanes).is_ok()
 }
 
 #[cfg(test)]

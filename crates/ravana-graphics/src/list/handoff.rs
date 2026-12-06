@@ -73,15 +73,216 @@ static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag
     ravana_core::switches::Rule::OnUnlessZero,
 );
 
+/// A part of a take copied into another copy refreshed over it: the copy
+/// refreshed and where in it, the take's copy and where in it, and the
+/// bytes.
+type Overlay = (
+    Arc<crate::memory::copy::Copy>,
+    u64,
+    Arc<crate::memory::copy::Copy>,
+    u64,
+    u64,
+);
+
+/// Since its line last spoke, the microseconds each part of clearing the
+/// way took: the staging room and the levels settled, the refreshes looked
+/// at against the card's copies with the flights waited for there, the
+/// reach worked out, what flights or the card alone hold looked at, and
+/// the steps on the card planned and recorded.
+static CLEARING: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether the clearing's line was given to the meter.
+static CLEARING_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Adds the times of the parts of a submission's clearing, in
+/// [`CLEARING`]'s order.
+fn clearing_spent(parts: [std::time::Duration; 5]) {
+    if !CLEARING_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_clearing);
+    }
+    for (total, part) in CLEARING.iter().zip(parts) {
+        total.fetch_add(
+            u64::try_from(part.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds each
+/// part of clearing the way took, waits for flights within them included,
+/// when any did.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn speak_clearing(frames: u64, _long: bool) {
+    let spent: [u64; 5] = std::array::from_fn(|at| CLEARING[at].swap(0, Ordering::Relaxed));
+    if spent.iter().all(|&micros| micros == 0) {
+        return;
+    }
+    let ms = |at: usize| format!("{:.1}", spent[at] as f64 / frames.max(1) as f64 / 1000.0);
+    tracing::info!(target: "host", room_and_levels_ms = ms(0), card_copies_ms = ms(1), reach_ms = ms(2), touches_ms = ms(3), steps_ms = ms(4), "clearing the way, a frame, waits for flights within included: the staging room and the levels settled, the refreshes against the card's copies, the reach, what flights or the card alone hold, and the steps on the card planned and recorded");
+}
+
+/// Since its line last spoke: the microseconds the lead-ins spent staging
+/// their uploads and recording their lists, the lead-in lists made, and
+/// the lists that might have had one.
+static LEAD_INS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether the lead-ins' line was given to the meter.
+static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Adds a submission's lead-ins: the time `(staging, recording)` took and
+/// `(made, lists)`, the lead-in lists made of the lists.
+fn lead_ins_spent(
+    (staging, recording): (std::time::Duration, std::time::Duration),
+    (made, lists): (usize, usize),
+) {
+    if !LEAD_INS_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_lead_ins);
+    }
+    let micros = |spent: std::time::Duration| u64::try_from(spent.as_micros()).unwrap_or(u64::MAX);
+    LEAD_INS[0].fetch_add(micros(staging), Ordering::Relaxed);
+    LEAD_INS[1].fetch_add(micros(recording), Ordering::Relaxed);
+    LEAD_INS[2].fetch_add(u64::try_from(made).unwrap_or(0), Ordering::Relaxed);
+    LEAD_INS[3].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds the
+/// lead-ins spent staging and recording, and the lead-in lists made of the
+/// lists that might have had one, when there were any.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
+fn speak_lead_ins(frames: u64, _long: bool) {
+    let counts: [u64; 4] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    if counts[3] == 0 {
+        return;
+    }
+    let frames = frames.max(1) as f64;
+    let ms = |at: usize| format!("{:.1}", counts[at] as f64 / frames / 1000.0);
+    let per = |at: usize| format!("{:.1}", counts[at] as f64 / frames);
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), "the lead-ins, a frame: staging their uploads, recording their lists, and the lead-in lists made of the lists that might have had one");
+}
+
+/// Since its line last spoke, the microseconds the rest of the landings
+/// took: the lead-ins recycled, the steps done on the card and the lists
+/// spent, the upload memory given back, and the lists recycled.
+static REST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether the rest's line was given to the meter.
+static REST_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Adds the times of the parts of a landing's rest, in [`REST`]'s order.
+fn rest_spent(parts: [std::time::Duration; 4]) {
+    if !REST_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_rest);
+    }
+    for (total, part) in REST.iter().zip(parts) {
+        total.fetch_add(
+            u64::try_from(part.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds each
+/// part of the landings' rest took, when any did.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn speak_rest(frames: u64, _long: bool) {
+    let spent: [u64; 4] = std::array::from_fn(|at| REST[at].swap(0, Ordering::Relaxed));
+    if spent.iter().all(|&micros| micros == 0) {
+        return;
+    }
+    let ms = |at: usize| format!("{:.1}", spent[at] as f64 / frames.max(1) as f64 / 1000.0);
+    tracing::info!(target: "host", leads_ms = ms(0), steps_and_spent_ms = ms(1), uploads_ms = ms(2), lists_ms = ms(3), "the rest of the landings, a frame: the lead-ins recycled, the steps done on the card and the lists spent, the upload memory given back, and the lists recycled");
+}
+
+/// The pieces of what goes ahead of a submission's lists, timed for their
+/// line, in its order.
+#[derive(Debug, Clone, Copy)]
+enum Ahead {
+    /// Each list's budget of clamps.
+    Clamps = 0,
+    /// The buffer objects its lists used under open locks taken.
+    OpenUses = 1,
+    /// The buffer objects' uploads sent.
+    Objects = 2,
+    /// The fed heap's copies sent.
+    Feed = 3,
+    /// The streamed buffers' allotments' bytes sent.
+    Allotments = 4,
+    /// The texture registry's drain.
+    Registry = 5,
+    /// The streamed levels' tokens' drain.
+    Tokens = 6,
+}
+
+/// How many pieces [`AHEAD`] times.
+const AHEADS: usize = 7;
+
+/// Since its line last spoke, the microseconds each piece of what goes
+/// ahead of a submission's lists took.
+static AHEAD: [AtomicU64; AHEADS] = [const { AtomicU64::new(0) }; AHEADS];
+
+/// Whether the line was given to the meter.
+static AHEAD_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `work`, its time counted as `piece` of what goes ahead of a
+/// submission's lists; what it gives.
+fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
+    if !AHEAD_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_ahead);
+    }
+    let started = Instant::now();
+    let result = work();
+    AHEAD[piece as usize].fetch_add(
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    result
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds each
+/// piece of what goes ahead of a submission's lists took, when any did.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn speak_ahead(frames: u64, _long: bool) {
+    let spent: [u64; AHEADS] = std::array::from_fn(|at| AHEAD[at].swap(0, Ordering::Relaxed));
+    if spent.iter().all(|&micros| micros == 0) {
+        return;
+    }
+    let ms = |piece: Ahead| {
+        format!(
+            "{:.1}",
+            spent[piece as usize] as f64 / frames.max(1) as f64 / 1000.0
+        )
+    };
+    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), objects_ms = ms(Ahead::Objects), feed_ms = ms(Ahead::Feed), allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken, the objects' uploads, the fed heap's copies and the allotments' bytes sent, the texture registry's and the streamed levels' drains");
+}
+
 /// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
-/// objects' uploads, the fed heap's copies, the texture registry's drain
-/// and the tokens' drain; the registry's drain list, when it copies
-/// anything, and the tokens' drain.
+/// objects' uploads, the fed heap's copies, the streamed buffers'
+/// allotments' bytes, the texture registry's drain
+/// and the tokens' drain, each timed for its line; the registry's drain
+/// list, when it copies anything, and the tokens' drain.
 fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
-    crate::memory::uploaded::send(host);
-    crate::memory::feed::send(host);
-    let registry = crate::resource::events::placing::drain(host);
-    (registry, crate::resource::tokens::send(host))
+    timed_ahead(Ahead::Objects, || crate::memory::uploaded::send(host));
+    timed_ahead(Ahead::Feed, || crate::memory::feed::send(host));
+    timed_ahead(Ahead::Allotments, || crate::memory::allotted::send(host));
+    let registry = timed_ahead(Ahead::Registry, || {
+        crate::resource::events::placing::drain(host)
+    });
+    (
+        registry,
+        timed_ahead(Ahead::Tokens, || crate::resource::tokens::send(host)),
+    )
 }
 
 #[cfg(test)]
@@ -265,7 +466,8 @@ impl Run {
         let apart = flying && super::send::begin(host);
         let begun = flying
             .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
-        let (drained, mut steps, late) = self.clear_the_way(host, flying);
+        let (drained, mut steps, late) =
+            costs::timed_outer(Part::Clearing, || self.clear_the_way(host, flying));
         let mut early = if drained { after_waiting(early) } else { early };
         let lists = self.lists();
         let awake = crate::memory::wide::hot();
@@ -293,21 +495,22 @@ impl Run {
             early = after_waiting(early);
         }
         let round = self.round_for(host, early);
-        let (plan, readbacks) = self.plans(host, steps.as_mut(), handed);
-        for side in &self.sides {
-            crate::draw::clamped::budget(side.host.submitting());
-        }
-        for side in &self.sides {
-            crate::memory::uploaded::submitting(side.host.open_uses());
-        }
-        let (registry, drained) = send_ahead(host);
+        let (plan, spans) =
+            costs::timed_outer(Part::Plans, || self.plans(host, steps.as_mut(), handed));
+        let (registry, drained) = costs::timed_outer(Part::Ahead, || self.ahead(host));
         let LeadIns {
             mut leads,
             mut lists,
             mut cuts,
             firsts,
         } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts));
-        put_ahead(registry, &mut leads, &mut lists, &mut cuts);
+        costs::timed_outer(Part::Ahead, || {
+            if let Some(overlay) = self.overlay_takes(host) {
+                leads.push(overlay);
+            }
+            put_ahead(registry, &mut leads, &mut lists, &mut cuts);
+        });
+        let readbacks = costs::timed_outer(Part::Plans, || self.read_back(host, &spans));
         if apart {
             costs::add(Cost::Preparing, started.elapsed(), 0);
             drop(awake);
@@ -320,9 +523,12 @@ impl Run {
                 steps,
                 tokens: drained,
                 readbacks,
+                spent: Vec::new(),
             };
-            queue_stamped(host, &mut lists, &cuts, &mut landing);
-            landing.publish(host, round);
+            costs::timed_outer(Part::Queueing, || {
+                queue_stamped(host, &mut lists, &cuts, &mut landing);
+                landing.publish(host, round);
+            });
             return;
         }
         costs::timed(Part::RoundWait, || round.wait());
@@ -340,11 +546,14 @@ impl Run {
             steps,
             tokens: drained,
             readbacks,
+            spent: Vec::new(),
         };
         let running = Instant::now();
-        queue_stamped(host, &mut lists, &cuts, &mut landing);
+        costs::timed_outer(Part::Queueing, || {
+            queue_stamped(host, &mut lists, &cuts, &mut landing);
+        });
         if flying {
-            landing.fly(host);
+            costs::timed_outer(Part::Queueing, || landing.fly(host));
             return;
         }
         if let Err(error) = host.run_now(&[]) {
@@ -354,16 +563,37 @@ impl Run {
         landing.land(host);
     }
 
+    /// What goes ahead of its lists on `host` before their lead-ins: each
+    /// list's budget of clamps, the buffer objects its lists used under
+    /// open locks, and the registry's and the streamed levels' sends, as
+    /// [`send_ahead`] gives them.
+    fn ahead(&self, host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+        timed_ahead(Ahead::Clamps, || {
+            for side in &self.sides {
+                crate::draw::clamped::budget(side.host.submitting());
+            }
+        });
+        timed_ahead(Ahead::OpenUses, || {
+            for side in &self.sides {
+                crate::memory::uploaded::submitting(side.host.open_uses());
+            }
+        });
+        send_ahead(host)
+    }
+
     /// What its lists' shaders, and the title copies `steps` did on the
     /// card in front of them, are declared to write, planned on `host` for
-    /// the compare after the lists with the bytes `handed` on; and the list
-    /// copying behind them what they declared written in read-back objects.
+    /// the compare after the lists with the bytes `handed` on; and the spans
+    /// they declared written in read-back objects.
     fn plans(
         &self,
         host: &Host,
         steps: Option<&mut super::card_steps::Done>,
         handed: Vec<crate::memory::back::Handed>,
-    ) -> (crate::memory::back::Plan, Option<Behind>) {
+    ) -> (
+        crate::memory::back::Plan,
+        Vec<crate::memory::readbacks::Span>,
+    ) {
         let mut declared: Vec<crate::memory::back::Declared> = self
             .sides
             .iter()
@@ -379,7 +609,75 @@ impl Run {
             .iter()
             .flat_map(|side| side.host.read_back().iter().cloned())
             .collect();
-        (plan, crate::memory::readbacks::behind(host, &spans))
+        (plan, spans)
+    }
+
+    /// The list on `host` copying behind its lists `spans` of read-back
+    /// objects and the textures its lists wrote that the game reads on the
+    /// processor, as their lead-ins leave them, and the copies to land once
+    /// it has run.
+    fn read_back(&self, host: &Host, spans: &[crate::memory::readbacks::Span]) -> Option<Behind> {
+        let lists: Vec<&HostList> = self.sides.iter().map(|side| &side.host).collect();
+        let textures = crate::resource::read_backs::written(&lists);
+        crate::memory::readbacks::behind(host, spans, textures)
+    }
+
+    /// Brings what the card wrote into buffers taken as the card's into the
+    /// other copies its lists refresh over them, windows and exact copies
+    /// of views, whose refreshes leave those bytes alone: a list of its
+    /// own, put on the queue in a call of its own ahead of the
+    /// submission's lists, so the buffers take it from their common
+    /// states, copies each take's part from its copy into the buffer
+    /// shaders bind of the copy refreshed, each part once, counted. The
+    /// list, to keep with the lead-ins until the submission has landed;
+    /// none when there is nothing to copy or no list can be had.
+    fn overlay_takes(&self, host: &Host) -> Option<HostList> {
+        let mut parts: Vec<Overlay> = Vec::new();
+        for step in self.sides.iter().flat_map(|side| side.host.steps()) {
+            let Step::Refresh { copy, from, to } = step else {
+                continue;
+            };
+            if copy.is_fed() {
+                continue;
+            }
+            let (start, length) = copy.range();
+            for (taken, bytes, take) in crate::memory::taken::copies_meeting(*from, to - from) {
+                let low = (*from).max(taken).max(start);
+                let high = (*to).min(taken + bytes).min(start + length);
+                let known = parts
+                    .iter()
+                    .any(|(into, at, _, _, _)| Arc::ptr_eq(into, copy) && *at == low - start);
+                if low < high && !known {
+                    parts.push((Arc::clone(copy), low - start, take, low - taken, high - low));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let mut list = HostList::fresh(host).ok()?;
+        let mut bytes = 0;
+        for (into, at, take, offset, length) in &parts {
+            unsafe {
+                list.list().CopyBufferRegion(
+                    &into.shader_buffer().resource,
+                    *at,
+                    &take.shader_buffer().resource,
+                    *offset,
+                    *length,
+                );
+            }
+            bytes += length;
+        }
+        let count = u64::try_from(parts.len()).unwrap_or(u64::MAX);
+        for (into, _, take, _, _) in parts {
+            list.keep_alive(into);
+            list.keep_alive(take);
+        }
+        list.close().ok()?;
+        host.queue_lists(&[list.command_list()]);
+        crate::memory::taken::overlaid(count, bytes);
+        Some(list)
     }
 
     /// With the cap on lead-ins' staging set and passed by the bytes they
@@ -412,7 +710,10 @@ impl Run {
             .filter_map(|(position, &index)| Some((position, &self.sides.get(index)?.host)))
             .collect();
         let running: Vec<&HostList> = placed.iter().map(|&(_, side)| side).collect();
+        let staging = Instant::now();
         let staged = stage_once(host, copies::carried(), &running);
+        let recording = Instant::now();
+        let mut leads = 0;
         for (&(position, side), staged) in placed.iter().zip(staged) {
             if parts.contains(&position) {
                 made.cuts.push(made.lists.len());
@@ -421,12 +722,17 @@ impl Run {
                 Lead::Made(lead) => {
                     made.lists.push(lead.command_list());
                     made.leads.push(*lead);
+                    leads += 1;
                 }
                 Lead::Unneeded => {}
                 Lead::LeftOut => continue,
             }
             made.lists.push(side.command_list());
         }
+        lead_ins_spent(
+            (recording - staging, recording.elapsed()),
+            (leads, placed.len()),
+        );
         made
     }
 
@@ -484,25 +790,43 @@ impl Run {
         if !flying {
             return (false, None, false);
         }
+        let started = Instant::now();
         let made_room = self.make_room_to_stage();
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
             drop(calm);
         }
+        let levels = started.elapsed();
         let refreshes = self.refreshes();
         let crossed = wait_for_flights(Why::Read, || {
             super::flights::refreshes_meet_card_copies(&refreshes)
         }) || made_room;
+        let crossing = started.elapsed();
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
+        let reaching = started.elapsed();
         if !super::flights::touches(&ranges) && !self.reaches_card_only() {
+            clearing_spent([
+                levels,
+                crossing.saturating_sub(levels),
+                reaching.saturating_sub(crossing),
+                started.elapsed().saturating_sub(reaching),
+                std::time::Duration::ZERO,
+            ]);
             return (crossed, None, false);
         }
+        let touched = started.elapsed();
         let late = late_read_wait();
-        if let Some(steps) =
-            super::card_steps::take(host, &mut self.sides, &self.order, &reach, late)
-        {
+        let taken = super::card_steps::take(host, &mut self.sides, &self.order, &reach, late);
+        clearing_spent([
+            levels,
+            crossing.saturating_sub(levels),
+            reaching.saturating_sub(crossing),
+            touched.saturating_sub(reaching),
+            started.elapsed().saturating_sub(touched),
+        ]);
+        if let Some(steps) = taken {
             let left = steps.left() > 0;
             return (made_room, Some(steps), left);
         }
@@ -521,16 +845,17 @@ impl Run {
     fn reaches_card_only(&self) -> bool {
         let card_only =
             |at: u64, length: u64| super::card_steps::card_only(at, at.saturating_add(length));
-        self.sides
-            .iter()
-            .flat_map(|side| side.host.steps())
-            .any(|step| match step {
-                Step::Fill { from, length, .. } => card_only(*from, *length),
+        self.sides.iter().any(|side| {
+            side.host.steps().iter().any(|step| match step {
+                Step::Fill { from, into, length } => {
+                    card_only(*from, side.host.fill_read(*into, *length))
+                }
                 Step::Copy { to, from, length } => {
                     card_only(*from, *length) || card_only(*to, *length)
                 }
                 _ => false,
             })
+        })
     }
 
     /// With its read waits left to its lists, `RAVANA_LATE_READ_WAIT`: the
@@ -592,8 +917,9 @@ impl Run {
                         out.push((Reached::Placed, (placed.to, placed.to + placed.length)));
                         out.push((Reached::Placed, (placed.from, placed.from + placed.length)));
                     }
-                    Step::Fill { from, length, .. } => {
-                        out.push((Reached::Fill, (*from, from + length)));
+                    Step::Fill { from, into, length } => {
+                        let read = side.host.fill_read(*into, *length);
+                        out.push((Reached::Fill, (*from, from + read)));
                     }
                     Step::Expand(expansion) => {
                         let bytes = expansion.rectangles * 3 * expansion.stride;
@@ -851,7 +1177,7 @@ fn queue_stamped(
     if from < lists.len() {
         host.queue_lists(&lists[from..]);
     }
-    if let Some((list, _)) = &landing.readbacks {
+    if let Some((list, _, _)) = &landing.readbacks {
         host.queue_lists(&[list.command_list()]);
     }
     for side in &landing.sides {
@@ -874,12 +1200,14 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// waited for textures copied since, those of streamed levels' tokens
 /// whose newest texture is ahead of every reader now, those showing
 /// stand-ins whose copies are filled now and those made on the copies of
-/// buffer objects that left their class.
+/// buffer objects and of buffers taken as the card's that left their
+/// class.
 pub(super) fn remake_slots(host: &Host) {
     crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
-    let left = crate::memory::uploaded::take_left();
+    let mut left = crate::memory::uploaded::take_left();
+    left.extend(crate::memory::taken::take_left());
     if !left.is_empty() {
         crate::descriptor::pc::remake_holding_memory(host, |copy| {
             left.iter().any(|gone| Arc::ptr_eq(gone, copy))
@@ -924,12 +1252,18 @@ struct Landing {
     /// The list copying what its lists declared written in read-back
     /// objects behind them, and the copies to land once it has run.
     readbacks: Option<Behind>,
+    /// Lists whose work has landed, recycled with the rest.
+    spent: Vec<HostList>,
 }
 
 /// A list copying what a submission's lists declared written in read-back
 /// objects behind them, and the copies to land once it has run,
 /// `crate::memory::readbacks`.
-type Behind = (HostList, Vec<crate::memory::readbacks::Landing>);
+type Behind = (
+    HostList,
+    Vec<crate::memory::readbacks::Landing>,
+    Vec<crate::resource::read_backs::Behind>,
+);
 
 impl super::flights::Lands for Landing {
     /// The plan of what its shaders wrote, taken out for the relay's batch.
@@ -937,10 +1271,16 @@ impl super::flights::Lands for Landing {
         self.plan.take()
     }
 
-    /// Lands the rest once its batch's plans are merged, the slots of grown
-    /// copies left due for the submitting side.
-    fn land(self: Box<Self>, host: &Host) {
-        self.land_parts(host);
+    /// Lands what title memory and the next binds find of it once its
+    /// batch's plans are merged, before the signals behind it are set.
+    fn land_memory(&mut self, host: &Host) {
+        self.land_shown(host);
+    }
+
+    /// Lands the rest on the lander, the slots of grown copies left due for
+    /// the submitting side.
+    fn land(self: Box<Self>, _host: &Host) {
+        self.land_rest();
         super::flights::levels_due();
     }
 
@@ -1007,7 +1347,7 @@ impl Landing {
         if let Some(tokens) = self.tokens.as_mut() {
             tokens.sent_under(value);
         }
-        if let Some((list, _)) = self.readbacks.as_mut() {
+        if let Some((list, _, _)) = self.readbacks.as_mut() {
             list.sent_under(value);
         }
         if let Some(plan) = self.plan.as_mut() {
@@ -1067,33 +1407,34 @@ impl Landing {
         drop(calm);
     }
 
-    /// Lands the submission on `host` once the card has run it: the first
-    /// uploads noted finished, the lead-ins, the steps done on the card and
-    /// the streamed levels' drain list recycled, what the drain sent noted
-    /// sent if no value was given, the copies of read-back objects written
-    /// into title memory and their list recycled, what shaders wrote
-    /// brought back unless the relay took its plan for its batch, each
-    /// list's deferred writes done in the order the lists ran, their upload
-    /// memory given back and the lists to the pool.
-    fn land_parts(self, host: &Host) {
+    /// Lands the submission on `host` once the card has run it, as
+    /// [`Landing::land_shown`] and then [`Landing::land_rest`] do.
+    fn land_parts(mut self, host: &Host) {
+        self.land_shown(host);
+        self.land_rest();
+    }
+
+    /// Lands what title memory and the binds after it find of the
+    /// submission on `host`, once the card has run it: the first uploads
+    /// noted finished, what the streamed levels' drain sent noted sent if
+    /// no value was given and its list recycled, the copies of read-back
+    /// objects written into title memory, what shaders wrote brought back
+    /// unless the relay took its plan for its batch, and each list's
+    /// deferred writes done in the order the lists ran, its stand-ins told
+    /// it landed.
+    fn land_shown(&mut self, host: &Host) {
         let finished = host.finished();
-        for copy in self.firsts {
+        for copy in self.firsts.drain(..) {
             copy.note_uploaded(finished);
         }
-        for lead in self.leads {
-            lead.recycle();
-        }
-        if let Some(steps) = self.steps {
-            steps.landed();
-        }
-        if let Some(tokens) = self.tokens {
+        if let Some(tokens) = self.tokens.take() {
             tokens.landed(host);
         }
-        if let Some((list, landings)) = self.readbacks {
+        if let Some((list, landings, _textures)) = self.readbacks.take() {
             crate::memory::readbacks::land(landings);
-            list.recycle();
+            self.spent.push(list);
         }
-        if let Some(plan) = self.plan {
+        if let Some(plan) = self.plan.take() {
             let bringing_back = Instant::now();
             crate::memory::back::after(host, plan);
             costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
@@ -1104,12 +1445,41 @@ impl Landing {
                 crate::descriptor::standin::landed(side.host.number());
             }
         }
+    }
+
+    /// The rest of the submission's landing, once what it shows has landed:
+    /// the lead-ins, the steps done on the card and the lists spent
+    /// recycled, its lists' upload memory given back and the lists to the
+    /// pool, each part timed for its line.
+    fn land_rest(self) {
+        let started = Instant::now();
+        for lead in self.leads {
+            lead.recycle();
+        }
+        let leads = started.elapsed();
+        if let Some(steps) = self.steps {
+            steps.landed();
+        }
+        for list in self.spent {
+            list.recycle();
+        }
+        let spent = started.elapsed();
+        let mut uploads = std::time::Duration::ZERO;
         for side in self.sides {
+            let giving = Instant::now();
             for blocks in side.uploads {
                 upload::give_back(blocks);
             }
+            uploads += giving.elapsed();
             side.host.recycle();
         }
+        let all = started.elapsed();
+        rest_spent([
+            leads,
+            spent.saturating_sub(leads),
+            uploads,
+            all.saturating_sub(spent).saturating_sub(uploads),
+        ]);
     }
 }
 
@@ -1196,22 +1566,85 @@ fn stage_once(
         .flatten()
         .map(|(_, found)| found.buffer.size)
         .sum();
-    for (index, upload) in waiting {
-        if !copies::may_stage() || super::staging::carries(bytes) {
-            copies::carry(&upload);
-            continue;
+    stage_waiting(host, waiting, &mut staged, &mut bytes);
+    costs::add(Cost::Textures, staging.elapsed(), bytes);
+    staged
+}
+
+/// The uploads that may wait staged together on the wide helpers in one
+/// round, with `RAVANA_STAGING_WIDE=1`.
+const STAGING_ROUND: usize = 8;
+
+/// Stages `waiting`, uploads that may wait for a later submission, in their
+/// order while the staging budget allows and the cap on lead-ins' staging
+/// is not passed, what each staged put among its list's in `staged` and its
+/// bytes added to `bytes`, the rest carried: one at a time on this thread,
+/// or with `RAVANA_STAGING_WIDE=1` a round of [`STAGING_ROUND`] at a time on
+/// the wide helpers, the budget and the cap looked at before each round, so
+/// the submitting thread waits for the slowest of a round, not for all.
+pub(crate) fn stage_waiting(
+    host: &Host,
+    waiting: Vec<ListUpload>,
+    staged: &mut [Vec<(copies::Upload, Staged)>],
+    bytes: &mut u64,
+) {
+    if !staging_wide() {
+        for (index, upload) in waiting {
+            if !copies::may_stage() || super::staging::carries(*bytes) {
+                copies::carry(&upload);
+                continue;
+            }
+            let began = Instant::now();
+            if let Some(found) = copies::staged(host, &upload) {
+                copies::spend(found.buffer.size, began.elapsed());
+                *bytes += found.buffer.size;
+                if let Some(side) = staged.get_mut(index) {
+                    side.push((upload, found));
+                }
+            }
         }
-        let began = Instant::now();
-        if let Some(found) = copies::staged(host, &upload) {
-            copies::spend(found.buffer.size, began.elapsed());
-            bytes += found.buffer.size;
+        return;
+    }
+    let mut left = waiting.into_iter();
+    loop {
+        let round: Vec<ListUpload> = if copies::may_stage() && !super::staging::carries(*bytes) {
+            left.by_ref().take(STAGING_ROUND).collect()
+        } else {
+            Vec::new()
+        };
+        if round.is_empty() {
+            break;
+        }
+        for ((index, upload), found) in stage_wide(round) {
+            let Some(found) = found else {
+                continue;
+            };
+            *bytes += found.buffer.size;
             if let Some(side) = staged.get_mut(index) {
                 side.push((upload, found));
             }
         }
     }
-    costs::add(Cost::Textures, staging.elapsed(), bytes);
-    staged
+    for (_, upload) in left {
+        copies::carry(&upload);
+    }
+}
+
+/// Whether uploads that may wait are staged a round at a time on the wide
+/// helpers, `RAVANA_STAGING_WIDE=1`.
+fn staging_wide() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = STAGING_WIDE_FORCED.get() {
+        return forced;
+    }
+    STAGING_WIDE.on()
+}
+
+/// Has the calling test's uploads that may wait staged on the wide helpers
+/// or not, whatever `RAVANA_STAGING_WIDE` says; none goes back to it.
+#[cfg(test)]
+pub(crate) fn force_staging_wide(forced: Option<bool>) {
+    STAGING_WIDE_FORCED.set(forced);
 }
 
 /// Puts the registry's drain list `drained`, when there is one, ahead of
@@ -1235,7 +1668,21 @@ fn put_ahead(
 }
 
 /// A list's place in its submission and an upload for it.
-type ListUpload = (usize, copies::Upload);
+pub(crate) type ListUpload = (usize, copies::Upload);
+
+/// Whether uploads that may wait are staged a round at a time on the wide
+/// helpers: `RAVANA_STAGING_WIDE`, on unless 0.
+static STAGING_WIDE: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_STAGING_WIDE",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, on staging uploads that
+    /// may wait on the wide helpers: none as `RAVANA_STAGING_WIDE` says.
+    static STAGING_WIDE_FORCED: Cell<Option<bool>> = const { Cell::new(None) };
+}
 
 /// Whether `upload`, whose copy's first upload is on its way ahead of the
 /// lists, is staged in its own submission all the same: one a draw or a
@@ -1338,17 +1785,23 @@ fn lead_in(
     let moving = noted.iter().any(|noted| noted.copy.state() != noted.start);
     if staged.is_empty() && brought.is_empty() && !moving {
         settle(noted);
+        side.lay_submitted();
         return Lead::Unneeded;
     }
     let mut uploaded: Vec<copies::Before> = Vec::new();
     let mut moved: Vec<(Arc<PcTexture>, u32)> = Vec::new();
     let mut first = Vec::new();
     let made = HostList::fresh(host).ok().and_then(|mut lead| {
+        let mut common = false;
         for (upload, staged) in staged {
             if !upload.copy.filled() {
                 first.push(Arc::clone(&upload.copy));
             }
+            common |= upload.copy.by_title() && upload.copy.laid().is_none();
             uploaded.push(copies::record_staged(&mut lead, &upload.copy, staged));
+        }
+        if common {
+            crate::list::barrier::laid::copies_seen(lead.list());
         }
         for (depth, into_twins) in &brought {
             moved.extend(lead.bring_twins(depth, *into_twins));
@@ -1359,6 +1812,7 @@ fn lead_in(
     if let Some(lead) = made {
         firsts.extend(first);
         settle(noted);
+        side.lay_submitted();
         return Lead::Made(Box::new(lead));
     }
     for (texture, state) in moved.into_iter().rev() {
@@ -1378,6 +1832,7 @@ fn lead_in(
         tracing::warn!(target: "d3d12", "a lead-in list could not be made: its uploads and twins are left for a later submission");
     }
     settle(noted);
+    side.lay_submitted();
     Lead::Unneeded
 }
 

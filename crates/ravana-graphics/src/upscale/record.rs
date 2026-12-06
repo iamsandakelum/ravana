@@ -347,19 +347,23 @@ pub fn take(request: &Request) -> Outcome {
         return Outcome::Refused(why);
     }
     let asked = *request;
-    let placed = at_place(request.list, move |_, list| match evaluate(list, &asked) {
-        Ok(()) => {
-            TAKEN.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-        Err(failure) => {
-            FAILED.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                target: "d3d12",
-                "DLSS did not record an upscaling: {}; the output keeps what it had",
-                failure.why
-            );
-            failure.touched
+    let placed = at_place(request.list, move |_, list| {
+        let evaluated = evaluate(list, &asked);
+        list.hand_back();
+        match evaluated {
+            Ok(()) => {
+                TAKEN.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(failure) => {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    target: "d3d12",
+                    "DLSS did not record an upscaling: {}; the output keeps what it had",
+                    failure.why
+                );
+                failure.touched
+            }
         }
     });
     if placed {
@@ -372,7 +376,10 @@ pub fn take(request: &Request) -> Outcome {
 /// Readies texture `index` of `request` in `list` as DLSS reads or writes
 /// it: an input's upload asked as a compute program's view would ask it,
 /// the output marked written by the card, and the copy moved to the state
-/// DLSS is told; the copy with that state.
+/// DLSS is told; the copy with that state. A copy the title's barriers
+/// keep is told in the common state, a laid one taken to the common layout
+/// until the evaluation is recorded, as Streamline moves it from there and
+/// back.
 fn ready(
     list: &mut HostList,
     request: &Request,
@@ -389,10 +396,14 @@ fn ready(
     if index == OUTPUT {
         copy.mark_written();
     }
-    list.want(&copy, state);
     if copy.legal(state) != state {
         return Err("a texture cannot take the state DLSS is told");
     }
+    if copy.by_title() {
+        list.use_laid(&copy, crate::list::barrier::laid::ACCESS_ANY);
+        return Ok((copy, 0));
+    }
+    list.want(&copy, state);
     Ok((copy, state))
 }
 
@@ -480,6 +491,11 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
     if code != 0 {
         tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the frame's constants");
         return Err("Streamline refused the frame's constants".into());
+    }
+    if crate::output::card_times::on()
+        && let Some(host) = crate::host::made()
+    {
+        list.time_work(host, crate::output::card_times::Program::Own("dlss"));
     }
     run_tagged(library, list, token, &viewport, &textures, &view)?;
     if constants.offsets[0] != [0.0, 0.0] {

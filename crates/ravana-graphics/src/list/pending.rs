@@ -46,6 +46,56 @@ type Span = (Arc<Copy>, u64, u64);
 /// whose copies knew nothing was new, and those spread over the helpers.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// The kinds of steps the fills part counts, in [`FILLS`]' order.
+#[derive(Debug, Clone, Copy)]
+enum FillKind {
+    /// A fill the processor does.
+    Processor = 0,
+    /// A fill left to the steps on the card.
+    OnCard = 1,
+    /// Vertices expanded on the processor.
+    Expansion = 2,
+}
+
+/// Since its line last spoke, for each [`FillKind`]: how many, their
+/// microseconds and their bytes.
+static FILLS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// Whether the fills' line was given to the meter.
+static FILLS_SPEAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Counts a step of `kind` that took `spent` over `bytes` bytes.
+fn fills_spent(kind: FillKind, spent: Duration, bytes: u64) {
+    if !FILLS_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_fills);
+    }
+    let counts = &FILLS[kind as usize];
+    counts[0].fetch_add(1, Ordering::Relaxed);
+    counts[1].fetch_add(
+        u64::try_from(spent.as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    counts[2].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Tells once a meter second, a frame of `frames`, the fills part's steps:
+/// the fills the processor did, those left to the steps on the card, and
+/// the vertices expanded, each with how many, their milliseconds and, for
+/// fills, their kibibytes.
+fn speak_fills(frames: u64, _long: bool) {
+    let counts: [[u64; 3]; 3] = std::array::from_fn(|kind| {
+        std::array::from_fn(|at| FILLS[kind][at].swap(0, Ordering::Relaxed))
+    });
+    if counts.iter().all(|kind| kind[0] == 0) {
+        return;
+    }
+    let per = |count: u64| format!("{:.1}", per_frame(count, frames));
+    let ms = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
+    let kib = |bytes: u64| format!("{:.1}", per_frame(bytes, frames) / 1024.0);
+    let [processor, card, expansions] = counts;
+    tracing::info!(target: "host", processor_fills = per(processor[0]), processor_ms = ms(processor[1]), processor_kib = kib(processor[2]), card_fills = per(card[0]), card_ms = ms(card[1]), card_kib = kib(card[2]), expansions = per(expansions[0]), expansions_ms = ms(expansions[1]), "the fills part, a frame: the fills the processor did, those left to the steps on the card, and the vertices expanded");
+}
+
 /// Since the last counts line: the title copies of submissions that wrote a
 /// texture an earlier list of the same submission reads.
 static AFTER_READS: AtomicU64 = AtomicU64::new(0);
@@ -102,8 +152,9 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 /// changes only the megabytes compared, found unchanged and taken, with
 /// their runs; the megabytes of landed pages left and taken; the
 /// refreshes of memory not watched and what they took whole, the stale
-/// runs of pages held before and never held, and the milliseconds,
-/// summed over the threads, of
+/// runs of pages held before and never held, and of these last those on
+/// pages a refresh held only part of, which it takes again at the next,
+/// and the milliseconds, summed over the threads, of
 /// the filter, the submission's question and its guards, the refreshes'
 /// asking and planning, their taking, their questions alone and their
 /// looks whether nothing is new, with the refreshes that asked and the
@@ -119,7 +170,7 @@ pub fn tell_counts(frames: u64) {
         .map(|count| count.swap(0, Ordering::Relaxed));
     let [parts, compared, unchanged, taken, runs] = memory::copy::changes_tally();
     let [echoed, landed_taken] = memory::copy::echo_tally();
-    let [unwatched, whole, held, fresh] = memory::copy::taken_tally();
+    let [unwatched, whole, held, fresh, fresh_partial] = memory::copy::taken_tally();
     let [asking, taking, alone, looks] = memory::copy::time_tally();
     let [asked_spans, asked_pages] = memory::copy::asked_tally();
     let learnt = memory::copy::learnt_tally();
@@ -133,7 +184,7 @@ pub fn tell_counts(frames: u64) {
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let megabytes =
         |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
-    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), question_alone_ms = millis(alone), looks_ms = millis(looks), asked_spans = per(asked_spans), asked_pages = per(asked_pages), learnt_views = per(learnt), "refreshes per frame, beside their part");
+    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), fresh_partial_mb = megabytes(fresh_partial), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), question_alone_ms = millis(alone), looks_ms = millis(looks), asked_spans = per(asked_spans), asked_pages = per(asked_pages), learnt_views = per(learnt), "refreshes per frame, beside their part");
 }
 
 /// Tells, for a meter second of `frames` frames, what the submissions'
@@ -146,8 +197,9 @@ pub fn tell_counts(frames: u64) {
 /// those of the queries in all; then every other thread's kernel calls
 /// and their milliseconds; then the ranges asked one by one, answered
 /// from a standing query's coverage, as quiet, by the kernel and by guards
-/// put on there and then with their milliseconds; and the times a thread
-/// found the log's lock taken.
+/// put on there and then with their milliseconds; the times a thread
+/// found the log's lock taken; and the slowest kernel calls outside the
+/// queries, each with its range and milliseconds.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's nanoseconds are far below 2^52"
@@ -156,6 +208,7 @@ fn tell_questions(frames: u64) {
     use ravana_watch::ask::Tally;
     static LOG_WAITS: AtomicU64 = AtomicU64::new(0);
     let (tally, longest) = ravana_watch::ask::take_tally();
+    let slowest = ravana_watch::ask::take_slowest_other();
     let waits = ravana_watch::log_waits();
     let log_waits = waits.saturating_sub(LOG_WAITS.swap(waits, Ordering::Relaxed));
     if tally.iter().all(|&count| count == 0) {
@@ -189,6 +242,11 @@ fn tell_questions(frames: u64) {
         ranges_guarded = per(Tally::Guarded),
         ranges_guarded_ms = millis(Tally::GuardedNs),
         log_lock_waits = format!("{:.1}", per_frame(log_waits, frames)),
+        other_slowest = %slowest
+            .iter()
+            .map(|&(start, size, nanos)| format!("{start:#x}+{}KiB {:.2}ms", size >> 10, nanos as f64 / 1e6))
+            .collect::<Vec<_>>()
+            .join(", "),
         "the write log's questions per frame: the submitting thread's queries, then every other kernel call, then the ranges asked one by one"
     );
 }
@@ -230,8 +288,8 @@ impl Pending {
     /// them, spec 01 3.9's flush: with light refresh and at most 256
     /// pending, the spans whose copies know nothing is new are dropped
     /// under one shared hold of the write log; with no submission query
-    /// standing, the
-    /// rest of watched memory is asked of the log in one batch; four or
+    /// standing, the rest of watched memory outside final ranges is asked
+    /// of the log in one batch; four or
     /// more go over the helpers when flushes spread, one after another
     /// otherwise. The bytes taken.
     pub fn bring_up(&mut self) -> u64 {
@@ -258,9 +316,7 @@ impl Pending {
                 .spans
                 .iter()
                 .filter(|(copy, ..)| copy.watched())
-                .filter_map(|(_, from, to)| {
-                    Some((usize::try_from(*from).ok()?, usize::try_from(*to).ok()?))
-                })
+                .flat_map(|(_, from, to)| not_final(*from, *to))
                 .collect();
             ravana_watch::ask::batch(&ranges);
         }
@@ -364,10 +420,11 @@ fn refresh(copy: &Copy, from: u64, to: u64, checked: bool) -> u64 {
 /// What a submission of `lists` asks the write log about, spec 01 3.8
 /// step 6.1 and 3.10: for each copy its refresh steps bring up that takes
 /// part in batch questions, one span from the lowest address asked to the
-/// highest end across the lists, in the order the copies first come.
-/// Memory the log cannot answer for is left out, and with light refresh
-/// memory views show, as the kernel only refuses them, and the groups
-/// holding them with them; the guard batch takes those.
+/// highest end across the lists, in the order the copies first come, less
+/// the parts final ranges hold, which copies take without asking. Memory
+/// the log cannot answer for is left out, and with light refresh memory
+/// views show, as the kernel only refuses them, and the groups holding
+/// them with them; the guard batch takes those.
 pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
     let light = memory::copy::light();
     let mut pending = Pending::default();
@@ -382,11 +439,27 @@ pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
     pending
         .spans
         .iter()
-        .filter_map(|(copy, from, to)| {
-            memory::census::count(copy.class(), memory::census::Work::Asked, 1);
-            Some((usize::try_from(*from).ok()?, usize::try_from(*to).ok()?))
+        .flat_map(|(copy, from, to)| {
+            let parts = not_final(*from, *to);
+            if !parts.is_empty() {
+                memory::census::count(copy.class(), memory::census::Work::Asked, 1);
+            }
+            parts
         })
         .collect()
+}
+
+/// The parts of `[from, to)` no final range holds, in order: the write log
+/// is asked about those alone, as a copy takes a final range's bytes once a
+/// generation and asks nothing about them (`memory::finals`). With Ravana's
+/// arena in the streaming pager's place, streamed memory is plain memory
+/// the kernel's write watch answers for, page by page, so its placed chunks
+/// are left out here.
+fn not_final(from: u64, to: u64) -> Vec<(usize, usize)> {
+    let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+        return Vec::new();
+    };
+    memory::finals::outside(from, to).unwrap_or_else(|| vec![(from, to)])
 }
 
 /// The ranges of memory views show that the refresh steps of `lists`
@@ -457,13 +530,15 @@ fn read_on_processor(list: &HostList) -> Vec<(super::flights::Reached, (u64, u64
                 out.push((Reached::Copy, (*to, to + length)));
                 out.push((Reached::Copy, (*from, from + length)));
             }
+            Step::Placed(_) if super::placed::no_wait() => {}
             Step::Placed(placed) => {
                 out.push((Reached::Placed, (placed.to, placed.to + placed.length)));
                 out.push((Reached::Placed, (placed.from, placed.from + placed.length)));
             }
             Step::Fill { into, .. } if list.filled_on_card(*into) => {}
-            Step::Fill { from, length, .. } => {
-                out.push((Reached::Fill, (*from, from + length)));
+            Step::Fill { from, into, length } => {
+                let read = list.fill_read(*into, *length);
+                out.push((Reached::Fill, (*from, from + read)));
             }
             Step::Expand(expansion) => {
                 let bytes = expansion.rectangles * 3 * expansion.stride;
@@ -475,6 +550,85 @@ fn read_on_processor(list: &HostList) -> Vec<(super::flights::Reached, (u64, u64
         }
     }
     out
+}
+
+/// Whether the processor's part of the copy at its place `placed`, step
+/// `at` of list `index` of `lists`, writes title memory at its destination,
+/// and how long it waited for flights first, when it did: always and no
+/// wait without `RAVANA_PLACED_NO_WAIT=1`, as its list waited before its
+/// steps; with it, when no flight in the air may write its source or
+/// destination; else, as the card copies from the source's copy behind the
+/// flights and the destination is declared written, title memory is left
+/// to the landing, counted, unless a step the processor does after it reads
+/// the destination, for which the flights writing either are waited for
+/// first, the wait counted as preparing's flight waits.
+fn placed_free(
+    lists: &[&HostList],
+    (index, at): (usize, usize),
+    placed: &super::placed::Placed,
+) -> (bool, Option<Duration>) {
+    if !super::placed::no_wait() {
+        return (true, None);
+    }
+    let ranges = [
+        (placed.to, placed.to + placed.length),
+        (placed.from, placed.from + placed.length),
+    ];
+    if !super::flights::touches(&ranges) {
+        return (true, None);
+    }
+    if !read_after(lists, (index, at), placed) {
+        super::placed::left_to_landing();
+        return (false, None);
+    }
+    let began = Instant::now();
+    costs::timed(Part::FlightWaits, || {
+        super::flights::settle(super::flights::Why::Read, || {
+            super::flights::touches(&ranges)
+        })
+    });
+    (true, Some(began.elapsed()))
+}
+
+/// Whether a step after step `at` of list `index` of `lists`, of that list
+/// or a later one, reads the destination of the copy at its place `placed`
+/// from title memory: a fill or title copy the processor does, vertices it
+/// expands, a later copy at its place reading it as its source, or a
+/// refresh of another copy of it.
+fn read_after(
+    lists: &[&HostList],
+    (index, at): (usize, usize),
+    placed: &super::placed::Placed,
+) -> bool {
+    let (low, high) = (placed.to, placed.to + placed.length);
+    let meets = |from: u64, to: u64| from < high && low < to;
+    lists
+        .iter()
+        .enumerate()
+        .skip(index)
+        .any(|(list_index, list)| {
+            let first = if list_index == index { at + 1 } else { 0 };
+            list.steps()
+                .iter()
+                .enumerate()
+                .skip(first)
+                .any(|(step_at, step)| match step {
+                    Step::Fill { into, .. } if list.filled_on_card(*into) => false,
+                    Step::Fill { from, into, length } => {
+                        meets(*from, from + list.fill_read(*into, *length))
+                    }
+                    Step::Copy { .. } if list.copied_on_card(step_at) => false,
+                    Step::Copy { from, length, .. } => meets(*from, from + length),
+                    Step::Placed(later) => meets(later.from, later.from + later.length),
+                    Step::Expand(expansion) => {
+                        let bytes = (expansion.rectangles * 3 * expansion.stride) as u64;
+                        meets(expansion.from, expansion.from + bytes)
+                    }
+                    Step::Refresh { copy, from, to } => {
+                        !Arc::ptr_eq(copy, &placed.copy) && meets(*from, *to)
+                    }
+                })
+        })
 }
 
 /// Before the steps of `list` in a submission whose read waits were left
@@ -553,8 +707,12 @@ fn prepare_lists(
                 }
                 done.0 += pending.bring_up();
                 spent[Part::Refresh as usize] += started.elapsed();
+                let (free, took) = placed_free(lists, (index, at), placed);
+                if let Some(took) = took {
+                    waited = Some(waited.unwrap_or_default() + took);
+                }
                 let copying = Instant::now();
-                if let Some(bytes) = placed.at_submission(true) {
+                if let Some(bytes) = placed.at_submission(free) {
                     handed.push((Arc::clone(&placed.copy), placed.to, bytes));
                 }
                 done.1 += placed.length;
@@ -563,16 +721,20 @@ fn prepare_lists(
             }
             Step::Expand(expansion) => {
                 expansion.run();
+                fills_spent(FillKind::Expansion, started.elapsed(), 0);
                 Part::Fills
             }
             Step::Fill { from, into, length } => {
-                if !lists
+                if lists
                     .get(index)
                     .is_some_and(|list| list.filled_on_card(*into))
                 {
+                    fills_spent(FillKind::OnCard, started.elapsed(), *length);
+                } else {
                     memory::taken::note_read(memory::taken::Reader::Fill, *from, *length);
                     memory::owned::note_read(memory::taken::Reader::Fill, *from, *length);
                     crate::draw::scratch::fill(*from, *into, *length);
+                    fills_spent(FillKind::Processor, started.elapsed(), *length);
                 }
                 Part::Fills
             }
@@ -638,7 +800,43 @@ fn speak_guards(frames: u64, _long: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{per_frame, read_on_processor, spreading, writes_earlier_read};
+    use super::{not_final, per_frame, read_on_processor, spreading, writes_earlier_read};
+    use crate::memory::finals::{self, Class, Ended};
+
+    /// A submission asks the write log only about the parts of a span no
+    /// final range holds, at addresses of our own: around two final chunks
+    /// three parts, inside one nothing, and the whole span again once the
+    /// chunks go.
+    #[test]
+    fn spans_asked_leave_final_ranges_out() {
+        let base = 0xD9_0000_0000_usize;
+        let at = |offset: usize| u64::try_from(base + offset).unwrap();
+        finals::make(
+            Class::Streamed,
+            (base + 0x1000, base + 0x2000),
+            base + 0x1000,
+        );
+        finals::make(
+            Class::Streamed,
+            (base + 0x3000, base + 0x4000),
+            base + 0x3000,
+        );
+        assert_eq!(
+            not_final(at(0), at(0x5000)),
+            [
+                (base, base + 0x1000),
+                (base + 0x2000, base + 0x3000),
+                (base + 0x4000, base + 0x5000)
+            ]
+        );
+        assert_eq!(not_final(at(0x1100), at(0x1F00)), [] as [(usize, usize); 0]);
+        assert_eq!(
+            not_final(at(0x1800), at(0x3800)),
+            [(base + 0x2000, base + 0x3000)]
+        );
+        finals::end(base, base + 0x5000, Ended::Released);
+        assert_eq!(not_final(at(0), at(0x5000)), [(base, base + 0x5000)]);
+    }
 
     /// On the card: what a list's steps read or write on the processor at
     /// submission, which a late read wait waits for: both ends of a title

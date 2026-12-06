@@ -74,6 +74,13 @@ pub struct LowerSwitches {
     /// 64 runs takes the host wave's own first lane, rather than being
     /// refused.
     pub firstlane_own: bool,
+    /// A first-lane read of a value alike in every lane, made of scalars,
+    /// constants and loads from addresses made of them, does not make a
+    /// compute program take the console's lanes.
+    pub firstlane_alike: bool,
+    /// The tessellation pass stores its mesh records as X by one by one,
+    /// for the card to run them as made.
+    pub mesh_records: bool,
     /// Whether a compute program that reads its group's id works it out
     /// from a dispatch the host folded past 65,535 groups along X, through
     /// the host word holding the groups asked for, and leaves the groups
@@ -83,6 +90,14 @@ pub struct LowerSwitches {
     /// to fixed LDS dwords, under a test of its place in the group, are
     /// stored by that thread whether its lane still runs there or not.
     pub first_thread_setup: bool,
+    /// Whether, where each console wave's halves meet on their own, a mask
+    /// the program starts with, read as a number, is exchanged in its first
+    /// block, rather than refused as a mask exchanged after its block.
+    pub start_masks: bool,
+    /// Whether a whole-wave section's value leaves it through a join only
+    /// where something reads that join, rather than through every join
+    /// taking it.
+    pub section_joins: bool,
 }
 
 impl Default for LowerSwitches {
@@ -98,8 +113,12 @@ impl Default for LowerSwitches {
             group_sync: GroupSync::DEFAULT,
             loop_atomics: true,
             firstlane_own: false,
+            firstlane_alike: false,
+            mesh_records: false,
             fold_groups: true,
             first_thread_setup: true,
+            start_masks: true,
+            section_joins: true,
         }
     }
 }
@@ -138,4 +157,8 @@ pub struct LowerModes {
     /// of some lane of a mask takes each lane's way in unless such a branch
     /// brings it, named inexact.
     pub bounded: bool,
+    /// The program, lowered for waves of 64 lanes, is rewritten so that
+    /// each host thread runs two console lanes, a host wave of 32 holding
+    /// a whole console wave.
+    pub lane_pairs: bool,
 }

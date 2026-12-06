@@ -411,7 +411,12 @@ pub fn take(upload: &Upload) -> bool {
     if on_way(copy) {
         return true;
     }
-    if copy.filled() || copy.uploads() != 0 || copy.is_written() || copy.state() != COMMON {
+    if copy.filled()
+        || copy.uploads() != 0
+        || copy.is_written()
+        || copy.state() != COMMON
+        || copy.laid().is_some()
+    {
         return false;
     }
     let Some((from, to)) = copies::upload_span(upload) else {
@@ -693,6 +698,7 @@ pub fn retry() {
                 address: entry.address,
                 description: entry.description,
                 now: false,
+                source: false,
                 kept: false,
                 changed: false,
             };

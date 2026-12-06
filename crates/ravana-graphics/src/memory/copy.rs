@@ -8,6 +8,7 @@
 //! not watched, for good, and taken whole every time.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock, Weak};
 
@@ -20,6 +21,38 @@ use super::factory::Buffer;
 /// Whether ranges a copy took whole stand for the pages they hold in
 /// part: `RAVANA_LIGHT_REFRESH`, on unless 0.
 static LIGHT_REFRESH: Flag = Flag::new("RAVANA_LIGHT_REFRESH", Rule::OnUnlessZero);
+
+/// Whether a copy notes the 4 KiB parts of a page it took only in part, so
+/// a refresh of those parts alone finds them taken: `RAVANA_NOTE_PARTS`, on
+/// unless 0.
+static NOTE_PARTS: Flag = Flag::new("RAVANA_NOTE_PARTS", Rule::OnUnlessZero);
+
+/// Whether the copies the tests make note parts whatever the switch says.
+#[cfg(test)]
+pub(crate) static NOTE_PARTS_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether copies made now note the parts of pages they take in part:
+/// `RAVANA_NOTE_PARTS=1`, or a test's word.
+fn note_parts() -> bool {
+    #[cfg(test)]
+    if NOTE_PARTS_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    NOTE_PARTS.on()
+}
+
+/// The stamps of a page's parts, one per 4 KiB part.
+const PART_STAMPS: usize = 16;
+
+/// The parts of `page` that `[from, to)` reaches, bit `n` for part `n`.
+fn parts_reached(page: u64, (from, to): (u64, u64)) -> u16 {
+    let (low, high) = (from.max(page * PAGE), to.min((page + 1) * PAGE));
+    if low >= high {
+        return 0;
+    }
+    let (first, last) = ((low - page * PAGE) / PART, (high - 1 - page * PAGE) / PART);
+    (first..=last).fold(0, |mask, part| mask | (1 << part))
+}
 
 /// Whether every copy with a card side takes only the dwords title memory
 /// changed, as copies that keep stores do: `RAVANA_SEND_CHANGED`, set to
@@ -60,8 +93,47 @@ pub fn changes_tally() -> [u64; 5] {
 
 /// Since the last counts line: refreshes of memory the write log cannot
 /// answer for and the bytes they took whole, then the bytes of stale runs
-/// of pages the copy held and of pages it never held.
-static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// of pages the copy held and of pages it never held, and of those last
+/// the bytes on a page the refresh held only part of, which the copy's
+/// notes cannot mark taken, so it takes them again at its next refresh.
+static TAKEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The bytes of the runs among `runs` the copy never held that lie on a
+/// page of the copy of bounds `(start, end)` whose part in it `[from,
+/// to)` does not hold whole: only the first and the last page of the
+/// range can be such.
+pub(crate) fn fresh_on_partial_pages(
+    runs: &[Run],
+    (start, end): (u64, u64),
+    (from, to): (u64, u64),
+) -> u64 {
+    if from >= to {
+        return 0;
+    }
+    let partial = |page: u64| {
+        let (low, high) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+        !(from <= low && high <= to)
+    };
+    let (first, last) = (from / PAGE, (to - 1) / PAGE);
+    let edges: &[u64] = if first == last {
+        &[first]
+    } else {
+        &[first, last]
+    };
+    runs.iter()
+        .filter(|run| !run.known)
+        .map(|run| {
+            edges
+                .iter()
+                .filter(|&&page| partial(page))
+                .map(|&page| {
+                    let (low, high) = (run.from.max(page * PAGE), run.to.min((page + 1) * PAGE));
+                    high.saturating_sub(low)
+                })
+                .sum::<u64>()
+        })
+        .sum()
+}
 
 /// Since the last counts line, summed over the threads that refreshed:
 /// microseconds of asking the write log and planning the stale runs,
@@ -117,8 +189,9 @@ fn count_time(kind: usize, since: std::time::Instant) {
 
 /// What the refreshes took since the last call, the counts starting
 /// again: refreshes of memory not watched and their bytes, then bytes of
-/// stale runs held before and never held.
-pub fn taken_tally() -> [u64; 4] {
+/// stale runs held before and never held, and of those last the bytes on
+/// pages a refresh held only part of.
+pub fn taken_tally() -> [u64; 5] {
     TAKEN
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
@@ -321,6 +394,13 @@ pub struct Notes {
     /// The pages the copy held that the last planning found written since,
     /// each with the stamp it was taken at, in page order.
     pub again: Vec<(u64, u64)>,
+    /// With [`Notes::note_parts`], per page from the one holding the copy's
+    /// start, of the pages taken only in part, the stamp after which each
+    /// of its parts was last taken, 0 for never.
+    pub parts: HashMap<usize, [u64; PART_STAMPS]>,
+    /// Whether the parts of pages taken in part are noted,
+    /// `RAVANA_NOTE_PARTS=1` as the copy was made.
+    pub note_parts: bool,
 }
 
 /// A run of stale bytes to take: title addresses, and whether the copy
@@ -340,7 +420,9 @@ impl Notes {
     /// `written` (page, stamp), for a copy starting at `start`, in page
     /// order with the stamp each was taken at, 0 for never: a page is stale
     /// when it was never taken or written since; with light refresh, a
-    /// whole-range note holding the range counts as its taking. Nothing is
+    /// whole-range note holding the range counts as its taking, and of a
+    /// page taken only in part the oldest stamp of the parts the range
+    /// reaches does, 0 where one of them was never taken. Nothing is
     /// noted.
     pub fn stale_pages(
         &self,
@@ -369,7 +451,10 @@ impl Notes {
                 .filter(|&&&(found, _)| found == page)
                 .map_or(0, |&&(_, stamp)| stamp);
             let index = usize::try_from(page - base).unwrap_or(usize::MAX);
-            let taken = self.taken.get(index).copied().unwrap_or(0).max(ranged);
+            let mut taken = self.taken.get(index).copied().unwrap_or(0).max(ranged);
+            if taken == 0 {
+                taken = self.part_stamp(index, page, (from, to));
+            }
             if taken == 0 || stamp > taken {
                 out.push((page, taken));
             }
@@ -380,7 +465,10 @@ impl Notes {
     /// Notes each of `pages` taken at `now` whose part in the copy of
     /// bounds `(start, end)` lies wholly inside `[from, to)`, spec 01 3.9: a
     /// copy that starts or ends off a 64 KiB line has its first and last
-    /// pages noted by a range holding its part of them.
+    /// pages noted by a range holding its part of them. With
+    /// [`Notes::note_parts`], a page never taken whole whose part in the
+    /// copy the range holds only some of has those of its 4 KiB parts noted
+    /// whose part in the copy lies wholly inside the range.
     pub fn note_taken(
         &mut self,
         (start, end): (u64, u64),
@@ -392,13 +480,40 @@ impl Notes {
         for &page in pages {
             let index = usize::try_from(page - base).unwrap_or(usize::MAX);
             let (low, high) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
-            if from <= low
-                && high <= to
-                && let Some(slot) = self.taken.get_mut(index)
-            {
-                *slot = now;
+            if from <= low && high <= to {
+                if let Some(slot) = self.taken.get_mut(index) {
+                    *slot = now;
+                }
+                self.parts.remove(&index);
+            } else if self.note_parts && self.taken.get(index) == Some(&0) {
+                let stamps = self.parts.entry(index).or_insert([0; PART_STAMPS]);
+                for (part, stamp) in (0..PARTS).zip(stamps.iter_mut()) {
+                    let part_low = (page * PAGE + part * PART).max(start);
+                    let part_high = (page * PAGE + (part + 1) * PART).min(end);
+                    if part_low < part_high && from <= part_low && part_high <= to {
+                        *stamp = now;
+                    }
+                }
             }
         }
+    }
+
+    /// The stamp after which `[from, to)` was taken on `page`, at `index`
+    /// among the copy's pages, by the parts of a page taken only in part:
+    /// the oldest stamp of the parts the range reaches, 0 where one of
+    /// them was never taken or no part of the page was.
+    pub fn part_stamp(&self, index: usize, page: u64, range: (u64, u64)) -> u64 {
+        let Some(stamps) = self.parts.get(&index) else {
+            return 0;
+        };
+        let reached = parts_reached(page, range);
+        stamps
+            .iter()
+            .enumerate()
+            .filter(|&(part, _)| reached & (1 << part) != 0)
+            .map(|(_, &stamp)| stamp)
+            .min()
+            .unwrap_or(0)
     }
 
     /// The runs of `[from, to)` that are stale against the write log's
@@ -594,8 +709,13 @@ pub fn read_whole(source: usize, out: &mut [u8]) -> bool {
 /// Reads title memory at `source` into `out` as [`read_title`] does; the
 /// offset in `out` of the first byte it could not read, none when it read
 /// every one. A texture's smaller levels lie at the start of its memory,
-/// so the bytes before the gap tell which of its levels are all there.
+/// so the bytes before the gap tell which of its levels are all there. At
+/// a streamed buffer's allotment, which is no memory, the bytes it was made
+/// from in the arena are read.
 pub fn read_gap(source: usize, out: &mut [u8]) -> Option<usize> {
+    if let Some(system) = u64::try_from(source).ok().and_then(super::allotted::system) {
+        return read_gap(system, out);
+    }
     let mut runs = Vec::new();
     ravana_watch::hooks::book_runs(source, out.len(), &mut runs);
     let mut gap = None;
@@ -608,6 +728,62 @@ pub fn read_gap(source: usize, out: &mut [u8]) -> Option<usize> {
         done = to;
     }
     gap.or(plain_gap(source + done, &mut out[done..]).map(|at| done + at))
+}
+
+/// The bytes of a pool page that a page mapping shows whole.
+const POOL_PAGE: usize = 1 << 16;
+
+/// The pool memory `at` will show once the page mapping not made yet over
+/// it is made, and the bytes from `at` to the end of its 64 KiB page:
+/// none when none waits, or the pool memory is not there either.
+fn ahead_of(at: usize) -> Option<(usize, usize)> {
+    let pool = crate::queue::pages::pending_source(at as u64)?;
+    let pool = usize::try_from(pool).ok()?;
+    let left = POOL_PAGE - at % POOL_PAGE;
+    whole_there(pool, left).then_some((pool, left))
+}
+
+/// Whether every byte of title memory `[source, source + length)` is there,
+/// as [`whole_there`] says, or for the 64 KiB pages with no view at their
+/// address yet, will be shown from pool memory that is there by a page
+/// mapping not made yet: the pages the game's streaming wrote by number,
+/// whose mapping waits behind its queue's place.
+pub fn whole_there_ahead(source: usize, length: usize) -> bool {
+    let end = source.saturating_add(length);
+    let mut at = source;
+    while at < end {
+        let left = (POOL_PAGE - at % POOL_PAGE).min(end - at);
+        if !whole_there(at, left) && ahead_of(at).is_none() {
+            return false;
+        }
+        at += left;
+    }
+    true
+}
+
+/// Reads title memory at `source` into `out` as [`read_gap`] does, a 64 KiB
+/// page with no view at its address yet read from the pool memory a page
+/// mapping not made yet will show there; the offset in `out` of the first
+/// byte it could read neither way, none when it read every one.
+pub fn read_gap_ahead(source: usize, out: &mut [u8]) -> Option<usize> {
+    let gap = read_gap(source, out)?;
+    let first = source + gap;
+    let mut done = (first - first % POOL_PAGE).saturating_sub(source);
+    while done < out.len() {
+        let at = source + done;
+        let left = (POOL_PAGE - at % POOL_PAGE).min(out.len() - done);
+        let part = &mut out[done..done + left];
+        if let Some(missing) = read_gap(at, part) {
+            let Some((pool, _)) = ahead_of(at) else {
+                return Some(done + missing);
+            };
+            if let Some(short) = read_gap(pool, part) {
+                return Some(done + short);
+            }
+        }
+        done += left;
+    }
+    None
 }
 
 /// Whether the game has mapped every byte of title memory `[source,
@@ -819,6 +995,7 @@ impl Copy {
         let pages = (start + length.max(1) - 1) / PAGE - start / PAGE + 1;
         let notes = Notes {
             taken: vec![0; usize::try_from(pages).unwrap_or(0)],
+            note_parts: note_parts(),
             ..Notes::default()
         };
         Self {
@@ -1428,7 +1605,9 @@ impl Copy {
     /// with the rest of `landings` once the job is done; else at the
     /// game's address, its guards opened first and the write noted while a
     /// submission query stands. The pages put in are noted landed for the
-    /// echo take.
+    /// echo take. With `RAVANA_LAND_LATE=1` it is held back to the game's
+    /// first touch instead where [`super::late::defer`] takes it, `held`
+    /// taking the card's bytes now.
     fn land(
         &self,
         from: u64,
@@ -1441,6 +1620,9 @@ impl Copy {
             return;
         };
         let title = usize::try_from(self.start + from).unwrap_or(0);
+        if super::late::defer(self, title, fetched, held, parts) {
+            return;
+        }
         let frame = crate::queue::presents();
         let landed = ravana_watch::merge::land(
             title,
@@ -1805,8 +1987,11 @@ impl Copy {
     /// title memory, spec 01 3.9: the bytes taken. Ranges shaders of
     /// submissions not done yet may be writing are left alone, and only the
     /// gaps between them brought up; a submission declares its own after its
-    /// refreshes, so these are the flights' alone. Nothing for the fed
-    /// heap, which the title's statements feed.
+    /// refreshes, so these are the flights' alone. Ranges a buffer taken as
+    /// the card's holds, its copy made, are left alone too, as their title
+    /// memory has none of the card's writes and the submission copies them
+    /// in from the take's copy. Nothing for the fed heap, which the title's
+    /// statements feed.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
         self.refresh_with(address, length, false)
     }
@@ -1836,7 +2021,8 @@ impl Copy {
     }
 
     /// [`Copy::refresh_with`] over `[from, to)`, a range of the copy: the
-    /// gaps between the ranges flights may be writing brought up.
+    /// gaps between the ranges flights may be writing and those takes
+    /// hold brought up.
     fn refresh_between(&self, from: u64, to: u64, checked: bool) -> u64 {
         let mut busy: Vec<(u64, u64)> = self
             .pending
@@ -1846,6 +2032,12 @@ impl Copy {
             .map(|writes| (self.start + writes.range.0, self.start + writes.range.1))
             .filter(|&(low, high)| low < to && from < high)
             .collect();
+        busy.extend(
+            super::taken::copies_meeting(from, to - from)
+                .into_iter()
+                .map(|(start, length, _)| (start, start + length))
+                .filter(|&(low, high)| low < to && from < high),
+        );
         if busy.is_empty() {
             return self.refresh_free(from, to, checked);
         }
@@ -1925,6 +2117,10 @@ impl Copy {
                     let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
                     let bounds = (self.start, self.start + self.length);
                     let runs = notes.stale(bounds, (from, to), &written, now, LIGHT_REFRESH.on());
+                    TAKEN[4].fetch_add(
+                        fresh_on_partial_pages(&runs, bounds, (from, to)),
+                        Ordering::Relaxed,
+                    );
                     (runs, std::mem::take(&mut notes.again))
                 };
                 let runs = if again.is_empty() {
@@ -2061,8 +2257,9 @@ impl Copy {
     /// The write log's answer, held by `reading`, whether nothing was
     /// written in title memory `[from, to)` of the copy since it took those
     /// pages: the range quiet or inside a standing query's coverage, every
-    /// page taken, and none found written after its taking or after a
-    /// whole-range note holding the range.
+    /// page taken, or of a page taken only in part every part the range
+    /// reaches, and none found written after its taking, the oldest of
+    /// those parts', or after a whole-range note holding the range.
     fn log_knows_nothing_new(&self, reading: &ravana_watch::Reading, from: u64, to: u64) -> bool {
         let first = from / PAGE;
         let last = to.div_ceil(PAGE);
@@ -2082,6 +2279,20 @@ impl Copy {
             .map(|note| note.stamp)
             .max()
             .unwrap_or(0);
-        reading.nothing_new(first, last, pages, whole)
+        if notes.parts.is_empty() {
+            return reading.nothing_new(first, last, pages, whole);
+        }
+        let by_parts: Vec<u64> = (first..last)
+            .zip(pages)
+            .enumerate()
+            .map(|(at, (page, &taken))| {
+                if taken == 0 {
+                    notes.part_stamp(offset + at, page, (from, to))
+                } else {
+                    taken
+                }
+            })
+            .collect();
+        reading.nothing_new(first, last, &by_parts, whole)
     }
 }

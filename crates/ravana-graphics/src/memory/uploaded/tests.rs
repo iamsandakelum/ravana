@@ -1,14 +1,16 @@
 //! Buffer objects with reservations and memory of the tests' own, far from
 //! any other test's: the class decided as a buffer is made, its leaving,
-//! and its copy sent up whole at first use and at a close.
+//! and its copy sent up whole at first use and at a close, or with the
+//! parts write locks reached alone.
 
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
 use super::{
-    CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, TESTED, buffer_released, copy_for,
-    create_ended, created, creating, decide, destination, hear_borrowed_releases, holding, locked,
-    opened, our_write, registering, released, send, sweep_from, take_left, unlocking,
+    CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, PARTS_TESTED, TESTED,
+    WRITTEN_TESTED, buffer_released, copy_for, create_ended, created, creating, decide,
+    destination, hear_borrowed_releases, holding, locked, opened, our_write, registering, released,
+    send, submitting, sweep_from, take_left, unlocking,
 };
 use crate::memory::finals::{Buffer, Lock};
 
@@ -98,7 +100,8 @@ fn the_class_is_decided_as_buffers_are_made() {
     assert!(locked(&lock(first, 1)) && !object.in_class());
     assert!(!locked(&lock(first, 2)) && holding(base, 16).is_none());
     let ring = buffer(base + 0x1000, 0x1000);
-    assert!(!make(asked(0x108, false, false), ring, true));
+    let _ = make(asked(0x108, false, false), ring, true);
+    assert!(holding(ring.memory, 16).is_none());
     assert!(make(asked(0x108, false, true), ring, true));
     destination(u64::try_from(ring.memory).unwrap() + 8, 8);
     assert!(holding(ring.memory, 16).is_none());
@@ -108,7 +111,7 @@ fn the_class_is_decided_as_buffers_are_made() {
     assert!(holding(unregistered.memory, 16).is_none());
     let over = buffer(base + 0x3000, 0x1000);
     assert!(make(asked(8, false, false), over, true));
-    assert!(!make(asked(0x80, false, false), over, true));
+    let _ = make(asked(0x80, false, false), over, true);
     assert!(holding(over.memory, 16).is_none());
     let handed = Buffer {
         flags: 0,
@@ -138,6 +141,30 @@ fn the_class_is_decided_as_buffers_are_made() {
     assert!(make(asked(8, false, false), gone, false));
     released(gone.memory);
     assert!(holding(gone.memory, 16).is_none());
+}
+
+/// A making of one class over another's buffer lets that one go: a take
+/// over an object leaves only the take, and an object made again over the
+/// take leaves only the object, so no stale copy of either stands in front
+/// of the other's.
+#[test]
+fn makings_over_another_class_let_it_go() {
+    TESTED.store(true, Ordering::Relaxed);
+    crate::memory::taken::TESTED.set(true);
+    let base = 0x7D_4000_0000_usize;
+    ravana_watch::notices::reserved(base, 1 << 20, COMBINED);
+    let at = u64::try_from(base).unwrap();
+    let first = buffer(base, 0x1000);
+    assert!(make(asked(8, false, false), first, true));
+    assert!(holding(base, 16).is_some());
+    assert!(make(asked(0x80, false, false), first, true));
+    assert!(holding(base, 16).is_none());
+    assert!(crate::memory::taken::meets(at, 16));
+    assert!(make(asked(8, false, false), first, true));
+    assert!(holding(base, 16).is_some());
+    assert!(!crate::memory::taken::meets(at, 16));
+    released(base);
+    crate::memory::taken::TESTED.set(false);
 }
 
 /// On the card: an object's copy is made at its first use, the whole
@@ -231,9 +258,14 @@ fn read_back(
 /// swept again; unchanged they count nothing, changed with no lock or
 /// upload between they count once as a write outside the locks and are
 /// known from then on, and a write under an open lock is not judged, its
-/// close before the first use digesting the bytes again.
+/// close before the first use digesting the bytes again. It takes the
+/// card's turn: a sweep digests every object of the class, and the card
+/// tests' objects in mapped memory must not be swept under its count.
 #[test]
 fn the_sweep_finds_writes_with_no_event() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     TESTED.store(true, Ordering::Relaxed);
     CHECK_TESTED.store(true, Ordering::Relaxed);
     let size = 64 << 10;
@@ -266,6 +298,150 @@ fn the_sweep_finds_writes_with_no_event() {
     assert!(unlocking(&lock(made, 2)));
     let _ = sweep_from(memory);
     assert_eq!(unseen(), found);
+    released(memory);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, with uploads of the parts write locks reached: an object
+/// goes up whole at its first use; then a write lock over a part of it,
+/// closed, sends that part alone, so bytes changed outside it with no lock
+/// stay on the card as they were; a list using it under a lock still open
+/// over another part sends that part as it stands, and the lock's close
+/// sends it again with what was written since.
+#[test]
+fn objects_send_up_only_the_parts_their_locks_reach() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    TESTED.store(true, Ordering::Relaxed);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_A000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    ravana_watch::notices::reserved(memory, size, COMBINED);
+    assert!(ravana_sys::safe::write(memory, &vec![0x31; size]));
+    let made = buffer(memory, 0x2000);
+    assert!(make(asked(8, false, false), made, true));
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at + 16, 64).unwrap();
+    send(host);
+    PARTS_TESTED.store(true, Ordering::Relaxed);
+    let part = Lock {
+        pointer: memory + 0x400,
+        size: 0x200,
+        mode: 2,
+        buffer: Some(made),
+    };
+    assert!(locked(&part));
+    assert!(ravana_sys::safe::write(memory + 0x400, &[0x55; 0x200]));
+    assert!(ravana_sys::safe::write(memory + 0x1000, &[0x66; 0x100]));
+    assert!(unlocking(&part));
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    assert!(read[..0x400].iter().all(|&byte| byte == 0x31));
+    assert!(read[0x400..0x600].iter().all(|&byte| byte == 0x55));
+    assert!(read[0x1000..0x1100].iter().all(|&byte| byte == 0x31));
+    let open = Lock {
+        pointer: memory + 0x800,
+        size: 0x100,
+        mode: 5,
+        buffer: Some(made),
+    };
+    assert!(locked(&open));
+    assert!(ravana_sys::safe::write(memory + 0x800, &[0x77; 0x80]));
+    submitting(&[copy.object().unwrap()]);
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    assert!(read[0x800..0x880].iter().all(|&byte| byte == 0x77));
+    assert!(read[0x880..0x900].iter().all(|&byte| byte == 0x31));
+    assert!(read[0x1000..0x1100].iter().all(|&byte| byte == 0x31));
+    assert!(ravana_sys::safe::write(memory + 0x880, &[0x78; 0x80]));
+    assert!(unlocking(&open));
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    assert!(read[0x880..0x900].iter().all(|&byte| byte == 0x78));
+    PARTS_TESTED.store(false, Ordering::Relaxed);
+    released(memory);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, with uploads of the parts the write log found written: an
+/// object in write-watched memory goes up whole at its first use; then a
+/// write lock over all of it, closed after a write into one 4 KiB part,
+/// sends that part alone, so bytes its copy holds elsewhere that title
+/// memory never had stay as they were; a close after writing nothing sends
+/// nothing.
+#[test]
+fn objects_send_up_only_the_parts_the_log_found_written() {
+    use crate::memory::factory::{Kind, make as make_buffer};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    TESTED.store(true, Ordering::Relaxed);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_9000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    ravana_watch::notices::reserved(memory, size, COMBINED);
+    assert!(ravana_sys::safe::write(memory, &vec![0x31; size]));
+    let made = buffer(memory, 0x8000);
+    assert!(make(asked(8, false, false), made, true));
+    WRITTEN_TESTED.store(true, Ordering::Relaxed);
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at + 16, 64).unwrap();
+    send(host);
+    let marker = make_buffer(host, Kind::Upload, 16).unwrap();
+    unsafe { std::ptr::with_exposed_provenance_mut::<u8>(marker.cpu).write_bytes(0x7E, 16) };
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list().CopyBufferRegion(
+            &copy.shader_buffer().resource,
+            0x5000,
+            &marker.resource,
+            0,
+            16,
+        );
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+    let whole = lock(made, 2);
+    let uploaded = || COUNTS[Counted::UploadBytes as usize].load(Ordering::Relaxed);
+    let before = uploaded();
+    assert!(locked(&whole));
+    assert!(ravana_sys::safe::write(memory + 0x2100, &[0x55; 0x80]));
+    assert!(unlocking(&whole));
+    assert_eq!(uploaded() - before, 0x1000);
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x8000);
+    assert!(read[..0x2100].iter().all(|&byte| byte == 0x31));
+    assert!(read[0x2100..0x2180].iter().all(|&byte| byte == 0x55));
+    assert!(read[0x5000..0x5010].iter().all(|&byte| byte == 0x7E));
+    let before = uploaded();
+    assert!(locked(&whole));
+    assert!(unlocking(&whole));
+    assert_eq!(uploaded(), before);
+    WRITTEN_TESTED.store(false, Ordering::Relaxed);
     released(memory);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }

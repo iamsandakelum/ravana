@@ -34,6 +34,44 @@ use crate::resource::copies::transition;
 /// the lists: `RAVANA_COPIES_IN_PLACE`, on unless 0.
 static IN_PLACE: Flag = Flag::new("RAVANA_COPIES_IN_PLACE", Rule::OnUnlessZero);
 
+/// Whether the processor's part of a copy at its place whose source or
+/// destination a flight may write leaves title memory to the landing of the
+/// copy the card makes, rather than waiting for the flights:
+/// `RAVANA_PLACED_NO_WAIT`, on unless 0.
+static NO_WAIT: Flag = Flag::new("RAVANA_PLACED_NO_WAIT", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word, for its own thread alone, on leaving title memory to
+    /// the landing: none as `RAVANA_PLACED_NO_WAIT` says.
+    static NO_WAIT_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the processor's part of a copy at its place whose source or
+/// destination a flight may write leaves title memory to the landing,
+/// `RAVANA_PLACED_NO_WAIT=1`.
+pub fn no_wait() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = NO_WAIT_FORCED.get() {
+        return forced;
+    }
+    NO_WAIT.on()
+}
+
+/// Has the calling test's copies at their place leave title memory to the
+/// landing or not, whatever `RAVANA_PLACED_NO_WAIT` says; none goes back to
+/// it.
+#[cfg(test)]
+pub fn force_no_wait(forced: Option<bool>) {
+    NO_WAIT_FORCED.set(forced);
+}
+
+/// Counts a copy at its place whose processor's part left title memory to
+/// the landing of the copy the card makes.
+pub fn left_to_landing() {
+    count(Count::LeftToLanding, 1);
+}
+
 /// The most bytes copied on the card out of memory shaders never wrote.
 const MOST_UNWRITTEN: u64 = 8 << 20;
 
@@ -64,10 +102,13 @@ enum Count {
     Uncopied,
     /// Of those, the ones out of memory shaders write.
     UncopiedWritten,
+    /// Done on the card whose processor's part left title memory to their
+    /// landing, as flights may write their source or destination.
+    LeftToLanding,
 }
 
 /// The counts of [`Count`], since the last line.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Whether the line is said each meter second.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -82,16 +123,24 @@ fn count(count: Count, value: u64) {
 
 /// Tells, a frame over the second's `frames`, the title's buffer copies:
 /// those done on the card at their place in the lists, their kilobytes,
-/// those out of a copy shaders write, and those left to the processor at
-/// submission, with those of them into memory no copy holds yet and, of
-/// these, the ones out of memory shaders write; nothing in a second
-/// without any.
+/// those out of a copy shaders write, those whose title memory was left
+/// to their landing, and those left to the processor at submission, with
+/// those of them into memory no copy holds yet and, of these, the ones out
+/// of memory shaders write; nothing in a second without any.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's copies and bytes are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
-    let [placed, bytes, written, left, uncopied, uncopied_written] = COUNTS
+    let [
+        placed,
+        bytes,
+        written,
+        left,
+        uncopied,
+        uncopied_written,
+        landing,
+    ] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     if placed + left == 0 {
@@ -104,6 +153,7 @@ fn speak(frames: u64, _long: bool) {
         on_the_card = format_args!("{:.1}", per(placed)),
         kib = format_args!("{:.1}", per(bytes) / 1_024.0),
         out_of_shader_writes = format_args!("{:.1}", per(written)),
+        left_to_landing = format_args!("{:.1}", per(landing)),
         on_the_processor = format_args!("{:.1}", per(left)),
         into_uncopied = format_args!("{:.1}", per(uncopied)),
         uncopied_out_of_shader_writes = format_args!("{:.1}", per(uncopied_written)),

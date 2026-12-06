@@ -551,9 +551,10 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
 
 /// The run on the panel: prepares the game, builds the pipelines not yet
 /// built when `warm`, its stages shown in the panel through a watch the
-/// painter reads, starts the game with its log at `log`, waits for it, puts
-/// the Sticky Keys shortcut back and tells the model how it ended; the exit
-/// code its end gives.
+/// painter reads, starts the game with its log at `log`, has the warm go on
+/// quietly while the game plays when `warm`, pausing while its frames fall
+/// behind, waits for it, ends that warm, puts the Sticky Keys shortcut back
+/// and tells the model how it ended; the exit code its end gives.
 ///
 /// # Errors
 ///
@@ -584,6 +585,9 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
     let now = shared.now();
     shared.model().happened(step, now);
     shared.wake();
+    let during = warm
+        .then(|| crate::warm::during::prepare(config, &game))
+        .flatten();
     let sound = match ravana_sys::audio::default_playback() {
         Ok(device) => {
             let now = shared.now();
@@ -599,6 +603,13 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
         child.as_handle().try_clone_to_owned().ok();
     let now = shared.now();
     shared.model().happened(Step::Started, now);
+    let during = during.and_then(|ready| {
+        let shared = Arc::clone(shared);
+        ready.start(move || {
+            let model = shared.model();
+            model.frames.rate().is_some() && !model.frames.on_time()
+        })
+    });
     let (done, finished) = std::sync::mpsc::channel();
     {
         let shared = Arc::clone(shared);
@@ -609,6 +620,9 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
     let status = child
         .wait()
         .with_context(|| format!("waiting for {}", game.image.display()));
+    if let Some(during) = during {
+        during.stop();
+    }
     ravana_sys::accessibility::restore(&ravana_input::accessibility_record(&config.home));
     let code = status?.code().unwrap_or(-1);
     close(shared, &finished, log, code);

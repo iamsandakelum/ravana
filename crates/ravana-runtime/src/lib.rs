@@ -13,11 +13,14 @@
 //! the book `ravana warm` asks for and ends, spec 09 3.17.
 
 mod allocator;
+mod allotted;
 mod bind;
 mod book;
+mod camera;
 mod changes;
 mod combined;
 mod constants;
+mod copy_back;
 mod cpu;
 mod crash;
 mod exit;
@@ -31,14 +34,20 @@ mod output;
 mod pager;
 mod phases;
 mod rays;
+mod records;
 mod releases;
 mod settings;
+mod slots;
 mod stacks;
 mod streamed;
 mod structures;
 mod stubs;
 mod tables;
+mod title_pace;
+mod unbuilt;
 mod upscaler;
+mod video;
+mod waits;
 mod watchdog;
 
 #[cfg(test)]
@@ -315,6 +324,7 @@ fn menu_press(press: ravana_input::menu::Press, by_pad: bool) {
         Input::NextPage => Menu::NextPage,
         Input::PreviousPage => Menu::PreviousPage,
         Input::Erase => Menu::Erase,
+        Input::Search => Menu::Search,
         Input::Letter(letter) => Menu::Letter(letter),
         Input::Point(x, y) => Menu::Point(x, y),
         Input::Click(x, y) => Menu::Click(x, y),
@@ -356,8 +366,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 
 /// Puts Ravana's hooks into the title's executable mapped at `base`, for
 /// the build it is: input, prompts, the pager, streamed levels, heaps,
-/// combined passes, rays, settings, render phases, structures and the
-/// pager's releases.
+/// combined passes, rays, settings, render phases, structures, the
+/// pager's releases and the mouse's camera.
 ///
 /// # Errors
 ///
@@ -376,7 +386,16 @@ fn install_hooks(base: usize) -> Result<(), String> {
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
     streamed::install(base, BUILD.get());
+    allotted::install(base, BUILD.get());
     tables::install(base, BUILD.get());
+    waits::install(base, BUILD.get());
+    unbuilt::install(base, BUILD.get());
+    slots::install(base, BUILD.get());
+    video::install(base, BUILD.get());
+    records::install(base, BUILD.get());
+    title_pace::install(base, BUILD.get());
+    copy_back::install(base, BUILD.get());
+    camera::install(base, BUILD.get());
     Ok(())
 }
 

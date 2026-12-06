@@ -9,12 +9,14 @@
 
 pub mod action;
 pub mod bindings;
+pub mod camera;
 pub mod capture;
 pub mod context;
 pub mod defaults;
 pub mod device;
 pub mod game;
 mod gameinput;
+pub mod hint;
 #[cfg(not(test))]
 mod host;
 pub mod icon;

@@ -288,8 +288,9 @@ impl Attempt<'_> {
 
     /// The `count` dwords from `byte` on of the constant buffer `handle`:
     /// at a constant byte each row read once for the dwords in it; at a
-    /// computed byte each dword its row, its place in it picked.
-    fn constant_dwords(
+    /// computed byte each dword its row, its place in it picked, or with
+    /// constant rows each row the dwords lie in read once.
+    pub(super) fn constant_dwords(
         &mut self,
         handle: dxil::Value,
         byte: dxil::Value,
@@ -300,6 +301,9 @@ impl Attempt<'_> {
             .module
             .int_value(byte)
             .map(|value| u32::try_from(value & 0xFFFF_FFFF).unwrap_or(0));
+        if known.is_none() && self.switches.optimisation.constant_rows() {
+            return self.constant_rows(handle, byte, count);
+        }
         let mut rows = BTreeMap::new();
         (0..u32::from(count))
             .map(|dword| {
@@ -313,6 +317,62 @@ impl Attempt<'_> {
                 let skip = self.int(4 * dword);
                 let at = self.binary(Binary::Add, byte, skip);
                 self.constant_dword(handle, at)
+            })
+            .collect()
+    }
+
+    /// The `count` dwords from the computed byte `byte` on of the constant
+    /// buffer `handle`, each row they lie in read once: the first dword's
+    /// place in its row found once, and each dword picked from the four it
+    /// can be by three selects on that place. A row past the last one a
+    /// dword lies in is read as that last row again, so no row is read
+    /// that the dwords do not lie in, as a row a dword reads them.
+    fn constant_rows(
+        &mut self,
+        handle: dxil::Value,
+        byte: dxil::Value,
+        count: u8,
+    ) -> Vec<dxil::Value> {
+        let shift = self.int(ROW_SHIFT);
+        let first = self.binary(Binary::LShr, byte, shift);
+        let two = self.int(2);
+        let dwords = self.binary(Binary::LShr, byte, two);
+        let place = self.masked(dwords, 3);
+        let past = self.int(u32::from(count).saturating_sub(1));
+        let reached = self.binary(Binary::Add, place, past);
+        let last = self.binary(Binary::LShr, reached, two);
+        let most = (u32::from(count) + 2) >> 2;
+        let rows: Vec<dxil::Value> = (0..=most)
+            .map(|row| {
+                if row == 0 {
+                    return self.constant_row(handle, first);
+                }
+                let wanted = self.int(row);
+                let inside = self.compare(Predicate::ULt, wanted, last);
+                let step = self.select(inside, wanted, last);
+                let index = self.binary(Binary::Add, first, step);
+                self.constant_row(handle, index)
+            })
+            .collect();
+        let words: Vec<dxil::Value> = rows
+            .iter()
+            .flat_map(|&row| (0..4).map(move |field| (row, field)))
+            .take(usize::from(count) + 3)
+            .map(|(row, field)| self.out.module.extract(self.current, row, field))
+            .collect();
+        let here: Vec<dxil::Value> = (1..4)
+            .map(|wanted| {
+                let wanted = self.int(wanted);
+                self.compare(Predicate::Eq, place, wanted)
+            })
+            .collect();
+        (0..usize::from(count))
+            .map(|dword| {
+                let mut picked = words[dword];
+                for (ahead, &at) in (1..).zip(&here) {
+                    picked = self.select(at, words[dword + ahead], picked);
+                }
+                picked
             })
             .collect()
     }

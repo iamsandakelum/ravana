@@ -27,17 +27,18 @@ use std::time::{Duration, Instant};
 
 use ravana_formats::{Error as LayoutError, Texture};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CLEAR_VALUE, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_DEPTH_STENCIL_VALUE,
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_BARRIER_LAYOUT, D3D12_CLEAR_VALUE, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+    D3D12_DEPTH_STENCIL_VALUE, D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
     D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_MEMORY_POOL_L0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
+    D3D12_MEMORY_POOL_L0, D3D12_MIP_REGION, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device,
+    ID3D12Device10, ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -46,6 +47,8 @@ use super::formats::{ResourceDescription, family, layout, pc_format};
 use super::objects::{Resource, description_at, is_resource};
 use super::unread::Why;
 use crate::host::Host;
+use crate::list::barrier::laid::{self, ACCESS_COPY_DEST, bracket};
+use crate::list::barrier::layouts::{self, Kept};
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer};
 use crate::object::Object;
@@ -165,6 +168,31 @@ pub struct PcTexture {
     /// Whether it holds a token's levels, which no title memory stands
     /// behind: never asked, digested, uploaded from title memory or swept.
     card_held: bool,
+    /// How its state or layout is kept as lists use it.
+    moves: Moves,
+    /// Whether it was taken out of its texture's slot: a copy made in its
+    /// place for other levels, taken out unfilled for coarser levels, or
+    /// let go; a view kept of it stands no longer.
+    taken_out: AtomicBool,
+}
+
+/// How a copy's state or layout is kept as lists use it.
+#[derive(Debug)]
+pub enum Moves {
+    /// By Ravana's uses, each list moving it to the state a use asks from
+    /// the one the lists before it left it in: every copy unless the
+    /// title's barriers are passed with their layouts, and Ravana's own
+    /// textures then.
+    ByUses,
+    /// By the title's barriers, in the layouts they state, with
+    /// `RAVANA_TITLE_BARRIERS=2`: a copy of a texture the title writes, as
+    /// a target, a depth target or through unordered views, each
+    /// subresource in the layout the lists submitted so far leave it in.
+    ByTitle(Mutex<Kept>),
+    /// Never, with `RAVANA_TITLE_BARRIERS=2`: a copy of a texture the
+    /// title fills, made in the common layout, which holds every use it
+    /// has, shaders' reads, copies from it and copies into it.
+    Never,
 }
 
 /// How long a copy counts as made a moment ago, for the stand-ins of the
@@ -201,6 +229,36 @@ impl PcTexture {
     /// Puts `state` in as its state, giving the one before.
     pub fn swap_state(&self, state: u32) -> u32 {
         self.state.swap(state, Ordering::AcqRel)
+    }
+
+    /// The layouts of its subresources after the lists submitted so far,
+    /// for a copy the title's barriers move; none for any other.
+    pub fn laid(&self) -> Option<&Mutex<Kept>> {
+        match &self.moves {
+            Moves::ByTitle(kept) => Some(kept),
+            Moves::ByUses | Moves::Never => None,
+        }
+    }
+
+    /// Whether the title's barriers keep it, laid out by them or common
+    /// throughout, so no use of Ravana's moves it.
+    pub fn by_title(&self) -> bool {
+        !matches!(self.moves, Moves::ByUses)
+    }
+
+    /// Its state after the lists submitted so far as legacy barriers know
+    /// it: a laid copy's whole layout as the state that stands for it, the
+    /// common state where its subresources differ.
+    pub fn state_now(&self) -> u32 {
+        self.laid().map_or_else(
+            || self.state(),
+            |kept| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .layout_of(layouts::WHOLE)
+                    .map_or(COMMON, layouts::state_of)
+            },
+        )
     }
 
     /// The title level that is the copy's level 0.
@@ -339,6 +397,18 @@ impl PcTexture {
         self.made.elapsed() < FRESH
     }
 
+    /// Whether it was taken out of its texture's slot, as
+    /// `PcTexture::take_out` notes.
+    pub fn is_taken_out(&self) -> bool {
+        self.taken_out.load(Ordering::Acquire)
+    }
+
+    /// Notes it taken out of its texture's slot: a copy made in its place
+    /// for other levels, taken out unfilled for coarser levels, or let go.
+    pub(crate) fn take_out(&self) {
+        self.taken_out.store(true, Ordering::Release);
+    }
+
     /// The level the next copy of its texture starts at, a read having
     /// found the memory of only the levels from there on all there before
     /// any upload filled it.
@@ -375,6 +445,18 @@ thread_local! {
     /// Whether copies this thread makes and asks hold exactly the levels
     /// their views ask, for a bake.
     static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether a copy this thread makes that the pool's blocks could take
+    /// is made only there, none apart when they do not.
+    static POOL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the copy this thread makes now is made only in the pool's free
+/// space or a block under the card's line, to be made small instead where
+/// neither takes it; else a texture the pool cannot place in free space has
+/// a block made for it all the same, as a texture the title shows.
+pub fn pool_only() -> bool {
+    POOL_ONLY.with(std::cell::Cell::get)
 }
 
 /// Runs `work` with the copies this thread makes and asks holding exactly
@@ -423,24 +505,26 @@ pub fn pc_fit(description: &ResourceDescription, clear: [u32; 5]) -> bool {
     host_flags(description.flags) == 0 && clear[0] == 0
 }
 
-/// Where a new copy of `bytes` of a texture of `description` with clear
-/// value `clear` goes, whether to the PC's memory, as the reference's
-/// copies go whatever the room: a game-filled one, with textures in the
-/// PC's memory allowed, there while this thread asks for that, which only
-/// the texture pass does once the card has no room and the PC has; any
-/// other to the card, counted there, the card's line passed when it has
-/// no room, so a draw never waits for its textures.
-fn place(description: &ResourceDescription, clear: [u32; 5], bytes: u64) -> bool {
+/// Where a new copy of a texture of `description` with clear value
+/// `clear` goes, whether to the PC's memory, as the reference's copies go
+/// whatever the room: a game-filled one, with textures in the PC's memory
+/// allowed, there while this thread asks for that, which only the texture
+/// pass does once the card has no room and the PC has; any other to the
+/// card, counted as made past the card's line when it has no room, so a
+/// draw never waits for its textures.
+fn place(description: &ResourceDescription, clear: [u32; 5]) -> bool {
     if pc_fit(description, clear) && TEXTURES_IN_PC.on() && PC_MODE.with(std::cell::Cell::get) {
-        super::room::count_pc(bytes);
         return true;
     }
     if !super::room::has_room() {
         OVER_LINE.fetch_add(1, Ordering::Relaxed);
     }
-    super::room::count_card(bytes);
     false
 }
+
+/// The card-level textures made for tokens, cut from the pool's blocks or
+/// made apart, for the totals.
+static CARD_LEVELS: Mutex<Vec<Weak<PcTexture>>> = Mutex::new(Vec::new());
 
 /// Notes `copy` of the title texture at `resource` as made in the PC's
 /// memory, for the way back to the card; told at the first and every
@@ -607,6 +691,15 @@ pub struct Totals {
     /// The bytes on the card of copies the card writes, render targets,
     /// depth and unordered textures, with their colour twins.
     pub written: u64,
+    /// Copies on the card made apart from the pool's blocks, and their
+    /// bytes.
+    pub apart: (u64, u64),
+    /// The card-level textures made for tokens on the card, and their
+    /// bytes.
+    pub card_levels: (u64, u64),
+    /// Of those, the ones made apart from the pool's blocks, and their
+    /// bytes.
+    pub card_levels_apart: (u64, u64),
 }
 
 /// The live copies' totals, the copies that went forgotten on the way.
@@ -628,6 +721,10 @@ pub fn totals() -> Totals {
         if copy.in_pc {
             continue;
         }
+        if !super::pool::pooled(&copy.texture) {
+            totals.apart.0 += 1;
+            totals.apart.1 += copy.bytes;
+        }
         if copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) == 0 {
             totals.filled += copy.bytes;
         } else {
@@ -639,6 +736,21 @@ pub fn totals() -> Totals {
             .chain(&copy.plane)
             .map(|twin| twin.bytes)
             .sum::<u64>();
+    }
+    drop(live);
+    let mut levels = CARD_LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
+    levels.retain(|copy| copy.strong_count() > 0);
+    for copy in levels
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|copy| !copy.in_pc)
+    {
+        totals.card_levels.0 += 1;
+        totals.card_levels.1 += copy.bytes;
+        if !super::pool::pooled(&copy.texture) {
+            totals.card_levels_apart.0 += 1;
+            totals.card_levels_apart.1 += copy.bytes;
+        }
     }
     totals
 }
@@ -692,6 +804,7 @@ pub unsafe fn let_go(resource: usize, copy: Arc<PcTexture>) -> bool {
     let taken = slot.take();
     side.wanted.store(u32::MAX, Ordering::Release);
     drop(slot);
+    copy.take_out();
     super::release::elsewhere((taken, copy));
     true
 }
@@ -724,22 +837,22 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         }
         let host = crate::host::host()?;
         let (base, coarse, floored) = held_base(state, side);
-        let Some(Made {
-            texture,
-            format,
-            initial,
-            bytes,
-            in_pc,
-        }) = make_texture(
-            host,
-            &super::levels::cut(state.description(), base),
-            state.creation_state(),
-            state.clear_value(),
-        )
+        let Some((
+            Made {
+                texture,
+                format,
+                initial,
+                bytes,
+                in_pc,
+            },
+            base,
+            coarse,
+        )) = make_copy(host, state, (base, coarse))
         else {
             side.refused.store(true, Ordering::Release);
             return None;
         };
+        let start = start_of(state, base);
         crate::removal::name(&texture, || {
             let shape = state.description();
             let memory = if in_pc { "the PC's" } else { "the card's" };
@@ -786,6 +899,8 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             coarse_for_room: coarse,
             made: Instant::now(),
             card_held: false,
+            moves: moves_of(start, state.description(), format),
+            taken_out: AtomicBool::new(false),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -804,6 +919,43 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         copy.touch(super::room::now_ms(), crate::queue::presents());
     }
     slot.clone()
+}
+
+/// The host texture of a copy of the texture `state` from level `base`,
+/// made coarse for room when `coarse`, as [`make_texture`] makes it, with
+/// the level it starts at and whether it starts coarse for room. With
+/// `RAVANA_POOL_BUDGET=1` a copy for the card's memory that the pool's
+/// blocks cannot take, none having a free piece for it and no other block
+/// fitting under the card's line, is made from the levels that fit 256 KiB
+/// instead, as [`super::levels::small_base`] says, in the blocks' free space
+/// if any or else in a block made for it all the same, counted, and noted
+/// coarse for room, so it grows once the card has room for another block.
+fn make_copy(
+    host: &Host,
+    state: &Resource,
+    (base, coarse): (u32, bool),
+) -> Option<(Made, u32, bool)> {
+    let description = state.description();
+    let make = |base: u32| {
+        make_texture(
+            host,
+            &super::levels::cut(description, base),
+            start_of(state, base),
+            state.clear_value(),
+        )
+    };
+    if !super::pool::budget() || PC_MODE.with(std::cell::Cell::get) {
+        return make(base).map(|made| (made, base, coarse));
+    }
+    let before = POOL_ONLY.replace(true);
+    let pooled = make(base);
+    POOL_ONLY.set(before);
+    if let Some(made) = pooled {
+        return Some((made, base, coarse));
+    }
+    let small = super::levels::small_base(description, base);
+    super::pool::note_made_small();
+    make(small).map(|made| (made, small, coarse || small > base))
 }
 
 /// Takes out of `slot` a copy no upload filled whose read found the memory
@@ -825,7 +977,11 @@ fn coarsened(slot: &mut Option<Copies>, side: &PcSide) -> Option<Copies> {
         side.grown.store(true, Ordering::Release);
     }
     COARSENED.fetch_add(1, Ordering::Relaxed);
-    slot.take()
+    let taken = slot.take();
+    if let Some((copy, _)) = taken.as_ref() {
+        copy.take_out();
+    }
+    taken
 }
 
 /// Copies taken out unfilled for coarser ones since the start.
@@ -873,7 +1029,10 @@ fn note_made(resource: usize, copy: &Arc<PcTexture>, (coarse, floored): (bool, b
 /// copy this thread does not make for the PC's memory starts coarser
 /// still, at the first level of 1024 texels a side or fewer, blurred until
 /// it grows once the card has room, rather than taking room the card lacks
-/// or memory the PC lacks. A copy made for a bake starts at the views'
+/// or memory the PC lacks; with `RAVANA_SHOWN_ALWAYS=1` at the first level
+/// whose levels fit 256 KiB of the console's layout, as
+/// [`super::levels::small_base`] says, as such a copy is made for every
+/// texture shown then. A copy made for a bake starts at the views'
 /// base whatever the room, and with `RAVANA_BAKE_COARSER=1` at the first
 /// level from there whose memory is all there, as [`bake_coarser`] says.
 /// With whether it starts coarse for room, and whether for memory not
@@ -903,7 +1062,11 @@ fn held_base(state: &Resource, side: &PcSide) -> (u32, bool, bool) {
         side.floor.fetch_max(there, Ordering::AcqRel);
     }
     if !PC_MODE.with(std::cell::Cell::get) && !super::room::has_room() {
-        let coarse = super::levels::coarse_base(state.description(), there);
+        let coarse = if super::room::shown_always() {
+            super::levels::small_base(state.description(), there)
+        } else {
+            super::levels::coarse_base(state.description(), there)
+        };
         return (coarse, coarse > there, there > base);
     }
     (there, false, there > base)
@@ -1151,6 +1314,7 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
         shrunk(state, side, copy, needed)?
     };
     let (old, _) = slot.take()?;
+    old.take_out();
     side.wanted.store(first, Ordering::Release);
     side.grown.store(true, Ordering::Release);
     *side.replaced.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&old));
@@ -1512,6 +1676,8 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         coarse_for_room: false,
         made: Instant::now(),
         card_held: false,
+        moves: Moves::ByUses,
+        taken_out: AtomicBool::new(false),
     }))
 }
 
@@ -1531,14 +1697,14 @@ pub fn card_levels(
         initial,
         bytes,
         in_pc,
-    } = make_texture(host, description, COPY_DEST, [0; 5])?;
+    } = make_texture(host, description, Start::State(COPY_DEST), [0; 5])?;
     crate::removal::name(&texture, || {
         format!(
             "streamed levels from level {base}, {}x{}x{} in format {}",
             description.width, description.height, description.depth_or_array, description.format
         )
     });
-    Some(Arc::new(PcTexture {
+    let copy = Arc::new(PcTexture {
         texture,
         state: AtomicU32::new(initial),
         base,
@@ -1569,7 +1735,14 @@ pub fn card_levels(
         stuck_told: AtomicBool::new(true),
         coarse_for_room: false,
         card_held: true,
-    }))
+        moves: Moves::ByUses,
+        taken_out: AtomicBool::new(false),
+    });
+    CARD_LEVELS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Arc::downgrade(&copy));
+    Some(copy)
 }
 
 /// Whether the host refuses render targets or typed unordered access of
@@ -1729,6 +1902,17 @@ struct Made {
     in_pc: bool,
 }
 
+/// How a host texture is first laid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// In a legacy state, which Ravana's uses move it from.
+    State(u32),
+    /// In the common layout, kept throughout.
+    Common,
+    /// In a barrier layout, which the title's barriers move it from.
+    Laid(u32),
+}
+
 /// The heap a copy is made in: the card's own memory, or with `in_pc` the
 /// PC's, which the card reads over the bus and no processor maps, spec 07
 /// 3.4 step 9.
@@ -1761,7 +1945,7 @@ fn heap_for(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
 fn make_texture(
     host: &Host,
     description: &ResourceDescription,
-    state: u32,
+    start: Start,
     clear: [u32; 5],
 ) -> Option<Made> {
     let refused = refusals(host);
@@ -1773,7 +1957,11 @@ fn make_texture(
     };
     let flags = host_flags(description.flags);
     let format = host_format(description.format, description.flags, stands_in);
-    let initial = initial_state(state, flags);
+    let (initial, laid) = match start {
+        Start::State(state) => (initial_state(state, flags), None),
+        Start::Common => (COMMON, None),
+        Start::Laid(layout) => (COMMON, Some(layout)),
+    };
     let shape = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(description.dimension.cast_signed()),
         Alignment: 0,
@@ -1794,37 +1982,27 @@ fn make_texture(
     let device = host.device();
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
-    let in_pc = bytes != u64::MAX && place(description, clear, bytes);
-    if poolable(description, flags, clear_value.is_some())
-        && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc)
-    {
+    let in_pc = bytes != u64::MAX && place(description, clear);
+    let pooled = laid.is_none() && poolable(description, flags, clear_value.is_some());
+    if pooled && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc) {
         return Some(made);
     }
+    if pooled && super::pool::on() && POOL_ONLY.with(std::cell::Cell::get) {
+        return None;
+    }
     let committed = |in_pc: bool| {
-        let properties = heap_for(in_pc);
-        let mut made: Option<ID3D12Resource> = None;
-        let created = unsafe {
-            device.CreateCommittedResource(
-                &raw const properties,
-                residency::heap_flags(D3D12_HEAP_FLAG_NONE),
-                &raw const shape,
-                D3D12_RESOURCE_STATES(initial.cast_signed()),
-                clear_value.as_ref().map(std::ptr::from_ref),
-                &raw mut made,
-            )
-        };
-        created.and_then(|()| made.ok_or_else(windows::core::Error::empty))
+        committed_texture(
+            device,
+            (&shape, in_pc),
+            (initial, laid),
+            clear_value.as_ref(),
+        )
     };
     let in_pc = in_pc && !super::pool::pc_capped();
     let (texture, in_pc) = match in_pc.then(|| committed(true)) {
         Some(Ok(texture)) => (texture, true),
-        tried => match committed(false) {
-            Ok(texture) => {
-                if tried.is_some() {
-                    super::room::count_card(bytes);
-                }
-                (texture, false)
-            }
+        _ => match committed(false) {
+            Ok(texture) => (texture, false),
             Err(error) => {
                 crate::failure::if_lost(|| {
                     format!(
@@ -1838,6 +2016,11 @@ fn make_texture(
             }
         },
     };
+    if in_pc {
+        super::room::count_pc(bytes);
+    } else {
+        super::room::count_card(bytes);
+    }
     let resident = texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
         residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
     });
@@ -1852,6 +2035,115 @@ fn make_texture(
         bytes,
         in_pc,
     })
+}
+
+/// Makes on `device` a committed texture of `shape` in the card's memory,
+/// or the PC's with `in_pc`, with `clear` as its clear value: first in the
+/// barrier layout `laid` when given, else in the legacy state `initial`.
+fn committed_texture(
+    device: &ID3D12Device,
+    (shape, in_pc): (&D3D12_RESOURCE_DESC, bool),
+    (initial, laid): (u32, Option<u32>),
+    clear: Option<&D3D12_CLEAR_VALUE>,
+) -> windows::core::Result<ID3D12Resource> {
+    let properties = heap_for(in_pc);
+    let mut made: Option<ID3D12Resource> = None;
+    let created = match laid {
+        Some(layout) => laid_committed(device, (&properties, shape), layout, clear, &mut made),
+        None => unsafe {
+            device.CreateCommittedResource(
+                &raw const properties,
+                residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+                std::ptr::from_ref(shape),
+                D3D12_RESOURCE_STATES(initial.cast_signed()),
+                clear.map(std::ptr::from_ref),
+                &raw mut made,
+            )
+        },
+    };
+    created.and_then(|()| made.ok_or_else(windows::core::Error::empty))
+}
+
+/// Makes on `device` a committed texture of `shape` in a heap of
+/// `properties`, first in the barrier layout `layout`, with `clear` as its
+/// clear value, into `made`, as the title's barriers then move it.
+fn laid_committed(
+    device: &ID3D12Device,
+    (properties, shape): (&D3D12_HEAP_PROPERTIES, &D3D12_RESOURCE_DESC),
+    layout: u32,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+    made: &mut Option<ID3D12Resource>,
+) -> windows::core::Result<()> {
+    let device = device.cast::<ID3D12Device10>()?;
+    let shape = D3D12_RESOURCE_DESC1 {
+        Dimension: shape.Dimension,
+        Alignment: shape.Alignment,
+        Width: shape.Width,
+        Height: shape.Height,
+        DepthOrArraySize: shape.DepthOrArraySize,
+        MipLevels: shape.MipLevels,
+        Format: shape.Format,
+        SampleDesc: shape.SampleDesc,
+        Layout: shape.Layout,
+        Flags: shape.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    unsafe {
+        device.CreateCommittedResource3(
+            std::ptr::from_ref(properties),
+            residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+            &raw const shape,
+            D3D12_BARRIER_LAYOUT(layout.cast_signed()),
+            clear.map(std::ptr::from_ref),
+            None,
+            None,
+            made,
+        )
+    }
+}
+
+/// How a copy of the title texture `state` starting at level `base` is
+/// first laid: with the title's barriers passed with their layouts, a
+/// whole copy of a texture the title writes, as a target, a depth target
+/// or through unordered views, in the layout its creation layout comes to
+/// on the copy's flags, and any other copy in the common layout; else in
+/// the state the texture was made in.
+fn start_of(state: &Resource, base: u32) -> Start {
+    if !crate::list::barrier::with_layouts() {
+        return Start::State(state.creation_state());
+    }
+    let description = state.description();
+    let written = description.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0;
+    if !written || base != 0 {
+        return Start::Common;
+    }
+    let flags = host_flags(description.flags);
+    Start::Laid(layouts::made_in(state.creation_layout(), flags))
+}
+
+/// How a copy first laid as `start`, of a texture of `description` in its
+/// host `format`, is kept: by the title's barriers from its layout, every
+/// level, slice and plane of the copy in it; never, in the common layout;
+/// or by Ravana's uses.
+fn moves_of(start: Start, description: &ResourceDescription, format: u32) -> Moves {
+    match start {
+        Start::State(_) => Moves::ByUses,
+        Start::Common => Moves::Never,
+        Start::Laid(layout) => {
+            let slices = if description.dimension == 4 {
+                1
+            } else {
+                u32::from(description.depth_or_array.max(1))
+            };
+            let planes = if WITH_STENCIL.contains(&family(format)) {
+                2
+            } else {
+                1
+            };
+            let shape = [super::formats::levels(description), slices, planes];
+            Moves::ByTitle(Mutex::new(Kept::new(layout, shape)))
+        }
+    }
 }
 
 /// Whether the copy of a texture of `description` with host `flags` may be
@@ -1973,6 +2265,9 @@ pub fn detile_into(
 /// The host state of a texture its copies write.
 const COPY_DEST: u32 = 0x400;
 
+/// The common state, as a copy the title's barriers never move rests in.
+const COMMON: u32 = 0;
+
 /// The host state of a texture shaders write through unordered views, the
 /// state a depth texture's colour twin is made and kept in.
 const UNORDERED_ACCESS: u32 = 0x8;
@@ -1991,9 +2286,13 @@ static NO_FOOTPRINTS_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A title texture's upload a PC list asked for, decided at submission:
 /// the copy, where the texture lies in title memory, the title's
-/// description of it, and whether it goes in its submission whatever the
-/// staging window has spent.
+/// description of it, whether it goes in its submission whatever the
+/// staging window has spent, and whether it is a bake's own source.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four asks of one copy, joined each apart"
+)]
 pub struct Upload {
     /// The copy.
     pub copy: Arc<PcTexture>,
@@ -2004,6 +2303,9 @@ pub struct Upload {
     /// Whether it is staged in its submission whatever the window has
     /// spent, as work done once, a bake, needs its sources there.
     pub now: bool,
+    /// Whether it is a bake's own source, whose bytes the bake keeps for
+    /// the run, as [`Upload::for_bake`] reads it.
+    pub source: bool,
     /// Whether it is staged in its submission, never left for the window
     /// nor carried to a later one: a draw's or a title copy's, which reads
     /// the texture there.
@@ -2016,13 +2318,55 @@ pub struct Upload {
 
 impl Upload {
     /// Takes in another ask of the same copy, `other`: staged in its own
-    /// submission when either says so, never carried when either keeps
-    /// it, and staged unread when either found its memory changed.
+    /// submission when either says so, a bake's own source when either
+    /// is, never carried when either keeps it, and staged unread when
+    /// either found its memory changed.
     pub fn join(&mut self, other: &Self) {
         self.now |= other.now;
+        self.source |= other.source;
         self.kept |= other.kept;
         self.changed |= other.changed;
     }
+
+    /// Whether its lead-in treats it as a bake's source, whose bytes the
+    /// bake keeps for the run: waits for its memory, reads through page
+    /// mappings not made yet, stages memory there in part with zeros for
+    /// the rest, keeps a filled copy whose memory is partly gone as it is,
+    /// and gives a copy with none of its memory there the blank its
+    /// material's word chooses, as [`super::sources`] says. A bake's own
+    /// source with `RAVANA_BAKE_SOURCES_ONLY=1`; else every upload asked to
+    /// go at once, as before.
+    pub fn for_bake(&self) -> bool {
+        if bake_sources_only() {
+            self.source
+        } else {
+            self.now
+        }
+    }
+}
+
+/// Whether only a bake's own sources are treated as its sources, the
+/// textures the passes before it bring up left out as a draw's are while
+/// their memory is not there: `RAVANA_BAKE_SOURCES_ONLY`, only when set
+/// to 1.
+static BAKE_SOURCES_ONLY: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_BAKE_SOURCES_ONLY",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether the tests treat only a bake's own sources as its sources
+/// whatever the switch says.
+#[cfg(test)]
+pub(crate) static SOURCES_ONLY_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether only a bake's own sources are treated as its sources, as
+/// `RAVANA_BAKE_SOURCES_ONLY` says or a test has it.
+pub fn bake_sources_only() -> bool {
+    #[cfg(test)]
+    if SOURCES_ONLY_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    BAKE_SOURCES_ONLY.on()
 }
 
 /// An upload found due at submission: the staging buffer holding every
@@ -2071,7 +2415,7 @@ impl Staged {
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
 pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
-    unsafe { ask(list, resource, (false, false, true)) }
+    unsafe { ask(list, resource, (false, false, true, false)) }
 }
 
 /// Asks `list` for an upload as [`ask_upload`] does, for a texture the
@@ -2086,26 +2430,44 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
 pub unsafe fn ask_upload_ahead(list: &mut HostList, resource: usize) -> bool {
-    unsafe { ask(list, resource, (false, true, false)) }
+    unsafe { ask(list, resource, (false, true, false, false)) }
 }
 
 /// Asks `list` for an upload as [`ask_upload`] does, staged in the list's
 /// own submission whatever the staging window has spent, for work done
-/// once that must read the texture, such as a bake; whether it was asked.
+/// once that must read the texture, the passes that bring a bake's
+/// textures up: with `RAVANA_BAKE_SOURCES_ONLY=1` one whose memory is not
+/// there yet is left out as a draw's is, its copy reading the neutral
+/// blank until it is filled, with no wait, and otherwise it is treated as
+/// a bake's source, as [`Upload::for_bake`] says; whether it was asked.
 ///
 /// # Safety
 ///
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
 pub unsafe fn ask_upload_now(list: &mut HostList, resource: usize) -> bool {
-    unsafe { ask(list, resource, (true, false, false)) }
+    unsafe { ask(list, resource, (true, false, false, false)) }
+}
+
+/// Asks `list` for an upload as [`ask_upload_now`] does, of a bake's own
+/// source, whose bytes the bake keeps for the run, its lead-in treating
+/// it as one whatever the switch says, as [`Upload::for_bake`] says;
+/// whether it was asked.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn ask_bake_source(list: &mut HostList, resource: usize) -> bool {
+    unsafe { ask(list, resource, (true, false, false, true)) }
 }
 
 /// Asks `list` for an upload of the title texture at `resource`, staged
 /// in its own submission whatever the window has spent when `now`, after
 /// one on its way ahead of the lists, or when `kept`, never carried; else
-/// going ahead itself when `ahead` and it may, as [`ask_upload`],
-/// [`ask_upload_now`] and [`ask_upload_ahead`] say.
+/// going ahead itself when `ahead` and it may; a bake's own source when
+/// `source`, as [`ask_upload`], [`ask_upload_now`], [`ask_bake_source`]
+/// and [`ask_upload_ahead`] say.
 ///
 /// # Safety
 ///
@@ -2114,7 +2476,7 @@ pub unsafe fn ask_upload_now(list: &mut HostList, resource: usize) -> bool {
 unsafe fn ask(
     list: &mut HostList,
     resource: usize,
-    (now, ahead, kept): (bool, bool, bool),
+    (now, ahead, kept, source): (bool, bool, bool, bool),
 ) -> bool {
     let Some((copy, _)) = (unsafe { copy_of(resource, Ask::Make) }) else {
         return false;
@@ -2132,6 +2494,7 @@ unsafe fn ask(
         address: state.address(),
         description,
         now,
+        source,
         kept,
         changed: false,
     };
@@ -2395,8 +2758,9 @@ impl Unwatched {
 /// called for, as before. A read that finds the memory not all there is
 /// never staged, as `left_partly` says, the copy left as it was and the
 /// texture due, and that memory is not read again until all of it is
-/// mapped; a bake's source, asked to go now, waits for its memory or is
-/// kept as it was filled, as [`super::sources`] says. A copy holding the
+/// mapped; an upload treated as a bake's source, as [`Upload::for_bake`]
+/// says, waits for its memory or is kept as it was filled, as
+/// [`super::sources`] says. A copy holding the
 /// levels from its base on reads and watches only the bytes those levels
 /// lie in, spec 07 3.5, as the rest is other textures' memory. None as
 /// well where the upload is given up for good, for a texture without a
@@ -2434,7 +2798,10 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         frame,
         upload.now || upload.changed,
     )?;
-    if upload.now && !partial_uploads() && !super::sources::ready(upload, (from, size), frame) {
+    if upload.for_bake()
+        && !partial_uploads()
+        && !super::sources::ready(upload, (from, size), frame)
+    {
         count_upload(LEFT_OUT);
         return None;
     }
@@ -2461,14 +2828,19 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         count_upload(LEFT_OUT);
         return None;
     }
-    if !upload.now && still_partly(copy, (from, size), &texture, description) {
+    if !upload.for_bake() && still_partly(copy, (from, size), &texture, description) {
         count_upload(LEFT_OUT);
         super::unread::note(Why::Waiting, (from, size), description, base);
         note_stuck(upload);
         return None;
     }
     let mut title = vec![0_u8; size];
-    if let Some(gap) = crate::memory::copy::read_gap(from, &mut title)
+    let gap = if upload.for_bake() {
+        crate::memory::copy::read_gap_ahead(from, &mut title)
+    } else {
+        crate::memory::copy::read_gap(from, &mut title)
+    };
+    if let Some(gap) = gap
         && left_partly(upload, (from, size), frame, (&texture, gap, &title))
     {
         count_upload(LEFT_OUT);
@@ -2519,11 +2891,11 @@ pub fn partial_uploads() -> bool {
 /// next copy starts at, as [`note_coarser`] says, so views show what is
 /// there rather than zeros where pages are missing, or a shine where a
 /// normal map's are. With `RAVANA_PARTIAL_UPLOADS` set, and for an upload
-/// asked to go now, a bake's, which reads its sources once for the run as
-/// they are, only memory read partly again within 30 frames of the last
-/// such read, unless asked to go now, and a read that found only zeros
-/// are left out, the rest staged with zeros for what is missing, as
-/// before.
+/// treated as a bake's source, which the bake reads once for the run as
+/// it is, as [`Upload::for_bake`] says, only memory read partly again
+/// within 30 frames of the last such read, unless treated so, and a read
+/// that found only zeros are left out, the rest staged with zeros for
+/// what is missing, as before.
 fn left_partly(
     upload: &Upload,
     (from, size): (usize, usize),
@@ -2532,10 +2904,11 @@ fn left_partly(
 ) -> bool {
     let (copy, description) = (&upload.copy, &upload.description);
     let base = copy.base();
-    if upload.now && !partial_uploads() {
+    let for_bake = upload.for_bake();
+    if for_bake && !partial_uploads() {
         super::sources::note_partly(upload, gap);
     }
-    if !partial_uploads() && !upload.now {
+    if !partial_uploads() && !for_bake {
         copy.partly_at
             .store(frame.map_or(1, |frame| frame + 1), Ordering::Release);
         super::unread::note(Why::Partial, (from, size), description, base);
@@ -2544,7 +2917,7 @@ fn left_partly(
     }
     if let Some(frame) = frame {
         let last = copy.partly_at.swap(frame + 1, Ordering::AcqRel);
-        if !upload.now && last != 0 && frame + 1 < last + PARTLY_FRAMES {
+        if !for_bake && last != 0 && frame + 1 < last + PARTLY_FRAMES {
             copy.partly_at.store(last, Ordering::Release);
             super::unread::note(Why::Waiting, (from, size), description, base);
             return true;
@@ -2801,9 +3174,14 @@ pub fn staged_pattern(host: &Host, upload: &Upload, blank: &[u8]) -> Option<Stag
 /// copy in its own submission, a draw's or a title copy's, and the upload
 /// staged nothing for a copy no upload has filled, its memory not there
 /// yet: the list then reads a neutral surface in place of black or another
-/// texture's bytes until the copy is filled. A bake's, asked to go now,
-/// reads what [`bake_blank_of`] gives instead, zeros but for a flat normal,
-/// since a bake keeps what it makes for the run. None otherwise, or with
+/// texture's bytes until the copy is filled. An upload treated as a bake's
+/// source, as [`Upload::for_bake`] says, reads the blank
+/// [`super::sources::blank_for`] chooses by the word of the material's
+/// constants that names it, since a bake keeps what it makes of its
+/// sources for the run: the neutral surface for a colour target's base, zeros
+/// for a material or specular target's, the specular colour of skin for a
+/// data map with `RAVANA_BAKE_DATA_GREY`, else what [`bake_blank_of`]
+/// gives, zeros but for a flat normal. None otherwise, or with
 /// `RAVANA_PARTIAL_UPLOADS` set.
 pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
@@ -2814,8 +3192,12 @@ pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
         return None;
     }
     BLANKED.fetch_add(1, Ordering::Relaxed);
-    if upload.now {
-        staged_pattern(host, upload, bake_blank_of(copy.format))
+    if upload.for_bake() {
+        staged_pattern(
+            host,
+            upload,
+            super::sources::blank_for(upload.address, copy.format),
+        )
     } else {
         staged_blank(host, upload, true)
     }
@@ -2958,9 +3340,14 @@ pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged)
     if copy.taken.load(Ordering::Acquire) == 0 && super::pool::in_card_block(copy.texture()) {
         super::pool::begin_use(list.list(), copy.texture());
     }
-    let real = copy.swap_state(COPY_DEST);
-    if real != COPY_DEST {
-        transition(list.list(), copy.texture(), real, COPY_DEST);
+    let brackets = copy.laid().map(|_| bracket(copy, ACCESS_COPY_DEST));
+    if let Some((there, _)) = &brackets {
+        laid::record_textures(list.list(), there);
+    } else if !copy.by_title() {
+        let real = copy.swap_state(COPY_DEST);
+        if real != COPY_DEST {
+            transition(list.list(), copy.texture(), real, COPY_DEST);
+        }
     }
     record_upload(
         list.list(),
@@ -2968,6 +3355,9 @@ pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged)
         &staged.buffer.resource,
         &staged.placed,
     );
+    if let Some((_, back)) = &brackets {
+        laid::record_textures(list.list(), back);
+    }
     if copy.taken.swap(staged.stamp, Ordering::AcqRel) != 0 {
         count_upload(AGAIN);
     }

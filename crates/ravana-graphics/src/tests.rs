@@ -4,6 +4,7 @@
 mod address;
 mod aside;
 mod bake;
+mod binds;
 mod clamps;
 mod copies;
 mod copy_slots;
@@ -18,6 +19,7 @@ mod fresh_tables;
 mod heap_buffers;
 pub(crate) mod host;
 mod jobs;
+mod landing;
 mod levels;
 mod line;
 mod list;

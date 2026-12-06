@@ -11,12 +11,14 @@
 //! picture with a program made here once for the output's format. The
 //! letters' size follows the display's scale, as text there does: thirteen
 //! points at the medium size, smaller or larger as the settings file says,
-//! and the panels shrink together to fit the output, never below ten
-//! points; on an output too small even then, what does not fit is cut off
-//! at the bottom and the right. While the settings menu shows, each press
-//! wakes the thread, which does it and draws the menu again in the middle
-//! of the output when it changed, trying again soon while the place it
-//! goes into is still read.
+//! and the panels shrink together until all fit the output beside each
+//! other, the menu with them; at ten points and below they are narrowed,
+//! folded and shortened as the fit module says, down to the least the
+//! letters are ever drawn at, and only an output too small even then cuts
+//! off what does not fit. While the settings menu shows, each press wakes
+//! the thread, which does it and draws the menu again with the panels'
+//! letters when it changed, trying again soon while the place it goes into
+//! is still read.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -29,6 +31,7 @@ use ravana_sys::font::{Letters, Weight};
 use super::blend::Blender;
 use super::extended;
 use super::figures::{self, Card, Figures};
+use super::fit::{self, Pair, Plan, Wanted};
 use super::frames::Frames;
 use super::handoff::{Writer, handoff};
 use super::menu::Side;
@@ -70,6 +73,9 @@ const LEAST_POINTS: u32 = 10;
 
 /// The fewest pixels the letters are ever drawn at.
 const LEAST_HEIGHT: u32 = 12;
+
+/// The most sizes of letters kept drawn.
+const KEPT_LETTERS: usize = 32;
 
 /// The thread, once started; none when it could not be.
 static THREAD: OnceLock<Option<Thread>> = OnceLock::new();
@@ -170,8 +176,9 @@ struct Worker {
     disk: Option<(Instant, u64)>,
     /// When the panels were last drawn, what showed then and the output.
     drawn: Option<(Instant, u32, Output)>,
-    /// The letters drawn, with their cell height.
-    letters: Option<(u32, Letters)>,
+    /// The letters drawn, each size with its cell height, the newest
+    /// first.
+    letters: Vec<(u32, Letters)>,
     /// The pictures drawn into: the counter's, the full panel's, the
     /// extended figures' and the menu's.
     pictures: [Picture; 4],
@@ -203,7 +210,7 @@ impl Worker {
             extended: (extended::Figures::default(), None),
             disk: None,
             drawn: None,
-            letters: None,
+            letters: Vec::new(),
             pictures: std::array::from_fn(|_| Picture::default()),
             counted: None,
             blender: None,
@@ -251,8 +258,8 @@ impl Worker {
         self.intervals.clear();
         reading.read(&RING, &mut self.intervals);
         self.frames.add(&self.intervals);
-        let full = showing & STATUS != 0;
-        if full
+        let figures_shown = showing & (STATUS | EXTENDED) != 0;
+        if figures_shown
             && self
                 .figures
                 .1
@@ -261,7 +268,7 @@ impl Worker {
             let card = self.card.get_or_insert_with(|| Card::of(host));
             self.figures = (figures::gather(card, now), Some(now));
         }
-        if showing & EXTENDED != 0
+        if figures_shown
             && self
                 .extended
                 .1
@@ -271,6 +278,10 @@ impl Worker {
                 second: figures::extended_second(),
                 line: figures::extended_line(),
                 read: self.read_speed(now),
+                lists: figures::lists(),
+                memory: figures::memory(),
+                video: self.figures.0.video,
+                busy: self.figures.0.busy,
             };
             self.extended = (gathered, Some(now));
         }
@@ -336,6 +347,8 @@ impl Worker {
                 machine: &card.machine,
                 history: &self.history,
                 output: Some(output),
+                second: self.extended.0.second.as_ref(),
+                lists: self.extended.0.lists,
             })
         });
         let more = (showing & EXTENDED != 0).then(|| extended::panel(&self.extended.0));
@@ -379,93 +392,76 @@ impl Worker {
                 Some(blender)
             }
             Err(error) => {
-                tracing::warn!(target: "host", %error, format = output.format, "the covered panels' program was not made; the counter and the menu do not show");
+                tracing::warn!(target: "host", %error, format = output.format, "the covered panels' program was not made; the counter does not show");
                 self.blender = Some(Err(output.format));
                 None
             }
         }
     }
 
-    /// Where the menu's picture goes in `output` when it `shows`: painted
-    /// again when it changed, in the middle; none when it does not show or
-    /// does not fit.
-    fn menu_corner(&mut self, shows: bool, output: Output) -> Option<(u32, u32)> {
-        if !shows {
-            return None;
-        }
-        let (width, height) = self
-            .menu
-            .paint(
-                output,
-                (super::dpi(), super::panel_size()),
-                &mut self.pictures[3],
-            )
-            .filter(|size| size.0 <= output.width && size.1 <= output.height)?;
-        let corner = ((output.width - width) / 2, (output.height - height) / 2);
-        self.menu.placed(corner);
-        Some(corner)
-    }
-
-    /// Draws the panels of `showing` for `output` on `host` at `now`, the
-    /// full panel under the counter and the extended figures beside it,
-    /// made smaller together when they do not fit, the menu in the middle
-    /// over them, and hands them over once the card is past the place they
-    /// go into.
+    /// Draws the panels of `showing` for `output` on `host` at `now` as
+    /// the fit module places them, the letters as large as lets all fit,
+    /// and hands them over once the card is past the place they go into.
     fn draw(&mut self, host: &Host, showing: u32, output: Output, now: Instant) {
         let (counter, panels) = self.panels(host, showing, output);
-        let laid = counter.is_some() || showing & MENU != 0;
-        let blender = if laid {
+        let blender = if counter.is_some() {
             self.blender(host, output)
         } else {
             None
         };
         let counter = counter.filter(|_| blender.is_some());
         let dpi = super::dpi();
-        let mut height = letter_height(dpi, super::panel_size());
-        let least = least_height(dpi).min(height);
-        let sizes = loop {
-            let at = inset(height);
-            let room = (
-                output.width.saturating_sub(2 * at),
-                output.height.saturating_sub(2 * at),
-            );
-            let Some(letters) = letters_for(&mut self.letters, height) else {
-                return;
-            };
-            let look = Look::of(letters);
-            let [full_size, more_size] = panels
-                .each_ref()
-                .map(|panel| panel.as_ref().map(|panel| look.size(panel)));
-            let counter_size = match &counter {
-                Some(counter) => {
-                    let Some(size) = self.pill(counter, height) else {
-                        return;
-                    };
-                    Some(size)
-                }
-                None => None,
-            };
-            let sizes = [counter_size, full_size, more_size];
-            let (_, (width, tall)) = arrange(sizes, at);
-            if (width <= room.0 && tall <= room.1) || height <= least {
-                break sizes;
+        let start = letter_height(dpi, super::panel_size());
+        let readable = least_height(dpi).min(start);
+        let drawn_pill = match &counter {
+            Some(counter) => {
+                let Some(size) = self.pill(counter, start) else {
+                    return;
+                };
+                Some((size, start))
             }
-            height = fitted(height, (width, tall), room, least);
+            None => None,
         };
+        let menu = (showing & MENU != 0).then(|| self.menu.columns());
+        let Some((height, plan)) = choose(
+            &mut self.letters,
+            (output, start, readable),
+            drawn_pill,
+            (panels[0].as_ref(), panels[1].as_ref()),
+            menu,
+        ) else {
+            return;
+        };
+        if let Some(counter) = &counter
+            && self.pill(counter, height).is_none()
+        {
+            return;
+        }
         let Some(letters) = letters_for(&mut self.letters, height) else {
             return;
         };
         let look = Look::of(letters);
-        for (panel, picture) in panels.iter().zip(&mut self.pictures[1..3]) {
+        let at = inset(height);
+        let mut corners = plan.corners;
+        corners[0] = counter.as_ref().map(|_| (at, at));
+        for (panel, picture) in [&plan.full, &plan.more]
+            .into_iter()
+            .zip(&mut self.pictures[1..3])
+        {
             if let Some(panel) = panel {
                 paint(panel, letters, &look, picture);
             }
         }
-        let at = inset(height);
-        let (mut corners, _) = arrange(sizes, at);
+        if let Some(most) = plan.menu {
+            let picture = &mut self.pictures[3];
+            let (width, _) = self.menu.paint(output, (letters, &look), at, most, picture);
+            corners[3] = Some((fit::menu_left(output.width, at, plan.right, width), at));
+        }
         cut_to(output, at, &mut corners, &mut self.pictures);
-        let menu = self.menu_corner(showing & MENU != 0 && blender.is_some(), output);
-        let corners = [corners[0], corners[1], corners[2], menu];
+        let menu = corners[3];
+        if let Some(corner) = menu {
+            self.menu.placed(corner);
+        }
         let slot = self.writer.place();
         if slot.read_until > host.finished() {
             return;
@@ -512,9 +508,6 @@ const fn pill_height(height: u32) -> u32 {
     height * 4 / 3
 }
 
-/// A width and height, or a place's left and top, in pixels.
-type Pair = (u32, u32);
-
 /// `bytes` in megabytes.
 #[expect(
     clippy::cast_precision_loss,
@@ -524,32 +517,71 @@ fn megabytes(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1_u32 << 20)
 }
 
-/// Where the counter, the full panel and the extended figures go, of
-/// `sizes`, any absent, `at` from the output's corner and from each other:
-/// the counter in the corner, the full panel under it, and the extended
-/// figures beside the full panel, or where the full panel would be without
-/// it; and the width and height of them together.
-fn arrange(sizes: [Option<Pair>; 3], at: u32) -> ([Option<Pair>; 3], Pair) {
-    let [counter, full, more] = sizes;
-    let below = counter.map_or(at, |counter| at + counter.1 + at);
-    let corners = [
-        counter.map(|_| (at, at)),
-        full.map(|_| (at, below)),
-        more.map(|_| full.map_or((at, below), |full| (at + full.0 + at, below))),
-    ];
-    let (mut width, mut tall) = (0, 0);
-    for (corner, size) in corners.iter().zip(sizes) {
-        if let (Some((left, top)), Some((wide, high))) = (corner, size) {
-            width = width.max(left + wide - at);
-            tall = tall.max(top + high - at);
+/// `size` drawn at letters `from` pixels high as large again at letters
+/// `to` high, rounded up.
+fn scaled(size: Pair, from: u32, to: u32) -> Pair {
+    let grown = |length: u32| {
+        let from = u64::from(from.max(1));
+        u32::try_from((u64::from(length) * u64::from(to)).div_ceil(from)).unwrap_or(u32::MAX)
+    };
+    (grown(size.0), grown(size.1))
+}
+
+/// The letters' height and the plan for the panels `full` and `more`, the
+/// counter's pill `counted` at the height it was drawn at, and the menu
+/// `menu` letters across, in `output`, the letters drawn into `kept`: the
+/// largest height from `start` down at which all fit whole; squeezed at
+/// and below `readable`, the height down to three quarters of it that
+/// loses the fewest lines, the larger of two that lose as many; below that
+/// the first at which all fit; at [`LEAST_HEIGHT`] the nearest plan when
+/// none does; none when Windows draws no letters.
+fn choose(
+    kept: &mut Vec<(u32, Letters)>,
+    (output, start, readable): (Output, u32, u32),
+    counted: Option<(Pair, u32)>,
+    (full, more): (Option<&Panel>, Option<&Panel>),
+    menu: Option<usize>,
+) -> Option<(u32, Plan)> {
+    let lines = |full: Option<&Panel>, more: Option<&Panel>| {
+        full.map_or(0, |panel| panel.lines.len()) + more.map_or(0, |panel| panel.lines.len())
+    };
+    let built = lines(full, more);
+    let floor = (readable * 3 / 4).max(LEAST_HEIGHT);
+    let mut best: Option<(usize, u32, Plan)> = None;
+    let mut height = start.max(LEAST_HEIGHT);
+    loop {
+        let look = Look::of(letters_for(kept, height)?);
+        let wanted = Wanted {
+            counter: counted.map(|(size, drawn)| scaled(size, drawn, height)),
+            full,
+            more,
+            menu,
+        };
+        let room = (output.width, output.height);
+        let plan = fit::plan(room, inset(height), &look, &wanted, height <= readable);
+        if plan.fits {
+            let lost = built.saturating_sub(lines(plan.full.as_ref(), plan.more.as_ref()));
+            if lost == 0 {
+                return Some((height, plan));
+            }
+            if best.as_ref().is_none_or(|(least, _, _)| lost < *least) {
+                best = Some((lost, height, plan));
+            }
+            if height <= floor {
+                break;
+            }
+        } else if height <= LEAST_HEIGHT {
+            return Some(best.map_or((height, plan), |(_, chosen, kept_plan)| (chosen, kept_plan)));
         }
+        height -= 1;
     }
-    (corners, (width, tall))
+    best.map(|(_, chosen, plan)| (chosen, plan))
 }
 
 /// Cuts each of `pictures` placed at `corners` to what of it fits `output`
-/// `at` from its edges, letting go of the place of one with nothing left.
-fn cut_to(output: Output, at: u32, corners: &mut [Option<Pair>; 3], pictures: &mut [Picture]) {
+/// `at` from its edges, letting go of the place of one with nothing left:
+/// only on an output too small for anything else.
+fn cut_to(output: Output, at: u32, corners: &mut [Option<Pair>; 4], pictures: &mut [Picture]) {
     for (corner, picture) in corners.iter_mut().zip(pictures) {
         if let Some((left, top)) = *corner {
             picture.crop(
@@ -563,28 +595,24 @@ fn cut_to(output: Output, at: u32, corners: &mut [Option<Pair>; 3], pictures: &m
     }
 }
 
-/// The letters' cell height that makes a panel of `size` drawn at
-/// `height` fit `room`, below `height` and at least `least`.
-fn fitted(height: u32, size: (u32, u32), room: (u32, u32), least: u32) -> u32 {
-    let scaled =
-        |have: u32, fits: u32| u64::from(height) * u64::from(fits) / u64::from(have.max(1));
-    let smaller = scaled(size.0, room.0).min(scaled(size.1, room.1));
-    u32::try_from(smaller)
-        .unwrap_or(height)
-        .min(height - 1)
-        .max(least)
-}
-
 /// The letters kept in `kept` for letters a cell `height` pixels high, in
-/// the heavier cut, drawn the first time and again when the height
-/// changes; none when Windows draws none.
-fn letters_for(kept: &mut Option<(u32, Letters)>, height: u32) -> Option<&Letters> {
-    if kept.as_ref().is_none_or(|(drawn, _)| *drawn != height) {
-        let letters = ravana_sys::font::monospace(height, Weight::Heavy)?;
-        tracing::info!(target: "host", face = %letters.face, height, "the panels' letters are drawn");
-        *kept = Some((height, letters));
+/// the heavier cut, drawn the first time each height is asked for, the
+/// oldest let go past [`KEPT_LETTERS`] sizes; none when Windows draws none.
+fn letters_for(kept: &mut Vec<(u32, Letters)>, height: u32) -> Option<&Letters> {
+    match kept.iter().position(|(drawn, _)| *drawn == height) {
+        Some(0) => {}
+        Some(at) => {
+            let found = kept.remove(at);
+            kept.insert(0, found);
+        }
+        None => {
+            let letters = ravana_sys::font::monospace(height, Weight::Heavy)?;
+            tracing::info!(target: "host", face = %letters.face, height, "the panels' letters are drawn");
+            kept.insert(0, (height, letters));
+            kept.truncate(KEPT_LETTERS);
+        }
     }
-    kept.as_ref().map(|(_, letters)| letters)
+    kept.first().map(|(_, letters)| letters)
 }
 
 /// What the presenter spent since the last line, the counts starting
@@ -624,49 +652,19 @@ fn tell() {
 mod tests {
     use ravana_core::overlay::PanelSize;
 
-    use super::{LEAST_HEIGHT, arrange, fitted, inset, least_height, letter_height};
-
-    /// The counter stands in the corner, the full panel under it and the
-    /// extended figures beside the full panel, or under the counter
-    /// without it; each alone stands in the corner; together they take the
-    /// room between and around them.
-    #[test]
-    fn places_the_panels() {
-        let (counter, full, more) = (Some((150, 40)), Some((400, 900)), Some((380, 700)));
-        assert_eq!(
-            arrange([counter, full, None], 12),
-            ([Some((12, 12)), Some((12, 64)), None], (400, 952))
-        );
-        assert_eq!(
-            arrange([counter, full, more], 12),
-            (
-                [Some((12, 12)), Some((12, 64)), Some((424, 64))],
-                (792, 952)
-            )
-        );
-        assert_eq!(
-            arrange([counter, None, more], 12),
-            ([Some((12, 12)), None, Some((12, 64))], (380, 752))
-        );
-        assert_eq!(
-            arrange([None, None, more], 12),
-            ([None, None, Some((12, 12))], (380, 700))
-        );
-        assert_eq!(
-            arrange([counter, None, None], 12),
-            ([Some((12, 12)), None, None], (150, 40))
-        );
-        assert_eq!(arrange([None; 3], 12), ([None; 3], (0, 0)));
-    }
+    use super::{LEAST_HEIGHT, choose, inset, least_height, letter_height, letters_for, scaled};
+    use crate::output::overlay::fit::Pair;
+    use crate::output::overlay::paint::Look;
+    use crate::output::overlay::scenes;
+    use crate::output::overlay::sheets::Output;
 
     /// The rows' letters follow the display's scale: thirteen points at
     /// the medium size, 30 pixels at 175 per cent, 26 at 150 and 17 at
-    /// 100, smaller for the small size and larger for the large; the inset
-    /// follows the letters; a panel too large for its room is drawn
-    /// smaller in proportion, always smaller than before and never below
-    /// the least for the scale, ten points.
+    /// 100, smaller for the small size and larger for the large; the least
+    /// readable is ten points; the inset follows the letters; a size drawn
+    /// at one height grows with it, rounded up.
     #[test]
-    fn sizes_letters_to_fit() {
+    fn sizes_letters() {
         assert_eq!(letter_height(168, PanelSize::Medium), 30);
         assert_eq!(letter_height(144, PanelSize::Medium), 26);
         assert_eq!(letter_height(96, PanelSize::Medium), 17);
@@ -675,8 +673,101 @@ mod tests {
         assert_eq!(letter_height(24, PanelSize::Small), LEAST_HEIGHT);
         assert_eq!((least_height(168), least_height(72)), (23, LEAST_HEIGHT));
         assert_eq!((inset(20), inset(30)), (16, 24));
-        assert_eq!(fitted(30, (800, 1_700), (2_000, 1_500), 23), 26);
-        assert_eq!(fitted(30, (800, 1_510), (2_000, 1_500), 23), 29);
-        assert_eq!(fitted(30, (800, 3_000), (2_000, 1_000), 23), 23);
+        assert_eq!(scaled((150, 40), 30, 15), (75, 20));
+        assert_eq!(scaled((151, 41), 30, 15), (76, 21));
+    }
+
+    /// The rectangles of what `plan` places at letters `height` high, the
+    /// counter `counter` drawn at 30: left, top, right and bottom.
+    fn rectangles(
+        plan: &crate::output::overlay::fit::Plan,
+        look: &Look,
+        (room, at): (Pair, u32),
+        counter: Option<Pair>,
+    ) -> Vec<[u32; 4]> {
+        let menu = plan.menu.map(|columns| {
+            let across = u32::try_from(columns).unwrap() * look.advance() + 2 * look.margin();
+            (across, room.1 - 2 * at)
+        });
+        let sizes = [
+            counter,
+            plan.full.as_ref().map(|panel| look.size(panel)),
+            plan.more.as_ref().map(|panel| look.size(panel)),
+            menu,
+        ];
+        plan.corners
+            .iter()
+            .zip(sizes)
+            .filter_map(|(corner, size)| {
+                let ((left, top), (wide, tall)) = ((*corner)?, size?);
+                Some([left, top, left + wide, top + tall])
+            })
+            .collect()
+    }
+
+    /// Every panel fits every output whole, alone and with the others, at
+    /// the user's display's scale and at a desktop's: 2560 by 1600, 1920
+    /// by 1080, 1280 by 720 and 960 by 540, each inside the output, none
+    /// over another, nothing cut off; on the largest at 168 dots per inch
+    /// all fit with every line, unfolded.
+    #[test]
+    fn fits_every_output() {
+        let mut kept = Vec::new();
+        let more = scenes::more();
+        for (width, height) in [(2_560, 1_600), (1_920, 1_080), (1_280, 720), (960, 540)] {
+            let output = Output {
+                width,
+                height,
+                format: 28,
+            };
+            let full = scenes::full(output);
+            for dpi in [168, 96] {
+                let start = letter_height(dpi, PanelSize::Medium);
+                let readable = least_height(dpi).min(start);
+                for set in 1_u8..16 {
+                    let counter = (set & 1 != 0).then_some(((150, 40), 30));
+                    let panels = (
+                        (set & 2 != 0).then_some(&full),
+                        (set & 4 != 0).then_some(&more),
+                    );
+                    let menu = (set & 8 != 0).then_some(72);
+                    let (letters, plan) =
+                        choose(&mut kept, (output, start, readable), counter, panels, menu)
+                            .unwrap();
+                    let at = inset(letters);
+                    let look = Look::of(letters_for(&mut kept, letters).unwrap());
+                    assert!(plan.fits, "{width}x{height} at {dpi} dpi, set {set}");
+                    let counter = counter.map(|(size, drawn)| scaled(size, drawn, letters));
+                    let placed = rectangles(&plan, &look, ((width, height), at), counter);
+                    for (index, rect) in placed.iter().enumerate() {
+                        assert!(
+                            rect[0] >= at
+                                && rect[1] >= at
+                                && rect[2] + at <= width
+                                && rect[3] + at <= height,
+                            "{width}x{height} at {dpi}, set {set}: {rect:?}"
+                        );
+                        for other in &placed[index + 1..] {
+                            let apart = rect[2] <= other[0]
+                                || other[2] <= rect[0]
+                                || rect[3] <= other[1]
+                                || other[3] <= rect[1];
+                            assert!(
+                                apart,
+                                "{width}x{height} at {dpi}, set {set}: {rect:?} {other:?}"
+                            );
+                        }
+                    }
+                    if (width, dpi) == (2_560, 168) {
+                        for (panel, built) in [(&plan.full, &full), (&plan.more, &more)] {
+                            if let Some(panel) = panel {
+                                assert_eq!(panel.lines.len(), built.lines.len(), "set {set}");
+                                assert_eq!(panel.fold, 0, "set {set}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

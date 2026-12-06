@@ -14,7 +14,7 @@
 use crate::display::{DisplayMode, FrameRate};
 use crate::graphics::{
     DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, FrameGeneration, FrameKind, RayTracing,
-    TextureDetail, Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit,
+    TextureDetail, Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit, auto_upscaling,
 };
 use crate::panel;
 use crate::settings::{Change, quoted};
@@ -59,6 +59,8 @@ pub enum Setting {
     Upscaling,
     /// Frames DLSS makes between the game's.
     FrameGeneration,
+    /// How the game's traced light, reflections and shadows are made.
+    RayTracing,
     /// How often the game makes a frame.
     FrameRate,
     /// How the window is shown.
@@ -79,10 +81,11 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting, top to bottom.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Preset,
         Self::Upscaling,
         Self::FrameGeneration,
+        Self::RayTracing,
         Self::FrameRate,
         Self::Display,
         Self::Output,
@@ -99,6 +102,7 @@ impl Setting {
             Self::Preset => "preset",
             Self::Upscaling => "upscaling",
             Self::FrameGeneration => "frame generation",
+            Self::RayTracing => "ray tracing",
             Self::FrameRate => "frame rate",
             Self::Display => "display",
             Self::Output => "output",
@@ -121,6 +125,9 @@ impl Setting {
             }
             Self::FrameGeneration => {
                 "DLSS shows extra frames between the ones the game draws: smoother motion, slightly later response. The window must have focus."
+            }
+            Self::RayTracing => {
+                "The game's traced light, reflections and shadows. Off lights the world without rays; on the shader cores keeps the console's picture, slowly."
             }
             Self::FrameRate => {
                 "How often the game makes a frame; it was made for 30. Faster rates, up to 120 and unlimited, are untested and can change how it plays."
@@ -150,14 +157,18 @@ impl Setting {
     }
 
     /// Whether a start honours the setting: the runtime takes DLSS
-    /// upscaling and DLSS's frame generation with it, but neither the
-    /// presets nor the textures' setting count yet; dark areas get the
-    /// share of the light estimate asked for, and pipelines are built
-    /// before play from the book of those the game made.
+    /// upscaling and DLSS's frame generation with it, ray tracing off or on
+    /// the shader cores, the textures' setting through the game's band
+    /// choice of streamed textures, and the presets through the three
+    /// settings each sets; dark areas get the share of the light estimate
+    /// asked for, and pipelines are built before play from the book of
+    /// those the game made.
     pub const fn honoured(self) -> bool {
         match self {
-            Self::Preset | Self::Textures => false,
-            Self::FrameGeneration
+            Self::Preset
+            | Self::Textures
+            | Self::FrameGeneration
+            | Self::RayTracing
             | Self::Upscaling
             | Self::FrameRate
             | Self::Display
@@ -218,7 +229,7 @@ impl Preset {
     /// `config` with the preset's settings.
     fn set(self, config: &mut Config) {
         let (upscaling, frames, textures) = self.values();
-        config.graphics.upscaling = upscaling;
+        config.graphics.upscaling = Some(upscaling);
         config.graphics.frame_generation = frames;
         config.graphics.texture_detail = textures;
     }
@@ -245,11 +256,13 @@ impl Preset {
         }
     }
 
-    /// The preset `config` is set to; `None` when it is set to none.
-    pub fn of(config: &Config) -> Option<Self> {
+    /// The preset `config` comes to against `context`, the upscaling left
+    /// to Ravana read as what it chooses there; `None` when it comes to
+    /// none.
+    pub fn of(config: &Config, context: Context) -> Option<Self> {
         let graphics = &config.graphics;
         let now = (
-            graphics.upscaling,
+            graphics.upscaling_runs(context.rtx, context.dlss),
             graphics.frame_generation,
             graphics.texture_detail,
         );
@@ -258,9 +271,13 @@ impl Preset {
 }
 
 /// What the settings' values are read against: the PC's main display and
-/// card, the game's build, whether its ray-tracing structures are built and
-/// whether DLSS's files are here.
+/// card, whether the card is an NVIDIA RTX card, the game's build, whether
+/// its ray-tracing structures are built and whether DLSS's files are here.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each a fact of its own the settings are read against"
+)]
 pub struct Context {
     /// The main display's size in pixels, when known.
     pub display: Option<(u32, u32)>,
@@ -268,6 +285,8 @@ pub struct Context {
     pub refresh: Option<f64>,
     /// The graphics card's own memory in bytes; zero when not known.
     pub card_memory: u64,
+    /// Whether the card is an NVIDIA RTX card, which DLSS needs.
+    pub rtx: bool,
     /// Whether Ravana knows the game's build.
     pub known: bool,
     /// Whether the game's ray-tracing structures are built, so its own rays
@@ -392,15 +411,18 @@ fn frame_choices() -> [FrameGeneration; 6] {
 /// How `setting` reads in a list of settings with `config` against
 /// `context`: what a start cannot honour yet reads "not yet" in
 /// place of its note, FSR upscaling, FSR's frame generation, DLSS choosing
-/// its frames and a borderless window among it.
+/// its frames, ray tracing on the card's hardware and a borderless window
+/// among it.
 pub fn shown(setting: Setting, config: &Config, context: Context) -> Shown {
     let mut shown = value(setting, config, context);
-    let fsr =
-        setting == Setting::Upscaling && matches!(config.graphics.upscaling, Upscaling::Fsr(_));
+    let fsr = setting == Setting::Upscaling
+        && matches!(config.graphics.upscaling, Some(Upscaling::Fsr(_)));
     let frames = setting == Setting::FrameGeneration
         && !frame_choices().contains(&config.graphics.frame_generation);
+    let rays =
+        setting == Setting::RayTracing && !ray_choices().contains(&config.graphics.ray_tracing);
     let borderless = setting == Setting::Display && config.display == DisplayMode::Borderless;
-    if !setting.honoured() || fsr || frames || borderless {
+    if !setting.honoured() || fsr || frames || rays || borderless {
         shown.note = vec![NOT_YET_BRIEF.to_owned()];
         NOT_YET_BRIEF.clone_into(&mut shown.brief);
     } else if !applies(setting, config, context) {
@@ -425,6 +447,7 @@ pub fn applies(setting: Setting, config: &Config, context: Context) -> bool {
         Setting::Preset
         | Setting::Upscaling
         | Setting::FrameGeneration
+        | Setting::RayTracing
         | Setting::FrameRate
         | Setting::Display
         | Setting::Output
@@ -501,8 +524,10 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
                 preset.set(&mut copy);
                 Choice {
                     shown: value(list.setting, &copy, list.context),
-                    current: Preset::of(config) == Some(preset),
-                    honoured: false,
+                    current: Preset::of(config, list.context) == Some(preset),
+                    honoured: PRESET_PARTS
+                        .into_iter()
+                        .all(|part| honoured(part, &copy, list.context)),
                 }
             })
             .collect(),
@@ -516,6 +541,18 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
                 copy.graphics.frame_generation = value;
             },
         ),
+        Setting::RayTracing => RayTracing::ALL
+            .into_iter()
+            .map(|tracing| {
+                let mut copy = config.clone();
+                copy.graphics.ray_tracing = tracing;
+                Choice {
+                    shown: value(list.setting, &copy, list.context),
+                    current: tracing == graphics.ray_tracing,
+                    honoured: ray_choices().contains(&tracing),
+                }
+            })
+            .collect(),
         Setting::FrameRate => list.of(&FrameRate::ALL, config.frame_rate, |copy, value| {
             copy.frame_rate = value;
         }),
@@ -618,12 +655,53 @@ fn dark_areas_kept(share: f32) -> Option<f32> {
     ((share - DARK_AREAS_UNSET).abs() > f32::EPSILON).then_some(share)
 }
 
-/// The upscaling this build offers: the game's own and DLSS's modes.
-fn upscaling_choices() -> Vec<Upscaling> {
-    Upscaling::ALL
-        .into_iter()
-        .filter(|upscaling| !matches!(upscaling, Upscaling::Fsr(_)))
+/// The ray tracing this build offers: off, and the game's own rays on the
+/// shader cores; the card's ray-tracing hardware is listed, not offered.
+const fn ray_choices() -> [RayTracing; 2] {
+    [RayTracing::Off, RayTracing::Software]
+}
+
+/// The upscaling this build offers: Ravana's choice, the game's own and
+/// DLSS's modes.
+fn upscaling_choices() -> Vec<Option<Upscaling>> {
+    std::iter::once(None)
+        .chain(
+            Upscaling::ALL
+                .into_iter()
+                .filter(|upscaling| !matches!(upscaling, Upscaling::Fsr(_)))
+                .map(Some),
+        )
         .collect()
+}
+
+/// How the upscaling left to Ravana reads with `config` against `context`:
+/// auto, with what it comes to and why: DLSS Balanced on an NVIDIA RTX card
+/// whose DLSS files are here, with the size DLSS draws at; else the game's
+/// own, for want of the files or of an RTX card.
+fn auto_shown(config: &Config, context: Context) -> Shown {
+    let runs = auto_upscaling(context.rtx, context.dlss);
+    let words = upscaling_words(runs);
+    match (context.rtx, context.dlss) {
+        (true, true) => {
+            let mut note = vec![words.clone()];
+            note.extend(upscaling_shown(runs, config, context).note);
+            Shown {
+                value: String::from("auto"),
+                note,
+                brief: words,
+            }
+        }
+        (true, false) => Shown::parts(
+            "auto",
+            &[&words, "DLSS Balanced needs its files"],
+            words.as_str(),
+        ),
+        (false, _) => Shown::parts(
+            "auto",
+            &[&words, "DLSS needs an NVIDIA RTX card"],
+            words.as_str(),
+        ),
+    }
 }
 
 /// How `upscaling` reads with `config` against `context`: the game's own as
@@ -671,7 +749,7 @@ fn pixel_share(render: (u32, u32), output: (u32, u32)) -> u64 {
 pub fn value(setting: Setting, config: &Config, context: Context) -> Shown {
     let graphics = &config.graphics;
     match setting {
-        Setting::Preset => match Preset::of(config) {
+        Setting::Preset => match Preset::of(config, context) {
             Some(preset) => Shown {
                 value: preset.name().to_owned(),
                 note: preset.sets(),
@@ -679,8 +757,20 @@ pub fn value(setting: Setting, config: &Config, context: Context) -> Shown {
             },
             None => Shown::new("custom", "the settings below"),
         },
-        Setting::Upscaling => upscaling_shown(graphics.upscaling, config, context),
+        Setting::Upscaling => match graphics.upscaling {
+            None => auto_shown(config, context),
+            Some(upscaling) => upscaling_shown(upscaling, config, context),
+        },
         Setting::FrameGeneration => Shown::new(frames_words(graphics.frame_generation), ""),
+        Setting::RayTracing => match graphics.ray_tracing {
+            RayTracing::Off => Shown::parts("off", &["no rays", "dark areas filled in"], ""),
+            RayTracing::Software => Shown::parts(
+                "on the shader cores",
+                &["slow", "the console's picture"],
+                "slow",
+            ),
+            RayTracing::Hardware => Shown::parts("hardware", &[NOT_YET], NOT_YET_BRIEF),
+        },
         Setting::FrameRate => rate_shown(config.frame_rate, context.refresh),
         Setting::Display => match config.display {
             DisplayMode::Fullscreen => Shown::parts("fullscreen", &["straight to the display"], ""),
@@ -691,12 +781,16 @@ pub fn value(setting: Setting, config: &Config, context: Context) -> Shown {
         Setting::Textures => {
             let on_demand = context.textures_on_demand(graphics.texture_detail);
             match (graphics.texture_detail, context.card_gigabytes()) {
-                (TextureDetail::Auto, Some(gigabytes)) if on_demand => {
-                    Shown::new("auto", format!("on demand on this {gigabytes} GB card"))
-                }
-                (TextureDetail::Auto, Some(gigabytes)) => {
-                    Shown::new("auto", format!("all detail on this {gigabytes} GB card"))
-                }
+                (TextureDetail::Auto, Some(gigabytes)) if on_demand => Shown::parts(
+                    "auto",
+                    &[&format!("on demand on this {gigabytes} GB card")],
+                    "on demand",
+                ),
+                (TextureDetail::Auto, Some(gigabytes)) => Shown::parts(
+                    "auto",
+                    &[&format!("all detail on this {gigabytes} GB card")],
+                    "all detail",
+                ),
                 (TextureDetail::Auto, None) => Shown::new("auto", ""),
                 (TextureDetail::All, _) => Shown::new("all detail", ""),
                 (TextureDetail::OnDemand, _) => Shown::new("on demand", "less card memory"),
@@ -855,6 +949,9 @@ pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool)
     if !honoured(setting, config, context) {
         return Vec::new();
     }
+    if setting == Setting::Preset {
+        return step_preset(config, context, back);
+    }
     let graphics = &mut config.graphics;
     let moved = match setting {
         Setting::Preset => false,
@@ -863,6 +960,9 @@ pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool)
             .is_some(),
         Setting::Upscaling => stepped(&upscaling_choices(), graphics.upscaling, back)
             .map(|next| graphics.upscaling = next)
+            .is_some(),
+        Setting::RayTracing => stepped(&ray_choices(), graphics.ray_tracing, back)
+            .map(|next| graphics.ray_tracing = next)
             .is_some(),
         Setting::FrameRate => stepped(&FrameRate::ALL, config.frame_rate, back)
             .map(|next| config.frame_rate = next)
@@ -912,6 +1012,33 @@ pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool)
     }
 }
 
+/// The settings a preset sets.
+const PRESET_PARTS: [Setting; 3] = [
+    Setting::Upscaling,
+    Setting::FrameGeneration,
+    Setting::Textures,
+];
+
+/// Moves `config` to the preset after the one it comes to against
+/// `context`, or before it when `back`, from a mix of no preset to the
+/// first, or the last going back: the changes the three settings it sets
+/// write, none past either end.
+fn step_preset(config: &mut Config, context: Context, back: bool) -> Vec<Change> {
+    let next = match Preset::of(config, context) {
+        Some(now) => stepped(&Preset::ALL, now, back),
+        None if back => Preset::ALL.last().copied(),
+        None => Preset::ALL.first().copied(),
+    };
+    let Some(preset) = next else {
+        return Vec::new();
+    };
+    preset.set(config);
+    PRESET_PARTS
+        .into_iter()
+        .flat_map(|part| writes(part, config))
+        .collect()
+}
+
 /// Every setting of `config` a start honours put back to its default, the
 /// others kept as they are: the changes to write.
 pub fn reset(config: &mut Config) -> Vec<Change> {
@@ -925,7 +1052,8 @@ pub fn reset(config: &mut Config) -> Vec<Change> {
             Setting::FrameGeneration => {
                 config.graphics.frame_generation = FrameGeneration::default();
             }
-            Setting::Upscaling => config.graphics.upscaling = Upscaling::default(),
+            Setting::Upscaling => config.graphics.upscaling = None,
+            Setting::RayTracing => config.graphics.ray_tracing = RayTracing::default(),
             Setting::FrameRate => config.frame_rate = FrameRate::default(),
             Setting::Display => config.display = DisplayMode::default(),
             Setting::Output => config.output = Output::default(),
@@ -950,12 +1078,16 @@ pub fn writes(setting: Setting, config: &Config) -> Vec<Change> {
     let change = match setting {
         Setting::Preset => return Vec::new(),
         Setting::Upscaling => match graphics.upscaling {
-            Upscaling::Game => Change::clear("graphics", "upscaling"),
-            upscaling => Change::set("graphics", "upscaling", quoted(upscaling.key())),
+            None => Change::clear("graphics", "upscaling"),
+            Some(upscaling) => Change::set("graphics", "upscaling", quoted(upscaling.key())),
         },
         Setting::FrameGeneration => match graphics.frame_generation {
             FrameGeneration::Off => Change::clear("graphics", "frame_generation"),
             frames => Change::set("graphics", "frame_generation", quoted(frames.key())),
+        },
+        Setting::RayTracing => match graphics.ray_tracing {
+            RayTracing::Off => Change::clear("graphics", "ray_tracing"),
+            tracing => Change::set("graphics", "ray_tracing", quoted(tracing.key())),
         },
         Setting::FrameRate => match config.frame_rate {
             FrameRate::Thirty => Change::clear("game", "frame_rate"),
@@ -1147,13 +1279,14 @@ mod tests {
         }
     }
 
-    /// The laptop this was tested on: an 8 GB card and a 2560x1600 panel
-    /// at 240 Hz, the build known, DLSS's files not here.
+    /// The laptop this was tested on: an 8 GB NVIDIA RTX card and a
+    /// 2560x1600 panel at 240 Hz, the build known, DLSS's files not here.
     fn laptop() -> Context {
         Context {
             display: Some((2560, 1600)),
             refresh: Some(240.0),
             card_memory: 8 << 30,
+            rtx: true,
             known: true,
             structures: false,
             dlss: false,
@@ -1177,15 +1310,16 @@ mod tests {
     }
 
     /// Every value upscaling offers reads with what it comes to on the
-    /// laptop's 1440p output: the size DLSS draws and its share of the
-    /// output's pixels, DLAA every pixel, the game's own as the console;
-    /// the value set is marked; without DLSS's files each DLSS mode says
-    /// it needs them; an AMD FSR mode set by hand is listed at the end, not
-    /// honoured, as not in this build yet.
+    /// laptop's 1440p output: Ravana's choice first, DLSS Balanced there;
+    /// the size DLSS draws and its share of the output's pixels, DLAA every
+    /// pixel, the game's own as the console; the value set is marked;
+    /// without DLSS's files each DLSS mode says it needs them; an AMD FSR
+    /// mode set by hand is listed at the end, not honoured, as not in this
+    /// build yet.
     #[test]
     fn upscaling_choices_read_for_this_pc() {
         let mut config = config(PathBuf::from("home"));
-        config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
+        config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Balanced));
         let fetched = Context {
             dlss: true,
             ..laptop()
@@ -1194,6 +1328,7 @@ mod tests {
         assert_eq!(
             read_out(&listed),
             [
+                "auto | DLSS Balanced · 1484x835 · 34% of the pixels",
                 "the game's own | as the console",
                 "DLAA | 2560x1440 · every pixel",
                 "DLSS Quality | 1706x960 · 44% of the pixels",
@@ -1203,17 +1338,17 @@ mod tests {
             ]
         );
         assert!(listed.iter().all(|choice| choice.honoured));
-        assert_eq!(listed[3].shown.brief, "1484x835");
+        assert_eq!(listed[4].shown.brief, "1484x835");
         let missing = choices(Setting::Upscaling, &config, laptop());
         assert_eq!(
-            missing[2].shown.note_text(),
+            missing[3].shown.note_text(),
             "needs its files · get DLSS below"
         );
-        assert_eq!(missing[2].shown.brief, "no files");
-        config.graphics.upscaling = Upscaling::Fsr(FsrMode::Quality);
+        assert_eq!(missing[3].shown.brief, "no files");
+        config.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
         let hand = choices(Setting::Upscaling, &config, fetched);
-        assert_eq!(hand.len(), 7);
-        let last = &hand[6];
+        assert_eq!(hand.len(), 8);
+        let last = &hand[7];
         assert!(last.current && !last.honoured);
         assert_eq!(
             (last.shown.note_text().as_str(), last.shown.brief.as_str()),
@@ -1221,10 +1356,69 @@ mod tests {
         );
     }
 
+    /// Left to Ravana, as by default, upscaling reads auto with what it
+    /// comes to and why: DLSS Balanced on the RTX card once DLSS's files are
+    /// here, the game's own while they are not, and the game's own on a card
+    /// that is not an RTX card; a value set reads as itself and wins; the
+    /// arrows step from auto to the game's own, written, and back, the key
+    /// taken out, and stop at auto.
+    #[test]
+    fn upscaling_left_to_ravana_reads_for_the_card() {
+        let mut config = config(PathBuf::from("home"));
+        let at = laptop();
+        let fetched = Context { dlss: true, ..at };
+        let other = Context {
+            rtx: false,
+            ..fetched
+        };
+        let read = |config: &Config, context| {
+            let read = shown(Setting::Upscaling, config, context);
+            let note = read.note_text();
+            (read.value, note, read.brief)
+        };
+        assert_eq!(
+            read(&config, fetched),
+            (
+                String::from("auto"),
+                String::from("DLSS Balanced · 1484x835 · 34% of the pixels"),
+                String::from("DLSS Balanced")
+            )
+        );
+        assert_eq!(
+            read(&config, at),
+            (
+                String::from("auto"),
+                String::from("the game's own · DLSS Balanced needs its files"),
+                String::from("the game's own")
+            )
+        );
+        assert_eq!(
+            read(&config, other).1,
+            "the game's own · DLSS needs an NVIDIA RTX card"
+        );
+        assert_eq!(
+            default_words(Setting::Upscaling, &config, at),
+            "auto by default"
+        );
+        assert!(choices(Setting::Upscaling, &config, at)[0].current);
+        assert_eq!(step(Setting::Upscaling, &mut config, at, true), NONE);
+        let changes = step(Setting::Upscaling, &mut config, at, false);
+        assert_eq!(
+            (changes[0].key, changes[0].value.as_deref()),
+            ("upscaling", Some("\"game\""))
+        );
+        assert_eq!(config.graphics.upscaling, Some(Upscaling::Game));
+        assert_eq!(read(&config, fetched).0, "the game's own");
+        assert_eq!(config.graphics.upscaling_runs(true, true), Upscaling::Game);
+        let changes = step(Setting::Upscaling, &mut config, at, true);
+        assert_eq!(changes[0].value, None);
+        assert_eq!(config.graphics.upscaling, None);
+    }
+
     /// The two-choice settings say briefly what each choice means; card
     /// memory offers auto and the card's sizes; the dark areas' share
-    /// lists six values around the one set; the presets and textures,
-    /// which a start cannot honour, list theirs unhonoured; and each
+    /// lists six values around the one set; the presets, each with the
+    /// settings it sets, and the textures list theirs honoured; and each
     /// setting names its default.
     #[test]
     fn every_setting_lists_its_choices() {
@@ -1282,11 +1476,11 @@ mod tests {
                 "performance | DLSS Performance · textures on demand"
             ]
         );
-        assert!(presets.iter().all(|choice| !choice.honoured));
+        assert!(presets.iter().all(|choice| choice.honoured));
         assert!(
             choices(Setting::Textures, &config, at)
                 .iter()
-                .all(|choice| !choice.honoured)
+                .all(|choice| choice.honoured)
         );
         assert_eq!(read(Setting::FrameRate).len(), 6);
         assert_eq!(read(Setting::FrameGeneration).len(), 6);
@@ -1295,33 +1489,66 @@ mod tests {
             "*auto | 2560x1440 for this display"
         );
         let words = |setting| default_words(setting, &config, at);
-        assert_eq!(words(Setting::Upscaling), "the game's own by default");
+        assert_eq!(words(Setting::Upscaling), "auto by default");
         assert_eq!(words(Setting::Preset), "as the console by default");
         assert_eq!(words(Setting::DarkAreas), "0.8 by default");
         assert_eq!(words(Setting::Warm), "built before play by default");
     }
 
-    /// The presets read back from the three settings they set; any other
-    /// mix reads custom, and the row says it is not in this build yet.
+    /// The presets read back from the three settings they set, the
+    /// upscaling left to Ravana read as what it chooses: the game's own
+    /// without DLSS's files, DLSS Balanced with them on the RTX card; any
+    /// other mix reads custom; a step from custom takes the first preset,
+    /// writing its three settings, the game's own upscaler by its key as
+    /// the default is Ravana's choice, the next steps the following ones,
+    /// and no step goes past either end.
     #[test]
     fn presets_read_back() {
         let mut config = config(PathBuf::from("home"));
-        assert_eq!(Preset::of(&config), Some(Preset::Console));
-        config.graphics.upscaling = Upscaling::Game;
-        assert_eq!(Preset::of(&config), Some(Preset::Console));
-        config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
-        assert_eq!(Preset::of(&config), Some(Preset::Balanced));
-        config.graphics.upscaling = Upscaling::Dlss(DlssMode::Performance);
+        let at = laptop();
+        let fetched = Context { dlss: true, ..at };
+        assert_eq!(Preset::of(&config, at), Some(Preset::Console));
+        assert_eq!(Preset::of(&config, fetched), Some(Preset::Balanced));
+        config.graphics.upscaling = Some(Upscaling::Game);
+        assert_eq!(Preset::of(&config, fetched), Some(Preset::Console));
+        config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Balanced));
+        assert_eq!(Preset::of(&config, at), Some(Preset::Balanced));
+        config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Performance));
         config.graphics.texture_detail = TextureDetail::OnDemand;
-        assert_eq!(Preset::of(&config), Some(Preset::Performance));
+        assert_eq!(Preset::of(&config, at), Some(Preset::Performance));
         config.graphics.frame_generation = FrameGeneration::Dlss2x;
-        assert_eq!(Preset::of(&config), None);
+        assert_eq!(Preset::of(&config, at), None);
         let read = shown(Setting::Preset, &config, laptop());
         assert_eq!(
             (read.value.as_str(), read.note_text().as_str()),
-            ("custom", NOT_YET_BRIEF)
+            ("custom", "the settings below")
         );
+        let written = |changes: Vec<Change>| -> Vec<(&str, Option<String>)> {
+            changes
+                .into_iter()
+                .map(|change| (change.key, change.value))
+                .collect()
+        };
+        let first = step(Setting::Preset, &mut config, at, false);
+        assert_eq!(Preset::of(&config, at), Some(Preset::Console));
+        assert_eq!(
+            written(first),
+            [
+                ("upscaling", Some(String::from("\"game\""))),
+                ("frame_generation", None),
+                ("texture_detail", None)
+            ]
+        );
+        assert_eq!(step(Setting::Preset, &mut config, laptop(), true), NONE);
+        for preset in &Preset::ALL[1..] {
+            assert_eq!(step(Setting::Preset, &mut config, at, false).len(), 3);
+            assert_eq!(Preset::of(&config, at), Some(*preset));
+        }
+        assert_eq!(config.graphics.texture_detail, TextureDetail::OnDemand);
         assert_eq!(step(Setting::Preset, &mut config, laptop(), false), NONE);
+        let back = step(Setting::Preset, &mut config, at, true);
+        assert_eq!(Preset::of(&config, at), Some(Preset::Balanced));
+        assert_eq!(written(back)[2], ("texture_detail", None));
     }
 
     /// Settings at auto read as what they come to on this PC: the output
@@ -1373,7 +1600,7 @@ mod tests {
     #[test]
     fn honours_what_the_runtime_takes() {
         let mut config = config(PathBuf::from("home"));
-        config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
+        config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Quality));
         config.graphics.frame_generation = FrameGeneration::Dlss4x;
         config.display = DisplayMode::Borderless;
         let at = laptop();
@@ -1388,7 +1615,7 @@ mod tests {
             "1706x960 · 44% of the pixels"
         );
         let mut fsr = config.clone();
-        fsr.graphics.upscaling = Upscaling::Fsr(FsrMode::Quality);
+        fsr.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
         assert_eq!(
             shown(Setting::Upscaling, &fsr, at).note_text(),
             NOT_YET_BRIEF
@@ -1408,7 +1635,7 @@ mod tests {
         );
         assert_eq!(
             shown(Setting::Textures, &config, at).note_text(),
-            NOT_YET_BRIEF
+            "on demand on this 8 GB card"
         );
         assert_eq!(
             shown(Setting::DarkAreas, &config, at).note_text(),
@@ -1425,7 +1652,15 @@ mod tests {
             ("built before play", "play does not stall")
         );
         let before = config.clone();
-        assert_eq!(step(Setting::Textures, &mut config, at, false), NONE);
+        let textures = step(Setting::Textures, &mut config, at, false);
+        assert_eq!(
+            (textures[0].key, textures[0].value.as_deref()),
+            ("texture_detail", Some("\"all\""))
+        );
+        assert_eq!(
+            step(Setting::Textures, &mut config, at, true)[0].value,
+            None
+        );
         assert_eq!(config, before);
         let changes = step(Setting::DarkAreas, &mut config, at, true);
         assert_eq!(changes[0].value.as_deref(), Some("0.7"));
@@ -1523,9 +1758,10 @@ mod tests {
         assert_eq!(step(Setting::Console, &mut config, old, true), NONE);
     }
 
-    /// Case 1 of spec 15, the file's part: `upscaling = "auto"` reads as the
-    /// game's own, the default, so writing it back takes the key out; a
-    /// mode is written by its key, and frame generation the same way.
+    /// Case 1 of spec 15, the file's part: `upscaling = "auto"` leaves it to
+    /// Ravana, the default, so writing it back takes the key out; a mode,
+    /// the game's own among them, is written by its key, and frame
+    /// generation the same way.
     #[test]
     fn upscaling_keys_leave_at_the_default() {
         let folder = tempfile::tempdir().unwrap();
@@ -1537,13 +1773,13 @@ mod tests {
             ..ConfigOverrides::default()
         })
         .unwrap();
-        assert_eq!(config.graphics.upscaling, Upscaling::Game);
+        assert_eq!(config.graphics.upscaling, None);
         let cleared = writes(Setting::Upscaling, &config);
         assert_eq!(
             (cleared[0].key, cleared[0].value.as_deref()),
             ("upscaling", None)
         );
-        config.graphics.upscaling = Upscaling::Fsr(FsrMode::Balanced);
+        config.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Balanced));
         assert_eq!(
             writes(Setting::Upscaling, &config)[0].value.as_deref(),
             Some("\"fsr-balanced\"")
@@ -1563,14 +1799,15 @@ mod tests {
         );
     }
 
-    /// Reset puts back what a start honours, the dark areas' light, frame
-    /// generation and pipelines built before play among them, and keeps the
-    /// rest as the file holds it.
+    /// Reset puts back every setting a start honours, the dark areas'
+    /// light, frame generation, ray tracing, the textures and pipelines
+    /// built before play among them, each key taken out of the file.
     #[test]
-    fn reset_keeps_what_this_build_lacks() {
+    fn reset_puts_back_what_a_start_honours() {
         let mut config = config(PathBuf::from("home"));
-        config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
+        config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Quality));
         config.graphics.frame_generation = FrameGeneration::Dlss4x;
+        config.graphics.ray_tracing = RayTracing::Software;
         config.graphics.texture_detail = TextureDetail::All;
         config.graphics.dark_areas = Some(1.2);
         config.frame_rate = FrameRate::Sixty;
@@ -1578,12 +1815,13 @@ mod tests {
         config.warm = false;
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 9);
+        assert_eq!(cleared.len(), 11);
         assert_eq!(config.graphics.dark_areas, None);
-        assert_eq!(config.graphics.upscaling, Upscaling::Game);
+        assert_eq!(config.graphics.upscaling, None);
         assert_eq!(config.graphics.frame_generation, FrameGeneration::Off);
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Off);
         assert_eq!(config.frame_rate, FrameRate::Thirty);
-        assert_eq!(config.graphics.texture_detail, TextureDetail::All);
+        assert_eq!(config.graphics.texture_detail, TextureDetail::Auto);
         assert_eq!(config.console, Console::SeriesX);
         assert!(config.warm);
         assert!(cleared.iter().any(|change| change.key == "warm"));
@@ -1606,6 +1844,7 @@ mod tests {
             (Setting::Display, false),
             (Setting::Output, false),
             (Setting::CardMemory, false),
+            (Setting::RayTracing, false),
             (Setting::FrameRate, false),
             (Setting::FrameRate, false),
             (Setting::Warm, false),
@@ -1624,6 +1863,7 @@ mod tests {
         assert_eq!(read.display, DisplayMode::Windowed);
         assert_eq!(read.frame_rate, FrameRate::Sixty);
         assert!(!read.warm);
+        assert_eq!(read.graphics.ray_tracing, RayTracing::Software);
         assert_eq!(read.graphics, config.graphics);
         if std::env::var_os("RAVANA_OUTPUT").is_none() {
             assert_eq!(read.output, Output::P2160);
@@ -1639,6 +1879,7 @@ mod tests {
         assert!(!text.contains("frame_generation"), "{text}");
         assert!(!text.contains("frame_rate"), "{text}");
         assert!(!text.contains("vram_limit"), "{text}");
+        assert!(!text.contains("ray_tracing"), "{text}");
     }
 
     /// A card's memory reads in whole gigabytes, rounded up as cards are
@@ -1661,8 +1902,8 @@ mod tests {
     }
 
     /// The dark areas' light stands in for what the game's rays would bring,
-    /// so it is honoured with ray tracing off and on the shader cores while
-    /// the game's structures are not built, as now by default; with them
+    /// so it is honoured with ray tracing off, as by default, and on the
+    /// shader cores while the game's structures are not built; with them
     /// built, or on the ray-tracing hardware, it reads only with ray
     /// tracing off, offers its values unhonoured, keeps its value against
     /// the arrows, and says why; every other setting stays as it was.
@@ -1670,16 +1911,15 @@ mod tests {
     fn dark_areas_only_with_ray_tracing_off() {
         let mut config = config(PathBuf::from("home"));
         let at = laptop();
-        assert_eq!(config.graphics.ray_tracing, RayTracing::Software);
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Off);
         assert!(honoured(Setting::DarkAreas, &config, at));
         assert_eq!(why_not(Setting::DarkAreas, &config, at), None);
-        config.graphics.ray_tracing = RayTracing::Off;
+        config.graphics.ray_tracing = RayTracing::Software;
         assert!(honoured(Setting::DarkAreas, &config, at));
         let built = Context {
             structures: true,
             ..at
         };
-        config.graphics.ray_tracing = RayTracing::Software;
         assert!(!honoured(Setting::DarkAreas, &config, built));
         config.graphics.ray_tracing = RayTracing::Hardware;
         for context in [at, built] {
@@ -1706,13 +1946,94 @@ mod tests {
             assert_eq!(step(Setting::DarkAreas, &mut config, context, false), NONE);
             assert_eq!(config, before);
         }
-        assert_eq!(why_not(Setting::Textures, &config, at), Some(NOT_YET));
+        assert_eq!(why_not(Setting::Textures, &config, at), None);
         assert!(
             Setting::ALL
                 .into_iter()
                 .filter(|setting| *setting != Setting::DarkAreas)
                 .all(|setting| applies(setting, &config, built))
         );
+    }
+
+    /// Ray tracing reads off by default, with no rays and dark areas filled
+    /// in; lists the shader cores, noted slow, and the card's hardware as
+    /// not in this build yet, which the arrows never reach; steps to the
+    /// shader cores and back, stopping at the ends, writing the key and
+    /// taking it out at off; set to the hardware by hand it reads not yet,
+    /// and a step takes it back to off; and the dark areas follow it.
+    #[test]
+    fn ray_tracing_steps_off_and_on_the_shader_cores() {
+        let mut config = config(PathBuf::from("home"));
+        let at = laptop();
+        let read = shown(Setting::RayTracing, &config, at);
+        assert_eq!(
+            (read.value.as_str(), read.note_text().as_str()),
+            ("off", "no rays · dark areas filled in")
+        );
+        assert!(honoured(Setting::RayTracing, &config, at));
+        assert_eq!(why_not(Setting::RayTracing, &config, at), None);
+        assert_eq!(
+            default_words(Setting::RayTracing, &config, at),
+            "off by default"
+        );
+        let listed = choices(Setting::RayTracing, &config, at);
+        assert_eq!(
+            read_out(&listed),
+            [
+                "*off | no rays · dark areas filled in",
+                "on the shader cores | slow · the console's picture",
+                "hardware | not in this build yet"
+            ]
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .map(|choice| choice.honoured)
+                .collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        assert_eq!(step(Setting::RayTracing, &mut config, at, true), NONE);
+        let changes = step(Setting::RayTracing, &mut config, at, false);
+        assert_eq!(
+            (
+                changes[0].table,
+                changes[0].key,
+                changes[0].value.as_deref()
+            ),
+            ("graphics", "ray_tracing", Some("\"software\""))
+        );
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Software);
+        assert_eq!(
+            shown(Setting::RayTracing, &config, at).note_text(),
+            "slow · the console's picture"
+        );
+        assert_eq!(step(Setting::RayTracing, &mut config, at, false), NONE);
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Software);
+        let changes = step(Setting::RayTracing, &mut config, at, true);
+        assert_eq!(
+            (changes[0].key, changes[0].value.as_deref()),
+            ("ray_tracing", None)
+        );
+        config.graphics.ray_tracing = RayTracing::Hardware;
+        let read = shown(Setting::RayTracing, &config, at);
+        assert_eq!(
+            (
+                read.value.as_str(),
+                read.note_text().as_str(),
+                read.brief.as_str()
+            ),
+            ("hardware", NOT_YET_BRIEF, NOT_YET_BRIEF)
+        );
+        assert!(
+            choices(Setting::RayTracing, &config, at)
+                .iter()
+                .any(|choice| choice.current && !choice.honoured)
+        );
+        assert!(!honoured(Setting::DarkAreas, &config, at));
+        let changes = step(Setting::RayTracing, &mut config, at, false);
+        assert_eq!(changes[0].value, None);
+        assert_eq!(config.graphics.ray_tracing, RayTracing::Off);
+        assert!(honoured(Setting::DarkAreas, &config, at));
     }
 
     /// A setting handed in whose console value is known reads its value

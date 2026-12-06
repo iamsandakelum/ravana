@@ -5,6 +5,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::alike::Alike;
 use super::ballot::{host_wave_read, reads_mask_number, uniform_test};
 use super::cross::{crosses_halves, reads_console_lanes, reads_lanes};
 use super::exchange::{reserve_exchanges, reserve_mesh_pairs};
@@ -265,6 +266,12 @@ pub(super) struct Attempt<'a> {
     /// The regions of the branches each lane takes its own way, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) regions: OnceCell<Option<Regions>>,
+    /// The lane masks and the SCCs saying some lane of one is set that each
+    /// block writes and instructions of other blocks read as numbers, by
+    /// block, made once asked for.
+    pub(super) read_later: OnceCell<Vec<Vec<Value>>>,
+    /// The values of the joins something reads, made once asked for.
+    pub(super) joins_read: OnceCell<FastSet<Value>>,
     /// Whether every thread of the group runs each block alike, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) group_alike: OnceCell<Option<Vec<bool>>>,
@@ -319,6 +326,16 @@ fn host_mask_reads(stage: Stage, ir: &Program, lanes: &LaneForm, defs: &[Def]) -
         }
     }
     read
+}
+
+/// The instructions inside the primitive-ordered sections of `ir` where
+/// `native` is a pixel program; none for any other stage.
+fn ordered_of(native: &native::Program, ir: &Program) -> BTreeSet<Site> {
+    if native.stage == Stage::Ps {
+        super::ordered::ordered_section(ir)
+    } else {
+        BTreeSet::new()
+    }
 }
 
 impl<'a> Attempt<'a> {
@@ -396,11 +413,7 @@ impl<'a> Attempt<'a> {
             folded: None,
             queries: FastMap::default(),
             structures: BTreeMap::new(),
-            ordered: if native.stage == Stage::Ps {
-                super::ordered::ordered_section(ir)
-            } else {
-                BTreeSet::new()
-            },
+            ordered: ordered_of(native, ir),
             held: false,
             modes: input.modes,
             wave: laid.wave,
@@ -409,6 +422,8 @@ impl<'a> Attempt<'a> {
             needs: laid.needs,
             order: laid.order,
             regions: OnceCell::new(),
+            read_later: OnceCell::new(),
+            joins_read: OnceCell::new(),
             group_alike: OnceCell::new(),
             section_reads: FastMap::default(),
             minima: FastMap::default(),
@@ -460,6 +475,11 @@ impl<'a> Attempt<'a> {
         }
         if self.native.stage == Stage::Ps
             && let Some(reason) = super::pixel::mixed_rows(&self.out.inputs)
+        {
+            return (Err(refused(0, reason)), self.needs);
+        }
+        if self.modes.lane_pairs
+            && let Err(reason) = self.out.pair_lanes(self.meeting_mode())
         {
             return (Err(refused(0, reason)), self.needs);
         }
@@ -577,6 +597,7 @@ impl<'a> Attempt<'a> {
                 None => place += 1,
             }
         }
+        self.numbers_at_end(block);
         if self.planned_meeting(block, false) {
             self.meet();
         }
@@ -841,7 +862,9 @@ impl Laid {
     /// needs its own bit of a mask held as a number, `group` is the
     /// program's thread group, `defs` what defines each value. A compute
     /// program whose only reads of other lanes are first-lane reads keeps
-    /// its host lanes where its console waves cannot run as two host waves.
+    /// its host lanes where its console waves cannot run as two host waves;
+    /// with alike first-lane reads, a first-lane read of a value alike in
+    /// every lane does not count as reading other lanes.
     ///
     /// # Errors
     ///
@@ -857,7 +880,8 @@ impl Laid {
         let native = input.native;
         let prepared = input.prepared;
         let (ir, lanes) = (&prepared.program, &prepared.lanes);
-        let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared));
+        let alike = alike_reads(prepared, input.switches.firstlane_alike);
+        let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared, &alike));
         let lone = console_lanes && !held && ir.wave64 && !reads_wide_lanes(prepared);
         if native.lds_bytes >= 4 {
             out.reserve_shared(native.lds_bytes / 4);
@@ -875,14 +899,20 @@ impl Laid {
             out,
             input,
             (console_lanes, held),
-            (threads, &order),
+            (threads, &order, &alike),
             &mut needs,
         );
         let fallen = lone && matches!(laid, Ok((_, None)));
         if fallen {
             needs.clear();
             out.wave_size = None;
-            laid = waves(out, input, (false, held), (threads, &order), &mut needs);
+            laid = waves(
+                out,
+                input,
+                (false, held),
+                (threads, &order, &alike),
+                &mut needs,
+            );
         } else if console_lanes {
             exchanges.clear();
         }
@@ -906,19 +936,56 @@ impl Laid {
 /// in waves of 64 lanes, by a lane count, read or write, a swizzle, a
 /// permute, a permlane, a DPP read, a mask read as a number, a branch
 /// taken by whole waves, or a first-lane read no waterfall loop serves; in
-/// waves of 32, by any of those, a first-lane read included.
-fn reads_console(prepared: &Prepared) -> bool {
+/// waves of 32, by any of those, a first-lane read included. A first-lane
+/// read at a site of `alike` reads a value alike in every lane, which
+/// needs no lane of another.
+fn reads_console(prepared: &Prepared, alike: &FastSet<Site>) -> bool {
     let (ir, lanes) = (&prepared.program, &prepared.lanes);
     if ir.wave64 {
-        return reads_wide_lanes(prepared) || reads_first_lanes(prepared);
+        return reads_wide_lanes(prepared) || reads_first_lanes(prepared, alike);
     }
     !lanes.wide.is_empty()
         || !lanes.host.is_empty()
-        || ir
-            .blocks
+        || sites(ir).any(|(site, op)| {
+            (reads_lanes(op) && !served(prepared, op, site, alike)) || reads_mask_number(op, lanes)
+        })
+}
+
+/// Each instruction of `ir` with its site, in block and instruction order.
+fn sites(ir: &Program) -> impl Iterator<Item = (Site, &Op)> {
+    ir.blocks.iter().enumerate().flat_map(|(block, body)| {
+        body.ops
             .iter()
-            .flat_map(|block| &block.ops)
-            .any(|op| (reads_lanes(op) && !served(prepared, op)) || reads_mask_number(op, lanes))
+            .enumerate()
+            .map(move |(op, instruction)| (Site { block, op }, instruction))
+    })
+}
+
+/// The sites of the first-lane reads of the program `prepared` readies
+/// whose source is alike in every lane of the console wave present, where
+/// `taken`; none otherwise.
+fn alike_reads(prepared: &Prepared, taken: bool) -> FastSet<Site> {
+    let ir = &prepared.program;
+    let reads: Vec<Site> = sites(ir)
+        .filter(|(_, op)| op.machine.name() == "v_readfirstlane_b32")
+        .map(|(site, _)| site)
+        .collect();
+    if !taken || reads.is_empty() {
+        return FastSet::default();
+    }
+    let defs = ir.defs();
+    let (_, place) = reverse_postorder(ir);
+    let alike = Alike {
+        ir,
+        lanes: &prepared.lanes,
+        io: &prepared.io,
+        defs: &defs,
+        place: &place,
+    };
+    reads
+        .into_iter()
+        .filter(|&site| alike.source(ir.op(site), site.block))
+        .collect()
 }
 
 /// Whether the program `prepared` readies, in waves of 64 lanes, reads
@@ -937,24 +1004,24 @@ fn reads_wide_lanes(prepared: &Prepared) -> bool {
             .any(|op| reads_console_lanes(op) || reads_mask_number(op, lanes))
 }
 
-/// Whether `op` writes a value a waterfall loop's first-lane read makes, or
-/// a first-lane read of descriptor words every lane keeps alike.
-fn served(prepared: &Prepared, op: &Op) -> bool {
-    op.writes.iter().any(|(_, written)| {
-        prepared.trace.waterfall.reads.contains(written)
-            || prepared.trace.kept_reads.binary_search(written).is_ok()
-    })
+/// Whether `op`, at `site`, writes a value a waterfall loop's first-lane
+/// read makes, or is a first-lane read of descriptor words every lane keeps
+/// alike, or one at a site of `alike`, of a value alike in every lane.
+fn served(prepared: &Prepared, op: &Op, site: Site, alike: &FastSet<Site>) -> bool {
+    alike.contains(&site)
+        || op.writes.iter().any(|(_, written)| {
+            prepared.trace.waterfall.reads.contains(written)
+                || prepared.trace.kept_reads.binary_search(written).is_ok()
+        })
 }
 
 /// Whether the program `prepared` readies reads a value's first lane where
-/// no waterfall loop serves the read.
-fn reads_first_lanes(prepared: &Prepared) -> bool {
-    prepared
-        .program
-        .blocks
-        .iter()
-        .flat_map(|block| &block.ops)
-        .any(|op| op.machine.name() == "v_readfirstlane_b32" && !served(prepared, op))
+/// no waterfall loop serves the read, other than at a site of `alike`,
+/// whose value is alike in every lane.
+fn reads_first_lanes(prepared: &Prepared, alike: &FastSet<Site>) -> bool {
+    sites(&prepared.program).any(|(site, op)| {
+        op.machine.name() == "v_readfirstlane_b32" && !served(prepared, op, site, alike)
+    })
 }
 
 /// The console wave a program's lanes are lowered for, and how its
@@ -966,8 +1033,8 @@ fn reads_first_lanes(prepared: &Prepared) -> bool {
 /// wave a program lowered with its console's lanes, or such a group, runs
 /// in is asked for. The first pair says whether the program reads other
 /// lanes and whether a lane needs its own bit of a mask held as a number;
-/// the second gives the threads of its group and the order of its LDS
-/// accesses.
+/// the second gives the threads of its group, the order of its LDS
+/// accesses and the first-lane reads of values alike in every lane.
 ///
 /// # Errors
 ///
@@ -977,7 +1044,7 @@ fn waves(
     out: &mut Builder,
     input: &LowerInput<'_>,
     (console_lanes, held): (bool, bool),
-    (threads, order): (u32, &LdsOrder),
+    (threads, order, alike): (u32, &LdsOrder, &FastSet<Site>),
     needs: &mut BTreeSet<usize>,
 ) -> Result<(u32, Option<Halves>), &'static str> {
     let native = input.native;
@@ -997,7 +1064,7 @@ fn waves(
                 || !lanes.wide.is_empty()
                 || !lanes.host.is_empty()
                 || ops.any(|op| crosses_halves(op) || reads_mask_number(op, lanes)),
-            first_lanes: reads_first_lanes(input.prepared),
+            first_lanes: reads_first_lanes(input.prepared, alike),
             shares,
             unordered: &order.unordered,
             pairs: input.modes.pairs,

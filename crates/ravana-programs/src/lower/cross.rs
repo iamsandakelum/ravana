@@ -9,19 +9,16 @@
 //! console lane, its flat id's place in its console wave. A program in
 //! waves of 64 lanes waits for the halves' exchange.
 
+use super::alike::Alike;
 use super::attempt::{Attempt, Form};
 use super::halves::{HALF_FIRST_LANE, LOCAL_WRITE};
 use super::scalar::field;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
-use crate::front::ir::{Def, Op, Site, Value};
-use crate::hash::{FastMap, FastSet};
-use crate::isa::Encoding;
-use crate::isa::effects::{Register, effects};
+use crate::front::ir::{Def, Op};
+use crate::isa::effects::Register;
 use crate::isa::fields::Field;
-use crate::lanes::bdd::{Atom, Meet, Node};
 use crate::native::{Stage, StageIo};
-use crate::stage_io::Meaning;
 
 /// Why a cross-lane operation of a program other than compute is refused.
 const OUTSIDE_COMPUTE: &str = "a cross-lane operation outside compute";
@@ -49,23 +46,6 @@ const CROSS_LANE: [&str; 7] = [
     "v_permlane16_b32",
     "v_permlanex16_b32",
 ];
-
-/// How many values a test of a value alike in every lane follows.
-const ALIKE_VALUES: usize = 4096;
-
-/// How many pairs of a lane boolean and what holds a test of whether the
-/// boolean is alike among those lanes weighs before taking it as not.
-const ALIKE_PAIRS: usize = 1 << 14;
-
-/// The splits a test of whether a guard holds in every lane present may
-/// make.
-const GUARD_SPLITS: u32 = 1 << 12;
-
-/// The registers of `EXEC`, which every vector operation reads.
-const EXEC_DWORDS: [Register; 2] = [Register::scalar(126), Register::scalar(127)];
-
-/// The loads whose result is alike in every lane where their address is.
-const ALIKE_LOADS: [&str; 3] = ["buffer_load", "tbuffer_load", "global_load"];
 
 /// The vector instructions that add into their destination's old value.
 const ACCUMULATING: [&str; 6] = [
@@ -494,19 +474,14 @@ impl Attempt<'_> {
     /// console wave present at it, a VGPR's or not: every lane entering
     /// its block holds what the block's reach says.
     fn alike_source(&self, op: &Op) -> bool {
-        let known = self
-            .lanes
-            .reach
-            .get(self.site.block)
-            .copied()
-            .unwrap_or(Node::TRUE);
-        match op.fields.sources[0] {
-            Some(Field::Vector { register, .. }) => op
-                .read(Register::vector(u16::from(register)))
-                .is_some_and(|value| self.alike(value, known)),
-            Some(_) => true,
-            None => false,
+        Alike {
+            ir: self.ir,
+            lanes: self.lanes,
+            io: self.io,
+            defs: &self.defs,
+            place: &self.place,
         }
+        .source(op, self.site.block)
     }
 
     /// Lowers a first-lane read `op` of a value alike in every lane: the
@@ -519,223 +494,6 @@ impl Attempt<'_> {
         let value = self.dword(op, field(op, 0)?, 0)?;
         self.write_scalars(op, value);
         Ok(())
-    }
-
-    /// Whether `value` is alike in every lane of the console wave where
-    /// `known` holds: every value its VGPR sources reach, at most a bound of
-    /// them, is alike there by its input, join or write. The compiler
-    /// keeps wave-uniform data in VGPRs so and takes it back with
-    /// `v_readfirstlane_b32`.
-    fn alike(&self, value: Value, known: Node) -> bool {
-        let mut seen = FastSet::default();
-        let mut weighed = FastMap::default();
-        let mut pending = vec![value];
-        while let Some(value) = pending.pop() {
-            if !seen.insert(value) {
-                continue;
-            }
-            if seen.len() > ALIKE_VALUES {
-                return false;
-            }
-            let alike = match self.defs.get(value.0 as usize) {
-                Some(&Def::Input(register)) => self.alike_input(register, value),
-                Some(&Def::Phi { block, index }) => {
-                    self.alike_join((block, index), known, &mut pending, &mut weighed)
-                }
-                Some(&Def::Op { site, .. }) => {
-                    self.alike_write(site, known, &mut pending, &mut weighed)
-                }
-                _ => false,
-            };
-            if !alike {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Whether the input register `register`, entering as `value`, holds
-    /// the same in every lane: an SGPR other than SCC, a VGPR the stage
-    /// loads nothing into, which starts at 0, or the mesh group's.
-    fn alike_input(&self, register: Register, value: Value) -> bool {
-        if !register.is_vector() {
-            return register != Register::SCC;
-        }
-        matches!(self.io.inputs.get(&value), None | Some(Meaning::MeshGroup))
-    }
-
-    /// Whether the VGPR join `index` of `block` is alike where `known` holds
-    /// and its arguments are, which go to `pending`, `weighed` keeping the
-    /// lane booleans weighed: every predecessor reached is one every lane
-    /// of the console wave where `known` holds runs or none does, by SCCs
-    /// alone, and none closes a loop, so those lanes all enter the join
-    /// from one of them.
-    fn alike_join(
-        &self,
-        (block, index): (usize, usize),
-        known: Node,
-        pending: &mut Vec<Value>,
-        weighed: &mut FastMap<(Node, Node), bool>,
-    ) -> bool {
-        let ir = self.ir;
-        let Some(join) = ir.blocks.get(block) else {
-            return false;
-        };
-        let Some(phi) = join.phis.get(index) else {
-            return false;
-        };
-        let here = self.place.get(block).copied().unwrap_or(usize::MAX);
-        for (&predecessor, &argument) in join.predecessors.iter().zip(&phi.arguments) {
-            let place = self.place.get(predecessor).copied().unwrap_or(usize::MAX);
-            if place == usize::MAX {
-                continue;
-            }
-            let every = self
-                .lanes
-                .reach
-                .get(predecessor)
-                .is_some_and(|&reach| !self.varies_within(reach, known, weighed));
-            if place >= here || !every {
-                return false;
-            }
-            pending.push(argument);
-        }
-        true
-    }
-
-    /// Whether the write at `site` is alike where `known` holds and the VGPR
-    /// values it reads are, which go to `pending`, `weighed` keeping the
-    /// lane booleans weighed: a scalar instruction's; or one whose guard
-    /// holds wherever `known` does, of a vector operation with no lane
-    /// shuffle, part-dword selection or lane operation, or of a load from
-    /// an address, whose masks read are alike there. Such a write reaches
-    /// every lane present, so its destination's old value counts only where
-    /// an operand names it, or the instruction accumulates into it or keeps
-    /// a half of it.
-    fn alike_write(
-        &self,
-        site: Site,
-        known: Node,
-        pending: &mut Vec<Value>,
-        weighed: &mut FastMap<(Node, Node), bool>,
-    ) -> bool {
-        let ir = self.ir;
-        let Some(op) = ir
-            .blocks
-            .get(site.block)
-            .and_then(|block| block.ops.get(site.op))
-        else {
-            return false;
-        };
-        let name = op.machine.name();
-        let plain = match op.machine.encoding {
-            Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk | Encoding::Smem => {
-                return true;
-            }
-            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 | Encoding::Vop3p => {
-                op.fields.modifiers.dpp.is_none()
-                    && op.fields.modifiers.sdwa.is_none()
-                    && !name.starts_with("v_mbcnt")
-                    && !name.starts_with("v_cmpx")
-                    && !name.contains("lane")
-            }
-            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Global => {
-                ALIKE_LOADS.iter().any(|load| name.starts_with(load))
-            }
-            _ => false,
-        };
-        let guarded = self
-            .lanes
-            .guards
-            .get(site.block)
-            .and_then(|guards| guards.get(site.op))
-            .copied()
-            .flatten()
-            .is_some_and(|node| node != Node::TRUE && !self.holds_within(node, known));
-        if !plain || guarded {
-            return false;
-        }
-        let Ok(Some(access)) = effects(&op.machine, &op.fields, ir.wave64, ir.vgprs) else {
-            return false;
-        };
-        let keeps = keeps_old(name);
-        for &(register, read) in &op.reads {
-            if register.is_vector() {
-                if keeps || access.reads.contains(&register) {
-                    pending.push(read);
-                }
-            } else if !EXEC_DWORDS.contains(&register)
-                && self.followed_mask(read)
-                && !self.alike_mask(read, known, weighed)
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Whether the mask dword `value` has the same bit in every lane where
-    /// `known` holds: its lane boolean tests only SCCs there, `weighed`
-    /// keeping the lane booleans weighed.
-    fn alike_mask(
-        &self,
-        value: Value,
-        known: Node,
-        weighed: &mut FastMap<(Node, Node), bool>,
-    ) -> bool {
-        let lanes = self.lanes;
-        let low = lanes.highs.get(&value).copied().unwrap_or(value);
-        lanes
-            .masks
-            .get(&low)
-            .is_some_and(|&node| !self.varies_within(node, known, weighed))
-    }
-
-    /// Whether the lane boolean `node` may differ between two lanes where
-    /// `known` holds, of one console wave: it tests a fact of the lane other
-    /// than an SCC that `known` leaves open. `weighed` keeps the pairs
-    /// weighed; past a bound of them it may.
-    fn varies_within(
-        &self,
-        node: Node,
-        known: Node,
-        weighed: &mut FastMap<(Node, Node), bool>,
-    ) -> bool {
-        if known == Node::FALSE || node.is_constant() {
-            return false;
-        }
-        if let Some(&found) = weighed.get(&(node, known)) {
-            return found;
-        }
-        if weighed.len() > ALIKE_PAIRS {
-            return true;
-        }
-        let store = &self.lanes.store;
-        let variable = store.variable(node).min(store.variable(known));
-        let (low, high) = store.cofactors(node, variable);
-        let (outside, inside) = store.cofactors(known, variable);
-        let scc = matches!(store.atom_of(variable), Some((Atom::Uniform(_), _)));
-        let varies = if scc || low == high {
-            self.varies_within(low, outside, weighed) || self.varies_within(high, inside, weighed)
-        } else if outside == Node::FALSE {
-            self.varies_within(high, inside, weighed)
-        } else if inside == Node::FALSE {
-            self.varies_within(low, outside, weighed)
-        } else {
-            true
-        };
-        weighed.insert((node, known), varies);
-        varies
-    }
-
-    /// Whether the guard `guard` holds in every lane where `known` does: no
-    /// lane meets `known` without it, within a bound of splits.
-    fn holds_within(&self, guard: Node, known: Node) -> bool {
-        self.lanes
-            .store
-            .meet_inside(&[(known, true), (guard, false)], GUARD_SPLITS, None)
-            .0
-            == Meet::Never
     }
 
     /// Records `value` as every dword `op` writes, without a guard.

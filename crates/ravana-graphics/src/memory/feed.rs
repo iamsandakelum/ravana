@@ -20,10 +20,18 @@
 //!
 //! The feed's lock holds what the feed holds; upload memory is made with
 //! no lock held, as every submission takes the lock, and a range waiting
-//! for it is worked out again under the lock before it is cut.
+//! for it is worked out again under the lock before it is cut. An
+//! announcement cuts its pieces and queues their copies under the lock, in
+//! the order cut, then takes the bytes into them with the lock let go and
+//! marks them taken under it again, so the title's threads announcing
+//! together wait for none of one another's bytes; a submission sends every
+//! copy cut before it began, waiting for the bytes of those still being
+//! taken, so copies go up in the order cut and none before its bytes. A
+//! copy cut later takes bytes no older than its own announcement, which
+//! comes after every write it announces, so the card ends with the newest.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -117,7 +125,8 @@ const PARTLY_READ: usize = 2 * EVENTS + 4;
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// A copy queued: `length` bytes of `piece` to `at` in the card buffer.
+/// A copy queued: `length` bytes of `piece` to `at` in the card buffer,
+/// numbered in the order the pieces were cut.
 #[derive(Debug)]
 struct Queued {
     /// The upload memory its bytes lie in.
@@ -126,6 +135,26 @@ struct Queued {
     at: u64,
     /// How many.
     length: u64,
+    /// Its number, in the order pieces are cut.
+    number: u64,
+    /// Whether its bytes are in its piece: an announcement takes them with
+    /// the lock let go once the piece is cut.
+    taken: bool,
+}
+
+/// A copy an announcement cut and queued, whose bytes it takes with the
+/// feed's lock let go: its number, the title address its bytes come from,
+/// where they go in upload memory and how many.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    /// The copy's number.
+    number: u64,
+    /// The title address of its first byte.
+    from: usize,
+    /// Where its bytes go in upload memory.
+    into: usize,
+    /// How many bytes.
+    length: usize,
 }
 
 /// The card buffer's title range.
@@ -137,19 +166,25 @@ struct Heap {
     end: usize,
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes
-/// and queues its copy under it, so copies are queued in the order their
-/// bytes were taken, whatever threads announce.
+/// What the feed holds, under one lock: an announcement cuts its pieces
+/// and queues their copies under it, so copies are queued in the order
+/// cut, whatever threads announce, and takes their bytes after.
 #[derive(Debug)]
 struct Feed {
     /// The card buffer's range, once made.
     heap: Option<Heap>,
-    /// The copies waiting for a submission.
+    /// The copies waiting for a submission, in the order cut.
     queued: Vec<Queued>,
     /// The upload memory the bytes are taken into.
     arenas: Arenas,
     /// The ranges only the card writes, `[from, to)`, sorted and apart.
     cards_own: Vec<(usize, usize)>,
+    /// The number the next copy cut takes.
+    next: u64,
+    /// The number of the first copy queued; the next's while none is.
+    front: u64,
+    /// The sends waiting for the bytes of copies cut before them.
+    waiting: u32,
 }
 
 /// The feed.
@@ -158,7 +193,14 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     queued: Vec::new(),
     arenas: Arenas::new(),
     cards_own: Vec::new(),
+    next: 0,
+    front: 0,
+    waiting: 0,
 });
+
+/// Told, while a send waits, when an announcement has taken its copies'
+/// bytes.
+static TAKEN: Condvar = Condvar::new();
 
 /// The feed, its lock taken.
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -230,6 +272,7 @@ pub fn feeding(start: u64, length: u64) -> bool {
 /// a copy of its own, as other title memory; said once.
 pub fn refused(start: u64, length: u64, why: &str) {
     if !NOT_FED.swap(true, Ordering::AcqRel) {
+        super::table::answers_moved();
         tracing::info!(target: "d3d12", start = format_args!("{start:#x}"), length, why, "the title's graphics heap is not fed, its buffers have copies of their own");
     }
 }
@@ -364,6 +407,7 @@ fn fill(host: &Host, copy: &Arc<Copy>) -> bool {
     let _ = FED.set(Arc::clone(copy));
     RANGE[0].store(start, Ordering::Release);
     RANGE[1].store(start.saturating_add(length), Ordering::Release);
+    super::table::answers_moved();
     drop(held);
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
@@ -373,10 +417,63 @@ fn fill(host: &Host, copy: &Arc<Copy>) -> bool {
 }
 
 impl Feed {
+    /// The copy of title bytes `[from, to)` of the heap, whose card buffer
+    /// starts at title address `start`, queued with the next number, its
+    /// piece of upload memory cut and its bytes not taken yet; upload
+    /// memory `made` with the lock let go taken first.
+    ///
+    /// # Errors
+    ///
+    /// What is wanted where the range needs upload memory not made yet;
+    /// nothing was cut or queued.
+    fn cut(
+        &mut self,
+        start: usize,
+        (from, to): (usize, usize),
+        made: &mut Option<Made>,
+    ) -> Result<Cut, Want> {
+        let length = u64::try_from(to - from).unwrap_or(u64::MAX);
+        let piece = self.arenas.cut_from(length, made, copy_queue::finished())?;
+        let number = self.next;
+        self.next += 1;
+        let cut = Cut {
+            number,
+            from,
+            into: piece.cpu(),
+            length: to - from,
+        };
+        self.queued.push(Queued {
+            piece,
+            at: u64::try_from(from - start).unwrap_or(0),
+            length,
+            number,
+            taken: false,
+        });
+        QUEUED.store(true, Ordering::Release);
+        Ok(cut)
+    }
+
+    /// The copies `cuts` have their bytes: marked so, and a send waiting
+    /// for them told.
+    fn mark(&mut self, cuts: &[Cut]) {
+        for cut in cuts {
+            let place = cut
+                .number
+                .checked_sub(self.front)
+                .and_then(|place| usize::try_from(place).ok());
+            if let Some(queued) = place.and_then(|place| self.queued.get_mut(place)) {
+                queued.taken = true;
+            }
+        }
+        if self.waiting > 0 {
+            TAKEN.notify_all();
+        }
+    }
+
     /// Title bytes `[from, to)` of the heap, whose card buffer starts at
-    /// title address `start`, taken into upload memory, and their copy
-    /// queued, in this one section of the lock; upload memory `made` with
-    /// the lock let go taken first.
+    /// title address `start`, taken into upload memory and their copy
+    /// queued, in this one section of the lock, as the first fill does;
+    /// upload memory `made` with the lock let go taken first.
     ///
     /// # Errors
     ///
@@ -385,28 +482,48 @@ impl Feed {
     fn queue(
         &mut self,
         start: usize,
-        (from, to): (usize, usize),
+        range: (usize, usize),
         made: &mut Option<Made>,
     ) -> Result<(), Want> {
-        let length = u64::try_from(to - from).unwrap_or(u64::MAX);
-        let piece = self.arenas.cut_from(length, made, copy_queue::finished())?;
-        take(from, &piece, to - from);
-        self.queued.push(Queued {
-            piece,
-            at: u64::try_from(from - start).unwrap_or(0),
-            length,
-        });
-        QUEUED.store(true, Ordering::Release);
+        let cut = self.cut(start, range, made)?;
+        take(cut);
+        self.mark(&[cut]);
         Ok(())
+    }
+
+    /// Whether every copy numbered below `until` has its bytes.
+    fn taken_before(&self, until: u64) -> bool {
+        self.queued
+            .iter()
+            .take_while(|queued| queued.number < until)
+            .all(|queued| queued.taken)
+    }
+
+    /// The copies numbered below `until`, each with its bytes, taken out of
+    /// the queue in the order cut; the feed still marked queued where copies
+    /// cut since are left.
+    fn take_before(&mut self, until: u64) -> Vec<Queued> {
+        let ready = self
+            .queued
+            .iter()
+            .take_while(|queued| queued.number < until)
+            .count();
+        let queued: Vec<Queued> = self.queued.drain(..ready).collect();
+        self.front = self.queued.first().map_or(self.next, |left| left.number);
+        if !self.queued.is_empty() {
+            QUEUED.store(true, Ordering::Release);
+        }
+        queued
     }
 }
 
-/// Copies `length` bytes of title memory at `from` into `piece`, as a
-/// title read does: what cannot be read goes up as zeros, counted.
-fn take(from: usize, piece: &Piece, length: usize) {
-    let into = std::ptr::with_exposed_provenance_mut::<u8>(piece.cpu());
-    let place = unsafe { std::slice::from_raw_parts_mut(into, length) };
-    if !super::copy::read_whole(from, place) {
+/// Copies the bytes of title memory the copy `cut` takes into its upload
+/// memory, as a title read does: what cannot be read goes up as zeros,
+/// counted.
+fn take(cut: Cut) {
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(cut.into);
+    let place = unsafe { std::slice::from_raw_parts_mut(into, cut.length) };
+    if !super::copy::read_whole(cut.from, place) {
         count(PARTLY_READ, 1);
     }
 }
@@ -432,13 +549,15 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 
 /// The bytes of title memory `[address, address + length)` are final now,
 /// as `event` announced: cut to the heap's range, their copy into the card
-/// buffer is queued with the bytes as they are now, ahead of the next
-/// submission, and what lies in the card's own ranges is refused, counted.
-/// Before the card buffer is made they are dropped, counted, as its first
-/// fill carries them. Called from any title thread. Where a range needs
-/// upload memory not yet made, the lock is let go while it is made on
-/// `host` and the announcement goes on from that range with the lock taken
-/// again, the card's own ranges as they are then.
+/// buffer is queued ahead of the next submission, its piece of upload
+/// memory cut under the feed's lock and the bytes as they are now taken
+/// into it with the lock let go, then marked taken; what lies in the
+/// card's own ranges is refused, counted. Before the card buffer is made
+/// they are dropped, counted, as its first fill carries them. Called from
+/// any title thread. Where a range needs upload memory not yet made, the
+/// lock is let go while it is made on `host` and the announcement goes on
+/// from that range with the lock taken again, the card's own ranges as
+/// they are then.
 pub fn written(address: usize, length: usize, event: Event) {
     if length == 0 || !on() {
         return;
@@ -464,12 +583,14 @@ pub fn written(address: usize, length: usize, event: Event) {
         };
         let (from, to) = (at.max(heap.start), end.min(heap.end));
         let mut wanted: Option<(Want, usize)> = None;
+        let mut cuts = Vec::new();
         if from < to {
             let pieces = outside(from, to, &held.cards_own);
             let mut kept = 0;
             for (low, high) in pieces {
-                match held.queue(heap.start, (low, high), &mut made) {
-                    Ok(()) => {
+                match held.cut(heap.start, (low, high), &mut made) {
+                    Ok(cut) => {
+                        cuts.push(cut);
                         kept += high - low;
                         count(2 * event as usize, 1);
                         count(
@@ -494,6 +615,10 @@ pub fn written(address: usize, length: usize, event: Event) {
         }
         drop(held);
         drop(made.take());
+        if !cuts.is_empty() {
+            cuts.iter().copied().for_each(take);
+            feed().mark(&cuts);
+        }
         let Some((want, low)) = wanted else {
             return;
         };
@@ -543,15 +668,17 @@ pub fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Ahead of a submission's lists on `host`: every copy queued so far goes
-/// to the copy queue in the order queued, the host's queue behind them
-/// where the lists go to it, and the pieces of arenas they read noted
-/// taken by that send; buffers of their own are kept until it has run.
+/// Ahead of a submission's lists on `host`: every copy cut so far goes to
+/// the copy queue in the order cut, once the bytes of those an
+/// announcement is still taking are in, the host's queue behind them where
+/// the lists go to it, and the pieces of arenas they read noted taken by
+/// that send; buffers of their own are kept until it has run. Copies cut
+/// while it waits are left for the next send.
 pub fn send(host: &Host) {
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return;
     }
-    let queued = std::mem::take(&mut feed().queued);
+    let queued = take_until_now();
     let Some(copy) = FED.get() else {
         return;
     };
@@ -576,6 +703,20 @@ pub fn send(host: &Host) {
     for waiting in &queued {
         held.arenas.taken(waiting.piece.arena, value);
     }
+}
+
+/// The copies cut before now, taken out of the queue in the order cut once
+/// every one of them has its bytes, waiting meanwhile with the lock let go;
+/// the feed still marked queued where copies cut since are left.
+fn take_until_now() -> Vec<Queued> {
+    let mut held = feed();
+    let until = held.next;
+    while !held.taken_before(until) {
+        held.waiting += 1;
+        held = TAKEN.wait(held).unwrap_or_else(PoisonError::into_inner);
+        held.waiting -= 1;
+    }
+    held.take_before(until)
 }
 
 /// Tells what the feed queued in the last second, when the heap is fed:

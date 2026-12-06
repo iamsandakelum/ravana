@@ -4,7 +4,7 @@
 
 use ravana_programs::container::Tag;
 
-use super::{book_of, computes, cut, once, raw, write_book};
+use super::{book_of, computes, cut, images_of, once, raw, write_book};
 use crate::pipeline::book;
 use crate::pipeline::intern;
 use crate::pipeline::record::Record;
@@ -118,5 +118,28 @@ fn the_book_reads_as_the_runtimes() {
         std::fs::read(folder.join(book::PIPELINES)).unwrap(),
         pipelines_file
     );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The images read are the executable and then the libraries beside it in
+/// name order, Ravana's own left out and other files with them.
+#[test]
+fn images_are_the_executable_and_the_games_libraries() {
+    let folder = folder("images");
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in [
+        "game.exe",
+        "b.dll",
+        "A.DLL",
+        "ravana_runtime.dll",
+        "notes.txt",
+    ] {
+        std::fs::write(folder.join(name), [0]).unwrap();
+    }
+    let names: Vec<String> = images_of(&folder.join("game.exe"))
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["game.exe", "A.DLL", "b.dll"]);
     let _ = std::fs::remove_dir_all(&folder);
 }

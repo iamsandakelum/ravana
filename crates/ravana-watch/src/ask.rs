@@ -12,12 +12,67 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use ravana_core::switches::Number;
+
 use crate::log::LOG;
 use crate::quiet::{self, READ_ONLY, address_of};
 use crate::{guards, hooks, settings, views};
 
-/// Pages a batch group may reach past its end and still take a range in.
+/// Pages a batch group may reach past its end and still take a range in,
+/// unless `RAVANA_ASK_GAP_BLOCKS` names another count.
 const GROUP_GAP: u64 = 128;
+
+/// `RAVANA_ASK_GAP_BLOCKS`: the pages, of 64 KiB, a batch group may reach
+/// past its end and still take a range in, 1 or more; 128 without it.
+static ASK_GAP: Number = Number::new("RAVANA_ASK_GAP_BLOCKS");
+
+/// The pages a batch group may reach past its end and still take a range
+/// in, read once: what `RAVANA_ASK_GAP_BLOCKS` names, else [`GROUP_GAP`].
+fn group_gap() -> u64 {
+    static GAP: OnceLock<u64> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        ASK_GAP
+            .get()
+            .and_then(|gap| u64::try_from(gap).ok())
+            .filter(|&gap| gap >= 1)
+            .unwrap_or(GROUP_GAP)
+    })
+}
+
+/// The slowest kernel calls outside submission queries since they were
+/// last taken, at most [`SLOWEST`]: nanoseconds, start and bytes.
+static SLOWEST_OTHER: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
+
+/// How many of the slowest calls outside submission queries are kept.
+const SLOWEST: usize = 3;
+
+/// The slowest kernel calls outside submission queries since this was last
+/// asked, slowest first: start, bytes and nanoseconds each; none kept from
+/// then on.
+pub fn take_slowest_other() -> Vec<(usize, usize, u64)> {
+    std::mem::take(&mut *SLOWEST_OTHER.lock().unwrap_or_else(PoisonError::into_inner))
+        .into_iter()
+        .map(|(nanos, start, size)| (start, size, nanos))
+        .collect()
+}
+
+/// Keeps a kernel call outside submission queries of `size` bytes at
+/// `start` that took `nanos` among the slowest.
+fn keep_slowest(nanos: u64, (start, size): (usize, usize)) {
+    let mut kept = SLOWEST_OTHER.lock().unwrap_or_else(PoisonError::into_inner);
+    ranked(&mut kept, (nanos, start, size));
+}
+
+/// Puts `call`, its nanoseconds first, among `kept`, the slowest calls
+/// slowest first, keeping at most [`SLOWEST`].
+fn ranked(kept: &mut Vec<(u64, usize, usize)>, call: (u64, usize, usize)) {
+    if kept.len() == SLOWEST && kept.last().is_some_and(|&(least, ..)| least >= call.0) {
+        return;
+    }
+    kept.push(call);
+    kept.sort_unstable_by_key(|&(nanos, ..)| std::cmp::Reverse(nanos));
+    kept.truncate(SLOWEST);
+}
 
 /// Pages a batch group may span at most.
 const GROUP_SPAN: u64 = 16_384;
@@ -270,6 +325,7 @@ fn note_call(
     if !IN_SUBMISSION.get() {
         tally(Tally::OtherCalls, 1);
         tally(Tally::OtherNs, nanos);
+        keep_slowest(nanos, (start, size));
         return;
     }
     tally(Tally::Calls, 1);
@@ -351,6 +407,34 @@ pub fn query(start: usize, end: usize, guards: bool, out: &mut Vec<(u64, u64)>) 
     Some(stamp)
 }
 
+/// What was written in `[start, end)` since tracking began, as [`query`]
+/// answers it without guards, the kernel asked even where a submission
+/// query covers the range: for a reader that must see every write made so
+/// far, such as an upload taken at the close of one of the game's write
+/// locks, which the coverage of a query standing since before the lock
+/// would miss. Pages found while a query stands move its coverage up to
+/// their stamp, as Ravana's own writes do, so its answers stay at least
+/// every stamp they list. `None` for memory the kernel does not watch.
+pub fn query_now(start: usize, end: usize, out: &mut Vec<(u64, u64)>) -> Option<u64> {
+    out.clear();
+    let (first, last) = pages_of(start, end);
+    let _hold = hold(vec![(first, last)]);
+    let mut found = Vec::new();
+    if !kernel_pages(first, last, &mut found) {
+        return None;
+    }
+    tally(Tally::Kernel, 1);
+    let stamp = note_found(&found, first, last, out);
+    if !found.is_empty() && LOG.standing() {
+        let mut log = LOG.write();
+        if log.standing() && log.coverage_stamp() < stamp {
+            let spans = log.coverage().to_vec();
+            log.cover(spans, stamp);
+        }
+    }
+    Some(stamp)
+}
+
 /// Notes the pages found under a new stamp (no write lock when there are
 /// none) and reads the entries of `[first, last)` into `out`; the stamp.
 fn note_found(found: &[(u64, u16)], first: u64, last: u64, out: &mut Vec<(u64, u64)>) -> u64 {
@@ -391,7 +475,7 @@ fn noting<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// Groups sorted page ranges: a range joins the group while it starts no
-/// more than [`GROUP_GAP`] pages past the group's end and the group would
+/// more than [`group_gap`] pages past the group's end and the group would
 /// span at most [`GROUP_SPAN`] pages.
 fn groups(sorted: &[(u64, u64)]) -> Vec<Vec<(u64, u64)>> {
     let mut out: Vec<Vec<(u64, u64)>> = Vec::new();
@@ -399,7 +483,7 @@ fn groups(sorted: &[(u64, u64)]) -> Vec<Vec<(u64, u64)>> {
     for &range in sorted {
         match out.last_mut() {
             Some(group)
-                if range.0 <= end + GROUP_GAP && range.1.max(end) - group[0].0 <= GROUP_SPAN =>
+                if range.0 <= end + group_gap() && range.1.max(end) - group[0].0 <= GROUP_SPAN =>
             {
                 group.push(range);
                 end = end.max(range.1);

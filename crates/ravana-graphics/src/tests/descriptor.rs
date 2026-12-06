@@ -17,9 +17,9 @@ use crate::descriptor::copy::{many, poured};
 use crate::descriptor::fit::fit as texture_fit;
 use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
 use crate::descriptor::pc::{
-    BufferView, Ring, SHADER_READ, UNORDERED_ACCESS, constant_view, fallback_heaps, heaps_for,
-    make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address, view_format,
-    view_sizing,
+    BufferView, Ring, SHADER_READ, TESTED, UNORDERED_ACCESS, constant_view, fallback_heaps,
+    heaps_for, make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address,
+    view_format, view_sizing,
 };
 use crate::descriptor::record::{
     self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
@@ -36,7 +36,7 @@ use crate::descriptor::write::{
     shader_resource, target_record, unordered, view_at,
 };
 use crate::descriptor::{increment, increment_size};
-use crate::list::host::{HostList, Step};
+use crate::list::host::{HostList, SLOT_BLOCK, Step};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Object, S_FALSE, S_OK};
 use crate::resource::copies::UNORDERED;
 use crate::resource::formats::ResourceDescription;
@@ -864,8 +864,9 @@ fn view_formats() {
 /// first asking, a sampler written before then made on it and one written
 /// after made at once, a slot never written left null; a table's card
 /// handle is its slot in the card side and none past the heap; a view
-/// heap keeps scratch after its title slots, taken in runs and given back
-/// when the list holding them is reset.
+/// heap keeps scratch after its title slots, taken in runs a list carves
+/// from a block of its own and given back when the list holding them is
+/// reset.
 #[test]
 fn card_sides_of_heaps() {
     let _turn = super::host::CARD
@@ -907,8 +908,8 @@ fn card_sides_of_heaps() {
     assert_eq!(next, first + 3);
     assert!(list.close().is_ok());
     assert!(list.reset().is_ok());
-    assert_eq!(view_card.take(5), Some(first + 5));
-    view_card.give_back(first + 5, 5);
+    assert_eq!(view_card.take(5), Some(first + SLOT_BLOCK));
+    view_card.give_back(first + SLOT_BLOCK, 5);
     assert_eq!((release(samplers), release(views)), (0, 0));
 }
 
@@ -1649,4 +1650,57 @@ fn token_views_are_recorded_whole() {
     };
     assert_eq!(made, S_OK);
     assert!(object.is_null());
+}
+
+/// Spec 05 3.12 step 7.3 with views of buffer memory left to the draws on
+/// this thread: a structured buffer view and a constant view written into
+/// a view heap with a card side, not for a draw, are not made, the buffer
+/// view's slot holding no stride word; made for a draw, both show and the
+/// buffer view's stride word is written.
+#[test]
+fn buffer_views_left_to_draws() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (made, views) = heap(0, 8, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        assert_eq!(release(views), 0);
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let handle = |slot: u32| state.handle(slot).unwrap();
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let buffer = resource_at(start, 1, 8192, 0);
+    let constants = vec![0_u8; 8192];
+    let base = (constants.as_ptr().expose_provenance().next_multiple_of(256) + 16) as u64;
+    let held = resource_at(base, 1, 3900, 0);
+    let address = base + 3840;
+    let words = [
+        u32::try_from(address & 0xFFFF_FFFF).unwrap(),
+        u32::try_from(address >> 32).unwrap(),
+        32,
+        0,
+    ];
+    let structured: [u32; 10] = [0, 1, 0x1688, 0, 4, 0, 32, 16, 0, 0];
+    let null = std::ptr::null_mut();
+    TESTED.set(true);
+    unsafe { shader_resource(null, buffer, &raw const structured, handle(0)) };
+    unsafe { constant(null, &raw const words, handle(1)) };
+    TESTED.set(false);
+    assert!(!card.shows(0) && !card.shows(1));
+    assert_eq!(card.stride(0), 0);
+    rebuild_slot(host, &card, state, 0, true);
+    rebuild_slot(host, &card, state, 1, true);
+    assert!(card.shows(0) && card.shows(1));
+    assert_eq!(card.stride(0), 16);
+    drop(card);
+    for made in [buffer, held, views] {
+        assert_eq!(release(made), 0);
+    }
+    drop((title, constants));
 }

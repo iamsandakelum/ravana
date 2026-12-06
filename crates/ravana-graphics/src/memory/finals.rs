@@ -198,6 +198,20 @@ pub fn in_class(class: Class, at: usize) -> bool {
             .any(|last| last.class == class)
 }
 
+/// The parts of `[from, to)` no final range holds, in order and apart, none
+/// where final ranges hold all of it; no answer where no final range meets
+/// it, the whole range then being plain.
+pub fn outside(from: usize, to: usize) -> Option<Vec<(usize, usize)>> {
+    if !touches(from, to) {
+        return None;
+    }
+    let held: Vec<(usize, usize)> = overlapping(&finals(), from, to)
+        .iter()
+        .map(|last| (last.start, last.end))
+        .collect();
+    (!held.is_empty()).then(|| missing(&held, from, to))
+}
+
 /// Takes the final ranges of `map` sharing a byte with `[from, to)` out,
 /// counted under `why`.
 fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: Ended) {
@@ -380,7 +394,9 @@ fn missing(parts: &[(usize, usize)], from: usize, to: usize) -> Vec<(usize, usiz
 /// bytes it took, and noted in `held`; the parts it holds are left alone,
 /// nothing asked. The parts outside final ranges, in order, for the caller
 /// to bring up to date as before, and what `take` gave in all; none where
-/// no final range meets `[from, to)`, nothing done.
+/// no final range meets `[from, to)`, nothing done. What the copy holds
+/// of ranges no longer final, or final at another generation, starting in
+/// `[from, to)` is forgotten, each found by a search among those met.
 pub fn refresh(
     held: &Held,
     (from, to): (usize, usize),
@@ -398,12 +414,19 @@ pub fn refresh(
     let mut left = 0;
     {
         let mut entries = held.lock();
-        entries.retain(|&start, &mut (generation, _)| {
-            !(from <= start && start < to)
-                || met
-                    .iter()
-                    .any(|last| last.start == start && last.generation == generation)
-        });
+        let gone: Vec<usize> = entries
+            .range(from..to)
+            .filter(|&(&start, &(generation, _))| {
+                met.binary_search_by_key(&start, |last| last.start)
+                    .ok()
+                    .and_then(|at| met.get(at))
+                    .is_none_or(|last| last.generation != generation)
+            })
+            .map(|(&start, _)| start)
+            .collect();
+        for start in gone {
+            entries.remove(&start);
+        }
         let mut at = from;
         for last in &met {
             let (low, high) = (last.start.max(from), last.end.min(to));

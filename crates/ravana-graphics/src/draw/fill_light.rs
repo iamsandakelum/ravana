@@ -50,7 +50,9 @@
 //! `software` with `RAVANA_HOST_STRUCTURES=1`, on a card with DXR 1.1) it
 //! stays off whatever the switches say, light for dark areas, for missed
 //! reflections and the haze ceiling alike: the game's traced light then
-//! finds what it stands in for.
+//! finds what it stands in for. So it does where the game's own fallback
+//! light is taken (`RAVANA_GI_FALLBACK=1`, `crate::unbuilt`), unless
+//! `RAVANA_AMBIENT_FALLBACK=1` keeps it beside that light.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -93,6 +95,10 @@ pub const FLOOR_MOST: f32 = 2.0;
 
 /// Whether the estimate leaves the fill light's own light out.
 static OWN_ONLY: Flag = Flag::new("RAVANA_AMBIENT_ONCE", Rule::OnlyIfOne);
+
+/// Whether the fill light stays on beside the game's fallback light:
+/// `RAVANA_AMBIENT_FALLBACK`, only with 1.
+static WITH_FALLBACK: Flag = Flag::new("RAVANA_AMBIENT_FALLBACK", Rule::OnlyIfOne);
 
 /// The creases' strength and reach in metres where `RAVANA_AMBIENT_SHADE`
 /// gives neither.
@@ -350,7 +356,8 @@ pub struct Settings {
 
 impl Settings {
     /// The settings the switches give, under host structures where this
-    /// run builds them.
+    /// run builds them and under the game's fallback light where it is
+    /// taken and the fill light not kept beside it.
     fn read() -> Self {
         Self {
             amount: AMOUNT.get().map_or(Amount::Off, read_amount),
@@ -361,13 +368,16 @@ impl Settings {
             own_only: OWN_ONLY.on(),
             alpha_too: ALPHA_LAYER.get().is_none_or(|text| text.trim() != "0"),
         }
-        .under(crate::structures::on())
+        .under(
+            crate::structures::on()
+                || under_fallback(crate::unbuilt::fallback_taken(), WITH_FALLBACK.on()),
+        )
     }
 
-    /// These settings where host structures are `built`: no light for dark
-    /// areas, no floor of it, none for reflections and no haze ceiling, as
-    /// the game's own traced light then finds what the fill light makes up
-    /// for.
+    /// These settings where host structures are `built`, or the game's
+    /// fallback light stands in: no light for dark areas, no floor of it,
+    /// none for reflections and no haze ceiling, as the game's own light
+    /// then finds what the fill light makes up for.
     #[must_use]
     pub fn under(self, built: bool) -> Self {
         if !built {
@@ -393,6 +403,12 @@ impl Settings {
     pub fn follows_layer(&self, layer: u32) -> bool {
         layer == OPAQUE_LAYER || (self.alpha_too && layer == ALPHA_LAYER_RAYS)
     }
+}
+
+/// Whether the game's fallback light stands in for the fill light: the
+/// fallback `taken`, and the fill light not `kept` beside it.
+pub fn under_fallback(taken: Option<bool>, kept: bool) -> bool {
+    taken == Some(true) && !kept
 }
 
 /// The settings, read the first time.
