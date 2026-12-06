@@ -480,7 +480,8 @@ mod tests {
 
     use super::{Look, Picture, Type, blend, fuller, paint};
     use crate::output::overlay::panel::{
-        CRIMSON, EDGE, GOLD, GROUND, LABEL, Panel, Part, STRIP, Size, TRACK, VALUE, span, value,
+        CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Panel, Part, STRIP, Size, TRACK, VALUE, span,
+        value,
     };
 
     /// Letters of a `cell` whose every character is a solid block,
@@ -523,51 +524,66 @@ mod tests {
     }
 
     /// A panel's lines lay out top down under the strip along its top: its
-    /// size is the margins, its least width and each line's height; the
-    /// strip runs from pink at the left to blue at the right over the
+    /// size is the padding, its least width and each line's height; the
+    /// strip runs from gold at the left to maroon at the right over the
     /// edge, which goes round the rest; a label lands at the left in its
-    /// colour and a value ends at the right margin, its units after it;
-    /// a rule crosses between the margins; a line longer than the least
-    /// width widens the panel.
+    /// colour and a value ends at the right margin, its units after it; a
+    /// section's title is gold with a rule running on from it; a line longer
+    /// than the least width widens the panel; a slim panel has a quarter of
+    /// its letters' height all round.
     #[test]
-    fn lays_out_rows_rules_and_the_frame() {
+    fn lays_out_rows_titles_and_the_frame() {
         let type_ = letters();
         let look = Look::of(&type_);
-        let (margin, gap, edge) = (18, 5, 3);
+        let (margin, gap, edge) = (18, 4, 3);
         assert_eq!((look.margin, look.gap, look.edge), (margin, gap, edge));
         let mut panel = Panel::new(10, Size::Plain);
         panel.row("ab", value("12", CRIMSON, "%"));
         panel.heading("x");
         panel.note(Size::Small, "x", LABEL);
-        let height = edge + margin + (20 + gap) + (1 + gap) + (16 + gap) + (margin - gap);
+        let height = edge + margin + (20 + gap) + (16 + gap) + (16 + gap) + (margin - gap);
         assert_eq!(look.size(&panel), (2 * margin + 100, height));
         let mut picture = Picture::default();
         paint(&panel, &type_, &look, &mut picture);
         let width = picture.width;
-        assert_eq!(at(&picture, 0, 0), STRIP[0], "the strip's pink end");
-        assert_eq!(at(&picture, width - 1, edge - 1), STRIP[1], "its blue end");
+        assert_eq!(at(&picture, 0, 0), STRIP[0], "the strip's gold end");
+        assert_eq!(
+            at(&picture, width - 1, edge - 1),
+            STRIP[2],
+            "its maroon end"
+        );
         assert_eq!(at(&picture, 0, edge + 4), EDGE, "the edge");
         assert_eq!(at(&picture, width - 1, edge + 4), EDGE);
         assert_eq!(at(&picture, 5, picture.height - 1), EDGE);
         let row = edge + margin;
         assert_eq!(at(&picture, margin, row), LABEL, "the label");
         assert_eq!(at(&picture, margin + 20, row), GROUND);
-        assert_eq!(
-            at(&picture, width - margin - 1, row),
-            crate::output::overlay::panel::DIM,
-            "the units"
-        );
+        assert_eq!(at(&picture, width - margin - 1, row), DIM, "the units");
         assert_eq!(at(&picture, width - margin - 11, row), CRIMSON, "the value");
         assert_eq!(at(&picture, width - margin - 30, row), CRIMSON);
         assert_eq!(at(&picture, width - margin - 31, row), GROUND);
         assert_eq!(at(&picture, width - margin, row), GROUND, "the margin");
-        let rule = row + 20 + gap;
-        assert_eq!(at(&picture, margin, rule), EDGE, "the rule");
-        assert_eq!(at(&picture, margin - 1, rule), GROUND);
-        assert_eq!(at(&picture, width - margin - 1, rule), EDGE);
+        let title = row + 20 + gap;
+        assert_eq!(at(&picture, margin, title), GOLD, "the section's title");
+        let level = title + 12 - 4;
+        assert_eq!(at(&picture, margin + 12, level), EDGE, "its rule");
+        assert_eq!(at(&picture, margin + 11, level), GROUND);
+        assert_eq!(at(&picture, width - margin - 1, level), EDGE);
+        assert_eq!(at(&picture, width - margin, level), GROUND);
         let mut wide = Panel::new(2, Size::Plain);
         wide.row("label", vec![span("1234567890", GOLD)]);
         assert_eq!(look.size(&wide).0, 2 * margin + 160);
+        let mut slim = Panel::slim(5, Size::Large);
+        slim.note(Size::Large, "ab", GOLD);
+        let room = 24 / 4;
+        assert_eq!(
+            look.size(&slim),
+            (2 * room + 5 * 12, edge + room + (24 + gap) + (room - gap))
+        );
+        let mut picture = Picture::default();
+        paint(&slim, &type_, &look, &mut picture);
+        assert_eq!(at(&picture, room, edge + room), GOLD, "the slim line");
+        assert_eq!(at(&picture, room - 1, edge + room), GROUND);
     }
 
     /// A history strip fills its values across the panel against the
@@ -597,7 +613,7 @@ mod tests {
         ]);
         let mut picture = Picture::default();
         paint(&panel, &type_, &look, &mut picture);
-        let (margin, gap, tall) = (18, 5, 28);
+        let (margin, gap, tall) = (18, 4, 24);
         let top = 3 + margin;
         let right = picture.width - margin;
         let (indent, label_top) = (margin + 4, top + 1);

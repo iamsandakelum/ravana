@@ -848,14 +848,8 @@ mod tests {
     }
 
     /// The full panel is a row for each fact, its title in full at the left
-    /// and one value at the right, never two facts in one: the frame rate
-    /// in gold, the console and the build, the output, the upscaler and the
-    /// size it draws at apart, the card's busy time worked from its 3D
-    /// engine's share of the frame and that share apart, the waits for it,
-    /// the draws with none dropped plain, the card's memory crimson over its
-    /// budget, the memory and page file left ember, the pipelines ready; the
-    /// sections under gold titles; the machine in small dim lines and
-    /// Ravana's name at the foot.
+    /// and one value at the right, never two facts in one, in sections under
+    /// gold titles.
     #[test]
     fn lays_out_the_full_panel() {
         let panel = panel();
@@ -922,6 +916,17 @@ mod tests {
                 "WHERE IT GOES"
             ]
         );
+    }
+
+    /// The full panel's values: the frame rate in gold, the console and the
+    /// build, the output, the card's busy time worked from its 3D engine's
+    /// share of the frame and that share apart, the waits for it, the draws
+    /// with none dropped plain, the card's memory crimson over its budget,
+    /// the memory and page file left ember, the pipelines ready; the machine
+    /// in small dim lines and Ravana's name at the foot.
+    #[test]
+    fn gives_one_value_a_row() {
+        let panel = panel();
         let row = |label: &str| joined(right_of(&panel, label));
         let tone = |label: &str| right_of(&panel, label)[0].colour;
         assert_eq!((row("FPS"), tone("FPS")), (String::from("31.6"), GOLD));
