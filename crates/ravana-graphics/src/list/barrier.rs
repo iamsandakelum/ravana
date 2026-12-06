@@ -24,14 +24,16 @@ use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
-    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_TYPE_GLOBAL,
-    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_GLOBAL_BARRIER,
-    D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER, ID3D12Device, ID3D12Device10,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC_ALL,
+    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+    D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_UAV_BARRIER, ID3D12Device, ID3D12Device10, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7,
 };
 use windows::core::Interface;
 
@@ -211,6 +213,71 @@ pub fn everything(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) {
 /// after. Whether it was recorded; not without enhanced barriers, where
 /// executions read their records clamped instead.
 pub fn arguments_after_writes(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) -> bool {
+    global(
+        device,
+        list,
+        (
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+        (
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        ),
+    )
+}
+
+/// Records on `list` that what shaders wrote before it is read, and what
+/// they wrote written again, by the compute work after it, where `device`
+/// takes enhanced barriers: one global barrier from the unordered accesses
+/// of all work to the shader reads and unordered accesses of compute, as
+/// a pass of clamps reads the records the title's work wrote and charges
+/// the budget passes before it charged. Whether it was recorded.
+pub fn clamps_after_writes(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) -> bool {
+    global(
+        device,
+        list,
+        (
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        ),
+    )
+}
+
+/// Records on `list` that what compute wrote before it is read as
+/// indirect arguments after it, where `device` takes enhanced barriers:
+/// one global barrier from compute's unordered accesses to the argument
+/// fetches, as executions read what a pass of clamps wrote, the places it
+/// wrote being its own, which no fetch before it read. Whether it was
+/// recorded.
+pub fn arguments_after_clamps(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) -> bool {
+    global(
+        device,
+        list,
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+        (
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        ),
+    )
+}
+
+/// Records on `list` one global barrier from the work and accesses
+/// `before` names to those `after` names, where `device` takes enhanced
+/// barriers. Whether it was recorded.
+fn global(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    (sync_before, access_before): (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+    (sync_after, access_after): (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+) -> bool {
     let enhanced = *ENHANCED.get_or_init(|| takes_enhanced(device));
     let Some(newer) = enhanced
         .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
@@ -218,25 +285,35 @@ pub fn arguments_after_writes(device: &ID3D12Device, list: &ID3D12GraphicsComman
     else {
         return false;
     };
-    let fetch = [D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+    let barrier = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
     }];
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: 1,
         Anonymous: D3D12_BARRIER_GROUP_0 {
-            pGlobalBarriers: fetch.as_ptr(),
+            pGlobalBarriers: barrier.as_ptr(),
         },
     };
     unsafe { newer.Barrier(&[group]) };
     true
 }
 
-/// Records what `plan` comes to on `host` in one call, if anything.
-fn record(host: &HostList, plan: Plan) {
+/// Whether `device` takes enhanced barriers, asked once.
+pub(crate) fn enhanced(device: &ID3D12Device) -> bool {
+    *ENHANCED.get_or_init(|| takes_enhanced(device))
+}
+
+/// Records what `plan` comes to on `host` in one call, if anything; a
+/// wait for every unordered access told to the list's indirect state, as
+/// what wrote records before it is there for the passes of clamps after.
+fn record(host: &mut HostList, plan: Plan) {
+    if plan.every_access {
+        host.indirect.all_waited();
+    }
     let barriers = match (plan.any_aliasing, plan.every_access) {
         (true, true) => vec![any_aliasing(), every_access()],
         (true, false) => vec![any_aliasing()],

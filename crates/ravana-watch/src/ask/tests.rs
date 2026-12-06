@@ -192,3 +192,20 @@ fn holds() {
     waiter.join().unwrap();
     drop(touching);
 }
+
+/// The slowest calls kept are the three slowest seen, slowest first; one
+/// no slower than the third of three is left out.
+#[test]
+fn the_slowest_calls_are_kept_slowest_first() {
+    let mut kept = Vec::new();
+    for (nanos, start) in [(5, 0x10), (9, 0x20), (1, 0x30), (7, 0x40), (5, 0x50)] {
+        super::ranked(&mut kept, (nanos, start, 0x1000));
+    }
+    assert_eq!(
+        kept,
+        [(9, 0x20, 0x1000), (7, 0x40, 0x1000), (5, 0x10, 0x1000)]
+    );
+    super::ranked(&mut kept, (5, 0x60, 0x1000));
+    assert_eq!(kept[2], (5, 0x10, 0x1000));
+    assert_eq!(super::group_gap(), super::GROUP_GAP);
+}

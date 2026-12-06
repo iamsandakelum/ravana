@@ -5,6 +5,7 @@
 
 use crate::identity;
 
+mod allotments;
 mod camera;
 mod combined;
 mod constants;
@@ -26,6 +27,7 @@ mod unbuilt;
 mod video;
 mod waits;
 
+pub use allotments::{AllotmentSites, Rewrite};
 pub use camera::{
     HELD_AT as CAMERA_HELD_AT, LOOKING as CAMERA_LOOKING, LookInput, STRENGTH as CAMERA_STRENGTH,
     SWING_ANGLES as CAMERA_SWING_ANGLES, SWING_COPY as CAMERA_SWING_COPY,
@@ -226,6 +228,8 @@ pub struct Hooks {
     /// The look input both player cameras fill their turn from, and the
     /// vehicles' cameras' swing back.
     pub look_input: LookInput,
+    /// The game's code a streamed buffer's allotment needs changed.
+    pub allotment_sites: AllotmentSites,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -336,6 +340,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     movie_cards: movies::MOVIE_CARDS_1_0_2_1,
     copy_back: copy_back::COPY_BACK_1_0_2_1,
     look_input: camera::LOOK_INPUT_1_0_2_1,
+    allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to

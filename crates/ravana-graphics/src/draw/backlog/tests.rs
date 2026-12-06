@@ -541,3 +541,32 @@ fn batches_changes() {
     let plain_due: Vec<Due> = serve(plain.scan(100), 64);
     assert_eq!(due, plain_due);
 }
+
+/// A batch takes a slot out while it is still at the write it was found
+/// queued at, leaves one written again since, and takes one out whatever
+/// its write when told to.
+#[test]
+fn batches_take_out_slots_found_queued() {
+    let batched = Mutex::new(backlog());
+    let found = {
+        let mut queued = batched.lock().unwrap_or_else(PoisonError::into_inner);
+        for slot in [3, 5, 7] {
+            queued.write(slot, 1, 0, false);
+        }
+        [write_of(&queued, 3), write_of(&queued, 5)]
+    };
+    {
+        let mut batch = Batch::new(&batched);
+        batch.remove_if(3, found[0]);
+        batch.remove_if(5, found[1]);
+        batch.remove(7);
+        batched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(5, 2, 0, false);
+    }
+    let queued = batched.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(!queued.queued(3));
+    assert!(queued.queued(5));
+    assert!(!queued.queued(7));
+}

@@ -13,6 +13,7 @@
 //! the book `ravana warm` asks for and ends, spec 09 3.17.
 
 mod allocator;
+mod allotted;
 mod bind;
 mod book;
 mod camera;
@@ -384,6 +385,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
     streamed::install(base, BUILD.get());
+    allotted::install(base, BUILD.get());
     tables::install(base, BUILD.get());
     waits::install(base, BUILD.get());
     unbuilt::install(base, BUILD.get());
