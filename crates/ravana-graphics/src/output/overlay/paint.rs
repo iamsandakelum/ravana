@@ -1,5 +1,5 @@
 //! A panel drawn into pixels on the processor, at the size of its letters:
-//! the ground inside a thin edge, the strip from pink to blue along its
+//! the ground inside a thin edge, the strip from gold to maroon along its
 //! top, each line's text laid over the ground by the letters' coverage and
 //! in capitals only, the rules between sections, the history strips'
 //! filled areas across the panel with their underlined labels over their
@@ -119,6 +119,41 @@ impl Look {
             }
             Line::Bar(_) => 0,
         }
+    }
+
+    /// The top of each of `panel`'s lines and its height, the gap under it
+    /// included, in pixels from the panel's top.
+    pub(super) fn bands(&self, panel: &Panel) -> impl Iterator<Item = (u32, u32)> {
+        panel
+            .lines
+            .iter()
+            .scan(self.edge + self.margin, move |top, line| {
+                let height = self.height(line);
+                let band = (*top, height);
+                *top += height;
+                Some(band)
+            })
+    }
+
+    /// A letter's width, in pixels.
+    pub(super) const fn advance(&self) -> u32 {
+        self.cell.0
+    }
+
+    /// The room between a panel's edges and what it holds.
+    pub(super) const fn margin(&self) -> u32 {
+        self.margin
+    }
+
+    /// The height of a line of text or a title, the gap under it included.
+    pub(super) const fn line(&self) -> u32 {
+        self.cell.1 + self.gap
+    }
+
+    /// The height a panel takes beyond its lines: the strip and the room
+    /// above and below them.
+    pub(super) const fn frame(&self) -> u32 {
+        self.edge + self.margin + self.margin.saturating_sub(self.gap)
     }
 
     /// The width and height of `panel`, in pixels.

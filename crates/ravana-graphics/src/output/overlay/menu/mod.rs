@@ -1,17 +1,15 @@
-//! Ravana's settings menu, F4, drawn by the overlay like its panels: a
-//! translucent warm sheet in the middle of the picture with the pages down
-//! its left, the rows of the page chosen beside them, each a setting with
-//! its value and when a change takes hold, or a fact, and under them what
-//! the row chosen does. Typing searches every page. The runtime hands in
-//! the book of settings the pages come from; Ravana's own pages, the
-//! panels shown and what it knows of the game and the PC, follow them.
-//! The keys, the mouse and the pads reach the menu as presses, put in a
-//! ring by the input's thread and read on the overlay's, which owns the
-//! menu, changes a setting through its book and draws the menu again only
-//! when it changed. Closed, it costs nothing: no press is made and the
-//! overlay's thread does not look.
+//! Ravana's settings menu, F4, a panel of the overlay's own kind at the
+//! top in the middle of the picture: the pages across its top, the rows of
+//! the page chosen under them, each a setting with its value and when a
+//! change takes hold, or a fact, and under them what the row chosen does.
+//! Typing searches every page. The runtime hands in the book of settings
+//! the pages come from; Ravana's own pages, the panels shown and what it
+//! knows of the game and the PC, follow them. The keys, the mouse and the
+//! pads reach the menu as presses, put in a ring by the input's thread and
+//! read on the overlay's, which owns the menu, changes a setting through
+//! its book and draws the menu again only when it changed. Closed, it
+//! costs nothing: no press is made and the overlay's thread does not look.
 
-mod brush;
 mod look;
 mod own;
 mod presses;
