@@ -335,7 +335,10 @@ fn head(
 }
 
 /// [`lane_live_in`] over the instructions `range` of block `block`, from
-/// `now`, live after them, to live before them.
+/// `now`, live after them, to live before them. A read of other lanes'
+/// registers sees them wherever those lanes are, but a first-lane read
+/// reads a lane that runs it, at this place, so it sees what that lane's
+/// own way left: a read in the lanes that run it, as any other.
 fn backward(
     program: &Program,
     lanes: &mut Lanes<'_>,
@@ -368,7 +371,8 @@ fn backward(
                 now.remove(register);
             }
         }
-        let anywhere = other_lanes(op, &lanes.own);
+        let anywhere =
+            other_lanes(op, &lanes.own) && !op.machine.name().starts_with("v_readfirstlane");
         for register in reads_of(program, op) {
             if skip(op, register) {
                 continue;
