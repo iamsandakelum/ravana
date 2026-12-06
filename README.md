@@ -354,24 +354,24 @@ nothing was:
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · ready to play                                        1.0.2.1 · Xbox Series X │
-├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              balanced · not yet           │ upscaling    the game's own by default │
 │ » upscaling         < DLSS Balanced > · 1484x835   │ DLSS draws the scene smaller and       │
 │   frame generation    off                          │ NVIDIA's model rebuilds the detail at  │
-│   frame rate          30 a second · as the console │ the output's size; the game's own      │
-│   display             fullscreen                   │ upscaler is the one the console uses.  │
-│   output              auto · 2560x1440             │   the game's own                       │
-│   textures            auto · not yet               │   DLAA                    2560x1440    │
-│   card memory         auto · 8 GB on this card     │   DLSS Quality            1706x960     │
-│   dark areas          0.8 · Ravana's default       │ ● DLSS Balanced           1484x835     │
-│   console             Xbox Series X                │   DLSS Performance        1280x720     │
-│   pipelines           built before play            │   DLSS Ultra Performance  853x480      │
-├────────────────────────────────────────────────────┤ Enter starts the game                  │
-│   get DLSS            ready · Streamline v2.14.16  │ · the 4 saves are backed up first      │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
+│   ray tracing         off · no rays                │ the output's size; the game's own      │
+│   frame rate          30 a second · as the console │ upscaler is the one the console uses.  │
+│   display             fullscreen                   │   the game's own                       │
+│   output              auto · 2560x1440             │   DLAA                    2560x1440    │
+│   textures            auto · not yet               │   DLSS Quality            1706x960     │
+│   card memory         auto · 8 GB on this card     │ ● DLSS Balanced           1484x835     │
+│   dark areas          0.8 · Ravana's default       │   DLSS Performance        1280x720     │
+│   console             Xbox Series X                │   DLSS Ultra Performance  853x480      │
+│   pipelines           built before play            │ Enter starts the game                  │
+├────────────────────────────────────────────────────┤ · the 4 saves are backed up first      │
+│   get DLSS            ready · Streamline v2.14.16  │ · the pipelines are built before play  │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · DLSS rebuilds 1484x835 to 2560x1440  │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · fullscreen on the 2560x1600 display  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -539,6 +539,7 @@ water_reflection_width = "1024"   # is taken here, each with one of its values
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
+ray_tracing = "off"               # or "software": the game's rays, slow
 dark_areas = 0.8                  # light for places ray tracing would reach, 0 to 4
 
 [overlay]
@@ -681,6 +682,7 @@ the console's, given in the last column.
 | Graphics setting | What it does |
 |---|---|
 | `vram_limit` | How much of the card's memory Ravana plans for. `auto` takes what Windows reports for your card. Set it lower if other programs need the card too |
+| `ray_tracing` | How the game's traced light, reflections and shadows are made. `off`, the default, lights the world without rays and fills dark areas in (`dark_areas` below); `software` runs the game's own rays on the shader cores, the console's picture but slow; `hardware`, on the card's ray-tracing hardware, is not finished, and the launch screen and the in-game menu show it as not in this build yet. A change takes hold at the next start |
 | `dark_areas` | How much light shaded places get where the game's traced light would reach them: while Ravana builds no ray-tracing structures the game's rays find nothing, and Ravana fills that light in from an estimate it works out from the light around them each frame. 0.8 unless set, up to 4; lower is darker, and at 0 they keep the game's own light, which leaves black or blocky patches indoors. Not used with `ray_tracing = "hardware"`: Ravana builds the structures then, and the game's own traced light reaches those places |
 
 `texture_detail` is still read, so files that set it keep working, but this
@@ -753,7 +755,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_WINDOWED` | `1` | off: full screen | Starts the game in a window fitted to the screen at the game's shape; <kbd>Alt</kbd>+<kbd>Enter</kbd> still switches. The launcher sets it for `display = "windowed"` in `[game]` |
 | `RAVANA_VRR` | `auto`, `on`, `off` | `[game] vrr`, else `auto` | Whether frames go to the display at a variable refresh: `auto` only where the display's refresh is not a whole multiple of the frame rate, `on` wherever the display has it, `off` never presents between refreshes, though frames that wait for the refresh still go out at a variable refresh while the driver has it on, so a fixed refresh needs it off in the driver too. With `frame_rate = "unlimited"` frames take the variable refresh where the display has one in use, and otherwise go out at once and tear, so nothing holds them to the refresh; `off` still waits for each refresh. The launcher sets it from the file |
 | `RAVANA_VRR_DRIVER` | `0` | on | `0` leaves the driver unasked whether variable refresh is on for a display, NVIDIA's through its driver interface, so that the measure of the display's refreshes alone judges it |
-| `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `software` | How the game's traced light, reflections and shadows are made: `off` sets the game's own settings to leave its traced shadows off and its structures, global illumination and reflections at their lowest quality in every block it applies, its structures not built, while the fill light lights the rooms and reflections the game's traced passes then leave dark; `software` runs the game's own tracing wholly on the shader cores, node tests too; `hardware` builds the game's structures on the host with DXR 1.1 (as `RAVANA_HOST_STRUCTURES=1` does) and runs the walks of the listed trace programs as ray queries on the card's ray-tracing hardware against them, the fill light off, the programs that resolve traced hits kept; the game's own ray-tracing settings stay as it sets them, and a listed program whose walks fail a check keeps them, told in the log. With a known build, a line each second tells the game's probe lighting gate, its startup state and the structure builder's dispatches and drops in the second |
+| `RAVANA_RAY_TRACING` | `off`, `software`, `hardware` | `[graphics] ray_tracing`, else `off` | How the game's traced light, reflections and shadows are made: `off` sets the game's own settings to leave its traced shadows off and its structures, global illumination and reflections at their lowest quality in every block it applies, its structures not built, while the fill light lights the rooms and reflections the game's traced passes then leave dark; `software` runs the game's own tracing wholly on the shader cores, node tests too; `hardware` builds the game's structures on the host with DXR 1.1 (as `RAVANA_HOST_STRUCTURES=1` does) and runs the walks of the listed trace programs as ray queries on the card's ray-tracing hardware against them, the fill light off, the programs that resolve traced hits kept; the game's own ray-tracing settings stay as it sets them, and a listed program whose walks fail a check keeps them, told in the log. With a known build, a line each second tells the game's probe lighting gate, its startup state and the structure builder's dispatches and drops in the second |
 | `RAVANA_RAY_TRACING_OFF_DEEP` | `0` | on | With ray tracing off, the game's ray-tracing structures', global illumination's and reflections' quality go to its lowest level beside its traced shadows going off; `0` turns off the shadows alone, which leaves its global illumination and reflections on their traced paths, finding nothing |
 | `RAVANA_GAME_SETTINGS` | `key=value` pairs, apart by commas | the game's settings `[game]` holds, else none | Writes the game's own settings, by the keys and values of the tables under [Settings](#settings), into every block of settings it applies, before anything reads them; at the first block the log gives every setting as the game holds it, then each value put in beside the game's own. The launcher sets it from `[game]`. Ray tracing, the output size and the frame rate keep their own switches. A save of the game's settings made meanwhile may keep what was put in: name the game's own value to put it back |
 | `RAVANA_LIVE_SETTINGS` | `0` | on | The game's own settings change while it runs: a change made in the in-game menu is handed to the game's settings manager the way its own menu pages hand one over, on the game's own thread, as a copy of the settings in force with the change written in. A setting the game reads at once takes effect in the same frame; one it rebuilds its renderer for waits for the frame reset the game then asks for itself. The log says what was handed over and whether the game took it. With `0`, or a build whose settings code differs from the known one, changes wait for the next start |
@@ -936,7 +938,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_CONSTANTS_ALIGNED` | `1` | off | The game's uploads of constant buffers ask its transient pool for blocks on 256 bytes, where the console needs 16: before the game runs, the six places that pass the pool their alignment are rewritten, each checked first, and an unknown build keeps its own. A constant view of a table a draw makes afresh is then bound where its copy holds it whenever that lies on 256 bytes with room for the view, as root constant views are, instead of being copied into the list's scratch at submission, which also spares the waits for submissions in the air before those copies. A line a frame counts the views bound in place and those still copied, by why, and the tables made afresh and found again. Off until runs show it right |
 | `RAVANA_TABLE_FILLS` | `1` | off | The game's fills of descriptor tables are heard: code after each of the two fills, for graphics and for compute, leaves the filling thread a note of the table and its layout, and the bind of that table on the same thread takes it. For now this only counts, a line a frame: the fills, the binds that found their note and those that found none, a table bound again or one of the game's persistent tables. Later steps build on it. Off until runs show it right |
 | `RAVANA_TABLE_FILLS_ROUNDS` | `1` | off | With `RAVANA_TABLE_FILLS=1`, each table a bind found its fill's note for is told to the next round of the game's placed descriptor heaps, which then neither reads nor compares nor makes its slots: the draws that read the table make each slot they read, and nothing writes the table again. The fills' line counts the tables told and the slots left to the draws. Off until runs show it right |
-| `RAVANA_STREAMED_FINALS` | `0`, `1` | off; on with `RAVANA_STREAM_ARENA=1` | The physical chunks of the game's streamed resources are final from their placement to their release: every placement ends in the pager's write-back, after which the game writes nothing there until it gives the chunk back, so a copy takes a chunk's bytes once and neither asks the write log about them nor copies them again, and a submission's question to the write log leaves them out. A vertex copy the game fills afterwards has its bytes taken again. With the game's own pager or with Ravana's arena in its place, where it is on unless `0`. A line a frame counts the placements, the chunks made final and their megabytes, the releases and the fills. Off with the game's own pager until runs show it right |
+| `RAVANA_STREAMED_FINALS` | `0`, `1` | on with Ravana's arena, the default; off with the game's own pager | The physical chunks of the game's streamed resources are final from their placement to their release: every placement ends in the pager's write-back, after which the game writes nothing there until it gives the chunk back, so a copy takes a chunk's bytes once and neither asks the write log about them nor copies them again, and a submission's question to the write log leaves them out. A vertex copy the game fills afterwards has its bytes taken again. With the game's own pager or with Ravana's arena in its place, where it is on unless `0`. A line a frame counts the placements, the chunks made final and their megabytes, the releases and the fills. Off with the game's own pager until runs show it right |
 | `RAVANA_COMPARE_STORES` | `0` | on | The card's look at what a submission's shaders changed also keeps what it found, so the next submission's look finds only what that one changed, nothing is brought back twice and what was brought back is not sent up again. `0` looks without keeping |
 | `RAVANA_CARD_STEPS` | `0`, `1` | constant buffers and game copies, with `RAVANA_LATE_WAIT` at `2` or `3` | A submission whose constant buffers or buffer copies read or write memory a submission still on the card may write has them done on the card behind that submission, with every copy or constant buffer in their way, through a buffer of its own its tables are pointed at, rather than waiting for it to come back; a copy's destination reaches the game's memory when the submission comes back. Anything else reading that memory still waits. `1` does constant buffers alone; `0` always waits |
 | `RAVANA_LATE_READ_WAIT` | `0` | on | A submission whose steps the card cannot take waits for the flights its processor steps reach list by list, just before each list's steps, the lists before it done meanwhile, and for those its texture uploads and snapshots reach just before its lead-ins, rather than for all of them before its first step. `0` waits for all of them before its first step, as before |
@@ -974,10 +976,10 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_STREAM_PRIORITY` | `0` | on | A thread at lowest or below-normal priority that maps memory, as the game's streaming thread does, is raised above normal. `0` leaves it where the game put it |
 | `RAVANA_STREAM_BUDGET_MB` | a number | the game's, lowered for a card with less memory than the console | The pool budget for streamed memory, in MiB, in place of the game's when lower, its category budgets lowered in the same ratio. Unset, a card whose memory budget is under the console's GPU memory lowers the game's in their ratio, so the game streams less rather than the card running over; `0` keeps the game's |
 | `RAVANA_LEVEL_COUNTS` | `1` | off | Watches the game's mip streaming without changing it: a line each second tells the swaps that load, drop or keep levels, reversals within 120 frames, job entries added or refused, eligibility answers, cap lowerings with what they saved, records, handles and bands, and the pool's use against its budget |
-| `RAVANA_STREAM_ARENA` | `1` | off | The game's streaming pager is replaced by one arena of plain memory that both of its windows name: memory for streamed resources is committed where the pager would map pool pages and given back where it would unmap them, never more than the pool the game asked for, with no page mapping at all, and a line each second tells what was handed out and given back. The arena's placed chunks are final (`RAVANA_STREAMED_FINALS`), as Windows would otherwise be asked about its plain memory page by page at every submission. Off until a run with it stays up |
-| `RAVANA_CARD_LEVELS` | `1` | off | The game's streamed texture levels live on the card instead of in its memory: the parts of its mip streaming that put levels into memory, give memory back, read it or point views at it are taken over together, each checked against the known build first, or none at all. Levels read from disk land in buffers of their own, are laid out for the card there and copied into textures of their own ahead of the next submission, the levels a change keeps copied on the card. A line each second tells what moved: level sets handed out, grown, shrunk and given back, reads and their megabytes, card copies, views and textures exchanged. Run it with `RAVANA_STREAM_ARENA=1` |
-| `RAVANA_LOADED_ON_CARD` | `1` | off | With `RAVANA_CARD_LEVELS=1`, the textures the game places from a streamed resource's memory go to the card at their placement and live there alone: the game's readers of such textures on the processor are taken over together, or none at all, and read plain images of their levels instead. A line each second tells the textures taken, refused and let go, the levels read back, and the pages given up |
-| `RAVANA_LOADED_PAGES` | `0` | on | With loaded textures on the card and `RAVANA_STREAM_ARENA=1`, the pages they were placed in are given up at the end of each placement, the system dropping their contents; `0` keeps them |
+| `RAVANA_STREAM_ARENA` | `0` | on, beside the card levels and loaded textures on the card | The game's streaming pager is replaced by one arena of plain memory that both of its windows name: memory for streamed resources is committed where the pager would map pool pages and given back where it would unmap them, never more than the pool the game asked for, with no page mapping at all, and a line each second tells what was handed out and given back. The arena's placed chunks are final (`RAVANA_STREAMED_FINALS`), as Windows would otherwise be asked about its plain memory page by page at every submission. With `RAVANA_CARD_LEVELS=0` or `RAVANA_LOADED_ON_CARD=0` the game keeps its own pager: the arena beside the game's own levels and textures stopped the game on an assertion of its own |
+| `RAVANA_CARD_LEVELS` | `0` | on | The game's streamed texture levels live on the card instead of in its memory: the parts of its mip streaming that put levels into memory, give memory back, read it or point views at it are taken over together, each checked against the known build first, or none at all. Levels read from disk land in buffers of their own, are laid out for the card there and copied into textures of their own ahead of the next submission, the levels a change keeps copied on the card. A line each second tells what moved: level sets handed out, grown, shrunk and given back, reads and their megabytes, card copies, views and textures exchanged. With Ravana's arena (`RAVANA_STREAM_ARENA`) |
+| `RAVANA_LOADED_ON_CARD` | `0` | on | With the card levels, the textures the game places from a streamed resource's memory go to the card at their placement and live there alone: the game's readers of such textures on the processor are taken over together, or none at all, and read plain images of their levels instead. A line each second tells the textures taken, refused and let go, the levels read back, and the pages given up |
+| `RAVANA_LOADED_PAGES` | `0` | on | With loaded textures on the card and Ravana's arena, the pages they were placed in are given up at the end of each placement, the system dropping their contents; `0` keeps them |
 | `RAVANA_KEPT_LEVELS` | `0` | on | With `RAVANA_CARD_LEVELS=1`, streamed levels no texture shows any more stay on the card while its budget leaves room under the line copies of the game's memory are kept under, the least recently kept going first, and a texture streamed again takes them with no read. A line each second tells what was answered, kept and dropped, beside the card's use against the line it is kept under. `0` lets them go at once |
 | `RAVANA_KEPT_CHECK` | `1` | off | With kept levels, the levels a kept texture answers are still read, laid out and compared with it piece by piece, the kept line telling the pieces that matched and those that differed. For finding faults; it costs the reads kept levels save |
 | `RAVANA_PORT_CONSTANTS` | `1` | off | Gives out the pages of the game's 32-bit heap in address order, so the reservation becomes one stretch of its section. Only fresh pages move |
@@ -1554,13 +1556,15 @@ by default.
 
 The game traces its bounced light, reflections and shadows itself: its own
 shader code walks the scene, and on the console the ray-tracing hardware tests
-each box and triangle. A `ray_tracing` setting in `[graphics]` will pick how
-Ravana runs it: `software`, the default, the game's own tracing with those
-tests worked out on the shader cores too, the console's picture but slow;
-`hardware`, the same rays through DirectX Raytracing 1.1 on the card's
-ray-tracing hardware, for cards with DXR 1.1, which every GeForce RTX card
-has; or `off`, the game told through its own settings to leave its traced
-shadows off, so it lights the world its other ways. Where Ravana builds no
+each box and triangle. The ray tracing row of the launch screen and of the
+in-game menu, `ray_tracing` in `[graphics]`, picks how Ravana runs it: `off`,
+the default, the game told through its own settings to leave its traced
+shadows off, so it lights the world its other ways; `software`, on the shader
+cores, the game's own tracing with those tests worked out there too, the
+console's picture but slow; or `hardware`, the same rays through DirectX
+Raytracing 1.1 on the card's ray-tracing hardware, for cards with DXR 1.1,
+which every GeForce RTX card has, not offered on those screens until it is
+finished. Where Ravana builds no
 structures for the game's rays to find, with `off` and with `software`
 today, Ravana's estimate of the light that reaches shaded places stands in
 for its traced light (`dark_areas` sets how much); with `hardware` the
@@ -1650,6 +1654,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [x] Texture copies on the card, with the game's clears and barriers, kept within the card's and the PC's room
 - [x] Pipelines built by background workers, and ahead of play by `ravana warm` from the book of those the game made
 - [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
+- [x] Ray tracing off, the default, or the game's own rays on the shader cores, chosen on the launch screen and in the in-game menu (`[graphics] ray_tracing`)
 - [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
 - [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline
 - [ ] DLSS Frame Generation, two to six frames shown for each drawn: built, being checked in play

@@ -13,14 +13,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ravana_core::switches::{Flag, Rule};
 use ravana_graphics::resource::events::placing;
 use ravana_title::hooks::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
-
-/// Whether Ravana's arena takes the pager's place, as
-/// `RAVANA_STREAM_ARENA` says: then the game's release statements are its
-/// to tell.
-static ARENA: Flag = Flag::new("RAVANA_STREAM_ARENA", Rule::OnlyIfOne);
 
 /// The functions as they were: freeing a chunk, then releasing a map.
 static ORIGINALS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
@@ -153,7 +147,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     if !placing::on() && !ravana_graphics::memory::streamed::wanted() {
         return;
     }
-    if ARENA.on() {
+    if crate::pager::arena_placed() {
         ravana_platform::xmem::pager::tell_releases(release);
         HEARD.store(true, Ordering::Release);
         tracing::info!(target: "d3d12", "the arena's releases are told to the texture registry and the streamed chunks' finals");

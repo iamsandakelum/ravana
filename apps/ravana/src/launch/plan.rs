@@ -8,7 +8,9 @@
 
 use ravana_core::choices::{self, Setting};
 use ravana_core::display::{DisplayMode, Vrr};
-use ravana_core::graphics::{DARK_AREAS_UNSET, DlssMode, FrameKind, Upscaling, VramLimit};
+use ravana_core::graphics::{
+    DARK_AREAS_UNSET, DlssMode, FrameKind, RayTracing, Upscaling, VramLimit,
+};
 use ravana_core::panel::Tone;
 use ravana_core::{Console, Output};
 
@@ -37,6 +39,8 @@ pub(crate) enum Topic {
     Frames,
     /// The card's memory Ravana plans for.
     CardMemory,
+    /// How the game's traced light is made.
+    Rays,
     /// The light shaded places get.
     DarkAreas,
     /// How the game is closed.
@@ -53,6 +57,7 @@ impl Topic {
         match setting {
             Setting::Preset | Setting::Upscaling | Setting::Output => Some(Self::Picture),
             Setting::FrameGeneration => Some(Self::Frames),
+            Setting::RayTracing => Some(Self::Rays),
             Setting::FrameRate => Some(Self::Pace),
             Setting::Display => Some(Self::Display),
             Setting::CardMemory => Some(Self::CardMemory),
@@ -141,7 +146,8 @@ fn fetch(extra: Extra) -> Plan {
 /// What starting the game with `screen`'s settings does, after another
 /// plan when `then`: the saves backed up, the pipelines, the picture, the
 /// display, the pace, the memory, this window, then frame generation, the
-/// card's memory, the light of dark areas and how the game is closed.
+/// card's memory, ray tracing, the light of dark areas and how the game is
+/// closed.
 pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
     let config = &screen.config;
     let pipelines = if config.warm {
@@ -169,6 +175,7 @@ pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
             Step::of(Topic::Window, "this window becomes the game's panel"),
             Step::of(Topic::Frames, frames(screen)),
             Step::of(Topic::CardMemory, card_memory(screen)),
+            Step::of(Topic::Rays, rays(screen)),
             Step::of(Topic::DarkAreas, dark_areas(screen)),
             Step::of(
                 Topic::Closing,
@@ -326,6 +333,17 @@ fn card_memory(screen: &Screen) -> String {
     }
 }
 
+/// Ray tracing's step: the game's light drawn without rays, or its rays on
+/// the shader cores, slowly, or on the card's hardware, which is not
+/// finished yet.
+const fn rays(screen: &Screen) -> &'static str {
+    match screen.config.graphics.ray_tracing {
+        RayTracing::Off => "the game's light is drawn without rays",
+        RayTracing::Software => "the game's rays run on the shader cores, slowly",
+        RayTracing::Hardware => "the game's rays go to the card's hardware, not finished yet",
+    }
+}
+
 /// The dark areas' step: the share of the bounced light shaded places get,
 /// or the game's own light alone; the game's rays lighting them where ray
 /// tracing makes the fill light step aside.
@@ -428,7 +446,7 @@ pub(crate) fn log_page(opening: Opening) -> Vec<Plan> {
 #[cfg(test)]
 mod tests {
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
-    use ravana_core::graphics::{DlssMode, FrameGeneration, Upscaling, VramLimit};
+    use ravana_core::graphics::{DlssMode, FrameGeneration, RayTracing, Upscaling, VramLimit};
     use ravana_core::panel::Tone;
 
     use super::{Topic, settings, start};
@@ -446,7 +464,8 @@ mod tests {
     /// play, the game's own upscaler making the 1440p output, fullscreen,
     /// each of 30 frames shown 8 times on the 240 Hz panel, a Series X's
     /// memory, the window, no generated frames, the card's own memory, the
-    /// default light in shaded places, and Ctrl+C.
+    /// game's light without rays, the default light in shaded places, and
+    /// Ctrl+C.
     #[test]
     fn a_start_says_what_it_does() {
         let plan = start(&screen(), false);
@@ -463,13 +482,14 @@ mod tests {
                 "this window becomes the game's panel",
                 "no frames generated between the game's",
                 "Ravana plans for the card's 8 GB",
+                "the game's light is drawn without rays",
                 "shaded places get 0.8 of the bounced light",
                 "Ctrl+C in the panel closes the game and saves",
             ]
         );
         let topics: Vec<Option<Topic>> = plan.steps.iter().map(|step| step.topic).collect();
         assert_eq!(topics[0], Some(Topic::Saves));
-        assert_eq!(topics[10], Some(Topic::Closing));
+        assert_eq!(topics[11], Some(Topic::Closing));
         assert!(
             Row::ALL
                 .iter()
@@ -481,8 +501,8 @@ mod tests {
     /// picture once its files are here and the game's own without them,
     /// a window, faster rates shown each for whole refreshes or at a
     /// variable refresh, DLSS's generated frames, a limit on the card's
-    /// memory, the game's own light alone; and a screen without the game
-    /// warns that the start stops.
+    /// memory, the game's rays on the shader cores, the game's own light
+    /// alone; and a screen without the game warns that the start stops.
     #[test]
     fn a_start_follows_the_settings() {
         let mut chosen = screen();
@@ -491,6 +511,7 @@ mod tests {
         chosen.config.display = DisplayMode::Windowed;
         chosen.config.frame_rate = FrameRate::Sixty;
         chosen.config.graphics.vram_limit = VramLimit::Gigabytes(6);
+        chosen.config.graphics.ray_tracing = RayTracing::Software;
         chosen.config.graphics.dark_areas = Some(0.0);
         let steps = start(&chosen, false).steps;
         assert_eq!(
@@ -507,6 +528,10 @@ mod tests {
         assert_eq!(steps[8].text, "Ravana plans for 6 GB of the card");
         assert_eq!(
             steps[9].text,
+            "the game's rays run on the shader cores, slowly"
+        );
+        assert_eq!(
+            steps[10].text,
             "shaded places get the game's own light alone"
         );
         chosen.config.frame_rate = FrameRate::Ninety;
