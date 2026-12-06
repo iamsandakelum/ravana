@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use ravana_programs::dxil::container::Kind;
-use ravana_programs::emit::binding::{HostWord, UserWord, WordKind};
+use ravana_programs::emit::binding::{HostWord, StructureView, UserWord, WordKind};
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::native::{Binding, ResourceKind, RootKind};
@@ -35,6 +35,10 @@ use crate::pipeline::translation::Translation;
 
 /// Where the stand-ins' zeros lie on the card.
 const ZEROS: u64 = 0x2E20_0000;
+
+/// The card address the tests' host top levels lie at, or'ed with the
+/// title address a structure view names.
+const STRUCTURE: u64 = 0x5000_0000_0000;
 
 /// The title view heap the stand-ins bind: its first descriptor's handle.
 const HEAP: u64 = 0x10_0000;
@@ -136,6 +140,10 @@ impl Heaps for Slots {
 
     fn zeros(&mut self) -> Option<u64> {
         Some(ZEROS)
+    }
+
+    fn structure(&mut self, address: Option<u64>) -> Option<u64> {
+        Some(address.unwrap_or(0) | STRUCTURE)
     }
 
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
@@ -295,6 +303,7 @@ fn stage_storing(
             cbvs,
             srvs,
             uavs,
+            structures: Vec::new(),
             ordered: None,
         },
     }
@@ -838,5 +847,56 @@ fn binds_ordered_tables_at_the_view_heap() {
     assert_eq!(
         ordered_tables(&[stage(Vec::new(), Vec::new(), Vec::new())], 0x7000),
         []
+    );
+}
+
+/// A stage whose ray queries trace structure views binds each host top
+/// level, after its root views, at its root SRV: the one at the title
+/// address the view in its table names, read through the host words; a
+/// view whose table the title did not bind names none, and the empty top
+/// level stands in.
+#[test]
+fn binds_host_top_levels() {
+    let mut stage = stage(Vec::new(), Vec::new(), Vec::new());
+    let traced = [
+        StructureView {
+            register: 248,
+            slot: 1,
+            dword: 8,
+        },
+        StructureView {
+            register: 249,
+            slot: 6,
+            dword: 24,
+        },
+    ];
+    let base = Arc::clone(&stage.translation);
+    let mut program = base.program.clone();
+    program.structures = traced.to_vec();
+    stage.translation = Arc::new(Translation {
+        program,
+        stores: base.stores,
+        group: base.group,
+        resources: base.resources.clone(),
+    });
+    stage.roots.structures = vec![view(248, 3, false), view(249, 4, false)];
+    let mut roots = roots();
+    roots[1] = Root::Table(HEAP);
+    let inputs = inputs(&roots);
+    let mut heaps = Slots::default();
+    let mut kept = Kept::default();
+    assert!(bind_stage(
+        &stage,
+        &inputs,
+        [None, None],
+        (&mut heaps, &Zero),
+        &mut kept
+    ));
+    assert_eq!(
+        kept.0[1..],
+        [
+            root_view(3, ViewKind::Srv, (HEAP << 8 | 8) | STRUCTURE),
+            root_view(4, ViewKind::Srv, STRUCTURE),
+        ]
     );
 }

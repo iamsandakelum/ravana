@@ -67,11 +67,12 @@ pub(super) fn lane_checks(
         });
         if let Some((register, reads)) = read {
             return Err(format!(
-                "walk {walk} (E {:#x}): live out: {}, which the walk defines (at {}), may be read after X (in the blocks at {}) and is not listed",
+                "walk {walk} (E {:#x}): live out: {}, which the walk defines (at {}), may be read after X (in the blocks at {}; by other lanes at {}) and is not listed",
                 end.walk.entry,
                 named(*register),
-                offsets(writers(program, inside, *register)),
-                offsets(read_blocks(program, reads)),
+                offsets(&writers(program, inside, *register)),
+                offsets(&read_blocks(program, reads)),
+                offsets(&across(program, lanes, *register)),
             ));
         }
         if let Some(range) = &end.body {
@@ -458,8 +459,19 @@ fn read_blocks(program: &Program, reads: &Reads) -> Vec<u32> {
         .collect()
 }
 
+/// The offsets of the instructions that read `register` from other lanes.
+fn across(program: &Program, lanes: &Lanes<'_>, register: Register) -> Vec<u32> {
+    program
+        .blocks
+        .iter()
+        .flat_map(|held| held.ops.iter())
+        .filter(|op| other_lanes(op, &lanes.own) && op.read(register).is_some())
+        .map(|op| op.machine.offset)
+        .collect()
+}
+
 /// `offsets` as a short list of hex numbers.
-fn offsets(offsets: Vec<u32>) -> String {
+fn offsets(offsets: &[u32]) -> String {
     let shown: Vec<String> = offsets
         .iter()
         .take(6)

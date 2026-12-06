@@ -520,6 +520,10 @@ impl Heaps for CardHeaps<'_> {
     fn zeros(&mut self) -> Option<u64> {
         stand_ins::zeros(self.host)
     }
+
+    fn structure(&mut self, address: Option<u64>) -> Option<u64> {
+        crate::structures::bound(self.host, self.list, address)
+    }
 }
 
 /// The byte offset and bytes of a raw view, which must start on 16 bytes,

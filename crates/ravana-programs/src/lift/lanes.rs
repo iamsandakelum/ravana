@@ -68,8 +68,9 @@ pub(super) struct Lanes<'a> {
     when: Vec<Option<Node>>,
     /// The block defining each value.
     pub(super) defs: FastMap<Value, usize>,
-    /// The first-lane reads of the proven per-lane resource loops: each
-    /// lane's own value.
+    /// The first-lane reads that give each lane its own value: those of
+    /// the proven per-lane resource loops, and those of descriptor words
+    /// every lane holds alike.
     pub(super) own: FastSet<Value>,
     /// Per block: the walk holding it.
     pub(super) walk_of: Vec<Option<usize>>,
@@ -166,7 +167,14 @@ impl<'a> Lanes<'a> {
             reach,
             when,
             defs,
-            own: prepared.trace.waterfall.reads.iter().copied().collect(),
+            own: prepared
+                .trace
+                .waterfall
+                .reads
+                .iter()
+                .chain(&prepared.trace.kept_reads)
+                .copied()
+                .collect(),
             walk_of: vec![None; count],
             walk_sets: Vec::new(),
         })
@@ -582,7 +590,8 @@ fn natural_loops(program: &Program, order: &[usize], index: &[usize]) -> FastMap
 }
 
 /// Whether `op` reads other lanes' registers: a lane read, a first-lane
-/// read other than a proven per-lane resource loop's, DPP, a permute.
+/// read other than one of `own`, which give each lane its own value, DPP,
+/// a permute.
 pub(super) fn other_lanes(op: &Op, own: &FastSet<Value>) -> bool {
     let name = op.machine.name();
     if is_vector_alu(op) {

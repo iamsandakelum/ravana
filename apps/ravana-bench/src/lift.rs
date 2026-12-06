@@ -2,6 +2,10 @@
 //! the shader archive by key, each translated for this machine's card with
 //! the lift on and with it off: what the lift did, the structure views its
 //! queries trace, whether the validator takes the program, and its size.
+//! With `RAVANA_BENCH_LIST` naming a folder, each listed program's machine
+//! code is written there as a listing, `<key>.txt`, and so is that of each
+//! program whose key `RAVANA_BENCH_KEYS` names, a comma list of 16 hex
+//! digits each.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -14,8 +18,10 @@ use anyhow::{Context, Result};
 use crate::lowering::card_options;
 use ravana_d3d::sign_dxil;
 use ravana_programs::archive::{self, Record};
+use ravana_programs::container::{Container, Tag};
 use ravana_programs::emit::translate::{HostProgram, translate_lifted};
 use ravana_programs::lift::{self, Lift, Lifted};
+use ravana_programs::{isa, native};
 
 /// The game's shader archive, in its folder.
 const ARCHIVE: &str = "shaders.rpf";
@@ -30,6 +36,11 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
     let path = game_dir.join(ARCHIVE);
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let records: Vec<Record<'_>> = archive::records(&data).collect();
+    let extra: Vec<u64> = std::env::var("RAVANA_BENCH_KEYS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|key| u64::from_str_radix(key.trim(), 16).ok())
+        .collect();
     let next = AtomicUsize::new(0);
     let found: Mutex<BTreeMap<u64, Vec<u8>>> = Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map_or(4, usize::from);
@@ -41,7 +52,7 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
                         continue;
                     };
                     let key = lift::key(&container);
-                    if lift::listed(key) {
+                    if lift::listed(key) || extra.contains(&key) {
                         found
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -52,6 +63,13 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
         }
     });
     let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some(folder) = std::env::var_os("RAVANA_BENCH_LIST") {
+        for key in &extra {
+            if let Some(container) = found.get(key) {
+                write_listing(Path::new(&folder), *key, container);
+            }
+        }
+    }
     let options = card_options();
     let mut out = String::new();
     let (mut lifted, mut walks, mut valid) = (0_usize, 0_u32, 0_usize);
@@ -100,6 +118,9 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
             Err(error) => format!("does not translate: {error}"),
         };
         let _ = writeln!(out, "{key:016x}: {line}");
+        if let Some(folder) = std::env::var_os("RAVANA_BENCH_LIST") {
+            write_listing(Path::new(&folder), *key, container);
+        }
     }
     let _ = writeln!(
         out,
@@ -108,6 +129,30 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
     );
     print!("{out}");
     Ok(())
+}
+
+/// Writes the listing of the machine code of the program the container
+/// `data`, of key `key`, is translated from into `folder`; nothing where
+/// it cannot be had.
+fn write_listing(folder: &Path, key: u64, data: &[u8]) {
+    let Ok(container) = Container::parse(data) else {
+        return;
+    };
+    let Some(part) = container
+        .part(Tag::DXIL)
+        .or_else(|| container.part(Tag::ACCC))
+    else {
+        return;
+    };
+    let Ok(programs) = native::programs(part) else {
+        return;
+    };
+    for program in programs {
+        if let Ok(text) = isa::listing(&program.patched_code(), program.wave64) {
+            let _ = std::fs::write(folder.join(format!("{key:016x}.txt")), text);
+            return;
+        }
+    }
 }
 
 /// The first line of the validator's `messages` holding an error.

@@ -30,6 +30,7 @@
 
 mod decode;
 mod slabs;
+mod top;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +66,7 @@ use crate::list::object::List;
 use crate::memory::factory::{self, Buffer};
 use crate::object::Object;
 use slabs::Range;
+pub use top::{binds, bound};
 
 /// Whether the title's structures are built on the host:
 /// `RAVANA_HOST_STRUCTURES=1`.
@@ -1144,6 +1146,7 @@ fn speak(_frames: u64, long: bool) {
         .map(|count| count.load(Ordering::Relaxed));
     let standing = BOOK.lock().unwrap_or_else(PoisonError::into_inner).len();
     let (buffers, bytes) = slabs::figures();
+    let [bound_built, bound_empty] = binds();
     tracing::info!(
         target: "d3d12",
         builds = counts[BUILDS],
@@ -1167,6 +1170,8 @@ fn speak(_frames: u64, long: bool) {
         refused_no_room = refused[9],
         refused_no_memory = refused[10],
         standing,
+        bound_built,
+        bound_empty,
         buffers,
         buffers_mib = bytes >> 20,
         "ray-tracing structures built on the host since the start"
