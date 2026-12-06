@@ -1253,7 +1253,7 @@ mod tests {
         touching_in,
     };
     use crate::host::Host;
-    use crate::list::handoff::{Turn, settle_due, sweep_turn};
+    use crate::list::handoff::{Turn, settle_due, settle_every, sweep_turn};
     use crate::list::host::Deferred;
     use crate::list::wait::ValueWait;
     use crate::queue::values::Written;
@@ -1342,16 +1342,20 @@ mod tests {
     }
 
     /// The sweep's waits for the flights are spaced by
-    /// `RAVANA_SWEEP_SETTLE_MS`: unset, or before its first wait, it may
-    /// wait whenever it is due; set, not before that many milliseconds have
-    /// passed since its last.
+    /// `RAVANA_SWEEP_SETTLE_MS`, five seconds unset and as set otherwise,
+    /// 0 waiting whenever the sweep is due: before its first wait it may
+    /// wait whenever it is due; after, not before that many milliseconds
+    /// have passed since its last.
     #[test]
     fn the_sweeps_waits_are_spaced() {
+        assert_eq!(settle_every(None), Some(5000));
+        assert_eq!(settle_every(Some(0)), Some(0));
+        assert_eq!(settle_every(Some(250)), Some(250));
         assert!(settle_due(10, 5, None));
-        assert!(settle_due(10, 0, Some(5000)));
-        assert!(!settle_due(4000, 1000, Some(5000)));
-        assert!(settle_due(6000, 1000, Some(5000)));
-        assert!(settle_due(1500, 1000, Some(0)));
+        assert!(settle_due(10, 0, settle_every(None)));
+        assert!(!settle_due(4000, 1000, settle_every(None)));
+        assert!(settle_due(6000, 1000, settle_every(None)));
+        assert!(settle_due(1500, 1000, settle_every(Some(0))));
     }
 
     /// A write of `bytes` bytes of `written` at `address`.

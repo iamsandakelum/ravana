@@ -996,7 +996,7 @@ fn sweep(host: &Host, flying: bool) {
         && settle_due(
             now,
             SETTLED_AT.load(Ordering::Relaxed),
-            SWEEP_SETTLE_MS.get(),
+            settle_every(SWEEP_SETTLE_MS.get()),
         );
     match sweep_turn(flying, idle, super::flights::stage(), due) {
         Turn::Not => return,
@@ -1010,10 +1010,34 @@ fn sweep(host: &Host, flying: bool) {
 }
 
 /// The least milliseconds between the sweep's waits for every flight in
-/// the air to land: `RAVANA_SWEEP_SETTLE_MS`; unset, the sweep waits
-/// whenever it is due, about once a second.
+/// the air to land: `RAVANA_SWEEP_SETTLE_MS`; unset, five seconds, as
+/// [`settle_every`] gives; 0, whenever the sweep is due, about once a
+/// second.
 static SWEEP_SETTLE_MS: ravana_core::switches::Number =
     ravana_core::switches::Number::new("RAVANA_SWEEP_SETTLE_MS");
+
+/// The least milliseconds between the sweep's waits for every flight in
+/// the air to land with `RAVANA_SWEEP_SETTLE_MS` unset: five seconds, the
+/// reference's value. Each wait stalls the submitting thread until the
+/// card has run every submission in the air, 18 to 28 ms on the user's
+/// save, where it came once a second. The cost of the wider spacing: while
+/// submissions fly, the sweep, which lets idle copies go, trims the pools
+/// and gives memory back, runs only at these waits or when nothing is in
+/// the air, so idle memory is let go up to five seconds later than it was
+/// and the card can stand over its line that much longer before the sweep
+/// trims it.
+const SWEEP_SETTLE_DEFAULT: i64 = 5_000;
+
+/// The least milliseconds between the sweep's waits for every flight in
+/// the air that `asked`, `RAVANA_SWEEP_SETTLE_MS`, gives:
+/// [`SWEEP_SETTLE_DEFAULT`] unset, else as set, 0 or less waiting
+/// whenever the sweep is due.
+pub(crate) const fn settle_every(asked: Option<i64>) -> Option<i64> {
+    match asked {
+        None => Some(SWEEP_SETTLE_DEFAULT),
+        set => set,
+    }
+}
 
 /// When the sweep last waited for the flights, by the room's clock; 0
 /// before the first.
