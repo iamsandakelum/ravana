@@ -1227,6 +1227,17 @@ pub(crate) fn queue_range(start: usize, length: usize, copy: &Copy) -> bool {
     queue_read(start, length, copy, |_| {})
 }
 
+/// Whether an upload into `copy` waits for a submission.
+pub(crate) fn waiting_into(copy: &Copy) -> bool {
+    let to = &copy.shader_buffer().resource;
+    SENDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .waiting
+        .iter()
+        .any(|upload| upload.to == *to)
+}
+
 /// What `object`'s write locks wrote since its last upload taken from
 /// title memory now and queued for the same places of `copy`, counted as
 /// `kind`, the bytes of the rest counted as saved, with
