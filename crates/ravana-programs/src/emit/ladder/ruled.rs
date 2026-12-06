@@ -124,6 +124,33 @@ const LDS_COUNTERS: [u64; 4] = [
     0x3B02_415F_67C6_B0D8,
 ];
 
+/// The programs that run two console lanes a host thread before any other
+/// form when the switch takes lane pairs: the tiled shadow renderers
+/// widened first without the switch, two or four console waves a group
+/// using no LDS, whose wave-wide tests pick one filter for a block: the six
+/// the spec runs so, then the seven other cascade and misc renderers.
+const LANE_PAIRS: [u64; 13] = [
+    0xF133_E35E_FED2_A48A,
+    0x20B7_8EE1_2ECD_B57D,
+    0xCE79_E9EB_A7AE_0348,
+    0xFA0B_D10A_35BF_EF3C,
+    0x922E_1D0E_E1E1_9A85,
+    0xBE6C_E5D8_49D5_1127,
+    0xD7DB_5773_1ADA_919B,
+    0xAB54_55FC_6ABB_804F,
+    0x191E_CAED_66EE_A3B1,
+    0x31D7_0320_7B51_549A,
+    0xABD7_A221_0689_8C66,
+    0x1D44_A723_BDEB_BF27,
+    0xB4B0_4272_3270_7598,
+];
+
+/// Whether the program of short key `key` runs two console lanes a host
+/// thread when the switch takes lane pairs.
+pub(super) fn lane_paired(key: u64) -> bool {
+    LANE_PAIRS.contains(&key)
+}
+
 /// Whether the program of short key `key` may reserve on a counter in its
 /// group's LDS.
 pub(super) fn lds_counter(key: u64) -> bool {
@@ -146,7 +173,7 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ruled, lds_counter, ruled};
+    use super::{Ruled, lane_paired, lds_counter, ruled};
 
     /// The programs sharing a counter in LDS are found by their short keys,
     /// and no other.
@@ -155,6 +182,17 @@ mod tests {
         assert!(lds_counter(0x1D43_4307_D981_352A));
         assert!(lds_counter(0x6B82_BC7D_2201_6CB5));
         assert!(!lds_counter(0x3C19_6D81_ECA7_FF15));
+    }
+
+    /// The programs run two console lanes a host thread are found by their
+    /// short keys, each also widened first, and no other.
+    #[test]
+    fn lane_pairs_are_found_by_short_key() {
+        assert!(lane_paired(0xF133_E35E_FED2_A48A));
+        assert!(lane_paired(0xBE6C_E5D8_49D5_1127));
+        assert!(lane_paired(0x191E_CAED_66EE_A3B1));
+        assert_eq!(ruled(0xF133_E35E_FED2_A48A), Some(Ruled::WaveFirst));
+        assert!(!lane_paired(0xD3E5_B737_EA7C_C150));
     }
 
     /// A program of each rule is found by its short key, and one of none.

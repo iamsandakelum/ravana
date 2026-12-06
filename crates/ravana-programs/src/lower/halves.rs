@@ -736,7 +736,10 @@ impl Attempt<'_> {
 
     /// The value `value` holds in the host wave's first lane under
     /// `guard`, or in its first lane where the guard holds in none, and
-    /// whether it holds in some lane, in the current block.
+    /// whether it holds in some lane, in the current block. Where the guard
+    /// holds in none the read at a lane is not taken, so it reads the
+    /// lane's own; in lane pairs lane 0, which every thread holds, so that
+    /// the read is one value for the whole console wave.
     pub(super) fn first_under(
         &mut self,
         value: dxil::Value,
@@ -757,7 +760,11 @@ impl Attempt<'_> {
         let past = self.int(HALF);
         let highest = self.binary(Binary::Add, highest, past);
         let lowest = self.select(in_low, lowest, highest);
-        let own = self.lane_index();
+        let own = if self.modes.lane_pairs {
+            self.int(0)
+        } else {
+            self.lane_index()
+        };
         let lane = self.select(any, lowest, own);
         let read = self.read_at(value, lane);
         (self.select(any, read, first), any)
