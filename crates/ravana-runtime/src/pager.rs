@@ -91,6 +91,7 @@ unsafe extern "system" fn init(window_size: u64, pool_size: u64) -> u64 {
         return 0;
     };
     pager::open(arena, bytes, pool_size);
+    ravana_graphics::memory::streamed::arena_span(arena, bytes);
     let at = u64::try_from(arena).unwrap_or(0);
     unsafe { poke(game.window_size, size) };
     unsafe { poke(game.window_b, at) };
