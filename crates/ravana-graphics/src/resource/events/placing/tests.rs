@@ -150,3 +150,31 @@ fn drains_fill_the_textures_slots_show() {
     assert_eq!(unsafe { release(views) }, 0);
     drop(title);
 }
+
+/// On the card: a registry texture counts among those alive, with its
+/// bytes, from its making until its last holder lets it go, as the room
+/// counts them among the copies the game fills.
+#[test]
+fn registry_textures_count_while_alive() {
+    use crate::resource::events::hosted::{Hosted, alive};
+    use crate::resource::events::shape::Shape;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let TitleView::Placed { resource, .. } = placed(0x10_0000, 2) else {
+        unreachable!("a placed view");
+    };
+    let description = crate::resource::placed::description_of(&resource);
+    let shape = Arc::new(Shape::of(&description, 2, false).unwrap());
+    let hosted = Hosted::describe(&shape);
+    let (count, bytes) = alive();
+    assert!(hosted.texture(host).is_some());
+    let (made, more) = alive();
+    assert_eq!(made, count + 1);
+    assert!(more > bytes);
+    drop(hosted);
+    assert_eq!(alive(), (count, bytes));
+}

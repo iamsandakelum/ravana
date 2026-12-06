@@ -735,10 +735,14 @@ fn read_figures(
     read(card, pc, now_short);
     if let Some(memory) = memory.filter(|memory| memory.budget != 0) {
         let textures = copies::totals();
-        TEXTURE_BYTES.store(textures.filled + textures.written, Ordering::Relaxed);
+        let (_, registry) = super::events::hosted::alive();
+        TEXTURE_BYTES.store(
+            textures.filled + textures.written + registry,
+            Ordering::Relaxed,
+        );
         keep(
             memory.budget,
-            textures.filled,
+            textures.filled + registry,
             crate::memory::card::room_kept(Some(memory.budget)),
             targets_room(textures.written, now_ms()),
         );
@@ -769,12 +773,13 @@ fn tell(now: u64, short: bool) {
     let process = ravana_sys::memory::process();
     let [card, pc] = accounts();
     let textures = copies::totals();
+    let registry = super::events::hosted::alive();
     let buffers = crate::memory::table::totals();
     let exact = crate::memory::exact::totals();
     let pooled = crate::memory::exact::pooled();
     let (sides, window_sides, _, _) = crate::memory::card::totals();
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
 }
 
 /// Sweeps the copies as a submission starts, at most once a second: the

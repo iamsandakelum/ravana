@@ -58,6 +58,9 @@ const COPY_DEST: u32 = 0x400;
 /// it is let go.
 const IDLE_FRAMES: u64 = 600;
 
+/// The same while the card has no room for more copies.
+const SHORT_IDLE_FRAMES: u64 = 120;
+
 /// The slots the events wrote, to make again after the next drain.
 static MIRRORS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
@@ -432,17 +435,23 @@ pub fn hold_for(list: &mut HostList, hosted: Arc<Hosted>) {
 }
 
 /// Lets go of the entries no slot shows and no list holds whose views were
-/// not looked up for 600 frames, their host textures with them, as the
-/// registry has no word of the game's releases yet. The entries let go.
+/// not looked up for 600 frames, 120 while the card has no room for more
+/// copies, their host textures with them, as the registry has no word of
+/// the game's releases yet. The entries let go.
 pub fn sweep() -> usize {
     if !on() {
         return 0;
     }
     let frame = crate::queue::presents();
+    let idle = if crate::resource::room::has_room() {
+        IDLE_FRAMES
+    } else {
+        SHORT_IDLE_FRAMES
+    };
     registry().let_go(|entry| {
         Arc::strong_count(&entry.hosted) == 1
             && entry.hosted.queued() == 0
-            && frame > entry.used.saturating_add(IDLE_FRAMES)
+            && frame > entry.used.saturating_add(idle)
     })
 }
 
