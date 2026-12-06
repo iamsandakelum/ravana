@@ -1355,7 +1355,8 @@ impl Landing {
     /// spec 03 3.11: what it collected and its record round, `round`, go to
     /// the sender with the value of the submit fence taken for it; then its
     /// flight goes into the line behind that value, so the next submission
-    /// finds it in the air.
+    /// finds it in the air, and while the line holds the most lists it lets
+    /// fly the landings are waited for, counted as a flight wait.
     fn publish(mut self, host: &Host, round: Ticket) {
         let collected = super::send::finish();
         let written = self.written();
@@ -1363,6 +1364,7 @@ impl Landing {
         let value = host.publish(|value| super::send::Sending::new(value, round, collected));
         self.sent_under(value);
         super::flights::fly(value, &written, lists, Box::new(self));
+        wait_for_flights(Why::Most, super::flights::crowded);
     }
 
     /// Notes on every list it puts on the queue the value of the submit
@@ -1391,8 +1393,9 @@ impl Landing {
     /// Sends the submission, its lists on the queue, into the flights'
     /// line behind the next value of the host's fence, landed by the relay
     /// once the card has run it, the slots of grown copies left due for
-    /// the submitting side; landed at once when the queue refuses the
-    /// signal.
+    /// the submitting side, and while the line holds the most lists it lets
+    /// fly the landings waited for, counted as a flight wait; landed at once
+    /// when the queue refuses the signal.
     fn fly(mut self, host: &Host) {
         match host.signal_next() {
             Ok(value) => {
@@ -1400,6 +1403,7 @@ impl Landing {
                 let written = self.written();
                 let lists = self.leads.len() + self.order.len();
                 super::flights::fly(value, &written, lists, Box::new(self));
+                wait_for_flights(Why::Most, super::flights::crowded);
             }
             Err(error) => {
                 tracing::warn!(target: "d3d12", %error, "a flight's signal was refused");

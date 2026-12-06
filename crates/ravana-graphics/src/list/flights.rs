@@ -457,8 +457,8 @@ fn join(into: &mut Vec<(u64, u64)>, ranges: &[(u64, u64)]) {
 /// `value` behind it, `written` the title memory it may write, `lists` the
 /// PC lists it ran, at least one counted, and `land` what lands it once
 /// the card has run it. The relay and the helper start with the first.
-/// Once the line holds the most lists allowed, it waits for landings
-/// until it holds fewer, spec 03 3.7.
+/// The submitting side then waits for landings while the line is
+/// [`crowded`], spec 03 3.7, counted as one of preparing's flight waits.
 pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     start();
     let values = land.values();
@@ -482,8 +482,13 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     MOVED.notify_all();
-    let most = most_lists();
-    settle(Why::Most, || line().lists >= most);
+}
+
+/// Whether the line holds as many PC lists in the air as it lets fly,
+/// `RAVANA_LATE_WAIT_LISTS`, or more: the submitting side then waits for
+/// landings before it goes on, as the card runs that far behind.
+pub fn crowded() -> bool {
+    line().lists >= most_lists()
 }
 
 /// The most PC lists in the air, read once: `RAVANA_LATE_WAIT_LISTS`, 256
