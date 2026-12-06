@@ -125,6 +125,10 @@ pub const RECORD_BYTES: usize = 32;
 
 /// Whether a list makes a record's view readable once while nothing it
 /// rests on moved: `RAVANA_READY_ONCE`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests ready views once only as each test says")
+)]
 static READY_ONCE: Flag = Flag::new("RAVANA_READY_ONCE", Rule::OnUnlessZero);
 
 #[cfg(test)]
@@ -134,13 +138,17 @@ thread_local! {
 }
 
 /// Whether a list makes a record's view readable once while nothing it
-/// rests on moved: `RAVANA_READY_ONCE=1`, or the tests' say.
+/// rests on moved: `RAVANA_READY_ONCE`, on unless 0; in tests only as the
+/// test on the thread says, so each test binds the way it means.
 pub fn ready_once() -> bool {
     #[cfg(test)]
-    if READY_TESTED.get() {
-        return true;
+    {
+        READY_TESTED.get()
     }
-    READY_ONCE.on()
+    #[cfg(not(test))]
+    {
+        READY_ONCE.on()
+    }
 }
 
 /// The records whose views a list made readable, each with whether a
@@ -174,6 +182,13 @@ impl Readied {
 
 /// Whether a list finds a table it made afresh again by its records alone,
 /// wherever the title filled them: `RAVANA_TABLES_BY_RECORDS`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests find tables by records only as each test says"
+    )
+)]
 static BY_RECORDS: Flag = Flag::new("RAVANA_TABLES_BY_RECORDS", Rule::OnUnlessZero);
 
 #[cfg(test)]
@@ -183,13 +198,17 @@ thread_local! {
 }
 
 /// Whether a list finds a table it made afresh again by its records
-/// alone: `RAVANA_TABLES_BY_RECORDS=1`, or the tests' say.
+/// alone: `RAVANA_TABLES_BY_RECORDS`, on unless 0; in tests only as the
+/// test on the thread says, so each test binds the way it means.
 pub fn by_records() -> bool {
     #[cfg(test)]
-    if TESTED.get() {
-        return true;
+    {
+        TESTED.get()
     }
-    BY_RECORDS.on()
+    #[cfg(not(test))]
+    {
+        BY_RECORDS.on()
+    }
 }
 
 /// What tells a table a list made afresh from another: where its first

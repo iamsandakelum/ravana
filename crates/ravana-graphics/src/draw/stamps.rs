@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
-use super::backlog::{Backlog, Batch, Shadow};
+use super::backlog::{Backlog, Batch, Shadow, marks_on};
 
 /// Keeps slots tables read in the backlog: `RAVANA_TABLED_TEXTURES=1`.
 static TABLED_TEXTURES: Flag = Flag::new("RAVANA_TABLED_TEXTURES", Rule::OnlyIfOne);
@@ -149,10 +149,12 @@ impl Stamps {
         if switches.kept || (!first && !switches.reread) {
             return;
         }
-        match shadow.write(slot) {
+        match shadow.untaken(slot) {
             Some(0) => count(NOT_TAKEN),
             Some(write) => {
-                batch.remove_if(slot, write);
+                if !(marks_on() && shadow.mark_taken(slot, write)) {
+                    batch.remove_if(slot, write);
+                }
                 count(TAKEN_OUT + usize::from(!first));
             }
             None => batch.remove(slot),
@@ -191,9 +193,16 @@ impl Stamps {
         if switches.kept || (!first && !switches.reread) {
             return;
         }
-        if shadow.write(slot) == Some(0) {
-            count(NOT_TAKEN);
-            return;
+        match shadow.untaken(slot) {
+            Some(0) => {
+                count(NOT_TAKEN);
+                return;
+            }
+            Some(write) if marks_on() && shadow.mark_taken(slot, write) => {
+                count(TAKEN_OUT + usize::from(!first));
+                return;
+            }
+            _ => {}
         }
         let taken = queue
             .lock()
@@ -222,7 +231,7 @@ impl Stamps {
         let stamp = if switches.kept { 0 } else { self.of(slot) };
         let read_now = seen && stamp == current | READ;
         let keeps = texture && !read_now;
-        let queued = shadow.write(slot);
+        let queued = shadow.untaken(slot);
         if (keeps && seen && queued.is_some_and(|write| write != 0))
             || (!keeps && queued == Some(0))
         {
@@ -235,6 +244,13 @@ impl Stamps {
         } else {
             0
         };
+        if !keeps
+            && let Some(write) = queued
+            && marks_on()
+            && shadow.mark_taken(slot, write)
+        {
+            return;
+        }
         if let Some(batch) = batch {
             if keeps {
                 batch.write(slot, frame, due, seen);

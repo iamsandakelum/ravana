@@ -22,12 +22,13 @@ use ravana_core::switches::Flag;
 use ravana_core::switches::Rule;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
-    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, D3D12_VERTEX_BUFFER_VIEW,
-    ID3D12CommandSignature, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState,
-    ID3D12Resource, ID3D12RootSignature,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
+    D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, D3D12_VERTEX_BUFFER_VIEW, ID3D12CommandSignature,
+    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
+    ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 use windows::core::Interface;
@@ -53,8 +54,8 @@ use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::{
-    PcHeap, constant_view, heaps_bound, make_slot_at, readable, rebuild_slot, stride_word,
-    view_address,
+    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, readable, rebuild_slot,
+    stride_word, view_address,
 };
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::view::TitleView;
@@ -299,19 +300,37 @@ impl CardHeaps<'_> {
     /// so a view is bound only where that copy holds all of it at the same
     /// card address, and filled otherwise: the PC refuses a constant view
     /// off 256 bytes, and a copy's buffer past its end holds no game bytes.
+    ///
+    /// With `kept`, a slot of the heap of kept tables, the view is made
+    /// there too, and the entry's rest given back when the kept table can
+    /// stand for it: a view made whole, or a constant view in its copy,
+    /// never one over bytes filled into the list's scratch.
     fn make_fresh_slot(
         &mut self,
         pc: &PcHeap,
         heap: &DescriptorHeap,
-        title_slot: u32,
-        pc_slot: u32,
-    ) {
+        (title_slot, pc_slot): (u32, u32),
+        kept: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ) -> Option<super::kept_tables::Rest> {
         let constant = heap
             .handle(title_slot)
             .and_then(|handle| unsafe { constant_view(handle) });
         let Some((address, size)) = constant else {
-            make_slot_at(self.host, pc, heap, title_slot, pc_slot, true);
-            return;
+            let Some(at) = kept else {
+                make_slot_at(self.host, pc, heap, title_slot, pc_slot, true);
+                return None;
+            };
+            let (stride, held) = make_slot_kept(self.host, pc, heap, (title_slot, pc_slot), at)?;
+            let answers = if matches!(held, Some(crate::descriptor::pc::Held::Memory(_))) {
+                table::answers()
+            } else {
+                0
+            };
+            return Some(super::kept_tables::Rest {
+                stride,
+                held,
+                answers,
+            });
         };
         let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
         let slot = pc.cpu(pc_slot).ptr;
@@ -326,6 +345,7 @@ impl CardHeaps<'_> {
             constants::Place::InCopy(gpu) => Some(gpu),
             _ => None,
         };
+        let in_copy = found.is_some();
         let gpu = found.or_else(|| {
             self.list.fill_for_slot(
                 self.host,
@@ -342,10 +362,57 @@ impl CardHeaps<'_> {
             .map(|description| &raw const *description);
         let device = self.host.device();
         unsafe { device.CreateConstantBufferView(described, pc.cpu(pc_slot)) };
-        pc.set_stride(
-            pc_slot,
-            stride_word(Some(&TitleView::Constant { address, size })),
-        );
+        let stride = stride_word(Some(&TitleView::Constant { address, size }));
+        pc.set_stride(pc_slot, stride);
+        let at = kept.filter(|_| in_copy)?;
+        unsafe { device.CreateConstantBufferView(described, at) };
+        Some(super::kept_tables::Rest {
+            stride,
+            held: None,
+            answers: table::answers(),
+        })
+    }
+
+    /// Makes the `count` slots of a table made afresh from title slot
+    /// `first_title` of `heap` into slots `first` on of `pc`: with
+    /// `RAVANA_KEPT_TABLES=1` copied in from the table another list kept of
+    /// the same records, `hash`, where one stands, else made and kept when
+    /// every entry can be; else each made.
+    fn fresh_slots(
+        &mut self,
+        pc: &PcHeap,
+        heap: &DescriptorHeap,
+        (hash, count): (u64, u32),
+        (first_title, first): (u32, u32),
+    ) {
+        let kept = super::kept_tables::on().then_some((hash, count));
+        let copied = kept.is_some_and(|key| {
+            super::kept_tables::copy_into(self.host, key, (pc, first), |number, rest| {
+                pc.set_stride(first + number, rest.stride);
+                pc.hold(first + number, rest.held.clone());
+            })
+        });
+        if copied {
+            return;
+        }
+        let run = kept.and_then(|key| super::kept_tables::reserve(self.host, key));
+        let mut rests = Vec::new();
+        let mut whole = run.is_some();
+        for number in 0..count {
+            let at = run
+                .filter(|_| whole)
+                .and_then(|run| run.at(self.host, number));
+            let rest = self.make_fresh_slot(pc, heap, (first_title + number, first + number), at);
+            match rest {
+                Some(rest) if whole => rests.push(rest),
+                _ => whole = false,
+            }
+        }
+        match run {
+            Some(run) if whole => super::kept_tables::publish(self.host, run, rests),
+            Some(run) => super::kept_tables::abandon(self.host, run),
+            None => {}
+        }
     }
 
     /// The shader buffer of the PC copy holding title `address` for a raw
@@ -538,9 +605,7 @@ impl Heaps for CardHeaps<'_> {
                 let first = self
                     .list
                     .take_from(pc, table.count, || heap.made_card_side())?;
-                for number in 0..table.count {
-                    self.make_fresh_slot(pc, heap, first_title + number, first + number);
-                }
+                self.fresh_slots(pc, heap, (key.hash, table.count), (first_title, first));
                 self.list.tables.insert(key, (first, table.handle));
                 (first, true, false, None)
             };

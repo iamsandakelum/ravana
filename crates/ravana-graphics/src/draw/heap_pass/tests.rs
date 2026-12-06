@@ -394,3 +394,22 @@ fn marks_buffer_slots_without_a_lock() {
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }
+
+/// A part's mask holds the places of the slots in that part in every word
+/// of slot bits, as testing each slot's number would pick them; the whole
+/// heap's holds every place.
+#[test]
+fn part_masks_pick_their_parts() {
+    assert_eq!(super::part_mask(true, 5), u64::MAX);
+    for part in 0..super::SPREAD_PARTS {
+        let mask = super::part_mask(false, part);
+        for slot in 0..256_u32 {
+            let held = (mask >> (slot % 64)) & 1 == 1;
+            assert_eq!(
+                held,
+                slot % super::SPREAD_PARTS == part,
+                "part {part} slot {slot}"
+            );
+        }
+    }
+}

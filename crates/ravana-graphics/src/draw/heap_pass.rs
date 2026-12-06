@@ -18,7 +18,9 @@
 //! asks for once a frame: it looks at a sixteenth of them in turn, and at
 //! those made since, for the copy of title memory each reads, and asks
 //! the list for every range it knows, joined by copy, to be brought up to
-//! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time. A
+//! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time, and
+//! `RAVANA_BUFFER_KEEP=1` keeps a slot's range while what it rests on
+//! stands. A
 //! placed texture view the title writes notes where its texture lies, and
 //! the views of other textures it makes stale, as the footprints' rule
 //! says, are taken out of the backlog and handed back for the PC heap to
@@ -48,6 +50,7 @@ use super::{away, notices};
 use crate::descriptor::VIEWS;
 use crate::descriptor::heap::{DescriptorHeap, Marked, heap_of};
 use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot, rebuild_slot_with};
+use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::standin::{self, Until};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::view_at;
@@ -86,6 +89,24 @@ static HEAP_SPREAD: Flag = Flag::new("RAVANA_HEAP_SPREAD", Rule::OnUnlessZero);
 
 /// The parts the buffer slots are looked at in, one a pass.
 const SPREAD_PARTS: u32 = 16;
+
+const _: () = assert!(64 % SPREAD_PARTS == 0);
+
+/// The places in a word of slot bits of the slots in part `part`, those
+/// whose number leaves `part` over [`SPREAD_PARTS`], as a word starts on
+/// a multiple of 64; every place for the `whole` heap.
+const fn part_mask(whole: bool, part: u32) -> u64 {
+    if whole {
+        return u64::MAX;
+    }
+    let mut mask = 0;
+    let mut place = part % SPREAD_PARTS;
+    while place < 64 {
+        mask |= 1 << place;
+        place += SPREAD_PARTS;
+    }
+    mask
+}
 
 /// The frames after a look the next is due, in turn; the last look ends
 /// the slot's watch.
@@ -521,6 +542,11 @@ fn count_time(began: Instant, baking: bool) {
 /// A range of title memory and the copy holding it.
 type Range = (Arc<TitleCopy>, u64, u64);
 
+/// A slot the buffer pass looked at: its number, its record words, what
+/// its range rests on when it may be kept, whether the check found it
+/// again, and the range found.
+type Seen = (u32, u64, Option<u64>, bool, Option<Range>);
+
 /// What the buffer pass of a view heap learnt, its own: the slots showing
 /// buffer views are kept beside it, a bit each, as every slot made changes
 /// them.
@@ -535,6 +561,64 @@ struct BufferSlots {
     /// The buffer objects of the class those slots show, as the last pass
     /// found them.
     objects: Vec<Arc<crate::memory::uploaded::Object>>,
+    /// While ranges are kept, the record each slot's range was found from
+    /// and what the lookup rested on, [`keep::rests_of`].
+    looked: HashMap<u32, (u64, u64)>,
+    /// While ranges are kept, the ranges joined by copy.
+    joined: Option<keep::Joined>,
+}
+
+impl BufferSlots {
+    /// Notes that slot `slot` reads `range`, from the record and rest
+    /// `looked` when it may be kept, the joined ranges kept in step.
+    fn put(&mut self, slot: u32, range: Option<Range>, looked: Option<(u64, u64)>) {
+        let old = match range {
+            Some(range) => self.ranges.insert(slot, range),
+            None => self.ranges.remove(&slot),
+        };
+        if let Some(joined) = self.joined.as_mut() {
+            let new = self.ranges.get(&slot);
+            if !keep::same_range(old.as_ref(), new) {
+                if let Some(old) = &old {
+                    joined.take(old);
+                }
+                if let Some(new) = new {
+                    joined.add(new);
+                }
+            }
+        }
+        match looked {
+            Some(looked) => {
+                self.looked.insert(slot, looked);
+            }
+            None => {
+                self.looked.remove(&slot);
+            }
+        }
+    }
+
+    /// The ranges joined by copy, kept in step while `keeps`, else joined
+    /// afresh.
+    fn spans(&mut self, keeps: bool) -> Vec<Range> {
+        if !keeps {
+            self.joined = None;
+            self.looked.clear();
+            return spans_of(&self.ranges);
+        }
+        self.joined
+            .get_or_insert_with(|| keep::Joined::of(self.ranges.values()))
+            .spans()
+    }
+}
+
+/// The slots with ranges and the copies they join into, over every view
+/// heap's buffer pass that keeps its ranges joined.
+fn kept_totals() -> (usize, usize) {
+    every_state().iter().fold((0, 0), |(slots, copies), state| {
+        let buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        let joined = buffers.joined.as_ref().map_or(0, keep::Joined::count);
+        (slots + buffers.ranges.len(), copies + joined)
+    })
 }
 
 /// What the passes keep for one title view heap.
@@ -798,8 +882,9 @@ fn buffer_memory(view: &TitleView) -> Option<(u64, u64)> {
 
 /// The copy the buffer view `view` reads as its slot shows it, and the
 /// bytes it covers there, as [`crate::descriptor::pc::shown_copy`] finds
-/// them for its buffer's memory and description; none for any other view.
-fn shown_range(host: &Host, view: &TitleView) -> Option<Range> {
+/// them for its buffer's memory and description, and whether that is
+/// settled; none for any other view.
+fn shown_range(host: &Host, view: &TitleView) -> Option<(Range, bool)> {
     let memory = buffer_memory(view)?;
     let (description, unordered) = match view {
         TitleView::Resource { description, .. } => (*description, false),
@@ -980,7 +1065,7 @@ pub fn slot_made_with(
     };
     if outdated
         .iter()
-        .any(|&old| state.shadow.write(old) != Some(0))
+        .any(|&old| state.shadow.untaken(old) != Some(0))
     {
         let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
         for &old in &outdated {
@@ -1002,11 +1087,11 @@ pub fn slot_made_with(
 /// sixteenth in turn and those made since, each slot's view found in the
 /// copy its slot shows over the bytes it covers, the copy holding its
 /// buffer or an exact copy of its own bytes where it starts on no element
-/// of that copy; then every range known, joined by copy and cut to the
-/// copy's end, asked of the list to be brought up to date at submission;
-/// the buffer objects behind the ranges' copies noted once each, by a set
-/// of their addresses. Whether it ran, the first time this frame for the
-/// heap.
+/// of that copy, unless it keeps its range with `RAVANA_BUFFER_KEEP=1`;
+/// then every range known, joined by copy and cut to the copy's end, asked
+/// of the list to be brought up to date at submission; the buffer objects
+/// behind the joined copies noted once each, by a set of their addresses.
+/// Whether it ran, the first time this frame for the heap.
 pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> bool {
     let Some(state) = state_of(heap) else {
         return false;
@@ -1024,35 +1109,46 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         (whole, part)
     };
     let mut look = state.changed_buffers.take_marked();
-    look.extend(
-        state
-            .buffer_slots
-            .marked(|slot| whole || slot % SPREAD_PARTS == part),
-    );
+    look.extend(state.buffer_slots.marked_in(part_mask(whole, part)));
     look.sort_unstable();
     look.dedup();
-    let found: Vec<(u32, Option<Range>)> = look
+    let keeps = keep::keeps();
+    let answers = crate::memory::table::answers();
+    let todo = to_find(state, heap, look, (keeps, answers));
+    let found: Vec<Seen> = todo
         .into_iter()
-        .map(|slot| {
-            let view = heap
-                .handle(slot)
-                .and_then(|handle| unsafe { view_at(handle) });
-            let range = view.as_ref().and_then(|view| shown_range(host, view));
-            (slot, range)
+        .map(|(slot, record, sample)| {
+            let view = match (keeps, record) {
+                (false, _) => heap
+                    .handle(slot)
+                    .and_then(|handle| unsafe { view_at(handle) }),
+                (true, 0) => None,
+                (true, _) => keep::view_of(record),
+            };
+            let rests = view
+                .as_ref()
+                .and_then(buffer_memory)
+                .and_then(|memory| keep::rests_of(memory, answers));
+            let shown = view.as_ref().and_then(|view| shown_range(host, view));
+            let rests = rests.filter(|_| shown.as_ref().is_some_and(|(_, settled)| *settled));
+            (slot, record, rests, sample, shown.map(|(range, _)| range))
         })
         .collect();
     let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
-    for (slot, range) in found {
-        let kept = range.filter(|_| state.buffer_slots.is_marked(slot));
-        if let Some(range) = kept {
-            buffers.ranges.insert(slot, range);
-        } else {
-            buffers.ranges.remove(&slot);
+    for (slot, record, rests, sample, range) in found {
+        let range = range.filter(|_| state.buffer_slots.is_marked(slot));
+        if sample && !keep::same_range(buffers.ranges.get(&slot), range.as_ref()) {
+            keep::differed(slot, record, rests);
         }
+        let looked = rests
+            .filter(|_| keeps && record != 0 && range.is_some())
+            .map(|rests| (record, rests));
+        buffers.put(slot, range, looked);
     }
+    let spans = buffers.spans(keeps);
     let mut objects: Vec<Arc<crate::memory::uploaded::Object>> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
-    for (copy, _, _) in buffers.ranges.values() {
+    for (copy, _, _) in &spans {
         if let Some(object) = copy.object().filter(|object| object.in_class())
             && seen.insert(Arc::as_ptr(&object).addr())
         {
@@ -1060,8 +1156,69 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         }
     }
     buffers.objects = objects;
+    drop(buffers);
+    for (copy, from, to) in spans {
+        if to > from {
+            list.refresh(&copy, from, to - from);
+        }
+    }
+    true
+}
+
+/// The slots of `look` the buffer pass over `heap` finds the ranges of
+/// again, each with its record words, read once so the view found is the
+/// one they name, and whether it is a kept one found again for the check:
+/// with `keeps`, a slot still marked whose record is the one its range was
+/// found from, still naming a view, and whose lookup's rest stands with
+/// the memory table's `answers` keeps it, counted, the first of every
+/// [`keep::CHECKED_ONE_IN`] kept with the check; every slot otherwise.
+fn to_find(
+    state: &HeapState,
+    heap: &DescriptorHeap,
+    look: Vec<u32>,
+    (keeps, answers): (bool, u64),
+) -> Vec<(u32, u64, bool)> {
+    if !keeps {
+        return look.into_iter().map(|slot| (slot, 0, false)).collect();
+    }
+    keep::speak_once();
+    let checks = keep::checks();
+    let buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut todo = Vec::with_capacity(look.len());
+    let (mut kept, mut found) = (0, 0);
+    for slot in look {
+        let record = heap
+            .handle(slot)
+            .and_then(|handle| unsafe { record::read(handle, VIEW_TAG) })
+            .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+        let stands = record != 0
+            && state.buffer_slots.is_marked(slot)
+            && buffers
+                .looked
+                .get(&slot)
+                .is_some_and(|&(was, rests)| was == record && keep::stands(rests, answers))
+            && keep::names_view(record);
+        if !stands {
+            found += 1;
+            todo.push((slot, record, false));
+            continue;
+        }
+        kept += 1;
+        if checks && kept % keep::CHECKED_ONE_IN == 1 {
+            todo.push((slot, record, true));
+        }
+    }
+    drop(buffers);
+    keep::count(keep::KEPT, kept);
+    keep::count(keep::FOUND, found);
+    todo
+}
+
+/// The ranges of `ranges` joined by copy, from the lowest address to the
+/// highest end, cut to the copy's end.
+fn spans_of(ranges: &HashMap<u32, Range>) -> Vec<Range> {
     let mut spans: HashMap<u64, Range> = HashMap::new();
-    for (copy, address, bytes) in buffers.ranges.values() {
+    for (copy, address, bytes) in ranges.values() {
         let (start, length) = copy.range();
         let end = address.saturating_add(*bytes).min(start + length);
         let span = spans
@@ -1070,13 +1227,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         span.1 = span.1.min(*address);
         span.2 = span.2.max(end);
     }
-    drop(buffers);
-    for (copy, from, to) in spans.into_values() {
-        if to > from {
-            list.refresh(&copy, from, to - from);
-        }
-    }
-    true
+    spans.into_values().collect()
 }
 
 /// Slot `slot` of the title view heap `heap` was made null to free room
@@ -1467,6 +1618,11 @@ pub unsafe fn texture_pass(
     count_time(began, baking);
     served
 }
+
+mod keep;
+
+#[cfg(test)]
+pub(crate) use keep::{TESTED as KEEP_TESTED, counted as kept_counted};
 
 #[cfg(test)]
 mod tests;

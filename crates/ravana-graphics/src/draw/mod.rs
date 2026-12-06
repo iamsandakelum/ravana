@@ -33,6 +33,7 @@ pub mod fold;
 pub mod footprints;
 pub mod heap_pass;
 pub mod indirect;
+pub mod kept_tables;
 pub mod mesh_records;
 pub mod notices;
 pub mod plan;

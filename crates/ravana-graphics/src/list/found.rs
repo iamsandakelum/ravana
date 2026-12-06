@@ -24,6 +24,10 @@ const PLACES: usize = 64;
 
 /// Whether a list keeps the copies its binds found: `RAVANA_FIND_MEMO`, on
 /// unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests keep found copies only as each test says")
+)]
 static MEMO: Flag = Flag::new("RAVANA_FIND_MEMO", Rule::OnUnlessZero);
 
 /// Whether every kept answer used is found again and compared:
@@ -36,14 +40,18 @@ thread_local! {
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether lists keep the copies their binds found: `RAVANA_FIND_MEMO=1`,
-/// or the tests' say.
+/// Whether lists keep the copies their binds found: `RAVANA_FIND_MEMO`,
+/// on unless 0; in tests only as the test on the thread says, so each test
+/// binds the way it means.
 pub fn on() -> bool {
     #[cfg(test)]
-    if TESTED.get() {
-        return true;
+    {
+        TESTED.get()
     }
-    MEMO.on()
+    #[cfg(not(test))]
+    {
+        MEMO.on()
+    }
 }
 
 /// Answers kept and used, answers found, and kept answers a check found
