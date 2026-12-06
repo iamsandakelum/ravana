@@ -673,7 +673,8 @@ pub unsafe extern "system" fn create_at(
 }
 
 /// `Map(subresource, range, out)`: the memory is always mapped; its
-/// address is written to `out` when there is one.
+/// address is written to `out` when there is one, and the Map noted for the
+/// title's lock events, as [`super::locks::mapped`] says.
 ///
 /// # Safety
 ///
@@ -689,11 +690,18 @@ unsafe extern "system" fn map(
         let address = usize::try_from(resource.address()).unwrap_or(0);
         unsafe { out.write(std::ptr::with_exposed_provenance_mut(address)) };
     }
+    super::locks::mapped(this.expose_provenance());
     S_OK
 }
 
-/// `Unmap`: nothing.
-extern "system" fn unmap(_this: *mut c_void) {}
+/// `Unmap`: the title's lock events, as [`super::locks::unmapped`] says.
+///
+/// # Safety
+///
+/// `this` is a live resource.
+unsafe extern "system" fn unmap(this: *mut c_void) {
+    unsafe { super::locks::unmapped(this.expose_provenance()) };
+}
 
 /// A resource's `GetDesc`, which returns a structure: the room for it
 /// comes first and the resource second; written to `out`, and `out` given

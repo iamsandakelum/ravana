@@ -259,15 +259,21 @@ extern "system" fn object_ring_making(
 
 /// In place of the unlock: the end of the write window told to buffer
 /// objects with the lock as it stands, and to final ranges when it is on
-/// none of theirs, then the function.
+/// none of theirs, then the function, the lock's mode left meanwhile for
+/// the Unmap it makes (`ravana_graphics::resource::locks`).
 extern "system" fn unlocking(lock: usize) -> u64 {
+    let mut mode = None;
     if let Some((table, _)) = TABLE.get() {
         let held = lock_at(&table.layout, lock);
+        mode = Some(held.mode);
         if !taken::unlocking(&held) && !uploaded::unlocking(&held) && finals::wanted() {
             finals::unlocking(held);
         }
     }
-    call1(UNLOCK, lock)
+    ravana_graphics::resource::locks::unlocking(mode);
+    let answer = call1(UNLOCK, lock);
+    ravana_graphics::resource::locks::unlocking(None);
+    answer
 }
 
 /// In place of the release of a buffer's memory: the memory and the
