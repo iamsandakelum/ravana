@@ -468,8 +468,8 @@ fn entry_hosted(address: u64, key: &[u32; 14]) -> Option<Arc<Hosted>> {
 /// upload of it waits with its bytes read, the read made now where the
 /// texture thread has not, as a bake's list runs after the drain of its
 /// own submission, the reference's order for a bake's sources; never for
-/// an upload whose read found its memory not there, as its texture would
-/// stay unfilled.
+/// an upload whose read found its memory not all there, which takes zeros
+/// where pages are missing.
 fn copied_next(hosted: &Arc<Hosted>) -> bool {
     let late = QUEUE
         .lock()
@@ -482,7 +482,7 @@ fn copied_next(hosted: &Arc<Hosted>) -> bool {
         return false;
     };
     reads::read(&late, true);
-    let filled = matches!(*late.state(), reads::Bytes::Read(Some(_)));
+    let filled = matches!(*late.state(), reads::Bytes::Read(Some(_))) && late.whole();
     filled && crate::host::made().is_some_and(|host| hosted.texture(host).is_some())
 }
 
