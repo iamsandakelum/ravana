@@ -25,10 +25,7 @@ use crate::host::Host;
 /// Whether the alias pool is the card's: `RAVANA_OWNED_POOL`, on unless 0.
 #[cfg_attr(
     test,
-    expect(
-        dead_code,
-        reason = "tests own the pool only where a test turns it on"
-    )
+    expect(dead_code, reason = "tests own the pool only where a test turns it on")
 )]
 static OWNED_POOL: Flag = Flag::new("RAVANA_OWNED_POOL", Rule::OnUnlessZero);
 
