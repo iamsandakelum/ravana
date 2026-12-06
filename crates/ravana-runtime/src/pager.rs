@@ -18,6 +18,7 @@
 use std::sync::OnceLock;
 
 use ravana_core::switches::{Flag, Rule};
+use ravana_graphics::resource::tokens;
 use ravana_platform::xmem::pager;
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::ReadBackCalls;
@@ -170,7 +171,8 @@ fn read_back_pitch(bits: u32, width: u32, shift: u32) -> u32 {
 /// copy at +0x50 and the row pitch at +0x58; the texture's count at +8, its
 /// stride at +0xC, its bind flags at +0xE, its memory flags at +0x10, its
 /// memory at +0x18, its resource at +0x20, its attributes at +0x30 and its
-/// description from +0x38, with flags at +0x44. The item's size.
+/// description from +0x38, with flags at +0x44. A texture whose memory is
+/// a token, which no processor read may meet, is said. The item's size.
 ///
 /// # Safety
 ///
@@ -238,6 +240,9 @@ unsafe extern "system" fn read_back(item: *mut u8) -> u64 {
     let made = unsafe { layout(words.as_ptr()) };
     unsafe { set_layout(item, made) };
     let mut memory = unsafe { peek::<u64>(texture + 0x18) };
+    if tokens::is_token(memory) {
+        tokens::layer().read_of(memory);
+    }
     if memory == 0 {
         let resource = unsafe { peek::<usize>(texture + 0x20) };
         let table = unsafe { peek::<usize>(resource) };

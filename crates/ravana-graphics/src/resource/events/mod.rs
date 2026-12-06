@@ -127,11 +127,14 @@ fn address_of(view: &[u32; 16]) -> u64 {
 }
 
 /// Whether `view` is served at its events: with them on, a shader view of
-/// a texture placed at an address.
+/// a texture placed at an address, not at a token, whose levels the card
+/// alone holds.
 pub fn takes(view: &TitleView) -> bool {
     on() && matches!(
         view,
-        TitleView::Placed { unordered: false, resource, view } if resource[0] != BUFFER && address_of(view) != 0
+        TitleView::Placed { unordered: false, resource, view } if resource[0] != BUFFER
+            && address_of(view) != 0
+            && !super::tokens::is_token(address_of(view))
     )
 }
 

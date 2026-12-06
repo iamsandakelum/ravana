@@ -43,6 +43,7 @@ use crate::resource::formats::ResourceDescription;
 use crate::resource::objects::create_at;
 use crate::resource::placed::{description_of, placed_texture};
 use crate::resource::targets::Shape;
+use crate::resource::tokens;
 
 /// `GetCPUDescriptorHandleForHeapStart` and the GPU one: the start.
 type Start = unsafe extern "system" fn(*mut c_void) -> usize;
@@ -59,7 +60,7 @@ fn release(this: *mut c_void) -> u32 {
 /// A heap of `kind` with `count` slots and `flags`, the placement address
 /// and size after the description, read through the probe: the result
 /// and the heap.
-fn heap(kind: u32, count: u32, flags: u32, placement: (u64, u64)) -> (i32, *mut c_void) {
+pub(super) fn heap(kind: u32, count: u32, flags: u32, placement: (u64, u64)) -> (i32, *mut c_void) {
     ravana_sys::probe::install();
     let description = [
         u64::from(kind) | u64::from(count) << 32,
@@ -1548,4 +1549,104 @@ fn constant_views_view_whole_256s() {
     assert_eq!(constant_bytes(300), 512);
     assert_eq!(constant_bytes(65_536), 65_536);
     assert_eq!(constant_bytes(70_000), 65_536);
+}
+
+/// A view of a token's texture is named whole under the last kind, by the
+/// token's 40 bits a record carries and its pattern's number, both back
+/// from its words; a payload of 0 there is still nothing, and bits past 40,
+/// no bits at all or a pattern past the last name nothing.
+#[test]
+fn token_records_round_trip() {
+    let named = Named::Token {
+        bits: 5 << 24 | 0x12_3456,
+        pattern: 77,
+    };
+    let (i, g) = record::words(named).unwrap();
+    assert_eq!(g >> 30, 3);
+    assert_eq!(record::named(i, g), named);
+    assert_eq!(record::named(0, 3 << 30), Named::Nothing);
+    assert_eq!(record::words(Named::Nothing), Some((0, 3 << 30)));
+    let past = Named::Token {
+        bits: 1 << 40,
+        pattern: 0,
+    };
+    assert_eq!(record::words(past), None);
+    let none = Named::Token {
+        bits: 0,
+        pattern: 3,
+    };
+    assert_eq!(record::words(none), None);
+    let last = Named::Token {
+        bits: 1 << 24,
+        pattern: record::MOST_PATTERNS,
+    };
+    assert_eq!(record::words(last), None);
+}
+
+/// A placed view the title writes with a token where its address goes
+/// becomes a record of the token's view, whatever `RAVANA_VIEW_INLINE`
+/// says, decoded with the token whole in its address words again, and is
+/// no texture event; the device's object asked for at a token is none,
+/// with success.
+#[test]
+fn token_views_are_recorded_whole() {
+    crate::resource::events::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let token = tokens::TOKEN_BIT | 3 << 24 | 9;
+    let mut resource = [0_u32; 14];
+    resource[0] = 3;
+    resource[4] = 64;
+    resource[6] = 64;
+    resource[7] = 1 | 7 << 16;
+    resource[8] = 28;
+    resource[9] = 1;
+    let mut view = [0_u32; 16];
+    view[0] = 28;
+    view[1] = 4;
+    view[2] = 0x1688;
+    view[4] = 2;
+    view[5] = u32::MAX;
+    view[10] = u32::try_from(token & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(token >> 32).unwrap();
+    let mut slot = [0_u32; 8];
+    let handle = slot.as_mut_ptr().expose_provenance();
+    unsafe {
+        placed_resource(
+            std::ptr::null_mut(),
+            &raw const resource,
+            &raw const view,
+            handle,
+        );
+    }
+    let (i, g) = unsafe { record::read(handle, VIEW_TAG) }.unwrap();
+    let Named::Token { bits, .. } = record::named(i, g) else {
+        panic!("not a token's record");
+    };
+    assert_eq!(tokens::from_record(bits), token);
+    let Some(TitleView::Placed { view: back, .. }) = decode(i, g) else {
+        panic!("no view");
+    };
+    assert_eq!(u64::from(back[11]) << 32 | u64::from(back[10]), token);
+    assert_eq!(back[4], 2);
+    let written = TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    };
+    assert!(!crate::resource::events::takes(&written));
+    assert_eq!(placed_texture(token, &resource), None);
+    let description = description_of(&resource);
+    let mut object = std::ptr::dangling_mut::<c_void>();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            token,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut object,
+        )
+    };
+    assert_eq!(made, S_OK);
+    assert!(object.is_null());
 }

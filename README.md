@@ -443,7 +443,7 @@ move on.
 
 | Command | What it does |
 |---|---|
-| `ravana run [--no-warm] [--verbose] [--plain]` | Starts the game with Ravana underneath, as `ravana` with no command does, with its live panel in the window and the full log saved to a file. First it translates the game's shaders and builds the pipelines earlier play asked for; `--no-warm` starts at once and leaves them to be built while the game plays. Nothing is printed above the panel: <kbd>L</kbd> switches to the log view and back, `--verbose` starts in it, `--plain` prints the log's lines instead of the panel |
+| `ravana run [--no-warm] [--verbose] [--plain]` | Starts the game with Ravana underneath, as `ravana` with no command does, with its live panel in the window and the full log saved to a file. First it translates the game's shaders and builds the pipelines earlier play asked for, on its panel, or in plain lines when its output goes to a file or another program; `--no-warm` starts at once and leaves them to be built while the game plays. Nothing is printed above the panel: <kbd>L</kbd> switches to the log view and back, `--verbose` starts in it, `--plain` prints the log's lines instead of the panel |
 | `ravana warm [--all] [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Translates every shader the game ships and builds ahead of play the pipelines earlier play asked for, from the book of pipelines the runtime keeps, with a live panel, and picks up where an earlier one stopped. `--all` builds every pipeline in the book instead. `--jobs` sets how many build at once. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game, where it keeps its own files, and which settings file it read |
@@ -954,7 +954,7 @@ alone.
 | `RAVANA_RELAUNCHED_FROM` | When the game asks to be started again, the old process, which the new one waits up to 30 seconds to end |
 | `RAVANA_EMBED_RUNTIME` | Set by `cargo xtask dist`: the runtime library it built, for `ravana.exe`'s build to carry inside it |
 | `RAVANA_RUNTIME_PATH` | The same library, handed to the compiler by `ravana.exe`'s build script |
-| `RAVANA_PROGRAMS_SOURCE`, `RAVANA_PROGRAMS_SWITCHES` | Made by the new translator's build: a hash of its sources and the switches its code reads, for the translation fingerprint |
+| `RAVANA_PROGRAMS_SOURCE`, `RAVANA_PROGRAMS_SWITCHES` | Made by the new translator's build: a hash of its code, its tests, comments and layout left out, and the switches its code reads, for the translation fingerprint; a build whose translator changed only in its tests or comments keeps the translations and the pipeline library already made |
 
 </details>
 

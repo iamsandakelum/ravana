@@ -11,8 +11,8 @@ use super::buffers::cover;
 use super::detile::{Read, pieces, place};
 use super::{
     Content, Count, Destination, Kind, Layer, Levels, Op, Premise, Range, Shape, Staging,
-    TOKEN_BIT, from_record, is_token, next_generation, parts, record_bits, shape, shifted,
-    token_of,
+    TOKEN_BIT, from_record, is_token, moved_view, next_generation, parts, record_bits, shape,
+    shifted, token_of,
 };
 use crate::resource::sizes::Placed;
 
@@ -621,4 +621,110 @@ fn answered_changes_make_no_read() {
     let elsewhere = layer.hand_out(&other);
     assert!(layer.wants_reads(elsewhere));
     assert_eq!(layer.count(Count::Reads), 1);
+}
+
+/// The ten words of a shader view of `dimension` from `first`, `count`
+/// levels, with the clamp `clamp` at its word for the dimension.
+fn view_words(dimension: u32, first: u32, count: u32, clamp: f32) -> [u32; 10] {
+    let mut words = [0_u32; 10];
+    words[0] = 28;
+    words[1] = dimension;
+    words[4] = first;
+    words[5] = count;
+    let at = match dimension {
+        4 => 7,
+        5 => 9,
+        3 | 10 => 8,
+        _ => 6,
+    };
+    words[at] = clamp.to_bits();
+    words
+}
+
+/// A view of a token's texture is moved to it: its first level held to the
+/// levels the texture holds and counted from its level 0, the levels it
+/// asks ending where the title's do, all of them staying so, and its clamp
+/// moved down by the title level of the texture's level 0, at least 0; a
+/// buffer view stays as it is.
+#[test]
+fn views_move_to_the_texture_shown() {
+    let held = shape(&description(256, 256, 1, 9), 2).unwrap();
+    assert_eq!((held.base(), held.held(), held.levels()), (2, 2, 7));
+    let moved = moved_view(view_words(4, 3, u32::MAX, 0.0), &held);
+    assert_eq!(
+        (moved[4], moved[5], f32::from_bits(moved[7])),
+        (1, u32::MAX, 0.0)
+    );
+    let below = moved_view(view_words(4, 0, 4, 2.5), &held);
+    assert_eq!((below[4], below[5], f32::from_bits(below[7])), (0, 2, 0.5));
+    let last = moved_view(view_words(4, 8, 1, 1.0), &held);
+    assert_eq!((last[4], last[5], f32::from_bits(last[7])), (6, 1, 0.0));
+    let past = moved_view(view_words(4, 12, 3, 0.0), &held);
+    assert_eq!((past[4], past[5]), (6, 1));
+    let array = moved_view(view_words(5, 4, u32::MAX, 3.0), &held);
+    assert_eq!((array[4], f32::from_bits(array[9])), (2, 1.0));
+    let cube = moved_view(view_words(9, 2, 2, 2.0), &held);
+    assert_eq!((cube[4], cube[5], f32::from_bits(cube[6])), (0, 2, 0.0));
+    let buffer = view_words(1, 5, 7, 0.0);
+    assert_eq!(moved_view(buffer, &held), buffer);
+    let mut blocks = description(1024, 1024, 1, 11);
+    blocks[8] = 71;
+    let coarse = shape(&blocks, 9).unwrap();
+    assert_eq!((coarse.base(), coarse.held(), coarse.levels()), (8, 9, 3));
+    let moved = moved_view(view_words(4, 9, u32::MAX, 0.0), &coarse);
+    assert_eq!(moved[4], 1);
+    let low = moved_view(view_words(4, 8, u32::MAX, 0.0), &coarse);
+    assert_eq!(low[4], 1);
+}
+
+/// A slot shows a token's texture only once its copies are ahead of every
+/// list that can read it, sent and every submission before its drain's
+/// finished, the texture shown before it until then; the token's slots are
+/// due to be made again once it is, with the textures shown before it.
+#[test]
+fn textures_show_once_ahead_of_every_reader() {
+    let layer = Layer::new(false);
+    let key = description(256, 256, 1, 9);
+    let token = layer.hand_out(&range(Kind::InPlace, key, 2, 1 << 20));
+    layer.issued(token);
+    let first = layer.shown(token).unwrap().levels;
+    assert!(layer.readable(token, 100).is_none());
+    assert!(!layer.sent(token, &first, 5));
+    assert!(layer.readable(token, 3).is_none());
+    assert!(layer.due(3).is_empty());
+    assert!(Arc::ptr_eq(
+        &layer.readable(token, 4).unwrap().levels,
+        &first
+    ));
+    let due = layer.due(4);
+    assert_eq!(due.len(), 1);
+    assert!(due[0].1.is_empty());
+    layer.set_levels(token, 0);
+    layer.issued(token);
+    let Some(Op::Shows { levels: grown, .. }) = layer.take().pop() else {
+        panic!("no showing");
+    };
+    assert!(Arc::ptr_eq(
+        &layer.readable(token, 100).unwrap().levels,
+        &first
+    ));
+    assert!(layer.sent(token, &grown, 8));
+    assert!(Arc::ptr_eq(
+        &layer.readable(token, 6).unwrap().levels,
+        &first
+    ));
+    assert!(layer.due(6).is_empty());
+    assert!(Arc::ptr_eq(
+        &layer.readable(token, 7).unwrap().levels,
+        &grown
+    ));
+    let due = layer.due(7);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, token);
+    assert!(Arc::ptr_eq(&due[0].1[0].levels, &first));
+    assert!(layer.due(7).is_empty());
+    assert!(Arc::ptr_eq(
+        &layer.readable(token, 7).unwrap().levels,
+        &grown
+    ));
 }

@@ -15,7 +15,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead as _, BufReader, IsTerminal as _, Write as _};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -578,33 +578,29 @@ pub(crate) fn before_play<'a>(
 }
 
 /// Before `ravana run` without its panel starts the game: builds the
-/// pipelines not yet built for it, on a console only, told in lines on
-/// standard error that end with the rows of what it did. What the warm
-/// did, when it ran; the game starts whatever it did.
-pub(crate) fn before_play_in_lines(config: &Config, game: &Prepared) -> Option<Ahead> {
-    if !std::io::stderr().is_terminal() {
-        return None;
-    }
+/// pipelines not yet built for it, told in lines on standard error that
+/// end with the rows of what it did, on a console or not, so a start whose
+/// output another program reads warms as the player's own does. What the
+/// warm did; the game starts whatever it did.
+pub(crate) fn before_play_in_lines(config: &Config, game: &Prepared) -> Ahead {
     let surface = crate::terminal::live(true);
     let alone = false;
-    Some(
-        match warm(
-            config,
-            game,
-            Options::default(),
-            Shows::Panel { surface, alone },
-        ) {
-            Ok(warmed) => {
-                if let Warmed::Done(_, lines) = &warmed {
-                    for line in lines {
-                        eprintln!("{}", surface.glyphs().draw(line));
-                    }
+    match warm(
+        config,
+        game,
+        Options::default(),
+        Shows::Panel { surface, alone },
+    ) {
+        Ok(warmed) => {
+            if let Warmed::Done(_, lines) = &warmed {
+                for line in lines {
+                    eprintln!("{}", surface.glyphs().draw(line));
                 }
-                Ahead::of(&warmed)
             }
-            Err(error) => Ahead::Failed(format!("{error:#}")),
-        },
-    )
+            Ahead::of(&warmed)
+        }
+        Err(error) => Ahead::Failed(format!("{error:#}")),
+    }
 }
 
 /// What one worker is doing, for the workers line.

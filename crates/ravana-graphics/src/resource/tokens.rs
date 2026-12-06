@@ -27,9 +27,11 @@
 mod buffers;
 mod change;
 mod detile;
+mod drain;
 mod kept;
 mod ops;
 mod record;
+mod views;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,9 +39,11 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 pub use buffers::{Destination, Hold};
 pub use detile::{Image, Levels, Shape, Staging, shape, shifted};
+pub use drain::{Drained, RESTING, send, send_from, settle};
 pub use kept::Figures;
-pub use ops::{Op, Showing};
+pub use ops::{Op, Showing, ahead_of_readers};
 pub use record::{Content, Kind, Range};
+pub use views::moved_view;
 
 use buffers::{Buffer, Memory, cover};
 use detile::{Detile, Detiled, Read};
@@ -171,10 +175,21 @@ pub enum Count {
     Superseded,
     /// Complete textures not indexed, another of their name having users.
     NotIndexed,
+    /// Views of tokens the title wrote.
+    Viewed,
+    /// Drains that sent a list.
+    Drains,
+    /// Subresources uploaded by drains.
+    Uploads,
+    /// Textures whose slots were made again once the textures after them
+    /// were ahead of every reader.
+    Remade,
+    /// Resource objects asked for at a token, none made.
+    ObjectsAsked,
 }
 
 /// How many counts there are.
-const COUNTS: usize = Count::NotIndexed as usize + 1;
+const COUNTS: usize = Count::ObjectsAsked as usize + 1;
 
 /// What the design takes from the title and could be wrong, counted and
 /// said once each.
@@ -204,10 +219,12 @@ pub enum Premise {
     KeptRead,
     /// No budget known for the card's memory.
     NoBudget,
+    /// A processor read of a texture whose memory is a token.
+    ProcessorRead,
 }
 
 /// How many premises there are.
-const PREMISES: usize = Premise::NoBudget as usize + 1;
+const PREMISES: usize = Premise::ProcessorRead as usize + 1;
 
 /// Whether each premise was said.
 static SAID: [AtomicBool; PREMISES] = [const { AtomicBool::new(false) }; PREMISES];
@@ -892,9 +909,76 @@ impl Layer {
         self.queue().take()
     }
 
+    /// Puts `ops`, taken by a drain that could not send them, back ahead of
+    /// those queued since.
+    pub fn put_back(&self, ops: Vec<Op>) {
+        self.queue().put_back(ops);
+    }
+
     /// Whether ops wait for a drain.
     pub fn has_ops(&self) -> bool {
         self.queue().has_ops()
+    }
+
+    /// The texture a slot of `token` made now shows, the card having
+    /// finished every submission to `finished`: the newest whose copies are
+    /// ahead of every list that can read the slot; none while none is.
+    pub fn readable(&self, token: u64, finished: u64) -> Option<Showing> {
+        self.queue().readable(token, finished)
+    }
+
+    /// The tokens whose slots are to be made again now, the card having
+    /// finished every submission to `finished`, each with the textures shown
+    /// before the one it shows now, which their slots may still show.
+    pub fn due(&self, finished: u64) -> Vec<(u64, Vec<Showing>)> {
+        self.queue().due(finished)
+    }
+
+    /// A resource object was asked for at a token: none is made, counted.
+    pub fn object_asked(&self) {
+        self.counts.add(Count::ObjectsAsked, 1);
+    }
+
+    /// The processor was to read a texture whose memory is `token`, which
+    /// no texture read through title memory may be: said.
+    pub fn read_of(&self, token: u64) {
+        self.counts.premise(Premise::ProcessorRead, || {
+            format!("a processor read of a texture whose memory is the token {token:#x}")
+        });
+    }
+
+    /// The title wrote a view of `token` from first level `first` with the
+    /// resource words `resource`: counted, and said when they are of another
+    /// description than the token's, or when the view asks levels the token
+    /// shows none of while a change bringing them is still open, the title
+    /// having swapped them in before their reads landed.
+    pub fn viewed(&self, token: u64, resource: &[u32; 14], first: u32) {
+        self.counts.add(Count::Viewed, 1);
+        let mut state = self.state();
+        let record = match record_in(&mut state.slots, token) {
+            Ok(record) => record,
+            Err(premise) => {
+                self.counts
+                    .premise(premise, || format!("a view of {token:#x} written"));
+                return;
+            }
+        };
+        if key_of(resource) != record.key {
+            let (texinfo, key) = (record.range.texinfo, record.key);
+            self.counts.premise(Premise::OtherDescription, || {
+                format!("a view of {token:#x} (texinfo {texinfo:#x}) with description {resource:x?}, not the token's {key:x?}")
+            });
+        }
+        let early = record
+            .shown
+            .as_ref()
+            .is_some_and(|shown| first < shown.first)
+            && record.changes.iter().any(|change| change.first <= first);
+        if early {
+            self.counts.premise(Premise::Unlanded, || {
+                format!("a view of {token:#x} from level {first}, whose reads have not all landed")
+            });
+        }
     }
 
     /// A drain sent `levels`' copies ahead of submission `number`'s lists:

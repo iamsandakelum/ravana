@@ -4,9 +4,13 @@
 //! made meanwhile shows a texture whose copies are ahead of every list sent
 //! after it; one sent before, or the first at its token, shows at once.
 //! The entry and the ops a completion queues are put in together, under
-//! the queue's one lock, so a drain takes both or neither.
+//! the queue's one lock, so a drain takes both or neither. A slot shows a
+//! token's texture only once its copies are ahead of every list that can
+//! read the slot: sent, and every submission before its drain's finished;
+//! until then it shows the texture shown before, and the slots of a token
+//! whose texture changed are made again once the new one is so.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::super::sizes::Placed;
@@ -53,23 +57,39 @@ pub struct Showing {
     pub levels: Arc<Levels>,
 }
 
-/// A token's entry: the texture its slots show, and the textures exchanged
-/// after it that no drain has sent yet, oldest first.
+/// Whether the copies into `levels` are ahead of every list that can read
+/// a slot made now, the card having finished every submission to
+/// `finished`: sent, and every submission before its drain's finished.
+pub fn ahead_of_readers(levels: &Levels, finished: u64) -> bool {
+    let sent = levels.sent();
+    sent != 0 && finished.saturating_add(1) >= sent
+}
+
+/// A token's entry: the texture its slots show once it is ahead of their
+/// readers, those shown before it that slots may still show, and the
+/// textures exchanged after it that no drain has sent yet, oldest first.
 #[derive(Debug)]
 struct Entry {
     /// The texture its slots show.
     shown: Showing,
+    /// Textures shown before it, newest last, until its slots are made
+    /// again.
+    before: Vec<Showing>,
     /// Textures waiting for the drain that sends their copies.
     waiting: Vec<Showing>,
 }
 
-/// The ops waiting for the next drain, and every token's entry.
+/// The ops waiting for the next drain, every token's entry, and the tokens
+/// whose slots are to be made again once their texture is ahead of their
+/// readers.
 #[derive(Debug, Default)]
 pub(super) struct Queue {
     /// The ops, in the order queued.
     ops: Vec<Op>,
     /// The entries, by token.
     entries: HashMap<u64, Entry>,
+    /// The tokens whose slots wait to be made again.
+    due: HashSet<u64>,
 }
 
 impl Queue {
@@ -89,13 +109,20 @@ impl Queue {
                 entry.waiting.push(showing);
             }
         } else {
+            let before = self.entries.remove(&token).map_or_else(Vec::new, |old| {
+                let mut before = old.before;
+                before.push(old.shown);
+                before
+            });
             self.entries.insert(
                 token,
                 Entry {
                     shown: showing,
+                    before,
                     waiting: Vec::new(),
                 },
             );
+            self.due.insert(token);
         }
         self.ops.extend(ops);
         waits
@@ -111,15 +138,23 @@ impl Queue {
         std::mem::take(&mut self.ops)
     }
 
+    /// Puts `ops`, taken by a drain that could not send them, back ahead of
+    /// those queued since, in their order.
+    pub(super) fn put_back(&mut self, ops: Vec<Op>) {
+        let newer = std::mem::replace(&mut self.ops, ops);
+        self.ops.extend(newer);
+    }
+
     /// Whether ops are waiting.
     pub(super) fn has_ops(&self) -> bool {
         !self.ops.is_empty()
     }
 
     /// A drain sent the copies of `levels`: waiting behind `token`'s entry,
-    /// it is the entry now, and those that waited before it are passed
-    /// over; one waiting after it stays for the drain that sends it.
-    /// Whether the entry changed.
+    /// it is the entry now, the texture shown before it kept for the slots
+    /// that show it until they are made again, and those that waited
+    /// before it are passed over; one waiting after it stays for the drain
+    /// that sends it. Whether the entry changed.
     pub(super) fn sent(&mut self, token: u64, levels: &Arc<Levels>) -> bool {
         let Some(entry) = self.entries.get_mut(&token) else {
             return false;
@@ -132,24 +167,57 @@ impl Queue {
             return false;
         };
         let mut ahead: Vec<Showing> = entry.waiting.drain(..=at).collect();
-        match ahead.pop() {
-            Some(showing) => {
-                entry.shown = showing;
-                true
-            }
-            None => false,
-        }
+        let Some(showing) = ahead.pop() else {
+            return false;
+        };
+        let old = std::mem::replace(&mut entry.shown, showing);
+        entry.before.push(old);
+        self.due.insert(token);
+        true
     }
 
     /// `token` was released: its entry, and the textures waiting behind
     /// it, leave.
     pub(super) fn released(&mut self, token: u64) {
         self.entries.remove(&token);
+        self.due.remove(&token);
     }
 
     /// The texture `token`'s slots show.
     pub(super) fn shown(&self, token: u64) -> Option<Showing> {
         self.entries.get(&token).map(|entry| entry.shown.clone())
+    }
+
+    /// The texture a slot of `token` made now shows, the card having
+    /// finished every submission to `finished`: the newest of the one its
+    /// entry shows and those shown before it whose copies are ahead of
+    /// every reader; none while none is.
+    pub(super) fn readable(&self, token: u64, finished: u64) -> Option<Showing> {
+        let entry = self.entries.get(&token)?;
+        std::iter::once(&entry.shown)
+            .chain(entry.before.iter().rev())
+            .find(|showing| ahead_of_readers(&showing.levels, finished))
+            .cloned()
+    }
+
+    /// The tokens whose slots are to be made again now, the card having
+    /// finished every submission to `finished`: those whose shown texture
+    /// is ahead of every reader, each with the textures shown before it,
+    /// which their slots may show, let go by the entry.
+    pub(super) fn due(&mut self, finished: u64) -> Vec<(u64, Vec<Showing>)> {
+        let mut ready = Vec::new();
+        let entries = &mut self.entries;
+        self.due.retain(|token| {
+            let Some(entry) = entries.get_mut(token) else {
+                return false;
+            };
+            if !ahead_of_readers(&entry.shown.levels, finished) {
+                return true;
+            }
+            ready.push((*token, std::mem::take(&mut entry.before)));
+            false
+        });
+        ready
     }
 
     /// Textures waiting behind entries for their drains.

@@ -52,10 +52,10 @@ pub fn key_of(address: u64, words: &[u32; 14]) -> Key {
 /// The resource object standing for the placed texture `words` at
 /// `address`, made the first time it is asked for as a resource at that
 /// address in the common state with no clear value, and the same one
-/// after; none for a buffer, address 0, or a description the device
-/// refuses.
+/// after; none for a buffer, address 0, a token, which is no address,
+/// or a description the device refuses.
 pub fn placed_texture(address: u64, words: &[u32; 14]) -> Option<usize> {
-    if words[0] == BUFFER || address == 0 {
+    if words[0] == BUFFER || address == 0 || super::tokens::is_token(address) {
         return None;
     }
     let key = key_of(address, words);

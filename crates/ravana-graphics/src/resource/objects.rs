@@ -335,11 +335,13 @@ pub(crate) static RESOURCE_TABLE: Table = Table({
 });
 
 /// Whether `address` holds one of Ravana's resource objects: its first
-/// word, read without faulting, is the resources' table. A freed object
-/// whose memory nothing has taken yet still reads as one.
+/// word, read without faulting, is the resources' table; a token, which is
+/// no address, is not read. A freed object whose memory nothing has taken
+/// yet still reads as one.
 pub fn is_resource(address: usize) -> bool {
     let mut first = [0_u8; 8];
     address != 0
+        && !u64::try_from(address).is_ok_and(super::tokens::is_token)
         && ravana_sys::safe::read(address, &mut first)
         && usize::try_from(u64::from_le_bytes(first)).ok() == Some(RESOURCE_TABLE.0.as_ptr().addr())
 }
@@ -621,7 +623,8 @@ pub unsafe extern "system" fn create_placed(
 /// A resource at an address (`CreatePlacedResourceX`, device slot 133):
 /// the newer description's plain start, in the card's own memory as a
 /// default heap gives, made in the common state; no description or
-/// address 0 is invalid.
+/// address 0 is invalid. At a token, whose levels the card alone holds,
+/// it succeeds with no object, counted.
 ///
 /// # Safety
 ///
@@ -638,6 +641,13 @@ pub unsafe extern "system" fn create_at(
 ) -> i32 {
     if description.is_null() || address == 0 {
         return E_INVALIDARG;
+    }
+    if super::tokens::is_token(address) {
+        super::tokens::layer().object_asked();
+        if !out.is_null() {
+            unsafe { out.write(std::ptr::null_mut()) };
+        }
+        return S_OK;
     }
     let Ok(address) = usize::try_from(address) else {
         return E_INVALIDARG;

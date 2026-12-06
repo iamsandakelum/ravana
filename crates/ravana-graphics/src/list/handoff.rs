@@ -75,6 +75,17 @@ static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag
 
 /// Whether the tests leave read waits to the lists whatever the switch
 /// says.
+/// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
+/// objects' uploads, the fed heap's copies, the texture registry's drain
+/// and the tokens' drain; the registry's drain list, when it copies
+/// anything, and the tokens' drain.
+fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+    crate::memory::uploaded::send(host);
+    crate::memory::feed::send(host);
+    let registry = crate::resource::events::placing::drain(host);
+    (registry, crate::resource::tokens::send(host))
+}
+
 #[cfg(test)]
 pub(crate) static LATE_TESTED: AtomicBool = AtomicBool::new(false);
 
@@ -298,16 +309,14 @@ impl Run {
         for side in &self.sides {
             crate::memory::uploaded::submitting(side.host.open_uses());
         }
-        crate::memory::uploaded::send(host);
-        crate::memory::feed::send(host);
-        let drained = crate::resource::events::placing::drain(host);
+        let (registry, drained) = send_ahead(host);
         let LeadIns {
             mut leads,
             mut lists,
             mut cuts,
             firsts,
         } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts));
-        put_ahead(drained, &mut leads, &mut lists, &mut cuts);
+        put_ahead(registry, &mut leads, &mut lists, &mut cuts);
         if apart {
             costs::add(Cost::Preparing, started.elapsed(), 0);
             drop(awake);
@@ -318,6 +327,7 @@ impl Run {
                 firsts,
                 plan: Some(plan),
                 steps,
+                tokens: drained,
             };
             queue_stamped(host, &mut lists, &cuts, &mut landing);
             landing.publish(host, round);
@@ -336,6 +346,7 @@ impl Run {
             firsts,
             plan: Some(plan),
             steps,
+            tokens: drained,
         };
         let running = Instant::now();
         queue_stamped(host, &mut lists, &cuts, &mut landing);
@@ -689,8 +700,9 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
         })
 }
 
-/// Puts a submission's `lists` on `host`'s queue, the list of the steps
-/// `landing` did on the card first in the call of the first lists, with
+/// Puts a submission's `lists` on `host`'s queue, the streamed levels'
+/// drain list first and the list of the steps
+/// `landing` did on the card next in the call of the first lists, with
 /// the compare of `landing` behind them, in the call of the last lists, as
 /// the spec sends its compare, and the card clock's pair in front of the
 /// lists and behind
@@ -712,6 +724,13 @@ fn queue_stamped(
     if let Some(steps) = &steps {
         lists.insert(0, steps.clone());
     }
+    let drain = landing
+        .tokens
+        .as_ref()
+        .map(crate::resource::tokens::Drained::command_list);
+    if let Some(drain) = &drain {
+        lists.insert(0, drain.clone());
+    }
     let stamps = crate::output::card_clock::pair(host);
     if let Some([front, _]) = &stamps {
         lists.insert(0, Some(front.clone()));
@@ -722,7 +741,8 @@ fn queue_stamped(
     if let Some([_, back]) = &stamps {
         lists.push(Some(back.clone()));
     }
-    let shift = usize::from(stamps.is_some()) + usize::from(steps.is_some());
+    let shift =
+        usize::from(stamps.is_some()) + usize::from(steps.is_some()) + usize::from(drain.is_some());
     let mut from = 0;
     for &cut in cuts {
         let at = (cut + shift).min(lists.len());
@@ -751,10 +771,12 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 }
 
 /// Makes again on `host`, before a submission's lists run, the slots that
-/// waited for textures copied since, those showing stand-ins whose copies
-/// are filled now and those made on the copies of buffer objects that left
-/// their class.
+/// waited for textures copied since, those of streamed levels' tokens
+/// whose newest texture is ahead of every reader now, those showing
+/// stand-ins whose copies are filled now and those made on the copies of
+/// buffer objects that left their class.
 pub(super) fn remake_slots(host: &Host) {
+    crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
     let left = crate::memory::uploaded::take_left();
@@ -796,6 +818,8 @@ struct Landing {
     plan: Option<crate::memory::back::Plan>,
     /// The steps done on the card in front of its lists.
     steps: Option<super::card_steps::Done>,
+    /// What the streamed levels' drain sent in front of everything else.
+    tokens: Option<crate::resource::tokens::Drained>,
 }
 
 impl super::flights::Lands for Landing {
@@ -871,6 +895,9 @@ impl Landing {
         if let Some(steps) = self.steps.as_mut() {
             steps.sent_under(value);
         }
+        if let Some(tokens) = self.tokens.as_mut() {
+            tokens.sent_under(value);
+        }
         if let Some(plan) = self.plan.as_mut() {
             plan.sent_under(value);
         }
@@ -929,8 +956,9 @@ impl Landing {
     }
 
     /// Lands the submission on `host` once the card has run it: the first
-    /// uploads noted finished, the lead-ins and the steps done on the card
-    /// recycled, what shaders wrote brought back unless the relay took its
+    /// uploads noted finished, the lead-ins, the steps done on the card and
+    /// the streamed levels' drain list recycled, what the drain sent noted
+    /// sent if no value was given, what shaders wrote brought back unless the relay took its
     /// plan for its batch, each list's deferred writes done in the order
     /// the lists ran, their upload memory given back and the lists to the
     /// pool.
@@ -944,6 +972,9 @@ impl Landing {
         }
         if let Some(steps) = self.steps {
             steps.landed();
+        }
+        if let Some(tokens) = self.tokens {
+            tokens.landed(host);
         }
         if let Some(plan) = self.plan {
             let bringing_back = Instant::now();
