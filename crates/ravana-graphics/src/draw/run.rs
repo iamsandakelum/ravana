@@ -639,7 +639,7 @@ fn twins_back(host: &Host, pc: &mut HostList, (state, recorded): (&DrawState, &R
 /// `threads` and the folded dispatch's `fold`, the twins its views write
 /// then noted written, and a draw's targets taken back to the states it
 /// renders in; false when the binder refuses the call.
-fn bind_call(
+pub(crate) fn bind_call(
     host: &Host,
     pc: &mut HostList,
     (state, heaps): (&DrawState, [usize; 2]),

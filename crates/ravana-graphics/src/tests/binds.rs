@@ -1,0 +1,569 @@
+//! A bench of binding on the card, run with `--ignored --nocapture`, in
+//! release for numbers that mean anything: frames of 4,000 of the title's
+//! dispatches in lists of 20, each reading three tables of twenty entries
+//! between them, the two holding a constant view made afresh, filled anew
+//! at every call by copies of the records of one of 64 materials, as the
+//! title fills its tables, with constants, a root constant view and root
+//! views of buffers. It tells the microseconds a call took to bind, each
+//! frame, with all three tables, with the mirrored one alone, with the
+//! fresh ones alone and with none.
+
+use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use ravana_programs::dxil::container::Kind;
+use ravana_programs::emit::binding::{UserWord, WordKind};
+use ravana_programs::emit::program::Finished;
+use ravana_programs::emit::translate::HostProgram;
+use ravana_programs::native::{Binding, ResourceKind, RootKind};
+use ravana_programs::picked::Stores;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12DescriptorHeap,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
+};
+use windows::core::Interface;
+
+use crate::descriptor::copy::simple;
+use crate::descriptor::heap::{DescriptorHeap, create};
+use crate::descriptor::write::{constant, shader_resource, unordered};
+use crate::draw::binder::Call;
+use crate::draw::heap_pass::forget_heap;
+use crate::draw::run::bind_call;
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::list::state::{DrawState, Root};
+use crate::object::{Object, S_OK, release};
+use crate::pipeline::host_build::{HostPipeline, StageBinding};
+use crate::pipeline::intern;
+use crate::pipeline::root::{RootView, StageRoots};
+use crate::pipeline::translation::Translation;
+use crate::resource::formats::ResourceDescription;
+use crate::resource::objects::{Resource, create_at};
+
+/// Calls a frame.
+const CALLS: usize = 4_000;
+
+/// Calls a list.
+const PER_LIST: usize = 20;
+
+/// Frames bound, the first warming what binding keeps.
+const FRAMES: usize = 4;
+
+/// Materials the calls draw on.
+const MATERIALS: u32 = 64;
+
+/// The records of a material's three tables: a constant view and seven
+/// views, eight views, and a constant view with three views.
+const TABLES: [u32; 3] = [8, 8, 4];
+
+/// The records a material holds, its tables' together.
+const RECORDS: u32 = 20;
+
+/// Title buffers to read.
+const BUFFERS: u32 = 96;
+
+/// Title buffers to write.
+const WRITTEN: u32 = 8;
+
+/// Title textures.
+const TEXTURES: u32 = 64;
+
+/// The bytes of a title buffer, and the room a texture takes.
+const PIECE: u64 = 64 << 10;
+
+/// Slots of the shader-visible view heap the calls' tables are filled
+/// into, as a ring.
+const RING: u32 = 1 << 16;
+
+/// The view heap's root parameters: user constants, a constant view, a
+/// table of one shader view and one of one unordered view.
+const PROGRAM: &str = r#"
+#define BENCH_ROOT "RootConstants(num32BitConstants=8, b0), CBV(b1), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0))"
+[RootSignature(BENCH_ROOT)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {}
+"#;
+
+/// Title memory and the objects in it: buffers to read, buffers to
+/// write, textures, the materials' records in a heap the title copies
+/// from and the ring of slots its calls' tables are filled into.
+struct Scene {
+    /// The memory, kept alive while the objects lie in it.
+    _memory: Vec<u8>,
+    /// Where the buffers to read start.
+    buffers: Vec<u64>,
+    /// Where the buffers to write start.
+    written: Vec<u64>,
+    /// Every object made, to let go at the end.
+    objects: Vec<*mut c_void>,
+    /// The heap of the materials' records.
+    records: *mut c_void,
+    /// The shader-visible heap the tables are filled into.
+    ring: *mut c_void,
+}
+
+/// A title view heap of `count` slots, shader visible when `visible`.
+fn view_heap(count: u32, visible: bool) -> *mut c_void {
+    ravana_sys::probe::install();
+    let description = [u64::from(count) << 32, u64::from(visible), 0, 0];
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12DescriptorHeap::IID;
+    let made = unsafe {
+        create(
+            std::ptr::null_mut(),
+            description.as_ptr().cast(),
+            &raw const id,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// A title object of `description` at `address`.
+fn object_at(address: u64, description: &ResourceDescription) -> *mut c_void {
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            address,
+            &raw const *description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// A buffer of [`PIECE`] bytes, written by shaders when `unordered`.
+fn buffer_description(unordered: bool) -> ResourceDescription {
+    ResourceDescription {
+        dimension: 1,
+        width: PIECE,
+        height: 1,
+        depth_or_array: 1,
+        mips: 1,
+        samples: 1,
+        layout: 1,
+        flags: if unordered { 4 } else { 0 },
+        ..ResourceDescription::default()
+    }
+}
+
+/// A 64 by 32 texture of eight-bit RGBA.
+fn texture_description() -> ResourceDescription {
+    ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 32,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        ..ResourceDescription::default()
+    }
+}
+
+/// The words of a raw view of a whole buffer of [`PIECE`] bytes, a shader
+/// view's or, `unordered`, an unordered view's.
+fn raw_words(unordered: bool) -> [u32; 10] {
+    let elements = u32::try_from(PIECE / 4).unwrap_or(0);
+    if unordered {
+        [39, 1, 0, 0, elements, 0, 0, 0, 1, 0]
+    } else {
+        [39, 1, 0x1688, 0, 0, 0, elements, 0, 1, 0]
+    }
+}
+
+/// The title objects a material's records name: the buffers to read,
+/// their addresses, the buffers to write and the textures.
+struct Named<'a> {
+    /// The buffers to read.
+    readable: &'a [*mut c_void],
+    /// Where they start.
+    buffers: &'a [u64],
+    /// The buffers to write.
+    writable: &'a [*mut c_void],
+    /// The textures.
+    textures: &'a [*mut c_void],
+}
+
+/// Writes the records of `material` into its twenty slots of `heap`, its
+/// three tables in order, naming objects of `named`: a constant view on
+/// 256 bytes, three textures, two buffers and two textures; four buffers
+/// and four textures; a constant view off 256 bytes, two buffers and a
+/// buffer written.
+fn write_material(heap: &DescriptorHeap, material: u32, named: &Named<'_>) {
+    let base = material * RECORDS;
+    let slot = |offset: u32| heap.handle(base + offset).unwrap_or(0);
+    let pick = |objects: &[*mut c_void], index: u32| {
+        objects[usize::try_from(index).unwrap_or(0) % objects.len()]
+    };
+    let (reading, writing) = (raw_words(false), raw_words(true));
+    let read_buffer = |offset: u32, index: u32| unsafe {
+        shader_resource(
+            std::ptr::null_mut(),
+            pick(named.readable, index),
+            &raw const reading,
+            slot(offset),
+        );
+    };
+    let read_texture = |offset: u32, index: u32| unsafe {
+        shader_resource(
+            std::ptr::null_mut(),
+            pick(named.textures, index),
+            std::ptr::null(),
+            slot(offset),
+        );
+    };
+    let constant_at = |offset: u32, address: u64, size: u32| {
+        let words = [
+            u32::try_from(address & 0xFFFF_FFFF).unwrap_or(0),
+            u32::try_from(address >> 32).unwrap_or(0),
+            size,
+            0,
+        ];
+        unsafe { constant(std::ptr::null_mut(), &raw const words, slot(offset)) };
+    };
+    let start =
+        |index: u32| named.buffers[usize::try_from(index).unwrap_or(0) % named.buffers.len()];
+    constant_at(0, start(material) + 256 * u64::from(material % 64), 256);
+    for offset in 1..4 {
+        read_texture(offset, 3 * material + offset - 1);
+    }
+    read_buffer(4, material + 5);
+    read_buffer(5, material + 6);
+    read_texture(6, 3 * material + 7);
+    read_texture(7, 3 * material + 8);
+    for step in 0..4 {
+        read_buffer(8 + step, material + 10 + step);
+        read_texture(12 + step, material + 20 + step);
+    }
+    constant_at(
+        16,
+        start(material + 2) + 16 + 64 * u64::from(material % 8),
+        64,
+    );
+    read_buffer(17, material + 30);
+    read_buffer(18, material + 31);
+    unsafe {
+        unordered(
+            std::ptr::null_mut(),
+            pick(named.writable, material),
+            std::ptr::null_mut(),
+            &raw const writing,
+            slot(19),
+        );
+    }
+}
+
+/// The objects of the scene in fresh title memory, and the materials'
+/// records, each material's at its twenty slots.
+fn scene() -> Scene {
+    let pieces = u64::from(BUFFERS + WRITTEN + TEXTURES) + 1;
+    let memory = vec![0_u8; usize::try_from(pieces * PIECE).unwrap_or(0)];
+    let first = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(PIECE);
+    let at = |piece: u32| first + u64::from(piece) * PIECE;
+    let buffers: Vec<u64> = (0..BUFFERS).map(at).collect();
+    let written: Vec<u64> = (BUFFERS..BUFFERS + WRITTEN).map(at).collect();
+    let readable: Vec<*mut c_void> = buffers
+        .iter()
+        .map(|&address| object_at(address, &buffer_description(false)))
+        .collect();
+    let writable: Vec<*mut c_void> = written
+        .iter()
+        .map(|&address| object_at(address, &buffer_description(true)))
+        .collect();
+    let textures: Vec<*mut c_void> = (BUFFERS + WRITTEN..BUFFERS + WRITTEN + TEXTURES)
+        .map(|piece| object_at(at(piece), &texture_description()))
+        .collect();
+    let records = view_heap(MATERIALS * RECORDS, false);
+    let heap = unsafe { Object::<DescriptorHeap>::state(records) };
+    let named = Named {
+        readable: &readable,
+        buffers: &buffers,
+        writable: &writable,
+        textures: &textures,
+    };
+    for material in 0..MATERIALS {
+        write_material(heap, material, &named);
+    }
+    let objects = [readable, writable, textures].concat();
+    Scene {
+        _memory: memory,
+        buffers,
+        written,
+        objects,
+        records,
+        ring: view_heap(RING, true),
+    }
+}
+
+/// The entries of the table at root `slot` of `size` records, a constant
+/// buffer first where `constant`, an unordered view last where `writes`.
+fn entries(slot: u8, size: u32, constant: bool, writes: bool) -> Vec<Binding> {
+    (0..size)
+        .map(|entry| {
+            let kind = match entry {
+                0 if constant => ResourceKind::Cbv,
+                last if writes && last + 1 == size => ResourceKind::Uav,
+                _ => ResourceKind::Srv,
+            };
+            Binding {
+                kind,
+                root: RootKind::Table,
+                table_offset: entry * 8,
+                lower_bound: 0,
+                stride: 32,
+                descriptor_dwords: 8,
+                user_data: 0,
+                slot,
+            }
+        })
+        .collect()
+}
+
+/// The bench's compute program on `host`, with its root signature.
+fn program(host: &Host) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    let code = ravana_d3d::compile_hlsl(PROGRAM, "main", "cs_5_1").unwrap();
+    let root: ID3D12RootSignature = unsafe { host.device().CreateRootSignature(0, &code) }.unwrap();
+    let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: code.as_ptr().cast(),
+            BytecodeLength: code.len(),
+        },
+        ..Default::default()
+    };
+    let pipeline = unsafe {
+        host.device()
+            .CreateComputePipelineState(&raw const description)
+    }
+    .unwrap();
+    (root, pipeline)
+}
+
+/// A compute pipeline on `host` reading the tables `read` says of the
+/// three, at root slots 2 to 4, their offsets in user dwords 4 to 6, four
+/// constants from root slot 0, a root constant view from slot 5 and one
+/// shader and one unordered view, tabled, from slots 6 and 7.
+fn pipeline(host: &Host, read: [bool; 3]) -> HostPipeline {
+    let (root, made) = program(host);
+    let mut resources = Vec::new();
+    let mut user_words: Vec<UserWord> = (0..4)
+        .map(|dword| UserWord {
+            index: dword,
+            slot: 0,
+            kind: WordKind::Constants,
+            dword,
+        })
+        .collect();
+    for (table, (&size, &reads)) in TABLES.iter().zip(&read).enumerate() {
+        if !reads {
+            continue;
+        }
+        let place = u32::try_from(table).unwrap_or(0);
+        let slot = 2 + u8::try_from(table).unwrap_or(0);
+        resources.extend(entries(slot, size, table != 1, table == 2));
+        user_words.push(UserWord {
+            index: 4 + place,
+            slot: u32::from(slot),
+            kind: WordKind::Table,
+            dword: 0,
+        });
+    }
+    let view = |slot: u32, parameter: u32, tabled: bool| RootView {
+        slot,
+        parameter,
+        tabled,
+    };
+    let program = HostProgram {
+        kind: Kind::Compute,
+        finished: Finished {
+            container: Vec::new(),
+            user_dwords: 8,
+            samplers: 0,
+            comparisons: 0,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            structures: Vec::new(),
+            copies: Vec::new(),
+            wave_size: None,
+            inexact: Vec::new(),
+            ordered: Vec::new(),
+        },
+        user_words,
+        sampler_words: Vec::new(),
+        static_samplers: Vec::new(),
+        views: Vec::new(),
+        structures: Vec::new(),
+        lift: None,
+    };
+    let stage = StageBinding {
+        shader: intern("compute", &[0xC5; 32]),
+        translation: Arc::new(Translation {
+            program,
+            stores: Stores {
+                any: true,
+                by_address: false,
+            },
+            group: [64, 1, 1],
+            resources,
+        }),
+        roots: StageRoots {
+            user: Some((0, 8)),
+            cbvs: vec![view(5, 1, false)],
+            srvs: vec![view(6, 2, true)],
+            uavs: vec![view(7, 3, true)],
+            structures: Vec::new(),
+            copies: Vec::new(),
+            ordered: None,
+        },
+    };
+    HostPipeline {
+        compute: true,
+        mesh: false,
+        pipeline: made,
+        root,
+        stages: vec![stage],
+        vertex_slots: 0,
+        inputs: Vec::new(),
+        rectangles: false,
+        name: "bench".to_owned(),
+        key: "bench".to_owned(),
+        summary: String::new(),
+        folded: OnceLock::new(),
+    }
+}
+
+/// The materials of a frame's calls: runs of one to six calls of one
+/// material, low materials picked more often, the same for every frame.
+fn materials() -> Vec<u32> {
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut picked = Vec::with_capacity(CALLS);
+    while picked.len() < CALLS {
+        let run = 1 + next() % 6;
+        let (a, b) = (next() % u64::from(MATERIALS), next() % u64::from(MATERIALS));
+        let material = u32::try_from(a * b / u64::from(MATERIALS)).unwrap_or(0);
+        for _ in 0..run {
+            picked.push(material);
+        }
+    }
+    picked.truncate(CALLS);
+    picked
+}
+
+/// Fills the tables of call `call` of `material` into the ring of `scene`
+/// as the title does, by copies of the material's records: the handles of
+/// its three tables.
+fn fill(scene: &Scene, call: usize, material: u32) -> [u64; 3] {
+    let records = unsafe { Object::<DescriptorHeap>::state(scene.records) };
+    let ring = unsafe { Object::<DescriptorHeap>::state(scene.ring) };
+    let first =
+        u32::try_from(call % usize::try_from(RING / RECORDS).unwrap_or(1)).unwrap_or(0) * RECORDS;
+    let mut handles = [0; 3];
+    let mut offset = 0;
+    for (table, &size) in TABLES.iter().enumerate() {
+        let destination = ring.handle(first + offset).unwrap_or(0);
+        let source = records.handle(material * RECORDS + offset).unwrap_or(0);
+        unsafe { simple(std::ptr::null_mut(), size, destination, source, 0) };
+        handles[table] = destination as u64;
+        offset += size;
+    }
+    handles
+}
+
+/// Binds [`FRAMES`] frames of calls of `pipeline` over `scene` on `host`:
+/// the microseconds a call took to bind, each frame.
+fn bind_frames(host: &Host, scene: &Scene, pipeline: &HostPipeline) -> Vec<f64> {
+    let picked = materials();
+    let mut list = HostList::fresh(host).unwrap();
+    let mut state = DrawState {
+        compute: vec![Root::None; 8],
+        ..DrawState::default()
+    };
+    let heaps = [scene.ring.expose_provenance(), 0];
+    let mut frames = Vec::with_capacity(FRAMES);
+    for frame in 0..FRAMES {
+        let mut spent = Duration::ZERO;
+        for (call, &material) in picked.iter().enumerate() {
+            let tables = fill(scene, frame * CALLS + call, material);
+            let index = u32::try_from(call).unwrap_or(0);
+            state.compute[0] = Root::Constants(vec![index, index ^ 0x55, material, 0]);
+            for (place, handle) in tables.into_iter().enumerate() {
+                state.compute[2 + place] = Root::Table(handle);
+            }
+            let buffer = |index: u32| scene.buffers[usize::try_from(index % BUFFERS).unwrap_or(0)];
+            state.compute[5] = Root::View(buffer(material) + 512);
+            state.compute[6] = Root::View(buffer(material + 1));
+            state.compute[7] =
+                Root::View(scene.written[usize::try_from(material % WRITTEN).unwrap_or(0)]);
+            let began = Instant::now();
+            let bound = bind_call(
+                host,
+                &mut list,
+                (&state, heaps),
+                pipeline,
+                (Call::Dispatch, false, 0, 0),
+            );
+            spent += began.elapsed();
+            assert!(bound, "call {call} of frame {frame} was not bound");
+            unsafe { list.list().Dispatch(1, 1, 1) };
+            if (call + 1) % PER_LIST == 0 {
+                list.close().unwrap();
+                list.reset().unwrap();
+            }
+        }
+        frames.push(spent.as_secs_f64() * 1e6 / f64::from(u32::try_from(CALLS).unwrap_or(1)));
+    }
+    list.close().unwrap();
+    frames
+}
+
+/// The bench: microseconds a call takes to bind, frame by frame, with all
+/// three tables, the mirrored table alone, the fresh tables alone and
+/// none.
+#[test]
+#[ignore = "a bench: run with --ignored --nocapture, in release"]
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn binds_frames_of_dispatches() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let scene = scene();
+    for (name, read) in [
+        ("all three tables", [true; 3]),
+        ("the mirrored table", [false, true, false]),
+        ("the fresh tables", [true, false, true]),
+        ("no tables", [false; 3]),
+    ] {
+        let made = pipeline(host, read);
+        let frames = bind_frames(host, &scene, &made);
+        let told: Vec<String> = frames.iter().map(|us| format!("{us:.2}")).collect();
+        println!(
+            "binding, {name}: {} us a call, frame by frame",
+            told.join(" ")
+        );
+    }
+    let ring = unsafe { Object::<DescriptorHeap>::state(scene.ring) };
+    forget_heap(ring);
+    assert_eq!(unsafe { release::<DescriptorHeap>(scene.ring) }, 0);
+    assert_eq!(unsafe { release::<DescriptorHeap>(scene.records) }, 0);
+    for &made in &scene.objects {
+        assert_eq!(unsafe { release::<Resource>(made) }, 0);
+    }
+}

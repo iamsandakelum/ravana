@@ -4,6 +4,7 @@
 mod address;
 mod aside;
 mod bake;
+mod binds;
 mod clamps;
 mod copies;
 mod copy_slots;
