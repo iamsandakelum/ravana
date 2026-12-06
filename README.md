@@ -50,57 +50,6 @@ game's own code on your PC.
 
 <br>
 
-<div align="center">
-
-### One person. A whole console. No shortcuts.
-
-</div>
-
-> [!TIP]
-> **Thank you for being here.** Ravana is the work of one developer, and none of it
-> was rushed.
->
-> Running the game on a PC means standing in for the whole console, not only its
-> graphics chip. Ravana provides the console's memory, drives and files, its
-> streaming and texture packing, its sound chip with Opus and XMA2 decoding, saves
-> and an offline store, and the console's Direct3D on top of the PC's, while the
-> game never reaches the internet. The console has one pool of memory where a PC
-> has two, so Ravana decides where each kind of data lives, and keeps an 8 GB card
-> within its room while the game streams its world. The keyboard and mouse are
-> placed on the game's own actions, situation by situation, and the game's prompts
-> show your keys in its own style.
->
-> The graphics chip alone runs more than **26,000 shader programs**, almost
-> **44 million machine instructions**, and not one of them can run on a PC as it is.
-> Each is taken apart instruction by instruction and rebuilt for your graphics card,
-> matching the console's arithmetic, rounding, half-precision maths and texture
-> formats wherever a PC card can, and every translated program is checked by
-> Microsoft's own shader validator. The game asks for about 85,000 pipelines, and
-> they are built on background threads, never on the game's own.
->
-> Nothing is taken on trust. **More than 2,500 tests** check Ravana, and a change
-> goes in only once its tests pass. Hundreds of them run the translated code on a
-> software GPU and on a real RTX card and compare it lane by lane and pixel by
-> pixel with a model of the console's chip: exactly for sums, products, rounding
-> and conversions, and closely for the few functions, such as square roots and
-> sines, that a PC card works out its own way. A fix becomes the default only
-> after a run of the story itself, measured frame by frame.
->
-> In a world full of vibe-coded ports thrown together over a weekend, Ravana is, as
-> far as I know, the first AI-assisted port built the slow way: careful design,
-> measurement and testing at every step, so that it can run smoothly and play like
-> it was made for the PC.
->
-> If Ravana matters to you and you recognise the work behind it, please
-> **[give it a star](https://github.com/iamsandakelum/ravana)**. Every star keeps
-> one person's project going.
-
-<div align="center">
-
-<a href="https://github.com/iamsandakelum/ravana"><img alt="Star Ravana on GitHub" src="https://img.shields.io/github/stars/iamsandakelum/ravana?style=for-the-badge&logo=github&label=star%20ravana&color=E3B341"></a>
-
-</div>
-
 > [!IMPORTANT]
 > **Ravana is in early development and the story does not play smoothly yet.**
 > Ravana's runtime is built to play the story at a steady 30 frames per second,
