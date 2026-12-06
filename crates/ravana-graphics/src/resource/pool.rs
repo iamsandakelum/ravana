@@ -72,8 +72,15 @@ static PACK: Flag = Flag::new("RAVANA_TEXTURE_PACK", Rule::OnUnlessZero);
 const PACKED_KEPT: usize = 1;
 
 /// Whether a card block is made only while the card's use with it stays
-/// under its line: `RAVANA_POOL_BUDGET`, only when set to 1.
-static POOL_BUDGET: Flag = Flag::new("RAVANA_POOL_BUDGET", Rule::OnlyIfOne);
+/// under its line: `RAVANA_POOL_BUDGET`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests budget the pool only where a test has it"
+    )
+)]
+static POOL_BUDGET: Flag = Flag::new("RAVANA_POOL_BUDGET", Rule::OnUnlessZero);
 
 /// Whether the tests keep the card's blocks to the budget whatever the
 /// switch says.
@@ -86,13 +93,16 @@ pub(crate) static BUDGET_TESTED: AtomicBool = AtomicBool::new(false);
 pub(crate) static FULL_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether card blocks are made only under the card's line, as
-/// `RAVANA_POOL_BUDGET` says or a test has it.
+/// `RAVANA_POOL_BUDGET` says, on unless 0; in tests only as a test has it.
 pub fn budget() -> bool {
     #[cfg(test)]
-    if BUDGET_TESTED.load(Ordering::Relaxed) {
-        return true;
+    {
+        BUDGET_TESTED.load(Ordering::Relaxed)
     }
-    POOL_BUDGET.on()
+    #[cfg(not(test))]
+    {
+        POOL_BUDGET.on()
+    }
 }
 
 /// Whether a card block of `size` bytes may be made, the pool's budget
@@ -119,8 +129,15 @@ pub fn note_made_small() {
 
 /// Whether the card's emptiest blocks are given back while the card stands
 /// past its line, the idle copies alone holding their pieces let go:
-/// `RAVANA_POOL_GIVE_BACK`, only when set to 1.
-static GIVE_BACK: Flag = Flag::new("RAVANA_POOL_GIVE_BACK", Rule::OnlyIfOne);
+/// `RAVANA_POOL_GIVE_BACK`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests give blocks back only where a test has it"
+    )
+)]
+static GIVE_BACK: Flag = Flag::new("RAVANA_POOL_GIVE_BACK", Rule::OnUnlessZero);
 
 /// Whether the tests give blocks back whatever the switch says, taking
 /// every copy as idle and no sweep's most.
@@ -139,14 +156,17 @@ const GIVE_BACK_MOST: usize = 2;
 /// idle for a block given back.
 const GIVE_BACK_IDLE: (u64, u64) = (2_000, 60);
 
-/// Whether blocks are given back, as `RAVANA_POOL_GIVE_BACK` says or a
-/// test has it.
+/// Whether blocks are given back, as `RAVANA_POOL_GIVE_BACK` says, on
+/// unless 0; in tests only as a test has it.
 fn give_back_on() -> bool {
     #[cfg(test)]
-    if GIVE_BACK_TESTED.load(Ordering::Relaxed) {
-        return true;
+    {
+        GIVE_BACK_TESTED.load(Ordering::Relaxed)
     }
-    GIVE_BACK.on()
+    #[cfg(not(test))]
+    {
+        GIVE_BACK.on()
+    }
 }
 
 /// The milliseconds and frames a copy stands unasked before it counts as

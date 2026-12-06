@@ -97,11 +97,18 @@ pub fn made_for(kind: u32) -> bool {
 /// count then runs from the record as made, as other dispatches do, and
 /// others are clamped unfolded. Such a card folds nothing it runs, so the
 /// clamps' pass took every such dispatch for nothing, some 260 a frame and
-/// 3.3 ms of the card's in the prison: `RAVANA_UNFOLDED_INDIRECT`, only
-/// when set to 1. D3D12 documents 65,535 groups along an axis and nothing
+/// 3.3 ms of the card's in the prison: `RAVANA_UNFOLDED_INDIRECT`, on
+/// unless 0. D3D12 documents 65,535 groups along an axis and nothing
 /// checks an indirect record against it, so this stands only on a card
 /// [`widest`] finds running wider; any other keeps the fold.
-static UNFOLDED: Flag = Flag::new("RAVANA_UNFOLDED_INDIRECT", Rule::OnlyIfOne);
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests run indirect dispatches unfolded only where a test has it"
+    )
+)]
+static UNFOLDED: Flag = Flag::new("RAVANA_UNFOLDED_INDIRECT", Rule::OnUnlessZero);
 
 /// Whether the tests run indirect dispatches unfolded whatever the switch
 /// says.
@@ -109,11 +116,11 @@ static UNFOLDED: Flag = Flag::new("RAVANA_UNFOLDED_INDIRECT", Rule::OnlyIfOne);
 pub(crate) static UNFOLDED_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether indirect dispatches of programs that take the folded dispatch's
-/// word run unfolded on `host`: with `RAVANA_UNFOLDED_INDIRECT=1`, or a
-/// test having it, on a card whose widest dispatch passes 65,535 groups.
+/// word run unfolded on `host`: as `RAVANA_UNFOLDED_INDIRECT` says, on
+/// unless 0, or in tests as a test has it, on a card whose widest dispatch passes 65,535 groups.
 pub fn unfolded(host: &Host) -> bool {
     #[cfg(test)]
-    let on = UNFOLDED_TESTED.load(Ordering::Relaxed) || UNFOLDED.on();
+    let on = UNFOLDED_TESTED.load(Ordering::Relaxed);
     #[cfg(not(test))]
     let on = UNFOLDED.on();
     on && run_widest(host) > fold::ROW
