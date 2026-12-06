@@ -9,7 +9,7 @@
 //! be read after its call. A read finding pages not there is counted, as
 //! the reads assume the game wrote its view after the bytes landed.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
@@ -42,6 +42,9 @@ pub struct Late {
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped.
     settled: Condvar,
+    /// Whether its read found all of its memory there, set before the read
+    /// settles with bytes.
+    whole: AtomicBool,
 }
 
 impl Late {
@@ -52,7 +55,15 @@ impl Late {
             address,
             state: Mutex::new(Bytes::Waiting),
             settled: Condvar::new(),
+            whole: AtomicBool::new(false),
         })
+    }
+
+    /// Whether its read found all of its memory there; false before a read
+    /// settled with bytes, and for one that took zeros where pages were
+    /// missing.
+    pub fn whole(&self) -> bool {
+        self.whole.load(Ordering::Acquire)
     }
 
     /// The host texture.
@@ -178,9 +189,11 @@ pub fn read(late: &Late, by_drain: bool) {
     };
     let mut title = vec![0_u8; size];
     let from = usize::try_from(late.address).unwrap_or(0);
-    if crate::memory::copy::read_gap(from, &mut title).is_some() {
+    let whole = crate::memory::copy::read_gap(from, &mut title).is_none();
+    if !whole {
         COUNTS[NOT_THERE].fetch_add(1, Ordering::Relaxed);
     }
+    late.whole.store(whole, Ordering::Release);
     let length = usize::try_from(buffer.size).unwrap_or(0);
     let upload = unsafe {
         std::slice::from_raw_parts_mut(
