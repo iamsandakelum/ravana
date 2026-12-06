@@ -16,6 +16,7 @@ pub mod defaults;
 pub mod device;
 pub mod game;
 mod gameinput;
+pub mod hint;
 #[cfg(not(test))]
 mod host;
 pub mod icon;

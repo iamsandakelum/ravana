@@ -803,6 +803,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_KEEP_ACCESSIBILITY` | `1` | off | Leaves the Sticky Keys shortcut on while the game runs |
 | `RAVANA_INPUT_TRACE` | `1`, `2` | off | `1` logs each change of situation with the signals behind it, each pad the keys make and how long the game took to read it, changes of device and the screens shown, and while the mouse turns the camera itself a line a second of the frames it turned, its counts and the degrees turned; `2` also the game's own input values for menus and the pointer. Keys are never logged by name |
 | `RAVANA_MOUSE_CAMERA` | `1` | off | The mouse turns the game's camera itself, one to one, on the supported build: each frame the game's look input fills a camera's turn from the stick, Ravana adds the mouse's motion since the last frame, as `[controls.mouse]` scales it and slowed by the camera's zoom as the stick is, with no top speed and nothing lost at a low frame rate. While the mouse moves, and in a vehicle as `recentre` says, the camera counts the player as looking around and holds off swinging back. On the wheels, in menus and on the map the mouse does what it did, and while no camera has asked for a turn for two seconds, as in a cutscene, it pushes the right stick. Off until a run proves it; meanwhile the mouse pushes the right stick |
+| `RAVANA_PROMPT_TRACE` | `1` | off | Logs each hint the game draws while the keyboard and mouse are in use, once for each hint, button, situation and key: the game's own input the hint names when it names one, the button the game drew, the situation the keys follow, the key shown, and whether that key is the input's action's or the button's |
 | `RAVANA_PRESS` | presses such as `A@12,key:Enter@46,mouse:Left@52+0.5` | none | Presses at set seconds after the game opens its input, for runs nobody sits at: pad buttons, sticks (`LS-Up`, `RS-Down`) and triggers (`LT`, `RT`), keys (`key:`), mouse buttons (`mouse:`), the wheel (`wheel:Down*3`) and motion (`move:+300,0`). After `+` comes a hold in seconds |
 
 **Logs**
@@ -1044,6 +1045,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_FRAME_TEXTURES_MS` | milliseconds a frame; `0` turns it off | 16 | Time a frame may spend bringing up those textures again where its first shader picking buffers by index binds, within the frame's staging bytes (`RAVANA_UPLOAD_STAGE_MB`) less what its earlier passes asked |
 | `RAVANA_TEXTURE_PASSES_MS` | milliseconds a frame; `0` for none | 8 | Time those two passes take together in a frame, twice that on a card of more than 12 GiB with room while the PC is not short of memory; the textures left wait for the next frame. `0` gives each its own time |
 | `RAVANA_TEXTURE_POOL` | `0` | on | Copies of the game's own textures are cut from blocks of 64 MiB on the card and 16 MiB in the PC instead of each being made on its own; `0` makes each its own |
+| `RAVANA_TEXTURE_PACK` | `1` | off | Copies of the game's textures cut from the card's blocks come from the fullest block with room for them rather than the first, so the emptier blocks drain as textures go and are let go, and the card keeps one empty block, none while its memory in use stands at its budget, rather than 64 under 85 % of the budget and 2 above it. The meter's line of blocks shows what lies free in them |
 | `RAVANA_TEXTURE_BLOCK_MB` | a power of two from 8 to 256 | 64 | The size of the card's blocks those copies are cut from |
 | `RAVANA_SMALL_TEXTURES` | `1` | off | A copy of a texture of 128 KiB or less is placed on 4 KiB where the card allows it, rather than taking 64 KiB, as the game streams tens of thousands of small textures; such copies are cut from blocks of their own, so their coming and going leaves the larger copies' blocks whole spaces |
 | `RAVANA_TEXTURE_EVENTS` | `1` | off | Textures the game places in memory are made when it makes or changes their views, holding the levels each view shows; off until a texture keeps its old picture while the new one uploads |
@@ -1069,6 +1071,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_PASS_LOOKS` | `0` | on | The pass that brings up textures where a shader picks them by index looks, as it asks, whether a texture that has a picture changed, by the write guards and a digest of its memory, and asks only what changed; a frame's first uploads that may wait go ahead of its lists, and several asks of one texture in a frame are joined. `0` asks every such texture and decides as the frame is sent, the first ask standing and nothing going ahead from there, as before |
 | `RAVANA_TEXTURES_IN_PC` | `0` | on | While the card is full, copies of textures that are only read may be made in system memory and brought to the card later. `0` keeps every copy on the card |
 | `RAVANA_TEXTURE_ROOM_PERCENT` | percent, 50 to 97 | the budget less 768 MiB or a twentieth of it, whichever is more, never under 90% | The share of the card's budget that texture copies are kept under; idle copies are let go as use nears it. Until texture copies the game fills take a quarter of the budget, up to 2 GiB, they always have room |
+| `RAVANA_TEXTURE_DETAIL` | `on-demand`, `auto`, `all` | the game's own | How many levels of each streamed texture the game asks for: with `on-demand` one level fewer of every streamed texture while the card's memory in use stands over the target the kept textures keep it under, two while it stands over its budget, each given back once the use with what that drop freed fits under the target again; the game drops the levels and reads them back itself, and with the card levels they leave the card and come back to it. `auto` is on demand on a card with less than 12 GB of its own and `all` on a larger one; `all`, like the switch unset, leaves the game its own choice. A line says each change |
 | `RAVANA_CARD_ROOM_FOR_TARGETS_MB` | MiB, at most 8192; `0` for none | 3072, or 1536 for the Series S, times the share of the screen DLSS renders when it runs (about 1030 for Balanced) | Room texture copies leave on the card for the render targets the game has not made yet, as those are made whatever the room |
 | `RAVANA_CARD_ROOM_FOR_TARGETS_SETTLE_MS` | milliseconds; `0` keeps the room for the run | 20000 | Once render targets hold half that room and have not grown for this long, their room is given back to texture copies until they grow again |
 | `RAVANA_ROOM_REAL` | `0` | on | No new texture copies while the card's use is within 256 MiB of its budget, whatever its line. `0` goes by the line alone |
@@ -1246,7 +1249,11 @@ natural thing there: <kbd>W</kbd> walks on foot and accelerates in a car,
 <kbd>Enter</kbd> and a left click accept in menus. Every key is placed on the
 game's own actions, from the game's own pad layout, so a key always does
 exactly what the game's button for that action does, short and long presses
-included.
+included. Hints follow the same actions: each names the key the tables
+below give the game's own action it is for (getting into a car shows
+<kbd>F</kbd>, the handbrake <kbd>Space</kbd>), and a hint the game gives no
+action for, or one of an action of another situation than yours, names the
+key of its button where you are.
 
 | | Works today | Still to come |
 |---|---|---|
