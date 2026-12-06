@@ -105,8 +105,8 @@ fn kept_in(path: &Path) -> HashSet<(String, &'static str, usize)> {
 /// The book named `word` in the list, as a name that lives as long as the
 /// warm.
 fn book_name(word: &str) -> Option<&'static str> {
-    [OWN_BOOK, super::shipped::FOLDER, "pack"]
-        .into_iter()
+    std::iter::once(OWN_BOOK)
+        .chain(super::shipped::SOURCES.iter().map(|source| source.folder))
         .find(|&name| name == word)
 }
 
