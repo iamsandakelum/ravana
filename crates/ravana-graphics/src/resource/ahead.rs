@@ -411,7 +411,12 @@ pub fn take(upload: &Upload) -> bool {
     if on_way(copy) {
         return true;
     }
-    if copy.filled() || copy.uploads() != 0 || copy.is_written() || copy.state() != COMMON {
+    if copy.filled()
+        || copy.uploads() != 0
+        || copy.is_written()
+        || copy.state() != COMMON
+        || copy.laid().is_some()
+    {
         return false;
     }
     let Some((from, to)) = copies::upload_span(upload) else {
@@ -535,10 +540,11 @@ impl Worker {
     }
 
     /// Stages `batch`, copies it on the queue as the fence's `value`, waits
-    /// for it, and notes each texture filled; an upload with nothing staged
-    /// of a copy never filled records the copy's blank, a neutral surface,
-    /// or zeros with `RAVANA_PARTIAL_UPLOADS` set, as before, and lands
-    /// unfilled, as does one the queue refused.
+    /// for it, a card lost by then reported as met on this queue, and notes
+    /// each texture filled; an upload with nothing staged of a copy never
+    /// filled records the copy's blank, a neutral surface, or zeros with
+    /// `RAVANA_PARTIAL_UPLOADS` set, as before, and lands unfilled, as does
+    /// one the queue refused.
     fn run(&self, batch: &[Job], value: u64) {
         let Some(host) = crate::host::made() else {
             land(batch);
@@ -572,6 +578,7 @@ impl Worker {
         if ran {
             let _ = unsafe { WaitForSingleObject(self.event.0, INFINITE) };
         }
+        crate::failure::if_lost(|| String::from("an uploads-ahead list, waited for"));
         for (copy, buffer, held, filled) in recorded {
             if ran && filled {
                 copies::note_ahead(&copy, held);

@@ -256,20 +256,23 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
         digest: AtomicU64::new(title_digest(start, length).unwrap_or(0)),
         pending: AtomicBool::new(true),
     });
-    let stale = {
+    let (stale, span) = {
         let mut map = objects_mut();
         let over: Vec<usize> = meeting(&map, (start, start + length))
             .map(|known| known.start)
             .collect();
+        let mut span = (start, start + length);
         for gone in &over {
             if let Some(old) = map.remove(gone) {
                 old.alive.store(false, Ordering::Release);
+                span = (span.0.min(old.start), span.1.max(old.start + old.length));
             }
         }
         map.insert(start, object);
-        over.len()
+        (over.len(), span)
     };
     ANY.store(true, Ordering::Release);
+    super::table::answers_moved_between(span.0, span.1);
     tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
     tally(Counted::Made, 1);
     tally(Counted::MadeBytes, u64::try_from(length).unwrap_or(0));
@@ -290,12 +293,18 @@ pub fn let_go_over(start: usize, length: usize) {
     let over: Vec<usize> = meeting(&map, (start, start + length))
         .map(|known| known.start)
         .collect();
+    let mut span: Option<(usize, usize)> = None;
     for gone in &over {
         if let Some(old) = map.remove(gone) {
             old.alive.store(false, Ordering::Release);
+            let (from, to) = span.unwrap_or((old.start, old.start + old.length));
+            span = Some((from.min(old.start), to.max(old.start + old.length)));
         }
     }
     drop(map);
+    if let Some((from, to)) = span {
+        super::table::answers_moved_between(from, to);
+    }
     tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
 }
 
@@ -309,6 +318,7 @@ fn take_out(memory: usize) -> bool {
         return false;
     };
     object.alive.store(false, Ordering::Release);
+    super::table::answers_moved_between(object.start, object.start + object.length);
     true
 }
 
@@ -441,6 +451,7 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
         .next_multiple_of(COPY_STEP);
     let Some(buffer) = factory::make(host, Kind::Unordered, size) else {
         tally(Counted::NoMemory, 1);
+        super::table::answers_moved_between(object.start, object.start + object.length);
         return None;
     };
     crate::removal::name(&buffer.resource, || {
@@ -456,6 +467,7 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
         if !super::uploaded::queue_range(object.start, object.length, &copy) {
             object.pending.store(true, Ordering::Release);
             tally(Counted::NoMemory, 1);
+            super::table::answers_moved_between(object.start, object.start + object.length);
             return None;
         }
         let left = title_digest(object.start, object.length).unwrap_or(0);
@@ -535,12 +547,23 @@ fn free(object: &Object, buffer: &Buffer) {
 }
 
 /// The list on `host` that copies `spans` into read-back buffers, each
-/// object's joined from its lowest declared byte to its highest, after a
-/// barrier on every write of unordered access, for a queue call of its own
-/// behind a submission's lists, and the copies to land once it has run;
-/// none when nothing was declared or no list can be had.
-pub fn behind(host: &Host, spans: &[Span]) -> Option<(HostList, Vec<Landing>)> {
-    if spans.is_empty() {
+/// object's joined from its lowest declared byte to its highest, and the
+/// first level of each of `textures` into its own
+/// (`crate::resource::read_backs`), after a barrier on every write of
+/// unordered access, for a queue call of its own behind a submission's
+/// lists, and the copies to land once it has run with the textures,
+/// held until then; none when there is nothing to copy or no list can be
+/// had.
+pub fn behind(
+    host: &Host,
+    spans: &[Span],
+    textures: Vec<crate::resource::read_backs::Behind>,
+) -> Option<(
+    HostList,
+    Vec<Landing>,
+    Vec<crate::resource::read_backs::Behind>,
+)> {
+    if spans.is_empty() && textures.is_empty() {
         return None;
     }
     let mut joined: Vec<Span> = Vec::new();
@@ -586,7 +609,8 @@ pub fn behind(host: &Host, spans: &[Span]) -> Option<(HostList, Vec<Landing>)> {
             to: span.to,
         });
     }
-    if landings.is_empty() || list.close().is_err() {
+    crate::resource::read_backs::record(list.list(), &textures);
+    if (landings.is_empty() && textures.is_empty()) || list.close().is_err() {
         for landing in &landings {
             free(&landing.object, &landing.buffer);
         }
@@ -602,7 +626,7 @@ pub fn behind(host: &Host, spans: &[Span]) -> Option<(HostList, Vec<Landing>)> {
         tally(Counted::Copies, 1);
         tally(Counted::CopyBytes, landing.to - landing.from);
     }
-    Some((list, landings))
+    Some((list, landings, textures))
 }
 
 /// Lands `landings` once their submission has run: each object still

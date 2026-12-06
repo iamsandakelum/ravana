@@ -180,7 +180,7 @@ fn spans_land_behind_their_submission() {
     assert!(list.declared().is_empty() && list.read_back().len() == 1);
     list.recycle();
     let span = declared(&copy, at, 0x100).unwrap();
-    let (back, landings) = behind(host, &[span]).unwrap();
+    let (back, landings, _) = behind(host, &[span], Vec::new()).unwrap();
     assert!(host.run_now(&[back.command_list()]).is_ok());
     back.recycle();
     land(landings);

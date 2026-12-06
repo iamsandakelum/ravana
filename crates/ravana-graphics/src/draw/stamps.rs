@@ -10,13 +10,19 @@
 //! tables' slots while it records and a slot written after the frame's
 //! first read is made by the draws that read it, not by the pass 8 frames
 //! later; `RAVANA_TABLED_REREAD=0` takes it out at the first read only.
+//! With `RAVANA_TABLED_MARKS=1` a slot leaves by a mark in the shadow, and
+//! with `RAVANA_TABLED_MARKS_CHECK=1` one marked in 16 is found again the
+//! locked way, the backlog held and what it holds of the slot compared
+//! with what the shadow says, a difference counted and said; a line a
+//! second tells the slots marked a frame, those checked and those that
+//! differed.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
-use super::backlog::{Backlog, Batch, Shadow};
+use super::backlog::{Backlog, Batch, Shadow, marks_checked, marks_on};
 
 /// Keeps slots tables read in the backlog: `RAVANA_TABLED_TEXTURES=1`.
 static TABLED_TEXTURES: Flag = Flag::new("RAVANA_TABLED_TEXTURES", Rule::OnlyIfOne);
@@ -34,14 +40,139 @@ const LATELY: u32 = 240;
 /// The frames a write of a table's slot lately waits in the backlog.
 const GRACE: u64 = 8;
 
-/// Changes on a write that changed nothing.
-static NOT_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// Changes on a write that changed nothing, writes held back by the
+/// grace, and slots taken out as a table read them, then of those on a
+/// reread, by [`NOT_TAKEN`], [`GRACED`] and [`TAKEN_OUT`].
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Writes held back by the grace.
-static GRACED: AtomicU64 = AtomicU64::new(0);
+/// The place in [`COUNTS`] of changes on a write that changed nothing.
+const NOT_TAKEN: usize = 0;
 
-/// Slots taken out as a table read them, and of those on a reread.
-static TAKEN_OUT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The place in [`COUNTS`] of writes held back by the grace.
+const GRACED: usize = 1;
+
+/// The place in [`COUNTS`] of slots taken out as a table read them; the
+/// next, of those on a reread.
+const TAKEN_OUT: usize = 2;
+
+thread_local! {
+    /// This thread's counts not yet added to [`COUNTS`].
+    static HELD: crate::output::tally::Held<4> = const { std::cell::Cell::new(([0; 4], 0)) };
+}
+
+/// Counts one at `which` of [`COUNTS`], held on this thread a while.
+fn count(which: usize) {
+    crate::output::tally::add(&HELD, &COUNTS, which);
+}
+
+/// Slots marked taken, those found again the locked way, and those the
+/// backlog held otherwise, by [`MARKED`], [`CHECKED`] and [`DIFFERED`].
+static MARK_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The place in [`MARK_COUNTS`] of slots marked taken.
+const MARKED: usize = 0;
+
+/// The place in [`MARK_COUNTS`] of marked slots found again the locked
+/// way.
+const CHECKED: usize = 1;
+
+/// The place in [`MARK_COUNTS`] of marked slots the backlog held otherwise.
+const DIFFERED: usize = 2;
+
+/// One marked slot in this many is found again the locked way.
+const CHECKED_ONE_IN: u32 = 16;
+
+thread_local! {
+    /// This thread's mark counts not yet added to [`MARK_COUNTS`].
+    static MARK_HELD: crate::output::tally::Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+
+    /// This thread's slots marked since its last check.
+    static MARKED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread's marks counted, for the tests.
+    static MARKS_COUNTED: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Whether the marks' line was given to the meter.
+static MARKS_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Marked slots said to differ so far.
+static MARKS_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// The most marked slots said to differ.
+const MOST_SAID: u64 = 16;
+
+/// Counts one at `which` of [`MARK_COUNTS`], the line given to the meter
+/// the first time.
+fn count_mark(which: usize) {
+    if !MARKS_SPEAKING.load(Ordering::Relaxed) && !MARKS_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_marks);
+    }
+    crate::output::tally::add(&MARK_HELD, &MARK_COUNTS, which);
+    #[cfg(test)]
+    MARKS_COUNTED.with(|counted| {
+        let mut now = counted.get();
+        now[which] += 1;
+        counted.set(now);
+    });
+}
+
+/// What this thread's marks counted so far: slots marked, checked and
+/// found to differ, for the tests.
+#[cfg(test)]
+pub(crate) fn marks_counted() -> [u64; 3] {
+    MARKS_COUNTED.get()
+}
+
+/// Slot `slot` was marked taken at write `write`: counted, and the first
+/// of every [`CHECKED_ONE_IN`] this thread marks found again the locked
+/// way with `RAVANA_TABLED_MARKS_CHECK=1`, what the backlog of `queue`
+/// holds of it compared with what the shadow says, a difference counted
+/// and said.
+fn marked(slot: u32, write: u64, queue: &Mutex<Backlog>) {
+    count_mark(MARKED);
+    let due = marks_checked()
+        && MARKED_HERE.with(|marked| {
+            let turn = marked.get();
+            marked.set(turn.wrapping_add(1));
+            turn % CHECKED_ONE_IN == 0
+        });
+    if !due {
+        return;
+    }
+    count_mark(CHECKED);
+    let backlog = queue.lock().unwrap_or_else(PoisonError::into_inner);
+    let agrees = backlog.agrees(slot);
+    let held = backlog.write_of(slot);
+    drop(backlog);
+    if agrees {
+        return;
+    }
+    count_mark(DIFFERED);
+    if MARKS_SAID.fetch_add(1, Ordering::Relaxed) < MOST_SAID {
+        tracing::warn!(target: "d3d12", slot, marked_at = write, held_at = ?held, "a slot marked taken: the backlog holds it otherwise than its shadow says");
+    }
+}
+
+/// The marks' line each meter second: slots marked taken a frame, and
+/// those found again the locked way and those the backlog held otherwise.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
+fn speak_marks(frames: u64, _long: bool) {
+    let frames = frames.max(1) as f64;
+    let [marked, checked, differed] = MARK_COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if marked == 0 {
+        return;
+    }
+    tracing::info!(target: "d3d12", marked = format_args!("{:.1}", marked as f64 / frames), checked, differed, "slots marked taken as tables read them, a frame (RAVANA_TABLED_MARKS)");
+}
 
 /// The switches the stamps follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +239,45 @@ impl Stamps {
         }
     }
 
+    /// [`Stamps::table`] with the slot's way out of the backlog held in
+    /// `batch`, applied with the others under one lock: taken out only
+    /// while still at the write it was found queued at, so one written
+    /// again since stays queued.
+    pub fn table_held(
+        &self,
+        (slot, frame, read): (u32, u64, bool),
+        (shadow, batch): (&Shadow, &mut Batch<'_>),
+        switches: Switches,
+    ) {
+        let current = now(frame);
+        let stamp = self.of(slot);
+        if !read {
+            if stamp & !READ != current {
+                self.set(slot, current);
+            }
+            return;
+        }
+        let first = stamp != current | READ;
+        if first {
+            self.set(slot, current | READ);
+        }
+        if switches.kept || (!first && !switches.reread) {
+            return;
+        }
+        match shadow.untaken(slot) {
+            Some(0) => count(NOT_TAKEN),
+            Some(write) => {
+                if marks_on() && shadow.mark_taken(slot, write) {
+                    marked(slot, write, batch.backlog());
+                } else {
+                    batch.remove_if(slot, write);
+                }
+                count(TAKEN_OUT + usize::from(!first));
+            }
+            None => batch.remove(slot),
+        }
+    }
+
     /// Whether `slot` is a table's lately in `frame`: tabled slots are
     /// taken out and a table made or read it within 240 frames.
     pub fn lately(&self, slot: u32, frame: u64, switches: Switches) -> bool {
@@ -140,16 +310,24 @@ impl Stamps {
         if switches.kept || (!first && !switches.reread) {
             return;
         }
-        if shadow.write(slot) == Some(0) {
-            NOT_TAKEN.fetch_add(1, Ordering::Relaxed);
-            return;
+        match shadow.untaken(slot) {
+            Some(0) => {
+                count(NOT_TAKEN);
+                return;
+            }
+            Some(write) if marks_on() && shadow.mark_taken(slot, write) => {
+                marked(slot, write, queue);
+                count(TAKEN_OUT + usize::from(!first));
+                return;
+            }
+            _ => {}
         }
         let taken = queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(slot);
         if taken {
-            TAKEN_OUT[usize::from(!first)].fetch_add(1, Ordering::Relaxed);
+            count(TAKEN_OUT + usize::from(!first));
         }
     }
 
@@ -171,19 +349,27 @@ impl Stamps {
         let stamp = if switches.kept { 0 } else { self.of(slot) };
         let read_now = seen && stamp == current | READ;
         let keeps = texture && !read_now;
-        let queued = shadow.write(slot);
+        let queued = shadow.untaken(slot);
         if (keeps && seen && queued.is_some_and(|write| write != 0))
             || (!keeps && queued == Some(0))
         {
-            NOT_TAKEN.fetch_add(1, Ordering::Relaxed);
+            count(NOT_TAKEN);
             return;
         }
         let due = if keeps && !seen && within(stamp, current) {
-            GRACED.fetch_add(1, Ordering::Relaxed);
+            count(GRACED);
             frame + GRACE
         } else {
             0
         };
+        if !keeps
+            && let Some(write) = queued
+            && marks_on()
+            && shadow.mark_taken(slot, write)
+        {
+            marked(slot, write, queue);
+            return;
+        }
         if let Some(batch) = batch {
             if keeps {
                 batch.write(slot, frame, due, seen);
@@ -207,20 +393,15 @@ impl Stamps {
 /// the grace, slots taken out as tables read them and of those on a
 /// reread.
 pub fn counts() -> [u64; 4] {
-    [
-        NOT_TAKEN.load(Ordering::Relaxed),
-        GRACED.load(Ordering::Relaxed),
-        TAKEN_OUT[0].load(Ordering::Relaxed),
-        TAKEN_OUT[1].load(Ordering::Relaxed),
-    ]
+    COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use super::{READ, Stamps, Switches, now};
-    use crate::draw::backlog::{Backlog, Shadow, serve};
+    use super::{READ, Stamps, Switches, marks_counted, now};
+    use crate::draw::backlog::{Backlog, MARKS_CHECK_TESTED, MARKS_TESTED, Shadow, serve};
 
     /// The switches by default.
     const PLAIN: Switches = Switches {
@@ -312,5 +493,37 @@ mod tests {
             ..PLAIN
         };
         assert!(!stamps.lately(7, 30, kept));
+    }
+
+    /// With marks and their check: tables reading 32 queued slots mark
+    /// each taken, so none is due, and two of the marks found again the
+    /// locked way agree with the backlog; slots written over with no
+    /// texture are marked too.
+    #[test]
+    fn marks_are_found_again_the_locked_way() {
+        MARKS_TESTED.set(true);
+        MARKS_CHECK_TESTED.set(true);
+        let (queue, shadow) = queue();
+        let stamps = Stamps::new(64);
+        let backlog = (&queue, &*shadow);
+        let before = marks_counted();
+        for slot in 0..32 {
+            stamps.change((slot, true, false), 40, backlog, (None, PLAIN));
+        }
+        assert_eq!(due(&queue, 40).len(), 32);
+        for slot in 0..32 {
+            stamps.table((slot, 41, true), backlog, PLAIN);
+        }
+        assert_eq!(due(&queue, 41).len(), 0);
+        let after = marks_counted();
+        assert_eq!(after[0] - before[0], 32);
+        assert_eq!(after[1] - before[1], 2);
+        assert_eq!(after[2], before[2]);
+        stamps.change((40, true, false), 42, backlog, (None, PLAIN));
+        stamps.change((40, false, false), 43, backlog, (None, PLAIN));
+        assert_eq!(marks_counted()[0] - after[0], 1);
+        assert_eq!(due(&queue, 43).len(), 0);
+        MARKS_TESTED.set(false);
+        MARKS_CHECK_TESTED.set(false);
     }
 }

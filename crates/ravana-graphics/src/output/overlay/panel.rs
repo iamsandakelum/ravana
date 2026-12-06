@@ -6,10 +6,12 @@
 //! and second figures quieter; a section opens under its gold title, a thin
 //! rule running on from it; a history strip is a filled area across the
 //! panel under a short underlined label; a stacked bar carries the names of
-//! its parts inside them. The colours are Ravana's own, gold and sapphire on the warm
-//! ground, and carry meaning only: the frame rate and the sections' titles
-//! in gold, frame generation's rate in sapphire, a figure near its line in
-//! ember and past it in crimson, and the strips and bars each part's own.
+//! its parts inside them; a row of tabs stands over a rule, the open tab
+//! framed and joined to what lies under it. The colours are Ravana's own,
+//! gold and sapphire on the warm ground, and carry meaning only: the frame
+//! rate and the sections' titles in gold, frame generation's rate in
+//! sapphire, a figure near its line in ember and past it in crimson, and
+//! the strips and bars each part's own.
 
 /// A colour, red, green and blue.
 pub(super) type Colour = [u8; 3];
@@ -94,6 +96,43 @@ pub(super) struct Part {
     pub name: &'static str,
 }
 
+/// What a piece of a row of tabs is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabKind {
+    /// A key cap: its letters in a small box of their own.
+    Cap,
+    /// The open tab: framed on its top and sides, a shade lighter than the
+    /// ground, and open into what lies under it.
+    Open,
+    /// Another tab: its letters on the ground over the rule.
+    Shut,
+    /// A mark that more tabs lie past the cut end.
+    Mark,
+}
+
+/// A piece of a row of tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Tab {
+    /// Where it starts, in letters from the left margin.
+    pub at: u32,
+    /// Its letters in their colour.
+    pub span: Span,
+    /// What it is.
+    pub kind: TabKind,
+}
+
+impl Tab {
+    /// The letters it takes: a mark its own, a tab or a key cap a letter of
+    /// room on either side too.
+    pub(super) fn width(&self) -> u32 {
+        let letters = u32::try_from(self.span.text.chars().count()).unwrap_or(u32::MAX);
+        match self.kind {
+            TabKind::Mark => letters,
+            TabKind::Cap | TabKind::Open | TabKind::Shut => letters.saturating_add(2),
+        }
+    }
+}
+
 /// A line of a panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Line {
@@ -122,16 +161,27 @@ pub(super) enum Line {
     /// A stacked bar across the panel: its parts from the left over the
     /// empty track.
     Bar(Vec<Part>),
+    /// A row of tabs over a rule across the panel, the rule broken under
+    /// the open tab, which opens into what lies under it.
+    Tabs(Vec<Tab>),
 }
 
 /// A panel: its lines top down, at least `columns` letters wide, every
-/// line's letters as large as the rows'.
+/// line's letters as large as the rows'; in groups each ranked by how
+/// readily it goes when the panel must be shorter, and in one column or
+/// two.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Panel {
     /// Its least width, in letters.
     pub columns: u16,
     /// Its lines, top down.
     pub lines: Vec<Line>,
+    /// Where each group of lines starts and its rank: a group of a higher
+    /// rank goes before one of a lower when the panel must be shorter, and
+    /// one of rank 0, as the lines before the first group, never does.
+    pub ranks: Vec<(usize, u8)>,
+    /// The line its second column starts at; 0 for one column.
+    pub fold: usize,
 }
 
 impl Panel {
@@ -140,7 +190,70 @@ impl Panel {
         Self {
             columns,
             lines: Vec::new(),
+            ranks: Vec::new(),
+            fold: 0,
         }
+    }
+
+    /// Starts a group of lines of rank `rank`, from the next line on.
+    pub(super) fn rank(&mut self, rank: u8) {
+        self.ranks.push((self.lines.len(), rank));
+    }
+
+    /// The rank of the line at `index`.
+    pub(super) fn rank_of(&self, index: usize) -> u8 {
+        self.ranks
+            .iter()
+            .rev()
+            .find(|&&(from, _)| from <= index)
+            .map_or(0, |&(_, rank)| rank)
+    }
+
+    /// The highest rank of its lines; 0 when none can go.
+    pub(super) fn least_useful(&self) -> u8 {
+        (0..self.lines.len())
+            .map(|index| self.rank_of(index))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// It without its lines of rank `rank` and above, in one column; as it
+    /// is for rank 0.
+    pub(super) fn without(&self, rank: u8) -> Self {
+        if rank == 0 {
+            return self.clone();
+        }
+        let mut kept = Self::new(self.columns);
+        let mut last = None;
+        for (index, line) in self.lines.iter().enumerate() {
+            let own = self.rank_of(index);
+            if own >= rank {
+                continue;
+            }
+            if last != Some(own) {
+                kept.ranks.push((kept.lines.len(), own));
+                last = Some(own);
+            }
+            kept.lines.push(line.clone());
+        }
+        kept
+    }
+
+    /// Where its groups and sections start: each group's first line and
+    /// each title's, the first line left out.
+    pub(super) fn starts(&self) -> Vec<usize> {
+        let mut starts: Vec<usize> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches!(line, Line::Heading(_)))
+            .map(|(index, _)| index)
+            .chain(self.ranks.iter().map(|&(from, _)| from))
+            .filter(|&index| index > 0 && index < self.lines.len())
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        starts
     }
 
     /// Adds a row of `label` in the labels' colour at the left and `value`

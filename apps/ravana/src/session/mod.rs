@@ -585,6 +585,9 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
     let now = shared.now();
     shared.model().happened(step, now);
     shared.wake();
+    let during = warm
+        .then(|| crate::warm::during::prepare(config, &game))
+        .flatten();
     let sound = match ravana_sys::audio::default_playback() {
         Ok(device) => {
             let now = shared.now();
@@ -600,15 +603,13 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
         child.as_handle().try_clone_to_owned().ok();
     let now = shared.now();
     shared.model().happened(Step::Started, now);
-    let during = warm
-        .then(|| {
-            let shared = Arc::clone(shared);
-            crate::warm::during::start(config, &game, move || {
-                let model = shared.model();
-                model.frames.rate().is_some() && !model.frames.on_time()
-            })
+    let during = during.and_then(|ready| {
+        let shared = Arc::clone(shared);
+        ready.start(move || {
+            let model = shared.model();
+            model.frames.rate().is_some() && !model.frames.on_time()
         })
-        .flatten();
+    });
     let (done, finished) = std::sync::mpsc::channel();
     {
         let shared = Arc::clone(shared);

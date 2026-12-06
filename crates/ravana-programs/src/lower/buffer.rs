@@ -560,7 +560,8 @@ impl<'a> Attempt<'a> {
     /// Lowers the buffer access `op`, whose memory fields are `memory`, as
     /// a load of `count` dwords from the rows of the constant buffer
     /// `source` names, at the byte the index in rows and offset `at` give,
-    /// each written under the guard.
+    /// each written under the guard; with constant rows each row the dwords
+    /// lie in is read once.
     ///
     /// # Errors
     ///
@@ -589,6 +590,13 @@ impl<'a> Attempt<'a> {
             return Err(name);
         };
         let guard = self.guard()?;
+        if self.switches.optimisation.constant_rows() {
+            let words = self.constant_dwords(resource.handle, byte, count);
+            for (word, register) in words.into_iter().zip(u16::from(register)..) {
+                self.write_vgpr(op, Register::vector(register), word, guard);
+            }
+            return Ok(());
+        }
         for (dword, register) in (0..u32::from(count)).zip(u16::from(register)..) {
             let skip = self.int(4 * dword);
             let at = self.binary(Binary::Add, byte, skip);

@@ -343,6 +343,7 @@ pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared>
         let bytes = to.saturating_sub(from);
         LEFT_ON_CARD.fetch_add(bytes, Ordering::Relaxed);
         LEFT_ON_CARD_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+        super::late::watch_left(from, to);
         return None;
     }
     let declared = copy

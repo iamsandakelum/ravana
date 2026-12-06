@@ -56,37 +56,84 @@ pub fn costs_on() -> bool {
     COSTS_ON.on()
 }
 
+/// A thread's laps of `N` parts not yet added to their totals, and the
+/// calls it holds them for.
+pub type HeldLaps<const N: usize> = Cell<([u64; N], u32)>;
+
 /// A call's parts timed as it runs, with `RAVANA_THIN_COSTS=1`: each lap
-/// counts the nanoseconds since the last, or the beginning, into the
-/// total of its part among `spent`; nothing timed without the switch.
+/// counts the nanoseconds since the last, or the beginning, as its part,
+/// and when the call is done they go to the thread's held laps, `held`,
+/// added to the totals `spent` every [`crate::output::tally::BATCH`]th
+/// call of the thread's, so the list threads timing at once do not meet
+/// on the totals' lines of memory at every lap; nothing timed without the
+/// switch.
 #[derive(Debug)]
 pub struct Laps<'a, const N: usize> {
     /// The totals, by part.
     spent: &'a [AtomicU64; N],
+    /// The thread's held laps for `spent`.
+    held: &'static std::thread::LocalKey<HeldLaps<N>>,
     /// When the part being timed began.
     at: Option<Instant>,
+    /// This call's time, by part.
+    timed: [u64; N],
 }
 
 impl<'a, const N: usize> Laps<'a, N> {
-    /// Begins timing into `spent` when the switch is on.
-    pub fn begin(spent: &'a [AtomicU64; N]) -> Self {
+    /// Begins timing into `spent`, through the thread's held laps `held`,
+    /// when the switch is on.
+    pub fn begin(
+        spent: &'a [AtomicU64; N],
+        held: &'static std::thread::LocalKey<HeldLaps<N>>,
+    ) -> Self {
         Self {
             spent,
+            held,
             at: costs_on().then(Instant::now),
+            timed: [0; N],
         }
     }
 
-    /// Counts the time since the last lap, or the beginning, as `part`.
+    /// Counts the time since the last lap, or the beginning, as `part`;
+    /// a `part` past the last lets that time go uncounted.
     pub fn lap(&mut self, part: usize) {
         let Some(at) = self.at.as_mut() else {
             return;
         };
         let now = Instant::now();
         let nanos = u64::try_from(now.duration_since(*at).as_nanos()).unwrap_or(u64::MAX);
-        if let Some(total) = self.spent.get(part) {
-            total.fetch_add(nanos, Ordering::Relaxed);
+        if let Some(lap) = self.timed.get_mut(part) {
+            *lap += nanos;
         }
         *at = now;
+    }
+}
+
+impl<const N: usize> Drop for Laps<'_, N> {
+    /// Hands the call's laps to the thread's held ones, adding those to
+    /// the totals at every [`crate::output::tally::BATCH`]th call.
+    fn drop(&mut self) {
+        if self.at.is_none() {
+            return;
+        }
+        let (spent, laps) = (self.spent, self.timed);
+        self.held.with(|cell| {
+            let (mut held, mut calls) = cell.get();
+            for (kept, lap) in held.iter_mut().zip(laps) {
+                *kept += lap;
+            }
+            calls += 1;
+            if calls >= crate::output::tally::BATCH {
+                for (total, kept) in spent.iter().zip(&mut held) {
+                    if *kept != 0 {
+                        total.fetch_add(*kept, Ordering::Relaxed);
+                        *kept = 0;
+                    }
+                }
+                calls = 0;
+            }
+            cell.set((held, calls));
+        });
     }
 }
 
@@ -711,6 +758,10 @@ fn speak(frames: u64, _long: bool) {
     if calls + dropped + binds == 0 {
         return;
     }
+    crate::output::overlay::lists_second(
+        per_frame(calls, frames),
+        per_frame(micros, frames) / 1000.0,
+    );
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
     tracing::info!(target: "host", applied = per(calls), applying_ms = millis(micros), chunks = per(chunks), emptied = per(emptied), dropped = per(dropped), bake_binds = per(binds), bake_waited_ms = millis(waited), bake_order = bake_order(), "the game's list calls applied on Ravana's threads, a frame (RAVANA_THIN)");

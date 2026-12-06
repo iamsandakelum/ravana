@@ -1,7 +1,7 @@
 use std::ptr::{null, null_mut};
 
 use ravana_graphics::rays::{Geometry as Held, Holds, Shape};
-use ravana_graphics::structures::{Inputs as Read, Refusal};
+use ravana_graphics::structures::{Inputs as Read, Instances, Refusal};
 
 use super::layout::{
     ARRAY, Batched, Build, Geometry, Inputs, Postbuild, Prebuild, TOP_LEVEL, TRIANGLES, Triangles,
@@ -348,7 +348,12 @@ fn jobs_refuse_boxes_and_read_instances() {
         layout: ARRAY,
         descriptions: address(instances.as_ptr()),
     };
-    assert_eq!(jobs::read(&top), Ok(Read::Top(instances.to_vec())));
+    let laid = Instances {
+        at: address(instances.as_ptr()),
+        count: 2,
+        read: Vec::new(),
+    };
+    assert_eq!(jobs::read(&top), Ok(Read::Top(laid)));
     let pointed = [
         address(&raw const instances[1]),
         address(&raw const instances[0]),
@@ -358,14 +363,16 @@ fn jobs_refuse_boxes_and_read_instances() {
         descriptions: address(pointed.as_ptr()),
         ..top
     };
-    assert_eq!(
-        jobs::read(&by_pointer),
-        Ok(Read::Top(vec![instances[1], instances[0]]))
-    );
+    let apart = Instances {
+        at: 0,
+        count: 2,
+        read: vec![instances[1], instances[0]],
+    };
+    assert_eq!(jobs::read(&by_pointer), Ok(Read::Top(apart)));
     let empty = Inputs {
         count: 0,
         descriptions: 0,
         ..top
     };
-    assert_eq!(jobs::read(&empty), Ok(Read::Top(Vec::new())));
+    assert_eq!(jobs::read(&empty), Ok(Read::Top(Instances::default())));
 }

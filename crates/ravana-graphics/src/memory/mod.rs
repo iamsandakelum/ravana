@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 pub mod address;
+pub mod allotted;
 pub mod arena;
 pub mod back;
 pub mod card;
@@ -21,6 +22,7 @@ pub mod feed;
 pub mod fetch;
 pub mod finals;
 pub mod heaps;
+pub mod late;
 pub mod mapped;
 pub mod meter;
 pub mod own;

@@ -303,6 +303,8 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
     let before = list.state_of(&writer).unwrap_or_else(|| writer.state());
     list.want(&writer, COPY_SOURCE);
     list.want(&placed, COPY_DEST);
+    list.use_laid(&writer, crate::list::barrier::laid::ACCESS_COPY_SOURCE);
+    list.use_laid(&placed, crate::list::barrier::laid::ACCESS_COPY_DEST);
     let pc = list.list().clone();
     let pair = (writer.texture(), &buffer.resource);
     move_buffer(&pc, &buffer.resource, 0, COPY_DEST);
@@ -315,6 +317,10 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
         copy_part(&pc, pair, index, *footprint, false);
     }
     move_buffer(&pc, &buffer.resource, COPY_SOURCE, 0);
+    list.hand_back();
+    if placed.by_title() && placed.laid().is_none() {
+        crate::list::barrier::laid::copies_seen(&pc);
+    }
     if before & (0x4 | 0x8) != 0 {
         list.want(&writer, before);
     }

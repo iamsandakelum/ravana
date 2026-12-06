@@ -1,7 +1,8 @@
 //! The scalar memory tests. On WARP and on the card, lowered tidied and
 //! untidied, every lane stores what scalar buffer loads of one to sixteen
 //! dwords read through a root constant buffer and through a root view read
-//! raw, at constant and computed bytes, one dword or four a call; and what
+//! raw, at constant and computed bytes, one dword or four a call, a row a
+//! dword or each row once, as the optimisation or each switch sets it; and what
 //! scalar loads read from the constant table the compiler puts after the
 //! code, at constant and computed bytes and past its end. Descriptors
 //! loaded from a table make a heap handle where a scalar buffer load uses
@@ -18,7 +19,7 @@ use super::card::{
 use super::options::{HostFacts, LowerSwitches};
 use super::tests::walked_on;
 use crate::emit::binding::{HostWord, UserWord, WordKind};
-use crate::emit::switches::Optimisation;
+use crate::emit::switches::{Optimisation, lower_switches};
 use crate::encode::{LITERAL, global, int, smem, smem_offset, sop1, sop2, vop1, vop2};
 use crate::native::{self, ResourceKind};
 
@@ -102,8 +103,10 @@ fn check(
 /// Scalar buffer loads read through a root view of `kind` at constant
 /// bytes: four dwords across a row's end, the last two dwords and the
 /// first; at bytes the scalar offset adds to: four dwords and one; and
-/// sixteen and eight dwords at once. Each is checked with one dword a
-/// call and with four.
+/// sixteen and eight dwords at once. Each is checked by default, with
+/// every bit of the optimisation, and with wide loads and with constant
+/// rows as their own switches set them: one dword a call and four, a row a
+/// dword and each row once a load.
 fn loads_through(kind: ResourceKind) {
     let dwords = contents();
     let extra = Extra {
@@ -140,13 +143,16 @@ fn loads_through(kind: ResourceKind) {
         moved(LOADS, 8),
     ]
     .concat();
-    let all = Optimisation::parse(Some("127"));
+    let all = Optimisation::parse(Some("255"));
+    let switched = |name: &str| lower_switches(|asked| (asked == name).then(|| String::from("1")));
     for switches in [
         LowerSwitches::default(),
         LowerSwitches {
             optimisation: all,
             ..LowerSwitches::default()
         },
+        switched("RAVANA_WIDE_LOADS"),
+        switched("RAVANA_CONSTANT_ROWS"),
     ] {
         check(
             &constant,

@@ -45,10 +45,14 @@ pub enum How {
         /// Whether a barrier was recorded for it.
         ordered: bool,
     },
+    /// Not clamped: run from the record as made under a barrier of the
+    /// title's own that orders the argument fetch, no barrier of Ravana's
+    /// recorded for it.
+    TitleOrdered,
 }
 
 /// The ways counted here.
-const WAYS: usize = 10;
+const WAYS: usize = 11;
 
 /// The executions clamped each way so far, in the order of [`How::index`].
 static COUNTS: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
@@ -72,6 +76,7 @@ impl How {
             Self::Alone => 7,
             Self::Made { ordered: false } => 8,
             Self::Made { ordered: true } => 9,
+            Self::TitleOrdered => 10,
         }
     }
 }
@@ -150,8 +155,9 @@ fn per_frame(totals: [u64; WAYS], last: &[AtomicU64; WAYS], frames: u64) -> [f64
 /// Says after the frame line, for a second of `frames` frames, how many
 /// executions a frame joined an open pass, the passes opened, what closed
 /// the pass before each, those opened as the open one could not take a
-/// record, those clamped alone, and those run as made with the barriers
-/// recorded for them; nothing for a second with none.
+/// record, those clamped alone, those run as made with the barriers
+/// recorded for them, and those run as made under the title's own barrier;
+/// nothing for a second with none.
 fn speak(frames: u64, _long: bool) {
     static LAST: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
     let rates = per_frame(totals(), &LAST, frames);
@@ -169,6 +175,7 @@ fn speak(frames: u64, _long: bool) {
         alone,
         made,
         ordered,
+        title_ordered,
     ] = rates;
     tracing::info!(
         target: "d3d12",
@@ -181,8 +188,9 @@ fn speak(frames: u64, _long: bool) {
         after_a_wait = format_args!("{wait:.1}"),
         record_not_taken = format_args!("{untaken:.1}"),
         alone = format_args!("{alone:.1}"),
-        as_made = format_args!("{:.1}", made + ordered),
+        as_made = format_args!("{:.1}", made + ordered + title_ordered),
         made_barriers = format_args!("{ordered:.1}"),
+        title_ordered = format_args!("{title_ordered:.1}"),
         "indirect executions' clamps, a frame"
     );
 }
@@ -207,6 +215,7 @@ mod tests {
             How::Alone,
             How::Made { ordered: false },
             How::Made { ordered: true },
+            How::TitleOrdered,
         ];
         let mut places: Vec<usize> = ways.iter().map(|how| how.index()).collect();
         places.sort_unstable();
@@ -220,12 +229,18 @@ mod tests {
     #[test]
     fn counts_come_a_frame_each() {
         let last: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
-        let first = per_frame([40, 4, 2, 0, 0, 2, 0, 6, 8, 2], &last, 2);
-        assert_eq!(first, [20.0, 2.0, 1.0, 0.0, 0.0, 1.0, 0.0, 3.0, 4.0, 1.0]);
-        let second = per_frame([100, 4, 2, 0, 0, 2, 0, 6, 8, 2], &last, 3);
-        assert_eq!(second, [20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let first = per_frame([40, 4, 2, 0, 0, 2, 0, 6, 8, 2, 4], &last, 2);
         assert_eq!(
-            per_frame([110, 4, 2, 0, 0, 2, 0, 6, 8, 2], &last, 0),
+            first,
+            [20.0, 2.0, 1.0, 0.0, 0.0, 1.0, 0.0, 3.0, 4.0, 1.0, 2.0]
+        );
+        let second = per_frame([100, 4, 2, 0, 0, 2, 0, 6, 8, 2, 4], &last, 3);
+        assert_eq!(
+            second,
+            [20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            per_frame([110, 4, 2, 0, 0, 2, 0, 6, 8, 2, 4], &last, 0),
             [0.0; WAYS]
         );
     }

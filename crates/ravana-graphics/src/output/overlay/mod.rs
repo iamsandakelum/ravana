@@ -6,13 +6,13 @@
 //! frame's time goes. All may show at once, the counter in the corner, the
 //! full panel under it and the extended figures beside the full panel, or
 //! under the counter without it. F4, or a pad's two sticks pressed
-//! together, opens the settings menu in the middle of the picture, over
-//! the panels; while it is open the game gets no input. Their letters are
-//! as large as text at the display's own scale, thirteen points at the
-//! medium size, a little smaller or larger as `[overlay] size` in the
-//! settings file or `RAVANA_OVERLAY_SIZE` says, and every line's letters
-//! are as large as a row's. `RAVANA_OVERLAY=0` turns the panels and the
-//! menu off.
+//! together, opens the settings menu at the top in the middle of the
+//! picture, over the panels, in their letters; while it is open the game
+//! gets no input. Their letters are as large as text at the display's own
+//! scale, thirteen points at the medium size, a little smaller or larger
+//! as `[overlay] size` in the settings file or `RAVANA_OVERLAY_SIZE` says,
+//! and every line's letters are as large as a row's. `RAVANA_OVERLAY=0`
+//! turns the panels and the menu off.
 //!
 //! The panels must never cost the game a frame. These rules keep it so,
 //! and every change here keeps to them:
@@ -41,11 +41,11 @@
 //!    one atomic step to claim a slot and one to fill it, each waking the
 //!    overlay's thread, which draws the menu again only when it changed;
 //!    closed, the menu makes no press and the thread does not look.
-//! 3. The presenter records one copy of each opaque panel into the back
-//!    buffer, and one draw of each covered one, the counter's pill and the
-//!    menu, laid over it by the card's blender, from the card's memory,
-//!    where a panel is uploaded once each time it changes; the program is
-//!    made on the overlay's thread.
+//! 3. The presenter records one copy of each opaque panel, the menu among
+//!    them, into the back buffer, and one draw of the covered one, the
+//!    counter's pill, laid over it by the card's blender, from the card's
+//!    memory, where a panel is uploaded once each time it changes; the
+//!    program is made on the overlay's thread.
 //!    It never waits for a drawing and keeps showing the last one while no
 //!    newer one is ready. With no panel showing, a present reads one atomic
 //!    flag and does nothing more.
@@ -64,13 +64,17 @@
 mod blend;
 mod extended;
 mod figures;
+mod fit;
 mod frames;
 mod handoff;
+mod limit;
 pub mod menu;
 mod paint;
 mod panel;
 mod pill;
 mod ring;
+#[cfg(test)]
+mod scenes;
 mod sheets;
 mod shown;
 mod status;
@@ -88,7 +92,7 @@ use std::time::{Duration, Instant};
 use ravana_core::overlay::PanelSize;
 use ravana_core::switches::{Flag, Rule, Text};
 
-pub use figures::{line_second, second};
+pub use figures::{line_second, lists_second, memory_told, second};
 pub(crate) use sheets::Output;
 pub(crate) use shown::{Recorded, Shown};
 
@@ -266,6 +270,12 @@ pub fn presented(now: Instant) {
 /// Whether the extended figures show.
 fn extended() -> bool {
     SHOWING.load(Ordering::Relaxed) & EXTENDED != 0
+}
+
+/// Whether the full panel or the extended figures show, either of which
+/// reads the figures published while one does.
+fn figures_shown() -> bool {
+    SHOWING.load(Ordering::Relaxed) & (STATUS | EXTENDED) != 0
 }
 
 /// Whether any panel shows.

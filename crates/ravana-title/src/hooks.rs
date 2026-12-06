@@ -5,8 +5,11 @@
 
 use crate::identity;
 
+mod allotments;
+mod camera;
 mod combined;
 mod constants;
+mod copy_back;
 mod game_settings;
 mod heap;
 mod levels;
@@ -24,8 +27,16 @@ mod unbuilt;
 mod video;
 mod waits;
 
+pub use allotments::{AllotmentSites, Rewrite};
+pub use camera::{
+    HELD_AT as CAMERA_HELD_AT, LOOKING as CAMERA_LOOKING, LookInput, STRENGTH as CAMERA_STRENGTH,
+    SWING_ANGLES as CAMERA_SWING_ANGLES, SWING_COPY as CAMERA_SWING_COPY,
+    SWING_OUTPUT as CAMERA_SWING_OUTPUT, SWING_SHARE as CAMERA_SWING_SHARE,
+    SWING_SPRINGS as CAMERA_SWING_SPRINGS, TURN as CAMERA_TURN, ZOOM as CAMERA_ZOOM,
+};
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
+pub use copy_back::{CallSite, CopyBack, CopyBackCalls, CopyBackGlobals};
 pub use game_settings::{
     Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
 };
@@ -212,6 +223,13 @@ pub struct Hooks {
     pub passes: Passes,
     /// The movie slots' update and the timelines' clock.
     pub movie_cards: MovieCards,
+    /// The processor's views of textures the card writes.
+    pub copy_back: CopyBack,
+    /// The look input both player cameras fill their turn from, and the
+    /// vehicles' cameras' swing back.
+    pub look_input: LookInput,
+    /// The game's code a streamed buffer's allotment needs changed.
+    pub allotment_sites: AllotmentSites,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -320,6 +338,9 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     video_planes: video::VIDEO_PLANES_1_0_2_1,
     passes: passes::PASSES_1_0_2_1,
     movie_cards: movies::MOVIE_CARDS_1_0_2_1,
+    copy_back: copy_back::COPY_BACK_1_0_2_1,
+    look_input: camera::LOOK_INPUT_1_0_2_1,
+    allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -610,6 +631,74 @@ mod tests {
         assert_eq!(
             fills.verify(base, |address, _| address != compute),
             Some(fills.compute.offset)
+        );
+    }
+
+    /// The copies back's functions lie in the code with starts a jump fits
+    /// in, their moved displacements inside them, nothing moved in the
+    /// read-back item's two, which run on to the game's own; the call site
+    /// and the functions they call in the code, their globals in the data,
+    /// and the context's list past what its beginning takes; the check
+    /// names the first function that differs, an item function when only
+    /// it does, and the call site when only it does.
+    #[test]
+    fn the_copies_back_lie_where_they_belong() {
+        let back = HOOKS_1_0_2_1.copy_back;
+        for (_, function) in back.functions().into_iter().chain(back.items()) {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert!(
+                function
+                    .moved
+                    .iter()
+                    .all(|&at| at + 4 <= function.start.len())
+            );
+        }
+        for (_, function) in back.items() {
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let calls = back.calls;
+        assert!(
+            [
+                calls.bits,
+                calls.thread_id,
+                calls.target_create,
+                calls.square_target_create,
+                calls.item_buffer,
+                calls.list_begin,
+                back.query_read.offset,
+            ]
+            .into_iter()
+            .chain(calls.view_fills)
+            .all(|offset| offset < CODE_END)
+        );
+        assert_eq!(back.query_read.bytes[0], 0xE8);
+        let globals = back.globals;
+        assert!(
+            [
+                globals.region_layout,
+                globals.query_sampler,
+                globals.query_scale,
+                globals.thread_index,
+            ]
+            .into_iter()
+            .chain(globals.views)
+            .all(|offset| offset >= DATA_START)
+        );
+        assert!(globals.list_begin_at < globals.list_at);
+        let base = 0x1_4000_0000;
+        assert_eq!(back.verify(base, |_, _| true), None);
+        let first = back.functions()[0].1.offset;
+        assert_eq!(back.verify(base, |_, _| false), Some(first));
+        let freeing = base + back.item_free.offset;
+        assert_eq!(
+            back.verify(base, |address, _| address != freeing),
+            Some(back.item_free.offset)
+        );
+        let site = base + back.query_read.offset;
+        assert_eq!(
+            back.verify(base, |address, _| address != site),
+            Some(back.query_read.offset)
         );
     }
 

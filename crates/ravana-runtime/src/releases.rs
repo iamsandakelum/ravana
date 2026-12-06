@@ -118,14 +118,17 @@ fn hooks_of(
     ]
 }
 
-/// Tells the registry, when it takes events, and the streamed chunks'
-/// finals (`crate::streamed`) the range of `size` bytes at `start` given
-/// back.
+/// Tells the registry, when it takes events, the streamed chunks' finals
+/// (`crate::streamed`) and the streamed buffers' allotments the range of
+/// `size` bytes at `start` given back.
 fn release(start: u64, size: u64) {
     if placing::on() {
         placing::released(start, size.max(1));
     }
     crate::streamed::released(start, size);
+    if let (Ok(start), Ok(size)) = (usize::try_from(start), usize::try_from(size)) {
+        ravana_graphics::memory::allotted::released(start, size);
+    }
 }
 
 /// Whether the pager's releases are heard: their code in place, or the

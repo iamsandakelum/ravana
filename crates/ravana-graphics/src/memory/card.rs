@@ -330,11 +330,9 @@ pub const fn kept_for(most: u64, live: u64, refused: u64) -> u64 {
 
 /// The room the copies of the title's textures keep on a card of `budget`
 /// bytes for buffer copies not made yet, spec 07 3.13: with card copies
-/// on and room kept for them, [`kept_for`] the copies' maximum; else none,
-/// and none while textures the title shows are never held back, as buffer
-/// copies give the card up before them.
+/// on and room kept for them, [`kept_for`] the copies' maximum; else none.
 pub fn room_kept(budget: Option<u64>) -> u64 {
-    if !CARD_BUFFERS.on() || !ROOM_FOR_BUFFERS.on() || crate::resource::room::shown_always() {
+    if !CARD_BUFFERS.on() || !ROOM_FOR_BUFFERS.on() {
         return 0;
     }
     kept_for(
@@ -348,10 +346,7 @@ pub fn room_kept(budget: Option<u64>) -> u64 {
 /// the card has room for it, spec 01 3.16: card copies on, the size at
 /// least the least and below 1 GiB, a maximum above none, the card under
 /// its fill line with it (97 hundredths for buffer copies with room kept
-/// for them, else 80; 80 for windows, and for every copy while textures
-/// the title shows are never held back, as the reference keeps buffer
-/// copies on the card only under four fifths of its budget, the rest
-/// being the textures'), and the copies' total within the
+/// for them, else 80; 80 for windows), and the copies' total within the
 /// maximum; its bytes are then counted in the card's account. A buffer
 /// copy refused for want of room is counted and told, the first 64 and
 /// then every 32nd.
@@ -373,7 +368,7 @@ pub fn grant(host: &Host, size: u64, window: bool) -> Option<CardSide> {
         return None;
     }
     if let (Some(memory), Some(budget)) = (memory, budget) {
-        let line = if !window && ROOM_FOR_BUFFERS.on() && !crate::resource::room::shown_always() {
+        let line = if !window && ROOM_FOR_BUFFERS.on() {
             97
         } else {
             80

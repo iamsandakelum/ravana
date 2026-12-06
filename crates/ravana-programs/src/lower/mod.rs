@@ -10,6 +10,7 @@
 //! turns out to be missing and the join is read, the program is lowered
 //! again with that join missing from the start.
 
+mod alike;
 mod atomic;
 #[cfg(test)]
 mod atomic_tests;
@@ -58,6 +59,7 @@ mod format_tests;
 mod global;
 #[cfg(test)]
 mod global_tests;
+mod gone;
 mod group;
 mod group_setup;
 #[cfg(test)]
@@ -117,7 +119,7 @@ mod sample;
 #[cfg(test)]
 mod sample_tests;
 mod scalar;
-mod section;
+pub(crate) mod section;
 #[cfg(test)]
 mod section_tests;
 #[cfg(test)]
@@ -148,6 +150,7 @@ mod widen_tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use attempt::{Attempt, Failure};
+use gone::Marked;
 use options::{HostFacts, LowerModes, LowerSwitches};
 
 use crate::emit::binding::{StructureView, UserWord};
@@ -287,9 +290,13 @@ pub fn lower(input: &LowerInput<'_>) -> Lowered {
     let mut missing = BTreeMap::new();
     let mut held = false;
     let mut needs = BTreeSet::new();
+    let mut marked = Marked::default();
     loop {
         let (outcome, needed) = match Attempt::new(input, &missing, held) {
-            Ok(attempt) => attempt.run(),
+            Ok(mut attempt) => {
+                attempt.marks.marked = marked.clone();
+                attempt.run()
+            }
             Err((refusal, needed)) => (Err(Failure::Refused(refusal)), needed),
         };
         needs.extend(needed);
@@ -299,6 +306,15 @@ pub fn lower(input: &LowerInput<'_>) -> Lowered {
             Err(Failure::ConsoleLanes) => {
                 held = true;
                 continue;
+            }
+            Err(Failure::Marks(more)) => {
+                if marked.learn(more) {
+                    continue;
+                }
+                Err(Refusal {
+                    offset: 0,
+                    reason: UNSETTLED,
+                })
             }
             Err(Failure::Retry { join, reason }) => {
                 if missing.insert(join, reason).is_none() {

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    Tally, batch, begin_submission, end_standing, hold, merged, more, query, rest_of_submission,
-    submission, take_tally,
+    Tally, batch, begin_submission, end_standing, hold, merged, more, query, query_now,
+    rest_of_submission, submission, take_tally,
 };
 use crate::log::LOG;
 use crate::quiet::block_of;
@@ -104,6 +104,28 @@ fn the_rest_has_a_stamp_of_its_own() {
     end_standing();
 }
 
+/// A query asked now sees a write made inside a range a standing
+/// submission query covers, which a plain query answers from the coverage
+/// without, and moves the coverage up to its stamp, so the plain query's
+/// answer stays at least every stamp it lists.
+#[test]
+fn queries_asked_now_see_writes_under_a_standing_query() {
+    let _serial = serial();
+    let memory = Watched::new(4);
+    let range = (memory.at(0, 0), memory.at(2, 0));
+    submission(&[range]);
+    let mut found = Vec::new();
+    let covered = query(range.0, range.1, false, &mut found).unwrap();
+    poke(memory.at(1, 40), 1);
+    assert_eq!(query(range.0, range.1, false, &mut found), Some(covered));
+    assert!(found.iter().all(|&(_, stamp)| stamp <= covered));
+    let now = query_now(range.0, range.1, &mut found).unwrap();
+    assert!(now > covered);
+    assert!(found.contains(&(block_of(memory.at(1, 0)), now)));
+    assert!(query(range.0, range.1, false, &mut found).unwrap() >= now);
+    end_standing();
+}
+
 /// Case 8.8.47: an early query is made and more is asked: what was written
 /// before the early start is in the log once it is waited for; a range the
 /// early query did not hold is queried by "more"; an early start with
@@ -191,4 +213,21 @@ fn holds() {
         .unwrap();
     waiter.join().unwrap();
     drop(touching);
+}
+
+/// The slowest calls kept are the three slowest seen, slowest first; one
+/// no slower than the third of three is left out.
+#[test]
+fn the_slowest_calls_are_kept_slowest_first() {
+    let mut kept = Vec::new();
+    for (nanos, start) in [(5, 0x10), (9, 0x20), (1, 0x30), (7, 0x40), (5, 0x50)] {
+        super::ranked(&mut kept, (nanos, start, 0x1000));
+    }
+    assert_eq!(
+        kept,
+        [(9, 0x20, 0x1000), (7, 0x40, 0x1000), (5, 0x10, 0x1000)]
+    );
+    super::ranked(&mut kept, (5, 0x60, 0x1000));
+    assert_eq!(kept[2], (5, 0x10, 0x1000));
+    assert_eq!(super::group_gap(), super::GROUP_GAP);
 }

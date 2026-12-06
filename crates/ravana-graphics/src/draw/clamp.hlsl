@@ -11,7 +11,9 @@
 // dispatch past WIDEST along X is folded into rows of equal length, as
 // many as hold it at 65,535 a row, each Y's rows one after another, and
 // every record is written as 16 bytes: the groups asked along X, 0 for one
-// not folded, then the groups the card runs. WIDEST comes as a define.
+// not folded, then the groups the card runs. WIDEST comes as a define. A
+// console mesh dispatch is one-dimensional: its record's Y and Z are not
+// read, and the card runs its X groups by one by one.
 
 #ifndef WIDEST
 #define WIDEST 65535
@@ -146,22 +148,18 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
         else
         {
             uint x = source.Load(at);
-            uint y = source.Load(at + 4);
-            uint z = source.Load(at + 8);
             if (x > MOST_SIDE)
             {
                 x = 0;
-                y = 0;
-                z = 0;
             }
             else
             {
                 asked = x;
             }
             first = x;
-            second = min(y, 1u);
-            third = min(z, 1u);
-            cost = first * second * third * 128;
+            second = 1u;
+            third = 1u;
+            cost = first * 128;
         }
     }
     costs[lane] = cost;

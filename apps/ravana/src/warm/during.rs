@@ -90,62 +90,95 @@ impl During {
     }
 }
 
-/// Starts the warm while `game` plays, as `config` and the switches say,
-/// pausing while `behind` says the game's frames fall behind; none when
-/// the switches leave it off.
-pub(crate) fn start(
-    config: &Config,
-    game: &Prepared,
-    behind: impl Fn() -> bool + Send + Sync + 'static,
-) -> Option<During> {
+/// A warm ready to go on while the game plays: what it knows of the
+/// game, the card and the translator, learnt before the game starts so that
+/// nothing makes a device of its own while the game plays.
+#[derive(Debug)]
+pub(crate) struct Ready {
+    /// Ravana's configuration.
+    config: Config,
+    /// The game.
+    game: Prepared,
+    /// The card the pipelines are built on.
+    card: Card,
+    /// The translator's fingerprint for the card.
+    translator: String,
+}
+
+impl Ready {
+    /// Starts the warm while the game plays, pausing while `behind` says
+    /// the game's frames fall behind.
+    pub(crate) fn start(self, behind: impl Fn() -> bool + Send + Sync + 'static) -> Option<During> {
+        let quiet = Quiet {
+            stop: Arc::new(AtomicBool::new(false)),
+            behind: Arc::new(behind),
+        };
+        let share = quiet.clone();
+        let thread = std::thread::Builder::new()
+            .name(String::from("ravana warm during play"))
+            .spawn(move || {
+                let _ = during(&self, &share);
+            })
+            .ok()?;
+        Some(During {
+            quiet,
+            thread: Some(thread),
+        })
+    }
+}
+
+/// Readies the warm to go on while `game` plays, as `config` and the
+/// switches say, before the game starts; none when the switches leave it
+/// off or the warm before play left nothing of the books the game's files
+/// give.
+pub(crate) fn prepare(config: &Config, game: &Prepared) -> Option<Ready> {
     if !shipped::wanted() || !DURING_PLAY.on() {
         return None;
     }
-    let quiet = Quiet {
-        stop: Arc::new(AtomicBool::new(false)),
-        behind: Arc::new(behind),
+    let card = Card::preferred();
+    let translator = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
+    let folder = config.cache_dir().join(BOOK_FOLDER);
+    let archive = game.game_dir.join(ARCHIVE);
+    let options = Options {
+        mode: Mode::During,
+        ..Options::default()
     };
-    let (config, game, share) = (config.clone(), game.clone(), quiet.clone());
-    let thread = std::thread::Builder::new()
-        .name(String::from("ravana warm during play"))
-        .spawn(move || {
-            let _ = during(&config, &game, &share);
-        })
-        .ok()?;
-    Some(During {
-        quiet,
-        thread: Some(thread),
+    let left = plans(&folder, (game, &archive), (&translator, &card), options)
+        .iter()
+        .any(|plan| plan.current && !pending_of(plan, None).is_empty());
+    left.then(|| Ready {
+        config: config.clone(),
+        game: game.clone(),
+        card,
+        translator,
     })
 }
 
 /// Builds what the warm before play left of the books the game's files
-/// give for `game`, as `quiet` lets it.
+/// give for the game `ready` knows, as `quiet` lets it.
 ///
 /// # Errors
 ///
 /// Returns an error when a mark cannot be written or the image cannot
 /// build pipelines.
-fn during(config: &Config, game: &Prepared, quiet: &Quiet) -> Result<()> {
+fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
+    let (config, game, card, translator) =
+        (&ready.config, &ready.game, &ready.card, &ready.translator);
     let archive = game.game_dir.join(ARCHIVE);
-    let card = Card::preferred();
     let folder = config.cache_dir().join(BOOK_FOLDER);
-    let translator = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
     let options = Options {
         mode: Mode::During,
         ..Options::default()
     };
-    let shipped = plans(&folder, (game, &archive), (&translator, &card), options);
-    let left = shipped
-        .iter()
-        .any(|plan| plan.current && !pending_of(plan, None).is_empty());
-    if !left || quiet.stopped() {
+    let shipped = plans(&folder, (game, &archive), (translator, card), options);
+    if quiet.stopped() {
         return Ok(());
     }
     let fingerprint = fingerprint(
         game,
-        &translator,
+        translator,
         &book_source(&folder, SAMPLER_ORDER.on()),
-        &card,
+        card,
     );
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, false);
     let specs: Vec<Spec> = shipped.iter().map(|plan| plan.source.stage).collect();

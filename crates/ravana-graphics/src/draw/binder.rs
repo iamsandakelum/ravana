@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::buffers::{self, Copies};
-use super::plan::{DESCRIPTOR_DWORDS, SlotPlan, TablePlan};
+use super::plan::{DESCRIPTOR_DWORDS, SlotPlan};
 use super::tables::Inline;
 use super::words::{self, Bound, BoundHeap, HostWords};
 use crate::list::state::{DrawState, Root};
@@ -91,7 +91,9 @@ enum Part {
     Memory = 4,
     /// The user words worked out and set.
     Words = 5,
-    /// The root views bound, Ravana's own among them.
+    /// The root views bound, Ravana's own among them, but for the strides
+    /// table's bind, whose buffer pass the passes line tells, which no part
+    /// counts.
     Views = 6,
     /// The host top levels ray queries trace bound.
     Structures = 7,
@@ -114,6 +116,12 @@ pub const PART_NAMES: [&str; PARTS] = [
 
 /// Since the parts line: the nanoseconds of each part of the binder.
 static SPENT: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+
+thread_local! {
+    /// This thread's laps of the binder's parts not yet in [`SPENT`].
+    static HELD: crate::list::thin::HeldLaps<PARTS> =
+        const { std::cell::Cell::new(([0; PARTS], 0)) };
+}
 
 /// The nanoseconds each part of the binder took since the last ask, by
 /// [`PART_NAMES`], each counted from zero again.
@@ -151,8 +159,8 @@ pub enum Bind {
 
 /// What a bind records on the PC list.
 pub trait Recorder {
-    /// Sets the PC descriptor heaps.
-    fn heaps(&mut self, heaps: &[ID3D12DescriptorHeap]);
+    /// Sets the PC descriptor heaps, views then samplers.
+    fn heaps(&mut self, heaps: [&ID3D12DescriptorHeap; 2]);
     /// Sets the root signature of compute when `compute`, else graphics.
     fn root_signature(&mut self, compute: bool, root: &ID3D12RootSignature);
     /// Sets the pipeline state.
@@ -239,8 +247,9 @@ impl Fresh<'_> {
 pub trait Heaps: Copies {
     /// The PC heaps to set for the title heaps `title` bound, view heap
     /// first: each title heap's PC side, or a stand-in where the title
-    /// bound none of its kind; none when they cannot be had.
-    fn pc_heaps(&mut self, title: [usize; 2]) -> Vec<ID3D12DescriptorHeap>;
+    /// bound none of its kind, borrowed, as the list keeps them while it
+    /// may run; none when they cannot be had.
+    fn pc_heaps(&mut self, title: [usize; 2]) -> Option<[&'static ID3D12DescriptorHeap; 2]>;
     /// The title heap `title` as user data count in it.
     fn bound(&self, title: usize) -> Option<BoundHeap>;
     /// A table of one raw view of the PC copy holding title `address`,
@@ -716,15 +725,14 @@ pub fn bind(
     recorder: &mut dyn Recorder,
 ) -> bool {
     let (heaps, host) = sources;
-    let mut laps = Laps::begin(&SPENT);
-    let pc = heaps.pc_heaps(inputs.title_heaps);
-    if pc.len() < 2 {
+    let mut laps = Laps::begin(&SPENT, &HELD);
+    let Some(pc) = heaps.pc_heaps(inputs.title_heaps) else {
         if !NO_HEAPS_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", "a call that cannot have both descriptor heaps set before its root signature is dropped");
         }
         return false;
-    }
-    recorder.heaps(&pc);
+    };
+    recorder.heaps(pc);
     recorder.root_signature(inputs.compute, &pipeline.root);
     recorder.pipeline(&pipeline.pipeline);
     let views = unsafe { pc[0].GetGPUDescriptorHandleForHeapStart() }.ptr;
@@ -758,8 +766,9 @@ fn ordered_tables(stages: &[StageBinding], views: u64) -> Vec<Bind> {
 /// Makes the tables of `stage` for a draw from `inputs`, the bound heaps
 /// being `bound`, spec 06 3.6.2: those made afresh, as (root slot, byte
 /// offset of the first slot), the rest readied, each part timed on
-/// `laps`; none when a table made afresh finds no free scratch slots, said
-/// once, dropping the call.
+/// `laps`, each table first told to the mesh records' notes; none when a
+/// table made afresh finds no free scratch slots, said once, dropping the
+/// call.
 fn tables(
     stage: &StageBinding,
     inputs: &Inputs<'_>,
@@ -767,10 +776,7 @@ fn tables(
     laps: &mut Laps<'_, PARTS>,
 ) -> Option<Inline<(u32, u32), 16>> {
     let stores = stage.translation.stores.any;
-    let plan = TablePlan::of(
-        &stage.translation.resources,
-        &stage.translation.program.views,
-    );
+    let plan = &stage.plan;
     let mirrored = heaps.mirrored();
     laps.lap(Part::Plan as usize);
     let mut fresh = Inline::default();
@@ -778,6 +784,7 @@ fn tables(
         let Root::Table(handle) = root(inputs.roots, u32::from(slot.slot)) else {
             continue;
         };
+        super::mesh_records::tabled(&stage.shader.short, *handle, slot);
         match table_of(slot, *handle, inputs.roots, bound[0], mirrored) {
             Table::Mirrored => {
                 for entry in &slot.entries {
@@ -822,7 +829,7 @@ pub fn bind_stage(
     recorder: &mut dyn Recorder,
 ) -> bool {
     let (heaps, host) = sources;
-    let mut laps = Laps::begin(&SPENT);
+    let mut laps = Laps::begin(&SPENT, &HELD);
     let Some(fresh) = tables(stage, inputs, (bound, &mut *heaps), &mut laps) else {
         return false;
     };
@@ -872,12 +879,20 @@ pub fn bind_stage(
         .chain(stage.roots.uavs.iter().map(|view| (view, ViewKind::Uav)));
     for (view, kind) in views {
         let set = if OWN_SLOTS.contains(&view.slot) && kind != ViewKind::Cbv {
-            bind_own(
+            let sweeps = view.slot == STRIDES_SLOT;
+            if sweeps {
+                laps.lap(Part::Views as usize);
+            }
+            let set = bind_own(
                 view,
                 kind,
                 (memory, inputs.compute),
                 (&mut *heaps, &mut *recorder),
-            )
+            );
+            if sweeps {
+                laps.lap(PARTS);
+            }
+            set
         } else {
             let stores = stage.translation.stores.any;
             bind_view(view, kind, (inputs, stores), (&mut *heaps, &mut *recorder))

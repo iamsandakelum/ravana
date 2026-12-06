@@ -99,6 +99,8 @@ pub(super) struct Halves {
     pub(super) every: Option<Vec<bool>>,
     /// The shared dword the host waves claim console thread numbers from.
     pub(super) counter: u32,
+    /// The threads of its group.
+    pub(super) group: u32,
     /// Whether the halves meet before LDS accesses: the group shares LDS
     /// and has more than 32 threads.
     pub(super) split: bool,
@@ -276,6 +278,7 @@ pub(super) fn decide(
         lone_first_lanes: weighed.first_lanes && !weighed.crosses,
         every,
         counter,
+        group: weighed.group,
         split,
         plan,
         numbers: None,
@@ -287,7 +290,7 @@ pub(super) fn decide(
 /// # Errors
 ///
 /// Refuses dwords past what the host gives a group.
-fn reserve(out: &mut Builder, dwords: u32) -> Result<u32, &'static str> {
+pub(super) fn reserve(out: &mut Builder, dwords: u32) -> Result<u32, &'static str> {
     let first = out.reserve_shared(dwords).ok_or(PAST_SHARED)?;
     if out.shared_dwords() > SHARED_DWORDS {
         return Err(PAST_SHARED);
@@ -302,9 +305,14 @@ impl Attempt<'_> {
     /// own the counter of the console wave its flat id names, the last
     /// past them; the group meets, each host wave's lane 0 adds 32 to the
     /// counter and the others 0, and the host wave's first lane's old value
-    /// is its base. Its console thread is the base plus its host lane; its
-    /// console wave and lane are that number over and modulo 64, its half
-    /// bit 5 of it. None where the program does not run in halves.
+    /// is its base. In a group of more than 32 threads that are not a whole
+    /// number of 32, one host wave holds fewer than 32 lanes: only a host
+    /// wave whose lanes all run claims, and the partial one takes the last
+    /// numbers, from the group's threads rounded down to 32, so no console
+    /// thread is left out for a claim it could not fill. Its console thread
+    /// is the base plus its host lane; its console wave and lane are that
+    /// number over and modulo 64, its half bit 5 of it. None where the
+    /// program does not run in halves.
     pub(super) fn numbers(&mut self) -> Option<Numbers> {
         let halves = self.halves.as_ref()?;
         if let Some(numbers) = halves.numbers {
@@ -312,6 +320,7 @@ impl Attempt<'_> {
         }
         let counter = halves.counter;
         let pairs = halves.pairs;
+        let group = halves.group;
         let entry = self.out.entry;
         let shared = self.out.shared();
         let zero = self.out.module.i32(0);
@@ -331,10 +340,23 @@ impl Attempt<'_> {
         self.barrier_in(entry, self.meeting_mode());
         let lane = self.wave_value_in(entry, Operation::WaveGetLaneIndex, &[]);
         let first = self.out.module.compare(entry, Predicate::Eq, lane, zero);
+        let partial = group > HALF && !group.is_multiple_of(HALF);
+        let whole = partial.then(|| self.whole_host_wave(entry));
+        let claims = match whole {
+            Some(whole) => self.out.module.binary(entry, Binary::And, first, whole),
+            None => first,
+        };
         let step = self.out.module.i32(HALF);
-        let added = self.out.module.select(entry, first, step, zero);
+        let added = self.out.module.select(entry, claims, step, zero);
         let old = self.out.module.atomic(entry, Atomic::Add, pointer, added);
-        let base = self.wave_value_in(entry, Operation::WaveReadLaneFirst, &[old]);
+        let claimed = self.wave_value_in(entry, Operation::WaveReadLaneFirst, &[old]);
+        let base = match whole {
+            Some(whole) => {
+                let last = self.out.module.i32(group & !(HALF - 1));
+                self.out.module.select(entry, whole, claimed, last)
+            }
+            None => claimed,
+        };
         let thread = self.out.module.binary(entry, Binary::Add, base, lane);
         let lanes = self.out.module.i32(WIDE - 1);
         let console_lane = self.out.module.binary(entry, Binary::And, thread, lanes);
@@ -493,8 +515,10 @@ impl Attempt<'_> {
         })
     }
 
-    /// A barrier of the mode bits `mode` in `block`.
+    /// A barrier of the mode bits `mode` in `block`, a meeting of the
+    /// region it stands in.
     pub(super) fn barrier_in(&mut self, block: Block, mode: u32) {
+        self.met(block);
         let int = self.out.types.int;
         let void = self.out.types.void;
         let function = self
@@ -521,6 +545,25 @@ impl Attempt<'_> {
         self.out
             .module
             .call_operation(block, function, operation, arguments)
+    }
+
+    /// Whether all 32 lanes of the host wave run, in `block`: its ballot of
+    /// every running lane holds each of them.
+    fn whole_host_wave(&mut self, block: Block) -> dxil::Value {
+        let types = self.out.types;
+        let four = self.out.module.four_type();
+        let function =
+            self.out
+                .module
+                .operation(Operation::WaveActiveBallot, types.void, four, &[types.bit]);
+        let every = self.out.module.bool(true);
+        let ballot =
+            self.out
+                .module
+                .call_operation(block, function, Operation::WaveActiveBallot, &[every]);
+        let running = self.out.module.extract(block, ballot, 0);
+        let all = self.out.module.i32(u32::MAX);
+        self.out.module.compare(block, Predicate::Eq, running, all)
     }
 
     /// The values the lower and the upper half give for `mine`, a dword the
@@ -736,7 +779,10 @@ impl Attempt<'_> {
 
     /// The value `value` holds in the host wave's first lane under
     /// `guard`, or in its first lane where the guard holds in none, and
-    /// whether it holds in some lane, in the current block.
+    /// whether it holds in some lane, in the current block. Where the guard
+    /// holds in none the read at a lane is not taken, so it reads the
+    /// lane's own; in lane pairs lane 0, which every thread holds, so that
+    /// the read is one value for the whole console wave.
     pub(super) fn first_under(
         &mut self,
         value: dxil::Value,
@@ -757,7 +803,11 @@ impl Attempt<'_> {
         let past = self.int(HALF);
         let highest = self.binary(Binary::Add, highest, past);
         let lowest = self.select(in_low, lowest, highest);
-        let own = self.lane_index();
+        let own = if self.modes.lane_pairs {
+            self.int(0)
+        } else {
+            self.lane_index()
+        };
         let lane = self.select(any, lowest, own);
         let read = self.read_at(value, lane);
         (self.select(any, read, first), any)
@@ -819,7 +869,7 @@ impl Attempt<'_> {
 
     /// The wave operation `operation` of the bit `bit`, a bit, in the
     /// current block.
-    fn wave_bit(&mut self, operation: Operation, bit: dxil::Value) -> dxil::Value {
+    pub(super) fn wave_bit(&mut self, operation: Operation, bit: dxil::Value) -> dxil::Value {
         let types = self.out.types;
         let function = self
             .out

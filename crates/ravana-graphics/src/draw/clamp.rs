@@ -27,18 +27,28 @@
 //! cannot take the next record, as the spec's pass does. The state the
 //! title sets leaves the pass open. Each reads its record in the pass's
 //! places, which go back to common at the list's close as the scratch
-//! does. Unless `RAVANA_CLAMP_MADE=0` such executions run from the record
-//! where it lies instead, unclamped, where the host takes enhanced
-//! barriers, and with `dispatches` only the dispatches among them: one
-//! barrier orders them after what may have written their records until
-//! what closes a pass comes. How each execution was clamped
-//! is counted for a line a second, `draw::clamped`.
+//! does. Every pass moves those places from argument reads to unordered
+//! access and back, which holds it behind every execution of the passes
+//! before, and waits for every unordered access first; with
+//! `RAVANA_CLAMP_QUIET=1`, where the host takes enhanced barriers, a pass
+//! writes places of its own instead, which no execution before it read,
+//! left in the common state, waits for what may have written records only
+//! when a dispatch or a storing draw came since the list last waited for
+//! every unordered access, as the title's waits and its barriers on
+//! buffers make it, and is followed by one enhanced barrier from compute's
+//! writes to the argument fetches. Unless `RAVANA_CLAMP_MADE=0` such
+//! executions but mesh dispatches run from the record where it lies
+//! instead, unclamped, where the host takes enhanced barriers, and with
+//! `dispatches` only the dispatches among them: one barrier orders them
+//! after what may have written their records until what closes a pass
+//! comes. How each execution was clamped is counted for a line a second,
+//! `draw::clamped`.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -68,8 +78,11 @@ static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
 
 /// Which executions of one record with no count run from the record as
 /// made, unclamped, where the host takes enhanced barriers:
-/// `RAVANA_CLAMP_MADE`, every kind unless set, `dispatches` for dispatches
-/// alone, none with `0` or any other text.
+/// `RAVANA_CLAMP_MADE`, every kind but mesh dispatches unless set or with
+/// `1`, `dispatches` for dispatches alone, none with `0` or any other
+/// text. A console mesh record names only its X, its Y and Z often 0,
+/// which the card would run as no groups, so mesh dispatches are always
+/// clamped, the clamp writing them as X by one by one.
 static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
 
 /// Whether an execution of one record of `kind` with no count runs from
@@ -78,16 +91,98 @@ pub fn made_for(kind: u32) -> bool {
     made_by(MADE.get(), kind)
 }
 
+/// The count of `pc` that tells whether what may write records came since
+/// records executed as made were last ordered: the title's calls with
+/// `RAVANA_CLAMP_PASS_CALLS=1`, else its copies and clears.
+pub fn epoch(pc: &crate::list::host::HostList) -> u64 {
+    if batch::ON_CALLS.on() {
+        pc.title_calls()
+    } else {
+        pc.title_writes()
+    }
+}
+
+/// Whether an indirect dispatch whose program takes the folded dispatch's
+/// word runs by the dispatch's own signature on a card that runs wide
+/// dispatches, its word 0 as the bind leaves it: one of one record with no
+/// count then runs from the record as made, as other dispatches do, and
+/// others are clamped unfolded. Such a card folds nothing it runs, so the
+/// clamps' pass took every such dispatch for nothing, some 260 a frame and
+/// 3.3 ms of the card's in the prison: `RAVANA_UNFOLDED_INDIRECT`, on
+/// unless 0. D3D12 documents 65,535 groups along an axis and nothing
+/// checks an indirect record against it, so this stands only on a card
+/// [`widest`] finds running wider; any other keeps the fold.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests run indirect dispatches unfolded only where a test has it"
+    )
+)]
+static UNFOLDED: Flag = Flag::new("RAVANA_UNFOLDED_INDIRECT", Rule::OnUnlessZero);
+
+/// Whether the tests run indirect dispatches unfolded whatever the switch
+/// says.
+#[cfg(test)]
+pub(crate) static UNFOLDED_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether indirect dispatches of programs that take the folded dispatch's
+/// word run unfolded on `host`: as `RAVANA_UNFOLDED_INDIRECT` says, on
+/// unless 0, or in tests as a test has it, on a card whose widest dispatch passes 65,535 groups.
+pub fn unfolded(host: &Host) -> bool {
+    #[cfg(test)]
+    let on = UNFOLDED_TESTED.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    let on = UNFOLDED.on();
+    on && run_widest(host) > fold::ROW
+}
+
 /// Whether the text `switch` of `RAVANA_CLAMP_MADE`, `None` when unset,
 /// runs an execution of `kind` from the record as made: in the prison's
 /// sunlit rooms the checks took 724-766 ms of the card's second a frame.
 fn made_by(switch: Option<&str>, kind: u32) -> bool {
     match switch {
-        None | Some("1") => true,
+        None | Some("1") => kind != indirect::MESH,
         Some("dispatches") => kind == indirect::DISPATCH,
         _ => false,
     }
 }
+
+/// Whether passes of clamps write places of their own and are ordered by
+/// enhanced barriers alone, where the host takes them:
+/// `RAVANA_CLAMP_QUIET`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests take the quiet passes only as each test says"
+    )
+)]
+static QUIET: Flag = Flag::new("RAVANA_CLAMP_QUIET", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What the tests take [`quiet_on`] to say on their thread.
+    pub(crate) static QUIET_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether passes of clamps write places of their own, ordered by enhanced
+/// barriers alone: `RAVANA_CLAMP_QUIET`, on unless 0; in tests only as the
+/// test on the thread says, so each test runs the passes it means.
+pub fn quiet_on() -> bool {
+    #[cfg(test)]
+    {
+        QUIET_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        QUIET.on()
+    }
+}
+
+/// The passes a buffer of quiet places holds, each its own
+/// [`batch::DESTINATION_BYTES`].
+const QUIET_PASSES: u64 = 64;
 
 /// AMD's PCI vendor id.
 const AMD: u32 = 0x1002;
@@ -415,6 +510,19 @@ pub struct ListIndirect {
     /// written them, by one barrier; none since anything that may write
     /// records came after it.
     made: Option<u64>,
+    /// Whether the barrier standing for records executed as made is the
+    /// title's own, [`ListIndirect::title_ordered`], rather than Ravana's.
+    made_by_title: bool,
+    /// With `RAVANA_CLAMP_QUIET`, the buffers quiet passes write their
+    /// places to, [`QUIET_PASSES`] passes' each, kept across recordings,
+    /// and the pass of this recording the next one is.
+    quiet: (Vec<Buffer>, u64),
+    /// The buffer and byte the open quiet pass writes its places at.
+    region: Option<(ID3D12Resource, u64)>,
+    /// Whether the list waited for every unordered access since work that
+    /// may write records through unordered views was last recorded in it:
+    /// what such work wrote is there for a pass of clamps then.
+    waited_all: bool,
 }
 
 impl ListIndirect {
@@ -580,8 +688,11 @@ impl ListIndirect {
             && *opened == writes
             && let Some(place) = table.slot_of(copy, offset, kind)
         {
-            let places = self.places.as_ref()?;
             clamped::count(How::Joined);
+            if let Some((resource, base)) = &self.region {
+                return Some((resource.clone(), base + u64::from(place)));
+            }
+            let places = self.places.as_ref()?;
             return Some((places.buffer.resource.clone(), u64::from(place)));
         }
         let how = match &self.batch {
@@ -590,18 +701,35 @@ impl ListIndirect {
             Some(_) => How::Untaken,
         };
         self.batch = None;
+        self.region = None;
         let clamp = batch::shared(host)?;
         let budget = self.budget(host, list)?;
         let piece = scratch.take(host, batch::JOB_LIST_BYTES)?;
+        let mut copies = [copy; batch::COPIES];
+        for (kept, recent) in copies.iter_mut().zip(&self.recent) {
+            *kept = *recent;
+        }
+        if quiet_on() && crate::list::barrier::enhanced(host.device()) {
+            let (resource, base) = self.quiet_place(host)?;
+            if !self.waited_all {
+                crate::list::barrier::clamps_after_writes(host.device(), list);
+                self.waited_all = true;
+            }
+            let place_gpu = unsafe { resource.GetGPUVirtualAddress() } + base;
+            batch::record_quiet(host, list, clamp, place_gpu, (copies, piece.gpu, budget));
+            let mut table = unsafe { batch::JobList::new(piece.cpu, copies) };
+            let place = table.slot_of(copy, offset, kind)?;
+            self.batch = Some((table, writes));
+            self.region = Some((resource.clone(), base));
+            self.dispatched = false;
+            clamped::count(how);
+            return Some((resource, base + u64::from(place)));
+        }
         if self.places.is_none() {
             self.places = Some(Places {
                 buffer: factory::make(host, Kind::Unordered, batch::DESTINATION_BYTES)?,
                 readable: false,
             });
-        }
-        let mut copies = [copy; batch::COPIES];
-        for (kept, recent) in copies.iter_mut().zip(&self.recent) {
-            *kept = *recent;
         }
         let places = self.places.as_mut()?;
         let before = if places.readable {
@@ -625,20 +753,50 @@ impl ListIndirect {
         Some((resource, u64::from(place)))
     }
 
+    /// The buffer and byte of the places of a new quiet pass on `host`: the
+    /// next pass's region of the buffers kept, a new buffer of
+    /// [`QUIET_PASSES`] regions made when they are all taken; none when no
+    /// buffer can be made.
+    fn quiet_place(&mut self, host: &Host) -> Option<(ID3D12Resource, u64)> {
+        let (buffers, next) = &mut self.quiet;
+        let index = usize::try_from(*next / QUIET_PASSES).ok()?;
+        if index == buffers.len() {
+            let bytes = batch::DESTINATION_BYTES * QUIET_PASSES;
+            buffers.push(factory::make(host, Kind::Unordered, bytes)?);
+        }
+        let base = (*next % QUIET_PASSES) * batch::DESTINATION_BYTES;
+        *next += 1;
+        Some((buffers.get(index)?.resource.clone(), base))
+    }
+
+    /// The list waited for every unordered access, as the title's barriers
+    /// on buffers and its waits make it: what wrote records before is there
+    /// for the passes of clamps after it.
+    pub fn all_waited(&mut self) {
+        self.waited_all = true;
+    }
+
     /// Closes the open pass, as what follows, which `why` names, may write
-    /// what it read.
+    /// what it read; a draw that may store may have written records through
+    /// unordered views.
     pub fn close_batch(&mut self, why: Closed) {
         self.dispatched = false;
         self.made = None;
+        self.made_by_title = false;
+        if why == Closed::Store {
+            self.waited_all = false;
+        }
         if self.batch.take().is_some() {
             self.ended_by = why;
         }
+        self.region = None;
     }
 
     /// A dispatch was recorded: the open pass stays open until the title
     /// waits, as what the dispatch writes is not there for later commands
     /// before then, or closes now with `RAVANA_CLAMP_PAST_DISPATCHES=0`.
     pub fn dispatched(&mut self) {
+        self.waited_all = false;
         if batch::PAST_DISPATCHES.on() {
             self.dispatched = self.batch.is_some() || self.made.is_some();
         } else {
@@ -654,13 +812,24 @@ impl ListIndirect {
         }
     }
 
+    /// The title's own barrier, just recorded on the list, orders what
+    /// shaders wrote before the argument fetches after it: it stands for
+    /// the barrier records executed as made would take, as one of Ravana's
+    /// does, until what may write records comes, the list's count of the
+    /// title's copies and clears being `epoch`, [`epoch`].
+    pub fn title_ordered(&mut self, epoch: u64) {
+        self.made = Some(epoch);
+        self.made_by_title = true;
+    }
+
     /// Orders on `list`, of `host`'s device, the execution of a record of
     /// `kind` read as made after what may have written it, the title's
     /// copies and clears counted being `writes`: an indirect draw counts as
     /// a wait of the title's, and one global barrier then stands for every
     /// such execution until what may write records comes, as a pass of
-    /// clamps stays open. Whether a barrier was recorded for it; none where
-    /// the host takes no enhanced barriers, the record then clamped.
+    /// clamps stays open; a barrier of the title's that orders the argument
+    /// fetch stands so too. Whether a barrier was recorded for it; none
+    /// where the host takes no enhanced barriers, the record then clamped.
     pub fn made(
         &mut self,
         host: &Host,
@@ -671,13 +840,18 @@ impl ListIndirect {
             self.waited();
         }
         if self.made == Some(writes) {
-            clamped::count(How::Made { ordered: false });
+            clamped::count(if self.made_by_title {
+                How::TitleOrdered
+            } else {
+                How::Made { ordered: false }
+            });
             return Some(false);
         }
         if !crate::list::barrier::arguments_after_writes(host.device(), list) {
             return None;
         }
         self.made = Some(writes);
+        self.made_by_title = false;
         clamped::count(How::Made { ordered: true });
         Some(true)
     }
@@ -730,8 +904,12 @@ impl ListIndirect {
         }
         self.batch = None;
         self.made = None;
+        self.made_by_title = false;
         self.dispatched = false;
         self.ended_by = Closed::Nothing;
+        self.quiet.1 = 0;
+        self.region = None;
+        self.waited_all = false;
         if let (true, Some(card), Some(mapped)) = (self.zeroed, &self.card, &self.mapped) {
             unsafe {
                 list.ResourceBarrier(&[moved(

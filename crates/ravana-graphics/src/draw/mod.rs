@@ -14,7 +14,8 @@
 //! the title gave nothing, the trail of numbered operations a lost
 //! device is told by, the calls dropped, counted by why, and the fill
 //! light for the bounced light the title's rays find nothing for while
-//! no structure is built for them.
+//! no structure is built for them, and the tessellation pass's mesh
+//! records made whole.
 
 pub mod away;
 pub mod backlog;
@@ -32,6 +33,8 @@ pub mod fold;
 pub mod footprints;
 pub mod heap_pass;
 pub mod indirect;
+pub mod kept_tables;
+pub mod mesh_records;
 pub mod notices;
 pub mod plan;
 pub mod primitive;

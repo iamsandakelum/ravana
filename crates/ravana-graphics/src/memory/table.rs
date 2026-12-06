@@ -15,11 +15,24 @@
 //! in the title's graphics heap fed on the card is the heap's one copy,
 //! `super::feed`, whatever buffer objects lie there, and one in a buffer
 //! object the processor writes and the card reads is that object's copy,
-//! `super::uploaded`.
+//! `super::uploaded`. Each change of what a lookup answers moves a count
+//! of the answers' moves, kept also against each 64 KiB region of title
+//! memory the change touches, by a hash of the region into 65,536 places;
+//! a change of the buffer table, whose lookups look back over other
+//! objects, or of the fed heap moves it everywhere. An answer kept since a
+//! count stands while it stands, and with `RAVANA_ANSWERS_BY_REGION=1`
+//! while no move came over the regions of its own memory; a line a second
+//! tells the answers kept by their regions alone and, with
+//! `RAVANA_ANSWERS_BY_REGION_CHECK=1`, those found again and those that
+//! differed. A copy that cannot be made for a take or a read-back object
+//! for want of memory moves the answers over its memory, as the next ask
+//! may make it.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
+
+use ravana_core::switches::{Flag, Rule};
 
 use super::copy::Copy;
 use super::factory::{self, Kind};
@@ -58,6 +71,269 @@ static CHANGES: AtomicU64 = AtomicU64::new(0);
 /// The buffer table's changes so far.
 pub fn changes() -> u64 {
     CHANGES.load(Ordering::SeqCst)
+}
+
+/// Moved right after every change of what [`find`] may answer for an
+/// address is seen: buffer objects registered or forgotten, windows made
+/// or let go, objects of the other classes made, released or leaving
+/// their class, the fed heap made or ended.
+static ANSWERS: AtomicU64 = AtomicU64::new(0);
+
+/// The bits of a region of title memory whose answers' moves are kept
+/// apart: 64 KiB.
+const REGION_BITS: u32 = 16;
+
+/// The places the regions' moves are kept in, a region hashed to one.
+const PLACES: usize = 1 << 16;
+
+/// A move over more regions than this is kept as a move everywhere.
+const MOST_REGIONS: u64 = 4096;
+
+/// For each place, the value [`ANSWERS`] took at the last move over a
+/// region hashed there.
+static OVER: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+/// The value [`ANSWERS`] took at the last move over all title memory.
+static EVERYWHERE: AtomicU64 = AtomicU64::new(0);
+
+/// The place region `region` is kept in.
+fn place(region: u64) -> usize {
+    usize::try_from(region.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PLACES.trailing_zeros()))
+        .unwrap_or(0)
+}
+
+/// The first and last regions `[start, start + length)` touches.
+fn regions(start: u64, length: u64) -> (u64, u64) {
+    let last = start.saturating_add(length.max(1) - 1);
+    (start >> REGION_BITS, last >> REGION_BITS)
+}
+
+/// Notes that what [`find`] answers may have changed anywhere, right after
+/// the change is seen, which it orders before itself.
+pub fn answers_moved() {
+    let moved = ANSWERS.fetch_add(1, Ordering::AcqRel) + 1;
+    EVERYWHERE.fetch_max(moved, Ordering::Release);
+}
+
+/// Notes that what [`find`] answers may have changed for title memory
+/// within `[start, start + length)` alone, right after the change is
+/// seen: a move of the answers, kept against each region the range
+/// touches, or everywhere for a range over more than [`MOST_REGIONS`].
+pub fn answers_moved_over(start: u64, length: u64) {
+    let moved = ANSWERS.fetch_add(1, Ordering::AcqRel) + 1;
+    let (first, last) = regions(start, length);
+    if last - first >= MOST_REGIONS {
+        EVERYWHERE.fetch_max(moved, Ordering::Release);
+        return;
+    }
+    for region in first..=last {
+        OVER[place(region)].fetch_max(moved, Ordering::Release);
+    }
+}
+
+/// [`answers_moved_over`] for the title memory `[start, end)` given as
+/// processor addresses.
+pub fn answers_moved_between(start: usize, end: usize) {
+    let (Ok(start), Ok(end)) = (u64::try_from(start), u64::try_from(end)) else {
+        answers_moved();
+        return;
+    };
+    answers_moved_over(start, end.saturating_sub(start));
+}
+
+/// The last move of the answers that may have changed what [`find`]
+/// answers for `[start, start + length)`: over all memory or over a region
+/// the range touches; the last of all for a range over more regions than
+/// are kept apart.
+pub fn answers_over(start: u64, length: u64) -> u64 {
+    let (first, last) = regions(start, length);
+    if last - first >= MOST_REGIONS {
+        return answers();
+    }
+    (first..=last).fold(EVERYWHERE.load(Ordering::Acquire), |moved, region| {
+        moved.max(OVER[place(region)].load(Ordering::Acquire))
+    })
+}
+
+/// Whether answers are trusted while no move came over their own memory:
+/// `RAVANA_ANSWERS_BY_REGION`, only with 1.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests keep answers by region only as each test says"
+    )
+)]
+static ANSWERS_BY_REGION: Flag = Flag::new("RAVANA_ANSWERS_BY_REGION", Rule::OnlyIfOne);
+
+/// Whether an answer kept by its regions alone is found again and
+/// compared: `RAVANA_ANSWERS_BY_REGION_CHECK`, only with 1.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests check answers by region only as each test says"
+    )
+)]
+static ANSWERS_BY_REGION_CHECK: Flag = Flag::new("RAVANA_ANSWERS_BY_REGION_CHECK", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// What the tests take [`by_region`] and [`checks_by_region`] to say on
+    /// their thread.
+    pub(crate) static BY_REGION_TESTED: std::cell::Cell<(bool, bool)> =
+        const { std::cell::Cell::new((false, false)) };
+}
+
+/// Whether answers are trusted while no move came over their own memory,
+/// `RAVANA_ANSWERS_BY_REGION=1`; in tests only as the test on the thread
+/// says.
+pub fn by_region() -> bool {
+    #[cfg(test)]
+    {
+        BY_REGION_TESTED.get().0
+    }
+    #[cfg(not(test))]
+    {
+        ANSWERS_BY_REGION.on()
+    }
+}
+
+/// Whether an answer kept by its regions alone is found again and
+/// compared, `RAVANA_ANSWERS_BY_REGION_CHECK=1`; in tests only as the test
+/// on the thread says.
+pub fn checks_by_region() -> bool {
+    #[cfg(test)]
+    {
+        BY_REGION_TESTED.get().1
+    }
+    #[cfg(not(test))]
+    {
+        ANSWERS_BY_REGION_CHECK.on()
+    }
+}
+
+/// How an answer kept since the answers' moves were at a value stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The answers moved: it may be another now.
+    Moved,
+    /// No move came since.
+    Still,
+    /// Moves came, none over the regions of its memory.
+    ByRegion,
+}
+
+/// How an answer for `[start, start + length)` found after the answers'
+/// moves were `at` stands: still, while none came since; by its regions,
+/// with `RAVANA_ANSWERS_BY_REGION=1`, while none came over its memory,
+/// but at an allotment's address, whose copy changes with no move; else
+/// moved.
+pub fn kept(at: u64, (start, length): (u64, u64)) -> Kept {
+    if answers() == at {
+        Kept::Still
+    } else if by_region() && !super::allotted::holds(start) && answers_over(start, length) <= at {
+        Kept::ByRegion
+    } else {
+        Kept::Moved
+    }
+}
+
+/// Answers kept by their regions alone and used, those found again, and
+/// those a check found to differ, by [`USED`], [`CHECKED`] and
+/// [`DIFFERED`].
+static REGION_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The place in [`REGION_COUNTS`] of answers kept by their regions alone
+/// and used.
+const USED: usize = 0;
+
+/// The place in [`REGION_COUNTS`] of those found again.
+const CHECKED: usize = 1;
+
+/// The place in [`REGION_COUNTS`] of those a check found to differ.
+const DIFFERED: usize = 2;
+
+thread_local! {
+    /// This thread's counts not yet added to [`REGION_COUNTS`].
+    static REGION_HELD: crate::output::tally::Held<3> = const { std::cell::Cell::new(([0; 3], 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread counted, for the tests.
+    static REGION_COUNTED: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Whether the regions' line was given to the meter.
+static REGION_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Differences said so far.
+static REGION_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one at `which` of [`REGION_COUNTS`], the line given to the meter
+/// the first time.
+fn count_region(which: usize) {
+    if !REGION_SPEAKING.load(Ordering::Relaxed) && !REGION_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_regions);
+    }
+    crate::output::tally::add(&REGION_HELD, &REGION_COUNTS, which);
+    #[cfg(test)]
+    REGION_COUNTED.with(|counted| {
+        let mut now = counted.get();
+        now[which] += 1;
+        counted.set(now);
+    });
+}
+
+/// What this thread counted so far: answers kept by their regions alone
+/// and used, found again, and found to differ, for the tests.
+#[cfg(test)]
+pub(crate) fn region_counted() -> [u64; 3] {
+    REGION_COUNTED.get()
+}
+
+/// An answer kept by its regions alone was used.
+pub fn region_used() {
+    count_region(USED);
+}
+
+/// An answer kept by its regions alone for `[start, start + length)` was
+/// found again: `same` when the one found is the one kept; a difference
+/// counted and said, 16 times at most.
+pub fn region_checked(same: bool, (start, length): (u64, u64)) {
+    count_region(CHECKED);
+    if same {
+        return;
+    }
+    count_region(DIFFERED);
+    if REGION_SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+        tracing::warn!(target: "d3d12", start = format_args!("{start:#x}"), length, "an answer kept by its regions differs from the one the table gives now");
+    }
+}
+
+/// The regions' line each meter second: answers kept by their regions
+/// alone and used a frame, those found again and those that differed.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
+fn speak_regions(frames: u64, _long: bool) {
+    let frames = frames.max(1) as f64;
+    let [used, checked, differed] = REGION_COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    if used + checked == 0 {
+        return;
+    }
+    tracing::info!(target: "d3d12", used = format_args!("{:.1}", used as f64 / frames), checked, differed, "answers of the memory table kept by their regions alone, a frame (RAVANA_ANSWERS_BY_REGION)");
+}
+
+/// The moves of what [`find`] answers so far, read before an answer kept
+/// since is trusted: an answer kept while this stands is still the one
+/// [`find`] gives.
+pub fn answers() -> u64 {
+    ANSWERS.load(Ordering::Acquire)
 }
 
 /// Copies that waited for room in the PC's memory so far.
@@ -105,6 +381,7 @@ pub fn register(start: u64, width: u64, object: usize) {
             copy: None,
         },
     );
+    answers_moved();
 }
 
 /// Forgets the buffer object `object` at `start`; lists and slots that
@@ -113,6 +390,7 @@ pub fn unregister(start: u64, object: usize) {
     let mut buffers = BUFFERS.write().unwrap_or_else(PoisonError::into_inner);
     CHANGES.fetch_add(1, Ordering::SeqCst);
     buffers.remove(&(start, object));
+    answers_moved();
 }
 
 /// The key of the buffer object in `buffers` holding `[address, end)`
@@ -209,7 +487,9 @@ pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
 
 /// The copy for `[address, address + length)`, asked for the same way
 /// every time: a length of 0 or 1 reads from the address to the end of
-/// its copy. In the title's graphics heap while it is fed, its one copy,
+/// its copy. At a streamed buffer's allotment, the copy of the buffer
+/// holding it (`super::allotted`). In the title's graphics heap while it
+/// is fed, its one copy,
 /// made and filled when there is none; inside a buffer object, a buffer
 /// taken as the card's or a read-back object, its copy, made when it has
 /// none, one in the alias pool with a copy on the card alone
@@ -217,6 +497,9 @@ pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
 /// there is none.
 /// `None` when the range overflows or no buffer can be made.
 pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
+    if let Some(allotted) = super::allotted::answer(address, length.max(1)) {
+        return Some(allotted);
+    }
     if let Some(fed) = super::feed::fed_for(host, address, length.max(1)) {
         return Some(fed);
     }
@@ -366,6 +649,7 @@ fn new_window(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key, Arc::clone(&copy));
+    answers_moved_over(key.0, key.1);
     super::uploaded::window_made(key.0, key.0.saturating_add(key.1));
     Some(copy)
 }
@@ -449,6 +733,10 @@ fn sweep_where(
         });
         gone
     };
+    for copy in &gone {
+        let (start, length) = copy.range();
+        answers_moved_over(start, length);
+    }
     let bytes = gone.iter().map(|copy| copy.range().1).sum();
     let count = u64::try_from(gone.len()).unwrap_or(u64::MAX);
     super::mapped::let_go(&gone);

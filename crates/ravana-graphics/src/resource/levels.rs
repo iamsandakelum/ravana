@@ -408,8 +408,13 @@ pub fn note_coarse(resource: usize, copy: &Arc<PcTexture>) {
 /// kept for the next sweep, those gone or let go forgotten. The descriptor
 /// rounds stay held off by the caller, the sweep inside a submission's
 /// turn, whose hold taken again here waited for itself and stopped the
-/// line for good (combined-17 at 62.5 s). The copies grown.
+/// line for good (combined-17 at 62.5 s); none while the pool's budget
+/// lets no card block be made, as copies grown then could take no block
+/// and would be made small again. The copies grown.
 pub fn grow_coarse(host: &Host, most: usize) -> usize {
+    if !super::pool::card_block_fits() {
+        return 0;
+    }
     let listed = std::mem::take(&mut *COARSE.lock().unwrap_or_else(PoisonError::into_inner));
     let mut alive = Vec::new();
     let mut kept = Vec::new();

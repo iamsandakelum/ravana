@@ -1,19 +1,40 @@
 //! Buffer objects with reservations and memory of the tests' own, far from
 //! any other test's: the class decided as a buffer is made, its leaving,
-//! and its copy sent up whole at first use and at a close.
+//! and its copy sent up whole at first use and at a close, or with the
+//! parts write locks reached alone.
 
 use std::sync::PoisonError;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
-    CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, TESTED, buffer_released, copy_for,
-    create_ended, created, creating, decide, destination, hear_borrowed_releases, holding, locked,
-    opened, our_write, registering, released, send, sweep_from, take_left, unlocking,
+    CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, PARTS_TESTED, TESTED,
+    WRITTEN_TESTED, buffer_released, copy_for, create_ended, created, creating, decide,
+    destination, hear_borrowed_releases, holding, locked, opened, our_write, registering, released,
+    send, submitting, sweep_from, take_left, unlocking,
 };
 use crate::memory::finals::{Buffer, Lock};
 
 /// The write-combined heap's flags and protection.
 const COMBINED: (u64, u32) = (0x283, 0x2404);
+
+/// One of the class's test flags raised for as long as it is held and
+/// lowered when it goes, a failed test's too, so no other test runs with it.
+struct Raised(&'static AtomicBool);
+
+impl Raised {
+    /// Raises `flag`.
+    fn new(flag: &'static AtomicBool) -> Self {
+        flag.store(true, Ordering::Relaxed);
+        Self(flag)
+    }
+}
+
+impl Drop for Raised {
+    /// Lowers the flag.
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
 
 /// A buffer of `length` bytes at `memory` whose making allocated it.
 const fn buffer(memory: usize, length: usize) -> Buffer {
@@ -265,7 +286,7 @@ fn the_sweep_finds_writes_with_no_event() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     TESTED.store(true, Ordering::Relaxed);
-    CHECK_TESTED.store(true, Ordering::Relaxed);
+    let _check = Raised::new(&CHECK_TESTED);
     let size = 64 << 10;
     let placement = ravana_sys::vm::Placement {
         lowest: 0x1F_0000_0000,
@@ -296,6 +317,150 @@ fn the_sweep_finds_writes_with_no_event() {
     assert!(unlocking(&lock(made, 2)));
     let _ = sweep_from(memory);
     assert_eq!(unseen(), found);
+    released(memory);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, with uploads of the parts write locks reached: an object
+/// goes up whole at its first use; then a write lock over a part of it,
+/// closed, sends that part alone, so bytes changed outside it with no lock
+/// stay on the card as they were; a list using it under a lock still open
+/// over another part sends that part as it stands, and the lock's close
+/// sends it again with what was written since.
+#[test]
+fn objects_send_up_only_the_parts_their_locks_reach() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    TESTED.store(true, Ordering::Relaxed);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_A000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    ravana_watch::notices::reserved(memory, size, COMBINED);
+    assert!(ravana_sys::safe::write(memory, &vec![0x31; size]));
+    let made = buffer(memory, 0x2000);
+    assert!(make(asked(8, false, false), made, true));
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at + 16, 64).unwrap();
+    send(host);
+    let parts = Raised::new(&PARTS_TESTED);
+    let part = Lock {
+        pointer: memory + 0x400,
+        size: 0x200,
+        mode: 2,
+        buffer: Some(made),
+    };
+    assert!(locked(&part));
+    assert!(ravana_sys::safe::write(memory + 0x400, &[0x55; 0x200]));
+    assert!(ravana_sys::safe::write(memory + 0x1000, &[0x66; 0x100]));
+    assert!(unlocking(&part));
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    assert!(read[..0x400].iter().all(|&byte| byte == 0x31));
+    assert!(read[0x400..0x600].iter().all(|&byte| byte == 0x55));
+    assert!(read[0x1000..0x1100].iter().all(|&byte| byte == 0x31));
+    let open = Lock {
+        pointer: memory + 0x800,
+        size: 0x100,
+        mode: 5,
+        buffer: Some(made),
+    };
+    assert!(locked(&open));
+    assert!(ravana_sys::safe::write(memory + 0x800, &[0x77; 0x80]));
+    submitting(&[copy.object().unwrap()]);
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    assert!(read[0x800..0x880].iter().all(|&byte| byte == 0x77));
+    assert!(read[0x880..0x900].iter().all(|&byte| byte == 0x31));
+    assert!(read[0x1000..0x1100].iter().all(|&byte| byte == 0x31));
+    assert!(ravana_sys::safe::write(memory + 0x880, &[0x78; 0x80]));
+    assert!(unlocking(&open));
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    assert!(read[0x880..0x900].iter().all(|&byte| byte == 0x78));
+    drop(parts);
+    released(memory);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, with uploads of the parts the write log found written: an
+/// object in write-watched memory goes up whole at its first use; then a
+/// write lock over all of it, closed after a write into one 4 KiB part,
+/// sends that part alone, so bytes its copy holds elsewhere that title
+/// memory never had stay as they were; a close after writing nothing sends
+/// nothing.
+#[test]
+fn objects_send_up_only_the_parts_the_log_found_written() {
+    use crate::memory::factory::{Kind, make as make_buffer};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    TESTED.store(true, Ordering::Relaxed);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_9000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    ravana_watch::notices::reserved(memory, size, COMBINED);
+    assert!(ravana_sys::safe::write(memory, &vec![0x31; size]));
+    let made = buffer(memory, 0x8000);
+    assert!(make(asked(8, false, false), made, true));
+    let written = Raised::new(&WRITTEN_TESTED);
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at + 16, 64).unwrap();
+    send(host);
+    let marker = make_buffer(host, Kind::Upload, 16).unwrap();
+    unsafe { std::ptr::with_exposed_provenance_mut::<u8>(marker.cpu).write_bytes(0x7E, 16) };
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list().CopyBufferRegion(
+            &copy.shader_buffer().resource,
+            0x5000,
+            &marker.resource,
+            0,
+            16,
+        );
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+    let whole = lock(made, 2);
+    let uploaded = || COUNTS[Counted::UploadBytes as usize].load(Ordering::Relaxed);
+    let before = uploaded();
+    assert!(locked(&whole));
+    assert!(ravana_sys::safe::write(memory + 0x2100, &[0x55; 0x80]));
+    assert!(unlocking(&whole));
+    assert_eq!(uploaded() - before, 0x1000);
+    send(host);
+    let read = read_back(host, &copy.shader_buffer().resource, 0x8000);
+    assert!(read[..0x2100].iter().all(|&byte| byte == 0x31));
+    assert!(read[0x2100..0x2180].iter().all(|&byte| byte == 0x55));
+    assert!(read[0x5000..0x5010].iter().all(|&byte| byte == 0x7E));
+    let before = uploaded();
+    assert!(locked(&whole));
+    assert!(unlocking(&whole));
+    assert_eq!(uploaded(), before);
+    drop(written);
     released(memory);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
