@@ -1,32 +1,38 @@
 //! `ravana-bench compare <game folder> [--first <n>] [--only <hashes>]
-//! [<switch>=<value>...]`: the corpus compared on the card. Every compute
-//! program of the game's shader archive is translated two ways, as today and
-//! with the named switches, and run on the card on the same made-up inputs:
-//! a view heap of buffers and textures of known contents at the places its
-//! tables name, and of the kind it picks at every slot it picks from at
-//! places it computes, its tables' starts and constants in its user data,
-//! its root views, and two by two groups. A program that picks views of
-//! more than one kind from one table runs on inputs of zeros, each kind
-//! shown from the slot its constant byte names. What each run leaves in the
-//! views it writes is compared byte for byte; a lost card is made again and
-//! the program run once more. Today's form runs twice, and more where the
-//! switched form differs, and a program whose own runs differ, by the order
-//! of atomics or a race, is counted apart. With no switch named both ways
-//! are today's, run three times, and every program must come out equal.
-//! Programs whose views the check cannot make, and those the switches leave
-//! as they were, are counted by why; a line names each program that differs,
-//! with the views and dwords it differs in. With `--first`, only the first
-//! programs that come to the card are run; with `--only`, only the programs
-//! of the short hashes it lists, a comma between, each told with the views
-//! it reads. Each program's outcome is told on the error stream as it comes.
+//! [--named <words>] [--save <folder>] [<switch>=<value>...]`: the corpus
+//! compared on the card. Every compute program of the game's shader archive
+//! is translated two ways, as today and with the named switches, and run on
+//! the card on the same made-up inputs: a view heap of buffers and textures
+//! of known contents at the places its tables name, and of the kind it picks
+//! at every slot it picks from at places it computes, its tables' starts and
+//! constants in its user data, its root views, and two by two groups. A
+//! program that picks views of more than one kind from one table runs on
+//! inputs of zeros, each kind shown from the slot its constant byte names.
+//! What each run leaves in the views it writes is compared byte for byte; a
+//! lost card is made again and the program run once more. Today's form runs
+//! twice, and more where the switched form differs, and a program whose own
+//! runs differ, by the order of atomics or a race, is counted apart. With no
+//! switch named both ways are today's, run three times, and every program
+//! must come out equal. Programs whose views the check cannot make, and
+//! those the switches leave as they were, are counted by why; a line names
+//! each program that differs, or whose own runs do, with the views and
+//! dwords it differs in. With `--first`, only the first programs that come
+//! to the card are run; with `--only`, only the programs of the short hashes
+//! it lists, a comma between, and with `--named`, only those whose names
+//! hold one of the words it lists, each told with the views it reads; with
+//! `--save`, both forms of each program run are written to the folder it
+//! names as `<short>.today.dxil` and `<short>.switched.dxil`. Each program's
+//! outcome is told on the error stream as it comes. A container the archive
+//! holds more than once is run once.
 
 mod views;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -73,8 +79,27 @@ struct Asked {
     first: usize,
     /// The only programs run, by short hash, where given.
     only: Option<BTreeSet<String>>,
+    /// The folder both forms of each program run are written to, where
+    /// given.
+    save: Option<PathBuf>,
+    /// The only programs run, by words their names hold, where given.
+    named: Option<Vec<String>>,
     /// The switch settings, by name.
     settings: BTreeMap<String, String>,
+}
+
+impl Asked {
+    /// Whether the program of short hash `short` and name `name` is run:
+    /// one `--only` lists, where it lists any, whose name holds a word
+    /// `--named` gives, where it gives any.
+    fn wants(&self, short: &str, name: &str) -> bool {
+        let name = name.to_lowercase();
+        self.only.as_ref().is_none_or(|only| only.contains(short))
+            && self
+                .named
+                .as_ref()
+                .is_none_or(|words| words.iter().any(|word| name.contains(word.as_str())))
+    }
 }
 
 /// A program translated both ways, with what each way reads.
@@ -135,29 +160,33 @@ pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let records: Vec<Record<'_>> = archive::records(&data).collect();
     let next = AtomicUsize::new(0);
+    let seen = Mutex::new(BTreeSet::new());
     let (send, receive) = sync_channel::<Found>(AHEAD);
     let workers = std::thread::available_parallelism().map_or(4, usize::from);
     let tally = std::thread::scope(|scope| {
         for _ in 0..workers {
             let send = send.clone();
-            let (records, next, asked) = (&records, &next, &asked);
+            let (records, next, asked, seen) = (&records, &next, &asked, &seen);
             scope.spawn(move || {
                 let today = options(|_| None);
                 let switched = options(|name| asked.settings.get(name).cloned());
-                let mut seen = BTreeSet::new();
                 while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(container) = record.unpack() else {
                         continue;
                     };
                     let short = short_of(&container);
-                    let wanted = asked.only.as_ref().is_none_or(|only| only.contains(&short));
-                    if !wanted || !seen.insert(short.clone()) {
-                        continue;
-                    }
                     let name = record.name.map_or_else(
                         || format!("record at {:#x}", record.offset),
                         ToOwned::to_owned,
                     );
+                    if !asked.wants(&short, &name)
+                        || !seen
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(short.clone())
+                    {
+                        continue;
+                    }
                     let found = if compute(&container) {
                         found(&container, (short, name), (&today, &switched))
                     } else {
@@ -181,8 +210,9 @@ pub(crate) fn run(game_dir: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// What the arguments `args` ask: `--first <n>`, `--only <hashes>` and
-/// switch settings, `name=value` each.
+/// What the arguments `args` ask: `--first <n>`, `--only <hashes>`,
+/// `--named <words>`, `--save <folder>` and switch settings, `name=value`
+/// each.
 ///
 /// # Errors
 ///
@@ -191,6 +221,8 @@ fn asked(args: &[String]) -> Result<Asked> {
     let mut asked = Asked {
         first: usize::MAX,
         only: None,
+        save: None,
+        named: None,
         settings: BTreeMap::new(),
     };
     let mut args = args.iter();
@@ -199,6 +231,19 @@ fn asked(args: &[String]) -> Result<Asked> {
             "--first" => {
                 let count = args.next().context("--first takes a count")?;
                 asked.first = count.parse().context("--first takes a count")?;
+            }
+            "--save" => {
+                let folder = args.next().context("--save takes a folder")?;
+                asked.save = Some(PathBuf::from(folder));
+            }
+            "--named" => {
+                let words = args.next().context("--named takes words")?;
+                asked.named = Some(
+                    words
+                        .split(',')
+                        .map(|word| word.trim().to_lowercase())
+                        .collect(),
+                );
             }
             "--only" => {
                 let hashes = args.next().context("--only takes short hashes")?;
@@ -315,7 +360,7 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
             }
             Found::Pair(pair) => pair,
         };
-        if asked.only.is_some() {
+        if asked.only.is_some() || asked.named.is_some() {
             eprint!("{}", reads_told(&pair));
         }
         if pair.same() && !asked.settings.is_empty() {
@@ -331,6 +376,9 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
             }
         };
         tried += 1;
+        if let Some(folder) = &asked.save {
+            saved(folder, &pair)?;
+        }
         let began = Instant::now();
         let mut outcome = compared(&mut gpu, &pair, &views);
         if outcome.is_err() {
@@ -340,7 +388,7 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
         let told = match &outcome {
             Ok(Outcome::Equal) => String::from("equal"),
             Ok(Outcome::Differ(_)) => String::from("differ"),
-            Ok(Outcome::Uneven) => String::from("uneven"),
+            Ok(Outcome::Uneven(_)) => String::from("uneven"),
             Ok(Outcome::Left(why)) => format!("left: {why}"),
             Err(error) => format!("lost: {error}"),
         };
@@ -368,7 +416,12 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
                 }
                 tally.differ.push(named);
             }
-            Ok(Outcome::Uneven) => tally.uneven.push(named),
+            Ok(Outcome::Uneven(views)) => {
+                for view in views {
+                    eprintln!("    {view}");
+                }
+                tally.uneven.push(named);
+            }
             Ok(Outcome::Left(why)) => *tally.left.entry(why).or_default() += 1,
             Err(_) => {
                 tally.lost.push(named);
@@ -377,6 +430,22 @@ fn compare_all(receive: Receiver<Found>, asked: &Asked) -> Result<Tally> {
         }
     }
     Ok(tally)
+}
+
+/// Writes both forms of `pair` to `folder`, as `<short>.today.dxil` and
+/// `<short>.switched.dxil`.
+///
+/// # Errors
+///
+/// Returns why the folder or a file cannot be written.
+fn saved(folder: &Path, pair: &Pair) -> Result<()> {
+    std::fs::create_dir_all(folder).with_context(|| format!("making {}", folder.display()))?;
+    for (form, program) in [("today", &pair.today.0), ("switched", &pair.switched.0)] {
+        let path = folder.join(format!("{}.{form}.dxil", pair.short));
+        std::fs::write(&path, &program.finished.container)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// The card made again after `lost` was lost, on an adapter of `vendor`,
@@ -494,18 +563,18 @@ enum Outcome {
     Equal,
     /// The forms left different bytes, in the views told.
     Differ(Vec<String>),
-    /// Today's form left different bytes in its own runs.
-    Uneven,
+    /// Today's form left different bytes in its own runs, in the views
+    /// told.
+    Uneven(Vec<String>),
     /// Not run, for this reason.
     Left(&'static str),
 }
 
 /// Runs today's form of `pair` twice and the switched form once on `gpu`,
 /// each on inputs made afresh alike from `views`, and compares what they
-/// leave. Where
-/// the switched form differs, today's form runs four times more, and a
-/// program whose own runs then differ is uneven, as is one whose two forms
-/// are one program.
+/// leave. Where the switched form differs, today's form runs four times
+/// more, and a program whose own runs then differ is uneven, as is one
+/// whose two forms are one program; what differs is told either way.
 ///
 /// # Errors
 ///
@@ -523,19 +592,21 @@ fn compared(gpu: &mut Gpu, pair: &Pair, views: &Views) -> ravana_d3d::D3dResult<
         Some(switched)
     };
     let first = ran(gpu, &today, views)?;
-    if ran(gpu, &today, views)? != first {
-        return Ok(Outcome::Uneven);
+    let second = ran(gpu, &today, views)?;
+    if second != first {
+        return Ok(Outcome::Uneven(differences(&first, &second)));
     }
     let other = ran(gpu, switched.as_ref().unwrap_or(&today), views)?;
     if other == first {
         return Ok(Outcome::Equal);
     }
     if switched.is_none() {
-        return Ok(Outcome::Uneven);
+        return Ok(Outcome::Uneven(differences(&first, &other)));
     }
     for _ in 0..AGAIN {
-        if ran(gpu, &today, views)? != first {
-            return Ok(Outcome::Uneven);
+        let again = ran(gpu, &today, views)?;
+        if again != first {
+            return Ok(Outcome::Uneven(differences(&first, &again)));
         }
     }
     Ok(Outcome::Differ(differences(&first, &other)))
@@ -543,7 +614,8 @@ fn compared(gpu: &mut Gpu, pair: &Pair, views: &Views) -> ravana_d3d::D3dResult<
 
 /// Where what `other` left differs from what `today` left: each view that
 /// differs, with how many of its dwords do and the first few, the other
-/// form's value for today's.
+/// run's value for today's, and whether it holds the same dwords in
+/// another order, as a list appended to by atomics does.
 fn differences(today: &[Written], other: &[Written]) -> Vec<String> {
     if today.len() != other.len()
         || today
@@ -579,8 +651,16 @@ fn differences(today: &[Written], other: &[Written]) -> Vec<String> {
                 .take(SHOWN)
                 .map(|(at, before, after)| format!("{at}: {after:#x} for {before:#x}"))
                 .collect();
+            let (mut was_sorted, mut now_sorted) = (before.clone(), after.clone());
+            was_sorted.sort_unstable();
+            now_sorted.sort_unstable();
+            let order = if was_sorted == now_sorted {
+                ", the same dwords in another order"
+            } else {
+                ""
+            };
             format!(
-                "{}: {} of {} dwords ({})",
+                "{}: {} of {} dwords ({}){order}",
                 was.view,
                 differing.len(),
                 before.len(),
