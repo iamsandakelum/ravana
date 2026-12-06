@@ -342,14 +342,33 @@ pub fn set_by_switch() {
     }
 }
 
+/// What [`HOLD_COUNTS`] held when the line last told them.
+static HOLDS_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Tells the holds of the last second when there were any: slots held,
+/// those made again once their copies were filled, those made again as
+/// their time ran out or their copies went, and the slots held now.
+fn speak_holds() {
+    let [begun, filled, out] = hold_counts();
+    let begun = begun.saturating_sub(HOLDS_TOLD[0].swap(begun, Ordering::Relaxed));
+    let filled = filled.saturating_sub(HOLDS_TOLD[1].swap(filled, Ordering::Relaxed));
+    let out = out.saturating_sub(HOLDS_TOLD[2].swap(out, Ordering::Relaxed));
+    if begun + filled + out == 0 {
+        return;
+    }
+    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).len();
+    tracing::info!(target: "d3d12", begun, filled, given_up = out, held, "slots kept on what they showed while their new copies wait to be filled, in the last second");
+}
+
 /// Tells, a frame over the second's `frames`, the views made as stand-ins
-/// and the slots made again once their waits were over; nothing in a
-/// second without either.
+/// and the slots made again once their waits were over, and the line of
+/// holds; nothing in a second without any.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's views are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
+    speak_holds();
     let (shown, remade) = counts();
     let shown = shown.saturating_sub(TOLD[0].swap(shown, Ordering::Relaxed));
     let remade = remade.saturating_sub(TOLD[1].swap(remade, Ordering::Relaxed));
@@ -461,11 +480,102 @@ pub fn landed_ahead(copy: &PcTexture) {
     }
 }
 
+/// Whether a slot rewritten with a view of the same texture, or one of its
+/// description placed elsewhere or in another size, whose copy no upload
+/// has filled yet keeps showing what it showed until that copy is filled,
+/// as the reference holds such slots: `RAVANA_TEXTURE_HOLDS`, on unless 0.
+static HOLDS: Flag = Flag::new("RAVANA_TEXTURE_HOLDS", Rule::OnUnlessZero);
+
+/// The most frames a slot is held before it is made again whatever its
+/// copy holds.
+const HOLD_FRAMES: u64 = 120;
+
+/// A slot keeping what it showed until a copy is filled.
+#[derive(Debug)]
+struct Hold {
+    /// Its title handle.
+    handle: usize,
+    /// The copy its record shows now.
+    copy: Weak<PcTexture>,
+    /// The frame the hold began in.
+    frame: u64,
+}
+
+/// The slots held.
+static HELD: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
+
+/// Holds begun, and those made again once their copies were filled or
+/// their time ran out, so far.
+static HOLD_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether slots are held while their new copies wait to be filled.
+pub fn holds() -> bool {
+    HOLDS.on()
+}
+
+/// Notes that the slot at title handle `handle` keeps what it showed while
+/// `copy`, the copy its record shows now, waits to be filled: it is made
+/// again once that copy is filled, gone, or 120 frames have passed, once.
+pub fn hold(handle: usize, copy: &Arc<PcTexture>) {
+    let entry = Hold {
+        handle,
+        copy: Arc::downgrade(copy),
+        frame: crate::queue::presents(),
+    };
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = held.iter_mut().find(|known| known.handle == handle) {
+        if !std::ptr::eq(known.copy.as_ptr(), Arc::as_ptr(copy)) {
+            *known = entry;
+        }
+        return;
+    }
+    held.push(entry);
+    HOLD_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Holds begun, slots made again once their copies were filled, and those
+/// made again as their time ran out or their copies went, so far.
+pub fn hold_counts() -> [u64; 3] {
+    HOLD_COUNTS
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed))
+}
+
+/// The title handles of the held slots whose copies are filled now, gone,
+/// or held 120 frames, taken off the holds.
+fn holds_over() -> Vec<usize> {
+    let frame = crate::queue::presents();
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut over = Vec::new();
+    held.retain(|entry| {
+        let filled = entry.copy.upgrade().map(|copy| copies::shown_yet(&copy));
+        let late = frame >= entry.frame + HOLD_FRAMES;
+        match filled {
+            Some(false) if !late => true,
+            Some(true) => {
+                HOLD_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                over.push(entry.handle);
+                false
+            }
+            _ => {
+                HOLD_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                over.push(entry.handle);
+                false
+            }
+        }
+    });
+    over
+}
+
 /// Makes again for a draw on `host`, before a submission's lists run, the
 /// slots showing a stand-in whose copies are filled now or whose wait has
-/// come, from their records, each in the first registered heap holding it
-/// while it has its card side; a slot whose copy went is forgotten.
+/// come, and the slots held whose copies are filled now, gone or held too
+/// long, from their records, each in the first registered heap holding it
+/// while it has its card side; a stand-in's slot whose copy went is
+/// forgotten.
 pub fn swap(host: &Host) {
+    let over = holds_over();
+    remake(host, &over);
     let ready: Vec<usize> = {
         let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
         if waiting.is_empty() {
@@ -482,7 +592,14 @@ pub fn swap(host: &Host) {
         });
         ready
     };
-    for handle in ready {
+    remake(host, &ready);
+}
+
+/// Makes the slots at the title handles `handles` again for a draw on
+/// `host`, each in the first registered heap holding it while it has its
+/// card side, counted as made again.
+fn remake(host: &Host, handles: &[usize]) {
+    for &handle in handles {
         super::heap::holding(handle, |heap, slot| {
             if let Some(card) = heap.made_card_side() {
                 pc::rebuild_slot(host, &card, heap, slot, true);

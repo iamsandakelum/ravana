@@ -7,7 +7,9 @@
 //! 512 texels. Ahead of one, every texture the draw can pick, a slot whose
 //! number is a word of its constants or of the records its last stage
 //! reads, is made on the card and brought up from title memory in the list's
-//! lead-in, before the draw runs. The first graphics draw of each frame
+//! lead-in, before the draw runs, the lead-in holding the bake a while for
+//! the memory of a source no upload has filled, as
+//! [`crate::resource::sources`] says. The first graphics draw of each frame
 //! runs the heap texture pass as the early pass, and a bake runs it again
 //! within what is left of the frame's bake time, both on the draw's own
 //! list, whose lead-in lands their uploads before the draw runs; the first
@@ -45,6 +47,7 @@ use crate::pipeline::host_build::HostPipeline;
 use crate::resource::copies::{self, Ask, DENY_SHADER};
 use crate::resource::objects::{buffer_memory_at, description_at};
 use crate::resource::placed::placed_texture;
+use crate::resource::tokens;
 use ravana_programs::native::{ResourceKind, RootKind};
 
 /// The early pass's budget in milliseconds a frame.
@@ -366,9 +369,27 @@ fn candidate_words(ahead: &Ahead<'_>) -> Vec<u32> {
     words
 }
 
+/// Whether slot `slot` of the title view heap `heap` shows a placed texture
+/// the registry serves, whose host texture a drain filled ahead of the
+/// lists, so no upload is asked for it.
+fn registry_serves(heap: &DescriptorHeap, slot: u32) -> bool {
+    let Some(handle) = heap.handle(slot) else {
+        return false;
+    };
+    match unsafe { view_at(handle) } {
+        Some(TitleView::Placed {
+            unordered: false,
+            resource,
+            view,
+        }) => crate::resource::events::placing::lookup(&resource, &view).is_some(),
+        _ => false,
+    }
+}
+
 /// The texture object slot `slot` of the title view heap `heap` shows
 /// through a shader view: a texture object, or the object standing for a
-/// texture placed in title memory; none for anything else.
+/// texture placed in title memory; none for anything else, a token's
+/// texture among them, which no object stands for.
 pub fn texture_in(heap: &DescriptorHeap, slot: u32) -> Option<usize> {
     let handle = heap.handle(slot)?;
     match unsafe { view_at(handle) }? {
@@ -429,11 +450,18 @@ pub unsafe fn bound_targets(state: &DrawState) -> (Vec<usize>, bool) {
 }
 
 /// Brings up the sources `slots` of the title view heap at `view_heap`
-/// for a bake recorded into `list` on `host`: each slot made on the card
-/// for a draw, which makes its texture's copy, and made readable by the
-/// list, its texture asked to be uploaded from title memory in the list's
-/// own lead-in whatever the staging window has spent, and wanted in the
-/// shader-read states. The slots brought up; none for no view heap.
+/// for a bake recorded into `list` on `host`: each slot made again on the
+/// card for a draw, which makes its texture's copy holding exactly the levels
+/// its view asks, a coarser one taken out, never coarse for want of room
+/// or for memory not there yet, as the bake keeps what it makes of its
+/// sources for the run, and made readable by the list, its texture asked
+/// to be uploaded from title memory in the list's own lead-in whatever the
+/// staging window has spent, the lead-in holding the bake for the memory
+/// of a source no upload filled and keeping a filled one whose memory is
+/// partly gone as it is, as [`crate::resource::sources`] says, and wanted
+/// in the shader-read states; a texture the registry serves is held for
+/// the list as its drain filled it, with no upload asked. The slots
+/// brought up; none for no view heap.
 pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32]) -> usize {
     if view_heap == 0 {
         return 0;
@@ -443,25 +471,44 @@ pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32
     let Some(card) = heap.card_side() else {
         return 0;
     };
-    for &slot in slots {
-        pc::rebuild_slot(host, &card, heap, slot, true);
-        pc::readable(host, list, heap, slot, false);
-        if let Some(texture) = texture_in(heap, slot) {
-            unsafe { copies::ask_upload_now(list, texture) };
+    copies::exact_levels(|| {
+        for &slot in slots {
+            pc::remake_slot(host, &card, heap, slot, true);
+            pc::readable(host, list, heap, slot, false);
+            if !registry_serves(heap, slot)
+                && let Some(texture) = texture_in(heap, slot)
+            {
+                unsafe { copies::ask_upload_now(list, texture) };
+            }
         }
-    }
+    });
     slots.len()
 }
 
 /// The sources of the bake draw `ahead` drawing into the texture objects
 /// `targets`: the slots of its view heap whose numbers are among its
-/// candidate words and that show a texture it may read.
+/// candidate words and that show a texture it may read, a token's texture
+/// among them, which is never a target.
 fn bake_sources(ahead: &Ahead<'_>, targets: &[usize]) -> Vec<u32> {
     let object = std::ptr::with_exposed_provenance::<c_void>(ahead.view_heap);
     let heap = unsafe { Object::<DescriptorHeap>::state(object) };
     sources(candidate_words(ahead), |word| {
         texture_in(heap, word).is_some_and(|texture| may_source(texture, targets))
+            || token_in(heap, word)
     })
+}
+
+/// Whether slot `slot` of the title view heap `heap` shows a token's
+/// texture through a shader view.
+fn token_in(heap: &DescriptorHeap, slot: u32) -> bool {
+    let Some(handle) = heap.handle(slot) else {
+        return false;
+    };
+    matches!(
+        unsafe { view_at(handle) },
+        Some(TitleView::Placed { unordered: false, resource, view })
+            if resource[0] != 1 && tokens::is_token(u64::from(view[11]) << 32 | u64::from(view[10]))
+    )
 }
 
 /// The milliseconds a pass is given for `micros` left, a part of one
@@ -606,7 +653,8 @@ pub unsafe fn bake_pass(
     let bakes = BAKES.fetch_add(1, Ordering::Relaxed) + 1;
     let total = SOURCES.fetch_add(brought, Ordering::Relaxed) + brought;
     if bakes.is_power_of_two() {
-        tracing::info!(target: "d3d12", bakes, sources = total, "a bake draw's sources are brought up from title memory");
+        let [there, waited, missing, kept, partly, waited_ms] = crate::resource::sources::counts();
+        tracing::info!(target: "d3d12", bakes, sources = total, all_there = there, waited, ran_missing = missing, kept_filled = kept, partly_read = partly, waited_ms, "a bake draw's sources are brought up from title memory");
     }
     served
 }

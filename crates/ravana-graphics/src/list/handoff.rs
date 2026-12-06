@@ -63,6 +63,42 @@ fn after_waiting(early: Option<Ticket>) -> Option<Ticket> {
     })
 }
 
+/// Whether a submission whose steps the card cannot take waits for the
+/// flights its processor steps reach list by list, just before each list's
+/// steps, and for those its uploads and snapshots reach just before its
+/// lead-ins, rather than for all of them before any step:
+/// `RAVANA_LATE_READ_WAIT`, only with 1 until runs show it right.
+static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_LATE_READ_WAIT",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
+/// objects' uploads, the fed heap's copies, the texture registry's drain
+/// and the tokens' drain; the registry's drain list, when it copies
+/// anything, and the tokens' drain.
+fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+    crate::memory::uploaded::send(host);
+    crate::memory::feed::send(host);
+    let registry = crate::resource::events::placing::drain(host);
+    (registry, crate::resource::tokens::send(host))
+}
+
+#[cfg(test)]
+/// Whether the tests leave read waits to the lists whatever the switch
+/// says.
+pub(crate) static LATE_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether read waits are left to the lists: `RAVANA_LATE_READ_WAIT`, or
+/// a test that turned it on.
+fn late_read_wait() -> bool {
+    #[cfg(test)]
+    if LATE_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    LATE_READ_WAIT.on()
+}
+
 /// Whether a list named twice whose second naming was dropped was said.
 static DROPPED_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -229,12 +265,8 @@ impl Run {
         let apart = flying && super::send::begin(host);
         let begun = flying
             .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
-        let (drained, mut steps) = if flying {
-            self.clear_the_way(host)
-        } else {
-            (false, None)
-        };
-        let early = if drained { after_waiting(early) } else { early };
+        let (drained, mut steps, late) = self.clear_the_way(host, flying);
+        let mut early = if drained { after_waiting(early) } else { early };
         let lists = self.lists();
         let awake = crate::memory::wide::hot();
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
@@ -247,11 +279,19 @@ impl Run {
             });
         }
         let mut handed = Vec::new();
-        let (refreshed, copied) = super::pending::prepare_handing(&lists, &mut handed);
+        let ((refreshed, copied), late_waits) =
+            super::pending::prepare_waiting(&lists, &mut handed, late);
         let brought = refreshed + copied;
         costs::timed(Part::WatchAsk, ravana_watch::ask::end_standing);
-        costs::add(Cost::Copies, refreshing.elapsed(), brought);
+        let copying = refreshing
+            .elapsed()
+            .saturating_sub(late_waits.unwrap_or_default());
+        costs::add(Cost::Copies, copying, brought);
         drop(calm);
+        let tail_waited = late && self.wait_for_uploads();
+        if late_waits.is_some() || tail_waited {
+            early = after_waiting(early);
+        }
         let round = self.round_for(host, early);
         let mut declared: Vec<crate::memory::back::Declared> = self
             .sides
@@ -269,14 +309,14 @@ impl Run {
         for side in &self.sides {
             crate::memory::uploaded::submitting(side.host.open_uses());
         }
-        crate::memory::uploaded::send(host);
-        crate::memory::feed::send(host);
+        let (registry, drained) = send_ahead(host);
         let LeadIns {
-            leads,
+            mut leads,
             mut lists,
-            cuts,
+            mut cuts,
             firsts,
         } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts));
+        put_ahead(registry, &mut leads, &mut lists, &mut cuts);
         if apart {
             costs::add(Cost::Preparing, started.elapsed(), 0);
             drop(awake);
@@ -287,6 +327,7 @@ impl Run {
                 firsts,
                 plan: Some(plan),
                 steps,
+                tokens: drained,
             };
             queue_stamped(host, &mut lists, &cuts, &mut landing);
             landing.publish(host, round);
@@ -305,6 +346,7 @@ impl Run {
             firsts,
             plan: Some(plan),
             steps,
+            tokens: drained,
         };
         let running = Instant::now();
         queue_stamped(host, &mut lists, &cuts, &mut landing);
@@ -385,9 +427,21 @@ impl Run {
     /// the air may write, what does so done on the card when all of it can
     /// be, spec 03's steps on the card, else the line waited for until the
     /// flights that may write it have landed, those after them left in the
-    /// air, spec 03 3.7 step 7. Whether it waited, as what landed meanwhile
-    /// is title memory written, and the steps done on the card.
-    fn clear_the_way(&mut self, host: &Host) -> (bool, Option<super::card_steps::Done>) {
+    /// air, spec 03 3.7 step 7, or, with `RAVANA_LATE_READ_WAIT`, nothing
+    /// waited for here, each list waiting for its own reach just before its
+    /// steps; with `RAVANA_CARD_STEP_EACH` too, the groups of steps that can
+    /// go done on the card and the lists waiting for the rest. Whether it
+    /// waited, as what landed meanwhile is title memory written, the steps
+    /// done on the card, and whether the waits were left to the lists;
+    /// nothing when not `flying`.
+    fn clear_the_way(
+        &mut self,
+        host: &Host,
+        flying: bool,
+    ) -> (bool, Option<super::card_steps::Done>, bool) {
+        if !flying {
+            return (false, None, false);
+        }
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
@@ -400,14 +454,39 @@ impl Run {
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
         if !super::flights::touches(&ranges) {
-            return (crossed, None);
+            return (crossed, None, false);
         }
-        if let Some(steps) = super::card_steps::take(host, &mut self.sides, &self.order, &reach) {
-            return (false, Some(steps));
+        let late = late_read_wait();
+        if let Some(steps) =
+            super::card_steps::take(host, &mut self.sides, &self.order, &reach, late)
+        {
+            let left = steps.left() > 0;
+            return (false, Some(steps), left);
+        }
+        if late {
+            return (crossed, None, true);
         }
         super::flights::count_read_waits(&reach);
         let waited = wait_for_flights(Why::Read, || super::flights::touches(&ranges));
-        (waited || crossed, None)
+        (waited || crossed, None, false)
+    }
+
+    /// With its read waits left to its lists, `RAVANA_LATE_READ_WAIT`: the
+    /// flights in the air that may write what its lead-ins upload or its
+    /// snapshots take, waited for until none does, just before those, the
+    /// kinds counted; whether it waited.
+    fn wait_for_uploads(&self) -> bool {
+        let tail: Vec<(Reached, (u64, u64))> = self
+            .reach()
+            .into_iter()
+            .filter(|&(kind, _)| matches!(kind, Reached::Upload | Reached::Snapshot))
+            .collect();
+        let ranges: Vec<(u64, u64)> = tail.iter().map(|&(_, range)| range).collect();
+        if !super::flights::touches(&ranges) {
+            return false;
+        }
+        super::flights::count_read_waits(&tail);
+        wait_for_flights(Why::Read, || super::flights::touches(&ranges))
     }
 
     /// What its refresh steps bring up: each copy, by serial, with the
@@ -627,8 +706,9 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
         })
 }
 
-/// Puts a submission's `lists` on `host`'s queue, the list of the steps
-/// `landing` did on the card first in the call of the first lists, with
+/// Puts a submission's `lists` on `host`'s queue, the streamed levels'
+/// drain list first and the list of the steps
+/// `landing` did on the card next in the call of the first lists, with
 /// the compare of `landing` behind them, in the call of the last lists, as
 /// the spec sends its compare, and the card clock's pair in front of the
 /// lists and behind
@@ -650,6 +730,13 @@ fn queue_stamped(
     if let Some(steps) = &steps {
         lists.insert(0, steps.clone());
     }
+    let drain = landing
+        .tokens
+        .as_ref()
+        .map(crate::resource::tokens::Drained::command_list);
+    if let Some(drain) = &drain {
+        lists.insert(0, drain.clone());
+    }
     let stamps = crate::output::card_clock::pair(host);
     if let Some([front, _]) = &stamps {
         lists.insert(0, Some(front.clone()));
@@ -660,7 +747,8 @@ fn queue_stamped(
     if let Some([_, back]) = &stamps {
         lists.push(Some(back.clone()));
     }
-    let shift = usize::from(stamps.is_some()) + usize::from(steps.is_some());
+    let shift =
+        usize::from(stamps.is_some()) + usize::from(steps.is_some()) + usize::from(drain.is_some());
     let mut from = 0;
     for &cut in cuts {
         let at = (cut + shift).min(lists.len());
@@ -689,10 +777,12 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 }
 
 /// Makes again on `host`, before a submission's lists run, the slots that
-/// waited for textures copied since, those showing stand-ins whose copies
-/// are filled now and those made on the copies of buffer objects that left
-/// their class.
+/// waited for textures copied since, those of streamed levels' tokens
+/// whose newest texture is ahead of every reader now, those showing
+/// stand-ins whose copies are filled now and those made on the copies of
+/// buffer objects that left their class.
 pub(super) fn remake_slots(host: &Host) {
+    crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
     let left = crate::memory::uploaded::take_left();
@@ -734,6 +824,8 @@ struct Landing {
     plan: Option<crate::memory::back::Plan>,
     /// The steps done on the card in front of its lists.
     steps: Option<super::card_steps::Done>,
+    /// What the streamed levels' drain sent in front of everything else.
+    tokens: Option<crate::resource::tokens::Drained>,
 }
 
 impl super::flights::Lands for Landing {
@@ -809,6 +901,9 @@ impl Landing {
         if let Some(steps) = self.steps.as_mut() {
             steps.sent_under(value);
         }
+        if let Some(tokens) = self.tokens.as_mut() {
+            tokens.sent_under(value);
+        }
         if let Some(plan) = self.plan.as_mut() {
             plan.sent_under(value);
         }
@@ -867,8 +962,9 @@ impl Landing {
     }
 
     /// Lands the submission on `host` once the card has run it: the first
-    /// uploads noted finished, the lead-ins and the steps done on the card
-    /// recycled, what shaders wrote brought back unless the relay took its
+    /// uploads noted finished, the lead-ins, the steps done on the card and
+    /// the streamed levels' drain list recycled, what the drain sent noted
+    /// sent if no value was given, what shaders wrote brought back unless the relay took its
     /// plan for its batch, each list's deferred writes done in the order
     /// the lists ran, their upload memory given back and the lists to the
     /// pool.
@@ -882,6 +978,9 @@ impl Landing {
         }
         if let Some(steps) = self.steps {
             steps.landed();
+        }
+        if let Some(tokens) = self.tokens {
+            tokens.landed(host);
         }
         if let Some(plan) = self.plan {
             let bringing_back = Instant::now();
@@ -930,7 +1029,10 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// and else staged while the budget allows, the rest carried to the next
 /// submission, as all are when there is no list. With `RAVANA_PASS_LOOKS`
 /// at 0 a copy's first ask stands and nothing goes ahead from here, as
-/// before. Per list, its uploads with what was staged.
+/// before. A list that reads a copy in its own submission whose upload
+/// staged nothing, its memory not there yet, records the copy's blank
+/// once, so it reads a neutral surface rather than black. Per list, its
+/// uploads with what was staged.
 fn stage_once(
     host: &Host,
     carried: Vec<copies::Upload>,
@@ -972,6 +1074,7 @@ fn stage_once(
     let mut staged: Vec<Vec<(copies::Upload, Staged)>> =
         std::iter::repeat_with(Vec::new).take(sides.len()).collect();
     for ((index, upload), found) in stage_wide(wide) {
+        let found = found.or_else(|| copies::staged_blank_for(host, &upload));
         if let (Some(found), Some(side)) = (found, staged.get_mut(index)) {
             side.push((upload, found));
         }
@@ -996,6 +1099,26 @@ fn stage_once(
         .sum();
     costs::add(Cost::Textures, staging.elapsed(), bytes);
     staged
+}
+
+/// Puts the registry's drain list `drained`, when there is one, ahead of
+/// every list of the submission, `lists` in the order they run, the places
+/// where its parts begin `cuts` moved behind it, and among its lead-ins
+/// `leads`, recycled once the submission has run.
+fn put_ahead(
+    drained: Option<HostList>,
+    leads: &mut Vec<HostList>,
+    lists: &mut Vec<Option<ID3D12CommandList>>,
+    cuts: &mut [usize],
+) {
+    let Some(drain) = drained else {
+        return;
+    };
+    lists.insert(0, drain.command_list());
+    for cut in cuts {
+        *cut += 1;
+    }
+    leads.insert(0, drain);
 }
 
 /// A list's place in its submission and an upload for it.

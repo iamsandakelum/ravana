@@ -48,6 +48,7 @@ use crate::resource::objects::buffer_memory_at;
 use crate::resource::objects::description_at;
 use crate::resource::placed::placed_texture;
 use crate::resource::targets::Shape;
+use crate::resource::tokens;
 
 /// The view limit at or above which a card is not capped.
 const UNCAPPED: u32 = 1_000_000;
@@ -299,6 +300,8 @@ pub enum Held {
     Texture(Arc<copies::PcTexture>),
     /// A copy of title memory.
     Memory(Arc<crate::memory::copy::Copy>),
+    /// A host texture of the registry of placed textures.
+    Registry(Arc<crate::resource::events::hosted::Hosted>),
 }
 
 impl PcHeap {
@@ -425,6 +428,17 @@ impl PcHeap {
             .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// The texture's copy slot `slot` keeps alive, when it keeps one.
+    pub fn held_texture(&self, slot: u32) -> Option<Arc<copies::PcTexture>> {
+        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
+        let map = self.held.get(shard)?;
+        let map = map.lock().unwrap_or_else(PoisonError::into_inner);
+        match map.get(&slot)? {
+            Held::Texture(copy) => Some(Arc::clone(copy)),
+            Held::Memory(_) | Held::Registry(_) => None,
+        }
+    }
+
     /// Whether slot `slot` keeps something alive.
     pub fn holds(&self, slot: u32) -> bool {
         let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
@@ -450,6 +464,23 @@ impl PcHeap {
             let map = map.lock().unwrap_or_else(PoisonError::into_inner);
             slots.extend(map.iter().filter_map(|(&slot, held)| match held {
                 Held::Texture(copy) if picked(copy) => Some(slot),
+                _ => None,
+            }));
+        }
+        slots
+    }
+
+    /// The slots whose views show a host texture of the registry `picked`
+    /// picks.
+    pub fn holding_registry(
+        &self,
+        picked: impl Fn(&Arc<crate::resource::events::hosted::Hosted>) -> bool,
+    ) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for map in &self.held {
+            let map = map.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.extend(map.iter().filter_map(|(&slot, held)| match held {
+                Held::Registry(hosted) if picked(hosted) => Some(slot),
                 _ => None,
             }));
         }
@@ -864,12 +895,20 @@ pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> b
             return;
         };
         for slot in pc.holding(&picked) {
-            if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
-                built.store(0, Ordering::Release);
-            }
-            rebuild_slot(host, &pc, title, slot, true);
+            remake_slot(host, &pc, title, slot, true);
         }
     });
+}
+
+/// Makes the slot `slot` of `heap`, whose PC side is `pc`, again from its
+/// record whatever it was made from, for draws when `for_draw`, its record
+/// taken as never built: a slot whose copy gave way, or a bake's source
+/// made again for a copy holding exactly the levels its view asks.
+pub fn remake_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, for_draw: bool) {
+    if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
+        built.store(0, Ordering::Release);
+    }
+    rebuild_slot(host, pc, heap, slot, for_draw);
 }
 
 /// Makes again from their records, for draws, the PC slots of every
@@ -969,9 +1008,10 @@ fn make_slot_in(
         .as_ref()
         .and_then(|view| make_view(host, staging, view, for_draw));
     let made = shows.is_some();
-    if !made
-        && !for_draw
-        && let (Some(old), Some(new)) = (before, view.as_ref())
+    if let (Some(old), Some(new)) = (before, view.as_ref())
+        && ((!made && !for_draw)
+            || held_for(shows.as_ref(), old, new, handle)
+            || token_waits(shows.as_ref(), new))
         && super::kin::keeps(old, new)
     {
         return Slot::Kept;
@@ -989,6 +1029,46 @@ fn make_slot_in(
     }
     pc.hold(pc_slot, shows.and_then(|shows| shows.held));
     if made { Slot::Made } else { Slot::Null }
+}
+
+/// Whether a slot at title handle `handle` showing `old`, rewritten with
+/// `new`, whose view now `shows`, keeps showing `old`, as the reference
+/// holds a slot: holds on, both views of the same placed texture, at the
+/// same address with the same description, never another texture that
+/// took the slot, however alike, as a slot held on another texture of the
+/// same description shows that texture, a normal map on a face, for as
+/// long as the new one waits; and the copy `new` shows one the title fills
+/// that no upload has filled yet, so the slot is held until it is, the
+/// hold noted. The draw that rewrote the slot still asks the new copy's
+/// upload from its record.
+fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usize) -> bool {
+    let Some(Shows {
+        held: Some(Held::Texture(copy)),
+    }) = shows
+    else {
+        return false;
+    };
+    let filled_by_title =
+        copy.flags() & (copies::RENDER_TARGET | copies::DEPTH_STENCIL | copies::UNORDERED) == 0;
+    if !standin::holds()
+        || !filled_by_title
+        || copies::shown_yet(copy)
+        || super::kin::kin(old, new) != super::kin::Kin::Same
+    {
+        return false;
+    }
+    standin::hold(handle, copy);
+    true
+}
+
+/// Whether `new`, a view of a token's texture, `shows` a stand-in, the
+/// token having no texture ahead of its readers yet: a slot keeps what it
+/// showed where the two views read as one another, as a held slot does,
+/// and is made again at its next asking.
+fn token_waits(shows: Option<&Shows>, new: &TitleView) -> bool {
+    matches!(shows, Some(Shows { held: None }))
+        && matches!(new, TitleView::Placed { unordered: false, resource, view }
+            if resource[0] != 1 && tokens::is_token(placed_address(view)))
 }
 
 /// The title address and bytes of the constant view recorded at the
@@ -1163,6 +1243,11 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
         }) => unsafe {
             read_resource(host, list, resource, description, Some(stores));
         },
+        Some(TitleView::Placed { resource, view, .. })
+            if tokens::is_token(placed_address(&view)) && resource[0] != 1 =>
+        {
+            read_token(list, heap, slot);
+        }
         Some(TitleView::Placed {
             unordered,
             resource,
@@ -1172,11 +1257,26 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
     }
 }
 
+/// Makes slot `slot` of the title heap `heap`, a view of a token's
+/// texture, readable by the commands of `list`: the texture its card slot
+/// shows wanted in the shader-read states it rests in, kept by the list
+/// while it may run; nothing while it shows none.
+fn read_token(list: &mut HostList, heap: &DescriptorHeap, slot: u32) {
+    let shown = heap
+        .made_card_side()
+        .and_then(|card| card.held_texture(slot))
+        .filter(|texture| texture.card_held());
+    if let Some(texture) = shown {
+        list.want(&texture, SHADER_READ);
+    }
+}
+
 /// Makes the placed view of `resource` words over `view` readable by the
 /// commands of `list`, as [`readable`] says: placed buffer memory asked
 /// of its copy over the width its resource words give, the view's first
-/// ten words saying which copy an unordered one writes, and a texture
-/// through the resource object standing for it.
+/// ten words saying which copy an unordered one writes, a texture the
+/// registry serves held for the list with no upload asked, and any other
+/// texture through the resource object standing for it.
 fn read_placed(
     host: &Host,
     list: &mut HostList,
@@ -1190,6 +1290,12 @@ fn read_placed(
         let mut words = [0_u32; 10];
         words.copy_from_slice(&view[..10]);
         read_buffer(host, list, (address, width), Some(words), unordered);
+        return;
+    }
+    if unordered.is_none()
+        && let Some((hosted, _)) = crate::resource::events::placing::lookup(resource, view)
+    {
+        crate::resource::events::placing::hold_for(list, hosted);
         return;
     }
     let Some(object) = placed_texture(address, resource) else {
@@ -1460,9 +1566,70 @@ fn make_view(
             unordered,
             resource,
             view,
+        } if tokens::is_token(placed_address(&view)) && resource[0] != 1 => {
+            token_view(host, at, unordered, (&resource, &view), for_draw)
+        }
+        TitleView::Placed {
+            unordered,
+            resource,
+            view,
         } => placed_buffer_view(host, at, unordered, &resource, &view)
             .or_else(|| placed_texture_view(device, at, unordered, &resource, &view, for_draw)),
     }
+}
+
+/// A shader view of the token's texture the placed view `view` of the
+/// resource words `resource` names, its address words holding the token:
+/// over the newest of the token's textures whose copies are ahead of every
+/// list that can read the slot, the view's words moved to it, its format,
+/// or the resource's where it names none, the texture's own where it names
+/// that and its own where the texture is typeless of its family; one shown
+/// before the token's newest stands for it until that
+/// one is so, the slot then made again, as it is while none is, showing
+/// the grey stand-in for a draw and nothing otherwise. Tokens are never
+/// written through unordered views.
+fn token_view(
+    host: &Host,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    unordered: bool,
+    (resource, view): (&[u32; 14], &[u32; 16]),
+    for_draw: bool,
+) -> Option<Shows> {
+    if unordered {
+        return None;
+    }
+    let device = host.device();
+    let token = placed_address(view);
+    let mut words = [0_u32; 10];
+    words.copy_from_slice(&view[..10]);
+    let layer = tokens::layer();
+    let showing = layer.readable(token, host.finished());
+    let texture = showing.as_ref().and_then(|showing| showing.levels.made());
+    let (Some(showing), Some(texture)) = (showing.as_ref(), texture) else {
+        levels::note_interim(true);
+        return (for_draw && standin::show(device, at, &words)).then_some(Shows { held: None });
+    };
+    let newest = layer
+        .shown(token)
+        .is_some_and(|shown| Arc::ptr_eq(&shown.levels, &showing.levels));
+    if !newest {
+        levels::note_interim(true);
+    }
+    let asked = if words[0] == 0 { resource[8] } else { words[0] };
+    let Some(format) = view_format(texture.format(), asked).map(read_format) else {
+        return unfit(texture.format(), asked, false);
+    };
+    words[0] = format;
+    let moved = tokens::moved_view(words, showing.levels.shape());
+    let shape = Shape::of(texture.texture());
+    let Some(words) = super::fit::fit(moved, shape, false) else {
+        return misshapen(moved[1], shape, false);
+    };
+    let described: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(words) };
+    unsafe { device.CreateShaderResourceView(texture.texture(), Some(&raw const described), at) };
+    Some(Shows {
+        held: Some(Held::Texture(Arc::clone(texture))),
+    })
 }
 
 /// The title address a placed view names, its words 10 and 11.
@@ -1470,9 +1637,11 @@ fn placed_address(view: &[u32; 16]) -> u64 {
     u64::from(view[11]) << 32 | u64::from(view[10])
 }
 
-/// A view of a placed texture, spec 07 3.7: the view's first ten words
-/// over the resource object standing for the texture at its address, made
-/// as [`texture_view`] makes a view of a texture object.
+/// A view of a placed texture, spec 07 3.7: of the registry's host texture
+/// for it where the registry serves the view, as [`registry_view`] makes
+/// it; else the view's first ten words over the resource object standing
+/// for the texture at its address, made as [`texture_view`] makes a view
+/// of a texture object.
 fn placed_texture_view(
     device: &ID3D12Device,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -1481,10 +1650,42 @@ fn placed_texture_view(
     view: &[u32; 16],
     for_draw: bool,
 ) -> Option<Shows> {
+    if !unordered && let Some(shows) = registry_view(device, at, resource, view) {
+        return Some(shows);
+    }
     let object = placed_texture(placed_address(view), resource)?;
     let mut words = [0_u32; 10];
     words.copy_from_slice(&view[..10]);
     texture_view(device, at, object, Some(words), for_draw, unordered)
+}
+
+/// A shader view at `at` on `device` of the registry's host texture for the
+/// placed view of `resource` over `view`, when the registry serves it: its
+/// texture filled by a drain, the view's levels moved to the texture's, in
+/// the format the view asks of the texture's family, fitted to the
+/// texture's shape; none where the registry does not serve it or the view
+/// does not fit, when the view is made as before.
+fn registry_view(
+    device: &ID3D12Device,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: &[u32; 14],
+    view: &[u32; 16],
+) -> Option<Shows> {
+    let (hosted, mut words) = crate::resource::events::placing::lookup(resource, view)?;
+    let texture = hosted.made()?.clone();
+    let held = u32::try_from(hosted.desc().Format.0).unwrap_or(0);
+    let asked = if words[0] == 0 { resource[8] } else { words[0] };
+    let format = view_format(held, asked).map(read_format)?;
+    if unreadable(format) {
+        return None;
+    }
+    words[0] = format;
+    let words = super::fit::fit(words, Shape::of(&texture), false)?;
+    let described: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(words) };
+    unsafe { device.CreateShaderResourceView(&texture, Some(&raw const described), at) };
+    Some(Shows {
+        held: Some(Held::Registry(hosted)),
+    })
 }
 
 /// A buffer view's fields as the PC's description holds them.

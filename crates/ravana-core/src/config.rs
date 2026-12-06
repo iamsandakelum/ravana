@@ -3,6 +3,7 @@
 //! window is shown and how often it makes a frame, and whether pipelines are
 //! built before it starts.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -112,7 +113,6 @@ pub(crate) struct FileConfig {
 
 /// The `[game]` table of `ravana.toml`.
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct FileGame {
     /// The console to imitate.
     console: Option<Console>,
@@ -124,6 +124,40 @@ struct FileGame {
     frame_rate: Option<FrameRate>,
     /// Whether frames go to the display at a variable refresh.
     vrr: Option<Vrr>,
+    /// The game's own settings, by Ravana's key for each: every other key
+    /// of the table, each value as text, which the game's settings check
+    /// where they are saved and where they are applied.
+    #[serde(flatten)]
+    settings: BTreeMap<String, GameText>,
+}
+
+/// A value of one of the game's own settings as `ravana.toml` writes it: a
+/// choice's text, a number, or a switch as `true` or `false`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum GameText {
+    /// A switch.
+    Switch(bool),
+    /// A whole number.
+    Whole(i64),
+    /// A number with a fraction.
+    Float(f64),
+    /// A choice's text.
+    Text(String),
+}
+
+impl GameText {
+    /// The value as the game's settings take it: a switch as `on` or `off`,
+    /// a number in its shortest form, text as it is.
+    fn text(&self) -> String {
+        match self {
+            Self::Switch(true) => String::from("on"),
+            Self::Switch(false) => String::from("off"),
+            Self::Whole(number) => number.to_string(),
+            Self::Float(number) => number.to_string(),
+            Self::Text(text) => text.clone(),
+        }
+    }
 }
 
 /// The `[play]` table of `ravana.toml`.
@@ -321,6 +355,30 @@ fn first_file(places: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Option<Path
         .map(|place| std::path::absolute(place).unwrap_or_else(|_| place.clone()))
 }
 
+/// The game's own settings the `[game]` table of the configuration file at
+/// `path` holds, by key, each value as the game's settings take it: every
+/// key of the table but Ravana's own.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] when the file cannot be read and
+/// [`CoreError::Config`] when it does not parse.
+pub fn game_settings(path: &Path) -> CoreResult<BTreeMap<String, String>> {
+    let (_, parsed) = read_file(path)?;
+    Ok(game_settings_of(&parsed))
+}
+
+/// The game's own settings `[game]` of `parsed` holds, by key, each value
+/// as text.
+pub(crate) fn game_settings_of(parsed: &FileConfig) -> BTreeMap<String, String> {
+    parsed
+        .game
+        .settings
+        .iter()
+        .map(|(key, value)| (key.clone(), value.text()))
+        .collect()
+}
+
 /// Reads and parses a configuration file.
 ///
 /// # Errors
@@ -347,12 +405,13 @@ fn non_empty(value: Option<OsString>) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
     use super::{
         Config, ConfigOverrides, FileConfig, FileGame, FilePaths, FilePlay, GameFrom, first_file,
-        places,
+        game_settings, places,
     };
     use crate::console::Console;
     use crate::display::{DisplayMode, FrameRate, Vrr};
@@ -421,6 +480,7 @@ mod tests {
                 display: Some(DisplayMode::Windowed),
                 frame_rate: Some(FrameRate::Sixty),
                 vrr: None,
+                settings: BTreeMap::new(),
             },
             graphics: Graphics::default(),
             play: FilePlay { warm: Some(false) },
@@ -541,6 +601,49 @@ mod tests {
     #[test]
     fn missing_home_is_an_error() {
         assert!(Config::resolve(&ConfigOverrides::default(), None, |_| None).is_err());
+    }
+
+    /// The game's own settings sit in `[game]` beside Ravana's keys and are
+    /// read as text, whatever their key: a choice's text as written, numbers
+    /// in their shortest form, `true` and `false` as `on` and `off`; Ravana's
+    /// own keys are not among them and still refuse what they do not know,
+    /// and a table under `[game]` refuses the file.
+    #[test]
+    fn game_settings_are_read_as_text() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ravana.toml");
+        let text = "[game]\nconsole = \"series-x\"\nwater = \"high\"\ngamma = 15\n\
+                    object_distance = 1.50\nmotion_blur = false\nvehicle_bias = -0.5\n";
+        std::fs::write(&file, text).unwrap();
+        let read = game_settings(&file).unwrap();
+        let pairs: Vec<(&str, &str)> = read.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("gamma", "15"),
+                ("motion_blur", "off"),
+                ("object_distance", "1.5"),
+                ("vehicle_bias", "-0.5"),
+                ("water", "high")
+            ]
+        );
+        let config = Config::load(&ConfigOverrides {
+            config_file: Some(file.clone()),
+            home: Some(folder.path().to_path_buf()),
+            ..ConfigOverrides::default()
+        })
+        .unwrap();
+        assert_eq!(config.console, Console::SeriesX);
+        assert!(
+            toml::from_str::<FileConfig>("[game]\nvrr = \"maybe\"\nwater = \"low\"\n").is_err()
+        );
+        assert!(toml::from_str::<FileConfig>("[game]\n[game.water]\nquality = 1\n").is_err());
+        std::fs::write(&file, "[game]\ncolour = \"red\"\nwater = \"extreme\"\n").unwrap();
+        let read = game_settings(&file).unwrap();
+        assert_eq!(read.get("colour").map(String::as_str), Some("red"));
+        assert_eq!(read.get("water").map(String::as_str), Some("extreme"));
+        std::fs::write(&file, "").unwrap();
+        assert!(game_settings(&file).unwrap().is_empty());
     }
 
     /// Unknown keys in the file are rejected rather than silently ignored;

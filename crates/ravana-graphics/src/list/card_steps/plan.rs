@@ -5,10 +5,21 @@
 //! writes. What stays with the processor then writes none of their bytes
 //! and reads of them only what comes before them. Items that go are cut
 //! into levels, all reads of a level before all its writes: an item goes
-//! one level past the highest earlier one it clashes with.
+//! one level past the highest earlier one it clashes with. Chosen group by
+//! group, the items fall into groups that clash through any chain of
+//! clashes; where the whole submission cannot go, a group goes whole when
+//! it could go alone, and stays with the processor whole when not, its
+//! lists to wait for the flights that stop it.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
 /// The most items of a submission that go to the card.
 const MOST: usize = 16_384;
+
+/// The items that go to the card, in order, each by its place with its
+/// level.
+pub(super) type Chosen = Vec<(usize, u32)>;
 
 /// What an item of a submission is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +157,7 @@ const fn can_go(item: &Item, copies: bool) -> Result<(), &'static str> {
 /// read what flights write, an item that must go cannot, too many items
 /// go, a title copy at its place in a list is in the way, or an item left
 /// to the processor reads what a copy going before it writes.
-pub(super) fn choose(items: &[Item], copies: bool) -> Result<Vec<(usize, u32)>, &'static str> {
+pub(super) fn choose(items: &[Item], copies: bool) -> Result<Chosen, &'static str> {
     if items
         .iter()
         .any(|item| item.asked && item.kind == Kind::Expansion)
@@ -192,6 +203,161 @@ pub(super) fn choose(items: &[Item], copies: bool) -> Result<Vec<(usize, u32)>, 
     Ok(levelled(items, &going))
 }
 
+/// The items of `items` that go to the card, title copies among them with
+/// `copies`, and how many items flights stop stay with the processor:
+/// group by group when `each`, as [`choose_each`] chooses, else as
+/// [`choose`] chooses, none staying.
+///
+/// # Errors
+///
+/// Why the submission is refused, as the one that chose says.
+pub(super) fn choose_by(
+    items: &[Item],
+    copies: bool,
+    each: bool,
+) -> Result<(Chosen, usize), &'static str> {
+    if each {
+        choose_each(items, copies)
+    } else {
+        Ok((choose(items, copies)?, 0))
+    }
+}
+
+/// The items of `items` that go to the card, in order, each with its level,
+/// title copies among them with `copies`, and how many items flights stop
+/// stay with the processor: all as [`choose`] chooses them when it takes
+/// the whole submission; else group by group of clashing items, a group
+/// going whole as [`choose`] chooses for it alone and, refused, staying
+/// with the processor whole, its lists to wait for the flights that stop
+/// it.
+///
+/// # Errors
+///
+/// No group flights stop can go, or too many items go.
+pub(super) fn choose_each(items: &[Item], copies: bool) -> Result<(Chosen, usize), &'static str> {
+    if let Ok(all) = choose(items, copies) {
+        return Ok((all, 0));
+    }
+    let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (at, root) in groups(items).into_iter().enumerate() {
+        members.entry(root).or_default().push(at);
+    }
+    let mut going = vec![false; items.len()];
+    let mut left = 0;
+    for places in members.values() {
+        let asked = places.iter().filter(|&&at| items[at].asked).count();
+        if asked == 0 {
+            continue;
+        }
+        let group: Vec<Item> = places.iter().map(|&at| items[at]).collect();
+        match choose(&group, copies) {
+            Ok(chosen) => {
+                for (index, _) in chosen {
+                    if let Some(&at) = places.get(index) {
+                        going[at] = true;
+                    }
+                }
+            }
+            Err(_) => left += asked,
+        }
+    }
+    let count = going.iter().filter(|&&on| on).count();
+    if count == 0 {
+        return Err("no group of the steps flights stop can go to the card");
+    }
+    if count > MOST {
+        return Err("too many steps depend on it");
+    }
+    Ok((levelled(items, &going), left))
+}
+
+/// Items joined into groups, each group found by its root.
+#[derive(Debug)]
+struct Sets {
+    /// Each item's parent, a root its own.
+    parent: Vec<usize>,
+}
+
+impl Sets {
+    /// Each of `count` items a group of its own.
+    fn new(count: usize) -> Self {
+        Self {
+            parent: (0..count).collect(),
+        }
+    }
+
+    /// The root of the group of the item at `at`, the way to it halved.
+    fn root(&mut self, mut at: usize) -> usize {
+        while let Some(&up) = self.parent.get(at)
+            && up != at
+        {
+            let above = self.parent.get(up).copied().unwrap_or(up);
+            if let Some(place) = self.parent.get_mut(at) {
+                *place = above;
+            }
+            at = above;
+        }
+        at
+    }
+
+    /// Joins the groups of the items at `a` and `b`, the lower root
+    /// staying.
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.root(a), self.root(b));
+        if let Some(place) = self.parent.get_mut(a.max(b)) {
+            *place = a.min(b);
+        }
+    }
+}
+
+/// The group of each item of `items`, by its root: an item is in the group
+/// of every item it clashes with, through any chain of clashes, and ranges
+/// that meet only in what both read join nothing. One sweep of the ranges
+/// by their start finds them: every range open at a start holds it, so a
+/// range opening joins the open writes, all in one group by then, and a
+/// write opening joins the open reads too, which count as one range from
+/// then on, as far as the furthest of them.
+fn groups(items: &[Item]) -> Vec<usize> {
+    let mut ranges: Vec<(u64, u64, usize, bool)> = Vec::with_capacity(items.len() * 2);
+    for (at, item) in items.iter().enumerate() {
+        if item.read.0 < item.read.1 {
+            ranges.push((item.read.0, item.read.1, at, false));
+        }
+        if item.writes() {
+            ranges.push((item.write.0, item.write.1, at, true));
+        }
+    }
+    ranges.sort_unstable_by_key(|&(first, ..)| first);
+    let mut sets = Sets::new(items.len());
+    let mut writes: Option<(usize, u64)> = None;
+    let mut reads: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+    for (first, past, at, write) in ranges {
+        if writes.is_some_and(|(_, end)| end <= first) {
+            writes = None;
+        }
+        while reads.peek().is_some_and(|Reverse((end, _))| *end <= first) {
+            reads.pop();
+        }
+        if let Some((open, _)) = writes {
+            sets.join(at, open);
+        }
+        if write {
+            let mut far = None;
+            for Reverse((end, read)) in reads.drain() {
+                sets.join(at, read);
+                far = far.max(Some(end));
+            }
+            if let Some(far) = far {
+                reads.push(Reverse((far, at)));
+            }
+            writes = Some(writes.map_or((at, past), |(open, end)| (open, end.max(past))));
+        } else {
+            reads.push(Reverse((past, at)));
+        }
+    }
+    (0..items.len()).map(|at| sets.root(at)).collect()
+}
+
 /// Checks that nothing left to the processor, vertices expanded or a fill,
 /// reads what an item going to the card before it writes, `going` the
 /// items that go.
@@ -223,7 +389,7 @@ fn left_behind_copies(items: &[Item], going: &[bool]) -> Result<(), &'static str
 /// The items `going` names, in order, each with its level: one past the
 /// highest of the earlier ones it clashes with, which for an item writing
 /// nothing can only be an earlier writer.
-fn levelled(items: &[Item], going: &[bool]) -> Vec<(usize, u32)> {
+fn levelled(items: &[Item], going: &[bool]) -> Chosen {
     let mut placed: Vec<(usize, u32)> = Vec::new();
     let mut writers: Vec<(usize, u32)> = Vec::new();
     for (at, item) in items.iter().enumerate().filter(|&(at, _)| going[at]) {

@@ -1,0 +1,280 @@
+//! Streamed levels held on the card under tokens: the drain's list and the
+//! slots of tokens' views, on the card, with values of their own.
+
+use std::mem::ManuallyDrop;
+use std::sync::Arc;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+use super::descriptor::heap;
+use crate::descriptor::heap::{DescriptorHeap, heap_of};
+use crate::descriptor::pc::rebuild_slot;
+use crate::descriptor::write::placed_resource;
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::memory::factory::{Kind, make};
+use crate::object::{Object, S_OK};
+use crate::resource::copies::{PcTexture, transition};
+use crate::resource::tokens::{self, Layer, RESTING, Range, TOKEN_BIT, send_from, shape};
+
+/// The copy-source state.
+const COPY_SOURCE: u32 = 0x800;
+
+/// The description of a 2D texture of 64 by 64 texels, one slice and seven
+/// levels in RGBA8, laid out in the library's pick.
+fn description() -> [u32; 14] {
+    let mut words = [0; 14];
+    words[0] = 3;
+    words[4] = 64;
+    words[6] = 64;
+    words[7] = 1 | 7 << 16;
+    words[8] = 28;
+    words[9] = 1;
+    words
+}
+
+/// `len` bytes telling title level `level` apart.
+fn texels(level: u32, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|at| {
+            let at = u32::try_from(at).unwrap();
+            u8::try_from((at * 3 + level * 41) % 253).unwrap()
+        })
+        .collect()
+}
+
+/// The image of the texture of `description`, every level's texels tiled
+/// in as [`texels`] gives them.
+fn image() -> Vec<u8> {
+    let layout = shape(&description(), 0).unwrap().layout().clone();
+    let mut image = vec![0; usize::try_from(layout.size).unwrap()];
+    for level in 0..layout.desc.mips {
+        let mip = &layout.mips[usize::try_from(level).unwrap()];
+        let row = usize::try_from(mip.width * 4).unwrap();
+        let rows = usize::try_from(mip.height).unwrap();
+        layout
+            .tile(
+                &mut image,
+                level,
+                0,
+                &texels(level, row * rows),
+                row,
+                row * rows,
+            )
+            .unwrap();
+    }
+    image
+}
+
+/// Where the texture of `description` puts title level `level` in its
+/// image: its first byte and the byte past its last.
+fn place(level: u32) -> (usize, usize) {
+    let layout = shape(&description(), 0).unwrap().layout().clone();
+    let mip = &layout.mips[usize::try_from(level).unwrap()];
+    let start = usize::try_from(mip.offset).unwrap();
+    let bytes = if mip.tail.is_some() {
+        1 << layout.block_log2
+    } else {
+        usize::try_from(mip.pitch * mip.rows * 4).unwrap()
+    };
+    (start, start + bytes)
+}
+
+/// Reads `bytes`, the range's image from `offset`, into `token` of
+/// `tokens`, landing whole with upload memory from the host.
+fn read(tokens: &Layer, token: u64, offset: usize, bytes: &[u8]) {
+    let at = tokens.read_into(
+        token,
+        u64::try_from(offset).unwrap(),
+        u64::try_from(bytes.len()).unwrap(),
+    );
+    let target = std::ptr::with_exposed_provenance_mut::<u8>(at);
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len()) };
+    let destination = tokens.destination(at, bytes.len());
+    tokens.landed(destination, true);
+}
+
+/// Sends what `tokens` queued in a drain on `host`, run at once.
+fn drain(tokens: &'static Layer, host: &Host) {
+    let drained = send_from(tokens, host).unwrap();
+    host.run_now(&[drained.command_list()]).unwrap();
+    drained.landed(host);
+}
+
+/// The tight rows of subresource `index` of `texture`, `width` by `height`
+/// texels of four bytes, read back on `host`, the texture moved from its
+/// resting states and back.
+fn read_back(
+    host: &Host,
+    texture: &Arc<PcTexture>,
+    index: u32,
+    (width, height): (u32, u32),
+) -> Vec<u8> {
+    let pitch = (width * 4).next_multiple_of(256);
+    let back = make(host, Kind::ReadBack, u64::from(pitch * height)).unwrap();
+    let list = HostList::fresh(host).unwrap();
+    transition(list.list(), texture.texture(), RESTING, COPY_SOURCE);
+    let target = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(back.resource.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(28),
+                    Width: width,
+                    Height: height,
+                    Depth: 1,
+                    RowPitch: pitch,
+                },
+            },
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(texture.texture().clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index,
+        },
+    };
+    unsafe {
+        list.list()
+            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
+    }
+    drop(ManuallyDrop::into_inner(target.pResource));
+    drop(ManuallyDrop::into_inner(source.pResource));
+    transition(list.list(), texture.texture(), COPY_SOURCE, RESTING);
+    let mut list = list;
+    list.close().unwrap();
+    host.run_now(&[list.command_list()]).unwrap();
+    let start = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let bytes = unsafe { std::slice::from_raw_parts(start, usize::try_from(back.size).unwrap()) };
+    let row = usize::try_from(width * 4).unwrap();
+    let pitch = usize::try_from(pitch).unwrap();
+    (0..usize::try_from(height).unwrap())
+        .flat_map(|at| bytes[at * pitch..at * pitch + row].to_vec())
+        .collect()
+}
+
+/// A token's range of `kind` of the test description from `first`.
+fn range(kind: tokens::Kind, first: u32) -> Range {
+    Range {
+        kind,
+        texinfo: 0x3000,
+        class: 2,
+        description: description(),
+        first,
+        size: u64::try_from(image().len()).unwrap(),
+        cpu_read: false,
+        shifted: false,
+        content: None,
+    }
+}
+
+/// On the card: a drain uploads a token's detiled levels into the texture
+/// of its change, and the levels a growth keeps are copied on the card
+/// from that texture into the next one; read back, each texture holds the
+/// texels its levels were tiled from, and rests in the shader-read states.
+#[test]
+fn drains_upload_levels_and_copy_those_kept() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
+    let whole = image();
+    let token = tokens.hand_out(&range(tokens::Kind::InPlace, 2));
+    let (_, end_2) = place(2);
+    read(tokens, token, 0, &whole[..end_2]);
+    tokens.issued(token);
+    drain(tokens, host);
+    let first = tokens.shown(token).unwrap();
+    let texture = Arc::clone(first.levels.made().unwrap());
+    assert_eq!(texture.state(), RESTING);
+    assert_eq!(
+        read_back(host, &texture, 0, (16, 16)),
+        texels(2, 16 * 16 * 4)
+    );
+    tokens.set_levels(token, 0);
+    let (start_1, _) = place(1);
+    let (_, end_0) = place(0);
+    read(tokens, token, start_1, &whole[start_1..end_0]);
+    tokens.issued(token);
+    drain(tokens, host);
+    let grown = tokens.shown(token).unwrap();
+    assert_eq!(grown.first, 0);
+    let texture = Arc::clone(grown.levels.made().unwrap());
+    assert_eq!(texture.state(), RESTING);
+    assert_eq!(
+        read_back(host, &texture, 0, (64, 64)),
+        texels(0, 64 * 64 * 4)
+    );
+    assert_eq!(
+        read_back(host, &texture, 2, (16, 16)),
+        texels(2, 16 * 16 * 4)
+    );
+    tokens.release(token);
+}
+
+/// On the card: a slot of a token's view shows nothing while the token has
+/// no texture, a stand-in for a draw while its texture's copies are not
+/// ahead of every reader, and the texture once a drain sent them and the
+/// card ran every submission before it.
+#[test]
+fn token_slots_show_their_texture_once_sent() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let (made, views) = heap(0, 4, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let tokens = tokens::layer();
+    let token = tokens.hand_out(&range(tokens::Kind::Whole, 0));
+    assert!(token & TOKEN_BIT != 0);
+    let mut view = [0_u32; 16];
+    view[..6].copy_from_slice(&[28, 4, 0x1688, 0, 0, u32::MAX]);
+    view[10] = u32::try_from(token & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(token >> 32).unwrap();
+    let words = description();
+    let handle = state.handle(1).unwrap();
+    unsafe {
+        placed_resource(
+            std::ptr::null_mut(),
+            &raw const words,
+            &raw const view,
+            handle,
+        );
+    }
+    rebuild_slot(host, &card, state, 1, false);
+    assert!(card.held_texture(1).is_none());
+    read(tokens, token, 0, &image());
+    tokens.issued(token);
+    rebuild_slot(host, &card, state, 1, true);
+    assert!(card.held_texture(1).is_none());
+    drain(tokens, host);
+    rebuild_slot(host, &card, state, 1, true);
+    let shown = card.held_texture(1).unwrap();
+    let levels = tokens.shown(token).unwrap().levels;
+    assert!(Arc::ptr_eq(&shown, levels.made().unwrap()));
+    assert!(shown.card_held());
+    tokens.release(token);
+    drop(card);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { super::method(views, 0x10) };
+    assert_eq!(unsafe { release(views) }, 0);
+}

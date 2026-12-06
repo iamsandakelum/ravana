@@ -5,7 +5,11 @@
 //! at most the staging buffer's worth of compressed source in flight.
 //! What stays in order is completion: a status entry is written once every
 //! request enqueued before it on its queue has finished, with the first
-//! failure in queue order since the status before, or success.
+//! failure in queue order since the status before, or success. Where a
+//! request writes is asked of the streamed levels' tokens at its enqueue:
+//! a request into one of their buffers holds its memory to its end and
+//! says what it brought before any status after it is written, and one at
+//! a token or straddling a buffer is refused unrun.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -17,9 +21,11 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::core::PCWSTR;
 
+use ravana_graphics::resource::tokens::{self, Destination};
+
 use super::request::Request;
 use super::{StatusArray, execute, log, read, tables};
-use crate::com::{self, S_OK, Shared};
+use crate::com::{self, E_INVALIDARG, S_OK, Shared};
 
 /// `RAVANA_DSTORAGE_WORKERS`: how many workers run requests.
 static WORKERS: Number = Number::new("RAVANA_DSTORAGE_WORKERS");
@@ -66,10 +72,11 @@ pub enum Mark {
 }
 
 /// A command a queue holds.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub enum Command {
-    /// A read request, and when it was enqueued, for the streaming log.
-    Read(Request, u64),
+    /// A read request, when it was enqueued, for the streaming log, and
+    /// where its bytes go, asked at its enqueue.
+    Read(Request, u64, Destination),
     /// A mark.
     Mark(Mark),
 }
@@ -98,9 +105,10 @@ struct Lane {
     closed: bool,
     /// Enqueued, not submitted.
     unsubmitted: VecDeque<Command>,
-    /// Submitted reads waiting to start: sequence, request, and when it
-    /// was enqueued and submitted, for the streaming log.
-    reads: VecDeque<(u64, Request, u64, u64)>,
+    /// Submitted reads waiting to start: sequence, request, when it was
+    /// enqueued and submitted, for the streaming log, and where its bytes
+    /// go.
+    reads: VecDeque<(u64, Request, u64, u64, Destination)>,
     /// Submitted marks waiting to be due, by sequence.
     marks: VecDeque<(u64, Mark)>,
     /// Reads running, by sequence, with the range each writes when its
@@ -124,7 +132,7 @@ impl Lane {
 }
 
 /// A read a worker carries out.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub struct Job {
     /// Its queue.
     pub lane: u64,
@@ -138,6 +146,8 @@ pub struct Job {
     pub enqueued: u64,
     /// When it was submitted, for the streaming log.
     pub submitted: u64,
+    /// Where its bytes go, asked at its enqueue.
+    pub destination: Destination,
 }
 
 /// The scheduler's state.
@@ -278,9 +288,9 @@ impl State {
             let sequence = self.next_sequence;
             self.next_sequence += 1;
             match command {
-                Command::Read(request, enqueued) => {
+                Command::Read(request, enqueued, destination) => {
                     lane.reads
-                        .push_back((sequence, request, enqueued, submitted));
+                        .push_back((sequence, request, enqueued, submitted, destination));
                 }
                 Command::Mark(mark) => lane.marks.push_back((sequence, mark)),
             }
@@ -312,7 +322,7 @@ impl State {
             self.refusals += 1;
             return None;
         }
-        let (sequence, request, enqueued, submitted) = lane.reads.pop_front()?;
+        let (sequence, request, enqueued, submitted, destination) = lane.reads.pop_front()?;
         lane.running.insert(sequence, writes_to(&request));
         self.staged += staging;
         let size = u64::from(request.destination_size)
@@ -329,6 +339,7 @@ impl State {
             staging,
             enqueued,
             submitted,
+            destination,
         })
     }
 
@@ -391,7 +402,7 @@ impl State {
         };
         self.lanes.values().any(|lane| {
             lane.unsubmitted.iter().any(
-                |command| matches!(command, Command::Read(request, _) if meets(writes_to(request))),
+                |command| matches!(command, Command::Read(request, ..) if meets(writes_to(request))),
             ) || lane.reads.iter().any(|read| meets(writes_to(&read.1)))
                 || lane.running.values().any(|&range| meets(range))
         })
@@ -418,6 +429,14 @@ impl Default for State {
     }
 }
 
+/// Where `request`'s bytes go, as the streamed levels' tokens answer for
+/// the range it writes by address; title memory for a list of pages.
+pub fn destination_of(request: &Request) -> Destination {
+    writes_to(request).map_or(Destination::Title, |(at, bytes)| {
+        tokens::layer().destination(at, bytes)
+    })
+}
+
 /// The range `request` writes when its destination is an address: none
 /// for a list of pages.
 fn writes_to(request: &Request) -> Option<(usize, usize)> {
@@ -428,12 +447,14 @@ fn writes_to(request: &Request) -> Option<(usize, usize)> {
     Some((request.destination.addr(), bytes))
 }
 
-/// Drops a command that will never run, letting go of what it holds.
+/// Drops a command that will never run, letting go of what it holds, a
+/// read's hold on a buffer of the tokens' among it.
 fn drop_command(command: Command, out: &mut Vec<Completion>) {
     match command {
         Command::Mark(Mark::Status { array, .. }) => out.push(Completion::ReleaseArray(array)),
         Command::Mark(Mark::Signal { fence, .. }) => out.push(Completion::ReleaseFence(fence)),
-        Command::Read(..) | Command::Mark(Mark::Event(_)) => {}
+        Command::Read(_, _, destination) => drop(destination),
+        Command::Mark(Mark::Event(_)) => {}
     }
 }
 
@@ -588,11 +609,13 @@ fn lock(scheduler: &Scheduler) -> MutexGuard<'_, State> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A worker: picks a read, runs it outside the lock, finishes it.
+/// A worker: picks a read, runs it outside the lock, says what it brought
+/// to the tokens' buffer it writes into, then finishes it; one refused at
+/// its enqueue fails unrun.
 fn work() {
     let scheduler = scheduler();
     loop {
-        let job = {
+        let mut job = {
             let mut state = lock(scheduler);
             loop {
                 if let Some(job) = state.pick() {
@@ -604,9 +627,15 @@ fn work() {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
+        let destination = std::mem::replace(&mut job.destination, Destination::Title);
         let began = Instant::now();
-        let result = execute::execute(&job.request, tables::tables);
+        let result = if matches!(destination, Destination::Refused) {
+            Err(E_INVALIDARG)
+        } else {
+            execute::execute(&job.request, tables::tables)
+        };
         log::read_done(&job, began, result);
+        tokens::layer().landed(destination, result.is_ok());
         let mut completions = Vec::new();
         let starved = {
             let mut state = lock(scheduler);

@@ -1,32 +1,70 @@
-//! The launch screen drawn as Ravana's other views are, with the sheet
-//! kit: the title with the game's build and the console, a header of the
-//! card, the display, the game and its saves, then the settings and the
-//! downloads under them, the saves page or the log page, what the row
-//! chosen does, and the keys, each a section of the frame. Text wraps
-//! rather than being cut and every line is as wide as the frame, which is
-//! as wide as the console allows; a console too narrow for the frame gets
-//! the compact form, and a low one loses the header, then what the row
-//! does, then the page's list, keeping the credits, which go only when not
-//! even the row chosen and the keys fit with them. The frame takes the
-//! console's height too: the page's list grows by empty rows, so that the
-//! keys and the credits sit on its last rows.
+//! The launch screen drawn as Ravana's other views are, with the sheet kit,
+//! as a dashboard of two panes: the title with the game's build and the
+//! console; a band of the PC's and the game's facts, lined up with the
+//! panes; the page's list on the left, on the settings page the settings
+//! as a table with each note right after its value and the downloads under
+//! them; on the right the row chosen with every choice and what it comes to
+//! on this PC, then what Enter will do, step by step; what the row does in
+//! a band under the panes; the keys; the credits. The frame is as tall as
+//! its content and never padded: rows the console has to spare go to the
+//! facts first, then to what the row does, then on the settings page to the
+//! newest saves; on a lower console the panes shorten, the list scrolling
+//! around the row chosen and the right pane leaving out its last steps
+//! first, and the credits go only when not even the row chosen and the keys
+//! fit with them. Below 94 columns the right pane folds under the list; a
+//! console too narrow for a frame gets the same in the compact form. Text
+//! wraps rather than being cut, and a note leaves out its last parts whole.
 
 use std::time::SystemTime;
 
-use ravana_core::panel::{self, Mark, Palette, Piece, Tone};
-use ravana_core::sheet::{Row, Sheet};
+use ravana_core::panel::{self, DIVIDER, Mark, Palette, Piece, Tone};
+use ravana_core::sheet::{self, Fact, Row, Sheet};
 use ravana_sys::clock::Local;
 
 use super::logs::{Count, Log};
-use super::model::{self, Row as Setting};
+use ravana_core::choices::{self, Choice, Handed, NOT_YET, Shown};
+
+use super::model::{self, Row as Item};
+use super::plan::{self, Plan, Step, Topic};
 use super::saves::{self, Backup};
 use super::{Action, Build, Opening, Page, Screen};
+use crate::get::Extra;
 
 /// The columns of a setting's name, the space after it included.
 const NAME: usize = 18;
 
-/// Saves listed on the saves page, at most.
+/// The left pane's columns on a console of [`WIDE`] columns or fewer.
+const LEFT: usize = 50;
+
+/// The most columns the left pane grows to.
+const LEFT_MOST: usize = 68;
+
+/// The console's columns past which the left pane grows, a column for every
+/// two more.
+const WIDE: usize = 118;
+
+/// The narrowest right pane: with less, the right pane folds under the
+/// list.
+const RIGHT_LEAST: usize = 36;
+
+/// The newest saves the band under the facts lists, at most.
+const SAVES_BAND: usize = 4;
+
+/// Saves the saves page lists, at most.
 const SAVES_SHOWN: usize = 4;
+
+/// The columns a game setting's value and its note take in the list, beside
+/// its name.
+const GAME_VALUE: usize = 20;
+
+/// The rows a long list keeps when folded before the section of the row
+/// chosen under it shortens: as many as the settings page lists.
+const LIST_LEAST: usize = 15;
+
+/// The lines of a frame besides its panes and keys: the top, the title, the
+/// rules above and under the panes, the credits with their rule, and the
+/// bottom.
+const FRAME_LINES: usize = 7;
 
 /// What the log page says when the logs folder holds no log of the game's
 /// starts.
@@ -37,17 +75,84 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// How much of the screen is drawn, the most first.
+/// An entry of the left pane's list.
+#[derive(Debug, Clone)]
+enum Entry {
+    /// A row.
+    Row(Row),
+    /// A rule across the pane between two blocks.
+    Rule,
+}
+
+/// The right pane of a page, or its section under the list when folded.
+#[derive(Debug, Clone)]
+struct Pane {
+    /// The row chosen, bold, with what it is by default or holds on its
+    /// right.
+    heading: Row,
+    /// The choices of the row chosen, or what the page lists, a row each.
+    choices: Vec<Row>,
+    /// The choice set, kept in view as the choices narrow.
+    current: Option<usize>,
+    /// The choices on one line, the one set in accent, for the folded
+    /// form; none where they stay a row each.
+    inline: Option<Vec<Piece>>,
+    /// What Enter does.
+    plans: Vec<Plan>,
+    /// Whether the pane is shown whole, the panes as tall as it needs, as
+    /// for a page with few steps; else what Enter does fills the panes'
+    /// height, as many steps as it leaves room for.
+    whole: bool,
+}
+
+/// A page as the layouts place it, its rows made for the widths of its
+/// panes.
+#[derive(Debug, Clone)]
+struct View {
+    /// The title's words.
+    words: &'static str,
+    /// The title's context: the game's build and the console.
+    context: String,
+    /// The facts, two to a line, the left ones under the left pane and the
+    /// right ones under the right.
+    facts: Vec<(Fact, Fact)>,
+    /// The newest saves, a row each, for the band past the full frame.
+    saves: Vec<Row>,
+    /// The left pane's list.
+    list: Vec<Entry>,
+    /// The entry of the list chosen.
+    chosen: usize,
+    /// The right pane.
+    pane: Pane,
+    /// What the row chosen does, or the news when there is any, in its
+    /// tone.
+    about: (Tone, String),
+    /// What each of the page's rows does, for the height of the band under
+    /// the panes.
+    abouts: Vec<String>,
+    /// The keys.
+    keys: Row,
+    /// What the step of the setting chosen tells of, kept among the steps.
+    topic: Option<Topic>,
+}
+
+/// How a frame of two panes is filled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Parts {
-    /// Every section.
-    All,
-    /// Every section but the header.
-    Lower,
-    /// The settings or the saves page's actions, and the keys.
-    Bare,
-    /// The row chosen and the keys.
-    Least,
+struct Layout {
+    /// The lines it takes.
+    height: usize,
+    /// The facts' lines of pairs shown.
+    facts: usize,
+    /// Whether the facts go on in the title's section.
+    joined: bool,
+    /// Whether what the row does has a band of its own under the panes.
+    band: bool,
+    /// The newest saves in their band.
+    saves: usize,
+    /// The panes' height.
+    panes: usize,
+    /// Whether the credits are shown.
+    credits: bool,
 }
 
 /// A piece of text in a tone.
@@ -55,17 +160,11 @@ fn piece(tone: Tone, text: impl Into<String>) -> Piece {
     (tone, text.into())
 }
 
-/// The quiet dot between facts on one line.
-fn dot() -> Piece {
-    piece(Tone::Quiet, " · ")
-}
-
-/// The screen's lines for a console `columns` wide and `rows` high:
-/// framed, or in the compact form on a console of [`panel::NARROWEST`]
-/// columns or fewer; the most of the screen that leaves the console's last
-/// row free, cut only on a console too low for its least. A frame fills
-/// every row above that last one, the page's list growing by the rows the
-/// rest leaves.
+/// The screen's lines for a console `columns` wide and `rows` high: two
+/// panes on a console of 94 columns or more, the right pane folded under
+/// the list on a narrower frame, the compact form on a console of
+/// [`panel::NARROWEST`] columns or fewer; never more lines than leave the
+/// console's last row free.
 pub(crate) fn render(
     screen: &Screen,
     columns: usize,
@@ -73,85 +172,914 @@ pub(crate) fn render(
     palette: &Palette,
 ) -> Vec<String> {
     let room = rows.saturating_sub(1).max(1);
-    let width = panel::frame_width(columns);
-    let inner = width.map_or_else(|| columns.saturating_sub(1).max(1), |width| width - 4);
-    let draw = |parts: Parts, credits: bool, spare: usize| {
-        let sheet = sheet(screen, parts, inner, spare).credits(credits);
-        if width.is_some() {
-            sheet.framed(columns, palette)
-        } else {
-            sheet.compact(columns, palette)
+    let mut lines = match panel::frame_width(columns) {
+        Some(width) => {
+            let inner = width - 4;
+            let left = page_left(screen, columns, inner);
+            if inner >= left + DIVIDER + RIGHT_LEAST {
+                two_panes(screen, inner, left, room).framed(columns, palette)
+            } else {
+                folded(screen, inner, room, true).framed(columns, palette)
+            }
+        }
+        None => {
+            folded(screen, columns.saturating_sub(1).max(1), room, false).compact(columns, palette)
         }
     };
-    let mut lines = Vec::new();
-    for (parts, credits) in [
-        (Parts::All, true),
-        (Parts::Lower, true),
-        (Parts::Bare, true),
-        (Parts::Least, true),
-        (Parts::Least, false),
-    ] {
-        lines = draw(parts, credits, 0);
-        if lines.len() <= room {
-            return match width {
-                Some(_) if lines.len() < room => draw(parts, credits, room - lines.len()),
-                _ => lines,
-            };
-        }
-    }
     lines.truncate(room);
     lines
 }
 
-/// The screen as a sheet of `parts`, its text `inner` columns wide, the
-/// page's list, its last block that holds any row, grown by `spare` empty
-/// rows.
-fn sheet(screen: &Screen, parts: Parts, inner: usize, spare: usize) -> Sheet {
-    let (words, header, mut blocks) = match screen.page {
-        Page::Settings => (
-            "ready to play",
-            settings_header(screen),
-            setting_blocks(screen, parts),
-        ),
-        Page::Saves => (
-            "saves",
-            saves_header(screen),
-            match parts {
-                Parts::All | Parts::Lower => vec![saves_rows(screen), action_rows(screen, parts)],
-                Parts::Bare | Parts::Least => vec![action_rows(screen, parts)],
-            },
-        ),
-        Page::Log => (
-            "logs",
-            log_header(screen),
-            match parts {
-                Parts::All | Parts::Lower if screen.logs.listed.is_empty() => vec![
-                    vec![Row::item(Mark::Waiting, NO_LOGS, "")],
-                    opening_rows(screen, parts),
-                ],
-                Parts::All | Parts::Lower | Parts::Bare | Parts::Least => {
-                    vec![opening_rows(screen, parts)]
-                }
-            },
-        ),
-    };
-    blocks.retain(|rows| !rows.is_empty());
-    if let Some(list) = blocks.last_mut() {
-        list.extend(std::iter::repeat_n(Row::text(Vec::new()), spare));
+/// The left pane's width on a console `columns` wide: [`LEFT`] to
+/// [`WIDE`] columns, then a column more for every two, to [`LEFT_MOST`].
+fn left_width(columns: usize) -> usize {
+    LEFT + (columns.saturating_sub(WIDE) / 2).min(LEFT_MOST - LEFT)
+}
+
+/// The left pane's width for the page `screen` shows on a console
+/// `columns` wide, its frame `inner` columns wide inside: the game settings
+/// page's as wide as its longest name and a value need, while the right
+/// pane keeps its least; every other page's as [`left_width`] gives.
+fn page_left(screen: &Screen, columns: usize, inner: usize) -> usize {
+    match screen.page {
+        Page::Game => {
+            let longest = screen
+                .offered
+                .iter()
+                .map(|setting| setting.label.chars().count())
+                .max()
+                .unwrap_or(0);
+            (2 + longest + GAME_VALUE)
+                .min(inner.saturating_sub(DIVIDER + RIGHT_LEAST))
+                .max(LEFT)
+        }
+        Page::Settings | Page::Saves | Page::Log => left_width(columns),
     }
-    let mut sheet = Sheet::new(words).context(&context(screen));
-    if parts == Parts::All {
-        for (label, value) in header {
-            sheet = sheet.label(label, value);
+}
+
+/// The screen as two panes in a frame `inner` columns wide inside, the left
+/// pane `left` of them, at most `room` lines tall: the layout that takes the
+/// most lines, the facts and what the row does added to the panes as they
+/// fit, ties going to more facts, the newest saves past them; or the panes
+/// shortened on a console too low for the least. A list longer than what
+/// the right pane fills scrolls in the right pane's height, the panes
+/// fitted to the room the rest leaves.
+fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
+    let right = inner - left - DIVIDER;
+    let view = View::of(screen, left, right);
+    let pairs: Vec<usize> = view
+        .facts
+        .iter()
+        .map(|(first, second)| sheet::pair_height(first, second, left, inner))
+        .collect();
+    let keys = view.keys.height(inner);
+    let band = band_rows(&view, inner);
+    let in_pane = about_rows(&view.about, right);
+    let panes_for = |about: usize, others: usize| {
+        let full = right_full(&view.pane, about, right);
+        let least = right_least(&view.pane, about, right, view.topic);
+        if view.pane.whole {
+            Some(view.list.len().max(full))
+        } else if view.list.len() > full {
+            Some(full.min(room.saturating_sub(others))).filter(|&panes| panes >= least.max(1))
+        } else {
+            Some(view.list.len().max(least))
+        }
+    };
+    let mut best: Option<Layout> = None;
+    for facts in 0..=pairs.len() {
+        for joined in [false, true] {
+            if joined && facts != 1 {
+                continue;
+            }
+            for with_band in [false, true] {
+                let others = FRAME_LINES
+                    + keys
+                    + pairs[..facts].iter().sum::<usize>()
+                    + usize::from(facts > 0 && !joined)
+                    + if with_band { band.len() + 1 } else { 0 };
+                let Some(panes) = panes_for(if with_band { 0 } else { in_pane.len() }, others)
+                else {
+                    continue;
+                };
+                let height = others + panes;
+                let better = best.is_none_or(|best| {
+                    (height, facts, with_band, !joined)
+                        > (best.height, best.facts, best.band, !best.joined)
+                });
+                if height <= room && better {
+                    best = Some(Layout {
+                        height,
+                        facts,
+                        joined,
+                        band: with_band,
+                        saves: 0,
+                        panes,
+                        credits: true,
+                    });
+                }
+            }
         }
     }
-    for rows in blocks {
-        sheet = sheet.block(rows);
+    let layout = match best {
+        Some(mut layout) => {
+            let spare = room - layout.height;
+            if layout.facts == pairs.len() && layout.band && spare > 1 {
+                layout.saves = (spare - 1).min(view.saves.len()).min(SAVES_BAND);
+            }
+            layout
+        }
+        None => shortened(room, keys),
+    };
+    let mut sheet = Sheet::new(view.words).context(&view.context);
+    if layout.facts > 0 {
+        sheet = sheet.pairs(view.facts[..layout.facts].to_vec(), left);
+        if layout.joined {
+            sheet = sheet.joined();
+        }
     }
-    if matches!(parts, Parts::All | Parts::Lower) {
-        sheet = sheet.block(about_rows(screen, inner));
+    if layout.saves > 0 {
+        sheet = sheet.block(view.saves[..layout.saves].to_vec());
     }
-    sheet.block(vec![keys(screen)])
+    let about: &[Row] = if layout.band { &[] } else { &in_pane };
+    sheet = sheet.panes(
+        left_blocks(&view.list, view.chosen, layout.panes),
+        right_rows(&view.pane, about, layout.panes, right, view.topic),
+        left,
+    );
+    if layout.band {
+        sheet = sheet.block(band);
+    }
+    sheet.block(vec![view.keys]).credits(layout.credits)
+}
+
+/// The layout of a console `room` lines tall, too low for the panes' own
+/// height, its keys `keys` lines: the panes as tall as the rest leaves,
+/// the credits kept while the panes keep a row.
+fn shortened(room: usize, keys: usize) -> Layout {
+    let with_credits = room.saturating_sub(FRAME_LINES + keys);
+    let (panes, credits) = if with_credits >= 1 {
+        (with_credits, true)
+    } else {
+        (room.saturating_sub(FRAME_LINES - 2 + keys).max(1), false)
+    };
+    Layout {
+        height: room,
+        facts: 0,
+        joined: false,
+        band: false,
+        saves: 0,
+        panes,
+        credits,
+    }
+}
+
+/// The screen with its right pane folded under the list, `inner` columns
+/// wide, framed when `framed` and compact otherwise, at most `room` lines
+/// tall: the facts a row each, as many as fit once the right pane has its
+/// least, then the rest of its steps; on a lower console the right pane
+/// shortens, then goes, then the list scrolls, then the credits go.
+fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
+    let mut view = View::of(screen, inner, inner);
+    if let Some(inline) = view.pane.inline.take() {
+        let lines = panel::wrap_pieces(&inline, inner, inner);
+        view.pane.current = lines
+            .iter()
+            .position(|line| line.iter().any(|(_, text)| text.contains('●')));
+        view.pane.choices = lines.into_iter().map(Row::text).collect();
+    }
+    let facts: Vec<Fact> = view
+        .facts
+        .iter()
+        .map(|(first, _)| first)
+        .chain(view.facts.iter().map(|(_, second)| second))
+        .filter(|fact| !fact.is_empty())
+        .cloned()
+        .collect();
+    let heights: Vec<usize> = facts.iter().map(|fact| fact.height(inner)).collect();
+    let keys = view.keys.height(inner);
+    let about = about_rows(&view.about, inner);
+    let list = view.list.len();
+    let full = right_full(&view.pane, about.len(), inner);
+    let least = if view.pane.whole {
+        full
+    } else {
+        right_least(&view.pane, about.len(), inner, view.topic)
+    };
+    let total = |facts: usize, list: usize, right: usize, credits: bool| {
+        let sections = [1, facts, list, right, keys];
+        let count = sections.iter().filter(|&&lines| lines > 0).count();
+        let sum: usize = sections.iter().sum();
+        if framed {
+            2 + sum + count - 1 + 2 * usize::from(credits)
+        } else {
+            sum + count - 2
+        }
+    };
+    let facts_lines = |shown: usize| heights[..shown].iter().sum::<usize>();
+    let floor = list.min(LIST_LEAST);
+    let (shown, list, right, credits) = if total(0, list, least, framed) <= room {
+        let shown = (0..=facts.len())
+            .rev()
+            .find(|&shown| total(facts_lines(shown), list, least, framed) <= room)
+            .unwrap_or(0);
+        let spare = room - total(facts_lines(shown), list, least, framed);
+        (shown, list, (least + spare).min(full), framed)
+    } else if let Some(rows) = (floor..list)
+        .rev()
+        .find(|&rows| total(0, rows, least, framed) <= room)
+    {
+        (0, rows, least, framed)
+    } else if let Some(right) = (1..least)
+        .rev()
+        .find(|&right| total(0, floor, right, framed) <= room)
+    {
+        (0, floor, right, framed)
+    } else if total(0, floor, 0, framed) <= room {
+        (0, floor, 0, framed)
+    } else {
+        let credits = framed && total(0, 1, 0, true) <= room;
+        let least = total(0, 1, 0, credits);
+        (0, (room + 1).saturating_sub(least).max(1), 0, credits)
+    };
+    let mut sheet = Sheet::new(view.words).context(&view.context);
+    for fact in &facts[..shown] {
+        sheet = sheet.label(&fact.label, fact.value.clone());
+    }
+    for block in left_blocks(&view.list, view.chosen, list) {
+        sheet = sheet.block(block);
+    }
+    if right > 0 {
+        sheet = sheet.block(right_rows(&view.pane, &about, right, inner, view.topic));
+    }
+    sheet.block(vec![view.keys]).credits(credits)
+}
+
+/// The least lines of the right pane `width` columns wide with `about`
+/// lines of what the row does in it: its heading, those lines, every
+/// choice, the first heading of what Enter does and the step of the
+/// setting chosen, which tells of `topic`.
+fn right_least(pane: &Pane, about: usize, width: usize, topic: Option<Topic>) -> usize {
+    let first = pane.plans.first().map_or(0, |plan| {
+        1 + plan
+            .steps
+            .iter()
+            .find(|step| topic.is_some() && step.topic == topic)
+            .map_or(0, |step| step_rows(step, width).len())
+    });
+    pane.heading.height(width) + about + pane.choices.len() + first
+}
+
+/// The most lines the right pane `width` columns wide takes with `about`
+/// lines of what the row does in it: all it has.
+fn right_full(pane: &Pane, about: usize, width: usize) -> usize {
+    let plans: usize = pane
+        .plans
+        .iter()
+        .map(|plan| {
+            1 + plan
+                .steps
+                .iter()
+                .map(|step| step_rows(step, width).len())
+                .sum::<usize>()
+        })
+        .sum();
+    pane.heading.height(width) + about + pane.choices.len() + plans
+}
+
+/// The right pane's rows for `height` lines, `width` columns wide, with
+/// `about`'s rows of what the row does: its heading, those rows, the
+/// choices and what Enter does, as many steps as fit, the step telling of
+/// `topic` always among them. With too few lines the steps go first, the
+/// last first, then their headings, then the choices narrow around the one
+/// set, then what the row does goes.
+fn right_rows(
+    pane: &Pane,
+    about: &[Row],
+    height: usize,
+    width: usize,
+    topic: Option<Topic>,
+) -> Vec<Row> {
+    let mut budget = height.saturating_sub(pane.heading.height(width));
+    let choices = pane.choices.len();
+    let (about, shown) = if budget >= about.len() + choices {
+        (about, choices)
+    } else if budget > about.len() {
+        (about, budget - about.len())
+    } else {
+        (&about[..0], choices.min(budget))
+    };
+    budget -= about.len() + shown;
+    let mut rows = vec![pane.heading.clone()];
+    rows.extend(about.iter().cloned());
+    rows.extend(window(&pane.choices, pane.current, shown));
+    rows.extend(plan_rows(&pane.plans, budget, width, topic));
+    rows
+}
+
+/// `shown` rows of `rows` around the one at `current`, or from the first.
+fn window(rows: &[Row], current: Option<usize>, shown: usize) -> Vec<Row> {
+    if shown >= rows.len() {
+        return rows.to_vec();
+    }
+    let at = current.unwrap_or(0);
+    let start = at
+        .saturating_sub(shown.saturating_sub(1) / 2)
+        .min(rows.len() - shown);
+    rows[start..start + shown].to_vec()
+}
+
+/// The rows of `plans` in `budget` lines, `width` columns wide: each
+/// plan's heading, then its steps in their order, those that fit, the step
+/// telling of `topic` kept first; the last plan's steps go before an
+/// earlier one's.
+fn plan_rows(plans: &[Plan], budget: usize, width: usize, topic: Option<Topic>) -> Vec<Row> {
+    let mut budget = budget;
+    let mut rows = Vec::new();
+    for plan in plans {
+        if budget == 0 {
+            break;
+        }
+        rows.push(plan_heading(plan));
+        budget -= 1;
+        let steps: Vec<(Vec<Row>, bool)> = plan
+            .steps
+            .iter()
+            .map(|step| {
+                (
+                    step_rows(step, width),
+                    topic.is_some() && step.topic == topic,
+                )
+            })
+            .collect();
+        let kept = steps
+            .iter()
+            .find(|(_, chosen)| *chosen)
+            .map_or(0, |(lines, _)| lines.len());
+        let kept = if kept <= budget { kept } else { 0 };
+        budget -= kept;
+        for (lines, chosen) in steps {
+            if chosen && kept > 0 {
+                rows.extend(lines);
+            } else if lines.len() <= budget {
+                budget -= lines.len();
+                rows.extend(lines);
+            }
+        }
+    }
+    rows
+}
+
+/// The heading of what Enter does: the key in bold and what it does.
+fn plan_heading(plan: &Plan) -> Row {
+    let mut pieces = Vec::new();
+    if plan.then {
+        pieces.push(piece(Tone::Plain, "then "));
+    }
+    pieces.push(piece(Tone::Bold, "Enter"));
+    pieces.push(piece(Tone::Plain, format!(" {}", plan.does)));
+    Row::text(pieces)
+}
+
+/// A step's rows `width` columns wide: a quiet mark, then its text in its
+/// tone, wrapped under itself.
+fn step_rows(step: &Step, width: usize) -> Vec<Row> {
+    panel::wrap(&step.text, width.saturating_sub(2).max(1))
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let mark = if index == 0 { "· " } else { "  " };
+            Row::text(vec![piece(Tone::Quiet, mark), piece(step.tone, line)])
+        })
+        .collect()
+}
+
+/// What the row does, or the news, wrapped `width` columns wide, a row
+/// to a line.
+fn about_rows(about: &(Tone, String), width: usize) -> Vec<Row> {
+    let (tone, text) = about;
+    panel::wrap(text, width)
+        .into_iter()
+        .map(|line| Row::text(vec![piece(*tone, line)]))
+        .collect()
+}
+
+/// The band of what the row does under the panes, `inner` columns wide: as
+/// many lines as the longest of what the page's rows do takes, so the frame
+/// keeps its height as the choice moves, a shorter text set over all of
+/// them rather than leaving a line empty; news longer than that takes the
+/// lines it needs.
+fn band_rows(view: &View, inner: usize) -> Vec<Row> {
+    let (tone, text) = &view.about;
+    let tallest = view
+        .abouts
+        .iter()
+        .map(|about| panel::wrap(about, inner).len())
+        .max()
+        .unwrap_or(1);
+    let natural = panel::wrap(text, inner);
+    let lines = if natural.len() >= tallest {
+        natural
+    } else {
+        balanced(text, inner, tallest)
+    };
+    lines
+        .into_iter()
+        .map(|line| Row::text(vec![piece(*tone, line)]))
+        .collect()
+}
+
+/// `text` wrapped over `lines` lines at most, as narrow as that allows and
+/// at most `width` columns wide, so a short text spreads over them.
+fn balanced(text: &str, width: usize, lines: usize) -> Vec<String> {
+    let (mut low, mut high) = (1, width.max(1));
+    while low < high {
+        let middle = low.midpoint(high);
+        if panel::wrap(text, middle).len() <= lines {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    panel::wrap(text, low)
+}
+
+/// The left pane's blocks for `height` lines: the list whole when it fits,
+/// else scrolled around the entry `chosen`, a block between each two rules.
+fn left_blocks(list: &[Entry], chosen: usize, height: usize) -> Vec<Vec<Row>> {
+    let mut blocks = vec![Vec::new()];
+    for entry in scrolled(list, chosen, height) {
+        match entry {
+            Entry::Rule => blocks.push(Vec::new()),
+            Entry::Row(row) => {
+                if let Some(block) = blocks.last_mut() {
+                    block.push(row);
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// `list` in `height` lines: whole when it fits; else the entries around
+/// `chosen`, kept in view, with a quiet row at each end cut saying how many
+/// rows are left out there.
+fn scrolled(list: &[Entry], chosen: usize, height: usize) -> Vec<Entry> {
+    let total = list.len();
+    if height >= total {
+        return list.to_vec();
+    }
+    let chosen = chosen.min(total.saturating_sub(1));
+    if height <= 1 {
+        return list.get(chosen).cloned().into_iter().collect();
+    }
+    let (first, count, above) = if chosen < height - 1 {
+        (0, height - 1, false)
+    } else if chosen >= total - (height - 1) {
+        (total - (height - 1), height - 1, true)
+    } else if height >= 3 {
+        (chosen + 3 - height, height - 2, true)
+    } else {
+        (chosen, 1, false)
+    };
+    let rows = |entries: &[Entry]| {
+        entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Row(_)))
+            .count()
+    };
+    let mut shown = Vec::with_capacity(height);
+    if above {
+        shown.push(more(rows(&list[..first]), " above"));
+    }
+    shown.extend(list[first..first + count].iter().cloned());
+    let after = &list[first + count..];
+    if !after.is_empty() {
+        shown.push(more(rows(after), ""));
+    }
+    shown
+}
+
+/// A quiet row saying `count` more rows are left out, `place` saying
+/// where.
+fn more(count: usize, place: &str) -> Entry {
+    Entry::Row(Row::text(vec![piece(
+        Tone::Quiet,
+        format!("  and {count} more{place}"),
+    )]))
+}
+
+/// `shown`'s note after its value, behind a quiet dot, in `room` columns
+/// with the dot: as many of its parts as fit in `tone`, else its brief,
+/// else none.
+fn note(shown: &Shown, room: usize, tone: Tone) -> Vec<Piece> {
+    let room = room.saturating_sub(3);
+    let parts: Vec<Piece> = shown
+        .note
+        .iter()
+        .map(|part| piece(tone, part.clone()))
+        .collect();
+    let mut fitted = panel::fit_parts(&parts, room);
+    if fitted.is_empty() {
+        if shown.brief.is_empty() || shown.brief.chars().count() > room {
+            return Vec::new();
+        }
+        fitted = vec![piece(tone, shown.brief.clone())];
+    }
+    let mut pieces = vec![piece(Tone::Quiet, " · ")];
+    pieces.extend(fitted);
+    pieces
+}
+
+/// The row of setting `row` in the table, which reads as `shown`, `width`
+/// columns wide: a mark when `chosen`, the name, the value, and its note
+/// right after it. A chosen setting's value sits between marks that say
+/// the arrows change it; a chosen download's is bold, as Enter acts on it
+/// and the arrows do not; what this build cannot honour yet is quiet.
+fn setting_row(row: Item, chosen: bool, shown: &Shown, width: usize) -> Row {
+    let get = matches!(row, Item::Get(_));
+    let (name_tone, value_tone, value) = match (chosen, row.honoured(), get) {
+        (true, true, false) => (Tone::Bold, Tone::Accent, format!("< {} >", shown.value)),
+        (true, true, true) => (Tone::Bold, Tone::Bold, format!("  {}", shown.value)),
+        (false, true, _) => (Tone::Plain, Tone::Plain, format!("  {}", shown.value)),
+        (_, false, _) => (Tone::Quiet, Tone::Quiet, format!("  {}", shown.value)),
+    };
+    let mut pieces = vec![
+        mark(chosen),
+        piece(name_tone, format!("{:<NAME$}", row.label())),
+        piece(value_tone, value),
+    ];
+    let used = panel::pieces_width(&pieces);
+    pieces.extend(note(shown, width.saturating_sub(used), Tone::Quiet));
+    Row::text(pieces)
+}
+
+/// The mark at the start of a row of a list: the accent's when `chosen`.
+fn mark(chosen: bool) -> Piece {
+    if chosen {
+        piece(Tone::Accent, "» ")
+    } else {
+        piece(Tone::Plain, "  ")
+    }
+}
+
+/// A row of a list with `text`, its words, and `note` after it: marked
+/// when `chosen`, its words bold then.
+fn listed(chosen: bool, text: String, shown: &Shown, width: usize) -> Row {
+    let mut pieces = vec![
+        mark(chosen),
+        piece(if chosen { Tone::Bold } else { Tone::Plain }, text),
+    ];
+    let used = panel::pieces_width(&pieces);
+    pieces.extend(note(shown, width.saturating_sub(used), Tone::Quiet));
+    Row::text(pieces)
+}
+
+/// The row of `choice` among choices whose words take `column` columns,
+/// `width` columns wide: the one set marked and in accent, its note plain;
+/// the rest plain, their notes quiet; one a start does not honour quiet.
+fn choice_row(choice: &Choice, column: usize, width: usize) -> Row {
+    let (mark_tone, words_tone, note_tone) = match (choice.current, choice.honoured) {
+        (true, true) => (Tone::Accent, Tone::Accent, Tone::Plain),
+        (false, true) => (Tone::Plain, Tone::Plain, Tone::Quiet),
+        (_, false) => (Tone::Quiet, Tone::Quiet, Tone::Quiet),
+    };
+    let mark = if choice.current { "● " } else { "  " };
+    let words = format!("{:<column$}", choice.shown.value);
+    let room = width.saturating_sub(2 + column);
+    let parts: Vec<Piece> = choice
+        .shown
+        .note
+        .iter()
+        .map(|part| piece(note_tone, part.clone()))
+        .collect();
+    let mut pieces = vec![piece(mark_tone, mark), piece(words_tone, words)];
+    let fitted = panel::fit_parts(&parts, room);
+    if !fitted.is_empty() {
+        pieces.extend(fitted);
+    } else if !choice.shown.brief.is_empty() && choice.shown.brief.chars().count() <= room {
+        pieces.push(piece(note_tone, choice.shown.brief.clone()));
+    }
+    Row::text(pieces)
+}
+
+/// The choices of `listed` on one line, each glued, the one set marked and
+/// in accent, quiet dots between.
+fn inline_choices(listed: &[Choice]) -> Vec<Piece> {
+    let parts: Vec<Piece> = listed
+        .iter()
+        .map(|choice| {
+            if choice.current {
+                piece(
+                    if choice.honoured {
+                        Tone::Accent
+                    } else {
+                        Tone::Quiet
+                    },
+                    format!("● {}", choice.shown.value),
+                )
+            } else {
+                piece(
+                    if choice.honoured {
+                        Tone::Plain
+                    } else {
+                        Tone::Quiet
+                    },
+                    choice.shown.value.clone(),
+                )
+            }
+        })
+        .collect();
+    panel::glued_parts(&parts)
+}
+
+/// A row of plain text `width` columns wide, a row to a line, set in two
+/// columns, in `tone`.
+fn text_rows(text: &str, tone: Tone, width: usize) -> Vec<Row> {
+    panel::wrap(text, width.saturating_sub(2).max(1))
+        .into_iter()
+        .map(|line| Row::text(vec![piece(tone, format!("  {line}"))]))
+        .collect()
+}
+
+impl View {
+    /// The page `screen` shows, its left pane `left` columns wide and its
+    /// right pane `right`.
+    fn of(screen: &Screen, left: usize, right: usize) -> Self {
+        match screen.page {
+            Page::Settings => settings_view(screen, left, right),
+            Page::Saves => saves_view(screen, left, right),
+            Page::Log => log_view(screen, left, right),
+            Page::Game => game_view(screen, left, right),
+        }
+    }
+}
+
+/// The about of `screen`: its news when there is any, else `text` quietly.
+fn about_of(screen: &Screen, text: String) -> (Tone, String) {
+    screen.news.clone().unwrap_or((Tone::Quiet, text))
+}
+
+/// The settings page: the facts, the settings and the downloads, and the
+/// setting chosen with its choices and what Enter does.
+fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
+    let here = screen.here();
+    let mut list = Vec::new();
+    let mut chosen = 0;
+    for (index, &row) in Item::ALL.iter().enumerate() {
+        if matches!(row, Item::Get(_)) && !list.iter().any(|entry| matches!(entry, Entry::Rule)) {
+            list.push(Entry::Rule);
+        }
+        if index == screen.row {
+            chosen = list.len();
+        }
+        let shown = model::shown(row, &screen.config, here);
+        list.push(Entry::Row(setting_row(
+            row,
+            index == screen.row,
+            &shown,
+            left,
+        )));
+    }
+    let row = Item::ALL
+        .get(screen.row)
+        .copied()
+        .unwrap_or(Item::Setting(choices::Setting::Upscaling));
+    View {
+        words: "ready to play",
+        context: context(screen),
+        facts: settings_facts(screen),
+        saves: saves_band(screen),
+        list,
+        chosen,
+        pane: settings_pane(screen, row, right),
+        about: about_of(screen, row.about().to_owned()),
+        abouts: Item::ALL.iter().map(|row| row.about().to_owned()).collect(),
+        keys: keys(screen),
+        topic: Topic::of(row),
+    }
+}
+
+/// The right pane of the setting `row`, `width` columns wide: its name and
+/// what it is by default, not in this build yet, or for a download the
+/// release; every choice with what it comes to; and what Enter does. A
+/// download that is here says where it is kept and what uses it.
+fn settings_pane(screen: &Screen, row: Item, width: usize) -> Pane {
+    let here = screen.here();
+    let detail = match row {
+        Item::Get(extra) => extra.release(),
+        _ if !row.honoured() => NOT_YET.to_owned(),
+        Item::Setting(_) => model::default_words(row, &screen.config, here).unwrap_or_default(),
+    };
+    let heading = Row::line(vec![piece(Tone::Bold, row.label())], &detail);
+    let listed = model::choices(row, &screen.config, here);
+    let column = listed
+        .iter()
+        .map(|choice| choice.shown.value.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let mut choices: Vec<Row> = listed
+        .iter()
+        .map(|choice| choice_row(choice, column, width))
+        .collect();
+    if let Item::Get(extra) = row
+        && screen.kept.contains(&extra)
+    {
+        choices.extend(text_rows(
+            "ready: kept in Ravana's data folder",
+            Tone::Plain,
+            width,
+        ));
+        choices.extend(text_rows(uses(extra), Tone::Plain, width));
+    }
+    Pane {
+        heading,
+        current: listed.iter().position(|choice| choice.current),
+        inline: (!listed.is_empty()).then(|| inline_choices(&listed)),
+        choices,
+        plans: plan::settings(screen),
+        whole: false,
+    }
+}
+
+/// What uses `extra` once its files are here.
+const fn uses(extra: Extra) -> &'static str {
+    match extra {
+        Extra::Dlss => "DLSS upscaling and frame generation use it",
+        Extra::Fsr => "nothing uses it yet",
+        Extra::D3d12 => "used where Windows' own is older",
+    }
+}
+
+/// The settings page's facts, two to a line: the card and the display, the
+/// card's memory and driver and the saves, the game and the backups, the
+/// settings file and the logs of the last start.
+fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
+    let pc = &screen.pc;
+    let card = match &pc.card {
+        Some(card) => vec![piece(Tone::Plain, card.as_str())],
+        None => vec![piece(Tone::Quiet, "no graphics card found")],
+    };
+    let display = match (pc.display, pc.refresh) {
+        (Some((width, height)), Some(hertz)) => panel::glued_parts(&[
+            piece(Tone::Plain, format!("{width}x{height}")),
+            piece(Tone::Plain, format!("{hertz:.0} Hz")),
+        ]),
+        (Some((width, height)), None) => vec![piece(Tone::Plain, format!("{width}x{height}"))],
+        (None, _) => vec![piece(Tone::Quiet, "none found")],
+    };
+    let mut memory = Vec::new();
+    if let Some(gigabytes) = pc.card_gigabytes() {
+        memory.push(piece(Tone::Plain, format!("{gigabytes} GB")));
+    }
+    if let Some(driver) = &pc.driver {
+        memory.push(piece(Tone::Plain, format!("driver {driver}")));
+    }
+    let game = match &screen.game {
+        Some(game) => vec![piece(Tone::Plain, panel::glued(&game.folder))],
+        None => vec![piece(
+            Tone::Warning,
+            format!("none found: {}", crate::words::FIX),
+        )],
+    };
+    vec![
+        (Fact::new("graphics", card), Fact::new("display", display)),
+        (
+            Fact::new("", panel::glued_parts(&memory)),
+            Fact::new("saves", saves_fact(screen)),
+        ),
+        (
+            Fact::new("game", game),
+            Fact::new("backups", backups_fact(screen)),
+        ),
+        (
+            Fact::new("settings", settings_fact(screen)),
+            Fact::new("logs", logs_fact(screen)),
+        ),
+    ]
+}
+
+/// The saves' fact: how many and when the newest was written; or none yet,
+/// or none without the game.
+fn saves_fact(screen: &Screen) -> Vec<Piece> {
+    let saves = &screen.shelf.saves;
+    let Some(newest) = saves.first() else {
+        return vec![piece(
+            Tone::Quiet,
+            if screen.game.is_none() {
+                "none: the game was not found"
+            } else {
+                "none yet: the game makes them as it plays"
+            },
+        )];
+    };
+    let count = u64::try_from(saves.len()).unwrap_or(u64::MAX);
+    let mut parts = vec![piece(Tone::Plain, panel::counted(count, "save", "saves"))];
+    if let Some(when) = newest
+        .written
+        .and_then(|written| when_words(written, screen.today))
+    {
+        parts.push(piece(Tone::Plain, format!("last written {when}")));
+    }
+    panel::glued_parts(&parts)
+}
+
+/// The backups' fact: how many and when the newest was made, or none yet.
+fn backups_fact(screen: &Screen) -> Vec<Piece> {
+    let copies = &screen.shelf.copies;
+    let Some(newest) = copies.first() else {
+        return vec![piece(Tone::Quiet, "none yet")];
+    };
+    let count = u64::try_from(copies.len()).unwrap_or(u64::MAX);
+    panel::glued_parts(&[
+        piece(Tone::Plain, panel::counted(count, "backup", "backups")),
+        piece(
+            Tone::Plain,
+            format!("last made {}", day_words(newest.made, screen.today)),
+        ),
+    ])
+}
+
+/// The settings file's fact: where changes go, or the file read when
+/// Ravana may not write it.
+fn settings_fact(screen: &Screen) -> Vec<Piece> {
+    match (&screen.file, &screen.config.source) {
+        (Some(file), _) => vec![piece(
+            Tone::Plain,
+            panel::glued(&crate::words::shown_path(file)),
+        )],
+        (None, Some(source)) => panel::glued_parts(&[
+            piece(Tone::Plain, crate::words::shown_path(source)),
+            piece(Tone::Quiet, "read only"),
+        ]),
+        (None, None) => vec![piece(Tone::Quiet, "none: changes last for this start")],
+    }
+}
+
+/// The logs' fact: when the last start was and its warnings and errors as
+/// far as they are counted, or none yet.
+fn logs_fact(screen: &Screen) -> Vec<Piece> {
+    let Some(newest) = screen.logs.listed.first() else {
+        return vec![piece(Tone::Quiet, "none yet: each start writes one")];
+    };
+    let when = newest
+        .written
+        .and_then(|written| when_words(written, screen.today))
+        .unwrap_or_else(|| newest.name());
+    let mut parts = vec![piece(Tone::Plain, format!("last start {when}"))];
+    match &newest.count {
+        Count::Counting => parts.push(piece(Tone::Quiet, "counting")),
+        Count::Counted {
+            warnings: 0,
+            errors: 0,
+        } => parts.push(piece(Tone::Quiet, "no warnings or errors")),
+        Count::Counted { warnings, errors } => {
+            if *errors > 0 {
+                parts.push(piece(
+                    Tone::Failed,
+                    panel::counted(*errors, "error", "errors"),
+                ));
+            }
+            if *warnings > 0 {
+                parts.push(piece(
+                    Tone::Warning,
+                    panel::counted(*warnings, "warning", "warnings"),
+                ));
+            }
+        }
+        Count::Unread(_) => parts.push(piece(Tone::Quiet, "not counted")),
+    }
+    panel::glued_parts(&parts)
+}
+
+/// The newest saves, a row each under one label: the name, its size and
+/// when it was written.
+fn saves_band(screen: &Screen) -> Vec<Row> {
+    screen
+        .shelf
+        .saves
+        .iter()
+        .take(SAVES_BAND)
+        .enumerate()
+        .map(|(index, save)| {
+            let label = if index == 0 { "newest" } else { "" };
+            let mut pieces = vec![
+                piece(Tone::Quiet, format!("{label:<10}")),
+                piece(Tone::Plain, save.name.clone()),
+                piece(Tone::Quiet, " · "),
+                piece(Tone::Plain, panel::bytes(save.size)),
+            ];
+            if let Some(when) = save
+                .written
+                .and_then(|written| when_words(written, screen.today))
+            {
+                pieces.push(piece(Tone::Quiet, " · "));
+                pieces.push(piece(Tone::Plain, format!("written {when}")));
+            }
+            Row::text(pieces)
+        })
+        .collect()
 }
 
 /// The title's context: the game's build once read, and the console.
@@ -165,197 +1093,6 @@ fn context(screen: &Screen) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" · ")
-}
-
-/// The settings page's header: the card, the display, the game and its
-/// saves.
-fn settings_header(screen: &Screen) -> Vec<(&'static str, Vec<Piece>)> {
-    let pc = &screen.pc;
-    let graphics = match &pc.card {
-        Some(card) => {
-            let mut value = vec![piece(Tone::Plain, card.as_str())];
-            if let Some(gigabytes) = pc.card_gigabytes() {
-                value.push(dot());
-                value.push(piece(Tone::Plain, format!("{gigabytes} GB")));
-            }
-            if let Some(driver) = &pc.driver {
-                value.push(dot());
-                value.push(piece(Tone::Plain, format!("driver {driver}")));
-            }
-            value
-        }
-        None => vec![piece(Tone::Quiet, "no graphics card found")],
-    };
-    let display = match (pc.display, pc.refresh) {
-        (Some((width, height)), Some(hertz)) => vec![
-            piece(Tone::Plain, format!("{width}x{height}")),
-            dot(),
-            piece(Tone::Plain, format!("{hertz:.0} Hz")),
-        ],
-        (Some((width, height)), None) => vec![piece(Tone::Plain, format!("{width}x{height}"))],
-        (None, _) => vec![piece(Tone::Quiet, "none found")],
-    };
-    let game = match &screen.game {
-        Some(game) => vec![piece(Tone::Plain, game.folder.as_str())],
-        None => vec![piece(
-            Tone::Warning,
-            format!("none found: {}", crate::words::FIX),
-        )],
-    };
-    let saves = match screen.shelf.saves.first() {
-        Some(newest) => {
-            let count = u64::try_from(screen.shelf.saves.len()).unwrap_or(u64::MAX);
-            let mut value = vec![piece(Tone::Plain, panel::counted(count, "save", "saves"))];
-            if let Some(when) = newest
-                .written
-                .and_then(|written| when_words(written, screen.today))
-            {
-                value.push(dot());
-                value.push(piece(Tone::Plain, format!("last written {when}")));
-            }
-            value
-        }
-        None if screen.game.is_none() => vec![piece(Tone::Quiet, "none: the game was not found")],
-        None => vec![piece(
-            Tone::Quiet,
-            "none yet: the game makes them as it plays",
-        )],
-    };
-    vec![
-        ("graphics", graphics),
-        ("display", display),
-        ("game", game),
-        ("saves", saves),
-    ]
-}
-
-/// The settings, then the downloads in a block of their own; for
-/// [`Parts::Least`], the row chosen alone in its block and the other block
-/// empty.
-fn setting_blocks(screen: &Screen, parts: Parts) -> Vec<Vec<Row>> {
-    let here = screen.here();
-    let mut blocks = vec![Vec::new(), Vec::new()];
-    for (index, &row) in Setting::ALL.iter().enumerate() {
-        let chosen = index == screen.row;
-        if parts == Parts::Least && !chosen {
-            continue;
-        }
-        let shown = model::shown(row, &screen.config, here);
-        let block = usize::from(matches!(row, Setting::Get(_)));
-        blocks[block].push(setting_row(row, chosen, &shown));
-    }
-    blocks
-}
-
-/// The row of `row`, which reads as `shown`: a mark when `chosen`, the
-/// name, the value, and what it comes to quietly on the right. A chosen
-/// setting's value sits between marks that say the arrows change it; a
-/// chosen download's is bold, as Enter acts on it and the arrows do not;
-/// what this build cannot honour yet is quiet and has no marks.
-fn setting_row(row: Setting, chosen: bool, shown: &model::Shown) -> Row {
-    let name = format!("{:<NAME$}", row.label());
-    let mut text = vec![if chosen {
-        piece(Tone::Accent, "» ")
-    } else {
-        piece(Tone::Plain, "  ")
-    }];
-    match (chosen, row.honoured(), matches!(row, Setting::Get(_))) {
-        (true, true, false) => {
-            text.push(piece(Tone::Bold, name));
-            text.push(piece(Tone::Accent, format!("< {} >", shown.value)));
-        }
-        (true, true, true) => {
-            text.push(piece(Tone::Bold, name));
-            text.push(piece(Tone::Bold, format!("  {}", shown.value)));
-        }
-        (false, true, _) => {
-            text.push(piece(Tone::Plain, name));
-            text.push(piece(Tone::Plain, format!("  {}", shown.value)));
-        }
-        (_, false, _) => {
-            text.push(piece(Tone::Quiet, name));
-            text.push(piece(Tone::Quiet, format!("  {}", shown.value)));
-        }
-    }
-    Row::line(text, &shown.note)
-}
-
-/// What the row chosen does, or the news when there is any, each line of
-/// it a row of its own so that it runs flush, as many lines as the longest
-/// of what the page's rows do takes `inner` columns wide, so the frame
-/// keeps its height as the choice moves.
-fn about_rows(screen: &Screen, inner: usize) -> Vec<Row> {
-    let (chosen, texts) = abouts(screen);
-    let (tone, text) = match &screen.news {
-        Some((tone, text)) => (*tone, text.as_str()),
-        None => (Tone::Quiet, chosen.as_str()),
-    };
-    let tallest = texts
-        .iter()
-        .chain([&chosen])
-        .map(|text| panel::wrap(text, inner).len())
-        .max()
-        .unwrap_or(1);
-    let lines = panel::wrap(text, inner);
-    let taken = lines.len();
-    let mut rows: Vec<Row> = lines
-        .into_iter()
-        .map(|line| Row::text(vec![piece(tone, line)]))
-        .collect();
-    if rows.is_empty() {
-        rows.push(Row::text(vec![piece(tone, text)]));
-    }
-    rows.extend((taken..tallest).map(|_| Row::text(Vec::new())));
-    rows
-}
-
-/// What the row chosen on the page shown does, and what each of the
-/// page's rows does; on the log page, each log's also as it reads while
-/// it is counted, so the frame keeps its height as the counts come.
-fn abouts(screen: &Screen) -> (String, Vec<String>) {
-    match screen.page {
-        Page::Settings => (
-            Setting::ALL
-                .get(screen.row)
-                .map_or_else(String::new, |row| row.about().to_owned()),
-            Setting::ALL
-                .iter()
-                .map(|row| row.about().to_owned())
-                .collect(),
-        ),
-        Page::Saves => {
-            let actions = screen.actions();
-            (
-                actions
-                    .get(screen.action)
-                    .map_or_else(String::new, |action| {
-                        action_about(*action, screen.armed.is_some()).to_owned()
-                    }),
-                actions
-                    .iter()
-                    .map(|action| action_about(*action, false).to_owned())
-                    .collect(),
-            )
-        }
-        Page::Log => {
-            let openings = screen.openings();
-            let counting = screen
-                .logs
-                .listed
-                .iter()
-                .map(|log| log_about(log, &Count::Counting));
-            (
-                openings
-                    .get(screen.opening)
-                    .map_or_else(String::new, |opening| opening_about(screen, *opening)),
-                openings
-                    .iter()
-                    .map(|opening| opening_about(screen, *opening))
-                    .chain(counting)
-                    .collect(),
-            )
-        }
-    }
 }
 
 /// The keys at the foot: those that do the most first, and how to move
@@ -389,13 +1126,14 @@ fn keys(screen: &Screen) -> Row {
                     false,
                 ),
                 key("Esc", "quit", false),
+                key("G", "game", false),
                 key("S", "saves", false),
                 key("L", "log", false),
                 key("R", "reset", true),
             ]
             .concat(),
-            match Setting::ALL.get(screen.row) {
-                Some(Setting::Get(_)) => "arrows choose",
+            match Item::ALL.get(screen.row) {
+                Some(Item::Get(_)) => "arrows choose",
                 _ => "arrows choose and change",
             },
         ),
@@ -407,174 +1145,335 @@ fn keys(screen: &Screen) -> Row {
             [key("Enter", "open", false), key("Esc", "back", true)].concat(),
             "arrows choose",
         ),
+        Page::Game => Row::line(
+            [
+                key("Enter", "play", false),
+                key("Esc", "back", false),
+                key("R", "reset all", true),
+            ]
+            .concat(),
+            "arrows choose and change",
+        ),
     }
 }
 
-/// A row of a page's list: marked when `chosen`, its `text` bold then,
-/// and `detail` quietly on the right.
-fn choice(chosen: bool, text: String, detail: &str) -> Row {
-    let pieces = if chosen {
-        vec![piece(Tone::Accent, "» "), piece(Tone::Bold, text)]
-    } else {
-        vec![piece(Tone::Plain, "  "), piece(Tone::Plain, text)]
-    };
-    Row::line(pieces, detail)
+/// The game settings page: how many of the game's own settings there are
+/// and how many the file sets, how many Series X values are known; the
+/// settings under their groups on the left, each with its value, the
+/// console's noted; and the one chosen on the right with what it changes,
+/// when that takes effect, every value and what Enter does.
+fn game_view(screen: &Screen, left: usize, right: usize) -> View {
+    let settings = &screen.offered;
+    let column = settings
+        .iter()
+        .map(|setting| setting.label.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(left.saturating_sub(2 + GAME_VALUE));
+    let mut list = Vec::new();
+    let mut chosen = 0;
+    let mut group = "";
+    for (index, setting) in settings.iter().enumerate() {
+        if setting.group != group {
+            group = setting.group;
+            list.push(Entry::Row(Row::text(vec![piece(Tone::Bold, group)])));
+        }
+        if index == screen.game_row {
+            chosen = list.len();
+        }
+        let set = screen.game_values.get(setting.key).map(String::as_str);
+        list.push(Entry::Row(game_row(
+            setting,
+            set,
+            index == screen.game_row,
+            column,
+            left,
+        )));
+    }
+    let setting = settings.get(screen.game_row);
+    View {
+        words: "game settings",
+        context: context(screen),
+        facts: game_facts(screen),
+        saves: Vec::new(),
+        list,
+        chosen,
+        pane: game_pane(screen, setting, right),
+        about: about_of(screen, setting.map_or_else(String::new, game_about)),
+        abouts: settings.iter().map(game_about).collect(),
+        keys: keys(screen),
+        topic: None,
+    }
 }
 
-/// The log page's header: the folder the logs are in.
-fn log_header(screen: &Screen) -> Vec<(&'static str, Vec<Piece>)> {
+/// What `setting` changes, and when a change made while the game runs
+/// takes effect.
+fn game_about(setting: &Handed) -> String {
+    let takes = if setting.at_once {
+        "A change takes effect at once."
+    } else {
+        "A change takes effect when the game next resets its picture, a short pause."
+    };
+    format!("{}. {takes}", setting.about.trim_end_matches('.'))
+}
+
+/// The row of the game's own `setting` in the list, `width` columns wide,
+/// its value `set` in the file or none for the game's own: a mark when
+/// `chosen`, its name in `column` columns, cut there when longer, its value
+/// between the arrows' marks when chosen, and the console's noted.
+fn game_row(setting: &Handed, set: Option<&str>, chosen: bool, column: usize, width: usize) -> Row {
+    let shown = setting.shown(set);
+    let name = format!("{:<column$}", panel::clip(setting.label, column));
+    let (name_tone, value_tone, value) = if chosen {
+        (Tone::Bold, Tone::Accent, format!("< {} >", shown.value))
+    } else {
+        (Tone::Plain, Tone::Plain, format!("  {}", shown.value))
+    };
+    let mut pieces = vec![
+        mark(chosen),
+        piece(name_tone, name),
+        piece(value_tone, value),
+    ];
+    let used = panel::pieces_width(&pieces);
+    pieces.extend(note(&shown, width.saturating_sub(used), Tone::Quiet));
+    Row::text(pieces)
+}
+
+/// The game settings page's right pane for `setting`, `width` columns
+/// wide: its name and the value the game gives it as a Series X, every
+/// value it offers with the one set marked and the console's noted, and
+/// what Enter does.
+fn game_pane(screen: &Screen, setting: Option<&Handed>, width: usize) -> Pane {
+    let Some(setting) = setting else {
+        return Pane {
+            heading: Row::line(vec![piece(Tone::Bold, "game settings")], ""),
+            choices: Vec::new(),
+            current: None,
+            inline: None,
+            plans: plan::game_page(screen),
+            whole: false,
+        };
+    };
+    let set = screen.game_values.get(setting.key).map(String::as_str);
+    let console = setting.console.map_or_else(
+        || String::from("Series X: not known yet"),
+        |value| format!("Series X: {value}"),
+    );
+    let heading = Row::line(vec![piece(Tone::Bold, setting.label)], &console);
+    let listed = setting.choices(set);
+    let column = listed
+        .iter()
+        .map(|choice| choice.shown.value.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    Pane {
+        heading,
+        choices: listed
+            .iter()
+            .map(|choice| choice_row(choice, column, width))
+            .collect(),
+        current: listed.iter().position(|choice| choice.current),
+        inline: Some(inline_choices(&listed)),
+        plans: plan::game_page(screen),
+        whole: false,
+    }
+}
+
+/// The game settings page's facts: how many of the game's own settings
+/// Ravana offers and how many the file sets; how many Series X values are
+/// known.
+fn game_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
+    let count = |items: usize| u64::try_from(items).unwrap_or(u64::MAX);
+    let offered = count(screen.offered.len());
+    let known = count(
+        screen
+            .offered
+            .iter()
+            .filter(|setting| setting.console.is_some())
+            .count(),
+    );
+    let set = count(screen.game_values.len());
     vec![(
-        "logs",
-        vec![piece(
-            Tone::Plain,
-            crate::words::shown_path(&screen.config.logs_dir()),
-        )],
+        Fact::new(
+            "settings",
+            panel::glued_parts(&[
+                piece(Tone::Plain, format!("{offered} of the game's own")),
+                piece(Tone::Plain, format!("{set} set here")),
+            ]),
+        ),
+        Fact::new(
+            "Series X",
+            panel::glued_parts(&[
+                piece(Tone::Plain, format!("{known} values known")),
+                piece(
+                    Tone::Plain,
+                    format!("{} not yet", offered.saturating_sub(known)),
+                ),
+            ]),
+        ),
     )]
 }
 
-/// What the log page offers, or the one chosen alone for
-/// [`Parts::Least`]: each log listed to open, by when it was written, with
-/// its size on the right, and the logs folder.
-fn opening_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
-    screen
-        .openings()
+/// The saves page: where the saves, the game's storage and the backups
+/// are; what it offers; and the saves now with what Enter does.
+fn saves_view(screen: &Screen, left: usize, right: usize) -> View {
+    let actions = screen.actions();
+    let list: Vec<Entry> = actions
         .iter()
         .enumerate()
-        .filter(|&(index, _)| parts != Parts::Least || index == screen.opening)
-        .map(|(index, opening)| {
-            let (text, detail) = match opening {
-                Opening::Log(at) => screen
-                    .logs
-                    .listed
-                    .get(*at)
-                    .map_or_else(Default::default, |log| log_words(log, screen.today)),
-                Opening::Folder => (String::from("open the logs folder"), String::new()),
-            };
-            choice(index == screen.opening, text, &detail)
+        .map(|(index, &action)| {
+            Entry::Row(action_row(screen, action, index == screen.action, left))
         })
-        .collect()
-}
-
-/// A log as the log page lists it: when it was written, or its name when
-/// that is not known, and its size.
-fn log_words(log: &Log, today: Option<Local>) -> (String, String) {
-    let when = log
-        .written
-        .and_then(|written| when_words(written, today))
-        .unwrap_or_else(|| log.name());
-    (format!("open {when}"), panel::bytes(log.size))
-}
-
-/// What `opening` on the log page does: for a log, with its warnings and
-/// errors as far as they are counted.
-fn opening_about(screen: &Screen, opening: Opening) -> String {
-    match opening {
-        Opening::Log(at) => screen
-            .logs
-            .listed
-            .get(at)
-            .map_or_else(String::new, |log| log_about(log, &log.count)),
-        Opening::Folder => String::from("Opens the folder of Ravana's logs in File Explorer."),
+        .collect();
+    let action = actions
+        .get(screen.action)
+        .copied()
+        .unwrap_or(Action::BackUp);
+    let abouts = actions
+        .iter()
+        .flat_map(|&action| [action_about(action, false), action_about(action, true)])
+        .map(str::to_owned)
+        .collect();
+    View {
+        words: "saves",
+        context: context(screen),
+        facts: saves_facts(screen),
+        saves: Vec::new(),
+        chosen: screen.action.min(list.len().saturating_sub(1)),
+        list,
+        pane: saves_pane(screen, action, right),
+        about: about_of(
+            screen,
+            action_about(action, screen.armed.is_some()).to_owned(),
+        ),
+        abouts,
+        keys: keys(screen),
+        topic: None,
     }
 }
 
-/// What opening `log` does, and its warnings and errors as `count` has
-/// them.
-fn log_about(log: &Log, count: &Count) -> String {
-    let held = match count {
-        Count::Counting => String::from("Its warnings and errors are being counted."),
-        Count::Counted {
-            warnings: 0,
-            errors: 0,
-        } => String::from("It holds no warnings or errors."),
-        Count::Counted { warnings, errors } => format!(
-            "It holds {} and {}.",
-            panel::counted(*warnings, "warning", "warnings"),
-            panel::counted(*errors, "error", "errors")
-        ),
-        Count::Unread(why) => format!("Its warnings and errors were not counted: {why}."),
-    };
-    format!("Opens {} in Notepad. {held}", log.name())
-}
-
-/// The saves page's header: where the saves, the game's storage and the
-/// backups are.
-fn saves_header(screen: &Screen) -> Vec<(&'static str, Vec<Piece>)> {
+/// The saves page's facts, a line each, as folders are long: the folders
+/// of the saves and the game's storage, and of the backups.
+fn saves_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
     if screen.game.is_none() {
         return vec![(
-            "saves",
-            vec![piece(Tone::Warning, "none: the game was not found")],
+            Fact::new(
+                "saves",
+                vec![piece(Tone::Warning, "none: the game was not found")],
+            ),
+            Fact::default(),
         )];
     }
-    let shown = |path: &std::path::Path| piece(Tone::Plain, crate::words::shown_path(path));
+    let shown = |path: &std::path::Path| {
+        vec![piece(
+            Tone::Plain,
+            panel::glued(&crate::words::shown_path(path)),
+        )]
+    };
     let places = &screen.shelf.places;
     places
         .parts
         .iter()
-        .map(|part| (part.name, vec![shown(&part.folder)]))
-        .chain(std::iter::once(("backups", vec![shown(&places.backups)])))
+        .map(|part| Fact::new(part.name, shown(&part.folder)))
+        .chain(std::iter::once(Fact::new(
+            "backups",
+            shown(&places.backups),
+        )))
+        .map(|fact| (fact, Fact::default()))
         .collect()
 }
 
-/// The saves now, newest first: their names, and their sizes and when they
-/// were written on the right.
-fn saves_rows(screen: &Screen) -> Vec<Row> {
-    let saves = &screen.shelf.saves;
-    if saves.is_empty() {
-        return vec![Row::item(
-            Mark::Waiting,
-            "none yet: the game makes them as it plays",
-            "",
-        )];
-    }
-    let mut rows: Vec<Row> = saves
-        .iter()
-        .take(SAVES_SHOWN)
-        .map(|save| {
-            let mut detail = panel::bytes(save.size);
-            if let Some(when) = save
-                .written
-                .and_then(|written| when_words(written, screen.today))
-            {
-                detail.push_str(" · ");
-                detail.push_str(&when);
+/// The row of `action` on the saves page, `width` columns wide: marked when
+/// `chosen`, a backup with how it was made and its saves after it.
+fn action_row(screen: &Screen, action: Action, chosen: bool, width: usize) -> Row {
+    let none = Shown {
+        value: String::new(),
+        note: Vec::new(),
+        brief: String::new(),
+    };
+    match action {
+        Action::BackUp => listed(chosen, String::from("back up the saves now"), &none, width),
+        Action::BringBack(at) => match screen.shelf.copies.get(at) {
+            Some(backup) => {
+                let (text, shown) = backup_words(backup, screen.today);
+                listed(chosen, text, &shown, width)
             }
-            Row::item(Mark::Done, &save.name, &detail)
-        })
-        .collect();
-    if saves.len() > SAVES_SHOWN {
-        rows.push(Row::text(vec![piece(
-            Tone::Quiet,
-            format!("  and {} more", saves.len() - SAVES_SHOWN),
-        )]));
+            None => listed(chosen, String::from("bring back"), &none, width),
+        },
+        Action::Open => listed(chosen, String::from("open the saves folder"), &none, width),
     }
-    rows
 }
 
-/// What the saves page offers, or the one chosen alone for
-/// [`Parts::Least`]: backing up, each backup to bring back with how it was
-/// made, and the saves' folder.
-fn action_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
-    screen
-        .actions()
-        .iter()
-        .enumerate()
-        .filter(|&(index, _)| parts != Parts::Least || index == screen.action)
-        .map(|(index, action)| {
-            let (text, detail) = match action {
-                Action::BackUp => (String::from("back up the saves now"), String::new()),
-                Action::BringBack(at) => screen
-                    .shelf
-                    .copies
-                    .get(*at)
-                    .map_or_else(Default::default, |backup| {
-                        backup_words(backup, screen.today)
-                    }),
-                Action::Open => (String::from("open the saves folder"), String::new()),
-            };
-            choice(index == screen.action, text, &detail)
-        })
-        .collect()
+/// The saves page's right pane, `width` columns wide: the saves newest
+/// first, their sizes and when they were written, and what Enter does
+/// with `action`.
+fn saves_pane(screen: &Screen, action: Action, width: usize) -> Pane {
+    let saves = &screen.shelf.saves;
+    let count = u64::try_from(saves.len()).unwrap_or(u64::MAX);
+    let heading = Row::line(
+        vec![piece(Tone::Bold, "saves")],
+        &if saves.is_empty() {
+            String::new()
+        } else {
+            format!("{} · newest first", panel::counted(count, "save", "saves"))
+        },
+    );
+    let mut choices: Vec<Row> = if saves.is_empty() {
+        text_rows(
+            if screen.game.is_none() {
+                "none: the game was not found"
+            } else {
+                "none yet: the game makes them as it plays"
+            },
+            Tone::Quiet,
+            width,
+        )
+    } else {
+        let column = saves
+            .iter()
+            .take(SAVES_SHOWN)
+            .map(|save| save.name.chars().count())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        saves
+            .iter()
+            .take(SAVES_SHOWN)
+            .map(|save| {
+                let mut parts = vec![panel::bytes(save.size)];
+                parts.extend(
+                    save.written
+                        .and_then(|written| when_words(written, screen.today)),
+                );
+                let choice = Choice {
+                    shown: Shown {
+                        value: save.name.clone(),
+                        note: parts,
+                        brief: String::new(),
+                    },
+                    current: false,
+                    honoured: true,
+                };
+                choice_row(&choice, column, width)
+            })
+            .collect()
+    };
+    if saves.len() > SAVES_SHOWN {
+        choices.extend(text_rows(
+            &format!("and {} more", saves.len() - SAVES_SHOWN),
+            Tone::Quiet,
+            width,
+        ));
+    }
+    Pane {
+        heading,
+        choices,
+        current: None,
+        inline: None,
+        plans: plan::saves_page(screen, action),
+        whole: true,
+    }
 }
 
 /// What `action` on the saves page does; for a backup to bring back,
@@ -596,7 +1495,7 @@ fn action_about(action: Action, armed: bool) -> &'static str {
 
 /// A backup as the saves page lists it: when it was made, then how and
 /// with how many saves.
-fn backup_words(backup: &Backup, today: Option<Local>) -> (String, String) {
+fn backup_words(backup: &Backup, today: Option<Local>) -> (String, Shown) {
     let how = match backup.how.as_str() {
         saves::AUTOMATIC => "before a start",
         saves::BEFORE => "before one was brought back",
@@ -605,8 +1504,164 @@ fn backup_words(backup: &Backup, today: Option<Local>) -> (String, String) {
     let count = u64::try_from(backup.saves).unwrap_or(u64::MAX);
     (
         format!("bring back {}", day_words(backup.made, today)),
-        format!("{how} · {}", panel::counted(count, "save", "saves")),
+        Shown {
+            value: String::new(),
+            note: vec![how.to_owned(), panel::counted(count, "save", "saves")],
+            brief: String::new(),
+        },
     )
+}
+
+/// The log page: the logs folder, the logs of the last starts to open, and
+/// the one chosen with its size and its warnings and errors.
+fn log_view(screen: &Screen, left: usize, right: usize) -> View {
+    let openings = screen.openings();
+    let mut list = Vec::new();
+    if screen.logs.listed.is_empty() {
+        list.push(Entry::Row(Row::item(Mark::Waiting, NO_LOGS, "")));
+    }
+    let first = list.len();
+    for (index, &opening) in openings.iter().enumerate() {
+        list.push(Entry::Row(opening_row(
+            screen,
+            opening,
+            index == screen.opening,
+            left,
+        )));
+    }
+    let opening = openings
+        .get(screen.opening)
+        .copied()
+        .unwrap_or(Opening::Folder);
+    View {
+        words: "logs",
+        context: context(screen),
+        facts: vec![(
+            Fact::new(
+                "logs",
+                vec![piece(
+                    Tone::Plain,
+                    panel::glued(&crate::words::shown_path(&screen.config.logs_dir())),
+                )],
+            ),
+            Fact::default(),
+        )],
+        saves: Vec::new(),
+        chosen: first + screen.opening.min(openings.len().saturating_sub(1)),
+        list,
+        pane: log_pane(screen, opening, right),
+        about: about_of(screen, opening_about(screen, opening)),
+        abouts: openings
+            .iter()
+            .map(|&opening| opening_about(screen, opening))
+            .collect(),
+        keys: keys(screen),
+        topic: None,
+    }
+}
+
+/// The row of `opening` on the log page, `width` columns wide: a log by
+/// when it was written with its size after it, or the logs folder.
+fn opening_row(screen: &Screen, opening: Opening, chosen: bool, width: usize) -> Row {
+    let (text, size) = match opening {
+        Opening::Log(at) => screen
+            .logs
+            .listed
+            .get(at)
+            .map_or_else(Default::default, |log| log_words(log, screen.today)),
+        Opening::Folder => (String::from("open the logs folder"), String::new()),
+    };
+    let shown = Shown {
+        value: String::new(),
+        brief: size.clone(),
+        note: if size.is_empty() {
+            Vec::new()
+        } else {
+            vec![size]
+        },
+    };
+    listed(chosen, text, &shown, width)
+}
+
+/// The log page's right pane, `width` columns wide: the log chosen by name
+/// with its size, its warnings and errors as far as they are counted, and
+/// what Enter does; or the logs folder.
+fn log_pane(screen: &Screen, opening: Opening, width: usize) -> Pane {
+    let log = match opening {
+        Opening::Log(at) => screen.logs.listed.get(at),
+        Opening::Folder => None,
+    };
+    let (heading, choices) = match log {
+        Some(log) => (
+            Row::line(vec![piece(Tone::Bold, log.name())], &panel::bytes(log.size)),
+            count_rows(&log.count, width),
+        ),
+        None => (
+            Row::line(vec![piece(Tone::Bold, "the logs folder")], ""),
+            text_rows(
+                &crate::words::shown_path(&screen.config.logs_dir()),
+                Tone::Plain,
+                width,
+            ),
+        ),
+    };
+    Pane {
+        heading,
+        choices,
+        current: None,
+        inline: None,
+        plans: plan::log_page(opening),
+        whole: true,
+    }
+}
+
+/// A log's warnings and errors as `count` has them, a row each, `width`
+/// columns wide.
+fn count_rows(count: &Count, width: usize) -> Vec<Row> {
+    match count {
+        Count::Counting => text_rows(
+            "its warnings and errors are being counted",
+            Tone::Quiet,
+            width,
+        ),
+        Count::Counted { warnings, errors } => {
+            let row = |count: u64, one: &str, many: &str, tone: Tone| {
+                if count == 0 {
+                    text_rows(&format!("no {many}"), Tone::Quiet, width)
+                } else {
+                    text_rows(&panel::counted(count, one, many), tone, width)
+                }
+            };
+            let mut rows = row(*warnings, "warning", "warnings", Tone::Warning);
+            rows.extend(row(*errors, "error", "errors", Tone::Failed));
+            rows
+        }
+        Count::Unread(why) => text_rows(&format!("not counted: {why}"), Tone::Quiet, width),
+    }
+}
+
+/// A log as the log page lists it: when it was written, or its name when
+/// that is not known, and its size.
+fn log_words(log: &Log, today: Option<Local>) -> (String, String) {
+    let when = log
+        .written
+        .and_then(|written| when_words(written, today))
+        .unwrap_or_else(|| log.name());
+    (format!("open {when}"), panel::bytes(log.size))
+}
+
+/// What `opening` on the log page does: a log opens in Notepad, its
+/// warnings and errors told beside it, and the folder in File Explorer.
+fn opening_about(screen: &Screen, opening: Opening) -> String {
+    match opening {
+        Opening::Log(at) => screen.logs.listed.get(at).map_or_else(String::new, |log| {
+            format!(
+                "Opens {} in Notepad, the log of that start of the game.",
+                log.name()
+            )
+        }),
+        Opening::Folder => String::from("Opens the folder of Ravana's logs in File Explorer."),
+    }
 }
 
 /// When `moment` was, as people say it: today 14:37, yesterday 18:02, 2
@@ -643,17 +1698,21 @@ fn day_words(at: Local, today: Option<Local>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use ravana_core::graphics::{DlssMode, Upscaling};
     use ravana_core::panel::{
-        COLOURED, Glyphs, NARROWEST, PLAIN, square_glyph, stray_glyphs, visible_width,
+        COLOURED, Glyphs, NARROWEST, PLAIN, Tone, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_sys::clock::Local;
 
-    use super::{Parts, abouts, day_words, log_words, render};
+    use super::{day_words, left_width, render};
     use crate::get::Extra;
     use crate::guard::widths;
     use crate::launch::logs::{Count, Log, Logs};
+    use crate::launch::model::Row as Item;
+    use crate::launch::saves::{AUTOMATIC, Backup, Places, Save, Shelf};
     use crate::launch::tests::screen;
     use crate::launch::{Build, Page, Screen};
 
@@ -684,551 +1743,146 @@ mod tests {
         out
     }
 
-    /// `screen` on its log page, today the day the newest of its three
-    /// logs was written: that one counted, the next being counted, and the
-    /// oldest unread for a reason long enough to wrap.
-    fn logged(mut screen: Screen) -> Screen {
-        let at = |seconds: u64| Some(UNIX_EPOCH + Duration::from_secs(seconds));
-        let folder = screen.config.logs_dir();
-        let log = |name: &str, size: u64, seconds: u64, count: Count| Log {
-            path: folder.join(name),
+    /// The day of a moment in December 2026 on the PC's clock, and the
+    /// moment `days` days from it at `hour`:`minute`.
+    fn clock_at(days: i64, hour: u64, minute: u64) -> (Local, SystemTime) {
+        let base = UNIX_EPOCH + Duration::from_secs(1_796_202_279);
+        let now = ravana_sys::clock::local(base).unwrap();
+        let since = u64::from(now.hour) * 3600 + u64::from(now.minute) * 60 + u64::from(now.second);
+        let at = base - Duration::from_secs(since) + Duration::from_secs(hour * 3600 + minute * 60);
+        let shift = Duration::from_secs(days.unsigned_abs() * 86_400);
+        (now, if days < 0 { at - shift } else { at + shift })
+    }
+
+    /// The screen the design draws: DLSS Balanced set and every download
+    /// here, four saves the newest written yesterday at 23:12 and changed
+    /// since the six backups, the newest made today at 13:50, and the log
+    /// of the last start, today at 14:02, holding two warnings; Ravana's
+    /// home shown where it is on any PC.
+    fn designed() -> Screen {
+        let mut screen = screen();
+        let home = PathBuf::from(r"%LOCALAPPDATA%\Ravana");
+        screen.config.home = home.clone();
+        screen.file = Some(home.join("ravana.toml"));
+        screen.config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
+        screen.kept = Extra::ALL.to_vec();
+        let (today, newest) = clock_at(-1, 23, 12);
+        screen.today = Some(today);
+        let save = |name: &str, size: u64, written: SystemTime| Save {
+            name: name.to_owned(),
             size,
-            written: at(seconds),
-            count,
+            written: Some(written),
         };
-        screen.page = Page::Log;
-        screen.today = at(1_796_202_279).and_then(ravana_sys::clock::local);
-        screen.logs = Logs::shown(vec![
-            log(
-                "game-1796202279.log",
-                1_234_567,
-                1_796_202_279,
-                Count::Counted {
-                    warnings: 3,
-                    errors: 1,
-                },
-            ),
-            log(
-                "game-1796115000.log",
-                48_213,
-                1_796_115_000,
-                Count::Counting,
-            ),
-            log(
-                "game-1795000000.log",
-                512,
-                1_795_000_000,
-                Count::Unread(String::from(
-                    "The process cannot access the file because it is being used by another process. (os error 32)",
-                )),
-            ),
-        ]);
+        let places = Places::of(&home.join("data"), None, "7952987A");
+        screen.shelf = Shelf {
+            saves: vec![
+                save("Story", 1_310_720, newest),
+                save("Settings", 2_048, newest - Duration::from_mins(10)),
+                save("Profile", 40_960, newest - Duration::from_hours(24)),
+                save("Photos", 524_288, newest - Duration::from_hours(48)),
+            ],
+            copies: (0..6_u16)
+                .map(|step| Backup {
+                    folder: places.backups.join(format!("backup {step}")),
+                    made: Local {
+                        hour: 13 - step,
+                        minute: 50,
+                        second: 0,
+                        ..today
+                    },
+                    how: String::from(AUTOMATIC),
+                    saves: 4,
+                })
+                .collect(),
+            changed: true,
+            places,
+        };
+        let (_, started) = clock_at(0, 14, 2);
+        screen.logs = Logs::shown(vec![Log {
+            path: home.join("logs").join("game-1796202279.log"),
+            size: 1_234_567,
+            written: Some(started),
+            count: Count::Counted {
+                warnings: 2,
+                errors: 0,
+            },
+        }]);
         screen
     }
 
-    /// Every word of `texts` is on `screen` at every width from 40 columns
-    /// to 128 and at each wider one [`widths`] gives, framed or compact.
-    fn drawn_whole(screen: &Screen, texts: &[String]) {
-        let words: Vec<&str> = texts
-            .iter()
-            .flat_map(|text| text.split(' '))
-            .filter(|word| !word.is_empty())
-            .collect();
-        for columns in (40..NARROWEST).chain(widths()) {
-            let drawn: String = render(screen, columns, 80, &PLAIN)
-                .iter()
-                .map(|line| visible(line))
-                .collect::<Vec<_>>()
-                .join(" ");
-            for word in &words {
-                assert!(drawn.contains(word), "{columns}: {word}");
-            }
-        }
-    }
+    /// The design's wide screen, 118 columns by 32 rows, as drawn without
+    /// colour.
+    const DESIGNED_WIDE: &str = "\
+╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · ready to play                                                              1.0.2.1 · Xbox Series X │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
+│           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
+│ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
+│ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
+├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
+│   preset              balanced · not yet           │ upscaling                          the game's own by default │
+│ » upscaling         < DLSS Balanced > · 1484x835   │   the game's own          as the console                     │
+│   frame generation    off                          │   DLAA                    2560x1440 · every pixel            │
+│   frame rate          30 a second · as the console │   DLSS Quality            1706x960 · 44% of the pixels       │
+│   display             fullscreen                   │ ● DLSS Balanced           1484x835 · 34% of the pixels       │
+│   output              auto · 2560x1440             │   DLSS Performance        1280x720 · 25% of the pixels       │
+│   textures            auto · not yet               │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
+│   card memory         auto · 8 GB on this card     │ Enter starts the game                                        │
+│   dark areas          0.8 · Ravana's default       │ · the 4 saves are backed up first                            │
+│   console             Xbox Series X                │ · the pipelines are built before play                        │
+│   pipelines           built before play            │ · DLSS rebuilds 1484x835 to 2560x1440                        │
+├────────────────────────────────────────────────────┤ · fullscreen on the 2560x1600 display                        │
+│   get DLSS            ready · Streamline v2.14.16  │ · 30 frames a second, each shown 8 times                     │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · 13.5 GiB of memory, as on a Series X                       │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · this window becomes the game's panel                       │
+├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
+│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
+│ is the one the console uses.                                                                                      │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Enter play · Esc quit · G game · S saves · L log · R reset                               arrows choose and change │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
 
-    /// The settings page of the laptop this was tested on, 80 columns wide,
-    /// at its own height and without colour.
-    const DRAWN: &str = "\
-╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 1.0.0 · ready to play                         1.0.2.1 · Xbox Series X │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · 8 GB · driver 591.44          │
-│ display   2560x1600 · 240 Hz                                                 │
-│ game      D:\\Games\\MyDump                                                    │
-│ saves     none yet: the game makes them as it plays                          │
-├──────────────────────────────────────────────────────────────────────────────┤
-│   preset              as the console                   not in this build yet │
-│ » upscaling         < the game's own >                                       │
-│   frame generation    off                                                    │
-│   frame rate          30 a second                             as the console │
-│   display             fullscreen                                             │
-│   output              auto                        2560x1440 for this display │
-│   textures            auto                             not in this build yet │
-│   card memory         auto                                 8 GB on this card │
-│   dark areas          0.8                                   Ravana's default │
-│   console             Xbox Series X                                          │
-│   pipelines           built before play                                      │
-├──────────────────────────────────────────────────────────────────────────────┤
-│   get DLSS            not here                Enter fetches it (about 67 MB) │
-│   get FSR             not here                Enter fetches it (about 83 MB) │
-│   get D3D12           not here                 Enter fetches it (about 3 MB) │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the   │
-│ output's size; the game's own upscaler is the one the console uses.          │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ Enter play · Esc quit · S saves · L log · R reset   arrows choose and change │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
-╰──────────────────────────────────────────────────────────────────────────────╯";
+    /// The design's narrow screen, 96 columns by 26 rows, as drawn without
+    /// colour.
+    const DESIGNED_NARROW: &str = "\
+╭─────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · ready to play                                        1.0.2.1 · Xbox Series X │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
+├────────────────────────────────────────────────────┬────────────────────────────────────────┤
+│   preset              balanced · not yet           │ upscaling    the game's own by default │
+│ » upscaling         < DLSS Balanced > · 1484x835   │ DLSS draws the scene smaller and       │
+│   frame generation    off                          │ NVIDIA's model rebuilds the detail at  │
+│   frame rate          30 a second · as the console │ the output's size; the game's own      │
+│   display             fullscreen                   │ upscaler is the one the console uses.  │
+│   output              auto · 2560x1440             │   the game's own                       │
+│   textures            auto · not yet               │   DLAA                    2560x1440    │
+│   card memory         auto · 8 GB on this card     │   DLSS Quality            1706x960     │
+│   dark areas          0.8 · Ravana's default       │ ● DLSS Balanced           1484x835     │
+│   console             Xbox Series X                │   DLSS Performance        1280x720     │
+│   pipelines           built before play            │   DLSS Ultra Performance  853x480      │
+├────────────────────────────────────────────────────┤ Enter starts the game                  │
+│   get DLSS            ready · Streamline v2.14.16  │ · the 4 saves are backed up first      │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
+├────────────────────────────────────────────────────┴────────────────────────────────────────┤
+│ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯";
 
-    /// The settings page of [`DRAWN`] with DLSS fetched and the row that
-    /// fetches FSR chosen: what FSR is, and Enter fetching it.
-    const FETCHING: &str = "\
-╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 1.0.0 · ready to play                         1.0.2.1 · Xbox Series X │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · 8 GB · driver 591.44          │
-│ display   2560x1600 · 240 Hz                                                 │
-│ game      D:\\Games\\MyDump                                                    │
-│ saves     none yet: the game makes them as it plays                          │
-├──────────────────────────────────────────────────────────────────────────────┤
-│   preset              as the console                   not in this build yet │
-│   upscaling           the game's own                                         │
-│   frame generation    off                                                    │
-│   frame rate          30 a second                             as the console │
-│   display             fullscreen                                             │
-│   output              auto                        2560x1440 for this display │
-│   textures            auto                             not in this build yet │
-│   card memory         auto                                 8 GB on this card │
-│   dark areas          0.8                                   Ravana's default │
-│   console             Xbox Series X                                          │
-│   pipelines           built before play                                      │
-├──────────────────────────────────────────────────────────────────────────────┤
-│   get DLSS            ready                              Streamline v2.14.16 │
-│ » get FSR             not here                Enter fetches it (about 83 MB) │
-│   get D3D12           not here                 Enter fetches it (about 3 MB) │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ AMD FSR Upscaling and Frame Generation for any card, machine-learned on      │
-│ recent Radeon cards, checked by AMD's signature. Nothing uses it yet.        │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ Enter fetch · Esc quit · S saves · L log · R reset             arrows choose │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
-╰──────────────────────────────────────────────────────────────────────────────╯";
-
-    /// `screen` with DLSS fetched and the row that fetches `chosen` chosen.
-    fn fetching(mut screen: Screen, chosen: Extra) -> Screen {
-        screen.kept = vec![Extra::Dlss];
-        screen.row = super::Setting::ALL
-            .iter()
-            .position(|row| *row == super::Setting::Get(chosen))
-            .unwrap();
-        screen
-    }
-
-    /// The settings page is drawn whole on a console just tall enough for
-    /// it: the header, every setting with what it comes to, what this build
-    /// lacks quiet, the one chosen marked, the downloads under them with
-    /// what Enter fetches, what the setting chosen does, the keys and the
-    /// credits. On a taller console empty rows follow the downloads, as
-    /// many as it has rows more, and the rest is as it was.
+    /// The screen the design draws comes out as its two mockups: 118
+    /// columns by 32 rows with every fact and the band of what the row
+    /// does, and 96 by 26 with one line of facts and what the row does in
+    /// the right pane.
     #[test]
-    fn draws_the_settings_page() {
-        let lines = render(&screen(), 81, 32, &PLAIN);
-        assert_eq!(lines.join("\n"), DRAWN);
-        let drawn: Vec<&str> = DRAWN.lines().collect();
-        let tall = render(&screen(), 81, 44, &PLAIN);
-        assert_eq!(tall.len(), 43);
-        assert_eq!(tall[..23], drawn[..23]);
-        let empty = format!("│{}│", " ".repeat(78));
-        assert!(tall[23..35].iter().all(|line| *line == empty), "{tall:#?}");
-        assert_eq!(tall[35..], drawn[23..]);
-    }
-
-    /// With a download's row chosen the page is drawn as [`FETCHING`] has
-    /// it at 80 columns: the download fetched reads ready with its
-    /// release, the one chosen is marked without the marks of a value the
-    /// arrows change, what it is replaces what the setting does, and the
-    /// keys say Enter fetches it and the arrows only choose. On a fetched
-    /// download's row Enter plays again; and once a fetch ends, its news
-    /// takes the place of what the row does.
-    #[test]
-    fn draws_the_downloads() {
-        let chosen = fetching(screen(), Extra::Fsr);
-        assert_eq!(render(&chosen, 81, 32, &PLAIN).join("\n"), FETCHING);
-        let ready = fetching(screen(), Extra::Dlss);
-        let text = render(&ready, 81, 32, &PLAIN).join("\n");
-        assert!(
-            text.contains(
-                "│ » get DLSS            ready                              Streamline v2.14.16 │"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "│ Enter play · Esc quit · S saves · L log · R reset              arrows choose │"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "│ NVIDIA DLSS for any RTX card, frame generation for RTX 40 and 50 cards"
-            ),
-            "{text}"
-        );
-        let mut told = chosen;
-        told.news = Some((
-            ravana_core::panel::Tone::Done,
-            String::from(
-                "DLSS is ready: 8 files kept, each signed by NVIDIA; NVIDIA's licences are saved beside them.",
-            ),
-        ));
-        let lines = render(&told, 81, 32, &PLAIN);
-        assert_eq!(lines.len(), 31, "{lines:#?}");
-        assert!(
-            lines[24].starts_with("│ DLSS is ready: 8 files kept, each signed by NVIDIA;"),
-            "{lines:#?}"
-        );
-        assert!(lines[25].contains("saved beside them."), "{lines:#?}");
-    }
-
-    /// On a console 160 columns wide and 50 rows high the settings page is
-    /// as wide and as tall as the console allows: every line 159 columns,
-    /// 49 of them, what each setting comes to and the keys' hint on the
-    /// frame's right edge, the settings followed by the downloads and those
-    /// by empty rows, and the keys and the credits on the console's last
-    /// rows.
-    #[test]
-    fn fills_a_wide_tall_console() {
-        let lines = render(&screen(), 160, 50, &PLAIN);
-        assert_eq!(lines.len(), 49);
-        for line in &lines {
-            assert_eq!(visible_width(line), 159, "{line}");
-        }
-        let starts = |at: usize, text: &str| assert!(lines[at].starts_with(text), "{}", lines[at]);
-        let ends = |at: usize, text: &str| assert!(lines[at].ends_with(text), "{}", lines[at]);
-        ends(1, " 1.0.2.1 · Xbox Series X │");
-        ends(13, " 2560x1440 for this display │");
-        starts(18, "│   pipelines ");
-        starts(19, "├");
-        starts(20, "│   get DLSS            not here ");
-        ends(22, " Enter fetches it (about 3 MB) │");
-        let empty = format!("│{}│", " ".repeat(157));
-        assert!(
-            lines[23..42].iter().all(|line| *line == empty),
-            "{lines:#?}"
-        );
-        starts(43, "│ DLSS draws the scene smaller");
-        starts(45, "│ Enter play · Esc quit");
-        ends(45, " arrows choose and change │");
-        ends(47, " Made with ♥ in Sri Lanka │");
-        starts(48, "╰");
-    }
-
-    /// On a console as wide and tall with a download's row chosen, its
-    /// release or what Enter fetches sits on the frame's right edge, what
-    /// it is takes one line, and the keys say Enter fetches it, the arrows'
-    /// hint on the right edge too.
-    #[test]
-    fn draws_the_downloads_wide() {
-        let lines = render(&fetching(screen(), Extra::D3d12), 160, 50, &PLAIN);
-        assert_eq!(lines.len(), 49);
-        for line in &lines {
-            assert_eq!(visible_width(line), 159, "{line}");
-        }
-        let starts = |at: usize, text: &str| assert!(lines[at].starts_with(text), "{}", lines[at]);
-        let ends = |at: usize, text: &str| assert!(lines[at].ends_with(text), "{}", lines[at]);
-        starts(20, "│   get DLSS            ready ");
-        ends(20, " Streamline v2.14.16 │");
-        ends(21, " Enter fetches it (about 83 MB) │");
-        starts(22, "│ » get D3D12           not here ");
-        ends(22, " Enter fetches it (about 3 MB) │");
-        starts(
-            43,
-            "│ Microsoft's newer Direct3D 12 runtime, from nuget.org",
-        );
-        assert!(
-            lines[43].contains(" Windows 11 has a current one already. "),
-            "{}",
-            lines[43]
-        );
-        starts(45, "│ Enter fetch · Esc quit · S saves · L log · R reset ");
-        ends(45, " arrows choose │");
-        starts(48, "╰");
-    }
-
-    /// Every line of `screen` is the frame's width at each width [`widths`]
-    /// gives, coloured or not, and keeps to the glyphs every console font
-    /// has once drawn in the square set.
-    fn aligned(screen: &Screen) {
-        for width in widths() {
-            for palette in [&COLOURED, &PLAIN] {
-                for line in &render(screen, width + 1, 60, palette) {
-                    assert_eq!(visible_width(line), width, "{width}: {line}");
-                    let square = Glyphs::Square.draw(&visible(line));
-                    assert!(square.chars().all(square_glyph), "{square}");
-                }
-            }
-        }
-    }
-
-    /// Every page's lines align, read or still reading the build, the log
-    /// page empty and with each of its logs chosen, the settings page with
-    /// each download's row chosen, fetched or not, and with a fetch's news;
-    /// and the sources draw only glyphs of the rounded set.
-    #[test]
-    fn lines_align() {
-        for page in [Page::Settings, Page::Saves, Page::Log] {
-            for reading in [false, true] {
-                let mut screen = screen();
-                screen.page = page;
-                if reading {
-                    screen.build = Build::Reading;
-                    screen.news = Some((
-                        ravana_core::panel::Tone::Failed,
-                        String::from(
-                            "Not saved: a reason long enough to take more than one line at the narrowest frame",
-                        ),
-                    ));
-                }
-                aligned(&screen);
-            }
-        }
-        let mut logged = logged(screen());
-        for opening in 0..logged.openings().len() {
-            logged.opening = opening;
-            aligned(&logged);
-        }
-        for extra in Extra::ALL {
-            let mut chosen = fetching(screen(), extra);
-            aligned(&chosen);
-            chosen.news = Some((
-                ravana_core::panel::Tone::Failed,
-                String::from(
-                    "Not fetched: nvngx_dlss.dll is not validly signed by NVIDIA (no valid signature); not kept",
-                ),
-            ));
-            aligned(&chosen);
-        }
-        for source in [
-            include_str!("mod.rs"),
-            include_str!("logs.rs"),
-            include_str!("model.rs"),
-            include_str!("render.rs"),
-            include_str!("saves.rs"),
-        ] {
-            assert_eq!(stray_glyphs(source), Vec::<char>::new());
-        }
-    }
-
-    /// Every word of every setting, its value and what it comes to, and of
-    /// what the row chosen does, is on the screen at each width
-    /// [`drawn_whole`] draws, framed or compact, as is every word of each
-    /// log's row and of what opening the one chosen does: text wraps and is
-    /// never cut.
-    #[test]
-    fn never_cuts() {
-        let mut screen = screen();
-        for row in 0..super::Setting::ALL.len() {
-            screen.row = row;
-            let setting = super::Setting::ALL[row];
-            let shown = super::model::shown(setting, &screen.config, screen.here());
-            let texts =
-                [setting.label(), &shown.value, &shown.note, setting.about()].map(str::to_owned);
-            drawn_whole(&screen, &texts);
-        }
-        let mut screen = logged(screen);
-        for opening in 0..screen.openings().len() {
-            screen.opening = opening;
-            let mut texts = vec![abouts(&screen).0];
-            for log in &screen.logs.listed {
-                let (text, size) = log_words(log, screen.today);
-                texts.extend([text, size]);
-            }
-            drawn_whole(&screen, &texts);
-        }
-    }
-
-    /// The lines `screen`'s sheet of `parts` takes at its own height in a
-    /// frame 80 columns wide, its credits shown when `credits`.
-    fn own_height(screen: &Screen, parts: Parts, credits: bool) -> usize {
-        super::sheet(screen, parts, 76, 0)
-            .credits(credits)
-            .framed(81, &PLAIN)
-            .len()
-    }
-
-    /// A console too narrow for a frame gets the compact form, unframed and
-    /// clear of its last column, on every page. A framed screen fills every
-    /// row of the console but its last, at every height, on the settings
-    /// page with a setting or a download chosen, the saves and the log
-    /// page: a console too low for the whole frame loses the header first,
-    /// then what the row does, then the settings, the saves page's actions
-    /// or the logs, keeping the row chosen, the keys and the credits, and
-    /// loses the credits only when those three do not fit, keeping its plain
-    /// bottom edge, cut below the least of them; a taller console grows the
-    /// page's list by empty rows, so that the keys and the frame's end sit
-    /// on its last rows.
-    #[test]
-    fn fits_the_console() {
-        let logged = logged(screen());
-        let mut saves = screen();
-        saves.page = Page::Saves;
-        let fetching = fetching(screen(), Extra::Fsr);
-        let screen = screen();
-        for columns in 30..=64 {
-            for line in [&screen, &fetching, &saves, &logged]
-                .into_iter()
-                .flat_map(|page| render(page, columns, 60, &COLOURED))
-            {
-                assert!(visible_width(&line) < columns, "{columns}: {line}");
-                assert!(!line.contains('│') && !line.contains('╭'), "{line}");
-            }
-        }
-        let pages = [
-            (
-                &screen,
-                [
-                    "graphics  ",
-                    "NVIDIA's model",
-                    "pipelines",
-                    "< the game's own >",
-                ],
-                "Enter play",
-            ),
-            (
-                &fetching,
-                [
-                    "graphics  ",
-                    "Nothing uses it yet",
-                    "pipelines",
-                    "» get FSR             not here",
-                ],
-                "Enter fetch",
-            ),
-            (
-                &saves,
-                [
-                    "backups   ",
-                    "Copies the game's saves",
-                    "open the saves folder",
-                    "» back up the saves now",
-                ],
-                "Enter do",
-            ),
-            (
-                &logged,
-                [
-                    r"Ravana\logs",
-                    "in Notepad",
-                    "open the logs folder",
-                    "» open today",
-                ],
-                "Enter open",
-            ),
-        ];
-        for (page, [header, about, list, chosen], keys) in pages {
-            let forms = [
-                own_height(page, Parts::All, true),
-                own_height(page, Parts::Lower, true),
-                own_height(page, Parts::Bare, true),
-                own_height(page, Parts::Least, true),
-                own_height(page, Parts::Least, false),
-            ];
-            assert_eq!(forms[4], 7);
-            let least = render(page, 81, forms[4] + 1, &PLAIN);
-            for rows in 2..=60 {
-                let lines = render(page, 81, rows, &PLAIN);
-                assert_eq!(lines.len(), rows - 1, "{rows}: {lines:#?}");
-                let shows = |text: &str| lines.iter().any(|line| line.contains(text));
-                let Some(form) = forms.iter().position(|&height| height < rows) else {
-                    assert_eq!(lines, least[..rows - 1], "{rows}");
-                    continue;
-                };
-                assert_eq!(shows("Released under"), form < 4, "{rows}");
-                assert_eq!(shows(header), form < 1, "{rows}: {header}");
-                assert_eq!(shows(about), form < 2, "{rows}: {about}");
-                assert_eq!(shows(list), form < 3, "{rows}: {list}");
-                assert!(shows(chosen) && shows(keys), "{rows}: {lines:#?}");
-                let ending = if form < 4 { 4 } else { 2 };
-                assert!(
-                    lines[rows - 1 - ending].contains(keys),
-                    "{rows}: {lines:#?}"
-                );
-                assert!(lines[rows - 2].starts_with('╰'), "{rows}: {lines:#?}");
-            }
-        }
-    }
-
-    /// The log page lists the newest logs by when they were written, with
-    /// their sizes and the logs folder after them; says what the log chosen
-    /// holds of warnings and errors, and what its keys do; and with no log,
-    /// says none is there yet.
-    #[test]
-    fn draws_the_log_page() {
-        let mut empty = screen();
-        empty.page = Page::Log;
-        let mut screen = logged(screen());
-        let text = render(&screen, 81, 40, &PLAIN).join("\n");
-        assert!(text.contains("RAVANA 1.0.0 · logs"), "{text}");
-        assert!(text.contains(r"Ravana\logs"), "{text}");
-        let listed: Vec<(String, String)> = screen
-            .logs
-            .listed
-            .iter()
-            .map(|log| log_words(log, screen.today))
-            .collect();
-        assert!(listed[0].0.starts_with("open today "), "{listed:?}");
-        assert_eq!(
-            listed
-                .iter()
-                .map(|(_, size)| size.as_str())
-                .collect::<Vec<_>>(),
-            ["1.2 MiB", "47.1 KiB", "512 B"]
-        );
-        assert!(text.contains(&format!("» {}", listed[0].0)), "{text}");
-        for (when, size) in &listed {
-            assert!(text.contains(when.as_str()), "{text}");
-            assert!(text.contains(&format!("{size} │")), "{text}");
-        }
-        assert!(text.contains("  open the logs folder"), "{text}");
-        assert!(
-            text.contains("Opens game-1796202279.log in Notepad. It holds 3 warnings and 1 error."),
-            "{text}"
-        );
-        assert!(text.contains("Enter open · Esc back"), "{text}");
-        screen.opening = 1;
-        assert!(abouts(&screen).0.ends_with("are being counted."));
-        screen.opening = 3;
-        assert_eq!(
-            abouts(&screen).0,
-            "Opens the folder of Ravana's logs in File Explorer."
-        );
-        let text = render(&empty, 81, 40, &PLAIN).join("\n");
-        assert!(
-            text.contains("· none yet: each start of the game writes one"),
-            "{text}"
-        );
-        assert!(text.contains("» open the logs folder"), "{text}");
-    }
-
-    /// The saves page lists the saves, what can be done, and asks for a
-    /// second Enter before a backup is brought back.
-    #[test]
-    fn draws_the_saves_page() {
-        let mut screen = screen();
-        screen.page = Page::Saves;
-        let lines: Vec<String> = render(&screen, 81, 40, &PLAIN);
-        let text = lines.join("\n");
-        assert!(text.contains("RAVANA 1.0.0 · saves"), "{text}");
-        assert!(
-            text.contains("· none yet: the game makes them as it plays"),
-            "{text}"
-        );
-        assert!(text.contains("» back up the saves now"), "{text}");
-        assert!(text.contains("open the saves folder"), "{text}");
-        assert!(text.contains("backups   "), "{text}");
-        assert!(text.contains("Enter do · Esc back"), "{text}");
+    fn draws_the_design() {
+        let screen = designed();
+        assert_eq!(render(&screen, 118, 32, &PLAIN).join("\n"), DESIGNED_WIDE);
+        assert_eq!(render(&screen, 96, 26, &PLAIN).join("\n"), DESIGNED_NARROW);
     }
 
     /// Days read as people say them, across the turn of a month and a
@@ -1259,4 +1913,484 @@ mod tests {
         assert_eq!(day_words(february, Some(march)), "yesterday 08:07");
         assert_eq!(day_words(on(2, 14), None), "2 Dec 2026");
     }
+
+    /// `screen` with DLSS fetched and the row that fetches FSR chosen.
+    fn fetching(mut screen: Screen) -> Screen {
+        screen.kept = vec![Extra::Dlss];
+        screen.row = Item::ALL
+            .iter()
+            .position(|row| *row == Item::Get(Extra::Fsr))
+            .unwrap();
+        screen
+    }
+
+    /// `screen` on `page`.
+    fn on_page(mut screen: Screen, page: Page) -> Screen {
+        screen.page = page;
+        screen
+    }
+
+    /// `screen` on the game settings page with sun shadows set to ultra and
+    /// gamma to 17 in the file.
+    fn game_page(mut screen: Screen) -> Screen {
+        screen.page = Page::Game;
+        screen
+            .game_values
+            .insert(String::from("sun_shadows"), String::from("ultra"));
+        screen
+            .game_values
+            .insert(String::from("gamma"), String::from("17"));
+        screen
+    }
+
+    /// The game settings page, 118 columns by 32 rows and 96 by 26: how
+    /// many of the game's own settings there are, how many the file sets
+    /// and how many Series X values are known in the facts band; the
+    /// settings under their groups on the left, the list scrolling past
+    /// what fits, each with the value the file sets or the game's own, the
+    /// console's noted; on the right the setting chosen with its Series X
+    /// value, every value it offers and what Enter does; what it changes
+    /// and when in the band under the panes.
+    #[test]
+    fn draws_the_game_page() {
+        let screen = game_page(designed());
+        assert_eq!(render(&screen, 118, 32, &PLAIN).join("\n"), GAME_WIDE);
+        assert_eq!(render(&screen, 96, 26, &PLAIN).join("\n"), GAME_NARROW);
+    }
+
+    /// The game settings page lists every one of the game's own settings
+    /// under the table's groups, in their order, and every word of what
+    /// each changes, of when that takes effect and of its name is drawn at
+    /// every width with it chosen, framed, folded or compact.
+    #[test]
+    fn game_page_never_cuts() {
+        let mut screen = game_page(designed());
+        let groups: Vec<&str> = ravana_title::hooks::Group::ALL
+            .into_iter()
+            .map(ravana_title::hooks::Group::name)
+            .collect();
+        let mut seen: Vec<&str> = Vec::new();
+        for setting in &screen.offered {
+            if seen.last() != Some(&setting.group) {
+                seen.push(setting.group);
+            }
+        }
+        assert_eq!(seen, groups);
+        assert_eq!(screen.offered.len(), ravana_title::hooks::offered().len());
+        for row in (0..screen.offered.len()).step_by(9) {
+            screen.game_row = row;
+            let setting = screen.offered[row].clone();
+            let about = super::game_about(&setting);
+            for columns in (40..=NARROWEST).chain(widths().step_by(4).map(|width| width + 1)) {
+                let drawn: String = render(&screen, columns, 60, &PLAIN)
+                    .iter()
+                    .map(|line| visible(line))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for word in about.split(' ').chain([setting.label]) {
+                    assert!(drawn.contains(word), "{columns} {}: {word}", setting.key);
+                }
+            }
+        }
+    }
+
+    /// The saves page, the log page, and the settings page with a download
+    /// chosen whose files are not here, drawn 118 columns by 32 rows: the
+    /// saves page's folders a line each, its actions on the left and the
+    /// saves newest first with what Enter does on the right; the log page's
+    /// folder, its logs on the left and the one chosen with its size and
+    /// counts on the right; and Enter fetching the download, how much from
+    /// where, checked and kept, then starting the game.
+    #[test]
+    fn draws_the_pages() {
+        let draw = |screen: &Screen| render(screen, 118, 32, &PLAIN).join("\n");
+        assert_eq!(draw(&on_page(designed(), Page::Saves)), SAVES);
+        assert_eq!(draw(&on_page(designed(), Page::Log)), LOGS);
+        assert_eq!(draw(&fetching(designed())), FETCHING);
+    }
+
+    /// Whether `line`, drawn without colour, is a row of the frame with
+    /// nothing on it: blank between its edges, or blank in both panes.
+    fn empty(line: &str) -> bool {
+        let line = visible(line);
+        let glyphs: Vec<char> = line.chars().collect();
+        glyphs.first() == Some(&'│')
+            && glyphs.len() > 2
+            && glyphs[1..glyphs.len() - 1]
+                .iter()
+                .all(|&glyph| glyph == ' ' || glyph == '│')
+    }
+
+    /// At every height from 2 rows to 60 and every width [`widths`] gives,
+    /// no row between the frame's edges is empty, on every page, with a
+    /// download chosen, with long news and without the game's facts; no
+    /// frame takes the console's last row, and every line is the frame's
+    /// width.
+    #[test]
+    fn no_row_is_empty() {
+        let mut told = designed();
+        told.news = Some((
+            Tone::Failed,
+            String::from(
+                "Not fetched: reading the release archive: the server answered 503 to a part request, and the next try did the same",
+            ),
+        ));
+        let screens = [
+            designed(),
+            screen(),
+            fetching(designed()),
+            on_page(designed(), Page::Saves),
+            on_page(designed(), Page::Log),
+            game_page(designed()),
+            Screen {
+                game_row: 40,
+                ..game_page(screen())
+            },
+            told,
+        ];
+        for screen in &screens {
+            for width in widths() {
+                for rows in 2..=60 {
+                    let lines = render(screen, width + 1, rows, &PLAIN);
+                    assert!(lines.len() < rows.max(2), "{width}x{rows}: {lines:#?}");
+                    for line in &lines {
+                        assert_eq!(visible_width(line), width, "{width}x{rows}: {line}");
+                        assert!(!empty(line), "{width}x{rows}: {lines:#?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// At 118 columns the frame takes the console's rows as the design packs
+    /// them: the panes and the keys from 23 lines, the one line of facts in
+    /// the title's section at 24, then with a rule of its own, a line of
+    /// facts more for each line to 28, what the row does in its band from 29
+    /// with two lines of facts, three at 30 and all four at 31, then the
+    /// newest saves a line each, after which the frame ends at its last row.
+    /// On a lower console the list scrolls around the row chosen, the keys
+    /// stay, and the credits go only below nine lines.
+    #[test]
+    fn fits_the_console() {
+        let screen = designed();
+        let facts = [
+            "│ graphics  ",
+            "│           8 GB",
+            "│ game      ",
+            "│ settings  ",
+        ];
+        for room in 2..=60_usize {
+            let lines = render(&screen, 118, room + 1, &PLAIN);
+            let shows = |text: &str| lines.iter().any(|line| line.starts_with(text));
+            let has = |text: &str| lines.iter().any(|line| line.contains(text));
+            let height = match room {
+                32 => 31,
+                37.. => 36,
+                _ => room,
+            };
+            assert_eq!(lines.len(), height, "{room}: {lines:#?}");
+            let (expected, band, saves) = match room {
+                ..=23 => (0, false, 0),
+                24 | 25 => (1, false, 0),
+                26..=28 => (room - 24, false, 0),
+                29 | 30 => (room - 27, true, 0),
+                31 | 32 => (4, true, 0),
+                33..=35 => (4, true, room - 32),
+                _ => (4, true, 4),
+            };
+            let seen = facts.iter().filter(|fact| shows(fact)).count();
+            assert_eq!(seen, expected, "{room}: {lines:#?}");
+            assert_eq!(
+                shows("│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail"),
+                band,
+                "{room}"
+            );
+            let listed = lines
+                .iter()
+                .filter(|line| line.contains(" · written "))
+                .count();
+            assert_eq!(listed, saves, "{room}: {lines:#?}");
+            if room == 24 {
+                assert!(lines[2].starts_with("│ graphics"), "{lines:#?}");
+            }
+            if room >= 7 {
+                assert!(
+                    has("» upscaling") && has("Enter play"),
+                    "{room}: {lines:#?}"
+                );
+                assert!(lines[lines.len() - 1].starts_with('╰'), "{room}");
+                assert_eq!(has("Released under"), room >= 9, "{room}");
+                let panes = if room >= 9 { room - 8 } else { room - 6 };
+                assert_eq!(has(" more"), (2..15).contains(&panes), "{room}: {lines:#?}");
+            }
+        }
+    }
+
+    /// The text of the right pane of `lines`, drawn for a console `columns`
+    /// wide, its lines joined by spaces.
+    fn right_pane(lines: &[String], columns: usize) -> String {
+        let at = left_width(columns) + 3;
+        lines
+            .iter()
+            .map(|line| visible(line))
+            .filter_map(|line| {
+                let glyphs: Vec<char> = line.chars().collect();
+                matches!(glyphs.get(at), Some('│' | '┤'))
+                    .then(|| glyphs[at + 2..glyphs.len() - 2].iter().collect::<String>())
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Every word of what the row chosen does and its name is drawn at every
+    /// width from 40 columns to 300, framed, folded or compact, on a console
+    /// tall enough, as wrapped text is never cut; and with two panes the
+    /// note the list gives the row chosen is in the right pane whole.
+    #[test]
+    fn never_cuts() {
+        let mut screen = designed();
+        for row in 0..Item::ALL.len() {
+            screen.row = row;
+            let setting = Item::ALL[row];
+            let shown = crate::launch::model::shown(setting, &screen.config, screen.here());
+            let words: Vec<&str> = setting
+                .about()
+                .split(' ')
+                .chain(setting.label().split(' '))
+                .collect();
+            for columns in (40..=NARROWEST).chain(widths().map(|width| width + 1)) {
+                let lines = render(&screen, columns, 80, &PLAIN);
+                let drawn: String = lines
+                    .iter()
+                    .map(|line| visible(line))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for word in &words {
+                    assert!(drawn.contains(word), "{columns}: {word}");
+                }
+                if columns >= 94 {
+                    let right = right_pane(&lines, columns);
+                    for word in shown.brief.split(' ').filter(|word| !word.is_empty()) {
+                        assert!(
+                            right.contains(word),
+                            "{columns} {setting:?}: {word} in {right}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every line of `screen` is the frame's width at each width [`widths`]
+    /// gives, coloured or not, and keeps to the glyphs every console font
+    /// has once drawn in the square set.
+    fn aligned(screen: &Screen) {
+        for width in widths() {
+            for palette in [&COLOURED, &PLAIN] {
+                for line in &render(screen, width + 1, 40, palette) {
+                    assert_eq!(visible_width(line), width, "{width}: {line}");
+                    let square = Glyphs::Square.draw(&visible(line));
+                    assert!(square.chars().all(square_glyph), "{square}");
+                }
+            }
+        }
+    }
+
+    /// Every page's lines align, read or still reading the build, with
+    /// each download's row chosen and with a fetch's news, the log page with
+    /// each log chosen; and the sources draw only glyphs of the rounded set.
+    #[test]
+    fn lines_align() {
+        for page in [Page::Settings, Page::Game, Page::Saves, Page::Log] {
+            let mut screen = on_page(designed(), page);
+            aligned(&screen);
+            screen.build = Build::Reading;
+            screen.news = Some((
+                Tone::Failed,
+                String::from(
+                    "Not saved: a reason long enough to take more than one line at the narrowest frame",
+                ),
+            ));
+            aligned(&screen);
+        }
+        for extra in Extra::ALL {
+            let mut chosen = designed();
+            chosen.kept = Vec::new();
+            chosen.row = Item::ALL
+                .iter()
+                .position(|row| *row == Item::Get(extra))
+                .unwrap();
+            aligned(&chosen);
+        }
+        for source in [
+            include_str!("mod.rs"),
+            include_str!("logs.rs"),
+            include_str!("model.rs"),
+            include_str!("plan.rs"),
+            include_str!("render.rs"),
+            include_str!("saves.rs"),
+        ] {
+            assert_eq!(stray_glyphs(source), Vec::<char>::new());
+        }
+    }
+
+    /// The README shows the launch screen exactly as the design draws it,
+    /// 96 columns by 26 rows, without colour, so it fits a page.
+    #[test]
+    fn readme_shows_the_launch_screen() {
+        let block = render(&designed(), 96, 26, &PLAIN).join("\n");
+        let readme = include_str!("../../../../README.md").replace("\r\n", "\n");
+        assert!(
+            readme.contains(&block),
+            "README.md should show the launch screen as drawn:\n{block}"
+        );
+    }
+
+    /// The saves page of the screen the design draws, 118 columns by 32
+    /// rows, as drawn without colour.
+    const SAVES: &str = "\
+╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · saves                                                                      1.0.2.1 · Xbox Series X │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ saves     %LOCALAPPDATA%\\Ravana\\data\\7952987A\\saves                                                               │
+│ storage   %LOCALAPPDATA%\\Ravana\\data\\7952987A\\storage                                                             │
+│ backups   %LOCALAPPDATA%\\Ravana\\data\\save-backups                                                                 │
+├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
+│ » back up the saves now                            │ saves                                 4 saves · newest first │
+│   bring back today 13:50 · before a start          │   Story     1.2 MiB · yesterday 23:12                        │
+│   bring back today 12:50 · before a start          │   Settings  2.0 KiB · yesterday 23:02                        │
+│   bring back today 11:50 · before a start          │   Profile   40.0 KiB · 30 Nov 23:12                          │
+│   bring back today 10:50 · before a start          │   Photos    512.0 KiB · 29 Nov 23:12                         │
+│   bring back today 09:50 · before a start          │ Enter backs the saves up                                     │
+│   open the saves folder                            │ · a new dated backup of the saves and storage                │
+│                                                    │ · in the backups folder                                      │
+│                                                    │ · nothing is removed                                         │
+├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
+│ Copies the game's saves and settings to a new dated backup. Nothing is removed.                                   │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Enter do · Esc back                                                                                 arrows choose │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
+
+    /// The log page of the screen the design draws, 118 columns by 32 rows,
+    /// as drawn without colour.
+    const LOGS: &str = "\
+╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · logs                                                                       1.0.2.1 · Xbox Series X │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ logs      %LOCALAPPDATA%\\Ravana\\logs                                                                              │
+├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
+│ » open today 14:02 · 1.2 MiB                       │ game-1796202279.log                                  1.2 MiB │
+│   open the logs folder                             │   2 warnings                                                 │
+│                                                    │   no errors                                                  │
+│                                                    │ Enter opens it in Notepad                                    │
+│                                                    │ · Notepad shows every line of it                             │
+├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
+│ Opens game-1796202279.log in Notepad, the log of that start of the game.                                          │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Enter open · Esc back                                                                               arrows choose │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
+
+    /// The settings page of the screen the design draws with DLSS alone
+    /// fetched and the row that fetches FSR chosen, 118 columns by 32 rows,
+    /// as drawn without colour.
+    const FETCHING: &str = "\
+╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · ready to play                                                              1.0.2.1 · Xbox Series X │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
+│           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
+│ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
+│ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
+├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
+│   preset              balanced · not yet           │ get FSR                                   AMD FSR SDK v2.4.0 │
+│   upscaling           DLSS Balanced · 1484x835     │ Enter fetches FSR                                            │
+│   frame generation    off                          │ · about 83 MB from AMD's GitHub                              │
+│   frame rate          30 a second · as the console │ · every file checked by AMD's signature                      │
+│   display             fullscreen                   │ · kept in Ravana's data folder                               │
+│   output              auto · 2560x1440             │ · then back here saying what was kept                        │
+│   textures            auto · not yet               │ then Enter starts the game                                   │
+│   card memory         auto · 8 GB on this card     │ · the 4 saves are backed up first                            │
+│   dark areas          0.8 · Ravana's default       │ · the pipelines are built before play                        │
+│   console             Xbox Series X                │ · DLSS rebuilds 1484x835 to 2560x1440                        │
+│   pipelines           built before play            │ · fullscreen on the 2560x1600 display                        │
+├────────────────────────────────────────────────────┤ · 30 frames a second, each shown 8 times                     │
+│   get DLSS            ready · Streamline v2.14.16  │ · 13.5 GiB of memory, as on a Series X                       │
+│ » get FSR             not here · about 83 MB       │ · this window becomes the game's panel                       │
+│   get D3D12           not here · about 3 MB        │ · no frames generated between the game's                     │
+├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
+│ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
+│ signature. Nothing uses it yet.                                                                                   │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Enter fetch · Esc quit · G game · S saves · L log · R reset                                         arrows choose │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
+
+    /// The game settings page of the screen the design draws, sun shadows
+    /// and gamma set, 118 columns by 32 rows, as drawn without colour.
+    const GAME_WIDE: &str = "\
+╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · game settings                                                              1.0.2.1 · Xbox Series X │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ settings  76 of the game's own · 2 set here                    Series X  42 values known · 34 not yet             │
+├──────────────────────────────────────────────────────────────┬────────────────────────────────────────────────────┤
+│ Shadows                                                      │ Sun shadows                Series X: not known yet │
+│ » Sun shadows                           < ultra >            │   the game's own  not known yet                    │
+│   Shadows of local lights                 the game's own     │   low                                              │
+│   Screen-space sun shadows                0 · console        │   medium                                           │
+│   Shadows of see-through surfaces         the game's own     │   high                                             │
+│   Tinted shadows                          on · console       │ ● ultra                                            │
+│   Grass shadows                           the game's own     │ Enter starts the game                              │
+│   Long shadows                            off · console      │ · the game is handed 2 of its settings as set here │
+│   Particle shadows                        on · console       │ · the 4 saves are backed up first                  │
+│   Soft shadows                            the game's own     │ · the pipelines are built before play              │
+│   Height-map shadows                      0 · console        │ · DLSS rebuilds 1484x835 to 2560x1440              │
+│ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
+│   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │
+│   Lighting                                the game's own     │ · 13.5 GiB of memory, as on a Series X             │
+│   Fog and light shafts                    the game's own     │ · this window becomes the game's panel             │
+│   Light through thin surfaces             the game's own     │ · no frames generated between the game's           │
+│   Lighting of fog                         the game's own     │ · Ravana plans for the card's 8 GB                 │
+│   and 69 more                                                │ · shaded places get 0.8 of the bounced light       │
+├──────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────┤
+│ Detail and reach of the shadows the sun casts. A change takes effect when the game next resets its picture, a     │
+│ short pause.                                                                                                      │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Enter play · Esc back · R reset all                                                      arrows choose and change │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯";
+
+    /// The game settings page as [`GAME_WIDE`] has it, 96 columns by 26
+    /// rows.
+    const GAME_NARROW: &str = "\
+╭─────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · game settings                                        1.0.2.1 · Xbox Series X │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ settings  76 of the game's own · 2 set here            Series X  42 values known ·          │
+│                                                                  34 not yet                 │
+├──────────────────────────────────────────────────────┬──────────────────────────────────────┤
+│ Shadows                                              │ Sun shadows  Series X: not known yet │
+│ » Sun shadows                   < ultra >            │   the game's own  not known yet      │
+│   Shadows of local lights         the game's own     │   low                                │
+│   Screen-space sun shadows        0 · console        │   medium                             │
+│   Shadows of see-through surfac…  the game's own     │   high                               │
+│   Tinted shadows                  on · console       │ ● ultra                              │
+│   Grass shadows                   the game's own     │ Enter starts the game                │
+│   Long shadows                    off · console      │ · the game is handed 2 of its        │
+│   Particle shadows                on · console       │   settings as set here               │
+│   Soft shadows                    the game's own     │ · the 4 saves are backed up first    │
+│   and 76 more                                        │ · Ravana plans for the card's 8 GB   │
+├──────────────────────────────────────────────────────┴──────────────────────────────────────┤
+│ Detail and reach of the shadows the sun casts. A change takes effect when the game next     │
+│ resets its picture, a short pause.                                                          │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Enter play · Esc back · R reset all                                arrows choose and change │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯";
 }

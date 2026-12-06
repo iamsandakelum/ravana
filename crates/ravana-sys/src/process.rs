@@ -1,7 +1,8 @@
 //! Settings of the whole process: its priority class, whether Windows may
 //! slow it down, and how fine its timers are; groups of the processes it
-//! starts, which end with it; what a process has read and written; and
-//! pipes handed down to the processes it starts.
+//! starts, which end with it; what a process has read and written; pipes
+//! handed down to the processes it starts; and a thread's static storage
+//! block of an image.
 
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
@@ -226,6 +227,25 @@ pub fn inherited_pipe(value: usize) -> Option<File> {
         return None;
     }
     Some(unsafe { File::from_raw_handle(raw) })
+}
+
+/// The calling thread's static storage block of the image whose storage
+/// index is `index`: its thread's table of static storage, the thread
+/// block's pointer at +0x58, at that index; 0 where the thread has none.
+pub fn static_storage(index: u32) -> usize {
+    let table: usize;
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) table, options(nostack, readonly, preserves_flags));
+    }
+    if table == 0 {
+        return 0;
+    }
+    let mut block = [0_u8; 8];
+    let at = table.saturating_add(8 * usize::try_from(index).unwrap_or(usize::MAX));
+    if !crate::safe::read(at, &mut block) {
+        return 0;
+    }
+    usize::from_le_bytes(block)
 }
 
 #[cfg(test)]

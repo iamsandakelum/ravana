@@ -9,13 +9,20 @@
 //! work that runs later and that only lists sent after it wait for; a list
 //! sent before reads its descriptor heaps as they are and faults on a slot
 //! that names new memory, and making memory resident alone came back
-//! before the mapping.
+//! before the mapping. With `RAVANA_WAIT_RESIDENT=heaps` that is done for
+//! heaps and for memory descriptors may name alone: a buffer only lists
+//! sent after it use is made resident as it is made, with no call of its
+//! own, the lists sent after it waiting for its memory themselves, and a
+//! buffer placed in a heap waited for already waits for nothing. Each
+//! meter second that made memory resident or waited for mappings says how
+//! often and for how long, by what the memory was made for.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::Text;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
@@ -32,8 +39,43 @@ use windows::core::{Interface, PCWSTR};
 
 use crate::error::{GraphicsError, check};
 
-/// Whether new memory is made resident, and its mapping waited for.
-static WAIT_RESIDENT: Flag = Flag::new("RAVANA_WAIT_RESIDENT", Rule::OnUnlessZero);
+/// Which new memory is made resident by hand, and named memory's mapping
+/// waited for: `RAVANA_WAIT_RESIDENT`, read by [`Wait::from_text`].
+static WAIT_RESIDENT: Text = Text::new("RAVANA_WAIT_RESIDENT");
+
+/// The rule, once read.
+static RULE: OnceLock<Wait> = OnceLock::new();
+
+/// Which new memory is made not resident and then resident at once, named
+/// memory's mapping waited for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// None, for diagnosis: `0`.
+    Never,
+    /// Every heap and resource the runtime makes: unset, or anything else.
+    Every,
+    /// Heaps, and resources descriptors may name: `heaps`. A buffer only
+    /// lists sent after it use is made resident as it is made.
+    Heaps,
+}
+
+impl Wait {
+    /// The rule `text` asks for, `None` when unset: `0` none, `heaps` in
+    /// any case heaps and named memory alone, anything else every heap and
+    /// resource.
+    pub fn from_text(text: Option<&str>) -> Self {
+        match text {
+            Some("0") => Self::Never,
+            Some(text) if text.trim().eq_ignore_ascii_case("heaps") => Self::Heaps,
+            _ => Self::Every,
+        }
+    }
+}
+
+/// The rule in force.
+pub fn rule() -> Wait {
+    *RULE.get_or_init(|| Wait::from_text(WAIT_RESIDENT.get()))
+}
 
 /// Memory made resident: how often, for how long.
 static RESIDENT: Timings = Timings::new();
@@ -59,6 +101,94 @@ const COPIED: u64 = 16;
 /// The longest a wait for mappings may take, in milliseconds.
 const WAIT_LIMIT_MS: u32 = 10_000;
 
+/// What new memory is made resident for, as the line a second tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maker {
+    /// An upload buffer for lists sent after it.
+    Upload,
+    /// A buffer of another kind for lists sent after it.
+    ForLists,
+    /// A buffer descriptors may name.
+    Named,
+    /// A texture with memory of its own: a copy, a twin or a target.
+    Texture,
+    /// A block copies of textures are cut from.
+    Block,
+    /// A heap buffers are cut from.
+    Heap,
+    /// A buffer host structures lie in.
+    Structure,
+    /// A window on title memory, in the PC's memory or the card's mapped
+    /// memory.
+    Window,
+}
+
+/// The makers.
+const MAKERS: usize = 8;
+
+/// The makers' names in the line a second, in [`Maker`]'s order.
+const MAKER_NAMES: [&str; MAKERS] = [
+    "upload",
+    "for_lists",
+    "named",
+    "texture",
+    "block",
+    "heap",
+    "structure",
+    "window",
+];
+
+/// Memory made resident by maker since the run began.
+static MADE: [AtomicU64; MAKERS] = [const { AtomicU64::new(0) }; MAKERS];
+
+/// Calls and microseconds of making memory resident by maker since the
+/// last line a second.
+static SECOND: [[AtomicU64; 2]; MAKERS] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0)] }; MAKERS];
+
+/// The longest call making memory resident since the last line a second,
+/// in microseconds.
+static SECOND_LONGEST: AtomicU64 = AtomicU64::new(0);
+
+/// Mapping waits and their microseconds since the last line a second.
+static SECOND_MAPPED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Gives the line a second to the meter, once.
+static TELLING: std::sync::Once = std::sync::Once::new();
+
+/// Memory made resident for `maker` since the run began.
+pub fn made_by(maker: Maker) -> u64 {
+    MADE[maker as usize].load(Ordering::Relaxed)
+}
+
+/// Says for the second just measured how often memory was made resident
+/// and for how long, by maker, with the mapping waits: nothing when
+/// neither happened.
+fn speak(_frames: u64, _long: bool) {
+    let taken: [[u64; 2]; MAKERS] = std::array::from_fn(|maker| {
+        [
+            SECOND[maker][0].swap(0, Ordering::Relaxed),
+            SECOND[maker][1].swap(0, Ordering::Relaxed),
+        ]
+    });
+    let longest = SECOND_LONGEST.swap(0, Ordering::Relaxed);
+    let mapped = SECOND_MAPPED[0].swap(0, Ordering::Relaxed);
+    let mapped_us = SECOND_MAPPED[1].swap(0, Ordering::Relaxed);
+    let calls: u64 = taken.iter().map(|counts| counts[0]).sum();
+    if calls == 0 && mapped == 0 {
+        return;
+    }
+    let micros: u64 = taken.iter().map(|counts| counts[1]).sum();
+    let makers = taken
+        .iter()
+        .zip(MAKER_NAMES)
+        .filter(|(counts, _)| counts[0] > 0)
+        .map(|(counts, name)| format!("{name} {} ({} ms)", counts[0], counts[1] / 1000))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!(target: "d3d12", calls, ms = micros / 1000, longest_us = longest, mapped, mapped_ms = mapped_us / 1000, %makers, "memory made resident this second");
+}
+
 /// How often something was done and how long it took, in microseconds.
 #[derive(Debug)]
 struct Timings {
@@ -80,10 +210,9 @@ impl Timings {
         }
     }
 
-    /// Adds a call since `started`; the calls so far, its total and its
-    /// longest, in microseconds.
-    fn add(&self, started: Instant) -> (u64, u64, u64) {
-        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    /// Adds a call of `micros` microseconds; the calls so far, its total
+    /// and its longest, in microseconds.
+    fn add(&self, micros: u64) -> (u64, u64, u64) {
         let calls = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
         let total = self
             .total
@@ -100,7 +229,14 @@ impl Timings {
 /// Whether new heaps and resources are made not resident and then
 /// resident at once.
 pub fn wanted() -> bool {
-    WAIT_RESIDENT.on()
+    rule() != Wait::Never
+}
+
+/// Whether a buffer only lists sent after it use is made not resident and
+/// then resident at once too, as every resource is by default; with
+/// `RAVANA_WAIT_RESIDENT=heaps` it is made resident as it is made.
+pub fn lists_by_hand() -> bool {
+    rule() == Wait::Every
 }
 
 /// The flags a heap or resource is made with: `flags`, made not resident
@@ -113,21 +249,32 @@ pub fn heap_flags(flags: D3D12_HEAP_FLAGS) -> D3D12_HEAP_FLAGS {
     }
 }
 
-/// Makes `object` resident on `device` while the rule holds; counted and
-/// timed, and told every 1,000 calls.
+/// Makes `object`, new memory made for `maker`, resident on `device` while
+/// the rule holds; counted and timed by maker, told every 1,000 calls and
+/// in a line each meter second that had any.
 ///
 /// # Errors
 ///
 /// [`GraphicsError::Call`] when the device refuses.
-pub fn make_resident(device: &ID3D12Device, object: &ID3D12Pageable) -> Result<(), GraphicsError> {
+pub fn make_resident(
+    device: &ID3D12Device,
+    object: &ID3D12Pageable,
+    maker: Maker,
+) -> Result<(), GraphicsError> {
     if !wanted() {
         return Ok(());
     }
+    TELLING.call_once(|| crate::output::meter::add_speaker(speak));
     let started = Instant::now();
     check("MakeResident", unsafe {
         device.MakeResident(&[Some(object.clone())])
     })?;
-    let (calls, total, longest) = RESIDENT.add(started);
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let (calls, total, longest) = RESIDENT.add(micros);
+    MADE[maker as usize].fetch_add(1, Ordering::Relaxed);
+    SECOND[maker as usize][0].fetch_add(1, Ordering::Relaxed);
+    SECOND[maker as usize][1].fetch_add(micros, Ordering::Relaxed);
+    SECOND_LONGEST.fetch_max(micros, Ordering::Relaxed);
     if calls.is_multiple_of(RESIDENT_EVERY) {
         tracing::info!(target: "d3d12", calls, total_ms = total / 1000, longest_us = longest, "memory made resident before it is named");
     }
@@ -346,12 +493,16 @@ impl MappedWait {
         if !wanted() {
             return Ok(());
         }
+        TELLING.call_once(|| crate::output::meter::add_speaker(speak));
         let started = Instant::now();
         let ticket = self.asked.fetch_add(1, Ordering::AcqRel) + 1;
         if !self.run_for(device, ticket)? {
             SHARED.fetch_add(1, Ordering::Relaxed);
         }
-        let (calls, total, longest) = MAPPED.add(started);
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        SECOND_MAPPED[0].fetch_add(1, Ordering::Relaxed);
+        SECOND_MAPPED[1].fetch_add(micros, Ordering::Relaxed);
+        let (calls, total, longest) = MAPPED.add(micros);
         if calls == 1 || calls.is_multiple_of(MAPPED_EVERY) {
             let shared = SHARED.load(Ordering::Relaxed);
             tracing::info!(target: "d3d12", calls, shared, total_ms = total / 1000, longest_us = longest, "the card's mappings waited for");

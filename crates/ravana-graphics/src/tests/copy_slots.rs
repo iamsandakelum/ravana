@@ -193,9 +193,9 @@ pub(super) fn pattern(seed: u8) -> Vec<u8> {
         .collect()
 }
 
-/// A title texture of [`SIZE`] in the console's 4 KiB standard swizzle
-/// holding `rows`, placed in memory of its own, which it returns.
-pub(super) fn title_texture(rows: &[u8]) -> (Vec<u8>, *mut c_void) {
+/// The description of a title texture of [`SIZE`] in the console's 4 KiB
+/// standard swizzle, and its memory holding `rows`.
+pub(super) fn title_image(rows: &[u8]) -> (ResourceDescription, Vec<u8>) {
     let description = ResourceDescription {
         dimension: 3,
         width: u64::from(SIZE.0),
@@ -210,23 +210,23 @@ pub(super) fn title_texture(rows: &[u8]) -> (Vec<u8>, *mut c_void) {
     let texture = formats::layout(&description).unwrap();
     let layer = &texture.planes[0];
     let start = usize::try_from(layer.offset).unwrap();
-    let mut memory = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
-    let base = memory
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10);
-    let skip = base - memory.as_ptr().expose_provenance();
+    let mut image = vec![0_u8; usize::try_from(texture.size).unwrap()];
     let bytes = PITCH * SIZE.1 as usize;
     layer
         .layout
-        .tile(&mut memory[skip + start..], 0, 0, rows, PITCH, bytes)
+        .tile(&mut image[start..], 0, 0, rows, PITCH, bytes)
         .unwrap();
+    (description, image)
+}
+
+/// The object of a title texture of `description` created at `address`.
+pub(super) fn title_texture_at(address: usize, description: &ResourceDescription) -> *mut c_void {
     let mut out = std::ptr::null_mut();
     let made = unsafe {
         create_at(
             std::ptr::null_mut(),
-            base as u64,
-            &raw const description,
+            address as u64,
+            &raw const *description,
             0,
             std::ptr::null(),
             &ID3D12Resource::IID,
@@ -234,6 +234,21 @@ pub(super) fn title_texture(rows: &[u8]) -> (Vec<u8>, *mut c_void) {
         )
     };
     assert_eq!(made, S_OK);
+    out
+}
+
+/// A title texture of [`SIZE`] in the console's 4 KiB standard swizzle
+/// holding `rows`, placed in memory of its own, which it returns.
+pub(super) fn title_texture(rows: &[u8]) -> (Vec<u8>, *mut c_void) {
+    let (description, image) = title_image(rows);
+    let mut memory = vec![0_u8; image.len() + (64 << 10)];
+    let base = memory
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let skip = base - memory.as_ptr().expose_provenance();
+    memory[skip..skip + image.len()].copy_from_slice(&image);
+    let out = title_texture_at(base, &description);
     (memory, out)
 }
 

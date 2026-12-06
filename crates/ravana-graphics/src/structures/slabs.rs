@@ -250,7 +250,8 @@ fn made(host: &Host, size: u64, own: bool) -> Option<Slab> {
         .cast::<ID3D12Pageable>()
         .map_err(|error| error.to_string())
         .and_then(|pageable| {
-            crate::residency::make_resident(device, &pageable).map_err(|error| error.to_string())
+            crate::residency::make_resident(device, &pageable, crate::residency::Maker::Structure)
+                .map_err(|error| error.to_string())
         });
     if let Err(error) = resident {
         tracing::warn!(target: "d3d12", %error, size, "a buffer for ray-tracing structures could not be made resident");

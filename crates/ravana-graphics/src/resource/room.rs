@@ -535,9 +535,61 @@ const EVERY_MS: u64 = 1_000;
 /// The frames a copy must also have stood idle.
 const IDLE_FRAMES: u64 = 4;
 
-/// How long copies of the title's textures stand idle before they go
-/// while the PC is short of memory, at most: five seconds.
-const SHORT_IDLE_MS: u64 = 5_000;
+/// The idle times in milliseconds after which copies of the title's
+/// textures go: well under the line, near it, above it, with no budget
+/// known, and at most while the PC is short of memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Idle {
+    /// Under the line less two steps.
+    pub under: u64,
+    /// Under the line and five steps.
+    pub near: u64,
+    /// Above that.
+    pub over: u64,
+    /// With no budget known.
+    pub unknown: u64,
+    /// At most, while the PC is short of memory.
+    pub short: u64,
+}
+
+/// Spec 07 3.14 step 5.2's idle times: ten minutes, five seconds, a second
+/// and a half, five seconds, and five seconds at most while the PC is
+/// short of memory.
+pub const QUICK_IDLE: Idle = Idle {
+    under: 600_000,
+    near: 5_000,
+    over: 1_500,
+    unknown: 5_000,
+    short: 5_000,
+};
+
+/// The idle times copies go after unless `RAVANA_QUICK_IDLE=1`: about
+/// three times the spec's under ten minutes, fifteen seconds near the
+/// line, five above it, fifteen with no budget and fifteen at most while
+/// the PC is short, as a copy let go after a second and a half was as
+/// often as not made and uploaded again at the next look back, about a
+/// hundred a second in the last story run.
+pub const IDLE: Idle = Idle {
+    under: 600_000,
+    near: 15_000,
+    over: 5_000,
+    unknown: 15_000,
+    short: 15_000,
+};
+
+/// Whether copies and windows go after the spec's shorter idle times:
+/// `RAVANA_QUICK_IDLE`, only when 1.
+static QUICK: Flag = Flag::new("RAVANA_QUICK_IDLE", Rule::OnlyIfOne);
+
+/// Whether copies and windows go after the spec's shorter idle times.
+pub fn quick_idle() -> bool {
+    QUICK.on()
+}
+
+/// The idle times copies of the title's textures go after now.
+pub fn idle_times() -> Idle {
+    if quick_idle() { QUICK_IDLE } else { IDLE }
+}
 
 /// When the last sweep ran, in milliseconds since the first.
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -627,25 +679,24 @@ pub fn line(budget: u64, percent: Option<i64>) -> u64 {
 }
 
 /// The idle time in milliseconds and the bytes to let go at most of a
-/// sweep with the card's use at `used` of `budget`, spec 07 3.14 step 5.2:
-/// with a step a hundredth of the budget and the aim five steps under the
-/// line, ten minutes and no cap under the line less two steps, five
-/// seconds and down to the aim under the line and five steps, a second
-/// and a half and down to the aim above; five seconds and no cap without
-/// a budget.
-pub fn terms(used: u64, budget: u64, percent: Option<i64>) -> (u64, Option<u64>) {
+/// sweep with the card's use at `used` of `budget` and the idle times
+/// `idle`, spec 07 3.14 step 5.2: with a step a hundredth of the budget
+/// and the aim five steps under the line, no cap under the line less two
+/// steps, down to the aim under the line and five steps and down to the
+/// aim above, each with its idle time; no cap without a budget.
+pub fn terms(used: u64, budget: u64, percent: Option<i64>, idle: Idle) -> (u64, Option<u64>) {
     if budget == 0 {
-        return (5_000, None);
+        return (idle.unknown, None);
     }
     let line = line(budget, percent);
     let step = budget / 100;
     let aim = line.saturating_sub(5 * step);
     if used < line.saturating_sub(2 * step) {
-        (600_000, None)
+        (idle.under, None)
     } else if used < line + 5 * step {
-        (5_000, Some(used.saturating_sub(aim)))
+        (idle.near, Some(used.saturating_sub(aim)))
     } else {
-        (1_500, Some(used.saturating_sub(aim)))
+        (idle.over, Some(used.saturating_sub(aim)))
     }
 }
 
@@ -684,10 +735,14 @@ fn read_figures(
     read(card, pc, now_short);
     if let Some(memory) = memory.filter(|memory| memory.budget != 0) {
         let textures = copies::totals();
-        TEXTURE_BYTES.store(textures.filled + textures.written, Ordering::Relaxed);
+        let (_, registry) = super::events::hosted::alive();
+        TEXTURE_BYTES.store(
+            textures.filled + textures.written + registry,
+            Ordering::Relaxed,
+        );
         keep(
             memory.budget,
-            textures.filled,
+            textures.filled + registry,
             crate::memory::card::room_kept(Some(memory.budget)),
             targets_room(textures.written, now_ms()),
         );
@@ -718,27 +773,31 @@ fn tell(now: u64, short: bool) {
     let process = ravana_sys::memory::process();
     let [card, pc] = accounts();
     let textures = copies::totals();
+    let registry = super::events::hosted::alive();
     let buffers = crate::memory::table::totals();
     let exact = crate::memory::exact::totals();
     let pooled = crate::memory::exact::pooled();
     let (sides, window_sides, _, _) = crate::memory::card::totals();
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
 }
 
 /// Sweeps the copies as a submission starts, at most once a second: the
 /// figures read into the accounts; the card's giving the idle time and
-/// the cap, copies are let go as [`sweep_with`] says, idle five seconds at
-/// most while the PC is short of memory; with room on the card, copies
+/// the cap by [`idle_times`], copies are let go as [`sweep_with`] says,
+/// idle fifteen seconds at most while the PC is short of memory, five
+/// with `RAVANA_QUICK_IDLE=1`; with room on the card, copies
 /// made coarse without room grow, 256 a sweep at most; copies made coarse
 /// while their finer levels' memory was not there grow once it is, 64
 /// looked at a sweep at most; with room under the
 /// line, idle copies in the PC's memory go too, to be made on the card at
 /// their next use, spec 07 3.14 step 7; and windows on title memory idle as long as
 /// the PC's free memory allows go, spec 01 3.18, and the exact copies'
-/// pool is trimmed, step 1, drained while the PC is short, as is the pool
-/// of upload buffers. A line told when any went, and where memory goes
-/// every five seconds.
+/// pool is trimmed, step 1, drained while the PC is short, and with
+/// `RAVANA_UPLOAD_TRIM=1` the pool of upload buffers trimmed to 16 MiB
+/// then; the kept heaps buffers are cut from take back the pieces the card
+/// is done with and let go of empty heaps past one. A line told when any
+/// went, and where memory goes every five seconds.
 pub fn sweep(host: &Host) {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -753,14 +812,16 @@ pub fn sweep(host: &Host) {
     let status = ravana_sys::memory::status().ok();
     let short = read_figures(memory, status);
     let frame = crate::queue::presents();
-    let (idle, cap) = memory.map_or((5_000, None), |memory| {
+    let times = idle_times();
+    let (idle, cap) = memory.map_or((times.unknown, None), |memory| {
         terms(
             memory.used.saturating_add(kept()),
             memory.budget,
             ROOM_PERCENT.get(),
+            times,
         )
     });
-    let idle = if short { idle.min(SHORT_IDLE_MS) } else { idle };
+    let idle = if short { idle.min(times.short) } else { idle };
     super::pool::sweep(memory.map(|memory| (memory.used, memory.budget)), short);
     let (count, bytes) = sweep_with(now, frame, idle, cap);
     if count > 0 {
@@ -777,6 +838,10 @@ pub fn sweep(host: &Host) {
         if grown > 0 {
             tracing::debug!(target: "d3d12", grown, "copies made coarse without room grow, the card having room");
         }
+    }
+    let let_go = super::events::placing::sweep();
+    if let_go > 0 {
+        tracing::debug!(target: "d3d12", let_go, "entries of the texture registry idle and shown by no slot let go");
     }
     let grown = super::levels::grow_floored(host, super::levels::MOST_LOOKED);
     if grown > 0 {
@@ -801,7 +866,7 @@ pub fn sweep(host: &Host) {
         }
     }
     let available = status.map_or(0, |status| status.available_physical);
-    let idle = crate::memory::table::idle_ms(available);
+    let idle = crate::memory::table::idle_ms(available, quick_idle());
     let (count, bytes) = crate::memory::table::sweep_windows(now, frame, idle);
     if count > 0 {
         let windows = WINDOWS_GONE.fetch_add(count, Ordering::Relaxed) + count;
@@ -812,7 +877,7 @@ pub fn sweep(host: &Host) {
         tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
     }
     crate::memory::exact::trim(host, short);
-    if short {
+    if short && crate::memory::factory::trims_when_short() {
         let floor = crate::memory::factory::POOL_SHORT;
         let freed = crate::memory::factory::trim_uploads(floor);
         if freed > 0 {
@@ -823,6 +888,7 @@ pub fn sweep(host: &Host) {
             tracing::info!(target: "d3d12", mib = freed >> 20, kept_mib = floor >> 20, "the pool of upload buffers trimmed while the PC is short of memory");
         }
     }
+    crate::memory::heaps::sweep(host);
     tell(now, short);
 }
 

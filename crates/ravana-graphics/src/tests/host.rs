@@ -209,7 +209,7 @@ fn check_host(host: &Host) {
     assert_eq!(host.removed(), None);
     let buffer = new_buffer(host);
     let pageable: ID3D12Pageable = buffer.cast().unwrap();
-    residency::make_resident(host.device(), &pageable).unwrap();
+    residency::make_resident(host.device(), &pageable, residency::Maker::Named).unwrap();
     host.mapped().wait(host.device()).unwrap();
     host.mapped().wait(host.device()).unwrap();
     let fence: ID3D12Fence =
@@ -1081,6 +1081,78 @@ fn mapping_waits_share_runs() {
     let (asked, covered) = host.mapped().counts();
     assert!(asked >= 32 || !residency::wanted());
     assert_eq!(covered, asked);
+}
+
+/// On the card, new memory made resident by hand is counted by what it was
+/// made for: an upload buffer for lists under uploads, a write-back one for
+/// lists under buffers for lists, one descriptors may name under named, and
+/// a window's buffer under windows.
+#[test]
+fn residency_is_counted_by_maker() {
+    use crate::memory::factory::{self, Kind};
+    use crate::residency::{Maker, made_by};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !residency::wanted() {
+        return;
+    }
+    let makers = [Maker::Upload, Maker::ForLists, Maker::Named, Maker::Window];
+    let before = makers.map(made_by);
+    let made = [
+        factory::committed(host, Kind::Upload, 64 << 10, (false, true)),
+        factory::committed(host, Kind::WriteBack, 64 << 10, (false, true)),
+        factory::make(host, Kind::Shared, 64 << 10),
+        factory::make_for(host, Kind::Shared, 64 << 10, Maker::Window),
+    ];
+    assert!(made.iter().all(Option::is_some));
+    let after = makers.map(made_by);
+    assert!(
+        after.iter().zip(before).all(|(&now, then)| now > then),
+        "{before:?} {after:?}"
+    );
+}
+
+/// `RAVANA_WAIT_RESIDENT`'s rule: unset, 1 or anything else makes every
+/// heap and resource resident by hand, 0 none, and heaps in any case heaps
+/// and memory descriptors may name alone, buffers for lists alone being
+/// made resident as they are made.
+#[test]
+fn the_residency_rule() {
+    use crate::residency::Wait;
+    assert_eq!(Wait::from_text(None), Wait::Every);
+    assert_eq!(Wait::from_text(Some("1")), Wait::Every);
+    assert_eq!(Wait::from_text(Some("2")), Wait::Every);
+    assert_eq!(Wait::from_text(Some("0")), Wait::Never);
+    assert_eq!(Wait::from_text(Some("heaps")), Wait::Heaps);
+    assert_eq!(Wait::from_text(Some(" Heaps ")), Wait::Heaps);
+}
+
+/// On the card, an upload buffer for lists made resident as it is made,
+/// with no residency call of its own, as `RAVANA_WAIT_RESIDENT=heaps` makes
+/// it, carries its bytes into a read-back buffer through a list sent after
+/// it.
+#[test]
+fn buffers_for_lists_made_resident_as_made() {
+    use crate::memory::factory::{self, Kind};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let source = factory::committed(host, Kind::Upload, 4096, (false, false)).unwrap();
+    let target = factory::make(host, Kind::ReadBack, 4096).unwrap();
+    let sent: Vec<u8> = (0..4096_u32)
+        .map(|at| u8::try_from((at * 7 + 3) % 256).unwrap())
+        .collect();
+    let at = std::ptr::with_exposed_provenance_mut::<u8>(source.cpu);
+    unsafe { std::ptr::copy_nonoverlapping(sent.as_ptr(), at, sent.len()) };
+    run_on_card(host, |list| unsafe {
+        list.CopyBufferRegion(&target.resource, 0, &source.resource, 0, 4096);
+    });
+    let back = std::ptr::with_exposed_provenance::<u8>(target.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(back, sent.len()) };
+    assert_eq!(landed, sent.as_slice());
 }
 
 /// Spec 01 3.12 with flights' order, on the card: two submissions' compares

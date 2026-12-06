@@ -7,7 +7,16 @@
 //! lowerings with their shortfall and what they saved, the records made
 //! and expired, the handles let go, the bands raised and lowered, and the
 //! pressure byte with the pool's use, budget and starved byte. Nothing it
-//! watches changes.
+//! watches changes. With `RAVANA_CARD_LEVELS=1` the functions of it that
+//! name memory are taken over (`card`), and streamed levels are held on
+//! the card under tokens.
+
+mod card;
+mod game;
+mod reader;
+mod residency;
+mod swap;
+mod views;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -240,10 +249,21 @@ unsafe extern "system" fn set_band(owner: u64, band: u64) -> u64 {
     unsafe { function(owner, band) }
 }
 
-/// In the place of `swap_in(texinfo, entry)`: the swap's way counted, and
-/// a reversal of the slot's last swap within [`REVERSAL_FRAMES`].
+/// In the place of `swap_in(texinfo, entry)`: the swap counted, then run
+/// as it was.
 unsafe extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     let function = unsafe { original::<unsafe extern "system" fn(u64, u64) -> u64>(7) };
+    count_swap(texinfo, entry);
+    unsafe { function(texinfo, entry) }
+}
+
+/// Counts the swap of the job entry at `entry` for the texinfo at
+/// `texinfo` when the streaming is watched: its way, and a reversal of the
+/// slot's last swap within [`REVERSAL_FRAMES`].
+pub(crate) fn count_swap(texinfo: u64, entry: u64) {
+    if !LEVEL_COUNTS.on() {
+        return;
+    }
     let way = direction(read(usize::try_from(entry).unwrap_or(0), 8));
     add(
         match way {
@@ -264,7 +284,39 @@ unsafe extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
             add(Count::Reversals, 1);
         }
     }
-    unsafe { function(texinfo, entry) }
+}
+
+/// Whether the calling thread is making the one readback's own item,
+/// whose sizing reads the texture's token as the reader means it to.
+pub(crate) fn reading_back() -> bool {
+    reader::reading()
+}
+
+/// Premises of the card levels said, by what was said.
+static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Premises of the card levels broken since the start.
+static PREMISES: AtomicU64 = AtomicU64::new(0);
+
+/// A premise of the card levels broke, `what`: counted, and said once.
+fn premise(what: &'static str) {
+    PREMISES.fetch_add(1, Ordering::Relaxed);
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if !said.contains(&what) {
+        said.push(what);
+        tracing::warn!(target: "d3d12", what, "a premise of the card levels broke (said once; counted)");
+    }
+}
+
+/// Premises of the card levels broken since the start.
+fn premises() -> u64 {
+    PREMISES.load(Ordering::Relaxed)
+}
+
+/// The game reached one of its own breakpoints in a function the card
+/// levels took over, `what`: the run ends, as the game's would.
+fn stop(what: &str) {
+    ravana_graphics::failure::fail(&format!("the game's mip streaming stopped: {what}"));
 }
 
 /// The second's line.
@@ -302,23 +354,42 @@ fn speak(_frames: u64, _long: bool) {
     );
 }
 
+/// The hooks of a build whose mip streaming can be watched in the image at
+/// `base`: known, and every function of the streaming as the known build
+/// has it; none, said, otherwise.
+fn watchable(
+    base: usize,
+    hooks: Option<&'static ravana_title::hooks::Hooks>,
+) -> Option<&'static ravana_title::hooks::Hooks> {
+    let Some(hooks) = hooks else {
+        tracing::info!(target: "d3d12", "this build is unknown to Ravana; its mip streaming is not watched");
+        return None;
+    };
+    if let Some(offset) = hooks.mip_levels.verify(base, patch::holds) {
+        tracing::warn!(target: "d3d12", function = format_args!("{offset:#x}"), "a function of the game's mip streaming differs from the known build's; it is not watched");
+        return None;
+    }
+    Some(hooks)
+}
+
 /// With `RAVANA_LEVEL_COUNTS=1`, puts the counting code at the start of the
 /// mip streaming's decisions and swap in the image at `base`, whose
 /// executable hashes to `build`, each start checked first; left as it was,
-/// and logged, when the build is unknown or a start differs.
+/// and logged, when the build is unknown or a start differs. The starts
+/// are checked before the card levels write over any of them, and with
+/// the card levels in, the swap is counted by their own.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !LEVEL_COUNTS.on() {
-        return;
-    }
-    let Some(hooks) = build.and_then(ravana_title::hooks::hooks) else {
-        tracing::info!(target: "d3d12", "this build is unknown to Ravana; its mip streaming is not watched");
+    let known = build.and_then(ravana_title::hooks::hooks);
+    let watched = if LEVEL_COUNTS.on() {
+        watchable(base, known)
+    } else {
+        None
+    };
+    let carded = card::asked() && known.is_some_and(|hooks| card::install(base, hooks));
+    let Some(hooks) = watched else {
         return;
     };
     let levels = hooks.mip_levels;
-    if let Some(offset) = levels.verify(base, patch::holds) {
-        tracing::warn!(target: "d3d12", function = format_args!("{offset:#x}"), "a function of the game's mip streaming differs from the known build's; it is not watched");
-        return;
-    }
     let pager = hooks.stream_pager;
     let _ = GLOBALS.set([
         base + levels.pressure,
@@ -339,6 +410,9 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     let mut placed = 0;
     for (((name, site), hook), original) in levels.observed().into_iter().zip(hooks).zip(&ORIGINALS)
     {
+        if carded && site == levels.swap_in {
+            continue;
+        }
         match unsafe { detour::detour(base + site.offset, site.start, site.moved, hook, original) }
         {
             Ok(()) => placed += 1,

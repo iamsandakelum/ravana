@@ -37,7 +37,10 @@
 //! `RAVANA_AMBIENT_SPECULAR_ALPHA=0` leaves the alpha layer's reflections
 //! as the title made them. Every ten seconds a line tells, for each of the
 //! four programs, the frames and dispatches the fill light ran after and
-//! the dispatches it left as the title made them.
+//! the dispatches it left as the title made them. It runs with ray
+//! tracing off as well: the game still lights rooms and reflections
+//! through its traced passes then, which find nothing with no structures
+//! built.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
