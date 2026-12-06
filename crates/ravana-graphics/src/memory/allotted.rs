@@ -27,8 +27,9 @@
 //! queue waits ([`send`]). An allotment lives as long as its buffer object
 //! ([`ended`]) or until the arena takes back memory its bytes lie in
 //! ([`released`]); its units are free again once the card has finished
-//! every submission put on its queue before then. A line a second counts
-//! what was made, sent again and let go, and what lives.
+//! every submission given a value before then, those published to be sent
+//! and not yet on its queue among them. A line a second counts what was
+//! made, sent again and let go, and what lives.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -140,10 +141,13 @@ enum Counted {
     /// Buffers placed in the PC's memory the card reads, the card past
     /// four fifths of its budget.
     InPc = 9,
+    /// Allotments let go while a submission given a value before was not
+    /// yet signalled, resting until the card has finished it too.
+    Behind = 10,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 10;
+const COUNTED: usize = 11;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -201,8 +205,8 @@ struct Holder {
     free: Option<BTreeMap<u32, u32>>,
 }
 
-/// What waits for the card to finish the submissions put on its queue
-/// before a release.
+/// What waits for the card to finish the submissions given a value before
+/// a release.
 #[derive(Debug, Clone, Copy)]
 enum Rest {
     /// Units of the large buffer at a slot: its first unit and how many.
@@ -566,7 +570,8 @@ impl State {
     }
 
     /// Forgets the allotment at `at`, its units or buffer resting until
-    /// the card has finished every submission put on its queue so far.
+    /// the card has finished every submission given a value so far, as one
+    /// published and not yet signalled may read it; such a rest is counted.
     fn forget(&mut self, at: u64) -> Option<Allotment> {
         let allotment = self.allotments.remove(&at)?;
         let last = allotment.system + allotment.used.max(1) - 1;
@@ -594,7 +599,11 @@ impl State {
         } else {
             Rest::Own(allotment.slot)
         };
-        self.resting.push_back((crate::host::signalled(), rest));
+        let until = crate::host::numbered();
+        if until > crate::host::signalled() {
+            count(Counted::Behind, 1);
+        }
+        self.resting.push_back((until, rest));
         Some(allotment)
     }
 
@@ -872,7 +881,8 @@ pub fn share(object: usize, at: u64) -> bool {
 /// Sends on `host`'s copy queue, ahead of a submission, every copy queued
 /// before it, once each has its bytes, in the order cut: the host's queue
 /// runs behind them. A copy for an allotment made again since, or let go,
-/// is dropped.
+/// is dropped; where every copy was, nothing is sent, and the upload
+/// memory they were cut from waits for no send before it is cut again.
 pub fn send(host: &Host) {
     if RANGE[1].load(Ordering::Acquire) == 0 {
         return;
@@ -922,7 +932,7 @@ pub fn send(host: &Host) {
         .filter(|queued| queued.piece.arena.is_none())
         .map(|queued| queued.piece.buffer.clone())
         .collect();
-    let value = copy_queue::send(host, &ups, own).unwrap_or(u64::MAX);
+    let value = copy_queue::send(host, &ups, own).unwrap_or(0);
     for queued in &sending {
         state.arenas.taken(queued.piece.arena, value);
     }
@@ -932,9 +942,11 @@ pub fn send(host: &Host) {
 
 /// Tells once a meter second what allotments did, when anything did: the
 /// allotments made and their kibibytes, those sent again after a fill and
-/// their kibibytes, those let go by a release and by their object's end,
-/// the makings refused, the copies sent and the kibibytes that could not
-/// be read; and the allotments living, their mebibytes and the buffers.
+/// their kibibytes, those let go by a release and by their object's end
+/// and those of them resting behind a submission published and not yet
+/// signalled, the makings refused, the copies sent and the kibibytes that
+/// could not be read; and the allotments living, their mebibytes and the
+/// buffers.
 fn speak(_frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     if counts.iter().all(|&amount| amount == 0) {
@@ -960,6 +972,7 @@ fn speak(_frames: u64, _long: bool) {
         refilled_kib = at(Counted::RefilledBytes) >> 10,
         released = at(Counted::Released),
         ended = at(Counted::Ended),
+        behind = at(Counted::Behind),
         refused = at(Counted::Refused),
         sent = at(Counted::Sent),
         unread_kib = at(Counted::Unread) >> 10,
