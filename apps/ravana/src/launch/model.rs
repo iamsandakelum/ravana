@@ -285,7 +285,7 @@ pub(crate) mod tests {
         };
         assert!(fetched.context().dlss);
         assert_eq!(Row::Setting(Setting::Warm).label(), "pipelines");
-        assert!(!Row::Setting(Setting::Textures).honoured());
+        assert!(Row::Setting(Setting::Textures).honoured());
     }
 
     /// A download reads ready with its release once its files are here,
@@ -331,6 +331,6 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 10);
+        assert_eq!(reset(&mut config).len(), 11);
     }
 }
