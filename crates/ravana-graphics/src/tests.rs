@@ -67,7 +67,7 @@ type Bare = unsafe extern "system" fn() -> i32;
 ///
 /// `this` is a live object, and `F` is a function pointer type a call of
 /// that slot may take.
-unsafe fn method<F: Copy>(this: *mut c_void, offset: usize) -> F {
+pub(crate) unsafe fn method<F: Copy>(this: *mut c_void, offset: usize) -> F {
     let table = unsafe { this.cast::<*const *const ()>().read() };
     let slot = unsafe { table.add(offset / 8) };
     let entry = unsafe { slot.read() };
