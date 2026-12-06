@@ -519,12 +519,12 @@ fn found_loads(
         let name = load.machine.name();
         let fits = match what {
             Loaded::Root => !inside(block) && matches!(name, "global_load_dword" | "s_load_dword"),
-            Loaded::Committed(_) => !inside(block) && name == "global_load_dword",
-            Loaded::Candidate(_) => {
+            Loaded::Committed(field) => !inside(block) && name == field.load(),
+            Loaded::Candidate(field) => {
                 ranges[walk]
                     .as_ref()
                     .is_some_and(|range| range.contains(block, place))
-                    && name == "global_load_dword"
+                    && name == field.load()
             }
         };
         if !fits {
@@ -532,19 +532,26 @@ fn found_loads(
                 Loaded::Root => format!(
                     "the root load at {offset:#x} is not a global_load_dword or s_load_dword outside the walk"
                 ),
-                Loaded::Committed(_) => format!(
-                    "the field load at {offset:#x} is not a global_load_dword outside the walks"
+                Loaded::Committed(field) => format!(
+                    "the field load at {offset:#x} is not a {} outside the walks",
+                    field.load()
                 ),
-                Loaded::Candidate(_) => format!(
-                    "the candidate's field load at {offset:#x} is not a global_load_dword in its body"
+                Loaded::Candidate(field) => format!(
+                    "the candidate's field load at {offset:#x} is not a {} in its body",
+                    field.load()
                 ),
             });
         }
-        if what != Loaded::Root
-            && !matches!(load.writes[..], [(register, _)] if register.is_vector())
+        if let Some(field) = what.field()
+            && (load.writes.len() != usize::from(field.dwords())
+                || load
+                    .writes
+                    .iter()
+                    .any(|&(register, _)| !register.is_vector()))
         {
             return Err(format!(
-                "the field load at {offset:#x} writes other than one VGPR"
+                "the field load at {offset:#x} writes other than its field's {} VGPRs",
+                field.dwords()
             ));
         }
         if at.insert(offset, (walk, what, block, place)).is_some() {

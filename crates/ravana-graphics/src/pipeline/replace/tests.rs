@@ -33,6 +33,7 @@ fn translation() -> HostProgram {
             root_srvs: vec![3, 255],
             root_uavs: vec![5, 253],
             structures: vec![248],
+            copies: Vec::new(),
             wave_size: Some(32),
             inexact: vec!["a form"],
             ordered: vec![OrderedTable {
