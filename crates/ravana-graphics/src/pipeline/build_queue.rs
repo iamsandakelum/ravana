@@ -20,12 +20,17 @@
 //! asked for is started at its creation, and one whose making took a
 //! second or more is slow, as the history says, which learns both from
 //! this run. A draw waits for its pipeline within the frame's wait budget,
-//! spec 09 3.8: half a second a frame for ordinary pipelines, compute ones
-//! among them as in the spec's run unless `RAVANA_COMPUTE_WAIT_MS` gives
-//! them their own, and ten seconds for passes over the screen, each wait
-//! reserving what is left of the frame's so other threads
-//! of the frame do not wait as well, and none once waits have held the
-//! frame 20 seconds, under the title's own 30-second watchdog; a draw
+//! spec 09 3.8, and with `RAVANA_PIPELINE_WAIT_FIRST=1` only in the frame
+//! its pipeline was first asked for in: in any later frame a draw whose
+//! pipeline is still being made is dropped at once, as a pipeline a
+//! frame's budget did not cover would otherwise hold the threads applying
+//! list calls frame after frame. The budget is half a second a frame for
+//! ordinary pipelines, compute ones among them as in the spec's run unless
+//! `RAVANA_COMPUTE_WAIT_MS` gives them their own, and ten seconds for
+//! passes over the screen, each wait reserving what is left of the frame's
+//! so other threads of the frame do not wait as well, and none once waits
+//! have held the frame 20 seconds, under the title's own 30-second
+//! watchdog; a draw
 //! whose pipeline is still being made when the budget runs out is dropped
 //! for that frame and counted by kind, a line a second saying how many
 //! when any were. A record first asked for 30 seconds ago with no result
@@ -81,6 +86,10 @@ static PIPELINE_WAIT_SHARED: Flag = Flag::new("RAVANA_PIPELINE_WAIT_SHARED", Rul
 
 /// Every pipeline started early at its creation at `1`.
 static EARLY_ALL: Flag = Flag::new("RAVANA_EARLY_ALL", Rule::OnlyIfOne);
+
+/// Whether a draw waits for its pipeline only in the frame the pipeline
+/// was first asked for in: `RAVANA_PIPELINE_WAIT_FIRST`, only with 1.
+static WAIT_FIRST: Flag = Flag::new("RAVANA_PIPELINE_WAIT_FIRST", Rule::OnlyIfOne);
 
 /// Records draws found late go to the front of the workers' queue, their
 /// calls dropped until made, unless `0`, which has the draw make them.
@@ -879,11 +888,20 @@ fn settle(cell: &Mutex<Spent>, frame: u64, (left, waited): (Duration, Duration),
     }
 }
 
+/// Whether a draw in `frame` waits for a pipeline first asked for in
+/// frame `first`: always, unless waits are kept to the first frame,
+/// `first_only`, and `frame` is a later one.
+pub const fn waits_in(frame: u64, first: u64, first_only: bool) -> bool {
+    !first_only || frame <= first
+}
+
 /// The result of `record`, of `kind`, as waited for within `budget` a
 /// frame, spec 09 3.8, what the frame spent of it kept in `spent` and the
 /// frame's hold in `held`; nothing is waited once waits have held the
-/// frame 20 s. None when the budget ran out first, the call then dropped
-/// for the frame, counted by kind and said once.
+/// frame 20 s, nor with `RAVANA_PIPELINE_WAIT_FIRST=1` in a frame after
+/// the one the record was first asked for in. None when the budget ran
+/// out first or no wait was due, the call then dropped for the frame,
+/// counted by kind and said once.
 fn within<'a>(
     record: &'a Record,
     kind: Kind,
@@ -893,6 +911,11 @@ fn within<'a>(
     let cell = spent;
     let shared = PIPELINE_WAIT_SHARED.on();
     let frame = crate::frames_begun();
+    let budget = if waits_in(frame, record.first_frame(), WAIT_FIRST.on()) {
+        budget
+    } else {
+        Duration::ZERO
+    };
     let reserved = reserve(cell, budget, frame, shared);
     let started = Instant::now();
     let left = reserved.min(hold_left(held, frame, started));
@@ -1166,6 +1189,23 @@ mod tests {
         assert!(same(queue.pop(true, 4).as_ref(), &pass));
         assert!(queue.pop(true, 4).is_none());
         assert!(same(queue.pop(false, 4).as_ref(), &world));
+    }
+
+    /// A draw waits for a pipeline in the frame it was first asked for in
+    /// and, with waits kept to the first frame, in no later one; without,
+    /// in every frame; a record notes the frame of its first ask once.
+    #[test]
+    fn waits_are_kept_to_the_first_frame() {
+        assert!(super::waits_in(5, 5, true));
+        assert!(!super::waits_in(6, 5, true));
+        assert!(super::waits_in(6, 5, false));
+        assert!(super::waits_in(4, 5, true));
+        let record = Record::new(Vec::new(), None);
+        let frame = crate::frames_begun();
+        assert!(record.note_asked());
+        assert!(!record.note_asked());
+        assert!(record.first_frame() >= frame);
+        assert!(record.first_frame() <= crate::frames_begun());
     }
 
     /// With `RAVANA_PIPELINE_RUSH=0`, a record no worker will take is

@@ -6,10 +6,7 @@
 //! without its copy-destination bit), of processor kind 0 or 1, no
 //! texture, not marked as read back by the processor, and no ring's member
 //! unless one of the functions that make rings whose members the card
-//! writes is making it, lying on whole 64 KiB pages, so the directory of
-//! pages read by address places every page of it at its copy and no
-//! window around a page holds any of it. It is decided where the device
-//! makes its resource
+//! writes is making it. It is decided where the device makes its resource
 //! inside the making, so whatever the making sets up there finds it taken.
 //! Its copy is made in the card's memory at its first use and is the
 //! buffer: nothing asks the write log about it, brings it up, compares it
@@ -73,13 +70,10 @@ pub enum Out {
     Elsewhere = 5,
     /// It is a ring's member no maker of card-written rings makes.
     Ring = 6,
-    /// It begins off a 64 KiB page or ends inside one, which a window
-    /// around the page would read from title memory.
-    Pages = 7,
 }
 
 /// How many [`Out`] there are.
-const OUTS: usize = 8;
+const OUTS: usize = 7;
 
 /// Who read title memory of a taken buffer on the processor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,11 +141,9 @@ enum Counted {
     NoMemory = 11,
     /// Takes given back by a making that failed.
     Failed = 12,
-    /// The bytes of buffers not taken for lying on part of a page.
-    PagesBytes = 13,
     /// Buffers not taken, by [`Out`], from here, then reads of taken
     /// title memory, by [`Reader`].
-    Out = 14,
+    Out = 13,
 }
 
 /// Where [`COUNTS`] counts buffers not taken.
@@ -243,20 +235,10 @@ pub fn decide(asked: Creating, holder: Option<(u64, u32)>) -> Result<(), Out> {
     Ok(())
 }
 
-/// The bytes of a page of the directory of pages read by address.
-const PAGE: usize = 64 << 10;
-
-/// Whether `[start, start + length)` lies on whole 64 KiB pages: it
-/// begins on one and ends on one.
-pub const fn on_whole_pages(start: usize, length: usize) -> bool {
-    start.is_multiple_of(PAGE) && length.is_multiple_of(PAGE)
-}
-
 /// The device makes a buffer resource over `[start, start + length)` as
 /// the first inside a making that asked `asked`: whether it is taken, in
 /// place of every take sharing a byte with it, whose release was not heard
-/// and whose copies lists keep; one the rule takes that lies on part of a
-/// page is counted with its bytes and not taken.
+/// and whose copies lists keep.
 pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
     if !wanted() || length == 0 {
         return false;
@@ -264,14 +246,6 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
     let holder = ravana_watch::reservations::holding(start, length);
     if let Err(why) = decide(asked, holder) {
         count(OUT + why as usize, 1);
-        return false;
-    }
-    if !on_whole_pages(start, length) {
-        count(OUT + Out::Pages as usize, 1);
-        count(
-            Counted::PagesBytes as usize,
-            u64::try_from(length).unwrap_or(u64::MAX),
-        );
         return false;
     }
     let take = Arc::new(Taken {
@@ -529,8 +503,6 @@ fn speak(_frames: u64, _long: bool) {
         out_read_back = counts[OUT + 4],
         out_elsewhere = counts[OUT + 5],
         out_ring = counts[OUT + 6],
-        out_pages = counts[OUT + 7],
-        out_pages_kib = at(Counted::PagesBytes) >> 10,
         read_by_fills = counts[READ],
         read_by_title_copies = counts[READ + 1],
         read_by_refreshes = counts[READ + 2],

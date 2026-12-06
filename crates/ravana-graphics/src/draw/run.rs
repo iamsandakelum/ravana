@@ -633,6 +633,7 @@ fn bind_call(
     (call, indexed, threads, fold): (Call, bool, u32, u32),
 ) -> bool {
     let compute = call == Call::Dispatch;
+    let mut timing = BindTimed::begin();
     pc.tables.begin_bind();
     let inputs = Inputs {
         roots: if compute {
@@ -660,6 +661,7 @@ fn bind_call(
     if !compute {
         pc.targets.begin();
     }
+    timing.part(BindPart::Ahead);
     let mut recorder = CardRecorder {
         list: pc.list().clone(),
     };
@@ -674,9 +676,12 @@ fn bind_call(
         list: pc,
         title: heaps,
     };
-    let bound = binder::bind(made, &inputs, (&mut card, &words), &mut recorder)
+    let bound = binder::bind(made, &inputs, (&mut card, &words), &mut recorder);
+    timing.part(BindPart::Binder);
+    let bound = bound
         && (call != Call::Draw
             || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder));
+    timing.part(BindPart::Buffers);
     if bound {
         card.list.twins_written();
         if !compute {
@@ -684,6 +689,57 @@ fn bind_call(
         }
     }
     bound
+}
+
+/// The parts of binding what a call reads that the parts line times, all
+/// kinds together, with `RAVANA_THIN_COSTS=1`.
+#[derive(Debug, Clone, Copy)]
+enum BindPart {
+    /// The pass ahead of a draw: its texture slots and bakes, its targets.
+    Ahead = 0,
+    /// The binder: tables, root views, constants and pages read by
+    /// address.
+    Binder = 1,
+    /// A draw's vertex and index buffers.
+    Buffers = 2,
+}
+
+/// How many [`BindPart`] there are.
+const BIND_PARTS: usize = 3;
+
+/// The binding parts' names on the line, in their order.
+const BIND_PART_NAMES: [&str; BIND_PARTS] = ["ahead", "binder", "buffers"];
+
+/// Since the parts line: the nanoseconds of each part of binding.
+static BIND_SPENT: [AtomicU64; BIND_PARTS] = [const { AtomicU64::new(0) }; BIND_PARTS];
+
+/// A binding's parts timed as it goes, with `RAVANA_THIN_COSTS=1`: when
+/// the part being timed began; nothing timed without the switch.
+struct BindTimed {
+    /// When the part being timed began.
+    at: Option<Instant>,
+}
+
+impl BindTimed {
+    /// Begins timing a binding when the switch is on.
+    fn begin() -> Self {
+        Self {
+            at: crate::list::thin::costs_on().then(Instant::now),
+        }
+    }
+
+    /// Counts the time since the last part, or the beginning, as `part`.
+    fn part(&mut self, part: BindPart) {
+        let Some(at) = self.at.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let nanos = u64::try_from(now.duration_since(*at).as_nanos()).unwrap_or(u64::MAX);
+        if let Some(spent) = BIND_SPENT.get(part as usize) {
+            spent.fetch_add(nanos, Ordering::Relaxed);
+        }
+        *at = now;
+    }
 }
 
 /// The parts of running a draw, a dispatch or an indirect execution the
@@ -824,10 +880,18 @@ fn speak_parts(frames: u64, _long: bool) {
             ))
         })
         .collect();
+    let binding: Vec<String> = BIND_SPENT
+        .iter()
+        .zip(BIND_PART_NAMES)
+        .map(|(spent, part)| {
+            let nanos = spent.swap(0, Ordering::Relaxed);
+            format!("{part} {:.2}", nanos as f64 / 1e6 / frames)
+        })
+        .collect();
     if kinds.is_empty() {
         return;
     }
-    tracing::info!(target: "host", parts = %kinds.join("; "), "the parts of running the game's draws and dispatches on Ravana's threads, a frame (RAVANA_THIN_COSTS)");
+    tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding.join(" "), "the parts of running the game's draws and dispatches on Ravana's threads, a frame (RAVANA_THIN_COSTS)");
 }
 
 /// The host pipeline of `pipeline` for a call, and whether it is the
