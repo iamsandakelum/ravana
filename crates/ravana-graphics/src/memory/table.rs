@@ -60,6 +60,25 @@ pub fn changes() -> u64 {
     CHANGES.load(Ordering::SeqCst)
 }
 
+/// Moved right after every change of what [`find`] may answer for an
+/// address is seen: buffer objects registered or forgotten, windows made
+/// or let go, objects of the other classes made, released or leaving
+/// their class, the fed heap made or ended.
+static ANSWERS: AtomicU64 = AtomicU64::new(0);
+
+/// Notes that what [`find`] answers may have changed, right after the
+/// change is seen, which it orders before itself.
+pub fn answers_moved() {
+    ANSWERS.fetch_add(1, Ordering::Release);
+}
+
+/// The moves of what [`find`] answers so far, read before an answer kept
+/// since is trusted: an answer kept while this stands is still the one
+/// [`find`] gives.
+pub fn answers() -> u64 {
+    ANSWERS.load(Ordering::Acquire)
+}
+
 /// Copies that waited for room in the PC's memory so far.
 static WAITED: AtomicU64 = AtomicU64::new(0);
 
@@ -105,6 +124,7 @@ pub fn register(start: u64, width: u64, object: usize) {
             copy: None,
         },
     );
+    answers_moved();
 }
 
 /// Forgets the buffer object `object` at `start`; lists and slots that
@@ -113,6 +133,7 @@ pub fn unregister(start: u64, object: usize) {
     let mut buffers = BUFFERS.write().unwrap_or_else(PoisonError::into_inner);
     CHANGES.fetch_add(1, Ordering::SeqCst);
     buffers.remove(&(start, object));
+    answers_moved();
 }
 
 /// The key of the buffer object in `buffers` holding `[address, end)`
@@ -366,6 +387,7 @@ fn new_window(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key, Arc::clone(&copy));
+    answers_moved();
     super::uploaded::window_made(key.0, key.0.saturating_add(key.1));
     Some(copy)
 }
@@ -449,6 +471,7 @@ fn sweep_where(
         });
         gone
     };
+    answers_moved();
     let bytes = gone.iter().map(|copy| copy.range().1).sum();
     let count = u64::try_from(gone.len()).unwrap_or(u64::MAX);
     super::mapped::let_go(&gone);

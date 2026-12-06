@@ -1,14 +1,19 @@
 //! Pieces of the tables a draw makes afresh, spec 06 3.6.2: a small
 //! vector held inline that spills to the heap, so a bind's handful of
 //! (slot, offset) pairs takes no allocation; the hash of a table's
-//! records, two multiplications a record, as the standard hasher took 3 %
-//! of the recording threads; the readers a table was made ready for at a
-//! list's epoch, at most 16; and the tables a list made afresh, found
-//! again by their records, so draws that read the same table share its
-//! scratch slots, with those its latest bind took by root slot, where the
-//! fill light finds what a dispatch read.
+//! records, two multiplications a record, read where they lie; the
+//! readers a table was made ready for at a list's epoch, at most 16; and
+//! the tables a list made afresh, found again by their records, so draws
+//! that read the same table share its scratch slots, with those its
+//! latest bind took by root slot, where the fill light finds what a
+//! dispatch read. The title fills most tables anew for every call, in
+//! slots of a ring, so a table is found again by its place and records,
+//! or with `RAVANA_TABLES_BY_RECORDS=1` by its records alone, wherever the
+//! title filled them.
 
 use std::collections::HashMap;
+
+use ravana_core::switches::{Flag, Rule};
 
 /// Up to `N` items held inline, more on the heap.
 #[derive(Debug, Clone)]
@@ -118,13 +123,84 @@ impl<T: Copy + Default, const N: usize> Inline<T, N> {
 /// The bytes of a view descriptor's record.
 pub const RECORD_BYTES: usize = 32;
 
+/// Whether a list makes a record's view readable once while nothing it
+/// rests on moved: `RAVANA_READY_ONCE`, only with 1.
+static READY_ONCE: Flag = Flag::new("RAVANA_READY_ONCE", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// What the tests take [`ready_once`] to say on their thread.
+    pub(crate) static READY_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a list makes a record's view readable once while nothing it
+/// rests on moved: `RAVANA_READY_ONCE=1`, or the tests' say.
+pub fn ready_once() -> bool {
+    #[cfg(test)]
+    if READY_TESTED.get() {
+        return true;
+    }
+    READY_ONCE.on()
+}
+
+/// The records whose views a list made readable, each with whether a
+/// stage that stores read it, at one stamp of what they rest on; a new
+/// stamp forgets them.
+#[derive(Debug, Default)]
+pub struct Readied {
+    /// What they rest on: the list's moves and writes of title memory, the
+    /// table's answers, the slots made again by events.
+    stamp: [u64; 4],
+    /// The records and whether a storing stage read them.
+    records: std::collections::HashSet<(u64, bool)>,
+}
+
+impl Readied {
+    /// Whether `record` was made readable at `stamp`, noting it so when
+    /// not; a stamp other than the last forgets every record first.
+    pub fn again(&mut self, stamp: [u64; 4], record: (u64, bool)) -> bool {
+        if stamp != self.stamp {
+            self.records.clear();
+            self.stamp = stamp;
+        }
+        !self.records.insert(record)
+    }
+
+    /// Forgets every record.
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+}
+
+/// Whether a list finds a table it made afresh again by its records alone,
+/// wherever the title filled them: `RAVANA_TABLES_BY_RECORDS`, only with 1.
+static BY_RECORDS: Flag = Flag::new("RAVANA_TABLES_BY_RECORDS", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// What the tests take [`by_records`] to say on their thread.
+    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a list finds a table it made afresh again by its records
+/// alone: `RAVANA_TABLES_BY_RECORDS=1`, or the tests' say.
+pub fn by_records() -> bool {
+    #[cfg(test)]
+    if TESTED.get() {
+        return true;
+    }
+    BY_RECORDS.on()
+}
+
 /// What tells a table a list made afresh from another: where its first
-/// descriptor is, how many it takes, the hash of their records, and the
-/// times the list had written title memory, as a title copy between two
-/// draws may change the constants it fills.
+/// descriptor is, 0 when found by its records alone, how many it takes,
+/// the hash of their records, and the times the list had written title
+/// memory, as a title copy between two draws may change the constants it
+/// fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FreshKey {
-    /// The title handle of its first descriptor.
+    /// The title handle of its first descriptor, 0 when found by its
+    /// records alone.
     pub handle: u64,
     /// How many descriptors it takes.
     pub count: u32,
@@ -135,25 +211,28 @@ pub struct FreshKey {
 }
 
 /// The tables a list made afresh, each with the first of the scratch
-/// slots it took, held until the list is reset.
+/// slots it took and the title handle it was made from, held until the
+/// list is reset.
 #[derive(Debug, Default)]
 pub struct FreshTables {
-    /// The first slot of each, by key.
-    made: HashMap<FreshKey, u32>,
+    /// The first slot and the title handle of each, by key.
+    made: HashMap<FreshKey, (u32, u64)>,
     /// The tables the latest bind took, made or found again: root slot,
     /// first slot and how many.
     latest: Vec<(u8, u32, u32)>,
 }
 
 impl FreshTables {
-    /// The first slot of the table made as `key` says, when there is one.
-    pub fn get(&self, key: &FreshKey) -> Option<u32> {
+    /// The first slot of the table made as `key` says and the title handle
+    /// it was made from, when there is one.
+    pub fn get(&self, key: &FreshKey) -> Option<(u32, u64)> {
         self.made.get(key).copied()
     }
 
-    /// Notes the table made as `key` says at slot `first`.
-    pub fn insert(&mut self, key: FreshKey, first: u32) {
-        self.made.insert(key, first);
+    /// Notes the table made as `key` says at slot `first` from the title
+    /// handle `handle`.
+    pub fn insert(&mut self, key: FreshKey, (first, handle): (u32, u64)) {
+        self.made.insert(key, (first, handle));
     }
 
     /// Forgets them all, as the list's slots are given back.
@@ -201,24 +280,51 @@ fn fold(a: u64, b: u64) -> u64 {
         ^ u64::try_from(product & u128::from(u64::MAX)).unwrap_or(0)
 }
 
+/// The hash begun for a table of `count` records.
+fn begun(count: u64) -> u64 {
+    MIX[0] ^ count.wrapping_mul(MIX[1])
+}
+
+/// `hash` with the first [`HASHED_BYTES`] of the record at `place` mixed in.
+fn mixed(hash: u64, place: u64, record: [u8; HASHED_BYTES]) -> u64 {
+    let mut low = [0; 8];
+    low.copy_from_slice(&record[..8]);
+    let mut high = [0; 4];
+    high.copy_from_slice(&record[8..]);
+    let first = u64::from_le_bytes(low);
+    let second = u64::from(u32::from_le_bytes(high)) | place << 32;
+    fold(hash ^ fold(first ^ MIX[1], second ^ MIX[2]), MIX[3])
+}
+
 /// The hash of the table of `records`, each [`RECORD_BYTES`] long: the
 /// first 12 bytes of each with its place, two multiplications a record,
 /// begun from the number of records.
 pub fn records_hash(records: &[u8]) -> u64 {
-    let count = (records.len() / RECORD_BYTES) as u64;
-    let mut hash = MIX[0] ^ count.wrapping_mul(MIX[1]);
     let (whole, _) = records.as_chunks::<RECORD_BYTES>();
-    for (place, record) in (0_u64..).zip(whole) {
-        let mut low = [0; 8];
-        low.copy_from_slice(&record[..8]);
-        let mut high = [0; 4];
-        high.copy_from_slice(&record[8..HASHED_BYTES]);
-        let first = u64::from_le_bytes(low);
-        let second = u64::from(u32::from_le_bytes(high)) | place << 32;
-        let mixed = fold(first ^ MIX[1], second ^ MIX[2]);
-        hash = fold(hash ^ mixed, MIX[3]);
-    }
-    hash
+    let count = u64::try_from(whole.len()).unwrap_or(u64::MAX);
+    (0_u64..)
+        .zip(whole)
+        .fold(begun(count), |hash, (place, record)| {
+            let mut first = [0; HASHED_BYTES];
+            first.copy_from_slice(&record[..HASHED_BYTES]);
+            mixed(hash, place, first)
+        })
+}
+
+/// The hash of the `count` records from title handle `start`, as
+/// [`records_hash`] hashes their bytes, each read where it lies: no copy
+/// of the table is made.
+///
+/// # Safety
+///
+/// `start` is the handle of a descriptor of a view heap holding `count`
+/// descriptors from it.
+pub unsafe fn records_hash_at(start: usize, count: u32) -> u64 {
+    (0..count).fold(begun(u64::from(count)), |hash, place| {
+        let at = start + usize::try_from(place).unwrap_or(0) * RECORD_BYTES;
+        let record = std::ptr::with_exposed_provenance::<[u8; HASHED_BYTES]>(at);
+        mixed(hash, u64::from(place), unsafe { record.read_unaligned() })
+    })
 }
 
 /// What a table was made ready for: the plan reading it, the depth target
@@ -287,7 +393,9 @@ impl Ready {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{FreshKey, FreshTables, Inline, RECORD_BYTES, Reader, Ready, records_hash};
+    use super::{
+        FreshKey, FreshTables, Inline, RECORD_BYTES, Reader, Ready, records_hash, records_hash_at,
+    };
 
     /// Spec 06 case 22: order is kept for 0 to 9 items across the inline
     /// room; sorting; dedup inline and spilled, moving back inline when
@@ -363,6 +471,25 @@ mod tests {
                     assert!(seen.insert(records_hash(&single)));
                 }
             }
+        }
+    }
+
+    /// A table's records hashed where they lie hash as their bytes do,
+    /// for tables of none to nine records, whatever the bytes past each
+    /// record's first twelve.
+    #[test]
+    fn records_hash_where_they_lie() {
+        let bytes: Vec<u8> = (0..9 * RECORD_BYTES)
+            .map(|index| u8::try_from(index * 37 % 251).unwrap_or(0))
+            .collect();
+        for count in 0..=9_usize {
+            let table = &bytes[..count * RECORD_BYTES];
+            let start = table.as_ptr().expose_provenance();
+            let counted = u32::try_from(count).unwrap();
+            assert_eq!(
+                unsafe { records_hash_at(start, counted) },
+                records_hash(table)
+            );
         }
     }
 
@@ -443,7 +570,7 @@ mod tests {
         };
         let mut tables = FreshTables::default();
         tables.begin_bind();
-        tables.insert(key, 640);
+        tables.insert(key, (640, 0x4000));
         tables.took(2, 640, 9);
         tables.took(0, 700, 3);
         assert_eq!(tables.taken(2), Some((640, 9)));
@@ -451,7 +578,7 @@ mod tests {
         assert_eq!(tables.taken(1), None);
         tables.begin_bind();
         assert_eq!(tables.taken(2), None);
-        assert_eq!(tables.get(&key), Some(640));
+        assert_eq!(tables.get(&key), Some((640, 0x4000)));
         tables.took(2, 640, 9);
         tables.reset();
         assert_eq!((tables.taken(2), tables.get(&key)), (None, None));

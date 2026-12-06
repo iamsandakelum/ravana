@@ -272,6 +272,7 @@ pub fn feeding(start: u64, length: u64) -> bool {
 /// a copy of its own, as other title memory; said once.
 pub fn refused(start: u64, length: u64, why: &str) {
     if !NOT_FED.swap(true, Ordering::AcqRel) {
+        super::table::answers_moved();
         tracing::info!(target: "d3d12", start = format_args!("{start:#x}"), length, why, "the title's graphics heap is not fed, its buffers have copies of their own");
     }
 }
@@ -406,6 +407,7 @@ fn fill(host: &Host, copy: &Arc<Copy>) -> bool {
     let _ = FED.set(Arc::clone(copy));
     RANGE[0].store(start, Ordering::Release);
     RANGE[1].store(start.saturating_add(length), Ordering::Release);
+    super::table::answers_moved();
     drop(held);
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);

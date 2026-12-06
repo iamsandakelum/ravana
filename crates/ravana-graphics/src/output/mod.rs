@@ -26,6 +26,7 @@ pub mod overlay;
 pub mod plan;
 pub mod present;
 pub mod route;
+pub mod tally;
 pub mod vrr;
 
 /// Tells the logo on the start screen that the title took a press of A,

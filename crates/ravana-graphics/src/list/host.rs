@@ -202,6 +202,24 @@ struct FillUses {
     copies: HashSet<usize>,
 }
 
+/// The scratch slots a list takes of a heap at a time, which its tables
+/// are carved from.
+pub const SLOT_BLOCK: u32 = 64;
+
+/// Scratch slots a list took of a PC heap in a row: the heap, the first
+/// slot, how many it took and how many of them its commands read so far.
+#[derive(Debug)]
+struct Taken {
+    /// The heap.
+    heap: Arc<PcHeap>,
+    /// The first slot.
+    first: u32,
+    /// How many it took.
+    count: u32,
+    /// How many of them its commands read so far, from the first.
+    used: u32,
+}
+
 /// A PC list.
 #[derive(Debug)]
 pub struct HostList {
@@ -243,9 +261,9 @@ pub struct HostList {
     states: Vec<Noted>,
     /// The place of each copy among `states`, by the copy's address.
     state_places: Places<usize>,
-    /// Scratch descriptor slots its commands read, as (heap, first slot,
-    /// count), given back once it has run.
-    slots: Vec<(Arc<PcHeap>, u32, u32)>,
+    /// Scratch descriptor slots its commands read, taken in blocks it
+    /// carves its tables from, given back once it has run.
+    slots: Vec<Taken>,
     /// What its indirect executions' clamps keep: budget and scratch
     /// (spec 06 2.6).
     pub indirect: crate::draw::clamp::ListIndirect,
@@ -255,6 +273,16 @@ pub struct HostList {
     /// The tables its draws made afresh in scratch slots, until it is
     /// reset (spec 06 3.6.2).
     pub tables: crate::draw::tables::FreshTables,
+    /// The copies of title memory its binds found by address, kept until
+    /// it is reset or the table's answers move, `RAVANA_FIND_MEMO`.
+    found: crate::list::found::Found,
+    /// The records whose views its binds made readable, while nothing
+    /// they rest on moved, `RAVANA_READY_ONCE`.
+    readied: crate::draw::tables::Readied,
+    /// Moved whenever it moves a copy to another state or wants one
+    /// written, as a view made readable before may need its copy wanted
+    /// again.
+    moves: u64,
     /// What it asks of title memory at submission, in order.
     steps: Vec<Step>,
     /// Where the refresh of each copy asked since the last title copy lies
@@ -479,6 +507,9 @@ impl HostList {
             indirect: crate::draw::clamp::ListIndirect::default(),
             scratch: crate::draw::scratch::Scratch::default(),
             tables: crate::draw::tables::FreshTables::default(),
+            found: crate::list::found::Found::default(),
+            readied: crate::draw::tables::Readied::default(),
+            moves: 0,
             steps: Vec::new(),
             refreshing: HashMap::new(),
             declared: Vec::new(),
@@ -557,6 +588,21 @@ impl HostList {
         }
     }
 
+    /// Keeps the PC heap `heap` as [`HostList::keep_heap`] does, the
+    /// count `keep` gives taken only where the list keeps it not yet.
+    pub fn keep_card(&mut self, heap: &PcHeap, keep: impl FnOnce() -> Option<Arc<PcHeap>>) {
+        if self
+            .kept
+            .iter()
+            .any(|known| std::ptr::eq(Arc::as_ptr(known), heap))
+        {
+            return;
+        }
+        if let Some(kept) = keep() {
+            self.kept.push(kept);
+        }
+    }
+
     /// Moves `copy` to `wanted` in this list, the bits its flags forbid
     /// dropped as spec 03 3.6 drops them: its first use notes the state
     /// the list takes it in, which the lead-in list brings it to at
@@ -591,6 +637,9 @@ impl HostList {
         } else {
             return;
         };
+        if write {
+            self.moves = self.moves.wrapping_add(1);
+        }
         let Some(used) = self.twin_use(&depth) else {
             return;
         };
@@ -641,7 +690,27 @@ impl HostList {
         for used in self.twins.iter_mut().filter(|used| used.writing) {
             used.writing = false;
             used.behind[0] = Some(true);
+            self.moves = self.moves.wrapping_add(1);
         }
+    }
+
+    /// Whether the view of record `key`, read by a stage that `stores` or
+    /// not, was made readable by this list's binds since anything it rests
+    /// on moved, with `RAVANA_READY_ONCE=1`: the list's copies' states and
+    /// writes of title memory, the table's answers and slots made again by
+    /// events; noted so when not. Always false for a record of 0 or with
+    /// the switch off.
+    pub fn readied(&mut self, key: u64, stores: bool) -> bool {
+        if key == 0 || !crate::draw::tables::ready_once() {
+            return false;
+        }
+        let stamp = [
+            self.moves,
+            self.scratch.written(),
+            memory::table::answers(),
+            crate::descriptor::pc::views_moves(),
+        ];
+        self.readied.again(stamp, (key, stores))
     }
 
     /// At this list's submission, in submission order, spec 03 3.6: the
@@ -818,6 +887,7 @@ impl HostList {
             if noted.end != wanted {
                 transition(&self.list, copy.texture(), noted.end, wanted);
                 noted.end = wanted;
+                self.moves = self.moves.wrapping_add(1);
             }
             return;
         }
@@ -849,9 +919,48 @@ impl HostList {
     /// go, when its commands have run; the first slot, none when the heap
     /// has no such run free.
     pub fn take_slots(&mut self, heap: &Arc<PcHeap>, count: u32) -> Option<u32> {
-        let first = heap.take(count)?;
+        self.take_from(heap, count, || Some(Arc::clone(heap)))
+    }
+
+    /// Takes `count` scratch slots of `heap` in a row for this list's
+    /// commands as [`HostList::take_slots`] does, carved from the block of
+    /// [`SLOT_BLOCK`] the list took of the heap last while it has room,
+    /// so the threads recording lists rarely meet on the heap's ring: a
+    /// new block of the heap the list keeps, or else `keep` gives, when it
+    /// has none, or exactly `count` where no block is free. None when the
+    /// heap has no such run free.
+    pub fn take_from(
+        &mut self,
+        heap: &PcHeap,
+        count: u32,
+        keep: impl FnOnce() -> Option<Arc<PcHeap>>,
+    ) -> Option<u32> {
         self.worked = true;
-        self.slots.push((Arc::clone(heap), first, count));
+        if let Some(taken) = self.slots.last_mut()
+            && std::ptr::eq(Arc::as_ptr(&taken.heap), heap)
+            && taken.count - taken.used >= count
+        {
+            let first = taken.first + taken.used;
+            taken.used += count;
+            return Some(first);
+        }
+        let kept = self
+            .kept
+            .iter()
+            .find(|kept| std::ptr::eq(Arc::as_ptr(kept), heap))
+            .cloned();
+        let heap = kept.or_else(keep)?;
+        let block = count.max(SLOT_BLOCK);
+        let (first, size) = match heap.take_quietly(block) {
+            Some(first) => (first, block),
+            None => (heap.take(count)?, count),
+        };
+        self.slots.push(Taken {
+            heap,
+            first,
+            count: size,
+            used: count,
+        });
         Some(first)
     }
 
@@ -1014,13 +1123,26 @@ impl HostList {
     /// to the copy's end for a length of 0, are asked to be brought up to
     /// date at submission. None when no copy holds it or can be made.
     pub fn find(&mut self, host: &Host, address: u64, length: u64) -> Option<(u64, u64)> {
-        let copy = memory::table::find(host, address, length)?;
+        let copy = self.copy_at(host, address, length)?;
         let gpu = copy.gpu_at(address)?;
         let (start, bytes) = copy.range();
         let rest = (start + bytes).checked_sub(address)?;
         let asked = if length == 0 { rest } else { length.min(rest) };
         self.refresh(&copy, address, asked);
         Some((gpu, rest))
+    }
+
+    /// The copy of title memory holding `length` bytes from `address` on
+    /// `host`, as [`memory::table::find`] gives it, kept for this list's
+    /// later binds with `RAVANA_FIND_MEMO=1` while the table's answers
+    /// stand.
+    pub fn copy_at(
+        &mut self,
+        host: &Host,
+        address: u64,
+        length: u64,
+    ) -> Option<Arc<memory::copy::Copy>> {
+        self.found.find(host, address, length)
     }
 
     /// Asks for rectangles of title vertices to be expanded at submission,
@@ -1215,8 +1337,10 @@ impl HostList {
 
     /// Gives back every scratch slot the list took.
     fn give_back_slots(&mut self) {
-        for (heap, first, count) in self.slots.drain(..) {
-            heap.give_back(first, count);
+        for taken in self.slots.drain(..) {
+            taken
+                .heap
+                .give_back_taken(taken.first, (taken.used, taken.count));
         }
     }
 
@@ -1378,6 +1502,9 @@ impl HostList {
         self.held.clear();
         self.scratch.reset();
         self.tables.reset();
+        self.found.clear();
+        self.readied.clear();
+        self.moves = self.moves.wrapping_add(1);
         self.states.clear();
         self.state_places.clear();
         self.steps.clear();

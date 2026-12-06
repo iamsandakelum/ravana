@@ -29,7 +29,7 @@
 //! more copies, the pass refreshes only textures that have their copies
 //! and holds the other slots back until room comes back, spec 06 3.20.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -904,8 +904,10 @@ pub fn slot_made(
 /// copy its slot shows over the bytes it covers, the copy holding its
 /// buffer or an exact copy of its own bytes where it starts on no element
 /// of that copy; then every range known, joined by copy and cut to the
-/// copy's end, asked of the list to be brought up to date at submission.
-/// Whether it ran, the first time this frame for the heap.
+/// copy's end, asked of the list to be brought up to date at submission;
+/// the buffer objects behind the ranges' copies noted once each, by a set
+/// of their addresses. Whether it ran, the first time this frame for the
+/// heap.
 pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> bool {
     let Some(state) = state_of(heap) else {
         return false;
@@ -950,9 +952,10 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         }
     }
     let mut objects: Vec<Arc<crate::memory::uploaded::Object>> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
     for (copy, _, _) in buffers.ranges.values() {
         if let Some(object) = copy.object().filter(|object| object.in_class())
-            && !objects.iter().any(|known| Arc::ptr_eq(known, &object))
+            && seen.insert(Arc::as_ptr(&object).addr())
         {
             objects.push(object);
         }

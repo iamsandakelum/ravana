@@ -13,6 +13,7 @@
 //! the PC copy of the count, by a command signature of one argument.
 
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Instant;
@@ -47,14 +48,15 @@ use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
 use super::primitive::{Element, Expansion};
 use super::stand_ins;
-use super::tables::{FreshKey, RECORD_BYTES, records_hash};
+use super::tables::{FreshKey, records_hash_at};
 use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
-use crate::descriptor::heap::{DescriptorHeap, heap_of};
+use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::{
-    PcHeap, constant_view, heaps_for, make_slot_at, readable, rebuild_slot, stride_word,
+    PcHeap, constant_view, heaps_bound, make_slot_at, readable, rebuild_slot, stride_word,
     view_address,
 };
+use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
 use crate::list::host::{HostList, OneView};
@@ -63,7 +65,6 @@ use crate::list::record::{RECTANGLE_LIST, Recorded};
 use crate::list::state::DrawState;
 use crate::list::thin::{Laps, take_laps};
 use crate::memory::address::{self, Ready, ReadyInputs};
-use crate::memory::copy::read_title;
 use crate::memory::table;
 use crate::object::Object;
 use crate::output::capture::at::Watch;
@@ -83,11 +84,30 @@ static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnU
 /// refreshes: `RAVANA_ROOT_UAV_WRITES`, on unless 0.
 static ROOT_UAV_WRITES: Flag = Flag::new("RAVANA_ROOT_UAV_WRITES", Rule::OnUnlessZero);
 
-/// Calls recorded on the card.
-static RAN: AtomicU64 = AtomicU64::new(0);
+/// Calls recorded on the card, then indirect executions among them, by
+/// [`RAN`] and [`INDIRECT`].
+static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Indirect executions recorded on the card.
-static INDIRECT: AtomicU64 = AtomicU64::new(0);
+/// The place in [`CALLS`] of calls recorded on the card.
+const RAN: usize = 0;
+
+/// The place in [`CALLS`] of indirect executions recorded on the card.
+const INDIRECT: usize = 1;
+
+thread_local! {
+    /// This thread's counts not yet added to [`CALLS`].
+    static HELD_CALLS: crate::output::tally::Held<2> =
+        const { std::cell::Cell::new(([0; 2], 0)) };
+}
+
+/// Counts a call recorded on the card, an indirect execution when
+/// `indirect`, held on this thread a while.
+fn count_ran(indirect: bool) {
+    crate::output::tally::add(&HELD_CALLS, &CALLS, RAN);
+    if indirect {
+        crate::output::tally::add(&HELD_CALLS, &CALLS, INDIRECT);
+    }
+}
 
 /// Calls dropped.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -138,12 +158,15 @@ pub(crate) fn declare_root(host: &Host, list: &mut HostList, address: u64) {
 
 /// Calls recorded on the card and calls dropped so far.
 pub fn counts() -> (u64, u64) {
-    (RAN.load(Ordering::Relaxed), DROPPED.load(Ordering::Relaxed))
+    (
+        CALLS[RAN].load(Ordering::Relaxed),
+        DROPPED.load(Ordering::Relaxed),
+    )
 }
 
 /// Indirect executions recorded on the card so far.
 pub fn indirect_executions() -> u64 {
-    INDIRECT.load(Ordering::Relaxed)
+    CALLS[INDIRECT].load(Ordering::Relaxed)
 }
 
 /// What a bind records, on a PC list.
@@ -154,9 +177,13 @@ struct CardRecorder {
 }
 
 impl Recorder for CardRecorder {
-    fn heaps(&mut self, heaps: &[ID3D12DescriptorHeap]) {
-        let heaps: Vec<Option<ID3D12DescriptorHeap>> = heaps.iter().cloned().map(Some).collect();
-        unsafe { self.list.SetDescriptorHeaps(&heaps) };
+    fn heaps(&mut self, heaps: [&ID3D12DescriptorHeap; 2]) {
+        let set: [ManuallyDrop<Option<ID3D12DescriptorHeap>>; 2] =
+            heaps.map(|heap| ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(heap) })));
+        let slice = unsafe {
+            std::slice::from_raw_parts(set.as_ptr().cast::<Option<ID3D12DescriptorHeap>>(), 2)
+        };
+        unsafe { self.list.SetDescriptorHeaps(slice) };
     }
 
     fn root_signature(&mut self, compute: bool, root: &ID3D12RootSignature) {
@@ -247,14 +274,15 @@ unsafe fn title_heap<'a>(heap: usize) -> &'a DescriptorHeap {
 }
 
 impl CardHeaps<'_> {
-    /// The title view heap bound and its PC heap, when there are both.
-    fn view_heap(&self) -> Option<(&'static DescriptorHeap, Arc<PcHeap>)> {
+    /// The title view heap bound and its PC heap, when there are both, the
+    /// PC heap borrowed, as the list keeps it while it may run.
+    fn view_heap(&self) -> Option<(&'static DescriptorHeap, &'static PcHeap)> {
         let views = self.title[0];
         if views == 0 {
             return None;
         }
-        let pc = unsafe { heap_of(views) }?;
-        Some((unsafe { title_heap(views) }, pc))
+        let heap: &'static DescriptorHeap = unsafe { title_heap(views) };
+        Some((heap, heap.card_ref()?))
     }
 
     /// Makes the view of title slot `title_slot` of `heap` into slot
@@ -323,7 +351,11 @@ impl CardHeaps<'_> {
     /// them; none when no copy holds it.
     fn raw_range(&mut self, address: u64, writes: bool) -> Option<(ID3D12Resource, u64, u64)> {
         let (gpu, rest) = self.list.find(self.host, address, 0)?;
-        let buffer = table::find(self.host, address, 1)?.shader_buffer().clone();
+        let buffer = self
+            .list
+            .copy_at(self.host, address, 1)?
+            .shader_buffer()
+            .clone();
         let offset = gpu.checked_sub(buffer.gpu)?;
         let (offset, rest) = skewed(offset, rest, writes)?;
         Some((buffer.resource, offset, rest))
@@ -336,7 +368,7 @@ impl Copies for CardHeaps<'_> {
     }
 
     fn locate(&mut self, address: u64) -> Option<Held> {
-        let copy = table::find(self.host, address, 1)?;
+        let copy = self.list.copy_at(self.host, address, 1)?;
         let gpu = copy.gpu_at(address)?;
         let (start, bytes) = copy.range();
         let buffer = copy.shader_buffer();
@@ -353,8 +385,8 @@ impl Copies for CardHeaps<'_> {
 }
 
 impl Heaps for CardHeaps<'_> {
-    fn pc_heaps(&mut self, title: [usize; 2]) -> Vec<ID3D12DescriptorHeap> {
-        heaps_for(self.host, self.list, title).map_or_default(Vec::from)
+    fn pc_heaps(&mut self, title: [usize; 2]) -> Option<[&'static ID3D12DescriptorHeap; 2]> {
+        heaps_bound(self.host, self.list, title)
     }
 
     fn bound(&self, title: usize) -> Option<BoundHeap> {
@@ -367,11 +399,7 @@ impl Heaps for CardHeaps<'_> {
     }
 
     fn one_view(&mut self, address: Option<u64>, writes: bool) -> Option<u64> {
-        let views = self.title[0];
-        if views == 0 {
-            return None;
-        }
-        let pc = unsafe { heap_of(views) }?;
+        let (title, pc) = self.view_heap()?;
         let device = self.host.device();
         let range = address.and_then(|address| self.raw_range(address, writes));
         let range = range.filter(|(resource, _, _)| {
@@ -389,7 +417,7 @@ impl Heaps for CardHeaps<'_> {
             )
         });
         let view = OneView {
-            heap: Arc::as_ptr(&pc).addr(),
+            heap: std::ptr::from_ref(pc).addr(),
             address: address.unwrap_or(0),
             writes,
             resource: resource
@@ -401,7 +429,7 @@ impl Heaps for CardHeaps<'_> {
         if let Some(slot) = self.list.one_view(&view) {
             return Some(pc.gpu(slot));
         }
-        let slot = self.list.take_slots(&pc, 1)?;
+        let slot = self.list.take_from(pc, 1, || title.made_card_side())?;
         let at = pc.cpu(slot);
         if writes {
             let description = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -466,10 +494,14 @@ impl Heaps for CardHeaps<'_> {
             let Some(slot) = heap.slot(address) else {
                 continue;
             };
-            if let Some(pc) = heap.card_side() {
-                rebuild_slot(self.host, &pc, heap, slot, true);
+            if let Some(pc) = heap.card_ref() {
+                rebuild_slot(self.host, pc, heap, slot, true);
             }
-            readable(self.host, self.list, heap, slot, stores);
+            let key = unsafe { record::read(address, VIEW_TAG) }
+                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            if !self.list.readied(key, stores) {
+                readable(self.host, self.list, heap, slot, stores);
+            }
             heap_pass::table_slot(heap, slot, true);
             unsafe { views::slot(self.list.number(), address) };
             return;
@@ -484,39 +516,49 @@ impl Heaps for CardHeaps<'_> {
         let (heap, pc) = self.view_heap()?;
         let start = usize::try_from(table.handle).ok()?;
         let first_title = heap.slot(start)?;
-        let mut records = vec![0; usize::try_from(table.count).ok()? * RECORD_BYTES];
-        read_title(start, &mut records);
+        let last = usize::try_from(table.count.checked_sub(1)? * DESCRIPTOR_BYTES).ok()?;
+        heap.slot(start.checked_add(last)?)?;
         let key = FreshKey {
-            handle: table.handle,
+            handle: if super::tables::by_records() {
+                0
+            } else {
+                table.handle
+            },
             count: table.count,
-            hash: records_hash(&records),
+            hash: unsafe { records_hash_at(start, table.count) },
             written: self.list.scratch.written(),
         };
-        let (first, made) = if let Some(first) = self.list.tables.get(&key) {
-            (first, false)
+        let (first, made, moved) = if let Some((first, from)) = self.list.tables.get(&key) {
+            (first, false, from != table.handle)
         } else {
-            let first = self.list.take_slots(&pc, table.count)?;
+            let first = self
+                .list
+                .take_from(pc, table.count, || heap.made_card_side())?;
             for number in 0..table.count {
-                self.make_fresh_slot(&pc, heap, first_title + number, first + number);
-                if !table.reads(number) {
-                    heap_pass::table_slot(heap, first_title + number, false);
-                }
+                self.make_fresh_slot(pc, heap, first_title + number, first + number);
             }
-            self.list.tables.insert(key, first);
-            (first, true)
+            self.list.tables.insert(key, (first, table.handle));
+            (first, true, false)
         };
+        if made || moved {
+            for number in (0..table.count).filter(|&number| !table.reads(number)) {
+                heap_pass::table_slot(heap, first_title + number, false);
+            }
+        }
         constants::table(made);
         self.list.tables.took(table.plan.slot, first, table.count);
         for number in (0..table.count).filter(|&number| table.reads(number)) {
             let slot = first_title + number;
             heap_pass::table_slot(heap, slot, true);
-            if made {
-                heap_pass::mirror_tabled(self.host, self.list, (&pc, heap), slot);
+            if made || moved {
+                heap_pass::mirror_tabled(self.host, self.list, (pc, heap), slot);
             }
             let Some(handle) = heap.handle(slot) else {
                 continue;
             };
-            if unsafe { constant_view(handle) }.is_none() {
+            let key = unsafe { record::read(handle, VIEW_TAG) }
+                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            if unsafe { constant_view(handle) }.is_none() && !self.list.readied(key, table.stores) {
                 readable(self.host, self.list, heap, slot, table.stores);
             }
             unsafe { views::slot(self.list.number(), handle) };
@@ -539,7 +581,7 @@ impl Heaps for CardHeaps<'_> {
     }
 
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
-        let (_, pc) = self.view_heap()?;
+        let pc = self.view_heap()?.0.made_card_side()?;
         address::ready(self.host, self.list, &pc, inputs)
     }
 
@@ -646,7 +688,7 @@ fn twins_back(host: &Host, pc: &mut HostList, (state, recorded): (&DrawState, &R
 /// `threads` and the folded dispatch's `fold`, the twins its views write
 /// then noted written, and a draw's targets taken back to the states it
 /// renders in; false when the binder refuses the call.
-fn bind_call(
+pub(crate) fn bind_call(
     host: &Host,
     pc: &mut HostList,
     (state, heaps): (&DrawState, [usize; 2]),
@@ -1006,7 +1048,7 @@ unsafe fn run(
     snap(host, pc, &watched, "after");
     if recorded_call {
         pc.note_work();
-        RAN.fetch_add(1, Ordering::Relaxed);
+        count_ran(false);
         crate::phase::ran(call == Call::Dispatch);
         if call == Call::Dispatch {
             fill_light::after_dispatch(host, pc, (state, *heaps), &made, false);
@@ -1847,8 +1889,7 @@ fn after_indirect(
         pc.indirect.close_batch(Closed::Store);
     }
     pc.indirect.keep(Arc::clone(made));
-    RAN.fetch_add(1, Ordering::Relaxed);
-    INDIRECT.fetch_add(1, Ordering::Relaxed);
+    count_ran(true);
     crate::phase::ran(kind == DISPATCH);
     if kind == DISPATCH {
         fill_light::after_dispatch(host, pc, (state, heaps), made, true);
