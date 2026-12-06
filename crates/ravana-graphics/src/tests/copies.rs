@@ -1591,3 +1591,54 @@ fn rereads_are_taken_only_while_memory_holds_them() {
     drop(copy);
     assert_eq!(super::copy_slots::release(texture), 0);
 }
+
+/// On the card, with small textures placed on 4 KiB: a copy of 16 KiB cut
+/// from a block is placed on 4 KiB where the card allows it, and with the
+/// switch off on the default placement.
+#[test]
+fn small_textures_take_four_kib() {
+    use crate::resource::pool::{SMALL_TESTED, small_placed, texture};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let shape = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        ..D3D12_RESOURCE_DESC::default()
+    };
+    let small = D3D12_RESOURCE_DESC {
+        Alignment: 4 << 10,
+        ..shape
+    };
+    let allowed =
+        unsafe { host.device().GetResourceAllocationInfo(0, &[small]) }.Alignment == 4 << 10;
+    let plain = texture(host, &shape, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+    assert_ne!(unsafe { plain.GetDesc() }.Alignment, 4 << 10);
+    SMALL_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let before = small_placed();
+    let placed = texture(host, &shape, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+    SMALL_TESTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    if allowed {
+        assert_eq!(unsafe { placed.GetDesc() }.Alignment, 4 << 10);
+        assert!(small_placed() > before);
+    }
+    drop((plain, placed));
+}
