@@ -151,7 +151,7 @@ impl TextureDetail {
 
     /// Whether textures wait for room on the card with this setting, on a
     /// card with `card_bytes` of memory of its own.
-    pub(crate) const fn on_demand(self, card_bytes: u64) -> bool {
+    pub const fn on_demand(self, card_bytes: u64) -> bool {
         match self {
             Self::Auto => card_bytes < ALL_DETAIL_FROM,
             Self::All => false,
