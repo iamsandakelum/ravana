@@ -173,9 +173,9 @@ impl Side {
     }
 
     /// Paints the menu for `output` with `letters` spaced as `look` says,
-    /// `at` from the output's top and bottom, into `picture` when it
-    /// changed or the output or the letters did: the picture's width and
-    /// height.
+    /// `at` from the output's edges, as wide as the output has room for at
+    /// most, into `picture` when it changed or the output or the letters
+    /// did: the picture's width and height.
     pub(in super::super) fn paint(
         &mut self,
         output: Output,
@@ -189,7 +189,12 @@ impl Side {
             .as_ref()
             .is_some_and(|(_, drawn_for, drawn_at)| *drawn_for == output && *drawn_at == height);
         if self.menu.dirty() || !fresh {
-            let shape = look::shape(&self.menu);
+            let across = output
+                .width
+                .saturating_sub(2 * at)
+                .saturating_sub(2 * look.margin())
+                / look.advance().max(1);
+            let shape = look::shape(&self.menu, usize::try_from(across).unwrap_or(usize::MAX));
             let fits = look::rows_fit(look, output.height, at, shape);
             self.menu.fit(fits);
             let layout = look::draw(&self.menu, (shape, fits), letters, look, picture);

@@ -3,7 +3,9 @@
 //! top, each line's text laid over the ground by the letters' coverage and
 //! in capitals only, the rules between sections, the history strips'
 //! filled areas across the panel with their underlined labels over their
-//! left ends, and the stacked bars with their parts' names inside. Every
+//! left ends, the stacked bars with their parts' names inside, and the rows
+//! of tabs over their rule, the open tab framed and joined to what lies
+//! under it. Every
 //! line's letters are as large as the rows': titles, labels, names and
 //! notes alike. Text is set by its capitals, not its letters' cells: a
 //! row's capitals stand in the middle of its band, as a title's and a
@@ -14,7 +16,7 @@
 use ravana_sys::font::Letters;
 
 use super::panel::{
-    Colour, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, Span, TRACK, VALUE,
+    Colour, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, Span, TRACK, Tab, TabKind, VALUE,
 };
 
 /// The fewest pixels a history strip gives each value.
@@ -101,8 +103,14 @@ impl Look {
         match line {
             Line::Text { .. } | Line::Heading(_) => self.cell.1 + self.gap,
             Line::Strip { .. } => self.strip + self.gap,
-            Line::Bar(_) => self.cell.1 + 2 * self.pad + self.gap,
+            Line::Bar(_) | Line::Tabs(_) => self.tabs(),
         }
+    }
+
+    /// The height of a row of tabs or a bar, its room above and below the
+    /// letters and the gap under it included.
+    pub(super) const fn tabs(&self) -> u32 {
+        self.cell.1 + 2 * self.pad + self.gap
     }
 
     /// The width `line` needs, a letter apart where it has two sides; none
@@ -118,6 +126,14 @@ impl Look {
                 (label + 2) * self.cell.0
             }
             Line::Bar(_) => 0,
+            Line::Tabs(tabs) => {
+                let letters = tabs
+                    .iter()
+                    .map(|tab| tab.at.saturating_add(tab.width()))
+                    .max()
+                    .unwrap_or(0);
+                letters * self.cell.0
+            }
         }
     }
 
@@ -337,6 +353,10 @@ pub(super) fn paint(panel: &Panel, letters: &Letters, look: &Look, picture: &mut
                 let bottom = top + letters.cell.1 + 2 * look.pad;
                 bar(picture, letters, sides, (top, bottom), parts);
             }
+            Line::Tabs(tabs) => {
+                let bottom = top + letters.cell.1 + 2 * look.pad;
+                tab_row(picture, letters, sides, (top, bottom), tabs);
+            }
         }
         top += look.height(line);
     }
@@ -487,6 +507,55 @@ fn strip(
     picture.fill((indent, under), (ended, under + thick), colour);
 }
 
+/// Draws a row of `tabs` across `sides` from `top` to `bottom` with
+/// `letters`: a rule along the bottom from side to side; the open tab
+/// framed on its top and sides and filled a shade lighter down over the
+/// rule, so it opens into what lies under it; a key cap's frame and fill a
+/// little inside its place, clear of the rule; each piece's letters a
+/// letter in from its start, a mark's at its start.
+fn tab_row(
+    picture: &mut Picture,
+    letters: &Letters,
+    (left, right): (u32, u32),
+    (top, bottom): (u32, u32),
+    tabs: &[Tab],
+) {
+    let step = letters.cell.0;
+    let rule = bottom.saturating_sub(1);
+    picture.fill((left, rule), (right, bottom), EDGE);
+    let set = top + centred(bottom - top, capitals(letters));
+    let inset = (bottom - top).saturating_sub(letters.cell.1) / 4;
+    for tab in tabs {
+        let start = left + tab.at * step;
+        let end = (start + tab.width() * step).min(right);
+        match tab.kind {
+            TabKind::Open => {
+                picture.fill((start, top), (end, bottom), TRACK);
+                picture.fill((start, top), (end, top + 1), EDGE);
+                picture.fill((start, top), (start + 1, bottom), EDGE);
+                picture.fill((end.saturating_sub(1), top), (end, bottom), EDGE);
+            }
+            TabKind::Cap => {
+                let (x0, x1) = (start + step / 2, end.saturating_sub(step / 2));
+                let (y0, y1) = (top + inset, rule.saturating_sub(inset));
+                picture.fill((x0, y0), (x1, y1), EDGE);
+                picture.fill(
+                    (x0 + 1, y0 + 1),
+                    (x1.saturating_sub(1), y1.saturating_sub(1)),
+                    TRACK,
+                );
+            }
+            TabKind::Shut | TabKind::Mark => {}
+        }
+        let text = if tab.kind == TabKind::Mark {
+            start
+        } else {
+            start + step
+        };
+        write(picture, letters, (text, set), end, &tab.span);
+    }
+}
+
 /// The place `share` of 65,535 along from `left` to `right`.
 fn along(left: u32, right: u32, share: u32) -> u32 {
     let span = u64::from(right.saturating_sub(left));
@@ -549,7 +618,8 @@ mod tests {
 
     use super::{Look, Picture, blend, capitals, centred, fuller, paint};
     use crate::output::overlay::panel::{
-        CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Panel, Part, STRIP, TRACK, VALUE, span, value,
+        CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, TRACK, Tab, TabKind,
+        VALUE, span, value,
     };
 
     /// Letters of a `cell` whose every character is a solid block,
@@ -725,5 +795,63 @@ mod tests {
         let end = margin + (right - margin) * (2 * u32::from(half)) / u32::from(u16::MAX);
         let free = split + (end - split - 40) / 2;
         assert_eq!(at(&picture, free, name_top), VALUE, "white on dark");
+    }
+
+    /// A row of tabs stands over a rule from margin to margin, left out
+    /// under the open tab, which is framed on its top and sides, filled a
+    /// shade lighter and holds its letters a letter in; another tab's
+    /// letters lie on the ground; a key cap's letter sits in a small framed
+    /// box clear of the rule; the row is as wide as its pieces need.
+    #[test]
+    fn draws_tabs() {
+        let letters = letters();
+        let look = Look::of(&letters);
+        let mut panel = Panel::new(10);
+        panel.lines.push(Line::Tabs(vec![
+            Tab {
+                at: 0,
+                span: span("Q", LABEL),
+                kind: TabKind::Cap,
+            },
+            Tab {
+                at: 4,
+                span: span("AB", GOLD),
+                kind: TabKind::Open,
+            },
+            Tab {
+                at: 8,
+                span: span("CD", DIM),
+                kind: TabKind::Shut,
+            },
+        ]));
+        assert_eq!(look.size(&panel), (2 * 18 + 120, 3 + 18 + 29 + 15));
+        let mut picture = Picture::default();
+        paint(&panel, &letters, &look, &mut picture);
+        let (top, rule) = (21, 46);
+        let open = 18 + 40;
+        assert_eq!(
+            at(&picture, open + 5, rule),
+            TRACK,
+            "no rule under the open tab"
+        );
+        assert_eq!(at(&picture, open + 5, top), EDGE, "its top");
+        assert_eq!(at(&picture, open, top + 10), EDGE, "its left side");
+        assert_eq!(at(&picture, open + 39, top + 10), EDGE, "its right side");
+        assert_eq!(at(&picture, open + 5, top + 10), TRACK, "its fill");
+        assert_eq!(
+            at(&picture, open + 10, top + 10),
+            GOLD,
+            "its letters a letter in"
+        );
+        assert_eq!(at(&picture, 18 + 90, top + 10), DIM, "a shut tab's letters");
+        assert_eq!(at(&picture, 18 + 85, top + 10), GROUND, "on the ground");
+        assert_eq!(at(&picture, 18 + 85, rule), EDGE, "over the rule");
+        assert_eq!(at(&picture, 18 + 35, rule), EDGE, "the rule between");
+        assert_eq!(at(&picture, 18 + 119, rule), EDGE, "to the right margin");
+        assert_eq!(at(&picture, 17, rule), GROUND, "not into the margin");
+        assert_eq!(at(&picture, 23, top + 10), EDGE, "the cap's frame");
+        assert_eq!(at(&picture, 25, top + 10), TRACK, "its fill");
+        assert_eq!(at(&picture, 30, top + 10), LABEL, "its letter");
+        assert_eq!(at(&picture, 30, rule - 1), GROUND, "clear of the rule");
     }
 }

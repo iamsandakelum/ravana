@@ -1,25 +1,28 @@
 //! How the menu looks: a panel of the family the full panel and the
 //! extended figures are, drawn by their painter with their letters, sizes,
 //! colours and spacing, every line as large as a row and in capitals. Its
-//! lines, top down: the pages, the open one in gold; the search, or that
-//! typing searches, with how many rows it found or, in a list longer than
-//! shows, which row of how many is chosen; the list's title, the page's or
-//! that of the group its top row falls under; the rows, each its name at
-//! the left and its value at the right, then when a change takes hold in
-//! the quiet colour, the chosen row marked at its left and its value gold,
-//! between arrows where it can change, a long page's groups under titles
-//! of their own; the chosen row's name as a title over what it does and
-//! the parts of its note the row does not say already, or the line the
-//! last change left; and at the foot Ravana's name with the keys at the
-//! right. It is as wide as its foot or the widest row of every page, so it
-//! keeps its width from page to page, and as tall as the page needs. What
-//! lies where is kept for the pointer.
+//! lines, top down: the pages in tabs over a rule, the open tab framed,
+//! gold and joined to the page, a key cap at either end for turning the
+//! page, the tabs scrolled to keep the open one in view where they do not
+//! all fit, a mark at each cut end; the search, or that typing searches,
+//! with how many rows it found or, in a list longer than shows, which row
+//! of how many is chosen; on a page of groups the title of the group its
+//! top row falls under; the rows, each its name at the left and its value
+//! at the right, then when a change takes hold in the quiet colour, the
+//! chosen row marked at its left and its value gold, between arrows where
+//! it can change, the groups under titles of their own; under a rule what
+//! the chosen row does and the parts of its note the row does not say
+//! already, or the line the last change left; and at the foot Ravana's name
+//! with the keys at the right. It is as wide as its tabs, its foot or the
+//! widest row of every page, so it keeps its width from page to page, no
+//! wider than the output, and as tall as the page needs. What lies where is
+//! kept for the pointer.
 
 use ravana_sys::font::Letters;
 
 use super::super::paint::{Look, Picture, paint};
 use super::super::panel::{
-    CRIMSON, Colour, DIM, GOLD, LABEL, Line, Panel, SAND, Span, VALUE, span,
+    CRIMSON, Colour, DIM, GOLD, LABEL, Line, Panel, SAND, Span, Tab, TabKind, VALUE, span,
 };
 use super::state::{Menu, Place, Spot};
 use super::{Applies, Outcome, Row};
@@ -40,21 +43,37 @@ const WORDS: (usize, usize) = (2, 6);
 /// The letters the word of when a change takes hold is given.
 const WHEN_LETTERS: usize = 10;
 
-/// The lines beside the list's rows and the words: the pages, the search,
-/// the list's title, the chosen row's name, the room over the foot and the
-/// foot.
-const FIXED_LINES: usize = 6;
+/// The lines of text beside the tabs, the list's rows, a group's title
+/// and the words: the search, the rule over the words, the room over the
+/// foot and the foot.
+const TEXT_LINES: usize = 4;
 
 /// The marker before the chosen row's name, and the room it takes before
 /// the other rows'.
 const CHOSEN: (&str, &str) = ("» ", "  ");
 
 /// The keys on a keyboard the foot names: each key and what it does.
-const KEYBOARD_KEYS: [(&str, &str); 3] =
-    [("LEFT RIGHT", "CHANGE"), ("TAB", "PAGE"), ("ESC", "CLOSE")];
+const KEYBOARD_KEYS: [(&str, &str); 3] = [
+    ("UP DOWN", "CHOOSE"),
+    ("LEFT RIGHT", "CHANGE"),
+    ("ESC", "CLOSE"),
+];
 
 /// The keys on a pad it names.
-const PAD_KEYS: [(&str, &str); 3] = [("LEFT RIGHT", "CHANGE"), ("LB RB", "PAGE"), ("B", "CLOSE")];
+const PAD_KEYS: [(&str, &str); 3] = [
+    ("UP DOWN", "CHOOSE"),
+    ("LEFT RIGHT", "CHANGE"),
+    ("B", "CLOSE"),
+];
+
+/// The key caps at the ends of the tabs on a keyboard, back and on.
+const KEYBOARD_CAPS: (&str, &str) = ("Q", "E");
+
+/// The key caps on a pad.
+const PAD_CAPS: (&str, &str) = ("LB", "RB");
+
+/// The marks at the cut ends of tabs that do not all fit.
+const CUT: (&str, &str) = ("«", "»");
 
 /// The fewest letters between Ravana's name and the keys at the foot.
 const FOOT_GAP: usize = 4;
@@ -66,6 +85,8 @@ pub(in super::super) struct Shape {
     columns: usize,
     /// The lines what the chosen row does and its note are given.
     words: usize,
+    /// Whether a group's title stands over the list.
+    titled: bool,
 }
 
 /// Where a chosen row's arrows are, in letters from the start of the
@@ -83,9 +104,9 @@ struct Arrows {
 /// What a line of the menu is, for the pointer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
-    /// The pages, each with its place, its first column and the column
-    /// past its last.
-    Pages(Vec<(usize, usize, usize)>),
+    /// The tabs and key caps, each with what it is for the pointer, its
+    /// first column and the column past its last.
+    Strip(Vec<(Spot, usize, usize)>),
     /// The search.
     Search,
     /// A row of the list, by its place in it, with its arrows when it shows
@@ -103,8 +124,12 @@ type Rect = [u32; 4];
 pub(in super::super) struct Layout {
     /// The panel.
     sheet: Rect,
-    /// The pages' names, each with its place.
+    /// The pages' tabs, each with its place.
     tabs: Vec<(usize, Rect)>,
+    /// The key caps, each with whether it turns back.
+    turns: Vec<(bool, Rect)>,
+    /// The row of tabs.
+    strip: Option<Rect>,
     /// The rows shown, each with its place in the list.
     rows: Vec<(usize, Rect)>,
     /// The chosen row's arrows, back and on, with its place in the list.
@@ -135,8 +160,14 @@ impl Layout {
         if let Some(&(page, _)) = self.tabs.iter().find(|(_, rect)| inside(point, *rect)) {
             return Some(Spot::Tab(page));
         }
+        if let Some(&(back, _)) = self.turns.iter().find(|(_, rect)| inside(point, *rect)) {
+            return Some(Spot::Turn(back));
+        }
         if self.search.is_some_and(|rect| inside(point, rect)) {
             return Some(Spot::Search);
+        }
+        if self.strip.is_some_and(|rect| inside(point, rect)) {
+            return Some(Spot::Strip);
         }
         inside(point, self.sheet).then_some(Spot::Sheet)
     }
@@ -266,6 +297,59 @@ fn cut(spans: &mut Vec<Span>, room: usize) {
     });
 }
 
+/// The key caps at the ends of `menu`'s tabs: a pad's while the last press
+/// came from a pad.
+const fn caps(menu: &Menu) -> (&'static str, &'static str) {
+    if menu.by_pad() {
+        PAD_CAPS
+    } else {
+        KEYBOARD_CAPS
+    }
+}
+
+/// The letters a tab or a key cap of `text` takes: its own and one of room
+/// on either side.
+fn tab_width(text: &str) -> usize {
+    count(text) + 2
+}
+
+/// The letters the tabs of `menu`'s pages take between their key caps.
+fn tabs_width(menu: &Menu) -> usize {
+    menu.pages()
+        .iter()
+        .map(|(page, _)| tab_width(&page.title))
+        .sum()
+}
+
+/// The letters the whole row of `menu`'s tabs takes with key caps `caps`,
+/// each a letter apart from the tabs.
+fn strip_width(menu: &Menu, caps: (&str, &str)) -> usize {
+    tab_width(caps.0) + 1 + tabs_width(menu) + 1 + tab_width(caps.1)
+}
+
+/// The first and last of tabs `widths` letters wide that fit `room`
+/// letters with the tab at `keep` among them: all of them when they fit,
+/// else the most that fit with two letters for a mark at each cut end, the
+/// earliest such; none without tabs.
+fn window(widths: &[usize], keep: usize, room: usize) -> Option<(usize, usize)> {
+    let last = widths.len().checked_sub(1)?;
+    let keep = keep.min(last);
+    if widths.iter().sum::<usize>() <= room {
+        return Some((0, last));
+    }
+    let mut best = (keep, keep);
+    for first in 0..=keep {
+        for end in keep..=last {
+            let marks = 2 * (usize::from(first > 0) + usize::from(end < last));
+            let wide = widths[first..=end].iter().sum::<usize>() + marks;
+            if wide <= room && end - first > best.1 - best.0 {
+                best = (first, end);
+            }
+        }
+    }
+    Some(best)
+}
+
 /// The letters `keys` take, each key and what it does, two spaces between.
 fn keys_width(keys: &[(&str, &str)]) -> usize {
     keys.iter()
@@ -274,17 +358,17 @@ fn keys_width(keys: &[(&str, &str)]) -> usize {
         .saturating_sub(2)
 }
 
-/// The shape of `menu`: as wide as its pages' names, its foot and the
-/// widest of its rows chosen, the rows at most [`MOST_COLUMNS`]; its words
-/// given as many lines as the longest words and note of the rows its list
-/// holds take at that width, within [`WORDS`].
-pub(in super::super) fn shape(menu: &Menu) -> Shape {
+/// The shape of `menu` on an output with room for `most` letters across:
+/// as wide as its tabs with either key caps, its foot and the widest of its
+/// rows chosen, the tabs and rows at most [`MOST_COLUMNS`], and never wider
+/// than `most`; its words given as many lines as the longest words and note
+/// of the rows its list holds take at that width, within [`WORDS`]; titled
+/// on a page of groups while no search is typed.
+pub(in super::super) fn shape(menu: &Menu, most: usize) -> Shape {
     let pages = menu.pages();
-    let names = pages
-        .iter()
-        .map(|(page, _)| count(&page.title) + 2)
-        .sum::<usize>()
-        .saturating_sub(2);
+    let strip = strip_width(menu, KEYBOARD_CAPS)
+        .max(strip_width(menu, PAD_CAPS))
+        .min(MOST_COLUMNS);
     let foot = count(ravana_core::panel::BRAND)
         + FOOT_GAP
         + keys_width(&KEYBOARD_KEYS).max(keys_width(&PAD_KEYS));
@@ -303,59 +387,98 @@ pub(in super::super) fn shape(menu: &Menu) -> Shape {
         .max()
         .unwrap_or(0)
         .min(MOST_COLUMNS);
-    let columns = rows.max(names).max(foot);
-    let words = menu
-        .list()
-        .into_iter()
-        .filter_map(|place| menu.row(place))
+    let columns = rows.max(strip).max(foot).min(most.max(1));
+    let list = menu.list();
+    let words = list
+        .iter()
+        .filter_map(|&place| menu.row(place))
         .filter(|row| !row.applies.heading())
         .map(|row| wrapped(&row.about, columns).len() + wrapped(&note(row), columns).len())
         .max()
         .unwrap_or(0)
         .clamp(WORDS.0, WORDS.1);
-    Shape { columns, words }
+    let titled = list_title(menu, &list).is_some();
+    Shape {
+        columns,
+        words,
+        titled,
+    }
 }
 
 /// How many of the list's rows fit an output `height` pixels high with
 /// `look`, the menu `at` from its top and bottom and of `shape`: within
 /// [`LEAST_ROWS`] and [`MOST_ROWS`].
 pub(in super::super) fn rows_fit(look: &Look, height: u32, at: u32, shape: Shape) -> usize {
-    let room = height.saturating_sub(2 * at).saturating_sub(look.frame());
+    let room = height
+        .saturating_sub(2 * at)
+        .saturating_sub(look.frame())
+        .saturating_sub(look.tabs());
     let lines = usize::try_from(room / look.line().max(1)).unwrap_or(0);
     lines
-        .saturating_sub(FIXED_LINES + shape.words)
+        .saturating_sub(TEXT_LINES + usize::from(shape.titled) + shape.words)
         .clamp(LEAST_ROWS, MOST_ROWS)
 }
 
-/// The pages' line of `menu`: each page's name, the open one gold while
-/// no search is typed and one the pointer is over white; with where each
-/// lies.
-fn pages(menu: &Menu) -> (Line, Part) {
-    let mut left = Vec::new();
-    let mut places = Vec::new();
-    let mut column = 0;
-    for (index, (page, _)) in menu.pages().iter().enumerate() {
-        if index > 0 {
-            left.push(span("  ", DIM));
-            column += 2;
-        }
-        let colour = if menu.searching().is_none() && index == menu.page() {
-            GOLD
-        } else if menu.hover() == Some(Spot::Tab(index)) {
+/// The row of `menu`'s tabs across `columns` letters: a key cap for
+/// turning back at the left and one for turning on at the right; between
+/// them the pages' tabs, the open one gold while no search is typed, one
+/// the pointer is over in the labels' colour and the rest dim, scrolled to
+/// keep the open page's tab in view where they do not all fit, with a mark
+/// at each cut end; and where each tab and key cap lies.
+fn strip(menu: &Menu, columns: usize) -> (Line, Part) {
+    let (back, on) = caps(menu);
+    let lit = |spot: Spot| {
+        if menu.hover() == Some(spot) {
             VALUE
         } else {
-            DIM
-        };
-        let wide = count(&page.title);
-        places.push((index, column, column + wide));
-        left.push(span(&page.title, colour));
-        column += wide;
-    }
-    let line = Line::Text {
-        left,
-        right: Vec::new(),
+            LABEL
+        }
     };
-    (line, Part::Pages(places))
+    let right = columns.saturating_sub(tab_width(on));
+    let start = tab_width(back) + 1;
+    let room = right.saturating_sub(1).saturating_sub(start);
+    let mut tabs = vec![Tab {
+        at: 0,
+        span: span(back, lit(Spot::Turn(true))),
+        kind: TabKind::Cap,
+    }];
+    let mut places = vec![(Spot::Turn(true), 0, tab_width(back))];
+    let pages = menu.pages();
+    let widths: Vec<usize> = pages
+        .iter()
+        .map(|(page, _)| tab_width(&page.title))
+        .collect();
+    let piece = |at: usize, text: &str, colour, kind| Tab {
+        at: u32::try_from(at).unwrap_or(u32::MAX),
+        span: span(text, colour),
+        kind,
+    };
+    if let Some((first, last)) = window(&widths, menu.page(), room) {
+        let mut column = start;
+        if first > 0 {
+            tabs.push(piece(column, CUT.0, DIM, TabKind::Mark));
+            column += 2;
+        }
+        for (index, (page, _)) in pages.iter().enumerate().take(last + 1).skip(first) {
+            let open = menu.searching().is_none() && index == menu.page();
+            let (colour, kind) = if open {
+                (GOLD, TabKind::Open)
+            } else if menu.hover() == Some(Spot::Tab(index)) {
+                (LABEL, TabKind::Shut)
+            } else {
+                (DIM, TabKind::Shut)
+            };
+            tabs.push(piece(column, &page.title, colour, kind));
+            places.push((Spot::Tab(index), column, column + widths[index]));
+            column += widths[index];
+        }
+        if last + 1 < pages.len() {
+            tabs.push(piece(right.saturating_sub(2), CUT.1, DIM, TabKind::Mark));
+        }
+    }
+    tabs.push(piece(right, on, lit(Spot::Turn(false)), TabKind::Cap));
+    places.push((Spot::Turn(false), right, right + tab_width(on)));
+    (Line::Tabs(tabs), Part::Strip(places))
 }
 
 /// The search's line of `menu`: what is typed, or that typing searches;
@@ -393,27 +516,30 @@ fn search(menu: &Menu, list: &[Place], fits: usize) -> Line {
     Line::Text { left, right }
 }
 
-/// The title over `menu`'s list: the search's, that of the group the top
-/// row falls under, the top row itself where it is a group's title, or the
-/// page's; and whether the top row is that title, then not shown again
-/// under it.
-fn list_title(menu: &Menu, list: &[Place]) -> (String, bool) {
-    if menu.searching().is_some() {
-        return (String::from("FOUND"), false);
+/// The title over `menu`'s list on a page of groups while no search is
+/// typed: the top row itself where it is a group's title, or that of the
+/// group the top row falls under, the page's above the first group; and
+/// whether the top row is that title, then not shown again under it.
+fn list_title(menu: &Menu, list: &[Place]) -> Option<(String, bool)> {
+    let grouped = list
+        .iter()
+        .any(|&place| menu.row(place).is_some_and(|row| row.applies.heading()));
+    if menu.searching().is_some() || !grouped {
+        return None;
     }
     let top = list.get(menu.top()).copied();
     if let Some(row) = top
         .and_then(|place| menu.row(place))
         .filter(|row| row.applies.heading())
     {
-        return (row.label.clone(), true);
+        return Some((row.label.clone(), true));
     }
     let group = top.and_then(|place| menu.heading_of(place));
     let page = menu
         .pages()
         .get(menu.page())
         .map(|(page, _)| page.title.as_str());
-    (group.or(page).unwrap_or_default().to_owned(), false)
+    Some((group.or(page).unwrap_or_default().to_owned(), false))
 }
 
 /// The right of the line of `row`, at `index` of `menu`'s list: its mark,
@@ -493,10 +619,10 @@ fn row_line(
     Some((Line::Text { left, right }, Part::Row(index, arrows)))
 }
 
-/// The lines of the chosen row of `menu` in `shape`: its name as a title
-/// over what it does, then the line the last change left or the parts of
-/// its note those words do not hold, `shape.words` lines in all, what it
-/// does cut short where the two need more.
+/// The lines of the chosen row of `menu` in `shape`: a rule over what it
+/// does, then the line the last change left or the parts of its note those
+/// words do not hold, `shape.words` lines in all, what it does cut short
+/// where the two need more.
 fn words(menu: &Menu, shape: Shape) -> Vec<Line> {
     let chosen = menu.chosen().map(|(_, row)| row);
     let width = shape.columns;
@@ -512,9 +638,7 @@ fn words(menu: &Menu, shape: Shape) -> Vec<Line> {
     let about = chosen.map_or_else(Vec::new, |row| wrapped(&row.about, width));
     let about = kept(about, shape.words - tail.len(), width);
     let filled = about.len() + tail.len();
-    let mut lines = vec![Line::Heading(
-        chosen.map_or_else(String::new, |row| row.label.clone()),
-    )];
+    let mut lines = vec![Line::Heading(String::new())];
     lines.extend(about.iter().map(|text| note_line(text, LABEL)));
     lines.extend(tail.iter().map(|text| note_line(text, colour)));
     lines.extend((filled..shape.words).map(|_| note_line("", LABEL)));
@@ -549,14 +673,17 @@ fn panel(menu: &Menu, shape: Shape, fits: usize) -> (Panel, Vec<Part>) {
     let list = menu.list();
     let mut panel = Panel::new(u16::try_from(shape.columns).unwrap_or(u16::MAX));
     let mut parts = Vec::new();
-    let (line, part) = pages(menu);
+    let (line, part) = strip(menu, shape.columns);
     panel.lines.push(line);
     parts.push(part);
     panel.lines.push(search(menu, &list, fits));
     parts.push(Part::Search);
-    let (title, shown) = list_title(menu, &list);
-    panel.heading(&title);
-    parts.push(Part::Other);
+    let mut shown = false;
+    if let Some((title, top)) = list_title(menu, &list) {
+        panel.heading(&title);
+        parts.push(Part::Other);
+        shown = top;
+    }
     if list.is_empty() {
         let empty = if menu.searching().is_some() {
             "NOTHING ON ANY PAGE HOLDS THAT"
@@ -602,10 +729,15 @@ fn layout(panel: &Panel, parts: &[Part], look: &Look, picture: &Picture) -> Layo
     for (part, (top, tall)) in parts.iter().zip(look.bands(panel)) {
         let bottom = top + tall;
         match part {
-            Part::Pages(pages) => {
-                for &(page, from, to) in pages {
+            Part::Strip(pieces) => {
+                layout.strip = Some([left, top, right, bottom]);
+                for &(spot, from, to) in pieces {
                     let rect = [left + px(from), top, left + px(to), bottom];
-                    layout.tabs.push((page, rect));
+                    match spot {
+                        Spot::Tab(page) => layout.tabs.push((page, rect)),
+                        Spot::Turn(back) => layout.turns.push((back, rect)),
+                        _ => {}
+                    }
                 }
             }
             Part::Search => layout.search = Some([left, top, right, bottom]),
@@ -648,14 +780,17 @@ mod tests {
 
     use super::{
         LEAST_ROWS, MOST_COLUMNS, MOST_ROWS, Shape, cut, draw, kept, note, panel, rows_fit, shape,
-        wrapped,
+        window, wrapped,
     };
     use crate::output::overlay::menu::state::{Menu, Spot};
     use crate::output::overlay::menu::{Applies, Outcome, Page, Press, Row};
     use crate::output::overlay::paint::{Look, Picture};
     use crate::output::overlay::panel::{
-        CRIMSON, DIM, GOLD, GROUND, LABEL, Line, SAND, STRIP, Span, VALUE, span,
+        CRIMSON, DIM, EDGE, GOLD, LABEL, Line, SAND, STRIP, Span, TRACK, TabKind, VALUE, span,
     };
+
+    /// Room for any width.
+    const WIDE: usize = 1_000;
 
     /// A row named `label` reading `value` that applies as `applies`.
     fn row(label: &str, value: &str, applies: Applies) -> Row {
@@ -714,7 +849,7 @@ mod tests {
             title: String::from("About"),
             rows: vec![row(
                 "Graphics card",
-                "NVIDIA GeForce RTX 5070 Laptop GPU · 8 GB",
+                "NVIDIA GeForce RTX 5070 Laptop GPU · 8 GB of GDDR7",
                 Applies::Fact,
             )],
         };
@@ -730,30 +865,47 @@ mod tests {
     }
 
     /// The left and right of a line of text, joined; a title's text after
-    /// a hash.
+    /// a hash; a row of tabs with each key cap in square brackets and the
+    /// open tab in angle brackets.
     fn read(line: &Line) -> (String, String) {
         match line {
             Line::Text { left, right } => (text(left), text(right)),
             Line::Heading(title) => (format!("# {title}"), String::new()),
+            Line::Tabs(tabs) => {
+                let pieces: Vec<String> = tabs
+                    .iter()
+                    .map(|tab| match tab.kind {
+                        TabKind::Cap => format!("[{}]", tab.span.text),
+                        TabKind::Open => format!("<{}>", tab.span.text),
+                        TabKind::Shut | TabKind::Mark => tab.span.text.clone(),
+                    })
+                    .collect();
+                (pieces.join(" "), String::new())
+            }
             Line::Strip { .. } | Line::Bar(_) => (String::from("?"), String::new()),
         }
     }
 
     /// The lines of `menu`'s panel in its shape with `fits` rows, read.
     fn shown(menu: &Menu, fits: usize) -> Vec<(String, String)> {
-        let (panel, _) = panel(menu, shape(menu), fits);
+        let (panel, _) = panel(menu, shape(menu, WIDE), fits);
         panel.lines.iter().map(read).collect()
     }
 
     /// The colour of the span of `line` whose text is `piece`.
     fn colour_of(line: &Line, piece: &str) -> Option<[u8; 3]> {
-        let Line::Text { left, right } = line else {
-            return None;
-        };
-        left.iter()
-            .chain(right)
-            .find(|span| span.text == piece)
-            .map(|span| span.colour)
+        match line {
+            Line::Text { left, right } => left
+                .iter()
+                .chain(right)
+                .find(|span| span.text == piece)
+                .map(|span| span.colour),
+            Line::Tabs(tabs) => tabs
+                .iter()
+                .find(|tab| tab.span.text == piece)
+                .map(|tab| tab.span.colour),
+            _ => None,
+        }
     }
 
     /// The when column's text for `word`.
@@ -762,7 +914,7 @@ mod tests {
     }
 
     /// The keys a keyboard's foot names.
-    const KEYS: &str = "LEFT RIGHT CHANGE  TAB PAGE  ESC CLOSE";
+    const KEYS: &str = "UP DOWN CHOOSE  LEFT RIGHT CHANGE  ESC CLOSE";
 
     /// The letters of the foot: Ravana's name, four letters' room and the
     /// keys.
@@ -783,38 +935,36 @@ mod tests {
         }
     }
 
-    /// The menu is a panel of the panels' kind: the pages with the open one
-    /// gold, the search's hint, the page's title, its rows with the chosen
-    /// one marked and its value gold between arrows, every value before a
-    /// column of when its change takes hold in the quiet colour, what the
-    /// chosen row does with the note's parts those words do not hold, and
-    /// after a line's room Ravana's name with the keys at the right.
+    /// The menu is a panel of the panels' kind: the pages in tabs between
+    /// the key caps that turn them, the open one joined to the page and
+    /// gold, the others dim; the search's hint; the page's rows with no
+    /// title repeating its name, the chosen one marked and its value gold
+    /// between arrows, every value before a column of when its change takes
+    /// hold in the quiet colour; under a rule what the chosen row does with
+    /// the note's parts those words do not hold; and after a line's room
+    /// Ravana's name with the keys at the right.
     #[test]
     fn lays_out_a_page() {
         let menu = menu(10);
-        let shape = shape(&menu);
+        let shape = shape(&menu, WIDE);
         let (panel, parts) = panel(&menu, shape, 10);
         assert_eq!(parts.len(), panel.lines.len());
         let lines: Vec<(String, String)> = panel.lines.iter().map(read).collect();
         let expected = [
-            ("Display  Game  About", String::new()),
+            ("[Q] <Display> Game About [E]", String::new()),
             ("TYPE TO SEARCH EVERY PAGE", String::new()),
-            ("# Display", String::new()),
             (
                 "» Display",
                 format!("< Fullscreen >{}", column("NEXT START")),
             ),
             ("  Output", format!("Auto{}", column("FIXED"))),
             ("  Frame rate", format!("30{}", column("LIVE"))),
-            ("# Display", String::new()),
+            ("# ", String::new()),
             (
-                "Fullscreen sends frames straight to the display, so a",
+                "Fullscreen sends frames straight to the display, so a laptop's",
                 String::new(),
             ),
-            (
-                "laptop's panel can switch to the graphics card.",
-                String::new(),
-            ),
+            ("panel can switch to the graphics card.", String::new()),
             ("240 Hz", String::new()),
             ("", String::new()),
             (ravana_core::panel::BRAND, String::from(KEYS)),
@@ -825,36 +975,43 @@ mod tests {
         }
         assert_eq!(colour_of(&panel.lines[0], "Display"), Some(GOLD));
         assert_eq!(colour_of(&panel.lines[0], "Game"), Some(DIM));
-        assert_eq!(colour_of(&panel.lines[3], "Display"), Some(VALUE));
-        assert_eq!(colour_of(&panel.lines[3], "< "), Some(GOLD));
-        assert_eq!(colour_of(&panel.lines[3], "Fullscreen"), Some(GOLD));
-        assert_eq!(colour_of(&panel.lines[4], "Output"), Some(LABEL));
-        assert_eq!(colour_of(&panel.lines[4], "Auto"), Some(VALUE));
-        assert_eq!(colour_of(&panel.lines[4], &column("FIXED")), Some(DIM));
-        assert_eq!(colour_of(&panel.lines[7], &lines[7].0), Some(LABEL));
-        assert_eq!(colour_of(&panel.lines[9], "240 Hz"), Some(DIM));
+        assert_eq!(colour_of(&panel.lines[0], "Q"), Some(LABEL));
+        assert_eq!(colour_of(&panel.lines[2], "Display"), Some(VALUE));
+        assert_eq!(colour_of(&panel.lines[2], "< "), Some(GOLD));
+        assert_eq!(colour_of(&panel.lines[2], "Fullscreen"), Some(GOLD));
+        assert_eq!(colour_of(&panel.lines[3], "Output"), Some(LABEL));
+        assert_eq!(colour_of(&panel.lines[3], "Auto"), Some(VALUE));
+        assert_eq!(colour_of(&panel.lines[3], &column("FIXED")), Some(DIM));
+        assert_eq!(colour_of(&panel.lines[6], &lines[6].0), Some(LABEL));
+        assert_eq!(colour_of(&panel.lines[8], "240 Hz"), Some(DIM));
         assert_eq!(
-            colour_of(&panel.lines[11], ravana_core::panel::BRAND),
+            colour_of(&panel.lines[10], ravana_core::panel::BRAND),
             Some(SAND)
         );
     }
 
     /// The menu keeps one width from page to page: as wide as the widest
-    /// row chosen of any page or its foot, a row never over the most; its
+    /// row chosen of any page, its tabs or its foot, a row never over the
+    /// most and the whole never wider than the output has room for; its
     /// words are as many lines as the longest of the shown rows' need,
-    /// never under the least.
+    /// never under the least; a page of groups is titled.
     #[test]
     fn keeps_its_shape() {
         let mut menu = menu(10);
         assert_eq!(
-            shape(&menu),
+            shape(&menu, WIDE),
             Shape {
-                columns: 2 + 13 + 1 + 41,
-                words: 3
+                columns: 2 + 13 + 1 + 50,
+                words: 3,
+                titled: false
             }
         );
+        assert_eq!(shape(&menu, 40).columns, 40);
         menu.press(Press::NextPage, false, None, Instant::now());
-        assert_eq!(shape(&menu).words, 2);
+        assert_eq!(
+            (shape(&menu, WIDE).words, shape(&menu, WIDE).titled),
+            (2, true)
+        );
         let page = |label: &str, mark: &str| {
             let mut menu = Menu::default();
             let row = Row {
@@ -869,7 +1026,7 @@ mod tests {
                 },
                 0,
             )]);
-            shape(&menu)
+            shape(&menu, WIDE)
         };
         let long = "A setting with a name far longer than any the menu holds now";
         assert_eq!(page(long, "").columns, MOST_COLUMNS);
@@ -879,7 +1036,8 @@ mod tests {
             fair,
             Shape {
                 columns: 2 + 38 + 1 + 8 + 10 + 12,
-                words: 2
+                words: 2,
+                titled: false
             }
         );
     }
@@ -927,7 +1085,7 @@ mod tests {
     /// A page of groups: the list's title is the group its top row falls
     /// under, that group's own title not shown again under it, and the
     /// chosen row's number among the rows shows while the list is longer
-    /// than fits; a search titles its list as found, tells each row's
+    /// than fits; a search opens no tab and has no title, tells each row's
     /// group and how many rows hold it, or that none does.
     #[test]
     fn titles_groups_and_searches() {
@@ -935,6 +1093,7 @@ mod tests {
         let now = Instant::now();
         menu.press(Press::NextPage, false, None, now);
         let lines = shown(&menu, 3);
+        assert_eq!(lines[0].0, "[Q] Display <Game> About [E]");
         assert_eq!(lines[1].1, "1 OF 4");
         assert_eq!(lines[2].0, "# Shadows");
         assert_eq!(lines[3].0, "» Sun shadows");
@@ -955,101 +1114,173 @@ mod tests {
         for letter in "sha".chars() {
             menu.press(Press::Letter(letter), false, None, now);
         }
-        let (panel, _) = panel(&menu, shape(&menu), 3);
-        assert_eq!(colour_of(&panel.lines[0], "Game"), Some(DIM));
         let lines = shown(&menu, 3);
+        assert_eq!(lines[0].0, "[Q] Display Game About [E]");
         assert_eq!(
             lines[1],
             (String::from("SEARCH sha_"), String::from("2 FOUND"))
         );
-        assert_eq!(lines[2].0, "# FOUND");
-        assert_eq!(lines[3].0, "» Sun shadows  Shadows");
-        assert_eq!(lines[4].0, "  Local shadows  Shadows");
+        assert_eq!(lines[2].0, "» Sun shadows  Shadows");
+        assert_eq!(lines[3].0, "  Local shadows  Shadows");
         menu.press(Press::Letter('z'), false, None, now);
         let lines = shown(&menu, 3);
-        assert_eq!(lines[3].0, "NOTHING ON ANY PAGE HOLDS THAT");
-        assert_eq!(lines[4].0, "# ");
+        assert_eq!(lines[2].0, "NOTHING ON ANY PAGE HOLDS THAT");
+        assert_eq!(lines[3].0, "# ");
+    }
+
+    /// Tabs that do not all fit scroll to keep the open one in view, the
+    /// most that fit shown with a mark at each cut end, the earliest such;
+    /// all of them when they fit.
+    #[test]
+    fn scrolls_the_tabs() {
+        let titles = [
+            "Display",
+            "Graphics",
+            "Lighting",
+            "Performance",
+            "Game",
+            "Stats",
+            "About",
+        ];
+        let pages: Vec<(Page, usize)> = titles
+            .iter()
+            .map(|title| {
+                let page = Page {
+                    title: (*title).to_owned(),
+                    rows: vec![row("Setting", "On", Applies::NextStart)],
+                };
+                (page, 0)
+            })
+            .collect();
+        let mut menu = Menu::default();
+        menu.set_pages(pages);
+        menu.fit(5);
+        let tabs = |menu: &Menu| {
+            let (panel, _) = panel(menu, shape(menu, 40), 5);
+            read(&panel.lines[0]).0
+        };
+        assert_eq!(tabs(&menu), "[Q] <Display> Graphics Lighting » [E]");
+        for _ in 0..4 {
+            menu.press(Press::Letter('e'), false, None, Instant::now());
+        }
+        assert_eq!(tabs(&menu), "[Q] « Performance <Game> Stats » [E]");
+        assert_eq!(window(&[9, 10, 10, 13, 6, 7, 7], 6, 32), Some((4, 6)));
+        assert_eq!(window(&[9, 10], 1, 32), Some((0, 1)));
+        assert_eq!(window(&[], 0, 32), None);
     }
 
     /// The line a change leaves takes the note's place in its colour, gold
     /// or crimson, what the row does cut short where both need more than
-    /// the words' lines; the pad's keys show while a pad is used.
+    /// the words' lines; the pad's key caps and keys show while a pad is
+    /// used.
     #[test]
     fn tells_what_a_change_did() {
         let mut menu = menu(10);
         let now = Instant::now();
         menu.done(
             Outcome::Changed(String::from(
-                "Display: Fullscreen, from the next start. Saved to ravana.toml.",
+                "Display: Fullscreen, from the next start. Saved to ravana.toml, which the launch screen reads too.",
             )),
             now,
         );
-        let (panel, _) = panel(&menu, shape(&menu), 10);
+        let (panel, _) = panel(&menu, shape(&menu, WIDE), 10);
         let lines: Vec<(String, String)> = panel.lines.iter().map(read).collect();
+        assert_eq!(
+            lines[6].0,
+            "Fullscreen sends frames straight to the display, so a laptop's..."
+        );
         assert_eq!(
             lines[7].0,
-            "Fullscreen sends frames straight to the display, so a..."
+            "Display: Fullscreen, from the next start. Saved to ravana.toml,"
         );
-        assert_eq!(
-            lines[8].0,
-            "Display: Fullscreen, from the next start. Saved to"
-        );
-        assert_eq!(lines[9].0, "ravana.toml.");
-        assert_eq!(colour_of(&panel.lines[8], &lines[8].0), Some(GOLD));
+        assert_eq!(lines[8].0, "which the launch screen reads too.");
+        assert_eq!(colour_of(&panel.lines[7], &lines[7].0), Some(GOLD));
         menu.press(Press::Down, true, None, now);
         menu.press(Press::Right, true, None, now);
-        let (panel, _) = super::panel(&menu, shape(&menu), 10);
+        let (panel, _) = super::panel(&menu, shape(&menu, WIDE), 10);
         let lines: Vec<(String, String)> = panel.lines.iter().map(read).collect();
-        assert_eq!(lines[7].0, "What Output does.");
-        assert_eq!(lines[8].0, "Output is fixed: RAVANA_OUTPUT sets it.");
-        assert_eq!(colour_of(&panel.lines[8], &lines[8].0), Some(CRIMSON));
-        assert_eq!(lines[10].0, "");
-        assert_eq!(lines[11].1, "LEFT RIGHT CHANGE  LB RB PAGE  B CLOSE");
+        assert_eq!(lines[0].0, "[LB] <Display> Game About [RB]");
+        assert_eq!(lines[6].0, "What Output does.");
+        assert_eq!(lines[7].0, "Output is fixed: RAVANA_OUTPUT sets it.");
+        assert_eq!(colour_of(&panel.lines[7], &lines[7].0), Some(CRIMSON));
+        assert_eq!(lines[9].0, "");
+        assert_eq!(lines[10].1, "UP DOWN CHOOSE  LEFT RIGHT CHANGE  B CLOSE");
     }
 
-    /// As many rows show as fit the output under the menu's other lines,
-    /// never fewer than the least nor more than the most.
+    /// As many rows show as fit the output under the tabs and the menu's
+    /// other lines, a group's title among them when there is one, never
+    /// fewer than the least nor more than the most.
     #[test]
     fn fits_rows_to_the_output() {
         let letters = blocks((10, 20));
         let look = Look::of(&letters);
-        let shape = Shape {
+        let mut shape = Shape {
             columns: 60,
             words: 3,
+            titled: false,
         };
-        let lines = (700 - 2 * 16 - look.frame()) / look.line();
-        assert_eq!(
-            rows_fit(&look, 700, 16, shape),
-            usize::try_from(lines).unwrap() - 9
-        );
+        let lines = (700 - 2 * 16 - look.frame() - look.tabs()) / look.line();
+        let lines = usize::try_from(lines).unwrap();
+        assert_eq!(rows_fit(&look, 700, 16, shape), lines - 7);
+        shape.titled = true;
+        assert_eq!(rows_fit(&look, 700, 16, shape), lines - 8);
         assert_eq!(rows_fit(&look, 100, 16, shape), LEAST_ROWS);
         assert_eq!(rows_fit(&look, 4_000, 16, shape), MOST_ROWS);
     }
 
     /// Drawn, the menu is an opaque panel with the panels' strip along its
-    /// top and its open page's name in gold; the pointer finds a page's
-    /// name, a row, the chosen row's arrows, the search, the rest of the
-    /// panel and nothing outside it; a page's name the pointer is over is
-    /// drawn white.
+    /// top; the open tab is framed and filled over the rule, which runs
+    /// under the other tabs; the pointer finds a tab, a key cap, the rest
+    /// of the row of tabs, a row, the chosen row's arrows, the search, the
+    /// rest of the panel and nothing outside it; a tab the pointer is over
+    /// is drawn in the labels' colour.
     #[test]
     fn draws_and_finds_what_lies_where() {
         let letters = blocks((10, 20));
         let look = Look::of(&letters);
         let mut menu = menu(10);
-        let shape = shape(&menu);
+        let shape = shape(&menu, WIDE);
         let mut picture = Picture::default();
         let layout = draw(&menu, (shape, 10), &letters, &look, &mut picture);
-        assert_eq!(picture.width, 2 * look.margin() + 570);
+        assert_eq!(picture.width, 2 * look.margin() + 660);
         assert!(picture.alpha.is_empty(), "opaque, as the panels are");
         assert_eq!(picture.pixels[0], STRIP[0]);
         let width = picture.width;
         let pixel = |picture: &Picture, x: u32, y: u32| {
             picture.pixels[usize::try_from(y * width + x).unwrap()]
         };
-        let tab = layout.tabs[0].1;
-        assert_eq!(pixel(&picture, tab[0] + 1, tab[1] + 10), GOLD);
-        assert_eq!(pixel(&picture, tab[0] + 75, tab[1] + 10), GROUND);
-        assert_eq!((layout.tabs.len(), layout.rows.len()), (3, 3));
+        assert_eq!(
+            (layout.tabs.len(), layout.turns.len(), layout.rows.len()),
+            (3, 2, 3)
+        );
+        let open = layout.tabs[0].1;
+        let rule = open[3] - 4;
+        assert_eq!(
+            pixel(&picture, open[0], open[1] + 10),
+            EDGE,
+            "the open tab's side"
+        );
+        assert_eq!(
+            pixel(&picture, open[0] + 5, open[1] + 10),
+            TRACK,
+            "its fill"
+        );
+        assert_eq!(
+            pixel(&picture, open[0] + 11, open[1] + 10),
+            GOLD,
+            "its name"
+        );
+        assert_eq!(
+            pixel(&picture, open[0] + 5, rule),
+            TRACK,
+            "no rule under it"
+        );
+        let shut = layout.tabs[1].1;
+        assert_eq!(
+            pixel(&picture, shut[0] + 5, rule),
+            EDGE,
+            "the rule under a shut tab"
+        );
         let middle = |rect: [u32; 4]| {
             (
                 u32::midpoint(rect[0], rect[2]),
@@ -1057,6 +1288,15 @@ mod tests {
             )
         };
         assert_eq!(layout.spot(middle(layout.tabs[2].1)), Some(Spot::Tab(2)));
+        assert_eq!(
+            layout.spot(middle(layout.turns[0].1)),
+            Some(Spot::Turn(true))
+        );
+        assert_eq!(
+            layout.spot(middle(layout.turns[1].1)),
+            Some(Spot::Turn(false))
+        );
+        assert_eq!(layout.spot((400, open[1] + 10)), Some(Spot::Strip));
         assert_eq!(layout.spot(middle(layout.rows[1].1)), Some(Spot::Row(1)));
         let (place, back, on) = layout.arrows.unwrap();
         assert_eq!(place, 0);
@@ -1077,7 +1317,7 @@ mod tests {
             Instant::now(),
         );
         draw(&menu, (shape, 10), &letters, &look, &mut picture);
-        let tab = layout.tabs[2].1;
-        assert_eq!(pixel(&picture, tab[0] + 1, tab[1] + 10), VALUE);
+        let about = layout.tabs[2].1;
+        assert_eq!(pixel(&picture, about[0] + 11, about[1] + 10), LABEL);
     }
 }

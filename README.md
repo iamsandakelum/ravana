@@ -1470,15 +1470,16 @@ a check is deleted, never used.
 | <kbd>F4</kbd> | The settings menu; on a controller, both sticks pressed together |
 
 The menu is a panel like the full panel, in its letters and colours, at the
-top in the middle of the picture: its pages across the top, the open one in
-gold, the search under them, then the rows of the page. Each row is a setting
-with its value at the right and, after it, when a change takes hold: **LIVE**
-at once, **AT RESET** at the game's next frame reset, **NEXT START**,
-**FIXED** when a switch sets it, **NOT YET** when this build cannot honour it
-yet. The chosen row is marked `»`, its value in gold between arrows; under the
-rows stand what it does and its note, or what the last change did, and at the
-foot the keys. **Display**, **Graphics**, **Lighting** and **Performance** hold the settings
-the launch screen offers, read the same way for your PC; a change is saved to
+top in the middle of the picture: its pages in tabs across the top, the open
+one joined to the page, with the keys that turn the page at either end (Q and
+E, or LB and RB on a controller); the search under them, then the rows of the
+page. Each row is a setting with its value at the right and, after it, when a
+change takes hold: **LIVE** at once, **AT RESET** at the game's next frame
+reset, **NEXT START**, **FIXED** when a switch sets it, **NOT YET** when this
+build cannot honour it yet. The chosen row is marked `»`, its value in gold
+between arrows; under the rows stand what it does and its note, or what the
+last change did, and at the foot the keys. **Display**, **Graphics**,
+**Lighting** and **Performance** hold the settings the launch screen offers, read the same way for your PC; a change is saved to
 `ravana.toml` at once and takes hold at the next start; the dark areas' light
 says when it takes hold only with ray tracing off. **Game** holds the game's
 own settings in groups under gold titles, as the launch screen's game settings
@@ -1495,7 +1496,7 @@ card, the processor and the memory.
 |---|---|---|---|
 | Choose a row | <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Page Up</kbd> <kbd>Page Down</kbd>, <kbd>Home</kbd> <kbd>End</kbd> | Click it; the wheel scrolls | D-pad or left stick |
 | Change its value | <kbd>←</kbd> <kbd>→</kbd> or <kbd>Enter</kbd> | Click the arrows by the value | D-pad or left stick left and right, or A |
-| Turn the page | <kbd>Tab</kbd>, with <kbd>Shift</kbd> back | Click its name | LB and RB |
+| Turn the page | <kbd>Q</kbd> <kbd>E</kbd> while nothing is typed, or <kbd>Tab</kbd>, with <kbd>Shift</kbd> back | Click its tab or a key at either end; the wheel over the tabs | LB and RB |
 | Search every page | Type; <kbd>Backspace</kbd> takes a letter off | | |
 | Close | <kbd>Esc</kbd> (first leaves a search) or <kbd>F4</kbd> | | B, Menu, or both sticks |
 

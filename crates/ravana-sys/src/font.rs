@@ -28,9 +28,9 @@ pub const FIRST: u8 = 0x20;
 const ASCII: usize = 95;
 
 /// The marks drawn after them, all in the glyph list every Windows face
-/// covers: the middle dot, the times sign, the right guillemet, the check
-/// root, the black circle, the bullet and the heart.
-pub const MARKS: [char; 7] = ['·', '×', '»', '√', '●', '•', '♥'];
+/// covers: the middle dot, the times sign, the right and left guillemets,
+/// the check root, the black circle, the bullet and the heart.
+pub const MARKS: [char; 8] = ['·', '×', '»', '«', '√', '●', '•', '♥'];
 
 /// The characters drawn.
 pub const COUNT: usize = ASCII + MARKS.len();
@@ -453,7 +453,8 @@ mod tests {
 
     /// A monospace face draws at the height asked: cells as high as asked,
     /// narrower than high, a cell for every character, the space blank and
-    /// letters inked, and the same cells drawn again at the same height.
+    /// letters inked, the two guillemets apart, and the same cells drawn
+    /// again at the same height.
     #[test]
     fn draws_monospace_letters() {
         let letters = monospace(20, Weight::Regular).unwrap();
@@ -472,6 +473,7 @@ mod tests {
             assert!(cell.iter().any(|&ink| ink > 160), "{c}");
         }
         assert_ne!(letters.cell_of('●'), letters.cell_of('•'));
+        assert_ne!(letters.cell_of('«'), letters.cell_of('»'));
         assert!(letters.cell_of('\u{7f}').is_none());
         assert!(letters.cell_of('\u{1f}').is_none());
         assert!(letters.cell_of('━').is_none());
