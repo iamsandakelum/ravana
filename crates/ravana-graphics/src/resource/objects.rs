@@ -20,6 +20,7 @@ use windows::core::{GUID, Interface};
 use super::HeapProperties;
 use super::copies::PcSide;
 use super::formats::{BUFFER, ResourceDescription, footprint};
+use crate::list::barrier::layouts::of_state;
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, S_OK, Table, unwritten_slots};
 
 /// `E_OUTOFMEMORY`.
@@ -202,6 +203,8 @@ pub struct Resource {
     backing: Backing,
     /// The state it was made in.
     creation_state: u32,
+    /// The layout it was made in, or the one its state stands for.
+    creation_layout: u32,
     /// Its clear value: format then four words.
     clear: [u32; 5],
     /// A texture's PC side: its copy on the card, made at first use;
@@ -223,6 +226,13 @@ impl Resource {
     /// The state it was made in, which its PC copy starts in.
     pub fn creation_state(&self) -> u32 {
         self.creation_state
+    }
+
+    /// The layout it was made in, or the one its state stands for, which
+    /// its PC copy starts in with the title's barriers passed with their
+    /// layouts.
+    pub fn creation_layout(&self) -> u32 {
+        self.creation_layout
     }
 
     /// Its clear value, format then four words, which its PC copy is made
@@ -515,7 +525,7 @@ unsafe fn clear_value(clear: *const [u32; 5]) -> [u32; 5] {
 }
 
 /// A committed resource of `description` in a heap of `properties` and
-/// `flags`, made in `state`: its footprint's bytes from the title's
+/// `flags`, made in `state` and `layout`: its footprint's bytes from the title's
 /// allocator, zeroed; no size is invalid with a warning, and memory
 /// refused is out of memory.
 ///
@@ -527,7 +537,7 @@ unsafe fn committed(
     properties: HeapProperties,
     flags: u32,
     description: ResourceDescription,
-    state: u32,
+    (state, layout): (u32, u32),
     clear: *const [u32; 5],
     iid: *const GUID,
     out: *mut *mut c_void,
@@ -553,6 +563,7 @@ unsafe fn committed(
             attributes,
         },
         creation_state: state,
+        creation_layout: layout,
         clear: unsafe { clear_value(clear) },
         pc: PcSide::default(),
     };
@@ -580,13 +591,14 @@ pub unsafe extern "system" fn create_committed(
     }
     let properties = unsafe { properties.read_unaligned() };
     let description = unsafe { description.read_unaligned() };
-    unsafe { committed(properties, flags, description, state, clear, iid, out) }
+    let made_in = (state, of_state(state));
+    unsafe { committed(properties, flags, description, made_in, clear, iid, out) }
 }
 
 /// `CreateCommittedResource3(properties, flags, description, layout, clear,
 /// protected session, castable count, castable formats, iid, out)`, device
 /// slot 127: as `CreateCommittedResource`, from the newer description's
-/// plain start, made in the common state.
+/// plain start, made in the common state and keeping `layout`.
 ///
 /// # Safety
 ///
@@ -596,7 +608,7 @@ pub unsafe extern "system" fn create_committed_3(
     properties: *const HeapProperties,
     flags: u32,
     description: *const ResourceDescription,
-    _layout: u32,
+    layout: u32,
     clear: *const [u32; 5],
     _session: *mut c_void,
     _castable_count: u32,
@@ -609,7 +621,17 @@ pub unsafe extern "system" fn create_committed_3(
     }
     let properties = unsafe { properties.read_unaligned() };
     let description = unsafe { description.read_unaligned() };
-    unsafe { committed(properties, flags, description, COMMON, clear, iid, out) }
+    unsafe {
+        committed(
+            properties,
+            flags,
+            description,
+            (COMMON, layout),
+            clear,
+            iid,
+            out,
+        )
+    }
 }
 
 /// `CreatePlacedResource(heap, offset, description, state, clear, iid,
@@ -652,6 +674,7 @@ pub unsafe extern "system" fn create_placed(
             offset,
         },
         creation_state: state,
+        creation_layout: of_state(state),
         clear: unsafe { clear_value(clear) },
         pc: PcSide::default(),
     };
@@ -727,6 +750,7 @@ pub unsafe extern "system" fn create_at(
         heap_flags: 0,
         backing: Backing::At { address },
         creation_state: COMMON,
+        creation_layout: layout,
         clear: unsafe { clear_value(clear) },
         pc: PcSide::default(),
     };

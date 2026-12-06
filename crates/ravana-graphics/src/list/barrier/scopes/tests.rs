@@ -215,7 +215,7 @@ fn title_lists_take_their_groups_and_syncs() {
     if !crate::list::barrier::takes_enhanced(host.device()) {
         return;
     }
-    super::TESTED.set(true);
+    super::TESTED.set(super::SCOPES);
     let mut list: *mut c_void = std::ptr::null_mut();
     let id = ID3D12GraphicsCommandList::IID;
     assert_eq!(
@@ -237,5 +237,5 @@ fn title_lists_take_their_groups_and_syncs() {
     assert_eq!(unsafe { close(list) }, S_OK);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
     assert_eq!(unsafe { release::<List>(list) }, 0);
-    super::TESTED.set(false);
+    super::TESTED.set(0);
 }

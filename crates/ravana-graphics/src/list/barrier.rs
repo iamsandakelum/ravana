@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_GLOBAL_BARRIER,
     D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER, ID3D12Device,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER, ID3D12Device, ID3D12Device10,
     ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
 };
 use windows::core::Interface;
@@ -359,6 +359,20 @@ fn with_scopes() -> bool {
     scopes::wanted()
         && crate::host::host()
             .is_some_and(|host| *ENHANCED.get_or_init(|| takes_enhanced(host.device())))
+}
+
+/// Whether the host's device makes resources in a layout, asked once.
+static LAID: OnceLock<bool> = OnceLock::new();
+
+/// Whether the title's barriers are passed with their textures' layouts
+/// too: asked for, [`layouts::wanted`], on a device that takes enhanced
+/// barriers and makes resources in a layout, `ID3D12Device10`.
+pub fn with_layouts() -> bool {
+    layouts::wanted()
+        && with_scopes()
+        && crate::host::host().is_some_and(|host| {
+            *LAID.get_or_init(|| host.device().cast::<ID3D12Device10>().is_ok())
+        })
 }
 
 /// `SyncTopOfPipeX(flags, control, address, size)`, a cache action: 0;

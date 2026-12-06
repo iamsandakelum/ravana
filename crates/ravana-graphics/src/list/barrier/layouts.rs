@@ -2,7 +2,11 @@
 //! barriers passed through, `RAVANA_TITLE_BARRIERS=2`: each side of a
 //! title entry as the PC takes it, the layout a copy is made in, the
 //! layout a legacy state stands for, whether a layout holds one of
-//! Ravana's own uses of a copy, and whether the title writes in it.
+//! Ravana's own uses of a copy, and whether the title writes in it. Every
+//! PC list is a direct list, so a compute queue's layouts stand as the
+//! general ones; a layout a copy's flags refuse, a depth texture's
+//! unordered access above all, whose shaders write its twin, stands as the
+//! common layout.
 
 /// Layout values.
 pub const UNDEFINED: u32 = u32::MAX;
@@ -32,6 +36,10 @@ pub const RESOLVE_DEST: u32 = 10;
 pub const SHADING_RATE_SOURCE: u32 = 11;
 /// The direct queue's generic read.
 pub const DIRECT_GENERIC_READ: u32 = 19;
+/// The direct queue's unordered access.
+pub const DIRECT_UNORDERED_ACCESS: u32 = 20;
+/// The direct queue's shader resource.
+pub const DIRECT_SHADER_RESOURCE: u32 = 21;
 /// The console's layout of a back buffer handed to the display.
 pub const DISPLAYED: u32 = 31;
 
@@ -50,31 +58,78 @@ const ACCESS_COPY_SOURCE: u32 = 0x800;
 /// No access.
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 
-/// One side of a title texture entry as the PC takes it, `(layout, access,
-/// sync)` of the title's: the displayed back buffer in the common layout
-/// with any access; unordered access of a depth texture with a colour twin
-/// in the common layout with any access, copies too; a read layout taking
-/// shaders' reads as generic read, copies' reads with them; else as given.
-pub const fn side(layout: u32, access: u32, sync: u32, depth_twinned: bool) -> (u32, u32, u32) {
+/// Whether the title's barriers are passed with their textures' layouts,
+/// `RAVANA_TITLE_BARRIERS=2`, as asked; [`super::with_layouts`] asks the
+/// device too.
+pub fn wanted() -> bool {
+    super::scopes::level() >= super::scopes::LAYOUTS
+}
+
+/// A copy may be a render target.
+const ALLOW_TARGET: u32 = 0x1;
+/// A copy may be a depth target.
+const ALLOW_DEPTH: u32 = 0x2;
+/// A copy may be written through unordered views.
+const ALLOW_UNORDERED: u32 = 0x4;
+/// Shaders may not read a copy.
+const DENY_SHADERS: u32 = 0x8;
+
+/// The layout of the PC's direct lists the title's `layout` stands for: a
+/// compute or video queue's as the general one, the rest as they are.
+pub const fn general(layout: u32) -> u32 {
+    match layout {
+        24 | 30 => COMMON,
+        25 => GENERIC_READ,
+        26 => UNORDERED_ACCESS,
+        27 => SHADER_RESOURCE,
+        28 => COPY_SOURCE,
+        29 => COPY_DEST,
+        layout => layout,
+    }
+}
+
+/// Whether a copy of the PC resource flags `flags` may be in `layout`.
+pub const fn allowed(layout: u32, flags: u32) -> bool {
+    match layout {
+        RENDER_TARGET => flags & ALLOW_TARGET != 0,
+        UNORDERED_ACCESS | DIRECT_UNORDERED_ACCESS => flags & ALLOW_UNORDERED != 0,
+        DEPTH_STENCIL_WRITE | DEPTH_STENCIL_READ => flags & ALLOW_DEPTH != 0,
+        SHADER_RESOURCE | DIRECT_SHADER_RESOURCE => flags & DENY_SHADERS == 0,
+        _ => true,
+    }
+}
+
+/// One side of a title texture entry as the PC takes it on a copy of the
+/// PC resource flags `flags`, `(layout, access, sync)` of the title's: the
+/// displayed back buffer in the common layout with any access; a layout
+/// the copy's flags refuse in the common layout with any access and
+/// copies ordered too, as a depth texture's unordered access is its
+/// twin's, copied in and out there; a read layout taking shaders' reads as
+/// generic read, copies' reads with them; else as given, a compute queue's
+/// as the general one.
+pub const fn side(layout: u32, access: u32, sync: u32, flags: u32) -> (u32, u32, u32) {
     let with_copy = if sync & SYNC_ALL != 0 || sync == SYNC_NONE {
         sync
     } else {
         sync | SYNC_COPY
     };
+    let layout = general(layout);
+    if layout == DISPLAYED {
+        return (COMMON, ACCESS_COMMON, SYNC_ALL);
+    }
+    if !allowed(layout, flags) {
+        return if access == ACCESS_NO_ACCESS {
+            (COMMON, access, sync)
+        } else {
+            (COMMON, ACCESS_COMMON, with_copy)
+        };
+    }
     match layout {
-        DISPLAYED => (COMMON, ACCESS_COMMON, SYNC_ALL),
-        UNORDERED_ACCESS if depth_twinned => {
-            if access == ACCESS_NO_ACCESS {
-                (COMMON, access, sync)
-            } else {
-                (COMMON, ACCESS_COMMON, with_copy)
-            }
-        }
-        SHADER_RESOURCE | GENERIC_READ | DIRECT_GENERIC_READ => {
-            let layout = if layout == SHADER_RESOURCE {
-                GENERIC_READ
-            } else {
-                layout
+        SHADER_RESOURCE | GENERIC_READ | DIRECT_GENERIC_READ | DIRECT_SHADER_RESOURCE => {
+            let layout = match layout {
+                SHADER_RESOURCE => GENERIC_READ,
+                DIRECT_SHADER_RESOURCE => DIRECT_GENERIC_READ,
+                layout => layout,
             };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy)
@@ -86,10 +141,10 @@ pub const fn side(layout: u32, access: u32, sync: u32, depth_twinned: bool) -> (
     }
 }
 
-/// The layout a copy is made in for the title's creation layout `layout`,
-/// none made in the common one.
-pub const fn made_in(layout: u32, depth_twinned: bool) -> u32 {
-    match side(layout, ACCESS_COMMON, SYNC_ALL, depth_twinned).0 {
+/// The layout a copy of the PC resource flags `flags` is made in for the
+/// title's creation layout `layout`, none made in the common one.
+pub const fn made_in(layout: u32, flags: u32) -> u32 {
+    match side(layout, ACCESS_COMMON, SYNC_ALL, flags).0 {
         UNDEFINED => COMMON,
         layout => layout,
     }
@@ -126,9 +181,10 @@ pub const fn holds(layout: u32, access: u32) -> bool {
     }
 }
 
-/// Whether the title writes a texture in `layout`.
+/// Whether the title writes a texture in `layout`, a compute queue's among
+/// them.
 pub const fn written(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(general(layout), 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
 /// A barrier's range naming every subresource.
@@ -158,46 +214,74 @@ impl Kept {
         }
     }
 
-    /// The subresources `range` names, a barrier's, put in `layout`: every
-    /// one for a range of no levels from `u32::MAX`, one by its index for a
-    /// range of no levels, else those of its levels, slices and planes.
-    pub fn stated(&mut self, range: [u32; 6], layout: u32) {
-        let [levels, slices, planes] = self.shape;
+    /// The indices of the subresources `range` names, a barrier's: none for
+    /// every one, a range of no levels from `u32::MAX`; one by its index
+    /// for a range of no levels; else those of its levels, slices and
+    /// planes, as far as the copy has them.
+    fn named(&self, range: [u32; 6]) -> Option<Vec<u32>> {
         if range[1] == 0 && range[0] == u32::MAX {
+            return None;
+        }
+        if range[1] == 0 {
+            return Some(vec![range[0]]);
+        }
+        let [levels, slices, planes] = self.shape;
+        let mut named = Vec::new();
+        for plane in range[4]..range[4].saturating_add(range[5]).min(planes) {
+            for slice in range[2]..range[2].saturating_add(range[3]).min(slices) {
+                for level in range[0]..range[0].saturating_add(range[1]).min(levels) {
+                    named.push(level + slice * levels + plane * levels * slices);
+                }
+            }
+        }
+        Some(named)
+    }
+
+    /// The subresources `range` names, a barrier's, put in `layout`, kept
+    /// apart only while they differ.
+    pub fn stated(&mut self, range: [u32; 6], layout: u32) {
+        let Some(named) = self.named(range) else {
             self.all = layout;
             self.each.clear();
             return;
-        }
+        };
         if self.each.is_empty() {
             if self.all == layout {
                 return;
             }
+            let [levels, slices, planes] = self.shape;
             let count = levels.saturating_mul(slices).saturating_mul(planes);
             self.each = vec![self.all; usize::try_from(count).unwrap_or(0)];
         }
-        let mut put = |index: u32| {
+        for index in named {
             if let Some(place) = usize::try_from(index)
                 .ok()
                 .and_then(|index| self.each.get_mut(index))
             {
                 *place = layout;
             }
-        };
-        if range[1] == 0 {
-            put(range[0]);
-        } else {
-            for plane in range[4]..range[4].saturating_add(range[5]).min(planes) {
-                for slice in range[2]..range[2].saturating_add(range[3]).min(slices) {
-                    for level in range[0]..range[0].saturating_add(range[1]).min(levels) {
-                        put(level + slice * levels + plane * levels * slices);
-                    }
-                }
-            }
         }
         if self.each.iter().all(|&each| each == layout) {
             self.all = layout;
             self.each.clear();
         }
+    }
+
+    /// The one layout every subresource `range` names has; none where they
+    /// differ or it names none the copy has.
+    pub fn layout_of(&self, range: [u32; 6]) -> Option<u32> {
+        if self.each.is_empty() {
+            return Some(self.all);
+        }
+        let named = self
+            .named(range)
+            .unwrap_or_else(|| (0_u32..).take(self.each.len()).collect());
+        let mut layouts = named
+            .into_iter()
+            .filter_map(|index| usize::try_from(index).ok())
+            .filter_map(|index| self.each.get(index).copied());
+        let first = layouts.next()?;
+        layouts.all(|layout| layout == first).then_some(first)
     }
 
     /// The layouts as barriers' ranges: the whole copy, or each subresource

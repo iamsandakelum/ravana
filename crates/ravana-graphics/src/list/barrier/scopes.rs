@@ -15,25 +15,32 @@
 //! shader's, and an access pair no single layout allows, which no global
 //! barrier may have, keeps its syncs with any access. A line a second
 //! counts the calls and the entries kept, dropped, made full and given any
-//! access.
+//! access. `RAVANA_TITLE_BARRIERS=2` asks for the layouts of the title's
+//! textures too, [`super::layouts`].
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::Number;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
     D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER, ID3D12GraphicsCommandList7,
 };
 
-/// Whether the title's barrier groups are passed with their own scopes:
-/// `RAVANA_TITLE_BARRIERS`, only with 1.
-static TITLE_BARRIERS: Flag = Flag::new("RAVANA_TITLE_BARRIERS", Rule::OnlyIfOne);
+/// How far the title's barriers are passed: `RAVANA_TITLE_BARRIERS`, 1 for
+/// their scopes, 2 for their textures' layouts too; neither otherwise.
+static TITLE_BARRIERS: Number = Number::new("RAVANA_TITLE_BARRIERS");
+
+/// The level that passes the title's barriers with their own scopes.
+pub const SCOPES: u8 = 1;
+
+/// The level that passes their textures' layouts too, [`super::layouts`].
+pub const LAYOUTS: u8 = 2;
 
 #[cfg(test)]
 thread_local! {
-    /// Whether a test on this thread passes the title's scopes whatever
-    /// the switch says.
-    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The level a test on this thread passes the title's barriers at
+    /// whatever the switch says; 0 to leave it to the switch.
+    pub(crate) static TESTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// A sync naming every stage, alone.
@@ -308,14 +315,24 @@ pub unsafe fn read(count: u32, groups: *const TitleGroup) -> Read {
     read
 }
 
-/// Whether the title's barrier groups are passed with their own scopes:
-/// `RAVANA_TITLE_BARRIERS`, or a test on this thread that turned it on.
-pub fn wanted() -> bool {
+/// How far the title's barriers are passed, [`SCOPES`], [`LAYOUTS`] or 0
+/// for neither: as `RAVANA_TITLE_BARRIERS` asks, or a test on this thread.
+pub fn level() -> u8 {
     #[cfg(test)]
-    if TESTED.get() {
-        return true;
+    if TESTED.get() != 0 {
+        return TESTED.get();
     }
-    TITLE_BARRIERS.on()
+    match TITLE_BARRIERS.get() {
+        Some(1) => SCOPES,
+        Some(2) => LAYOUTS,
+        _ => 0,
+    }
+}
+
+/// Whether the title's barrier groups are passed with their own scopes, at
+/// either level.
+pub fn wanted() -> bool {
+    level() >= SCOPES
 }
 
 /// Records `scopes` on `list` as one call of one group of global
