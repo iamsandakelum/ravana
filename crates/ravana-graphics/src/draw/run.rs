@@ -265,7 +265,10 @@ impl CardHeaps<'_> {
     /// at submission, as the PC wants constant buffers there where the
     /// console has 16, and a null one when there is no scratch; any other
     /// as the PC heap makes it, a texture's over its copy at once, as the
-    /// draw's list asks for the upload in its own submission.
+    /// draw's list asks for the upload in its own submission. The copy the
+    /// list finds for the whole view can be another than the one its first
+    /// byte showed on 256 (a buffer taken as the card's, say), so a place
+    /// it gives off 256 bytes is filled too: the PC refuses such a view.
     fn make_fresh_slot(
         &mut self,
         pc: &PcHeap,
@@ -284,15 +287,18 @@ impl CardHeaps<'_> {
         let slot = pc.cpu(pc_slot).ptr;
         let place = constants::place(self.locate(address), u64::from(bytes), constants::aligned());
         constants::counted(place);
-        let gpu = match place {
+        let found = match place {
             constants::Place::InCopy(_) => self
                 .list
                 .find(self.host, address, u64::from(bytes))
-                .map(|(gpu, _)| gpu),
-            _ => self
-                .list
-                .fill_for_slot(self.host, (address, u64::from(bytes)), (slot, bytes)),
+                .map(|(gpu, _)| gpu)
+                .filter(|gpu| gpu.is_multiple_of(256)),
+            _ => None,
         };
+        let gpu = found.or_else(|| {
+            self.list
+                .fill_for_slot(self.host, (address, u64::from(bytes)), (slot, bytes))
+        });
         let description = gpu.map(|gpu| D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: bytes,
@@ -540,6 +546,14 @@ impl Heaps for CardHeaps<'_> {
 
     fn structure(&mut self, address: Option<u64>) -> Option<u64> {
         crate::structures::bound(self.host, self.list, address)
+    }
+
+    fn array(&mut self, address: Option<u64>) -> Option<u64> {
+        crate::structures::array(self.list, address)
+    }
+
+    fn pool(&mut self) -> Option<u64> {
+        crate::structures::pool()
     }
 }
 
@@ -990,6 +1004,7 @@ unsafe fn run(
     if recorded_call {
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
+        crate::phase::ran(call == Call::Dispatch);
         if call == Call::Dispatch {
             fill_light::after_dispatch(host, pc, (state, *heaps), &made, false);
         }
@@ -1162,6 +1177,95 @@ fn clamped(
         offset: 0,
         most: records.most,
         count: Some((scratch, super::clamp::count_place(records))),
+    })
+}
+
+/// Stamps the card's clock on `pc` of `host` for the program `program`
+/// names, with card times on; one load of the switch with them off.
+fn stamp(
+    host: &Host,
+    pc: &mut HostList,
+    program: impl FnOnce() -> crate::output::card_times::Program,
+) {
+    if crate::output::card_times::on() {
+        pc.time_work(host, program());
+    }
+}
+
+/// Where the indirect execution numbered `number` of `most` records of
+/// `kind`, `stride` bytes apart, at title `arguments`, at card address
+/// `source` in its copy, with the card address `counted` of its count when
+/// it has one and the place of a folded dispatch's word where its program
+/// takes one, reads its records on `recording`: from the record as made
+/// where it runs one record with no count and `RAVANA_CLAMP_MADE` lets
+/// it for its kind, as [`as_made`] says; else clamped by the list's pass of many when it
+/// runs one record with no count, else alone, the card's clock stamped for
+/// the clamp first. None, recording nothing more, when neither can clamp
+/// them.
+fn clamped_reading(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    (kind, stride, most, number): (u32, u32, u32, u64),
+    (arguments, source, counted, place): (u64, u64, Option<u64>, Option<(u32, u32)>),
+) -> Option<Reading> {
+    if most == 1
+        && counted.is_none()
+        && place.is_none()
+        && super::clamp::made_for(kind)
+        && let Some(reading) = as_made(host, pc, recording, (arguments, source, kind))
+    {
+        return Some(reading);
+    }
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Own("indirect clamp")
+    });
+    let job = if place.is_some() { fold::FOLDED } else { kind };
+    let batched = (most == 1 && counted.is_none() && super::batch::TOGETHER.on())
+        .then(|| batched(host, pc, recording, (arguments, source, job)))
+        .flatten();
+    let records = Records {
+        kind,
+        stride,
+        most,
+        source,
+        offset: 0,
+        count: counted.map(|gpu| (gpu, 0)),
+        ahead: false,
+        trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
+        fold: place.is_some(),
+    };
+    batched.or_else(|| clamped(host, pc, recording, &records))
+}
+
+/// Where the execution of the one record of `kind` at title `arguments`,
+/// at card address `source` in its copy, reads it as the title made it,
+/// as `RAVANA_CLAMP_MADE` lets it: in the copy itself, the list ordered after
+/// what may have written the record (`ListIndirect::made`); none, the
+/// record then clamped as before, where the copy's buffer cannot be had,
+/// the record lies off four bytes, which an execution cannot read, or
+/// the host takes no enhanced barriers.
+fn as_made(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    (arguments, source, kind): (u64, u64, u32),
+) -> Option<Reading> {
+    let buffer = table::find(host, arguments, 1)?.shader_buffer().clone();
+    let offset = source
+        .checked_sub(buffer.gpu)
+        .filter(|offset| offset.is_multiple_of(4))?;
+    let writes = if super::batch::ON_CALLS.on() {
+        pc.title_calls()
+    } else {
+        pc.title_writes()
+    };
+    pc.indirect.made(host, recording, (kind, writes))?;
+    Some(Reading {
+        arguments: buffer.resource,
+        offset,
+        most: 1,
+        count: None,
     })
 }
 
@@ -1614,22 +1718,13 @@ unsafe fn run_indirect(
     if kind != DISPATCH && most == 1 && count.is_none() {
         pc.targets.waited();
     }
-    let job = if place.is_some() { fold::FOLDED } else { kind };
-    let batched = (most == 1 && count.is_none() && super::batch::TOGETHER.on())
-        .then(|| batched(host, pc, &recording, (arguments, source, job)))
-        .flatten();
-    let records = Records {
-        kind,
-        stride,
-        most,
-        source,
-        offset: 0,
-        count: counted.map(|gpu| (gpu, 0)),
-        ahead: false,
-        trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
-        fold: place.is_some(),
-    };
-    let Some(reading) = batched.or_else(|| clamped(host, pc, &recording, &records)) else {
+    let Some(reading) = clamped_reading(
+        host,
+        pc,
+        &recording,
+        (kind, stride, most, number),
+        (arguments, source, counted, place),
+    ) else {
         dropped(Why::Unclamped);
         return;
     };
@@ -1654,6 +1749,9 @@ unsafe fn run_indirect(
     timed.part(Part::Bound);
     note_call(pc, pipeline, || format!("indirect {call:?} most {most}"));
     snap(host, pc, &watched, "before");
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Title(Arc::clone(&made))
+    });
     execute(pc, made_signature, &reading);
     timed.part(Part::Recorded);
     snap(host, pc, &watched, "after");
@@ -1748,6 +1846,7 @@ fn after_indirect(
     pc.indirect.keep(Arc::clone(made));
     RAN.fetch_add(1, Ordering::Relaxed);
     INDIRECT.fetch_add(1, Ordering::Relaxed);
+    crate::phase::ran(kind == DISPATCH);
     if kind == DISPATCH {
         fill_light::after_dispatch(host, pc, (state, heaps), made, true);
     }

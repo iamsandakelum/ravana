@@ -1,7 +1,8 @@
 //! The store of token textures: every complete one on the card by its name,
 //! with its users, the tokens that show it and the open changes that took
 //! it. One whose users are gone is kept while the card's budget leaves room
-//! for it, least recently kept first to go; a later change of the same name
+//! for it under the line copies of title memory are kept under, least
+//! recently kept first to go; a later change of the same name
 //! takes it back with no read, detile, upload or card copy. The title's
 //! pool count never holds a kept texture.
 
@@ -61,6 +62,9 @@ pub struct Figures {
     pub used: u64,
     /// What it may use of it.
     pub budget: u64,
+    /// The line copies of title memory are kept under on the card; 0 for
+    /// none known.
+    pub line: u64,
     /// The bytes lying free in the blocks textures are cut from.
     pub free: u64,
     /// The submissions started so far.
@@ -73,10 +77,18 @@ pub struct Figures {
 
 impl Figures {
     /// The use the store keeps the card under: the budget less the larger
-    /// of a sixteenth of it and 256 MiB.
+    /// of a sixteenth of it and 256 MiB, and no higher than the line copies
+    /// of title memory are kept under, where they are refused the card's
+    /// room, so that textures no token shows never take it from them.
     pub fn target(&self) -> u64 {
-        self.budget
-            .saturating_sub((self.budget / 16).max(LEAST_RESERVE))
+        let target = self
+            .budget
+            .saturating_sub((self.budget / 16).max(LEAST_RESERVE));
+        if self.line == 0 {
+            target
+        } else {
+            target.min(self.line)
+        }
     }
 
     /// The room kept for the next textures: a sixteenth of the budget, held

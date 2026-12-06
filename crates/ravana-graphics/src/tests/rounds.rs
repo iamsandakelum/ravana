@@ -149,27 +149,35 @@ fn rounds_follow_raw_writes() {
     drop(memory);
 }
 
-/// A heap's marked slots: ranges put in across words and single slots are
+/// A heap's marked slots: ranges marked across words and single slots are
 /// taken together, in order and each once, and a second taking finds none;
 /// the room is the slots rounded up to a whole 64, what lies past it left
-/// out.
+/// out. A slot unmarked says whether it was marked, and the marked slots
+/// are listed through a filter without being taken.
 #[test]
 fn marks_slots_without_a_lock() {
     let marked = Marked::new(200);
-    assert_eq!(marked.take(), Vec::<u32>::new());
-    marked.put(60, 70);
-    marked.put(3, 4);
-    marked.put(64, 65);
-    marked.put(250, 300);
-    marked.put(9, 9);
+    assert_eq!(marked.take_marked(), Vec::<u32>::new());
+    marked.mark(60, 70);
+    marked.mark(3, 4);
+    marked.mark(64, 65);
+    marked.mark(250, 300);
+    marked.mark(9, 9);
     let mut expected = vec![3];
     expected.extend(60..70);
     expected.extend(250..256);
-    assert_eq!(marked.take(), expected);
-    assert_eq!(marked.take(), Vec::<u32>::new());
-    marked.put(0, 64);
-    assert_eq!(marked.take(), (0..64).collect::<Vec<u32>>());
-    assert_eq!(Marked::default().take(), Vec::<u32>::new());
+    assert_eq!(marked.take_marked(), expected);
+    assert_eq!(marked.take_marked(), Vec::<u32>::new());
+    marked.mark(0, 64);
+    assert_eq!(marked.take_marked(), (0..64).collect::<Vec<u32>>());
+    assert_eq!(Marked::default().take_marked(), Vec::<u32>::new());
+    marked.mark_one(130);
+    marked.mark_one(131);
+    marked.mark_one(u32::MAX);
+    assert!(marked.is_marked(130) && !marked.is_marked(129));
+    assert_eq!(marked.marked(|slot| slot % 2 == 1), [131]);
+    assert!(marked.unmark(130) && !marked.unmark(130) && !marked.unmark(u32::MAX));
+    assert_eq!(marked.marked(|_| true), [131]);
 }
 
 /// On the card, with copies left to the rounds on the copying thread: a

@@ -610,6 +610,62 @@ pub fn read_gap(source: usize, out: &mut [u8]) -> Option<usize> {
     gap.or(plain_gap(source + done, &mut out[done..]).map(|at| done + at))
 }
 
+/// The bytes of a pool page that a page mapping shows whole.
+const POOL_PAGE: usize = 1 << 16;
+
+/// The pool memory `at` will show once the page mapping not made yet over
+/// it is made, and the bytes from `at` to the end of its 64 KiB page:
+/// none when none waits, or the pool memory is not there either.
+fn ahead_of(at: usize) -> Option<(usize, usize)> {
+    let pool = crate::queue::pages::pending_source(at as u64)?;
+    let pool = usize::try_from(pool).ok()?;
+    let left = POOL_PAGE - at % POOL_PAGE;
+    whole_there(pool, left).then_some((pool, left))
+}
+
+/// Whether every byte of title memory `[source, source + length)` is there,
+/// as [`whole_there`] says, or for the 64 KiB pages with no view at their
+/// address yet, will be shown from pool memory that is there by a page
+/// mapping not made yet: the pages the game's streaming wrote by number,
+/// whose mapping waits behind its queue's place.
+pub fn whole_there_ahead(source: usize, length: usize) -> bool {
+    let end = source.saturating_add(length);
+    let mut at = source;
+    while at < end {
+        let left = (POOL_PAGE - at % POOL_PAGE).min(end - at);
+        if !whole_there(at, left) && ahead_of(at).is_none() {
+            return false;
+        }
+        at += left;
+    }
+    true
+}
+
+/// Reads title memory at `source` into `out` as [`read_gap`] does, a 64 KiB
+/// page with no view at its address yet read from the pool memory a page
+/// mapping not made yet will show there; the offset in `out` of the first
+/// byte it could read neither way, none when it read every one.
+pub fn read_gap_ahead(source: usize, out: &mut [u8]) -> Option<usize> {
+    let gap = read_gap(source, out)?;
+    let first = source + gap;
+    let mut done = (first - first % POOL_PAGE).saturating_sub(source);
+    while done < out.len() {
+        let at = source + done;
+        let left = (POOL_PAGE - at % POOL_PAGE).min(out.len() - done);
+        let part = &mut out[done..done + left];
+        if let Some(missing) = read_gap(at, part) {
+            let Some((pool, _)) = ahead_of(at) else {
+                return Some(done + missing);
+            };
+            if let Some(short) = read_gap(pool, part) {
+                return Some(done + short);
+            }
+        }
+        done += left;
+    }
+    None
+}
+
 /// Whether the game has mapped every byte of title memory `[source,
 /// source + length)`, asked without reading it: what book views show is
 /// mapped, and the rest is asked of Windows, lazily mapped views made real

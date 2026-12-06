@@ -30,6 +30,7 @@
 //! are not built: their structure is not, counted.
 
 mod decode;
+mod positions;
 mod slabs;
 mod top;
 
@@ -67,7 +68,7 @@ use crate::list::object::List;
 use crate::memory::factory::{self, Buffer};
 use crate::object::Object;
 use slabs::Range;
-pub use top::{binds, bound};
+pub use top::{array, binds, bound, pool};
 
 /// Whether the title's structures are built on the host:
 /// `RAVANA_HOST_STRUCTURES=1`.
@@ -81,6 +82,10 @@ const ALLOW_UPDATE: u32 = 0x1;
 
 /// The bytes the upload memory gives a transform or an instance.
 const PIECE: u64 = 64;
+
+/// The dwords an instance array holds at least: its count and one entry,
+/// a copy's place and a transform.
+const ARRAY_LEAST: usize = 14;
 
 /// The instance flags the host knows: culling off, counter-clockwise
 /// fronts, opaque, not opaque.
@@ -199,6 +204,11 @@ struct Structure {
     range: Arc<Range>,
     /// A top level's bottom levels, which it names.
     holds: Arc<Vec<Arc<Range>>>,
+    /// A bottom level's copy of its triangles, or a top level's instance
+    /// array; none where none was made.
+    copy: Option<Arc<positions::Piece>>,
+    /// A top level's bottom levels' copies, which its array names.
+    copies: Arc<Vec<Arc<positions::Piece>>>,
 }
 
 /// The host structures by the title address they were built at.
@@ -401,12 +411,26 @@ struct Ready {
     holds: Vec<Arc<Range>>,
     /// The console's bytes its geometries unpack first, by geometry.
     unpacks: Vec<(usize, decode::Unpack)>,
+    /// A top level's instance array: its count of instances, then for each
+    /// instance the pool offset of its bottom level's copy, or
+    /// [`positions::NONE`], and its transform's twelve floats.
+    array: Vec<u32>,
+    /// The card address of a top level's instance array in upload memory.
+    array_at: u64,
+    /// A top level's bottom levels' copies, which its array names.
+    copies: Vec<Arc<positions::Piece>>,
 }
 
 impl Ready {
     /// The bytes of upload memory it takes.
     fn upload_bytes(&self) -> u64 {
         u64::try_from(self.transforms.len() + self.instances.len()).unwrap_or(u64::MAX) * PIECE
+            + self.array_bytes()
+    }
+
+    /// The bytes of upload memory its instance array takes.
+    fn array_bytes(&self) -> u64 {
+        (4 * u64::try_from(self.array.len()).unwrap_or(0)).next_multiple_of(PIECE)
     }
 
     /// Writes its transforms and instances into `upload` from `at`, where
@@ -424,7 +448,14 @@ impl Ready {
             write(upload, at, instance);
             at += PIECE;
         }
-        at
+        self.array_at = upload.gpu + at;
+        let words: Vec<u8> = self
+            .array
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        write(upload, at, &words);
+        at + self.array_bytes()
     }
 }
 
@@ -491,6 +522,7 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         return;
     };
     built(host, &newest, &placed, (&scratch, unpacked.as_ref()));
+    copied(host, &newest, &placed);
     drop(ready);
     list.hold_until_reset(scratch, slabs::scratch_back);
     if let Some((buffer, _)) = unpacked {
@@ -508,7 +540,33 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         if let Some(from) = &one.from {
             list.keep_alive(Arc::clone(from) as Kept);
         }
+        if let Some(copy) = &one.copy {
+            list.keep_alive(Arc::clone(copy) as Kept);
+        }
+        list.keep_alive(Arc::clone(&one.copies) as Kept);
         put(one.destination, one.structure());
+    }
+}
+
+/// Records on `newest`, of `host`, after the builds `placed`, the copies
+/// of the bottom levels' triangles and the top levels' instance arrays,
+/// then a wait for every unordered access.
+fn copied(host: &Host, newest: &ID3D12GraphicsCommandList4, placed: &[Placed]) {
+    let mut any = false;
+    for one in placed {
+        let Some(copy) = &one.copy else {
+            continue;
+        };
+        if one.top {
+            positions::record_place(host, newest, one.array_at, copy);
+        } else {
+            positions::record_triangles(host, newest, copy, &one.geometries);
+        }
+        any = true;
+    }
+    if any {
+        let wait = crate::list::barrier::every_access();
+        unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
     }
 }
 
@@ -643,6 +701,15 @@ struct Placed {
     scratch: u64,
     /// A top level's bottom levels.
     holds: Arc<Vec<Arc<Range>>>,
+    /// A bottom level's geometries as its build reads them.
+    geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    /// The card address of a top level's instance array in upload memory.
+    array_at: u64,
+    /// A bottom level's copy of its triangles, or a top level's instance
+    /// array.
+    copy: Option<Arc<positions::Piece>>,
+    /// A top level's bottom levels' copies.
+    copies: Arc<Vec<Arc<positions::Piece>>>,
 }
 
 impl Placed {
@@ -654,6 +721,8 @@ impl Placed {
             span: self.span,
             range: Arc::clone(&self.range),
             holds: Arc::clone(&self.holds),
+            copy: self.copy.clone(),
+            copies: Arc::clone(&self.copies),
         }
     }
 }
@@ -702,6 +771,7 @@ fn placed(
             info.ScratchDataSizeInBytes,
         ),
     };
+    let copy = copy_of(host, job, made, top);
     Some(Placed {
         destination: job.destination,
         top,
@@ -712,7 +782,35 @@ fn placed(
         inputs,
         scratch: scratch.max(1).div_ceil(slabs::ALIGNMENT) * slabs::ALIGNMENT,
         holds: Arc::new(made.holds.clone()),
+        geometries: made.geometries.clone(),
+        array_at: made.array_at,
+        copy,
+        copies: Arc::new(made.copies.clone()),
     })
+}
+
+/// The piece of the pool on `host` that `job`, made ready as `made`,
+/// writes: a top level's instance array, with room for one entry at least,
+/// which a program reads where its instance is past the array, or a bottom
+/// level's copy of its triangles; the one standing at its destination when
+/// that is its size; none when no room is left.
+fn copy_of(host: &Host, job: &Job, made: &Ready, top: bool) -> Option<Arc<positions::Piece>> {
+    let len = if top {
+        4 * u64::try_from(made.array.len().max(ARRAY_LEAST)).ok()?
+    } else {
+        positions::copy_bytes(&made.geometries)
+    };
+    if len == 0 {
+        return None;
+    }
+    let standing = BOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&job.destination)
+        .filter(|structure| structure.top == top)
+        .and_then(|structure| structure.copy.clone())
+        .filter(|piece| piece.len() == len.next_multiple_of(16));
+    standing.or_else(|| positions::take(host, len))
 }
 
 /// The host inputs of a structure of `count` items, a top level's
@@ -772,6 +870,8 @@ fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, 
             let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
             let mut named = HashSet::new();
             let mut nameless = 0_u64;
+            made.array
+                .push(u32::try_from(instances.len()).unwrap_or(u32::MAX));
             for instance in instances {
                 let structure = book
                     .get(&bottom_of(instance))
@@ -781,9 +881,20 @@ fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, 
                     &mut host_instance,
                     structure.map(|structure| structure.range.gpu()),
                 );
+                let copy = structure.and_then(|structure| structure.copy.as_ref());
+                made.array
+                    .push(copy.map_or(positions::NONE, |piece| piece.offset()));
+                made.array.extend(
+                    instance[..48]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&word| u32::from_le_bytes(word)),
+                );
                 match structure {
                     Some(structure) if named.insert(structure.range.gpu()) => {
                         made.holds.push(Arc::clone(&structure.range));
+                        made.copies.extend(copy.cloned());
                     }
                     Some(_) => {}
                     None => nameless += 1,
@@ -1068,6 +1179,8 @@ fn record_copy(host: &Host, list: &mut HostList, to: u64, from: u64) {
             span: structure.span,
             range: Arc::clone(&structure.range),
             holds: Arc::clone(&structure.holds),
+            copy: structure.copy.clone(),
+            copies: Arc::clone(&structure.copies),
         });
     let Some(source) = source else {
         refuse(to, Refusal::NoSource);
@@ -1081,12 +1194,27 @@ fn record_copy(host: &Host, list: &mut HostList, to: u64, from: u64) {
     let mode = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE;
     unsafe { list4.ResourceBarrier(&wait) };
     unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), source.range.gpu(), mode) };
+    let copy = source.copy.as_ref().and_then(|from| {
+        let into = positions::take(host, from.len())?;
+        positions::record_move(host, list4, from, &into);
+        list.keep_alive(Arc::clone(from) as Kept);
+        list.keep_alive(Arc::clone(&into) as Kept);
+        Some(into)
+    });
     unsafe { list4.ResourceBarrier(&wait) };
     COUNTS[COPIES].fetch_add(1, Ordering::Relaxed);
     list.keep_alive(Arc::clone(&source.range) as Kept);
     list.keep_alive(Arc::clone(&range) as Kept);
     list.keep_alive(Arc::clone(&source.holds) as Kept);
-    put(to, Structure { range, ..source });
+    list.keep_alive(Arc::clone(&source.copies) as Kept);
+    put(
+        to,
+        Structure {
+            range,
+            copy,
+            ..source
+        },
+    );
 }
 
 /// Counts `why` a structure at title address `destination` was not
@@ -1149,6 +1277,7 @@ fn speak(_frames: u64, long: bool) {
         .map(|count| count.load(Ordering::Relaxed));
     let standing = BOOK.lock().unwrap_or_else(PoisonError::into_inner).len();
     let (buffers, bytes) = slabs::figures();
+    let (pool, copied) = positions::figures();
     let [bound_built, bound_empty] = binds();
     tracing::info!(
         target: "d3d12",
@@ -1177,6 +1306,8 @@ fn speak(_frames: u64, long: bool) {
         bound_empty,
         buffers,
         buffers_mib = bytes >> 20,
+        copies_mib = copied >> 20,
+        copies_pool_mib = pool >> 20,
         "ray-tracing structures built on the host since the start"
     );
 }

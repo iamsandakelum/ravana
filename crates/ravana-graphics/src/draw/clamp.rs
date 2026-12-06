@@ -27,8 +27,12 @@
 //! cannot take the next record, as the spec's pass does. The state the
 //! title sets leaves the pass open. Each reads its record in the pass's
 //! places, which go back to common at the list's close as the scratch
-//! does. How each execution was clamped is counted for a line a second,
-//! `draw::clamped`.
+//! does. With `RAVANA_CLAMP_MADE=1` such executions run from the record
+//! where it lies instead, unclamped, where the host takes enhanced
+//! barriers, and with `dispatches` only the dispatches among them: one
+//! barrier orders them after what may have written their records until
+//! what closes a pass comes. How each execution was clamped
+//! is counted for a line a second, `draw::clamped`.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +65,28 @@ const SOURCE: &str = include_str!("clamp.hlsl");
 /// Dispatches on an AMD or NVIDIA card as wide as asked, up to 2^20
 /// groups, unless `0`.
 static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
+
+/// Which executions of one record with no count run from the record as
+/// made, unclamped, where the host takes enhanced barriers:
+/// `RAVANA_CLAMP_MADE`, 1 for every kind, `dispatches` for dispatches
+/// alone; none otherwise.
+static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
+
+/// Whether an execution of one record of `kind` with no count runs from
+/// the record as made, as `RAVANA_CLAMP_MADE` says.
+pub fn made_for(kind: u32) -> bool {
+    made_by(MADE.get(), kind)
+}
+
+/// Whether the text `switch` of `RAVANA_CLAMP_MADE`, `None` when unset,
+/// runs an execution of `kind` from the record as made.
+fn made_by(switch: Option<&str>, kind: u32) -> bool {
+    match switch {
+        Some("1") => true,
+        Some("dispatches") => kind == indirect::DISPATCH,
+        _ => false,
+    }
+}
 
 /// AMD's PCI vendor id.
 const AMD: u32 = 0x1002;
@@ -383,6 +409,11 @@ pub struct ListIndirect {
     recent: Vec<u64>,
     /// Whether the list closed since it last kept a pipeline.
     closed: bool,
+    /// The title's copies and clears the list had counted when the
+    /// records executed as made were last ordered after what may have
+    /// written them, by one barrier; none since anything that may write
+    /// records came after it.
+    made: Option<u64>,
 }
 
 impl ListIndirect {
@@ -597,6 +628,7 @@ impl ListIndirect {
     /// what it read.
     pub fn close_batch(&mut self, why: Closed) {
         self.dispatched = false;
+        self.made = None;
         if self.batch.take().is_some() {
             self.ended_by = why;
         }
@@ -607,7 +639,7 @@ impl ListIndirect {
     /// before then, or closes now with `RAVANA_CLAMP_PAST_DISPATCHES=0`.
     pub fn dispatched(&mut self) {
         if batch::PAST_DISPATCHES.on() {
-            self.dispatched = self.batch.is_some();
+            self.dispatched = self.batch.is_some() || self.made.is_some();
         } else {
             self.close_batch(Closed::Dispatch);
         }
@@ -619,6 +651,34 @@ impl ListIndirect {
         if self.dispatched {
             self.close_batch(Closed::Wait);
         }
+    }
+
+    /// Orders on `list`, of `host`'s device, the execution of a record of
+    /// `kind` read as made after what may have written it, the title's
+    /// copies and clears counted being `writes`: an indirect draw counts as
+    /// a wait of the title's, and one global barrier then stands for every
+    /// such execution until what may write records comes, as a pass of
+    /// clamps stays open. Whether a barrier was recorded for it; none where
+    /// the host takes no enhanced barriers, the record then clamped.
+    pub fn made(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        (kind, writes): (u32, u64),
+    ) -> Option<bool> {
+        if kind != indirect::DISPATCH && kind != fold::FOLDED {
+            self.waited();
+        }
+        if self.made == Some(writes) {
+            clamped::count(How::Made { ordered: false });
+            return Some(false);
+        }
+        if !crate::list::barrier::arguments_after_writes(host.device(), list) {
+            return None;
+        }
+        self.made = Some(writes);
+        clamped::count(How::Made { ordered: true });
+        Some(true)
     }
 
     /// The scratch the last clamp wrote, readable as arguments.
@@ -668,6 +728,7 @@ impl ListIndirect {
             places.readable = false;
         }
         self.batch = None;
+        self.made = None;
         self.dispatched = false;
         self.ended_by = Closed::Nothing;
         if let (true, Some(card), Some(mapped)) = (self.zeroed, &self.card, &self.mapped) {

@@ -230,8 +230,8 @@ impl Pending {
     /// them, spec 01 3.9's flush: with light refresh and at most 256
     /// pending, the spans whose copies know nothing is new are dropped
     /// under one shared hold of the write log; with no submission query
-    /// standing, the
-    /// rest of watched memory is asked of the log in one batch; four or
+    /// standing, the rest of watched memory outside final ranges is asked
+    /// of the log in one batch; four or
     /// more go over the helpers when flushes spread, one after another
     /// otherwise. The bytes taken.
     pub fn bring_up(&mut self) -> u64 {
@@ -258,9 +258,7 @@ impl Pending {
                 .spans
                 .iter()
                 .filter(|(copy, ..)| copy.watched())
-                .filter_map(|(_, from, to)| {
-                    Some((usize::try_from(*from).ok()?, usize::try_from(*to).ok()?))
-                })
+                .flat_map(|(_, from, to)| not_final(*from, *to))
                 .collect();
             ravana_watch::ask::batch(&ranges);
         }
@@ -364,10 +362,11 @@ fn refresh(copy: &Copy, from: u64, to: u64, checked: bool) -> u64 {
 /// What a submission of `lists` asks the write log about, spec 01 3.8
 /// step 6.1 and 3.10: for each copy its refresh steps bring up that takes
 /// part in batch questions, one span from the lowest address asked to the
-/// highest end across the lists, in the order the copies first come.
-/// Memory the log cannot answer for is left out, and with light refresh
-/// memory views show, as the kernel only refuses them, and the groups
-/// holding them with them; the guard batch takes those.
+/// highest end across the lists, in the order the copies first come, less
+/// the parts final ranges hold, which copies take without asking. Memory
+/// the log cannot answer for is left out, and with light refresh memory
+/// views show, as the kernel only refuses them, and the groups holding
+/// them with them; the guard batch takes those.
 pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
     let light = memory::copy::light();
     let mut pending = Pending::default();
@@ -382,11 +381,27 @@ pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
     pending
         .spans
         .iter()
-        .filter_map(|(copy, from, to)| {
-            memory::census::count(copy.class(), memory::census::Work::Asked, 1);
-            Some((usize::try_from(*from).ok()?, usize::try_from(*to).ok()?))
+        .flat_map(|(copy, from, to)| {
+            let parts = not_final(*from, *to);
+            if !parts.is_empty() {
+                memory::census::count(copy.class(), memory::census::Work::Asked, 1);
+            }
+            parts
         })
         .collect()
+}
+
+/// The parts of `[from, to)` no final range holds, in order: the write log
+/// is asked about those alone, as a copy takes a final range's bytes once a
+/// generation and asks nothing about them (`memory::finals`). With Ravana's
+/// arena in the streaming pager's place, streamed memory is plain memory
+/// the kernel's write watch answers for, page by page, so its placed chunks
+/// are left out here.
+fn not_final(from: u64, to: u64) -> Vec<(usize, usize)> {
+    let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+        return Vec::new();
+    };
+    memory::finals::outside(from, to).unwrap_or_else(|| vec![(from, to)])
 }
 
 /// The ranges of memory views show that the refresh steps of `lists`
@@ -638,7 +653,43 @@ fn speak_guards(frames: u64, _long: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{per_frame, read_on_processor, spreading, writes_earlier_read};
+    use super::{not_final, per_frame, read_on_processor, spreading, writes_earlier_read};
+    use crate::memory::finals::{self, Class, Ended};
+
+    /// A submission asks the write log only about the parts of a span no
+    /// final range holds, at addresses of our own: around two final chunks
+    /// three parts, inside one nothing, and the whole span again once the
+    /// chunks go.
+    #[test]
+    fn spans_asked_leave_final_ranges_out() {
+        let base = 0xD9_0000_0000_usize;
+        let at = |offset: usize| u64::try_from(base + offset).unwrap();
+        finals::make(
+            Class::Streamed,
+            (base + 0x1000, base + 0x2000),
+            base + 0x1000,
+        );
+        finals::make(
+            Class::Streamed,
+            (base + 0x3000, base + 0x4000),
+            base + 0x3000,
+        );
+        assert_eq!(
+            not_final(at(0), at(0x5000)),
+            [
+                (base, base + 0x1000),
+                (base + 0x2000, base + 0x3000),
+                (base + 0x4000, base + 0x5000)
+            ]
+        );
+        assert_eq!(not_final(at(0x1100), at(0x1F00)), [] as [(usize, usize); 0]);
+        assert_eq!(
+            not_final(at(0x1800), at(0x3800)),
+            [(base + 0x2000, base + 0x3000)]
+        );
+        finals::end(base, base + 0x5000, Ended::Released);
+        assert_eq!(not_final(at(0), at(0x5000)), [(base, base + 0x5000)]);
+    }
 
     /// On the card: what a list's steps read or write on the processor at
     /// submission, which a late read wait waits for: both ends of a title

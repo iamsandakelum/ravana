@@ -851,13 +851,16 @@ fn kept_layer(sizes: &[u64]) -> Layer {
 
 /// Kept textures go least recently kept first until the blocks have the
 /// room the figures ask for, once a frame; bytes dropped count as room
-/// while their submissions run or for three frames, then no more.
+/// while their submissions run or for three frames, then no more. The
+/// card's use they are kept under never passes the line copies of title
+/// memory are kept under.
 #[test]
 fn kept_textures_go_least_recent_first_against_the_figures() {
     let layer = kept_layer(&[1 << 20, 2 << 20, 4 << 20]);
     let mut figures = Figures {
         used: 0,
         budget: 1 << 30,
+        line: 0,
         free: 0,
         started: 10,
         finished: 5,
@@ -865,6 +868,22 @@ fn kept_textures_go_least_recent_first_against_the_figures() {
     };
     assert_eq!(figures.target(), 768 << 20);
     assert_eq!(figures.reserve(), 256 << 20);
+    assert_eq!(
+        Figures {
+            line: 900 << 20,
+            ..figures
+        }
+        .target(),
+        768 << 20
+    );
+    assert_eq!(
+        Figures {
+            line: 700 << 20,
+            ..figures
+        }
+        .target(),
+        700 << 20
+    );
     figures.used = figures.target() - figures.reserve() + (2 << 20);
     layer.trim(Some(&figures), 1);
     assert_eq!(layer.gauges().kept, 1);

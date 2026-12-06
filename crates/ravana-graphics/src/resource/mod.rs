@@ -14,6 +14,7 @@ pub mod copies;
 pub mod events;
 pub mod formats;
 pub mod levels;
+pub mod locks;
 pub mod objects;
 pub mod placed;
 pub mod pool;

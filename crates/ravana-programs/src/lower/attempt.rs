@@ -265,6 +265,12 @@ pub(super) struct Attempt<'a> {
     /// The regions of the branches each lane takes its own way, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) regions: OnceCell<Option<Regions>>,
+    /// The lane masks and the SCCs saying some lane of one is set that each
+    /// block writes and instructions of other blocks read as numbers, by
+    /// block, made once asked for.
+    pub(super) read_later: OnceCell<Vec<Vec<Value>>>,
+    /// The values of the joins something reads, made once asked for.
+    pub(super) joins_read: OnceCell<FastSet<Value>>,
     /// Whether every thread of the group runs each block alike, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) group_alike: OnceCell<Option<Vec<bool>>>,
@@ -319,6 +325,16 @@ fn host_mask_reads(stage: Stage, ir: &Program, lanes: &LaneForm, defs: &[Def]) -
         }
     }
     read
+}
+
+/// The instructions inside the primitive-ordered sections of `ir` where
+/// `native` is a pixel program; none for any other stage.
+fn ordered_of(native: &native::Program, ir: &Program) -> BTreeSet<Site> {
+    if native.stage == Stage::Ps {
+        super::ordered::ordered_section(ir)
+    } else {
+        BTreeSet::new()
+    }
 }
 
 impl<'a> Attempt<'a> {
@@ -396,11 +412,7 @@ impl<'a> Attempt<'a> {
             folded: None,
             queries: FastMap::default(),
             structures: BTreeMap::new(),
-            ordered: if native.stage == Stage::Ps {
-                super::ordered::ordered_section(ir)
-            } else {
-                BTreeSet::new()
-            },
+            ordered: ordered_of(native, ir),
             held: false,
             modes: input.modes,
             wave: laid.wave,
@@ -409,6 +421,8 @@ impl<'a> Attempt<'a> {
             needs: laid.needs,
             order: laid.order,
             regions: OnceCell::new(),
+            read_later: OnceCell::new(),
+            joins_read: OnceCell::new(),
             group_alike: OnceCell::new(),
             section_reads: FastMap::default(),
             minima: FastMap::default(),
@@ -577,6 +591,7 @@ impl<'a> Attempt<'a> {
                 None => place += 1,
             }
         }
+        self.numbers_at_end(block);
         if self.planned_meeting(block, false) {
             self.meet();
         }

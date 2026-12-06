@@ -67,6 +67,10 @@ const EXEC_DWORDS: [Register; 2] = [Register::scalar(126), Register::scalar(127)
 /// The loads whose result is alike in every lane where their address is.
 const ALIKE_LOADS: [&str; 3] = ["buffer_load", "tbuffer_load", "global_load"];
 
+/// The image loads whose texel is alike in every lane where their address
+/// is: no sampler, so a texel the same coordinates name.
+const ALIKE_IMAGE_LOADS: [&str; 2] = ["image_load", "image_load_mip"];
+
 /// The vector instructions that add into their destination's old value.
 const ACCUMULATING: [&str; 6] = [
     "v_fmac",
@@ -607,8 +611,9 @@ impl Attempt<'_> {
     /// values it reads are, which go to `pending`, `weighed` keeping the
     /// lane booleans weighed: a scalar instruction's; or one whose guard
     /// holds wherever `known` does, of a vector operation with no lane
-    /// shuffle, part-dword selection or lane operation, or of a load from
-    /// an address, whose masks read are alike there. Such a write reaches
+    /// shuffle, part-dword selection or lane operation, of a load from an
+    /// address or of an image load at coordinates, whose masks read are
+    /// alike there. Such a write reaches
     /// every lane present, so its destination's old value counts only where
     /// an operand names it, or the instruction accumulates into it or keeps
     /// a half of it.
@@ -642,6 +647,7 @@ impl Attempt<'_> {
             Encoding::Mubuf | Encoding::Mtbuf | Encoding::Global => {
                 ALIKE_LOADS.iter().any(|load| name.starts_with(load))
             }
+            Encoding::Mimg => ALIKE_IMAGE_LOADS.contains(&name),
             _ => false,
         };
         let guarded = self

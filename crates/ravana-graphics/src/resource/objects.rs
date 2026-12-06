@@ -297,6 +297,7 @@ impl Drop for Resource {
         }
         if !self.is_buffer() {
             super::alias::forget_writer(object, self.address());
+            super::locks::forget_filled(object, self.address());
         }
         match self.backing {
             Backing::Committed {
@@ -490,6 +491,11 @@ unsafe fn make(resource: Resource, iid: *const GUID, out: *mut *mut c_void) -> i
         state.address(),
         state.description(),
     );
+    super::locks::note_filled(
+        made.expose_provenance(),
+        state.address(),
+        state.description(),
+    );
     unsafe { object::give::<Resource>(made, iid, out) }
 }
 
@@ -662,14 +668,16 @@ const WRITING_LAYOUTS: [u32; 9] = [2, 3, 4, 8, 10, 20, 23, 26, 29];
 /// token it is an object standing for the token's texture, which no copy
 /// is made of, its layout field taken from the token's description where
 /// it leaves the pick to the library, said when made in a layout that
-/// writes, and the token living while it does.
+/// writes, and the token living while it does. A texture the title makes
+/// through its device, at no token, is noted as its own object at that
+/// address, which the placed views of its memory are left to.
 ///
 /// # Safety
 ///
 /// `description` is null or a newer resource description; the rest the
 /// title's arguments.
 pub unsafe extern "system" fn create_at(
-    _device: *mut c_void,
+    device: *mut c_void,
     address: u64,
     description: *const ResourceDescription,
     layout: u32,
@@ -724,12 +732,22 @@ pub unsafe extern "system" fn create_at(
     if loaded && made == S_OK {
         tokens.object_made(token);
     }
+    if made == S_OK
+        && !loaded
+        && !device.is_null()
+        && !out.is_null()
+        && description.dimension != BUFFER
+    {
+        let object = unsafe { out.read() }.expose_provenance();
+        super::locks::note_addressed(object, token);
+    }
     made
 }
 
 /// `Map(subresource, range, out)`: the memory is always mapped; its
-/// address is written to `out` when there is one. An object at a loaded
-/// token has no memory the processor may reach: refused, and said.
+/// address is written to `out` when there is one, and the Map noted for the
+/// title's lock events, as [`super::locks::mapped`] says. An object at a
+/// loaded token has no memory the processor may reach: refused, and said.
 ///
 /// # Safety
 ///
@@ -752,11 +770,18 @@ unsafe extern "system" fn map(
         let address = usize::try_from(resource.address()).unwrap_or(0);
         unsafe { out.write(std::ptr::with_exposed_provenance_mut(address)) };
     }
+    super::locks::mapped(this.expose_provenance());
     S_OK
 }
 
-/// `Unmap`: nothing.
-extern "system" fn unmap(_this: *mut c_void) {}
+/// `Unmap`: the title's lock events, as [`super::locks::unmapped`] says.
+///
+/// # Safety
+///
+/// `this` is a live resource.
+unsafe extern "system" fn unmap(this: *mut c_void) {
+    unsafe { super::locks::unmapped(this.expose_provenance()) };
+}
 
 /// A resource's `GetDesc`, which returns a structure: the room for it
 /// comes first and the resource second; written to `out`, and `out` given

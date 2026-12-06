@@ -112,8 +112,9 @@ static LIST_POOL: Flag = Flag::new("RAVANA_LIST_POOL", Rule::OnUnlessZero);
 static FRESH_OPEN: Flag = Flag::new("RAVANA_FRESH_OPEN", Rule::OnUnlessZero);
 
 /// Whether a title copy that goes on where the one recorded just before it
-/// ended, at both ends, joins that one: `RAVANA_JOIN_COPIES`, on unless 0.
-static JOIN_COPIES: Flag = Flag::new("RAVANA_JOIN_COPIES", Rule::OnUnlessZero);
+/// ended, at both ends, joins that one: `RAVANA_JOIN_COPIES`, only with 1;
+/// joined copies lost the characters and the light in combined-42.
+static JOIN_COPIES: Flag = Flag::new("RAVANA_JOIN_COPIES", Rule::OnlyIfOne);
 
 /// Title copies recorded since the last line, and those that went on
 /// where the one before ended.
@@ -1382,6 +1383,11 @@ impl HostList {
         check("Reset", unsafe { self.allocator.Reset() })?;
         check("Reset", unsafe { self.list.Reset(&self.allocator, None) })?;
         self.open = true;
+        if crate::output::card_times::on()
+            && let Some(host) = crate::host::made()
+        {
+            crate::output::card_times::begun(host, &self.list, &mut self.card_times);
+        }
         Ok(())
     }
 
