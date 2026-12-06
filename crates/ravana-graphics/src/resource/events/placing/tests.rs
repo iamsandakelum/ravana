@@ -23,6 +23,19 @@ fn placed(address: u64, first: u32) -> TitleView {
     }
 }
 
+/// Lets go of the object standing for the placed texture `resource` at
+/// `address`, if one does, as a test's memory may land where an earlier
+/// test placed the same texture and made a copy of it.
+fn placed_gone(address: u64, resource: &[u32; 14]) {
+    let Some(made) = crate::resource::placed::take(address, resource) else {
+        return;
+    };
+    let object = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(made);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { crate::tests::method(object, 0x10) };
+    unsafe { release(object) };
+}
+
 /// On the card, in shadow: a placed view from its third level is a new
 /// entry whose host texture holds 64 by 32 with seven levels, its bytes
 /// read whole and let go at the next drain; the same view again fills the
@@ -249,6 +262,7 @@ fn registry_views_are_never_polled() {
     let TitleView::Placed { resource, view, .. } = placed(address, 1) else {
         unreachable!("a placed view");
     };
+    placed_gone(address, &resource);
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
     let heap: &DescriptorHeap = state;
     let handle = state.handle(0).unwrap();
@@ -474,6 +488,7 @@ fn full_cards_leave_slots_showing_copies() {
     );
     REFUSE_TESTED.store(false, Ordering::Relaxed);
     super::released(address, 1 << 20);
+    placed_gone(address, &resource);
     TESTED.store(0, Ordering::Relaxed);
     drop((hosted, card));
     let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =

@@ -485,9 +485,12 @@ fn bake_bases_read_neutral_when_missing() {
     let (description, image) = title_image(&pattern(81));
     let size = image.len();
     let mut shown = Vec::new();
-    for base in [true, false] {
+    let reserved = [true, false].map(|base| {
         let memory = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) };
         assert!(!memory.is_null());
+        (base, memory)
+    });
+    for (base, memory) in reserved {
         let address = memory.expose_provenance();
         if base {
             note_base(address as u64);
@@ -503,6 +506,8 @@ fn bake_bases_read_neutral_when_missing() {
         shown.push(read_back(host, &copy));
         drop(copy);
         assert_eq!((release(views), release(texture)), (0, 0));
+    }
+    for (_, memory) in reserved {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
     }
     TEST_WAIT_MS.store(0, Ordering::Relaxed);
