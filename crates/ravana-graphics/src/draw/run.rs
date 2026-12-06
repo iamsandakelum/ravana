@@ -264,7 +264,10 @@ impl CardHeaps<'_> {
     /// at submission, as the PC wants constant buffers there where the
     /// console has 16, and a null one when there is no scratch; any other
     /// as the PC heap makes it, a texture's over its copy at once, as the
-    /// draw's list asks for the upload in its own submission.
+    /// draw's list asks for the upload in its own submission. The copy the
+    /// list finds for the whole view can be another than the one its first
+    /// byte showed on 256 (a buffer taken as the card's, say), so a place
+    /// it gives off 256 bytes is filled too: the PC refuses such a view.
     fn make_fresh_slot(
         &mut self,
         pc: &PcHeap,
@@ -283,15 +286,18 @@ impl CardHeaps<'_> {
         let slot = pc.cpu(pc_slot).ptr;
         let place = constants::place(self.locate(address), u64::from(bytes), constants::aligned());
         constants::counted(place);
-        let gpu = match place {
+        let found = match place {
             constants::Place::InCopy(_) => self
                 .list
                 .find(self.host, address, u64::from(bytes))
-                .map(|(gpu, _)| gpu),
-            _ => self
-                .list
-                .fill_for_slot(self.host, (address, u64::from(bytes)), (slot, bytes)),
+                .map(|(gpu, _)| gpu)
+                .filter(|gpu| gpu.is_multiple_of(256)),
+            _ => None,
         };
+        let gpu = found.or_else(|| {
+            self.list
+                .fill_for_slot(self.host, (address, u64::from(bytes)), (slot, bytes))
+        });
         let description = gpu.map(|gpu| D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: bytes,
