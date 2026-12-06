@@ -759,6 +759,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_COMPARE_STORES` | `0` | on | The card's look at what a submission's shaders changed also keeps what it found, so the next submission's look finds only what that one changed, nothing is brought back twice and what was brought back is not sent up again. `0` looks without keeping |
 | `RAVANA_CARD_STEPS` | `0`, `1` | constant buffers and game copies, with `RAVANA_LATE_WAIT` at `2` or `3` | A submission whose constant buffers or buffer copies read or write memory a submission still on the card may write has them done on the card behind that submission, with every copy or constant buffer in their way, through a buffer of its own its tables are pointed at, rather than waiting for it to come back; a copy's destination reaches the game's memory when the submission comes back. Anything else reading that memory still waits. `1` does constant buffers alone; `0` always waits |
 | `RAVANA_LATE_READ_WAIT` | `1` | off | A submission whose steps the card cannot take waits for the flights its processor steps reach list by list, just before each list's steps, the lists before it done meanwhile, and for those its texture uploads and snapshots reach just before its lead-ins, rather than for all of them before its first step. Off until runs show it right |
+| `RAVANA_CARD_STEP_EACH` | `1` | off | With `RAVANA_LATE_READ_WAIT=1`, a submission whose steps on the card cannot all go has them taken group by group: each group of fills and copies that clash with one another goes to the card whole when it could go alone, and one that cannot stays with the processor whole, its lists waiting only for the flights that stop it, rather than every step of the submission staying. Off until runs show it right |
 | `RAVANA_MET_BY_FLIGHTS` | `0` | on, with `RAVANA_LATE_WAIT` | A queue's wait for a value in memory that a submission still on the card will write counts as met, so the work behind it goes to the card behind that submission rather than waiting for it to come back. `0` waits until the value is in memory |
 | `RAVANA_SUBMIT_SPLIT` | `0` | on, with `RAVANA_LATE_WAIT` and `RAVANA_RELAY_COPY` | A submission is prepared on the line's thread and sent by a thread of its own, so the next one is prepared meanwhile: the sender waits for its descriptor records, makes again the slots that waited for textures, puts its lists on the card and signals it, while everything else Ravana puts on the card waits until the published ones are sent. `0` prepares and sends on one thread |
 | `RAVANA_OFF_LINE` | `0` | on, with `RAVANA_SUBMIT_SPLIT` | The constant buffers the steps on the card point a submission's tables at are written by the sender rather than by the thread that prepares. `0` writes them as they are planned |
@@ -771,9 +772,10 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_SCRATCH_POOL` | `0` | on | Command lists share their scratch memory through up to 128 MiB of spare chunks, given back when a list is reset. `0` lets each list keep its own, which takes more memory |
 | `RAVANA_SCRATCH_WB` | `0` | on | Scratch memory lies in write-back memory, written through the processor's cache. `0` uses the upload heap |
 | `RAVANA_UPLOAD_LOW` | `0` | on | Upload memory the game takes from its command allocators lies between 4 GiB and 128 GiB, where translated shaders read it by address: first in 512 MiB kept for it at start, then wherever that range has room, and past that higher up, said in the log, rather than failing the game. `0` lets it lie anywhere, and above 1 TiB it then reads as zeros. For diagnosis |
+| `RAVANA_PLACED_BUFFERS` | `1` | off | Buffers that only Ravana's later lists use and that are written before they are read (upload buffers, send memory, scratch, buffers copies pass through) are cut from heaps of 128 MiB that stay, each made resident once, in pieces of 64 KiB up to 32 MiB, instead of each being a committed buffer with its own allocation and residency call; a piece comes back when its buffer goes and is used again once the card is done with it. Off until runs show it right |
 | `RAVANA_QUICK_IDLE` | `1` | off | Copies of the game's textures and windows on its memory that stand idle go after the shorter times of before: textures after a second and a half above the card's line, five seconds near it and five at most while the PC is short of memory, windows after two to ten seconds with under 12 GiB of memory free. By default those times are three times as long, so a look back finds them still there rather than making and uploading them again. For comparison |
 | `RAVANA_UPLOAD_TRIM` | `1` | off | The pool of upload buffers Ravana sends textures and buffers through is trimmed to 16 MiB while the PC is short of memory, rather than keeping up to 256 MiB; each buffer made again then costs a kernel allocation and a residency call. For comparison |
-| `RAVANA_WAIT_RESIDENT` | `0` | on | New card memory is made resident, and its mapping waited for, before anything names it, which stops faults on fresh memory. `0` skips that, for diagnosis |
+| `RAVANA_WAIT_RESIDENT` | `0`, `heaps` | on | New card memory is made resident, and its mapping waited for, before anything names it, which stops faults on fresh memory. `heaps` does that only for heaps and for memory descriptors may name, and makes buffers that only Ravana's later lists use resident as they are made, with no residency call of their own; `0` skips it all, for diagnosis |
 
 **The game's memory**
 
@@ -790,6 +792,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_STREAM_BUDGET_MB` | a number | the game's, lowered for a card with less memory than the console | The pool budget for streamed memory, in MiB, in place of the game's when lower, its category budgets lowered in the same ratio. Unset, a card whose memory budget is under the console's GPU memory lowers the game's in their ratio, so the game streams less rather than the card running over; `0` keeps the game's |
 | `RAVANA_LEVEL_COUNTS` | `1` | off | Watches the game's mip streaming without changing it: a line each second tells the swaps that load, drop or keep levels, reversals within 120 frames, job entries added or refused, eligibility answers, cap lowerings with what they saved, records, handles and bands, and the pool's use against its budget |
 | `RAVANA_STREAM_ARENA` | `1` | off | The game's streaming pager is replaced by one arena of plain memory that both of its windows name: memory for streamed resources is committed where the pager would map pool pages and given back where it would unmap them, never more than the pool the game asked for, with no page mapping at all, and a line each second tells what was handed out and given back. Off until a run with it stays up |
+| `RAVANA_CARD_LEVELS` | `1` | off | The game's streamed texture levels live on the card instead of in its memory: the parts of its mip streaming that put levels into memory, give memory back, read it or point views at it are taken over together, each checked against the known build first, or none at all. Levels read from disk land in buffers of their own, are laid out for the card there and copied into textures of their own ahead of the next submission, the levels a change keeps copied on the card. A line each second tells what moved: level sets handed out, grown, shrunk and given back, reads and their megabytes, card copies, views and textures exchanged. Run it with `RAVANA_STREAM_ARENA=1` |
 | `RAVANA_PORT_CONSTANTS` | `1` | off | Gives out the pages of the game's 32-bit heap in address order, so the reservation becomes one stretch of its section. Only fresh pages move |
 
 **What the game writes**
@@ -1096,23 +1099,29 @@ together: the counter in the top left corner and the full panel under it.
 
 | Key | What it does |
 |---|---|
-| <kbd>F1</kbd> | Shows or hides the counter: the frame rate the game draws, with the rate frame generation shows in brackets only while it is on and making frames |
+| <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
 | <kbd>F3</kbd> | Extended figures for finding what holds a frame up (coming) |
 | <kbd>F4</kbd> | The settings menu (coming) |
 
-The full panel shows the frame rate and frame time, a graph of the last
-frames with the long ones in amber, the 1% and 0.1% lows and the longest frame
-of the last minute; the output, the upscaling, frame generation and ray
-tracing that run; how busy the card is, what a frame copies, its draws and any
-left out; the game's memory, the PC's free memory and commit, and the
-processors; the card's memory against its budget, with a bar and a row for
-each part Ravana keeps there; history strips of the frame rate, the
-processors and both memories; and the pipelines ready and the PC itself.
-Colour only marks a figure that means something: amber near a limit, red past
-it. The panels are drawn on a thread of their own at the lowest priority and
-copied over the picture from the card, so showing one costs the game no
-frames.
+The full panel stands in the top left corner, about half as wide as it is
+tall, a row for each fact with its title in full at the left and its value at
+the right, in sections under gold titles: the frame rate, frame time and
+longest frame of the last second; the console and the game's build; the
+output, the upscaler, the resolution it draws at, frame generation and ray
+tracing; the milliseconds a frame the card's 3D engine works and its load, how
+long the game waits for the card, the draws a frame and any dropped; the
+game's memory, the card's memory against its budget and the shared GPU
+memory; the processors, the PC's free memory, the commit left and whether the
+pipelines are ready; the PC itself in small lines; history strips of the frame
+rate, the processors and both memories; and two bars, of where a frame's time
+goes and of what fills the card's memory. The colours are Ravana's own, gold
+and sapphire on a warm near-black: gold for the frame rate and the titles,
+ember near a limit and crimson past it. The card's busy time counts its 3D
+engine alone, as Ravana keeps the card's clocks up with work on a compute
+engine of its own. The panels are drawn on a thread of their own at the lowest
+priority and copied over the picture from the card, the counter's pill laid
+over it by the card's blender, so showing one costs the game no frames.
 
 #### Changing keys
 

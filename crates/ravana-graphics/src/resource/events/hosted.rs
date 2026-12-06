@@ -44,6 +44,18 @@ pub struct Hosted {
 /// for, since the start.
 static MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Registry textures alive on the card now, and their bytes.
+static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Registry textures alive on the card now, and their bytes, which the
+/// room counts among the copies of textures the game fills.
+pub fn alive() -> (u64, u64) {
+    (
+        ALIVE[0].load(Ordering::Relaxed),
+        ALIVE[1].load(Ordering::Relaxed),
+    )
+}
+
 /// Registry textures made, their bytes on the card, and those the card had
 /// no room for, since the start.
 pub fn made_counts() -> [u64; 3] {
@@ -97,6 +109,9 @@ impl Hosted {
                 .SizeInBytes;
                 MADE[0].fetch_add(1, Ordering::Relaxed);
                 MADE[1].fetch_add(bytes, Ordering::Relaxed);
+                ALIVE[0].fetch_add(1, Ordering::Relaxed);
+                ALIVE[1].fetch_add(bytes, Ordering::Relaxed);
+                crate::resource::room::count_card(bytes);
                 Some((texture, bytes))
             })
             .as_ref()
@@ -169,5 +184,16 @@ impl Hosted {
     /// Whether the last entry holding it left the registry.
     pub fn has_left(&self) -> bool {
         self.left.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Hosted {
+    /// Takes a made texture's bytes off those alive; the texture goes with
+    /// it, no list holding it any more.
+    fn drop(&mut self) {
+        if let Some(Some((_, bytes))) = self.made.get() {
+            ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(*bytes, Ordering::Relaxed);
+        }
     }
 }

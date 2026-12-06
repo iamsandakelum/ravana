@@ -94,8 +94,9 @@ fn view_heap() -> *mut std::ffi::c_void {
 
 /// On the card, serving: a placed view written into a slot is an event
 /// whose upload the next drain copies into its host texture, ahead of the
-/// lists, in a list of its own; after it the slot is made again showing
-/// that texture, and a list reading the slot asks no upload of it.
+/// lists, in a list of its own; once that list's submission and those
+/// before it have run, the drain after makes the slot again showing that
+/// texture, and a list reading the slot asks no upload of it.
 #[test]
 fn drains_fill_the_textures_slots_show() {
     use crate::descriptor::heap::{DescriptorHeap, heap_of};
@@ -133,6 +134,7 @@ fn drains_fill_the_textures_slots_show() {
     assert!(hosted.ready() && hosted.made().is_some());
     assert!(host.run_now(&[drained.command_list()]).is_ok());
     drained.recycle();
+    assert!(drain(host).is_none());
     assert_eq!(
         card.holding_registry(|shown| Arc::ptr_eq(shown, &hosted)),
         [0]
@@ -147,4 +149,32 @@ fn drains_fill_the_textures_slots_show() {
         unsafe { crate::tests::method(views, 0x10) };
     assert_eq!(unsafe { release(views) }, 0);
     drop(title);
+}
+
+/// On the card: a registry texture counts among those alive, with its
+/// bytes, from its making until its last holder lets it go, as the room
+/// counts them among the copies the game fills.
+#[test]
+fn registry_textures_count_while_alive() {
+    use crate::resource::events::hosted::{Hosted, alive};
+    use crate::resource::events::shape::Shape;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let TitleView::Placed { resource, .. } = placed(0x10_0000, 2) else {
+        unreachable!("a placed view");
+    };
+    let description = crate::resource::placed::description_of(&resource);
+    let shape = Arc::new(Shape::of(&description, 2, false).unwrap());
+    let hosted = Hosted::describe(&shape);
+    let (count, bytes) = alive();
+    assert!(hosted.texture(host).is_some());
+    let (made, more) = alive();
+    assert_eq!(made, count + 1);
+    assert!(more > bytes);
+    drop(hosted);
+    assert_eq!(alive(), (count, bytes));
 }

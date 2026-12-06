@@ -1,12 +1,14 @@
-//! The PC buffers the memory model is made of, each a committed buffer of
-//! at least one byte, row-major, one sample: upload buffers the
-//! processor fills; write-back ones whose processor writes hit the cache;
-//! shared ones, write-back too, that shaders also write; buffers in the
-//! card's own memory that shaders write; read-back buffers. Buffers the
-//! processor reaches are mapped once, for good. New memory is made not
-//! resident, then resident and mapped before anything names it, where
-//! the residency rule asks. A buffer that cannot be made is warned of
-//! with its size, and there is none. Upload buffers for copies come from
+//! The PC buffers the memory model is made of, each a buffer of at least
+//! one byte, row-major, one sample: upload buffers the processor fills;
+//! write-back ones whose processor writes hit the cache; shared ones,
+//! write-back too, that shaders also write; buffers in the card's own
+//! memory that shaders write; read-back buffers. Each is committed, but a
+//! buffer for lists alone is placed in a kept heap with
+//! `RAVANA_PLACED_BUFFERS=1` where it can be. Buffers the processor
+//! reaches are mapped once, for good. New memory is made not resident,
+//! then resident and mapped before anything names it, where the residency
+//! rule asks. A buffer that cannot be made is warned of with its size, and
+//! there is none. Upload buffers for copies come from
 //! a pool by size, spec 03 3.6: each of 64 KiB to 16 MiB in powers of two
 //! goes back to the pool once its list is reset, while the pool holds
 //! less than 256 MiB, the PC short of memory or not, as a buffer let go
@@ -33,6 +35,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+use super::heaps;
 use crate::host::Host;
 use crate::residency;
 
@@ -116,28 +119,22 @@ impl Kind {
     const fn mapped(self) -> bool {
         !matches!(self, Self::Unordered)
     }
+
+    /// The memory of the kept heaps a buffer of this kind is cut from.
+    const fn place(self) -> heaps::Place {
+        match self {
+            Self::Upload => heaps::Place::Upload,
+            Self::ReadBack => heaps::Place::ReadBack,
+            Self::WriteBack | Self::Shared => heaps::Place::WriteBack,
+            Self::Unordered => heaps::Place::Card,
+        }
+    }
 }
 
-/// A buffer of `kind` of `size` bytes on `host`'s device, at least one
-/// byte, resident and its mapping waited for, as anything may name it;
-/// none, with a warning and the device's error, when the device refuses
-/// it, and the run ended when it refused for a lost device.
-pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
-    made(host, kind, size, true)
-}
-
-/// A buffer as [`make`] makes it for lists sent after it alone, never
-/// named in a descriptor heap: resident, its mapping not waited for, as
-/// the lists sent after a mapping wait for it themselves.
-pub fn make_for_lists(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
-    made(host, kind, size, false)
-}
-
-/// A buffer as [`make`] makes it, its mapping waited for when `named`.
-fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
-    let size = size.max(1);
-    let (properties, flags, state) = kind.shape();
-    let description = D3D12_RESOURCE_DESC {
+/// The description of a buffer of `size` bytes with resource flags
+/// `flags`.
+fn description(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
         Height: 1,
@@ -150,13 +147,131 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         Flags: flags,
         ..Default::default()
+    }
+}
+
+/// `resource`, a buffer of `kind` of `size` bytes, mapped for good where
+/// the processor reaches its kind, with its card address; none, warned
+/// of, when it cannot be mapped.
+fn finish(resource: ID3D12Resource, kind: Kind, size: u64) -> Option<Buffer> {
+    let cpu = if kind.mapped() {
+        let mut pointer: *mut c_void = std::ptr::null_mut();
+        if unsafe { resource.Map(0, None, Some(&raw mut pointer)) }.is_err() || pointer.is_null() {
+            tracing::warn!(target: "d3d12", ?kind, size, "a PC buffer could not be mapped");
+            return None;
+        }
+        pointer.expose_provenance()
+    } else {
+        0
     };
+    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+    Some(Buffer {
+        resource,
+        gpu,
+        cpu,
+        size,
+    })
+}
+
+/// A buffer of `kind` of `size` bytes on `host`'s device, at least one
+/// byte, resident and its mapping waited for, as anything may name it;
+/// none, with a warning and the device's error, when the device refuses
+/// it, and the run ended when it refused for a lost device.
+pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
+    made(host, kind, size, true)
+}
+
+/// A buffer as [`make`] makes it for lists sent after it alone, never
+/// named in a descriptor heap: with `RAVANA_PLACED_BUFFERS=1` cut from a
+/// kept heap where it can be, as [`cut`] cuts it, else committed and
+/// resident, its mapping not waited for, as the lists sent after a mapping
+/// wait for it themselves. Its callers write its bytes before anything
+/// reads them.
+pub fn make_for_lists(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
+    if heaps::on()
+        && let Some(buffer) = cut(host, kind, size)
+    {
+        return Some(buffer);
+    }
+    made(host, kind, size, false)
+}
+
+/// A buffer of `kind` of `size` bytes for lists sent after it, placed in
+/// a kept heap of its memory, which was made resident with its mappings
+/// waited for once: no allocation in the kernel and no residency call of
+/// its own. Its bytes are what the memory last held, so it is for buffers
+/// written before they are read. None past 32 MiB, for a device other
+/// than the run's host, in a memory whose placed buffer the device
+/// refused, which stays refused, or when no heap has room and none is
+/// made; its caller then makes it committed.
+pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
+    let size = size.max(1);
+    let (cut, heap) = heaps::take(host, kind.place(), size)?;
+    let (_, flags, state) = kind.shape();
+    let description = description(size, flags);
+    let mut made: Option<ID3D12Resource> = None;
+    let created = unsafe {
+        host.device().CreatePlacedResource(
+            &heap,
+            cut.start(),
+            &raw const description,
+            state,
+            None,
+            &raw mut made,
+        )
+    };
+    let Some(resource) = made.filter(|_| created.is_ok()) else {
+        crate::failure::if_lost(|| format!("placing a PC buffer of {size} bytes"));
+        heaps::refuse(cut);
+        return None;
+    };
+    if !heaps::hold(&resource, cut) {
+        return None;
+    }
+    crate::removal::name(&resource, || {
+        format!("Ravana's {kind:?} buffer of {size} bytes in a kept heap")
+    });
+    finish(resource, kind, size)
+}
+
+/// A buffer as [`make`] makes it, its mapping waited for when `named`;
+/// made not resident and then resident at once where the residency rule
+/// asks, which for a buffer for lists alone it does unless
+/// `RAVANA_WAIT_RESIDENT=heaps`.
+fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
+    committed(
+        host,
+        kind,
+        size,
+        (named, named || residency::lists_by_hand()),
+    )
+}
+
+/// A committed buffer of `kind` of `size` bytes on `host`'s device, at
+/// least one byte, made not resident and then resident at once when
+/// `by_hand` and the residency rule holds, else resident as it is made,
+/// its mapping waited for when `named`; none, with a warning and the
+/// device's error, when the device refuses it.
+pub fn committed(
+    host: &Host,
+    kind: Kind,
+    size: u64,
+    (named, by_hand): (bool, bool),
+) -> Option<Buffer> {
+    let size = size.max(1);
+    let (properties, flags, state) = kind.shape();
+    let description = description(size, flags);
     let device = host.device();
+    let heap_flags = if by_hand {
+        residency::heap_flags(D3D12_HEAP_FLAG_NONE)
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    };
     let mut made: Option<ID3D12Resource> = None;
     let created = unsafe {
         device.CreateCommittedResource(
             &raw const properties,
-            residency::heap_flags(D3D12_HEAP_FLAG_NONE),
+            heap_flags,
             &raw const description,
             state,
             None,
@@ -183,11 +298,15 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
         (false, Kind::Upload) => residency::Maker::Upload,
         (false, _) => residency::Maker::ForLists,
     };
-    let refused = match resource.cast::<ID3D12Pageable>() {
-        Ok(pageable) => residency::make_resident(device, &pageable, maker)
-            .err()
-            .map(|error| error.to_string()),
-        Err(error) => Some(error.message()),
+    let refused = if by_hand {
+        match resource.cast::<ID3D12Pageable>() {
+            Ok(pageable) => residency::make_resident(device, &pageable, maker)
+                .err()
+                .map(|error| error.to_string()),
+            Err(error) => Some(error.message()),
+        }
+    } else {
+        None
     };
     let unwaited = refused.is_none() && named && host.mapped().wait(device).is_err();
     if refused.is_some() || unwaited {
@@ -200,23 +319,7 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
         tracing::warn!(target: "d3d12", ?kind, size, %error, "a PC buffer could not be made resident");
         return None;
     }
-    let cpu = if kind.mapped() {
-        let mut pointer: *mut c_void = std::ptr::null_mut();
-        if unsafe { resource.Map(0, None, Some(&raw mut pointer)) }.is_err() || pointer.is_null() {
-            tracing::warn!(target: "d3d12", ?kind, size, "a PC buffer could not be mapped");
-            return None;
-        }
-        pointer.expose_provenance()
-    } else {
-        0
-    };
-    let gpu = unsafe { resource.GetGPUVirtualAddress() };
-    Some(Buffer {
-        resource,
-        gpu,
-        cpu,
-        size,
-    })
+    finish(resource, kind, size)
 }
 
 /// The smallest pooled upload buffer: 64 KiB.
