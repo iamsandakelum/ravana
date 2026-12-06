@@ -88,6 +88,9 @@ pub struct Stamps {
     taken: u32,
     /// The stretches, the program of each and its calls.
     stretches: Vec<(Program, u64)>,
+    /// The game's render phase of each stretch, `crate::phase::NONE` while
+    /// phases are not told apart.
+    phases: Vec<u16>,
     /// Whether the stamps were resolved as the list closed.
     resolved: bool,
 }
@@ -150,6 +153,7 @@ pub fn work(
             slab,
             taken: 0,
             stretches: Vec::new(),
+            phases: Vec::new(),
             resolved: false,
         });
         if !TELLING.swap(true, Ordering::Relaxed) {
@@ -159,8 +163,10 @@ pub fn work(
     let Some(stamps) = stamps.as_mut() else {
         return;
     };
+    let phase = stamp_phase();
+    let same_phase = stamps.phases.last().is_none_or(|&last| last == phase);
     if let Some((running, calls)) = stamps.stretches.last_mut()
-        && (running.same(&program) || stamps.taken + 1 >= MOST)
+        && ((running.same(&program) && same_phase) || stamps.taken + 1 >= MOST)
     {
         *calls += 1;
         return;
@@ -168,6 +174,7 @@ pub fn work(
     unsafe { list.EndQuery(&stamps.slab.heap, D3D12_QUERY_TYPE_TIMESTAMP, stamps.taken) };
     stamps.taken += 1;
     stamps.stretches.push((program, 1));
+    stamps.phases.push(phase);
 }
 
 /// As `list` closes, its stamps `stamps`: a last stamp ending the last
@@ -228,6 +235,7 @@ pub fn landed(stamps: Stamps) {
             total.0 += spent;
             total.1 += calls;
         }
+        phase_ticks(&ticks, &stamps.phases);
     }
     let mut slabs = SLABS.lock().unwrap_or_else(PoisonError::into_inner);
     slabs.push(stamps.slab);
@@ -262,11 +270,7 @@ fn speak(frames: u64, _long: bool) {
     if all == 0 {
         return;
     }
-    let ticks_in_a_ms = *TICKS.get_or_init(|| {
-        crate::host::made()
-            .and_then(|host| unsafe { host.queue().GetTimestampFrequency() }.ok())
-            .map_or(1.0, |frequency| frequency as f64 / 1_000.0)
-    });
+    let ticks_in_a_ms = ticks_in_a_ms();
     let frames = frames.max(1) as f64;
     let rows: Vec<String> = top(&totals, TOLD)
         .into_iter()
@@ -280,6 +284,46 @@ fn speak(frames: u64, _long: bool) {
         })
         .collect();
     tracing::info!(target: "d3d12", card_ms = format_args!("{:.1}", all as f64 / ticks_in_a_ms / frames), programs = totals.len(), top = %rows.join("; "), "the card's time by program, a frame (RAVANA_CARD_TIMES)");
+}
+
+/// The card's clock ticks in a millisecond, read from the host's queue
+/// once it answers; 1, kept for no later asking, while there is no host to
+/// ask or it does not answer.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a clock's frequency is far below 2^52"
+)]
+pub fn ticks_in_a_ms() -> f64 {
+    if let Some(&ticks) = TICKS.get() {
+        return ticks;
+    }
+    let Some(frequency) =
+        crate::host::made().and_then(|host| unsafe { host.queue().GetTimestampFrequency() }.ok())
+    else {
+        return 1.0;
+    };
+    *TICKS.get_or_init(|| frequency as f64 / 1_000.0)
+}
+
+/// The phase a stamp taken now belongs to: that of the call this thread
+/// applies while phases are told apart, else none.
+fn stamp_phase() -> u16 {
+    if crate::phase::on() {
+        crate::phase::applied()
+    } else {
+        crate::phase::NONE
+    }
+}
+
+/// Adds each stretch's ticks between the stamps `ticks` to the phase
+/// `phases` names for it; a stretch whose stamps were never written or
+/// run backwards adds nothing.
+fn phase_ticks(ticks: &[u64], phases: &[u16]) {
+    for (pair, &phase) in ticks.windows(2).zip(phases) {
+        if pair[0] != 0 && pair[1] >= pair[0] {
+            crate::phase::card(phase, pair[1] - pair[0]);
+        }
+    }
 }
 
 #[cfg(test)]

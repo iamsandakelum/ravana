@@ -31,6 +31,7 @@ mod output;
 mod pager;
 mod phases;
 mod rays;
+mod records;
 mod releases;
 mod settings;
 mod slots;
@@ -39,6 +40,7 @@ mod streamed;
 mod structures;
 mod stubs;
 mod tables;
+mod title_pace;
 mod unbuilt;
 mod upscaler;
 mod video;
@@ -385,6 +387,8 @@ fn install_hooks(base: usize) -> Result<(), String> {
     unbuilt::install(base, BUILD.get());
     slots::install(base, BUILD.get());
     video::install(base, BUILD.get());
+    records::install(base, BUILD.get());
+    title_pace::install(base, BUILD.get());
     Ok(())
 }
 
