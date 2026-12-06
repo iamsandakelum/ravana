@@ -5,7 +5,9 @@
 //! under a heading for each of the table's groups in its order, the
 //! console's value marked. Each is
 //! read from the settings file the game was started with and each change
-//! written back to it at once, taking hold at the next start; a setting
+//! written back to it at once, taking hold at the next start, the game's
+//! own handed to its settings writer too while it takes changes as the
+//! game runs, at once or at the frame reset the game asks for; a setting
 //! this build cannot honour yet shows as the file holds it and does not
 //! change, and one that takes hold only with ray tracing off says so while
 //! the game's structures are built. Names and values start with a capital,
@@ -21,6 +23,8 @@ use ravana_core::config::{Config, ConfigOverrides};
 use ravana_core::settings;
 use ravana_graphics::output::overlay::menu::{Applies, Book, Outcome, Page, Row};
 use ravana_title::hooks::{Group, Takes, offered};
+
+use crate::settings as game;
 
 /// The game's own settings' page's title.
 const GAME_PAGE: &str = "Game";
@@ -94,6 +98,29 @@ fn game_settings() -> Vec<Handed> {
             at_once: setting.takes == Takes::Now,
         })
         .collect()
+}
+
+/// When a change of the game's own setting `handed` takes hold: at once or
+/// at the game's frame reset as the setting takes it while the game's
+/// settings take changes as it runs, `live`, else at the next start.
+const fn game_applies(handed: &Handed, live: bool) -> Applies {
+    match (live, handed.at_once) {
+        (true, true) => Applies::Now,
+        (true, false) => Applies::Reset,
+        (false, _) => Applies::NextStart,
+    }
+}
+
+/// The line a saved change of the game's own setting `label` to `value`
+/// leaves, by when its settings writer said it takes hold, `took`: none
+/// when it waits for the next start.
+fn took_line(label: &str, value: &str, took: Option<Takes>) -> String {
+    let when = match took {
+        Some(Takes::Now) => "at once",
+        Some(Takes::Reset) => "at the game's next frame reset",
+        None => "from the next start",
+    };
+    format!("{label}: {value}, {when}. Saved to ravana.toml.")
 }
 
 /// What the settings' values are read against in the game's process: the
@@ -201,8 +228,9 @@ impl Read {
     }
 
     /// The row of the game's own setting `handed`: what its value comes
-    /// to at the foot, the console's value marked, taking hold at the next
-    /// start.
+    /// to at the foot, the console's value marked, taking hold at once or
+    /// at the game's frame reset while its settings take changes as it
+    /// runs, else at the next start.
     fn game_row(&self, handed: &Handed) -> Row {
         let set = self.game_values.get(handed.key).map(String::as_str);
         let shown = handed.shown(set);
@@ -218,7 +246,7 @@ impl Read {
                 String::new()
             },
             about: handed.about.to_owned(),
-            applies: Applies::NextStart,
+            applies: game_applies(handed, game::live()),
         }
     }
 
@@ -269,21 +297,30 @@ impl Read {
         let Some(state) = handed.step(set, back) else {
             return Outcome::Same;
         };
-        match state {
-            State::Set(value) if handed.console != Some(value) => {
+        let chosen = match state {
+            State::Set(value) => Some(value),
+            State::Own => None,
+        };
+        match chosen {
+            Some(value) if handed.console != Some(value) => {
                 self.game_values
                     .insert(handed.key.to_owned(), value.to_owned());
             }
-            State::Set(_) | State::Own => {
+            _ => {
                 self.game_values.remove(handed.key);
             }
         }
+        let took = game::change(handed.key, chosen).ok();
         let value = titled(
             &handed
                 .shown(self.game_values.get(handed.key).map(String::as_str))
                 .value,
         );
-        self.save(&[handed.writes(state)], &titled(handed.label), &value)
+        let label = titled(handed.label);
+        match self.save(&[handed.writes(state)], &label, &value) {
+            Outcome::Changed(_) => Outcome::Changed(took_line(&label, &value, took)),
+            other => other,
+        }
     }
 }
 
@@ -331,7 +368,10 @@ impl Book for Settings {
 mod tests {
     use ravana_core::choices::Setting;
 
-    use super::{PAGES, game_settings, named, titled};
+    use ravana_graphics::output::overlay::menu::Applies;
+    use ravana_title::hooks::Takes;
+
+    use super::{PAGES, game_applies, game_settings, named, titled, took_line};
 
     /// Every setting the launch screen offers is on one page and only one,
     /// named by its label, its first letter a capital.
@@ -382,6 +422,32 @@ mod tests {
                 assert!(handed.values.contains(&console), "{}", handed.key);
             }
         }
+    }
+
+    /// The game's own settings take hold at once or at the frame reset as
+    /// each takes it while the game takes changes as it runs, else at the
+    /// next start; the line a change leaves says which.
+    #[test]
+    fn says_when_a_game_setting_takes_hold() {
+        let game = game_settings();
+        let now = game.iter().find(|handed| handed.at_once).unwrap();
+        let reset = game.iter().find(|handed| !handed.at_once).unwrap();
+        assert_eq!(game_applies(now, true), Applies::Now);
+        assert_eq!(game_applies(reset, true), Applies::Reset);
+        assert_eq!(game_applies(now, false), Applies::NextStart);
+        assert_eq!(game_applies(reset, false), Applies::NextStart);
+        assert_eq!(
+            took_line("Gamma", "15", Some(Takes::Now)),
+            "Gamma: 15, at once. Saved to ravana.toml."
+        );
+        assert_eq!(
+            took_line("Sun shadows", "High", Some(Takes::Reset)),
+            "Sun shadows: High, at the game's next frame reset. Saved to ravana.toml."
+        );
+        assert_eq!(
+            took_line("Fur", "Ultra", None),
+            "Fur: Ultra, from the next start. Saved to ravana.toml."
+        );
     }
 
     /// Settings read with nothing chosen, against a PC nobody looked at.

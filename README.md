@@ -1417,8 +1417,10 @@ next start; the dark areas' light says when it takes hold only with ray tracing
 off. **Game** holds the game's own settings under a gold heading for each
 group, as the launch screen's game settings page groups them, the console's
 value marked; a change is saved to `[game]` at once and takes hold at the next
-start, and those the game takes at once or at its next picture reset will soon
-take hold while you play.
+start. With `RAVANA_LIVE_SETTINGS=1` the game takes them while you play: a row
+reads **LIVE** where the game reads the setting at once and **AT RESET** where
+it rebuilds its renderer for it at the frame reset it then asks for, and the
+line the change leaves says which took place.
 **Stats** shows or hides the three panels and sets their size, at once and
 saved too; **About** tells Ravana's version, the console, the game's build, the
 card, the processor and the memory. The menu is sized from the display's scale,
@@ -1622,7 +1624,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
 - [ ] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>): built, being checked in play
-- [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, the game's own, Stats and About; the game's settings taking hold while you play next
+- [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, the game's own (taking hold while you play with `RAVANA_LIVE_SETTINGS=1`), Stats and About; checking in play next
 
 ## Measured on the reference laptop
 
