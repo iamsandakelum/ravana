@@ -758,6 +758,8 @@ struct Shared<'a> {
     fruitless: AtomicUsize,
     /// Why the warm stopped, when a worker could not go on.
     failed: Mutex<Option<String>>,
+    /// When the workers began.
+    began: Instant,
     /// Records given out so far.
     handed: AtomicUsize,
     /// The most records to give out.
@@ -863,7 +865,15 @@ impl Shared<'_> {
 
     /// What the panel's lines tell of the workers now.
     fn tally(&self) -> Tally {
+        let told = self.built.load(Ordering::Relaxed)
+            + self.refused.load(Ordering::Relaxed)
+            + self.set_aside.load(Ordering::Relaxed);
         Tally {
+            left: time_left(
+                told,
+                self.left.load(Ordering::Relaxed),
+                self.began.elapsed(),
+            ),
             built: self.built.load(Ordering::Relaxed),
             queued: self.left.load(Ordering::Relaxed),
             refused: self.refused.load(Ordering::Relaxed),
@@ -873,10 +883,29 @@ impl Shared<'_> {
     }
 }
 
+/// How long `left` records are likely to take after `told` were told of
+/// in `taken`, at that pace; none before ten were, or after none are left.
+fn time_left(told: u64, left: u64, taken: Duration) -> Option<Duration> {
+    (told >= 10 && left > 0).then(|| taken.mul_f64(f64_of(left) / f64_of(told)))
+}
+
+/// `count` as a float, for paces.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "record counts are far below 2^52"
+)]
+const fn f64_of(count: u64) -> f64 {
+    count as f64
+}
+
 /// What the panel's lines tell of the workers: the records built, queued,
-/// refused and set aside so far, and what each worker is doing.
+/// refused and set aside so far, what each worker is doing, and how long
+/// the records queued are likely to take.
 #[derive(Debug, Clone, Default)]
 struct Tally {
+    /// How long the records queued are likely to take, at the pace the
+    /// workers have kept; none before they have one.
+    left: Option<Duration>,
     /// Records built.
     built: u64,
     /// Records not yet told of.
@@ -1130,7 +1159,13 @@ impl Work<'_> {
             pending.len(),
         )?;
         let keys = greet(&shared, total)?;
-        let shown = line_up(&shared, pending, &keys, (before, total), self.options.all);
+        let shown = line_up(
+            &shared,
+            pending,
+            (&keys, None),
+            (before, total),
+            self.options.all,
+        );
         run_workers(&shared, lines, self.jobs);
         if let Some(why) = lock(&shared.failed).take() {
             bail!(why);
@@ -1190,6 +1225,7 @@ impl Work<'_> {
             group: ravana_sys::process::Group::new().context("grouping the build processes")?,
             fruitless: AtomicUsize::new(0),
             failed: Mutex::new(None),
+            began: Instant::now(),
             handed: AtomicUsize::new(0),
             most: self.options.most.unwrap_or(usize::MAX),
             until: self.options.limit.map(|limit| Instant::now() + limit),
@@ -1258,7 +1294,15 @@ impl Work<'_> {
             pending.len(),
         )?;
         let keys = greet(&shared, total)?;
-        let shown = line_up(&shared, pending, &keys, (before, total), true);
+        let tiers = book_entries(&plan.folder.join(BOOK_PIPELINES))
+            .map(|entries| play_tiers(&entries, &self.asked));
+        let shown = line_up(
+            &shared,
+            pending,
+            (&keys, tiers.as_deref()),
+            (before, total),
+            true,
+        );
         run_workers(&shared, lines, self.jobs);
         if let Some(why) = lock(&shared.failed).take() {
             bail!(why);
@@ -1281,20 +1325,21 @@ impl Work<'_> {
 }
 
 /// Puts `pending` in the queue of `shared` in the order earlier play and
-/// earlier warms say, the slow ones each in a run of its own; the book's
-/// records have the keys in `keys`. The count the panel shows, as
+/// earlier warms say, or play's `tiers` of each record when given, the slow
+/// ones each in a run of its own; the book's records have the keys in
+/// `keys`. The count the panel shows, as
 /// [`scope`] gives it, `before` of `total` built before, every record when
 /// `all` is asked.
 fn line_up(
     shared: &Shared<'_>,
     pending: Vec<usize>,
-    keys: &[Option<String>],
+    (keys, tiers): (&[Option<String>], Option<&[u8]>),
     (before, total): (u64, usize),
     all: bool,
 ) -> u64 {
     let earlier = Order::read(shared.folder);
     let _ = shared.keys.set(keys.to_vec());
-    let (mut order, asked) = earlier.sorted(pending, keys);
+    let (mut order, asked) = earlier.sorted(pending, keys, tiers);
     let shown = scope(&mut order, asked, (before, total), all, shared);
     let slow = earlier.slow_records(&order[..asked.min(order.len())], keys);
     *lock(&shared.queue) = runs(&order, asked, &slow.keys().copied().collect());
@@ -1432,11 +1477,17 @@ fn book_records(path: &Path) -> Option<usize> {
     Some(records)
 }
 
-/// The key of each whole record of the book's pipelines file at `path`,
-/// in hex, in order, up to a torn last one; none when it cannot be read.
-fn book_keys(path: &Path) -> Option<Vec<String>> {
+/// A record of a book as the warm orders it: its key in hex and its
+/// stages' shader hashes.
+type Entry = (String, Vec<[u8; 32]>);
+
+/// The key and the shader hashes of each whole record of the book's
+/// pipelines file at `path`, in order, up to a torn last one; none when it
+/// cannot be read. A record is its key, its count of stages, each stage's
+/// number and shader hash, and then its state.
+fn book_entries(path: &Path) -> Option<Vec<Entry>> {
     let bytes = std::fs::read(path).ok()?;
-    let mut keys = Vec::new();
+    let mut entries = Vec::new();
     let mut at = 0_usize;
     while let Some(head) = bytes.get(at..at + 4) {
         let length = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
@@ -1447,13 +1498,51 @@ fn book_keys(path: &Path) -> Option<Vec<String>> {
             break;
         };
         let key = entry.get(..16).unwrap_or_default();
-        keys.push(key.iter().fold(String::new(), |mut text, byte| {
+        let key = key.iter().fold(String::new(), |mut text, byte| {
             let _ = write!(text, "{byte:02x}");
             text
-        }));
+        });
+        let count = entry.get(16).copied().map_or(0, usize::from);
+        let shaders = (0..count)
+            .filter_map(|stage| {
+                let from = 17 + stage * 33 + 1;
+                entry.get(from..from + 32)?.try_into().ok()
+            })
+            .collect();
+        entries.push((key, shaders));
         at = end;
     }
-    Some(keys)
+    Some(entries)
+}
+
+/// The key of each whole record of the book's pipelines file at `path`,
+/// in hex, in order; none when it cannot be read.
+fn book_keys(path: &Path) -> Option<Vec<String>> {
+    book_entries(path).map(|entries| entries.into_iter().map(|(key, _)| key).collect())
+}
+
+/// Each of `entries`' place in play's order: 0 for those earlier play
+/// asked for, by their keys in `asked`, 1 for those sharing a shader with
+/// one of them, as the scenes after the ones played draw much as they did,
+/// and 2 for the rest.
+fn play_tiers(entries: &[Entry], asked: &HashSet<String>) -> Vec<u8> {
+    let played: HashSet<&[u8; 32]> = entries
+        .iter()
+        .filter(|(key, _)| asked.contains(key))
+        .flat_map(|(_, shaders)| shaders)
+        .collect();
+    entries
+        .iter()
+        .map(|(key, shaders)| {
+            if asked.contains(key) {
+                0
+            } else if shaders.iter().any(|shader| played.contains(shader)) {
+                1
+            } else {
+                2
+            }
+        })
+        .collect()
 }
 
 /// Where a warm of the book in `folder` says its records come from, for
@@ -1632,22 +1721,31 @@ impl Order {
     }
 
     /// `records` in the order to build them: those earlier play asked for
-    /// first, then the rest, the slowest to build first within each and
-    /// then in record order; and how many earlier play asked for. The
-    /// records have the keys in `keys`.
-    fn sorted(&self, mut records: Vec<usize>, keys: &[Option<String>]) -> (Vec<usize>, usize) {
+    /// first, then the rest, or by `tiers` of each record when given, the
+    /// slowest to build first within each and then in record order; and how
+    /// many come first, earlier play's or the first tier's. The records have
+    /// the keys in `keys`.
+    fn sorted(
+        &self,
+        mut records: Vec<usize>,
+        keys: &[Option<String>],
+        tiers: Option<&[u8]>,
+    ) -> (Vec<usize>, usize) {
         let rank = |record: usize| {
             let key = keys.get(record).and_then(Option::as_deref);
             let asked = key.is_some_and(|key| self.asked.contains(key));
+            let tier = tiers.map_or(u8::from(!asked), |tiers| {
+                tiers.get(record).copied().unwrap_or(u8::MAX)
+            });
             let slow = key
                 .and_then(|key| self.slow.get(key))
                 .map_or(0, |&(ms, _)| ms);
-            (!asked, Reverse(slow))
+            (tier, Reverse(slow))
         };
         records.sort_by_cached_key(|&record| (rank(record), record));
         let asked = records
             .iter()
-            .take_while(|&&record| !rank(record).0)
+            .take_while(|&&record| rank(record).0 == 0)
             .count();
         (records, asked)
     }
@@ -2113,7 +2211,7 @@ fn tally_rows(tally: &Tally, commit: Option<u64>, now: Instant) -> [Vec<Piece>; 
         let tone = if value == 0 { Tone::Plain } else { tone };
         (tone, progress::grouped(value))
     };
-    let counts = vec![
+    let mut counts = vec![
         quiet("built "),
         count(Tone::Done, tally.built),
         quiet(" · queued "),
@@ -2123,6 +2221,11 @@ fn tally_rows(tally: &Tally, commit: Option<u64>, now: Instant) -> [Vec<Piece>; 
         quiet(" · set aside "),
         count(Tone::Failed, tally.set_aside),
     ];
+    if let Some(left) = tally.left {
+        counts.push(quiet(" · about "));
+        counts.push(plain(progress::duration(left)));
+        counts.push(quiet(" left"));
+    }
     let slots = &tally.slots;
     let mut pieces = vec![quiet("workers ")];
     let mut busy = 0;
@@ -2179,7 +2282,7 @@ fn tally_rows(tally: &Tally, commit: Option<u64>, now: Instant) -> [Vec<Piece>; 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::{HashMap, HashSet};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Piece, visible_width};
     use ravana_core::progress::Spec;
@@ -2187,9 +2290,9 @@ pub(crate) mod tests {
 
     use super::{
         BOOK_EARLY, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK, Face, Order, Outcome,
-        Places, SLOW_FILE, Slot, Tally, book_bytes, book_keys, book_records, book_source, crashed,
-        fits, nothing_sheet, runs, samplers_source, shipped, slow_of, stages, tally_rows,
-        warm_environment,
+        Places, SLOW_FILE, Slot, Tally, book_bytes, book_entries, book_keys, book_records,
+        book_source, crashed, fits, nothing_sheet, play_tiers, runs, samplers_source, shipped,
+        slow_of, stages, tally_rows, time_left, warm_environment,
     };
     use crate::guard::WIDEST;
 
@@ -2254,7 +2357,7 @@ pub(crate) mod tests {
             slow: HashMap::new(),
         };
         let keys = vec![Some(String::from("p0")), None, Some(String::from("p2"))];
-        assert_eq!(order.sorted(vec![0, 1, 2], &keys), (vec![2, 0, 1], 1));
+        assert_eq!(order.sorted(vec![0, 1, 2], &keys, None), (vec![2, 0, 1], 1));
     }
 
     /// Within those earlier play asked for, the slowest builds go first,
@@ -2270,7 +2373,7 @@ pub(crate) mod tests {
             ]),
         };
         let keys: Vec<Option<String>> = (0..5).map(|key| Some(format!("p{key}"))).collect();
-        let (records, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys);
+        let (records, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys, None);
         assert_eq!(records, vec![1, 3, 0, 4, 2]);
         assert_eq!(asked, 3);
         assert_eq!(
@@ -2304,6 +2407,44 @@ pub(crate) mod tests {
         std::fs::write(&path, [1, 0, 0, 0, 4]).unwrap();
         std::fs::write(folder.path().join(BOOK_SHADERS), [0; 40]).unwrap();
         assert_eq!(book_bytes(folder.path()), 45);
+    }
+
+    /// Play's order: what earlier play asked for, then what shares a
+    /// shader with it, then the rest; a record's shaders are read from its
+    /// entry after its key and count of stages.
+    #[test]
+    fn the_pack_follows_play() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(BOOK_PIPELINES);
+        let mut bytes = Vec::new();
+        for (key, shaders) in [(1_u8, vec![7_u8, 8]), (2, vec![8, 9]), (3, vec![5])] {
+            let mut entry = vec![key; 16];
+            entry.push(u8::try_from(shaders.len()).unwrap());
+            for (stage, shader) in shaders.iter().enumerate() {
+                entry.push(u8::try_from(stage).unwrap());
+                entry.extend([*shader; 32]);
+            }
+            entry.push(0);
+            bytes.extend(u32::try_from(entry.len()).unwrap().to_le_bytes());
+            bytes.extend(entry);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let entries = book_entries(&path).unwrap();
+        assert_eq!(entries[1].1, vec![[8; 32], [9; 32]]);
+        let asked = HashSet::from(["01".repeat(16)]);
+        assert_eq!(play_tiers(&entries, &asked), [0, 1, 2]);
+        assert_eq!(play_tiers(&entries, &HashSet::new()), [2, 2, 2]);
+    }
+
+    /// The time left is the time taken so far for the records told of, as
+    /// many times over as are left; none before ten were told of, or with
+    /// none left.
+    #[test]
+    fn tells_the_time_left() {
+        let minute = Duration::from_secs(60);
+        assert_eq!(time_left(100, 300, minute), Some(Duration::from_secs(180)));
+        assert_eq!(time_left(9, 300, minute), None);
+        assert_eq!(time_left(100, 0, minute), None);
     }
 
     /// Each whole record's key is its entry's first 16 bytes in hex, in
@@ -2436,7 +2577,7 @@ pub(crate) mod tests {
         );
         assert_eq!(slow_of(""), HashMap::new());
         let keys: Vec<Option<String>> = (0..5).map(|key| Some(format!("k{key}"))).collect();
-        let (records, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys);
+        let (records, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys, None);
         assert_eq!(records, vec![3, 1, 4, 0, 2]);
         assert_eq!(asked, 2);
     }
