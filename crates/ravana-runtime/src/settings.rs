@@ -11,7 +11,7 @@
 //! then the values put in beside the game's own.
 //!
 //! The game's settings also change while it runs (`RAVANA_LIVE_SETTINGS`,
-//! on unless 0): [`change`] keeps the new value among Ravana's and queues
+//! only with 1): [`change`] keeps the new value among Ravana's and queues
 //! it, and code put at the start of the manager's check, which the game
 //! asks every frame on the thread that runs the manager's update, hands
 //! what is queued to the manager's own set in a copy of its current block,
@@ -33,8 +33,8 @@ use ravana_title::hooks::{BLOCK_SIZE, Choice, GameSetting, LiveChanges, Settings
 static GAME_SETTINGS: Text = Text::new("RAVANA_GAME_SETTINGS");
 
 /// Whether the game's settings change while it runs:
-/// `RAVANA_LIVE_SETTINGS`, on unless 0.
-static LIVE_SETTINGS: Flag = Flag::new("RAVANA_LIVE_SETTINGS", Rule::OnUnlessZero);
+/// `RAVANA_LIVE_SETTINGS`, only with 1.
+static LIVE_SETTINGS: Flag = Flag::new("RAVANA_LIVE_SETTINGS", Rule::OnlyIfOne);
 
 /// Code that writes into a block the game is about to apply.
 pub(crate) type Writer = fn(&mut [u8]);
