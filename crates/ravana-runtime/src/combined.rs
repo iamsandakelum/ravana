@@ -1,8 +1,10 @@
 //! The game's writes into its write-combined heap, heard for final ranges
 //! of title memory, `ravana_graphics::memory::finals`, for the buffer
 //! objects its processor writes and the card reads,
-//! `ravana_graphics::memory::uploaded`, and for the buffers the card writes,
-//! taken as the card's, `ravana_graphics::memory::taken`: code put in the
+//! `ravana_graphics::memory::uploaded`, for the buffers the card writes,
+//! taken as the card's, `ravana_graphics::memory::taken`, and for those the
+//! card writes and the processor reads back,
+//! `ravana_graphics::memory::readbacks`: code put in the
 //! place of the buffer lock, its unlock, a buffer's creation, the release
 //! of a buffer's memory and a buffer's release reads the game's lock and
 //! buffer and tells each module that follows them, in a fixed order, then
@@ -12,17 +14,17 @@
 //! four makings of rings whose members the card writes, and a creation
 //! tells what it is asked before it runs, so the device's resource made
 //! inside it finds the object or the take already. Streamed buffers' pieces
-//! would come first in that order, then taken buffers and buffer objects,
-//! which take a lock or an unlock on one of theirs for themselves, then
-//! final ranges. Every read goes through the guarded copy.
+//! would come first in that order, then read-back objects, taken buffers
+//! and buffer objects, which take a lock or an unlock on one of theirs for
+//! themselves, then final ranges. Every read goes through the guarded copy.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ravana_graphics::memory::finals::{self, Buffer, Lock};
-use ravana_graphics::memory::taken;
 use ravana_graphics::memory::uploaded::{self, Creating};
+use ravana_graphics::memory::{readbacks, taken};
 use ravana_title::hooks::{BufferLayout, WriteCombinedWrites};
 
 /// The build's table and the image's base, set before any function is
@@ -128,15 +130,20 @@ fn call1(place: usize, first: usize) -> u64 {
 }
 
 /// In place of the lock: the function, then, when it pointed the lock at
-/// memory, the lock as it stands told to buffer objects, and to final
-/// ranges when it is on none of theirs.
+/// memory, the lock as it stands told to read-back objects, taken buffers
+/// and buffer objects in turn, and to final ranges when it is on none of
+/// theirs.
 extern "system" fn locking(lock: usize) -> u64 {
     let result = call1(LOCK, lock);
     if result & 0xFF != 0
         && let Some((table, _)) = TABLE.get()
     {
         let held = lock_at(&table.layout, lock);
-        if !taken::locked(&held) && !uploaded::locked(&held) && finals::wanted() {
+        if !readbacks::locked(&held)
+            && !taken::locked(&held)
+            && !uploaded::locked(&held)
+            && finals::wanted()
+        {
             finals::locked(held);
         }
     }
@@ -257,25 +264,32 @@ extern "system" fn object_ring_making(
     )
 }
 
-/// In place of the unlock: the end of the write window told to buffer
-/// objects with the lock as it stands, and to final ranges when it is on
-/// none of theirs, then the function.
+/// In place of the unlock: the end of the window told to read-back
+/// objects, taken buffers and buffer objects in turn with the lock as it
+/// stands, and to final ranges when it is on none of theirs, then the
+/// function.
 extern "system" fn unlocking(lock: usize) -> u64 {
     if let Some((table, _)) = TABLE.get() {
         let held = lock_at(&table.layout, lock);
-        if !taken::unlocking(&held) && !uploaded::unlocking(&held) && finals::wanted() {
+        if !readbacks::unlocking(&held)
+            && !taken::unlocking(&held)
+            && !uploaded::unlocking(&held)
+            && finals::wanted()
+        {
             finals::unlocking(held);
         }
     }
     call1(UNLOCK, lock)
 }
 
-/// In place of the release of a buffer's memory: the memory and the
-/// buffer's processor kind told to final ranges, then the function.
+/// In place of the release of a buffer's memory: the memory told to
+/// read-back objects, taken buffers and buffer objects, and with the
+/// buffer's processor kind to final ranges, then the function.
 extern "system" fn releasing(parts: usize) -> u64 {
     if let Some((table, _)) = TABLE.get() {
         let layout = &table.layout;
         let memory = pointer(parts + layout.parts_memory_at);
+        readbacks::released(memory);
         taken::released(memory);
         uploaded::released(memory);
         if finals::wanted() {
@@ -325,9 +339,10 @@ fn place(
 
 /// Puts code in the place of the write-combined heap's lock, unlock,
 /// creation and releases, in the image at `base` whose executable hashes to
-/// `build`, when Ravana knows the build and final ranges, buffer objects or
-/// taken buffers are on. Every function's start is checked first, and none
-/// is taken over when one differs. The ends go in first, the release of a
+/// `build`, when Ravana knows the build and final ranges, buffer objects,
+/// taken buffers or read-back objects are on. Every function's start is
+/// checked first, and none is taken over when one differs. The ends go in
+/// first, the release of a
 /// buffer's memory and the unlock, then, with buffer objects or taken
 /// buffers, the ring fill and the making of the ring of buffer objects, and
 /// with taken buffers the four makings of rings the card writes, whose
@@ -337,8 +352,8 @@ fn place(
 /// once it is in are objects made on memory handed to their making. Called
 /// before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !finals::wanted() && !uploaded::wanted() && !taken::wanted() {
-        tracing::info!(target: "d3d12", "the write-combined heap has no final ranges, no buffer objects and no taken buffers (RAVANA_FINALS=0, RAVANA_BUFFER_OBJECTS and RAVANA_TAKEN_BUFFERS not 1)");
+    if !finals::wanted() && !uploaded::wanted() && !taken::wanted() && !readbacks::wanted() {
+        tracing::info!(target: "d3d12", "the write-combined heap has no final ranges, buffer objects, taken buffers or read-back objects (RAVANA_FINALS=0; RAVANA_BUFFER_OBJECTS, RAVANA_TAKEN_BUFFERS and RAVANA_READBACKS not 1)");
         return;
     }
     let Some(table) = build

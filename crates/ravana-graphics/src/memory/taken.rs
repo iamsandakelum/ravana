@@ -18,8 +18,9 @@
 //! card never wrote back: a read lock on one, and each of Ravana's own
 //! reads of title memory there, are counted by reader, expected none. A
 //! making over a take whose release was not heard gives the old one back,
-//! counted as stale. Its release gives the range back; lists holding its
-//! copy keep it.
+//! counted as stale. Its release gives the range back, as does a making
+//! that took it and then failed, counted as failed; lists holding its copy
+//! keep it.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -136,9 +137,11 @@ enum Counted {
     ReadLocks = 10,
     /// Copies or uploads that could not be had.
     NoMemory = 11,
+    /// Takes given back by a making that failed.
+    Failed = 12,
     /// Buffers not taken, by [`Out`], from here, then reads of taken
     /// title memory, by [`Reader`].
-    Out = 12,
+    Out = 13,
 }
 
 /// Where [`COUNTS`] counts buffers not taken.
@@ -274,14 +277,25 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
     true
 }
 
+/// Takes the take at `memory` out, its copy let go, which lists keep;
+/// whether one was there.
+fn take_out(memory: usize) -> bool {
+    memory != 0 && ANY.load(Ordering::Acquire) && taken_mut().remove(&memory).is_some()
+}
+
 /// The game gives back the memory at `memory`: the take there, if any,
-/// gives its range back and lets its copy go, which lists keep.
+/// gives its range back.
 pub fn released(memory: usize) {
-    if memory == 0 || !ANY.load(Ordering::Acquire) {
-        return;
-    }
-    if taken_mut().remove(&memory).is_some() {
+    if take_out(memory) {
         tally(Counted::Released, 1);
+    }
+}
+
+/// A making that took the buffer at `memory` failed: the take gives its
+/// range back, as the game never had the buffer.
+pub fn failed(memory: usize) {
+    if take_out(memory) {
+        tally(Counted::Failed, 1);
     }
 }
 
@@ -472,6 +486,7 @@ fn speak(_frames: u64, _long: bool) {
         ring_members = at(Counted::RingMembers),
         stale = at(Counted::Stale),
         released = at(Counted::Released),
+        failed = at(Counted::Failed),
         first_uploads = at(Counted::FirstUploads),
         close_uploads = at(Counted::CloseUploads),
         upload_kib = at(Counted::UploadBytes) >> 10,

@@ -22,7 +22,9 @@ pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientP
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use phases::RenderPhases;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
-pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
+pub use settings::{
+    BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
+};
 pub use structures::StructureMemory;
 
 /// A function of the game's that Ravana's code takes the place of.
@@ -444,6 +446,36 @@ mod tests {
         assert_eq!(
             settings.verify(base, |address, _| address != apply),
             Some(settings.apply.offset)
+        );
+    }
+
+    /// The settings manager's way to take a change while the game runs: its
+    /// set and every use of the offsets lie in the code, the current, the
+    /// pending and the restart block lie one after another, a whole block
+    /// each, before the flags, the set's slot is a vtable's, and the check
+    /// names the first part that differs.
+    #[test]
+    fn the_live_settings_path_lies_where_it_belongs() {
+        let settings = &HOOKS_1_0_2_1.settings;
+        let live = settings.live;
+        assert!(live.set.offset < CODE_END && live.set.moved.is_empty());
+        assert!(
+            live.uses
+                .iter()
+                .all(|&(at, bytes)| at < CODE_END && !bytes.is_empty())
+        );
+        assert_eq!(settings.current + super::BLOCK_SIZE, live.pending);
+        assert_eq!(live.pending + super::BLOCK_SIZE, live.restart);
+        assert!(live.restart + super::BLOCK_SIZE <= live.pending_flag);
+        assert!(live.pending_flag < live.restart_flag);
+        assert_eq!(live.slot % 8, 0);
+        let base = 0x1_4000_0000;
+        assert_eq!(live.verify(base, |_, _| true), None);
+        assert_eq!(live.verify(base, |_, _| false), Some(live.set.offset));
+        let last = live.uses[live.uses.len() - 1].0;
+        assert_eq!(
+            live.verify(base, |address, _| address != base + last),
+            Some(last)
         );
     }
 
