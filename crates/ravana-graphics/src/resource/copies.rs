@@ -375,6 +375,10 @@ thread_local! {
     /// Whether copies this thread makes and asks hold exactly the levels
     /// their views ask, for a bake.
     static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether a copy this thread makes that the pool's blocks could take
+    /// is made only there, none apart when they do not.
+    static POOL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `work` with the copies this thread makes and asks holding exactly
@@ -724,18 +728,17 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         }
         let host = crate::host::host()?;
         let (base, coarse, floored) = held_base(state, side);
-        let Some(Made {
-            texture,
-            format,
-            initial,
-            bytes,
-            in_pc,
-        }) = make_texture(
-            host,
-            &super::levels::cut(state.description(), base),
-            state.creation_state(),
-            state.clear_value(),
-        )
+        let Some((
+            Made {
+                texture,
+                format,
+                initial,
+                bytes,
+                in_pc,
+            },
+            base,
+            coarse,
+        )) = make_copy(host, state, (base, coarse))
         else {
             side.refused.store(true, Ordering::Release);
             return None;
@@ -804,6 +807,43 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         copy.touch(super::room::now_ms(), crate::queue::presents());
     }
     slot.clone()
+}
+
+/// The host texture of a copy of the texture `state` from level `base`,
+/// made coarse for room when `coarse`, as [`make_texture`] makes it, with
+/// the level it starts at and whether it starts coarse for room. With
+/// `RAVANA_POOL_BUDGET=1` a copy for the card's memory that the pool's
+/// blocks cannot take, none having a free piece for it and no other block
+/// fitting under the card's line, is made from the levels that fit 256 KiB
+/// instead, as [`super::levels::small_base`] says, in the blocks' free space
+/// if any or else apart, counted, and noted coarse for room, so it grows
+/// once the card has room for another block.
+fn make_copy(
+    host: &Host,
+    state: &Resource,
+    (base, coarse): (u32, bool),
+) -> Option<(Made, u32, bool)> {
+    let description = state.description();
+    let make = |base: u32| {
+        make_texture(
+            host,
+            &super::levels::cut(description, base),
+            state.creation_state(),
+            state.clear_value(),
+        )
+    };
+    if !super::pool::budget() || PC_MODE.with(std::cell::Cell::get) {
+        return make(base).map(|made| (made, base, coarse));
+    }
+    let before = POOL_ONLY.replace(true);
+    let pooled = make(base);
+    POOL_ONLY.set(before);
+    if let Some(made) = pooled {
+        return Some((made, base, coarse));
+    }
+    let small = super::levels::small_base(description, base);
+    super::pool::note_made_small();
+    make(small).map(|made| (made, small, coarse || small > base))
 }
 
 /// Takes out of `slot` a copy no upload filled whose read found the memory
@@ -1802,10 +1842,12 @@ fn make_texture(
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
     let in_pc = bytes != u64::MAX && place(description, clear, bytes);
-    if poolable(description, flags, clear_value.is_some())
-        && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc)
-    {
+    let pooled = poolable(description, flags, clear_value.is_some());
+    if pooled && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc) {
         return Some(made);
+    }
+    if pooled && super::pool::on() && POOL_ONLY.with(std::cell::Cell::get) {
+        return None;
     }
     let committed = |in_pc: bool| {
         let properties = heap_for(in_pc);

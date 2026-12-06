@@ -25,8 +25,12 @@
 //! its own again. Textures placed on 4 KiB are cut from blocks of their
 //! own in the card's memory, as tens of thousands of pieces of a few KiB
 //! taken and given back among pieces of megabytes leave free space in
-//! which no larger texture fits. The meter's longer line tells the blocks
-//! and what lies in them.
+//! which no larger texture fits. With `RAVANA_POOL_BUDGET=1` a card block
+//! is made only while the card's use with it stays under its line, as the
+//! reference's heaps grow only under the card's target: past it a copy
+//! takes the free space of the blocks there are, and one that finds none
+//! is made small, from the levels that fit 256 KiB, and apart. The meter's
+//! longer line tells the blocks and what lies in them.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -61,6 +65,52 @@ static PACK: Flag = Flag::new("RAVANA_TEXTURE_PACK", Rule::OnlyIfOne);
 /// The empty blocks the card keeps with `RAVANA_TEXTURE_PACK=1` while it
 /// uses less than its budget.
 const PACKED_KEPT: usize = 1;
+
+/// Whether a card block is made only while the card's use with it stays
+/// under its line: `RAVANA_POOL_BUDGET`, only when set to 1.
+static POOL_BUDGET: Flag = Flag::new("RAVANA_POOL_BUDGET", Rule::OnlyIfOne);
+
+/// Whether the tests keep the card's blocks to the budget whatever the
+/// switch says.
+#[cfg(test)]
+pub(crate) static BUDGET_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the tests have the card's blocks full: no free piece in them
+/// and no block made.
+#[cfg(test)]
+pub(crate) static FULL_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether card blocks are made only under the card's line, as
+/// `RAVANA_POOL_BUDGET` says or a test has it.
+pub fn budget() -> bool {
+    #[cfg(test)]
+    if BUDGET_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    POOL_BUDGET.on()
+}
+
+/// Whether a card block of `size` bytes may be made, the pool's budget
+/// `on` or not, with the card's use as far as copies know and its line,
+/// `card`: always with the budget off or no line known; else while the use
+/// with the block stays at or under the line.
+pub const fn block_fits(on: bool, card: (u64, u64), size: u64) -> bool {
+    let (used, line) = card;
+    !on || line == 0 || used.saturating_add(size) <= line
+}
+
+/// Whether a card block may be made now, as [`block_fits`] says with the
+/// card's account and the card's block size.
+pub fn card_block_fits() -> bool {
+    let size = lock(&CARD).block_size();
+    block_fits(budget(), super::room::accounts()[0], size)
+}
+
+/// Notes a copy made small and apart, the card's blocks having neither a
+/// free piece for it nor room for another block under the card's line.
+pub fn note_made_small() {
+    COUNTS[3].fetch_add(1, Ordering::Relaxed);
+}
 
 /// Whether a texture of 128 KiB or less at the default 64 KiB placement is
 /// placed on 4 KiB where the host allows it and it then takes less, as the
@@ -167,8 +217,10 @@ const KEY: GUID = GUID::from_u128(0x2a6f_93c1_5d0e_4b7a_9c31_e84d_06b2_f5a7);
 /// Whether the pools' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
-/// Blocks made, and pieces the host refused a placed texture in.
-static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Blocks made, pieces the host refused a placed texture in, card blocks
+/// not made for the card's line, and copies made small and apart for it,
+/// since the start.
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The free ranges of a block, by start, no two touching, and their bytes.
 #[derive(Debug)]
@@ -772,6 +824,10 @@ fn texture_in(
     }
     let (shape, info, small) = small_placement(device, shape, info);
     let pool = if small && !in_pc { &SMALL_POOL } else { pool };
+    #[cfg(test)]
+    if !in_pc && FULL_TESTED.load(Ordering::Relaxed) {
+        return None;
+    }
     let now = now_ms();
     let kept = if in_pc { &PC_SPARES } else { &SPARES }.load(Ordering::Relaxed);
     let (size, blocks) = {
@@ -780,10 +836,18 @@ fn texture_in(
     };
     let grows =
         grow && (!in_pc || pc_grows(blocks, super::room::short(), super::room::uploads_refused()));
+    let fits = in_pc || block_fits(budget(), super::room::accounts()[0], size);
     let (piece, heap) = lock(pool).take(
         (info.SizeInBytes, info.Alignment.max(1)),
         (now, kept),
-        || grows.then(|| make_block(host, size, in_pc)).flatten(),
+        || {
+            if grows && !fits {
+                COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            (grows && fits)
+                .then(|| make_block(host, size, in_pc))
+                .flatten()
+        },
     )?;
     let mut made: Option<ID3D12Resource> = None;
     let created = unsafe {
@@ -890,7 +954,9 @@ fn kept_for(card: Option<(u64, u64)>, short: bool, critical: bool, pack: bool) -
 }
 
 /// Tells, on the meter's longer lines, each pool's blocks and the MiB its
-/// textures hold, lying free in its blocks and resting before reuse.
+/// textures hold, lying free in its blocks and resting before reuse, with
+/// the card blocks not made for the card's line and the copies made small
+/// and apart for it, since the start.
 fn speak(_frames: u64, long: bool) {
     if !long {
         return;
@@ -912,6 +978,8 @@ fn speak(_frames: u64, long: bool) {
         pc_held_mib = pc_held >> 20,
         pc_free_mib = pc_free >> 20,
         pc_resting_mib = pc_resting >> 20,
+        refused_for_line = COUNTS[2].load(Ordering::Relaxed),
+        made_small_for_line = COUNTS[3].load(Ordering::Relaxed),
         "blocks of memory the copies of the title's textures are cut from"
     );
 }

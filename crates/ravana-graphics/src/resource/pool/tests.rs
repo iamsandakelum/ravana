@@ -1,6 +1,8 @@
 //! The pool's free ranges and kept blocks, with values of its own.
 
-use super::{PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, kept_for, order, pc_grows};
+use super::{
+    PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, block_fits, kept_for, order, pc_grows,
+};
 
 /// Ranges are cut at their alignment where least is left over, an exact
 /// fit first, counted, and join their neighbours again as they come back,
@@ -34,6 +36,21 @@ fn the_tightest_range_is_taken() {
     assert_eq!(ranges.take(100, 4), Some(500));
     ranges.give(500, 100);
     assert_eq!(ranges.take(120, 4), Some(500));
+}
+
+/// With the pool's budget a card block is made only while the card's use
+/// with it stays at or under its line, or with no line known; without the
+/// budget whatever the use.
+#[test]
+fn card_blocks_stay_under_the_line() {
+    let mib = 1_u64 << 20;
+    let block = 64 * mib;
+    assert!(block_fits(true, (6_000 * mib, 6_410 * mib), block));
+    assert!(block_fits(true, (6_346 * mib, 6_410 * mib), block));
+    assert!(!block_fits(true, (6_347 * mib, 6_410 * mib), block));
+    assert!(!block_fits(true, (9_000 * mib, 6_410 * mib), block));
+    assert!(block_fits(true, (9_000 * mib, 0), block));
+    assert!(block_fits(false, (9_000 * mib, 6_410 * mib), block));
 }
 
 /// The PC's pool makes blocks up to 64, a GiB, and none while the PC is
