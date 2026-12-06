@@ -175,15 +175,34 @@ fn entry(state: &State, page: u64) -> u32 {
     unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() }
 }
 
-/// Writes page `page`'s entry: the offset first, then the value, so a
-/// program that sees the value sees the offset.
+/// Writes page `page`'s entry, [`store_entry`].
 fn write_entry(state: &State, page: u64, value: u32, offset: u32) {
     if page >= ENTRIES {
         return;
     }
     let at = state.directory.cpu + usize::try_from(page * 8).unwrap_or(0);
-    unsafe { std::ptr::with_exposed_provenance_mut::<u32>(at + 4).write_volatile(offset) };
-    unsafe { std::ptr::with_exposed_provenance_mut::<u32>(at).write_volatile(value) };
+    unsafe { store_entry(at, value, offset) };
+}
+
+/// The two dwords of an entry, its value and the page's offset in the
+/// copy, as the eight bytes of one store: the value in the low half, read
+/// first, the offset in the high half.
+fn both_halves(value: u32, offset: u32) -> u64 {
+    (u64::from(offset) << 32) | u64::from(value)
+}
+
+/// Stores the entry at `at`, `value` and `offset`, as one aligned 64-bit
+/// store: the directory's memory combines the processor's writes and
+/// sends them in no set order, so of two dword stores a program could see
+/// the value before the offset, and reads the wrong place of the copy;
+/// with one store it sees both or neither.
+///
+/// # Safety
+///
+/// `at` is eight-byte aligned, writable for eight bytes.
+unsafe fn store_entry(at: usize, value: u32, offset: u32) {
+    let both = both_halves(value, offset);
+    unsafe { std::ptr::with_exposed_provenance_mut::<u64>(at).write_volatile(both) };
 }
 
 /// Makes the state on `host`: the directory in upload memory and the
@@ -603,9 +622,15 @@ pub fn entry_at(page: u64) -> Option<(u32, u32)> {
         return None;
     }
     let at = state.directory.cpu + usize::try_from(page * 8).ok()?;
-    let value = unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() };
-    let offset = unsafe { std::ptr::with_exposed_provenance::<u32>(at + 4).read_volatile() };
-    Some((value, offset))
+    let both = unsafe { std::ptr::with_exposed_provenance::<u64>(at).read_volatile() };
+    Some(halves(both))
+}
+
+/// An entry's eight bytes as its value and offset.
+fn halves(both: u64) -> (u32, u32) {
+    let value = u32::try_from(both & u64::from(u32::MAX)).unwrap_or(0);
+    let offset = u32::try_from(both >> 32).unwrap_or(0);
+    (value, offset)
 }
 
 #[cfg(test)]
@@ -617,7 +642,21 @@ mod tests {
     use ravana_watch::hooks::{self, BookHooks};
     use ravana_watch::{mapping, notices, views};
 
-    use super::{title_memory, to_place};
+    use super::{both_halves, halves, store_entry, title_memory, to_place};
+
+    /// An entry goes into the directory as one eight-byte store, its value
+    /// in the low half where programs read it first and the page's offset
+    /// in the high half, the entries beside it untouched; read back, it
+    /// gives the two again.
+    #[test]
+    fn entries_are_one_store() {
+        let mut directory = [u64::MAX; 3];
+        let at = directory[1..].as_mut_ptr().expose_provenance();
+        unsafe { store_entry(at, 0x8000_0007, 0x0002_0000) };
+        assert_eq!(directory, [u64::MAX, 0x0002_0000_8000_0007, u64::MAX]);
+        assert_eq!(both_halves(0x8000_0007, 0x0002_0000), directory[1]);
+        assert_eq!(halves(directory[1]), (0x8000_0007, 0x0002_0000));
+    }
 
     /// The book views the test below keeps, as the platform's books would:
     /// start and bytes.
