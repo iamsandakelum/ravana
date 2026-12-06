@@ -27,6 +27,7 @@ mod lock;
 mod notices;
 mod output;
 mod pager;
+mod phases;
 mod rays;
 mod releases;
 mod settings;
@@ -386,6 +387,7 @@ fn bootstrap() -> Result<u32, String> {
     combined::install(image.base_address(), BUILD.get());
     rays::install(image.base_address(), BUILD.get());
     settings::install(image.base_address(), BUILD.get());
+    phases::install(image.base_address(), BUILD.get());
     structures::install(image.base_address(), BUILD.get());
     releases::install(image.base_address(), BUILD.get());
     output::apply(image, console);
