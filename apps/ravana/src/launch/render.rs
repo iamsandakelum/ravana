@@ -22,7 +22,7 @@ use ravana_core::sheet::{self, Fact, Row, Sheet};
 use ravana_sys::clock::Local;
 
 use super::logs::{Count, Log};
-use ravana_core::choices::{self, Choice, Handed, NOT_YET, Shown};
+use ravana_core::choices::{self, Choice, Handed, Shown};
 
 use super::model::{self, Row as Item};
 use super::plan::{self, Plan, Step, Topic};
@@ -695,10 +695,11 @@ fn note(shown: &Shown, room: usize, tone: Tone) -> Vec<Piece> {
 /// columns wide: a mark when `chosen`, the name, the value, and its note
 /// right after it. A chosen setting's value sits between marks that say
 /// the arrows change it; a chosen download's is bold, as Enter acts on it
-/// and the arrows do not; what this build cannot honour yet is quiet.
-fn setting_row(row: Item, chosen: bool, shown: &Shown, width: usize) -> Row {
+/// and the arrows do not; what a start does not honour, `honoured` false,
+/// is quiet.
+fn setting_row(row: Item, chosen: bool, honoured: bool, shown: &Shown, width: usize) -> Row {
     let get = matches!(row, Item::Get(_));
-    let (name_tone, value_tone, value) = match (chosen, row.honoured(), get) {
+    let (name_tone, value_tone, value) = match (chosen, honoured, get) {
         (true, true, false) => (Tone::Bold, Tone::Accent, format!("< {} >", shown.value)),
         (true, true, true) => (Tone::Bold, Tone::Bold, format!("  {}", shown.value)),
         (false, true, _) => (Tone::Plain, Tone::Plain, format!("  {}", shown.value)),
@@ -837,6 +838,7 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
         list.push(Entry::Row(setting_row(
             row,
             index == screen.row,
+            model::honoured(row, &screen.config, here),
             &shown,
             left,
         )));
@@ -861,15 +863,18 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
 }
 
 /// The right pane of the setting `row`, `width` columns wide: its name and
-/// what it is by default, not in this build yet, or for a download the
-/// release; every choice with what it comes to; and what Enter does. A
-/// download that is here says where it is kept and what uses it.
+/// what it is by default, why a start does not honour it, or for a
+/// download the release; every choice with what it comes to; and what
+/// Enter does. A download that is here says where it is kept and what
+/// uses it.
 fn settings_pane(screen: &Screen, row: Item, width: usize) -> Pane {
     let here = screen.here();
-    let detail = match row {
-        Item::Get(extra) => extra.release(),
-        _ if !row.honoured() => NOT_YET.to_owned(),
-        Item::Setting(_) => model::default_words(row, &screen.config, here).unwrap_or_default(),
+    let detail = match (row, model::why_not(row, &screen.config, here)) {
+        (Item::Get(extra), _) => extra.release(),
+        (Item::Setting(_), Some(why)) => why.to_owned(),
+        (Item::Setting(_), None) => {
+            model::default_words(row, &screen.config, here).unwrap_or_default()
+        }
     };
     let heading = Row::line(vec![piece(Tone::Bold, row.label())], &detail);
     let listed = model::choices(row, &screen.config, here);
@@ -1701,7 +1706,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use ravana_core::graphics::{DlssMode, Upscaling};
+    use ravana_core::choices;
+    use ravana_core::graphics::{DlssMode, RayTracing, Upscaling};
     use ravana_core::panel::{
         COLOURED, Glyphs, NARROWEST, PLAIN, Tone, square_glyph, stray_glyphs, visible_width,
     };
@@ -1992,6 +1998,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// With ray tracing on the card's ray-tracing hardware, where the
+    /// game's rays bring the light the dark areas' fill light stands in for,
+    /// the dark areas row is greyed like the rows this build lacks and
+    /// reads not with ray tracing, every other line as the design draws it;
+    /// chosen, its right pane says it takes effect only with ray tracing
+    /// off and what Enter does says the game's rays light shaded places;
+    /// chosen or not, the lines align at every width.
+    #[test]
+    fn dark_areas_step_aside_for_ray_tracing() {
+        let mut screen = designed();
+        screen.config.graphics.ray_tracing = RayTracing::Hardware;
+        let lines = render(&screen, 118, 32, &PLAIN);
+        let design: Vec<&str> = DESIGNED_WIDE.lines().collect();
+        let row = design
+            .iter()
+            .position(|line| line.contains("dark areas"))
+            .unwrap();
+        assert_eq!(
+            lines[row],
+            "│   dark areas          0.8 · not with ray tracing   │ · the 4 saves are backed up first                            │"
+        );
+        for (at, line) in lines.iter().enumerate().filter(|&(at, _)| at != row) {
+            assert_eq!(line, design[at], "{at}");
+        }
+        let coloured = render(&screen, 118, 32, &COLOURED);
+        assert!(
+            coloured[row].contains("\x1b[90mdark areas"),
+            "{}",
+            coloured[row]
+        );
+        screen.row = Item::ALL
+            .iter()
+            .position(|item| *item == Item::Setting(choices::Setting::DarkAreas))
+            .unwrap();
+        let chosen = render(&screen, 118, 32, &PLAIN).join("\n");
+        assert!(chosen.contains("» dark areas"), "{chosen}");
+        assert!(chosen.contains("only with ray tracing off │"), "{chosen}");
+        assert!(
+            chosen.contains("· the game's rays light shaded places"),
+            "{chosen}"
+        );
+        aligned(&screen);
+        screen.row = 0;
+        aligned(&screen);
     }
 
     /// The saves page, the log page, and the settings page with a download
