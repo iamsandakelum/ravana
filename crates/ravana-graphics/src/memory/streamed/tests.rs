@@ -47,3 +47,14 @@ fn chunks_are_final_from_placement_to_release() {
     released(BASE + 0x2_0000, 0x8000);
     assert!(!finals::in_class(Class::Streamed, BASE + 0x2_0000));
 }
+
+/// Streamed chunks are final only with final ranges kept, and then when the
+/// switch asks for them or Ravana's arena, in the pager's place, does not
+/// refuse them.
+#[test]
+fn chunks_are_final_with_the_switch_or_the_arena() {
+    assert!(super::finals_wanted(true, true, false));
+    assert!(super::finals_wanted(true, false, true));
+    assert!(!super::finals_wanted(true, false, false));
+    assert!(!super::finals_wanted(false, true, true));
+}
