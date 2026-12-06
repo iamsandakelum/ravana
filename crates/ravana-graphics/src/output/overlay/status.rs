@@ -7,7 +7,7 @@
 //! value at the right, in sections under gold titles: the frames; the
 //! console and the game's build; how the picture is made; the card's work;
 //! the game's and the card's memory; the processors, the PC's memory and
-//! the pipelines left to make; the machine in small dim lines; history
+//! the pipelines left to make; the machine in lines of its own; history
 //! strips of the frame rate, the processors and both memories across the
 //! panel; two stacked bars, of where a frame's time goes and of what fills
 //! the card's memory; and Ravana's name at its foot.
@@ -19,8 +19,8 @@ use ravana_core::graphics::{DlssMode, FrameGeneration, RayTracing, Upscaling};
 use super::figures::{Figures, Machine, Pool};
 use super::frames::Summary;
 use super::panel::{
-    CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, MAROON, Panel, Part, SAND, SAPPHIRE, Size, Span,
-    VALUE, span, value,
+    CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, MAROON, Panel, Part, SAND, SAPPHIRE, Span, VALUE,
+    span, value,
 };
 use super::sheets::Output;
 
@@ -515,8 +515,9 @@ fn memory_line(machine: &Machine) -> String {
     parts.join(" · ")
 }
 
-/// Adds the machine in small dim lines: the processor and its cores, its
-/// clock and threads, the memory, and the card and its memory.
+/// Adds the machine in lines of its own, as large as the rows and in the
+/// labels' colour: the processor and its cores, its clock and threads, the
+/// memory, and the card and its memory.
 fn machine(panel: &mut Panel, machine: &Machine) {
     let mut lines = Vec::new();
     if !machine.processor.is_empty() {
@@ -539,7 +540,7 @@ fn machine(panel: &mut Panel, machine: &Machine) {
         ));
     }
     for line in lines {
-        panel.note(Size::Small, &line.to_uppercase(), DIM);
+        panel.note(&line.to_uppercase(), LABEL);
     }
 }
 
@@ -636,7 +637,7 @@ pub(super) struct Sources<'a> {
 
 /// The full panel of `sources`.
 pub(super) fn full(sources: Sources<'_>) -> Panel {
-    let mut panel = Panel::new(FULL, Size::Plain);
+    let mut panel = Panel::new(FULL);
     let summary = sources.summary;
     frames(&mut panel, summary);
     panel.heading("GAME");
@@ -656,7 +657,7 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     panel.heading("WHERE IT GOES");
     panel.bar(frame_split(sources.figures, summary));
     panel.bar(memory_split(sources.figures));
-    panel.note(Size::Small, ravana_core::panel::BRAND, DIM);
+    panel.note(ravana_core::panel::BRAND, SAND);
     panel
 }
 
@@ -673,8 +674,7 @@ mod tests {
     use crate::output::overlay::figures::{Figures, Machine, Pool, Preparing};
     use crate::output::overlay::frames::Summary;
     use crate::output::overlay::panel::{
-        CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Panel, SAND, SAPPHIRE, STRIP, Size, Span,
-        VALUE,
+        CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Panel, SAND, SAPPHIRE, STRIP, Span, VALUE,
     };
     use crate::output::overlay::sheets::Output;
     use crate::video::VideoMemory;
@@ -685,15 +685,13 @@ mod tests {
     }
 
     /// The text lines of `panel`, each its left and right joined by a
-    /// stroke, with their size.
-    fn texts(panel: &Panel) -> Vec<(Size, String)> {
+    /// stroke.
+    fn texts(panel: &Panel) -> Vec<String> {
         panel
             .lines
             .iter()
             .filter_map(|line| match line {
-                Line::Text { size, left, right } => {
-                    Some((*size, format!("{}|{}", joined(left), joined(right))))
-                }
+                Line::Text { left, right } => Some(format!("{}|{}", joined(left), joined(right))),
                 Line::Heading(_) | Line::Strip { .. } | Line::Bar(_) => None,
             })
             .collect()
@@ -851,11 +849,10 @@ mod tests {
     #[test]
     fn lays_out_the_full_panel() {
         let panel = panel();
-        assert_eq!((panel.columns, panel.size), (FULL, Size::Plain));
+        assert_eq!(panel.columns, FULL);
         let rows: Vec<String> = texts(&panel)
             .into_iter()
-            .filter(|(size, _)| *size == Size::Plain)
-            .map(|(_, text)| text)
+            .filter(|text| !text.ends_with('|'))
             .collect();
         let labels: Vec<&str> = rows
             .iter()
@@ -918,7 +915,8 @@ mod tests {
     /// share of the frame and that share apart, the waits for it, the draws
     /// with none dropped plain, the card's memory crimson over its budget,
     /// the memory and page file left ember, the pipelines ready; the machine
-    /// in small dim lines and Ravana's name at the foot.
+    /// in lines of its own in the labels' colour and Ravana's name at the
+    /// foot in sand.
     #[test]
     fn gives_one_value_a_row() {
         let panel = panel();
@@ -960,13 +958,21 @@ mod tests {
             panic!("a row");
         };
         assert_eq!(left[0].colour, LABEL);
-        let small: Vec<String> = texts(&panel)
+        let notes: Vec<String> = texts(&panel)
             .into_iter()
-            .filter(|(size, _)| *size == Size::Small)
-            .map(|(_, text)| text)
+            .filter(|text| text.ends_with('|'))
             .collect();
+        let note_colours: Vec<Colour> = panel
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Text { left, right } if right.is_empty() => Some(left[0].colour),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(note_colours, [LABEL, LABEL, LABEL, LABEL, SAND]);
         assert_eq!(
-            small,
+            notes,
             [
                 "CORE I9-14900HX · 24 CORES|",
                 "2.2 GHZ · 32 THREADS|",

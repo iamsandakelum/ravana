@@ -1,5 +1,5 @@
-//! Buffers for lists cut from heaps that stay, behind
-//! `RAVANA_PLACED_BUFFERS=1`. A buffer that only lists sent after it use,
+//! Buffers for lists cut from heaps that stay, unless
+//! `RAVANA_PLACED_BUFFERS=0`. A buffer that only lists sent after it use,
 //! written before it is read (upload buffers, send memory, scratch, the
 //! buffers copies pass through), was a committed buffer with an
 //! allocation in the kernel and a residency call of its own, some hundreds
@@ -39,8 +39,8 @@ use crate::resource::pool::Ranges;
 use crate::resource::room::now_ms;
 
 /// Whether buffers for lists are cut from kept heaps:
-/// `RAVANA_PLACED_BUFFERS`, only when 1.
-static PLACED: Flag = Flag::new("RAVANA_PLACED_BUFFERS", Rule::OnlyIfOne);
+/// `RAVANA_PLACED_BUFFERS`, on unless 0.
+static PLACED: Flag = Flag::new("RAVANA_PLACED_BUFFERS", Rule::OnUnlessZero);
 
 /// The bytes of a heap: 128 MiB.
 pub const HEAP: u64 = 128 << 20;

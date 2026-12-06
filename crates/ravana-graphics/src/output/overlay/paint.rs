@@ -3,37 +3,19 @@
 //! top, each line's text laid over the ground by the letters' coverage and
 //! in capitals only, the rules between sections, the history strips'
 //! filled areas across the panel with their underlined labels over their
-//! left ends, and the stacked bars with their parts' names inside. Text
-//! is set by its capitals, not its letters' cells: a row's capitals stand
-//! in the middle of its band, as a title's and a bar's names do, so there
-//! is as much room above them as below. The spacing follows the rows'
-//! letters, so a panel drawn for a larger output is larger in the same
-//! proportions.
+//! left ends, and the stacked bars with their parts' names inside. Every
+//! line's letters are as large as the rows': titles, labels, names and
+//! notes alike. Text is set by its capitals, not its letters' cells: a
+//! row's capitals stand in the middle of its band, as a title's and a
+//! bar's names do, so there is as much room above them as below. The
+//! spacing follows the letters, so a panel drawn with larger letters is
+//! larger in the same proportions.
 
 use ravana_sys::font::Letters;
 
 use super::panel::{
-    Colour, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, Size, Span, TRACK, VALUE,
+    Colour, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, Span, TRACK, VALUE,
 };
-
-/// The letters a panel is drawn with, at each size.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Type {
-    /// The rows'.
-    pub plain: Letters,
-    /// The small lines' and the bars' names.
-    pub small: Letters,
-}
-
-impl Type {
-    /// The letters of `size`.
-    const fn at(&self, size: Size) -> &Letters {
-        match size {
-            Size::Plain => &self.plain,
-            Size::Small => &self.small,
-        }
-    }
-}
 
 /// The fewest pixels a history strip gives each value.
 const SLOT_LEAST: u32 = 1;
@@ -73,70 +55,53 @@ fn centred(band: u32, caps: (u32, u32)) -> u32 {
     (band.saturating_sub(tall) / 2).saturating_sub(caps.0)
 }
 
-/// A panel's spacing, from its letters' cells.
+/// A panel's spacing, from its letters' cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Look {
-    /// The plain and small letters' cells, width and height.
-    cells: [(u32, u32); 2],
+    /// The letters' cell, width and height.
+    cell: (u32, u32),
     /// Between the panel's edges and what it holds.
     margin: u32,
     /// Below each line.
     gap: u32,
     /// The height of the strip along the top.
     edge: u32,
-    /// A history strip's height.
+    /// A history strip's height: a row and a half, its label as large as a
+    /// row's over the left end.
     strip: u32,
     /// Inside a bar, above and below its names.
     pad: u32,
-    /// The rows the plain and small letters' capitals take in their cells.
-    caps: [(u32, u32); 2],
+    /// The rows the letters' capitals take in their cell.
+    caps: (u32, u32),
 }
 
 impl Look {
     /// The spacing of panels drawn with `letters`.
-    pub(super) fn of(letters: &Type) -> Self {
-        let height = letters.plain.cell.1;
+    pub(super) fn of(letters: &Letters) -> Self {
+        let height = letters.cell.1;
         Self {
-            cells: [letters.plain.cell, letters.small.cell],
+            cell: letters.cell,
             margin: (height * 9 / 10).max(3),
             gap: (height / 6).max(1),
             edge: (height / 6).max(2),
-            strip: height.max(4),
-            pad: (letters.small.cell.1 / 6).max(1),
-            caps: [capitals(&letters.plain), capitals(&letters.small)],
+            strip: (height * 3 / 2).max(6),
+            pad: (height / 6).max(1),
+            caps: capitals(letters),
         }
     }
 
-    /// The cell of the letters of `size`.
-    const fn cell(&self, size: Size) -> (u32, u32) {
-        match size {
-            Size::Plain => self.cells[0],
-            Size::Small => self.cells[1],
-        }
-    }
-
-    /// The rows the capitals of the letters of `size` take in their cell.
-    const fn caps(&self, size: Size) -> (u32, u32) {
-        match size {
-            Size::Plain => self.caps[0],
-            Size::Small => self.caps[1],
-        }
-    }
-
-    /// How far below a line's top its letters of `size` are set, for their
-    /// capitals to stand in the middle of its band, the gap under it
-    /// included.
-    fn centring(&self, size: Size) -> u32 {
-        centred(self.cell(size).1 + self.gap, self.caps(size))
+    /// How far below a line's top its letters are set, for their capitals
+    /// to stand in the middle of its band, the gap under it included.
+    fn centring(&self) -> u32 {
+        centred(self.cell.1 + self.gap, self.caps)
     }
 
     /// The height of `line`, the gap under it included.
     fn height(&self, line: &Line) -> u32 {
         match line {
-            Line::Text { size, .. } => self.cell(*size).1 + self.gap,
-            Line::Heading(_) => self.cell(Size::Small).1 + self.gap,
+            Line::Text { .. } | Line::Heading(_) => self.cell.1 + self.gap,
             Line::Strip { .. } => self.strip + self.gap,
-            Line::Bar(_) => self.cell(Size::Small).1 + 2 * self.pad + self.gap,
+            Line::Bar(_) => self.cell.1 + 2 * self.pad + self.gap,
         }
     }
 
@@ -144,13 +109,13 @@ impl Look {
     /// for a line that takes the width it is given.
     fn needs(&self, line: &Line) -> u32 {
         match line {
-            Line::Text { size, left, right } => {
+            Line::Text { left, right } => {
                 let between = u32::from(!left.is_empty() && !right.is_empty());
-                (letters_in(left) + letters_in(right) + between) * self.cell(*size).0
+                (letters_in(left) + letters_in(right) + between) * self.cell.0
             }
             Line::Strip { label, .. } | Line::Heading(label) => {
                 let label = u32::try_from(label.chars().count()).unwrap_or(u32::MAX);
-                (label + 2) * self.cell(Size::Small).0
+                (label + 2) * self.cell.0
             }
             Line::Bar(_) => 0,
         }
@@ -158,7 +123,7 @@ impl Look {
 
     /// The width and height of `panel`, in pixels.
     pub(super) fn size(&self, panel: &Panel) -> (u32, u32) {
-        let least = u32::from(panel.columns) * self.cell(panel.size).0;
+        let least = u32::from(panel.columns) * self.cell.0;
         let inner = panel
             .lines
             .iter()
@@ -195,6 +160,29 @@ pub(super) struct Picture {
 }
 
 impl Picture {
+    /// Cuts it to at most `width` by `height`, keeping its top left.
+    pub(super) fn crop(&mut self, width: u32, height: u32) {
+        let (wide, tall) = (width.min(self.width), height.min(self.height));
+        if (wide, tall) == (self.width, self.height) {
+            return;
+        }
+        let (old, new) = (index(self.width), index(wide));
+        let rows = index(tall);
+        let mut kept = Vec::with_capacity(new * rows);
+        let mut covers = Vec::with_capacity(if self.alpha.is_empty() { 0 } else { new * rows });
+        for row in 0..rows {
+            let start = row * old;
+            kept.extend_from_slice(self.pixels.get(start..start + new).unwrap_or_default());
+            if !self.alpha.is_empty() {
+                covers.extend_from_slice(self.alpha.get(start..start + new).unwrap_or_default());
+            }
+        }
+        self.pixels = kept;
+        self.alpha = covers;
+        self.width = wide;
+        self.height = tall;
+    }
+
     /// Makes it `size`, all ground, keeping its room.
     fn reset(&mut self, size: (u32, u32)) {
         self.width = size.0;
@@ -288,20 +276,19 @@ fn lightness(colour: Colour) -> u32 {
 }
 
 /// Draws `panel` with `letters` spaced as `look` says into `picture`.
-pub(super) fn paint(panel: &Panel, letters: &Type, look: &Look, picture: &mut Picture) {
+pub(super) fn paint(panel: &Panel, letters: &Letters, look: &Look, picture: &mut Picture) {
     picture.reset(look.size(panel));
     let sides = (look.margin, picture.width.saturating_sub(look.margin));
     let mut top = look.edge + look.margin;
     for line in &panel.lines {
         match line {
-            Line::Text { size, left, right } => {
-                let set = top + look.centring(*size);
-                text(picture, letters.at(*size), sides, set, (left, right));
+            Line::Text { left, right } => {
+                let set = top + look.centring();
+                text(picture, letters, sides, set, (left, right));
             }
             Line::Heading(title) => {
-                let set = top + look.centring(Size::Small);
-                let caps = look.caps(Size::Small);
-                heading(picture, &letters.small, sides, (set, caps), title);
+                let set = top + look.centring();
+                heading(picture, letters, sides, (set, look.caps), title);
             }
             Line::Strip {
                 label,
@@ -309,17 +296,11 @@ pub(super) fn paint(panel: &Panel, letters: &Type, look: &Look, picture: &mut Pi
                 colour,
             } => {
                 let tall = (top, top + look.strip);
-                strip(
-                    picture,
-                    &letters.small,
-                    sides,
-                    tall,
-                    (label, values, *colour),
-                );
+                strip(picture, letters, sides, tall, (label, values, *colour));
             }
             Line::Bar(parts) => {
-                let bottom = top + letters.small.cell.1 + 2 * look.pad;
-                bar(picture, &letters.small, sides, (top, bottom), parts);
+                let bottom = top + letters.cell.1 + 2 * look.pad;
+                bar(picture, letters, sides, (top, bottom), parts);
             }
         }
         top += look.height(line);
@@ -531,10 +512,9 @@ fn bar(
 mod tests {
     use ravana_sys::font::Letters;
 
-    use super::{Look, Picture, Type, blend, capitals, centred, fuller, paint};
+    use super::{Look, Picture, blend, capitals, centred, fuller, paint};
     use crate::output::overlay::panel::{
-        CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Panel, Part, STRIP, Size, TRACK, VALUE, span,
-        value,
+        CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Panel, Part, STRIP, TRACK, VALUE, span, value,
     };
 
     /// Letters of a `cell` whose every character is a solid block,
@@ -551,12 +531,9 @@ mod tests {
         }
     }
 
-    /// Blocks of 10 by 20 and 8 by 16.
-    fn letters() -> Type {
-        Type {
-            plain: blocks((10, 20)),
-            small: blocks((8, 16)),
-        }
+    /// Blocks of 10 by 20.
+    fn letters() -> Letters {
+        blocks((10, 20))
     }
 
     /// The colour at `x`, `y` of `picture`.
@@ -603,22 +580,22 @@ mod tests {
     /// edge, which goes round the rest; a label lands at the left in its
     /// colour, its capitals in the middle of its band, and a value ends at
     /// the right margin, its units after it; a section's title is gold with
-    /// a rule running on from it; a line longer than the least width widens
-    /// the panel.
+    /// a rule running on from it, and it and a note are as tall as a row; a
+    /// line longer than the least width widens the panel.
     #[test]
     fn lays_out_rows_titles_and_the_frame() {
-        let type_ = letters();
-        let look = Look::of(&type_);
+        let letters = letters();
+        let look = Look::of(&letters);
         let (margin, gap, edge) = (18, 3, 3);
         assert_eq!((look.margin, look.gap, look.edge), (margin, gap, edge));
-        let mut panel = Panel::new(10, Size::Plain);
+        let mut panel = Panel::new(10);
         panel.row("ab", value("12", CRIMSON, "%"));
         panel.heading("x");
-        panel.note(Size::Small, "x", LABEL);
-        let height = edge + margin + (20 + gap) + (16 + gap) + (16 + gap) + (margin - gap);
+        panel.note("x", LABEL);
+        let height = edge + margin + 3 * (20 + gap) + (margin - gap);
         assert_eq!(look.size(&panel), (2 * margin + 100, height));
         let mut picture = Picture::default();
-        paint(&panel, &type_, &look, &mut picture);
+        paint(&panel, &letters, &look, &mut picture);
         let width = picture.width;
         assert_eq!(at(&picture, 0, 0), STRIP[0], "the strip's gold end");
         assert_eq!(
@@ -640,12 +617,12 @@ mod tests {
         assert_eq!(at(&picture, width - margin, row), GROUND, "the margin");
         let title = row + 20 + gap;
         assert_eq!(at(&picture, margin, title), GOLD, "the section's title");
-        let level = title + 12 - 4;
-        assert_eq!(at(&picture, margin + 12, level), EDGE, "its rule");
-        assert_eq!(at(&picture, margin + 11, level), GROUND);
+        let level = title + 10;
+        assert_eq!(at(&picture, margin + 15, level), EDGE, "its rule");
+        assert_eq!(at(&picture, margin + 14, level), GROUND);
         assert_eq!(at(&picture, width - margin - 1, level), EDGE);
         assert_eq!(at(&picture, width - margin, level), GROUND);
-        let mut wide = Panel::new(2, Size::Plain);
+        let mut wide = Panel::new(2);
         wide.row("label", vec![span("1234567890", GOLD)]);
         assert_eq!(look.size(&wide).0, 2 * margin + 160);
     }
@@ -658,9 +635,9 @@ mod tests {
     /// a light part, white on a dark one.
     #[test]
     fn draws_strips_and_bars() {
-        let type_ = letters();
-        let look = Look::of(&type_);
-        let mut panel = Panel::new(24, Size::Plain);
+        let letters = letters();
+        let look = Look::of(&letters);
+        let mut panel = Panel::new(24);
         panel.strip("FPS", vec![0, 255], GOLD);
         let half = u16::MAX / 2;
         panel.bar(vec![
@@ -676,17 +653,17 @@ mod tests {
             },
         ]);
         let mut picture = Picture::default();
-        paint(&panel, &type_, &look, &mut picture);
-        let (margin, gap, tall) = (18, 3, 20);
+        paint(&panel, &letters, &look, &mut picture);
+        let (margin, gap, tall) = (18, 3, 30);
         let top = 3 + margin;
         let right = picture.width - margin;
-        let (indent, label_top) = (margin + 4, top + 1);
+        let (indent, label_top) = (margin + 5, top + 1);
         assert_eq!(at(&picture, indent, label_top), LABEL, "the strip's label");
-        let under = label_top + 12 + 1;
+        let under = label_top + 15 + 1;
         assert_eq!(at(&picture, indent + 4, under), GOLD, "underlined");
         assert_eq!(at(&picture, margin, top), GROUND, "on a patch of ground");
-        assert_eq!(at(&picture, indent + 3 * 8 + 3, top), GROUND);
-        assert_eq!(at(&picture, indent + 3 * 8 + 4, top), TRACK, "the track");
+        assert_eq!(at(&picture, indent + 3 * 10 + 4, top), GROUND);
+        assert_eq!(at(&picture, indent + 3 * 10 + 5, top), TRACK, "the track");
         assert_eq!(at(&picture, right - 1, top), GOLD, "the newest's peak");
         let below = at(&picture, right - 1, top + 10);
         assert!(below != GOLD && below != TRACK, "the area");
@@ -707,11 +684,11 @@ mod tests {
             [40, 40, 120],
             "the second part"
         );
-        let name_top = bar + (16 + 2 * 2 - 16) / 2;
-        let tex = margin + (split - 1 - margin - 24) / 2;
+        let name_top = bar + (20 + 2 * 3 - 20) / 2;
+        let tex = margin + (split - 1 - margin - 30) / 2;
         assert_eq!(at(&picture, tex, name_top), GROUND, "dark on light");
         let end = margin + (right - margin) * (2 * u32::from(half)) / u32::from(u16::MAX);
-        let free = split + (end - split - 32) / 2;
+        let free = split + (end - split - 40) / 2;
         assert_eq!(at(&picture, free, name_top), VALUE, "white on dark");
     }
 }
