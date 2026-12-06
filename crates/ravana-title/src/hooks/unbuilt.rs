@@ -3,7 +3,9 @@
 //! programs, on no its own fallback programs that trace no structure, and
 //! the loops that resolve traced hits and the light cache's trace skip
 //! their work. Code put in its place answers no where no structures are
-//! built, so the game lights its scenes as it does without them.
+//! built, so the game lights its scenes as it does without them. Beside it,
+//! the pass that skins the vertices the structures are built from, which
+//! the game records every frame without asking.
 
 use super::Function;
 
@@ -16,23 +18,38 @@ pub struct UnbuiltWork {
     /// them. Fourteen others ask the scene's own test behind it directly,
     /// the structures' binds among them.
     pub structures_stand: Function,
+    /// `skin_for_structures(context, ...)`, five arguments: records the pass
+    /// that skins the vertices the structures are built from, called every
+    /// frame by the skinning recorder with no test of its own, once on the
+    /// async queue between its wait and its signal and once on the graphics
+    /// queue; neither caller reads what it returns.
+    pub skin_for_structures: Function,
 }
 
-/// Build 1.0.2.1's: `mov edx, ecx` and the scene's load, relative to
-/// `rip`, its displacement at byte 5.
+/// Build 1.0.2.1's: the test's `mov edx, ecx` and the scene's load,
+/// relative to `rip`, its displacement at byte 5; the skinning pass's first
+/// three pushes.
 pub(super) const UNBUILT_WORK_1_0_2_1: UnbuiltWork = UnbuiltWork {
     structures_stand: Function {
         offset: 0x4FD_8550,
         start: &[0x89, 0xCA, 0x48, 0x8B, 0x0D, 0x6F, 0xF8, 0x54, 0x03],
         moved: &[5],
     },
+    skin_for_structures: Function {
+        offset: 0x326_0DB0,
+        start: &[0x55, 0x41, 0x57, 0x41, 0x56],
+        moved: &[],
+    },
 };
 
 impl UnbuiltWork {
     /// The functions code is put in the place of, each with its name for
     /// the log.
-    pub fn functions(&self) -> [(&'static str, Function); 1] {
-        [("structures' test", self.structures_stand)]
+    pub fn functions(&self) -> [(&'static str, Function); 2] {
+        [
+            ("structures' test", self.structures_stand),
+            ("structures' skinning", self.skin_for_structures),
+        ]
     }
 
     /// Checks every function of the image at `base` with `holds`, which
@@ -54,9 +71,9 @@ mod tests {
     /// The end of build 1.0.2.1's code, as an offset from the image's base.
     const CODE_END: usize = 0x5F4_1000;
 
-    /// The structures' test lies in the code with a start a jump fits in,
-    /// its moved displacement inside it, and the check names it when its
-    /// start differs.
+    /// The structures' test and the skinning pass lie in the code with
+    /// starts a jump fits in, their moved displacements inside them, and the
+    /// check names the first whose start differs.
     #[test]
     fn the_structures_test_lies_in_the_code() {
         let work = &UNBUILT_WORK_1_0_2_1;
