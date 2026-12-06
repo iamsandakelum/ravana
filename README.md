@@ -322,15 +322,58 @@ whether the tables are in place.
 ### 4. Run the game
 
 Double-click `ravana.exe` in your dump's folder, or type `ravana` in a terminal
-there. The launch screen shows your graphics card, display, game and saves, then
-every setting with what it comes to on your PC. Enter starts the game with the
-settings shown, your last start's or the ones chosen for your PC the first time;
-Esc closes, S opens the saves page and L the log page. Each change is saved to
-`ravana.toml` as you make it. Under the settings, the rows get DLSS, get FSR
-and get D3D12 say whether each [optional extra](#optional-extras) is here, and
-which release; Enter on one that is not fetches it, on the same panel and with
-the same checks as `ravana get`, and the launch screen comes back saying what
-was kept, or why nothing was. `ravana run` starts the game at once:
+there. The launch screen shows your PC and game on top: graphics card, its
+memory and driver, display, game folder, saves, backups, settings file and how
+the last start went. The settings are on the left, each with what it comes to
+on your PC; on the right is the setting you are on, every choice with what it
+comes to, and what Enter will do, step by step. The arrows choose and change;
+Enter starts the game with the settings shown, your last start's or the ones
+chosen for your PC the first time; Esc closes, S opens the saves page and L the
+log page. Each change is saved to `ravana.toml` as you make it. Under the
+settings, the rows get DLSS, get FSR and get D3D12 say whether each
+[optional extra](#optional-extras) is here, and which release; Enter on one
+that is not fetches it, on the same panel and with the same checks as
+`ravana get`, and the launch screen comes back saying what was kept, or why
+nothing was:
+
+```text
+╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · ready to play                                                              1.0.2.1 · Xbox Series X │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
+│           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
+│ game      D:\Games\MyDump                            backups   6 backups · last made today 13:50                  │
+│ settings  %LOCALAPPDATA%\Ravana\ravana.toml          logs      last start today 14:02 · 2 warnings                │
+├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
+│   preset              balanced · not yet           │ upscaling                          the game's own by default │
+│ » upscaling         < DLSS Balanced > · 1484x835   │   the game's own          as the console                     │
+│   frame generation    off                          │   DLAA                    2560x1440 · every pixel            │
+│   frame rate          30 a second · as the console │   DLSS Quality            1706x960 · 44% of the pixels       │
+│   display             fullscreen                   │ ● DLSS Balanced           1484x835 · 34% of the pixels       │
+│   output              auto · 2560x1440             │   DLSS Performance        1280x720 · 25% of the pixels       │
+│   textures            auto · not yet               │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
+│   card memory         auto · 8 GB on this card     │ Enter starts the game                                        │
+│   dark areas          0.8 · Ravana's default       │ · the 4 saves are backed up first                            │
+│   console             Xbox Series X                │ · the pipelines are built before play                        │
+│   pipelines           built before play            │ · DLSS rebuilds 1484x835 to 2560x1440                        │
+├────────────────────────────────────────────────────┤ · fullscreen on the 2560x1600 display                        │
+│   get DLSS            ready · Streamline v2.14.16  │ · 30 frames a second, each shown 8 times                     │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · 13.5 GiB of memory, as on a Series X                       │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · this window becomes the game's panel                       │
+├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
+│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
+│ is the one the console uses.                                                                                      │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Enter play · Esc quit · S saves · L log · R reset                                        arrows choose and change │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+The frame is as tall as what it shows and no taller: a taller window adds the
+newest saves, a lower one first drops the facts on top, then scrolls the list
+around the setting you are on, and below 94 columns the right side folds under
+the list. `ravana run` starts the game at once:
 
 ```powershell
 .\ravana.exe                                       # the launch screen
@@ -409,7 +452,7 @@ stopped. Then the game starts, and the window becomes its panel:
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-The panel fills its window, as the launch screen does, and is drawn again a few
+The panel fills its window and is drawn again a few
 times a second. The frames row traces the last 22 to 46 seconds, one mark a
 second, as many as the window's width allows, as a line that stays flat while
 frames come on time and rises where they came late (`┴`, `┸`) or stopped (`╂`),

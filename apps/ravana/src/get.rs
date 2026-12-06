@@ -202,6 +202,20 @@ impl Extra {
         }
     }
 
+    /// Where it comes from.
+    pub(crate) const fn origin(self) -> &'static str {
+        match self {
+            Self::Dlss => "NVIDIA's GitHub",
+            Self::Fsr => "AMD's GitHub",
+            Self::D3d12 => "nuget.org",
+        }
+    }
+
+    /// The maker whose signature every file of it carries, by name.
+    pub(crate) fn maker(self) -> &'static str {
+        self.source().maker.name
+    }
+
     /// How its panel words it, and where its files go.
     fn source(self) -> Source {
         match self {
@@ -714,7 +728,7 @@ fn streamline_source() -> Source {
         words: "get dlss",
         context: String::from("NVIDIA DLSS through Streamline"),
         from: vec![
-            plain("NVIDIA's GitHub"),
+            plain(Extra::Dlss.origin()),
             dot(),
             plain(format!("Streamline {STREAMLINE_TAG}")),
         ],
@@ -808,7 +822,7 @@ fn fidelityfx_source() -> Source {
         words: "get fsr",
         context: String::from("AMD FSR 3.1"),
         from: vec![
-            plain("AMD's GitHub"),
+            plain(Extra::Fsr.origin()),
             dot(),
             plain(format!("AMD FSR SDK {FIDELITYFX_TAG}")),
         ],
@@ -863,7 +877,7 @@ fn agility_source() -> Source {
         words: "get d3d12",
         context: format!("Direct3D 12 Agility {AGILITY_VERSION}"),
         from: vec![
-            plain("nuget.org"),
+            plain(Extra::D3d12.origin()),
             dot(),
             plain(format!("Microsoft.Direct3D.D3D12 {AGILITY_VERSION}")),
         ],

@@ -47,6 +47,16 @@ pub(crate) const NAME_TEXT: usize = 11;
 /// end of a line.
 const SEPARATOR: char = '·';
 
+/// The quiet dot between parts, its spaces included.
+const PARTS: &str = " · ";
+
+/// The space that keeps the words of a part together: wrapping breaks
+/// only at ordinary spaces, and a line drawn shows it as one.
+const GLUE: char = '\u{a0}';
+
+/// The columns of the divider between two panes, its spaces included.
+pub const DIVIDER: usize = 3;
+
 /// The mark of something waiting to start.
 pub(crate) const WAITING: char = '·';
 
@@ -539,11 +549,50 @@ fn joined(pieces: &[Piece], width: usize, palette: &Palette) -> (String, usize) 
         if used >= width {
             break;
         }
-        let text = clip(text, width - used);
+        let text = clip(text, width - used).replace(GLUE, " ");
         used += text.chars().count();
         out.push_str(&palette.paint(*tone, &text));
     }
     (out, used)
+}
+
+/// `text` with its spaces glued, so that wrapping never breaks inside it.
+pub fn glued(text: &str) -> String {
+    text.replace(' ', "\u{a0}")
+}
+
+/// `parts`, each glued, joined by quiet dots: wrapped, the line breaks
+/// only between two parts, never inside one.
+pub fn glued_parts(parts: &[Piece]) -> Vec<Piece> {
+    let mut pieces = Vec::with_capacity(parts.len() * 2);
+    for (index, (tone, text)) in parts.iter().enumerate() {
+        if index > 0 {
+            pieces.push((Tone::Quiet, PARTS.to_owned()));
+        }
+        pieces.push((*tone, glued(text)));
+    }
+    pieces
+}
+
+/// `parts` joined by quiet dots, as many of them as fit in `width`
+/// columns: the last are left out whole when they do not fit, and none is
+/// left when not even the first fits.
+pub fn fit_parts(parts: &[Piece], width: usize) -> Vec<Piece> {
+    let mut pieces = Vec::with_capacity(parts.len() * 2);
+    let mut used = 0;
+    for (index, (tone, text)) in parts.iter().enumerate() {
+        let gap = if index == 0 { 0 } else { PARTS.chars().count() };
+        let length = text.chars().count();
+        if used + gap + length > width {
+            break;
+        }
+        if index > 0 {
+            pieces.push((Tone::Quiet, PARTS.to_owned()));
+        }
+        pieces.push((*tone, text.clone()));
+        used += gap + length;
+    }
+    pieces
 }
 
 /// `pieces` in their colours, cut or padded to `width` columns.
@@ -581,6 +630,40 @@ pub fn rule(width: usize, palette: &Palette) -> String {
     palette.paint(
         Tone::Quiet,
         &format!("├{}┤", "─".repeat(width.saturating_sub(2))),
+    )
+}
+
+/// A rule across a frame `width` columns wide that a divider meets: each
+/// of `joints` is a column of the line, counted from the frame's left
+/// edge, and the joint drawn there, `┬` where panes start under the rule
+/// and `┴` where they end above it.
+pub(crate) fn split_rule(width: usize, joints: &[(usize, char)], palette: &Palette) -> String {
+    let line: String = (1..width.saturating_sub(1))
+        .map(|column| {
+            joints
+                .iter()
+                .find(|&&(at, _)| at == column)
+                .map_or('─', |&(_, joint)| joint)
+        })
+        .collect();
+    palette.paint(Tone::Quiet, &format!("├{line}┤"))
+}
+
+/// A line of two panes in a frame: `left` and `right`, each as wide as its
+/// pane already, between the frame's edges and the divider.
+pub(crate) fn panes(left: &str, right: &str, palette: &Palette) -> String {
+    let bar = palette.paint(Tone::Quiet, "│");
+    format!("{bar} {left} {bar} {right} {bar}")
+}
+
+/// A line of two panes whose left pane, `left` columns wide, holds a rule
+/// from the frame's edge to the divider, beside `right`, as wide as its
+/// pane already.
+pub(crate) fn left_rule(left: usize, right: &str, palette: &Palette) -> String {
+    format!(
+        "{} {right} {}",
+        palette.paint(Tone::Quiet, &format!("├{}┤", "─".repeat(left + 2))),
+        palette.paint(Tone::Quiet, "│")
     )
 }
 
@@ -865,7 +948,7 @@ struct Unit {
 /// with one; a word longer than its line breaks after its last `\` that
 /// fits, or where the line ends. Spaces at the start of the text are kept
 /// on its first line, and those where it breaks are left out.
-pub(crate) fn wrap_pieces(pieces: &[Piece], first: usize, rest: usize) -> Vec<Vec<Piece>> {
+pub fn wrap_pieces(pieces: &[Piece], first: usize, rest: usize) -> Vec<Vec<Piece>> {
     let mut done: Vec<Vec<Glyph>> = Vec::new();
     let mut line: Vec<Glyph> = Vec::new();
     let mut width = first.max(1);
@@ -1134,9 +1217,65 @@ mod tests {
     use super::{
         COLOURED, GRAPHIC_MOST, Glyphs, Mark, NAME, NARROWEST, PLAIN, Redraw, SQUARE, Tone, WIDEST,
         bar, base, bottom, bytes, clean, clip, clip_middle, clock, counted, duration, fit,
-        frame_width, gib, graphic_cells, grouped, item_row, rounded_glyph, spread, square_glyph,
-        status_row, stray_glyphs, timed_row, visible_width, wrap_pieces,
+        fit_parts, frame_width, gib, glued_parts, graphic_cells, grouped, item_row, left_rule,
+        panes, rounded_glyph, split_rule, spread, square_glyph, status_row, stray_glyphs,
+        timed_row, visible_width, wrap_pieces,
     };
+
+    /// Parts join with quiet dots and leave out their last whole where
+    /// they do not fit; glued, a part never breaks when wrapped, and a
+    /// drawn line shows its glue as spaces.
+    #[test]
+    fn parts_fit_whole() {
+        let parts = [
+            (Tone::Plain, String::from("1484x835")),
+            (Tone::Plain, String::from("34% of the pixels")),
+        ];
+        let shown = |width: usize| -> String {
+            fit_parts(&parts, width)
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect()
+        };
+        assert_eq!(shown(28), "1484x835 · 34% of the pixels");
+        assert_eq!(shown(27), "1484x835");
+        assert_eq!(shown(8), "1484x835");
+        assert_eq!(shown(7), "");
+        assert_eq!(fit_parts(&parts, 40)[1], (Tone::Quiet, String::from(" · ")));
+        let glued = glued_parts(&[
+            (Tone::Plain, String::from("8 GB")),
+            (Tone::Plain, String::from("driver 591.44")),
+        ]);
+        let drawn: Vec<String> = wrap_pieces(&glued, 14, 14)
+            .iter()
+            .map(|line| fit(line, 14, &PLAIN))
+            .collect();
+        assert_eq!(drawn, ["8 GB ·        ", "driver 591.44 "]);
+        assert_eq!(
+            fit(&glued, 30, &COLOURED),
+            format!("8 GB\x1b[90m · \x1b[0mdriver 591.44{}", " ".repeat(10))
+        );
+    }
+
+    /// A rule a divider meets has its joints where asked, and a line of
+    /// panes, with or without a rule in its left pane, is as wide as the
+    /// frame, its divider under the joint.
+    #[test]
+    fn panes_line_up() {
+        assert_eq!(split_rule(12, &[(4, '┬')], &PLAIN), "├───┬──────┤");
+        assert_eq!(
+            split_rule(12, &[(4, '┴'), (8, '┬')], &PLAIN),
+            "├───┴───┬──┤"
+        );
+        assert_eq!(panes("ab", "cd", &PLAIN), "│ ab │ cd │");
+        assert_eq!(left_rule(2, "cd", &PLAIN), "├────┤ cd │");
+        for palette in [&COLOURED, &PLAIN] {
+            let rule = split_rule(11, &[(5, '┬')], palette);
+            assert_eq!(visible_width(&rule), 11);
+            assert_eq!(visible_width(&panes("ab", "cd", palette)), 11);
+            assert_eq!(visible_width(&left_rule(2, "cd", palette)), 11);
+        }
+    }
 
     /// `line` without its colour codes.
     fn visible(line: &str) -> String {
