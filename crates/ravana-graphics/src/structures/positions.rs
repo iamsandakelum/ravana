@@ -11,9 +11,12 @@
 //! (`instances`). A piece of the pool is free again once nothing holds it: not
 //! the book of structures, no top level whose array names it and no list
 //! that wrote or bound it, until that list is reset. The pool's first
-//! piece, never given out, is an array of no instances, as the pool is
-//! made zeroed. `RAVANA_RT_POSITIONS_MB` sets the pool's size, 256 MiB
-//! unless set; a copy that finds no room is not made, and the instances
+//! piece, never given out, is an array of no instances, as its memory is
+//! made zeroed. The pool is a buffer reserved whole and given memory 4
+//! MiB at a time as its pieces need it (`reserved`): always to a
+//! sixteenth of the card's line, past that while the card's use stays
+//! under it; `RAVANA_RT_POSITIONS_MB` sets the most it may take, 1024 MiB
+//! unless set. A copy that finds no room is not made, and the instances
 //! naming its bottom level name none.
 
 use std::collections::BTreeMap;
@@ -27,18 +30,19 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
 };
 
+use super::reserved::{CHUNK, Reserved};
 use super::slabs::{give_range, take_range};
 use crate::host::Host;
-use crate::memory::factory::{self, Buffer, Kind};
 
 /// The passes' programs.
 const SOURCE: &str = include_str!("positions.hlsl");
 
-/// `RAVANA_RT_POSITIONS_MB`: the pool's size in MiB, 1 to 4095.
+/// `RAVANA_RT_POSITIONS_MB`: the most the pool may take in MiB, 1 to
+/// 4095.
 static POOL_MB: Number = Number::new("RAVANA_RT_POSITIONS_MB");
 
-/// The pool's size in MiB unless set.
-const POOL_MB_UNSET: u64 = 256;
+/// The most the pool may take in MiB unless set.
+const POOL_MB_UNSET: u64 = 1024;
 
 /// What a piece's place and size are multiples of.
 const ALIGNMENT: u64 = 16;
@@ -88,8 +92,9 @@ impl Drop for Piece {
 
 /// The pool, its free pieces and its passes.
 struct Pool {
-    /// The buffer, in unordered access for good.
-    buffer: Buffer,
+    /// The reserved buffer, in unordered access for good, given memory as
+    /// its pieces need it.
+    memory: Reserved,
     /// Its free pieces, by start.
     free: Mutex<BTreeMap<u64, u64>>,
     /// The bytes of its pieces taken.
@@ -124,7 +129,7 @@ fn pool(host: &Host) -> Option<&'static Pool> {
     .as_ref()
 }
 
-/// The pool's size in bytes.
+/// The most bytes the pool may take.
 fn pool_bytes() -> u64 {
     POOL_MB
         .get()
@@ -147,15 +152,10 @@ fn made(host: &Host) -> Result<Pool, String> {
         .map_err(|error| format!("move_quads: {error}"))?;
     let root: ID3D12RootSignature =
         unsafe { device.CreateRootSignature(0, &triangles) }.map_err(|error| error.message())?;
-    let size = pool_bytes();
-    let buffer = factory::make(host, Kind::Unordered, size)
-        .ok_or_else(|| format!("no buffer of {} MiB", size >> 20))?;
-    crate::removal::name(&buffer.resource, || {
-        format!("ray-tracing triangle copies, {} MiB", size >> 20)
-    });
+    let memory = Reserved::new(host, pool_bytes(), "ray-tracing triangle copies")?;
     Ok(Pool {
-        buffer,
-        free: Mutex::new(BTreeMap::from([(ALIGNMENT, size - ALIGNMENT)])),
+        memory,
+        free: Mutex::new(BTreeMap::from([(ALIGNMENT, CHUNK - ALIGNMENT)])),
         used: AtomicU64::new(0),
         triangles: pipeline(device, &root, &triangles)?,
         moves: pipeline(device, &root, &moves)?,
@@ -182,17 +182,31 @@ pub(super) fn pipeline(
     made.map_err(|error| error.message())
 }
 
-/// A piece of `len` bytes of the pool on `host`, on [`ALIGNMENT`]; none
-/// when the pool has no room or none can be had.
+/// A piece of `len` bytes of the pool on `host`, on [`ALIGNMENT`], the
+/// pool given memory for it where it has no room and may grow; none when
+/// it may not or the pool cannot be had.
 pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Piece>> {
     let pool = pool(host)?;
     let len = len.max(1).next_multiple_of(ALIGNMENT);
-    let start = take_range(
-        &mut pool.free.lock().unwrap_or_else(PoisonError::into_inner),
-        len,
-    )?;
-    pool.used.fetch_add(len, Ordering::Relaxed);
-    Some(Arc::new(Piece { start, len }))
+    loop {
+        let seen = pool.memory.mapped();
+        let taken = take_range(
+            &mut pool.free.lock().unwrap_or_else(PoisonError::into_inner),
+            len,
+        );
+        if let Some(start) = taken {
+            pool.used.fetch_add(len, Ordering::Relaxed);
+            return Some(Arc::new(Piece { start, len }));
+        }
+        let (from, bytes) = pool.memory.grow(host, len, seen)?;
+        if bytes > 0 {
+            give_range(
+                &mut pool.free.lock().unwrap_or_else(PoisonError::into_inner),
+                from,
+                bytes,
+            );
+        }
+    }
 }
 
 /// The card address of the pool, which lifted programs read the corners
@@ -201,7 +215,7 @@ pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Piece>> {
 pub(super) fn address() -> Option<u64> {
     POOL.get()
         .and_then(Option::as_ref)
-        .map(|pool| pool.buffer.gpu)
+        .map(|pool| pool.memory.gpu())
 }
 
 /// The card address of `piece`, once the pool is made.
@@ -209,10 +223,11 @@ pub(super) fn gpu(piece: &Piece) -> Option<u64> {
     address().map(|at| at + piece.start)
 }
 
-/// The bytes of the pool and of its pieces taken, read without its lock.
+/// The bytes of the pool's memory and of its pieces taken, read without
+/// its locks.
 pub(super) fn figures() -> (u64, u64) {
     POOL.get().and_then(Option::as_ref).map_or((0, 0), |pool| {
-        (pool.buffer.size, pool.used.load(Ordering::Relaxed))
+        (pool.memory.mapped(), pool.used.load(Ordering::Relaxed))
     })
 }
 
@@ -250,7 +265,7 @@ fn spread(items: u64) -> (u32, u32) {
 fn bind(pool: &Pool, list: &ID3D12GraphicsCommandList, pipeline: &ID3D12PipelineState) {
     unsafe { list.SetComputeRootSignature(&pool.root) };
     unsafe { list.SetPipelineState(pipeline) };
-    unsafe { list.SetComputeRootUnorderedAccessView(4, pool.buffer.gpu) };
+    unsafe { list.SetComputeRootUnorderedAccessView(4, pool.memory.gpu()) };
 }
 
 /// Records on `list` of `host` the writes of the copy of a bottom level
@@ -324,9 +339,9 @@ pub(super) fn record_move(host: &Host, list: &ID3D12GraphicsCommandList, from: &
     constants[15] = u32::try_from(quads).unwrap_or(0);
     bind(pool, list, &pool.moves);
     unsafe { list.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0) };
-    unsafe { list.SetComputeRootShaderResourceView(1, pool.buffer.gpu) };
-    unsafe { list.SetComputeRootShaderResourceView(2, pool.buffer.gpu) };
-    unsafe { list.SetComputeRootShaderResourceView(3, pool.buffer.gpu) };
+    unsafe { list.SetComputeRootShaderResourceView(1, pool.memory.gpu()) };
+    unsafe { list.SetComputeRootShaderResourceView(2, pool.memory.gpu()) };
+    unsafe { list.SetComputeRootShaderResourceView(3, pool.memory.gpu()) };
     unsafe { list.Dispatch(groups, 1, 1) };
 }
 
@@ -337,13 +352,14 @@ pub(super) fn read_back(host: &Host, piece: &Piece) -> Vec<u32> {
     let Some(pool) = pool(host) else {
         return Vec::new();
     };
-    let out = factory::make(host, Kind::Shared, piece.len).unwrap();
+    let shared = crate::memory::factory::Kind::Shared;
+    let out = crate::memory::factory::make(host, shared, piece.len).unwrap();
     let mut list = crate::list::host::HostList::fresh(host).unwrap();
     unsafe {
         list.list().CopyBufferRegion(
             &out.resource,
             0,
-            &pool.buffer.resource,
+            pool.memory.resource(),
             piece.start,
             piece.len,
         );
@@ -366,5 +382,52 @@ mod tests {
             let made = ravana_d3d::compile_hlsl(super::SOURCE, entry, "cs_5_1");
             assert!(made.is_ok(), "{entry}: {:?}", made.err());
         }
+    }
+
+    /// On the card: a piece larger than all the pool's memory gives the pool
+    /// more, a chunk at a time, and words copied into the whole piece, into
+    /// the new memory too, read back as written; the debug layer, when it is
+    /// on, says nothing.
+    #[test]
+    fn the_pool_grows_as_pieces_need() {
+        use std::sync::PoisonError;
+
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(pool) = super::pool(host) else {
+            return;
+        };
+        let (before, _) = super::figures();
+        let piece = super::take(host, before + 4096).unwrap();
+        let (after, _) = super::figures();
+        assert!(after >= before + piece.len(), "{before} {after}");
+        assert_eq!(after % super::CHUNK, 0);
+        let words = usize::try_from(piece.len() / 4).unwrap();
+        let written: Vec<u32> = (0..words)
+            .map(|word| u32::try_from(word).unwrap() ^ 0x5A5A_0000)
+            .collect();
+        let upload = crate::memory::factory::upload(host, piece.len()).unwrap();
+        let into = std::ptr::with_exposed_provenance_mut::<u32>(upload.cpu);
+        unsafe { into.copy_from_nonoverlapping(written.as_ptr(), words) };
+        let mut list = crate::list::host::HostList::fresh(host).unwrap();
+        unsafe {
+            list.list().CopyBufferRegion(
+                pool.memory.resource(),
+                piece.start,
+                &upload.resource,
+                0,
+                piece.len(),
+            );
+        };
+        assert!(list.close().is_ok());
+        assert!(host.run_now(&[list.command_list()]).is_ok());
+        list.recycle();
+        assert_eq!(super::read_back(host, &piece), written);
+        crate::memory::factory::give_back(upload);
+        assert_eq!(crate::removal::layer_messages(host.device()), None);
     }
 }

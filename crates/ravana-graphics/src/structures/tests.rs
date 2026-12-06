@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
@@ -16,7 +17,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::nameless::Why;
-use super::slabs::{give_range, let_go, scratch_size, take_range};
+use super::slabs::{Need, beyond, fitting, give_range, let_go, scratch_size, take_range};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, COMPACTED, COUNTS, Inputs, Instances, Job,
     Refusal, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES, at,
@@ -56,12 +57,75 @@ fn idle_buffers_go_but_one_spare() {
     assert_eq!(gone, [false, false, true, true]);
 }
 
-/// Scratch comes in powers of two from 1 MiB.
+/// Scratch is made the next multiple over its ask of a sixteenth of the
+/// power of two over it, 1 MiB at least, so less than an eighth of it, or
+/// under 1 MiB, is spare.
 #[test]
-fn scratch_comes_in_powers_of_two() {
-    assert_eq!(scratch_size(1), 1 << 20);
-    assert_eq!(scratch_size((1 << 20) + 1), 2 << 20);
-    assert_eq!(scratch_size(5 << 20), 8 << 20);
+fn scratch_is_made_close_to_its_ask() {
+    let mib = 1_u64 << 20;
+    assert_eq!(scratch_size(1), mib);
+    assert_eq!(scratch_size(mib + 1), 2 * mib);
+    assert_eq!(scratch_size(5 * mib), 5 * mib);
+    assert_eq!(scratch_size(17 * mib), 18 * mib);
+    assert_eq!(scratch_size(65 * mib), 72 * mib);
+    assert_eq!(scratch_size(200 * mib + 1), 208 * mib);
+    for ask in [mib + 1, 3 * mib + 7, 33 * mib, 129 * mib, 700 * mib] {
+        let size = scratch_size(ask);
+        assert!(
+            size >= ask && size - ask < (ask / 8).max(mib),
+            "{ask}: {size}"
+        );
+    }
+}
+
+/// A kept scratch buffer serves an ask when it takes it and is no more
+/// than twice what one made for it would be, the smallest such first.
+#[test]
+fn scratch_takes_the_smallest_kept_that_fits() {
+    let mib = 1_u64 << 20;
+    let kept = [128 * mib, 8 * mib, 40 * mib, 36 * mib];
+    assert_eq!(fitting(kept.into_iter(), 35 * mib), Some(3));
+    assert_eq!(fitting(kept.into_iter(), 37 * mib), Some(2));
+    assert_eq!(fitting(kept.into_iter(), 3 * mib), None);
+    assert_eq!(fitting(kept.into_iter(), 100 * mib), Some(0));
+    assert_eq!(fitting(kept.into_iter(), 200 * mib), None);
+    assert_eq!(fitting(std::iter::empty(), mib), None);
+}
+
+/// Kept scratch past what the pool keeps goes largest first, until the
+/// rest are within it.
+#[test]
+fn scratch_beyond_the_need_goes_largest_first() {
+    let mib = 1_u64 << 20;
+    let kept = [8 * mib, 128 * mib, 40 * mib, 8 * mib];
+    assert_eq!(beyond(&kept, 184 * mib), Vec::<usize>::new());
+    assert_eq!(beyond(&kept, 60 * mib), [1]);
+    assert_eq!(beyond(&kept, 50 * mib), [1, 2]);
+    assert_eq!(beyond(&kept, 0).len(), 4);
+}
+
+/// The pool keeps the most scratch out at once over this window and the
+/// last, within a thirty-second of the card's line or 256 MiB where none
+/// is told; over the line, this window's alone. A burst is forgotten two
+/// windows on, and at once after a window passed unseen.
+#[test]
+fn scratch_kept_follows_the_need_and_the_line() {
+    let mib = 1_u64 << 20;
+    let gib = 1_u64 << 30;
+    let start = Instant::now();
+    let mut need = Need::new();
+    need.roll(start, 0);
+    need.saw(300 * mib);
+    assert_eq!(need.kept(None), 256 * mib);
+    assert_eq!(need.kept(Some((5 * gib, 6 * gib))), 192 * mib);
+    need.roll(start + Duration::from_secs(5), 0);
+    need.saw(40 * mib);
+    assert_eq!(need.kept(Some((5 * gib, 7 * gib))), 224 * mib);
+    assert_eq!(need.kept(Some((8 * gib, 7 * gib))), 40 * mib);
+    need.roll(start + Duration::from_secs(10), 40 * mib);
+    assert_eq!(need.kept(Some((5 * gib, 7 * gib))), 40 * mib);
+    need.roll(start + Duration::from_secs(30), 0);
+    assert_eq!(need.kept(None), 0);
 }
 
 /// The host builds from 16 and 32-bit indices or none, and from the
